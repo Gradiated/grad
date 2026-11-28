@@ -474,21 +474,6 @@ export const createEvalService = (
     });
   };
 
-  /** Done outputs per model as task_index * samples + sample_index. */
-  const doneOutputs = async (
-    record: EvalRecord,
-  ): Promise<Record<string, number[]>> => {
-    const done: Record<string, number[]> = {};
-    for (const key of await store.evals.listOutputKeys(record.id)) {
-      const [model, task, sample] = key.split("\u0000");
-      (done[model as string] ??= []).push(
-        Number(task) * record.samples + Number(sample),
-      );
-    }
-
-    return done;
-  };
-
   /** The job an eval worker gets: what to generate, and what is already stored. */
   const claimJob = async (row: EvalRecord): Promise<TrainerJob> => {
     const inferenceModels = (
@@ -527,7 +512,7 @@ export const createEvalService = (
         temperature: row.temperature,
         max_tokens: row.max_tokens,
         limit: row.limit,
-        done: await doneOutputs(row),
+        done: await store.evals.listDoneOutputs(row.id, row.samples),
       },
       price_per_million_tokens: null,
       max_cost_usd: null,

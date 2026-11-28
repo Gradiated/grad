@@ -193,8 +193,6 @@ const patient = (
 /** The attempt halted (a stop, a cancel, a lost lease) while its dataset version downloaded. */
 class Halted extends Error {}
 
-const doneKey = (model: string, index: number) => `${model}\u0000${index}`;
-
 /** The next `n` items of `items` (fewer at its end). */
 const take = async <T>(items: AsyncIterator<T>, n: number): Promise<T[]> => {
   const out: T[] = [];
@@ -602,10 +600,12 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
           ev.limit ?? undefined,
           ev.mode === "score" ? ev.rubric.map((r) => r.name) : null,
         );
-      const done = new Set(
-        Object.entries(ev.done).flatMap(([model, indices]) =>
-          indices.map((i) => doneKey(model, i)),
-        ),
+      // Per model: a million done outputs are 21 MB as number sets, 93 as string keys.
+      const done = new Map(
+        Object.entries(ev.done).map(([model, indices]) => [
+          model,
+          new Set(indices),
+        ]),
       );
 
       let page = tasks ? await take(tasks, TASK_PAGE) : [];
@@ -616,7 +616,7 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
           for (const model of ev.models) {
             for (let sample = 0; sample < ev.samples; sample += 1) {
               const index = task.task_index * ev.samples + sample;
-              if (!done.has(doneKey(model, index))) {
+              if (!done.get(model)?.has(index)) {
                 work.push({ task, model, sample });
               }
             }

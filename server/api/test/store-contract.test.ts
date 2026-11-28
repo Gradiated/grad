@@ -1173,15 +1173,14 @@ const describeStoreContract = (name: string, factory: StoreFactory) =>
         error: "first",
       });
 
-      expect(await store.evals.listOutputKeys(ev.id)).toEqual(
-        new Set([
-          "m1\u00000\u00000",
-          "m1\u00000\u00001",
-          "m2\u00000\u00000",
-          "m1\u00001\u00000",
-          "m2\u00001\u00000",
-        ]),
-      );
+      // As task_index * samples + sample_index (samples 2 here), in any order.
+      const done = await store.evals.listDoneOutputs(ev.id, 2);
+      expect(
+        Object.fromEntries(
+          Object.entries(done).map(([m, xs]) => [m, xs.sort((a, b) => a - b)]),
+        ),
+      ).toEqual({ m1: [0, 1, 2], m2: [0, 2] });
+      expect(await store.evals.listDoneOutputs("ev_none", 2)).toEqual({});
       const { rows } = await drain((cursor) =>
         store.evals.listOutputs(ev.id, {}, { limit: 2, cursor }),
       );

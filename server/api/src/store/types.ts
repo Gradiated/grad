@@ -947,8 +947,11 @@ export interface EvalRepository {
     after: Pick<EvalScoreRow, "task_index" | "model" | "sample_index"> | null,
     limit: number,
   ): Promise<EvalScoreRow[]>;
-  /** Keys `${model}\u0000${task_index}\u0000${sample_index}` already generated. */
-  listOutputKeys(evalId: string): Promise<Set<string>>;
+  /** The outputs already generated, per model, as task_index * samples + sample_index (any order). */
+  listDoneOutputs(
+    evalId: string,
+    samples: number,
+  ): Promise<Record<string, number[]>>;
   /** Ordered by (task_index, model, sample_index). */
   listOutputs(
     evalId: string,

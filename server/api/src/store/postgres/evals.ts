@@ -155,17 +155,17 @@ export const createEvalRepository = (db: Db, clock: Clock): EvalRepository => {
         cost_usd: Number(r.cost_usd),
         answered: r.answered === true,
       })),
-    listOutputKeys: async (evalId) =>
-      new Set(
+    // One row per model: 1M outputs take 0.4 s and 17 MB of heap (row objects and string
+    // keys took 2.3 s and 357 MB). Unordered, so the aggregate never sorts (or spills).
+    listDoneOutputs: async (evalId, samples) =>
+      Object.fromEntries(
         (
           await db.query(
-            "SELECT model, task_index, sample_index FROM grad_eval_outputs WHERE eval_id = $1",
-            [evalId],
+            `SELECT model, json_agg(task_index::int8 * $2 + sample_index) AS done
+             FROM grad_eval_outputs WHERE eval_id = $1 GROUP BY model`,
+            [evalId, samples],
           )
-        ).map(
-          (r) =>
-            `${String(r.model)}\u0000${Number(r.task_index)}\u0000${Number(r.sample_index)}`,
-        ),
+        ).map((r) => [String(r.model), r.done as number[]]),
       ),
     listOutputs: async (evalId, filter, page) => {
       const params = new Params();
