@@ -7,6 +7,35 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.2.0-alpha.9] - 2026-11-28
+
+New training bases (the current Qwen range and Gemma 4, GPU-tested) and strict request bodies. No database
+migration since alpha.8. Before upgrading, note:
+
+- **Breaking (API):** every public request body refuses an unknown field with 422 `unknown_field` (worker
+  endpoints don't), and the CLI refuses unknown keys in run, `split` and `--rubric` files.
+- **Breaking (evals):** a dataset whose `metadata.rubric` doesn't parse answers 422 instead of scoring with
+  `non_empty`.
+
+- **New trainable bases (SFT and DPO with LoRA, one 80 GB GPU):** Qwen3.5 0.8B, 2B, 4B and 9B,
+  Qwen3.8-27B, Qwen3.6-35B-A3B, and Gemma 4 E2B, E4B, 12B and 26B-A4B; Gemma-4-31B is eval-only (it peaks
+  at 73.5 GiB training). Every one trained end to end on an H100 and its adapter loaded and generated in PEFT
+  and vLLM 0.34. The checkpoints are multimodal; only the language model is trained, so adapters load on the
+  published checkpoints. Five new chat templates render byte for byte like the official ones in both the
+  trainer and the render preview (80 shared cases). Qwen3.5+ trains one example per row (their linear-attention
+  layers carry state, so packing would leak between examples); Gemma 4 keeps its per-layer sliding windows and
+  logit soft cap. The GPU image adds `fla-core` (Qwen3.5-4B: 3,459 to 7,039 tokens/s; its kernels compile on a
+  node's first run and are cached in the model cache). Importing your own LoRA for these bases is still
+  refused. Prices for them are placeholders on the Qwen3 size curve.
+- **Plans refuse runs needing more than 79 GB** of GPU memory (an "80 GB" H100 reports 79.6 GB to a claim, so
+  such a run used to queue forever): 422 `model_exceeds_gpu_memory`.
+- **Metrics:** a deliberate 501 (`keys_managed_by_cloud`, `inference_unavailable`, secret writes without
+  `GRAD_SECRETS_KEY`) is counted as `status_class="501"` and logged at `info`, so `GradApiErrorRateHigh` and the
+  5xx panels count only real server faults.
+- **CLI:** `grad runs inspect` numbers attempts from 1, like the events and the console; `grad train --set`
+  takes `PARENT.FIELD` for any nested recipe field (`--set adapter.merge_on_export=true`), checked against the
+  recipe schema, and a bare nested name suggests its parent.
+- **Dev dependencies:** vitest 4.1.12 (GHSA fixes in `@vitest/mocker`; nothing shipped used it).
 - **Breaking (API): request bodies are strict.** Every public request body refuses a field it doesn't declare
   with 422 `unknown_field` instead of dropping it: run and eval plan/create (the recipe and everything nested
   in it), dataset create, push, render, filter and score, imports, uploads, sources, secrets, keys, artifact
