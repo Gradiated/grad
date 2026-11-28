@@ -1,5 +1,5 @@
 # Direct runtime dependencies of grad-trainer, pinned. Locked transitive sets:
-#   requirements-gpu.lock (CUDA torch from PyPI, Python 3.12, used by the gpu image)
+#   requirements-gpu.lock (CUDA torch from PyPI, Python 3.12, used by the gpu image; from requirements-gpu.txt)
 #   requirements-cpu.lock (CPU torch from download.pytorch.org, Python 3.13, cpu image and CI)
 # Regenerate both with the uv commands in README.md.
 torch==2.15.0

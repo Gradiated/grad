@@ -27,9 +27,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PATH=/opt/venv/bin:$PATH \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     HF_HOME=/home/grad/.cache/huggingface \
+    TRITON_CACHE_DIR=/home/grad/.cache/huggingface/triton \
     HF_HUB_DISABLE_PROGRESS_BARS=1
+# gcc and the Python headers: Triton compiles fla-core's kernels (Qwen3.5+) at the first step;
+# their cache sits in the model cache volume, so a node compiles them once.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
+    && apt-get install -y --no-install-recommends python3 python3-venv python3-dev gcc libc6-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/venv \
     && useradd --create-home --uid 10001 grad \

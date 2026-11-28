@@ -72,36 +72,37 @@ const PROFILES: Record<string, GpuProfile> = {
     load_s: 250,
     checkpoint_s: 3,
   },
-  // p4 (H100 80 GB, in-process probes at the defaults; load_s through the stack). Qwen3.5+
-  // trains on padded rows (linear attention can't be packed), Gemma 4 packed (varlen).
+  // p4 (H100 80 GB): train_tokens_per_s is the median step rate through the stack (batch 32,
+  // fla-core kernels for Qwen3.5+, which train on padded rows); load_s is claim-to-first-step plus
+  // last-step-to-completed (warm page cache). 35B-A3B and 31B are eval-only (probe numbers).
   "qwen/qwen3.5-0.8b": {
     weights_gb: 1.7,
-    train_tokens_per_s: 8_800,
-    load_s: 45,
+    train_tokens_per_s: 15_600,
+    load_s: 25,
     checkpoint_s: 1,
   },
   "qwen/qwen3.5-2b": {
     weights_gb: 4.5,
-    train_tokens_per_s: 7_600,
-    load_s: 45,
+    train_tokens_per_s: 13_200,
+    load_s: 20,
     checkpoint_s: 1,
   },
   "qwen/qwen3.5-4b": {
     weights_gb: 9.3,
-    train_tokens_per_s: 3_500,
-    load_s: 70,
+    train_tokens_per_s: 6_200,
+    load_s: 25,
     checkpoint_s: 1,
   },
   "qwen/qwen3.5-9b": {
     weights_gb: 19.3,
-    train_tokens_per_s: 3_000,
-    load_s: 85,
+    train_tokens_per_s: 4_900,
+    load_s: 35,
     checkpoint_s: 1,
   },
   "qwen/qwen3.8-27b": {
     weights_gb: 55.6,
-    train_tokens_per_s: 1_000,
-    load_s: 200,
+    train_tokens_per_s: 1_650,
+    load_s: 85,
     checkpoint_s: 3,
   },
   "qwen/qwen3.6-35b-a3b": {
@@ -113,25 +114,25 @@ const PROFILES: Record<string, GpuProfile> = {
   "google/gemma-4-e2b-it": {
     weights_gb: 10.2,
     train_tokens_per_s: 8_000,
-    load_s: 45,
+    load_s: 30,
     checkpoint_s: 1,
   },
   "google/gemma-4-e4b-it": {
     weights_gb: 16.0,
     train_tokens_per_s: 5_500,
-    load_s: 60,
+    load_s: 35,
     checkpoint_s: 1,
   },
   "google/gemma-4-12b-it": {
     weights_gb: 23.9,
     train_tokens_per_s: 2_900,
-    load_s: 95,
+    load_s: 60,
     checkpoint_s: 2,
   },
   "google/gemma-4-26b-a4b-it": {
     weights_gb: 51.6,
-    train_tokens_per_s: 4_700,
-    load_s: 90,
+    train_tokens_per_s: 4_600,
+    load_s: 35,
     checkpoint_s: 2,
   },
   "google/gemma-4-31b-it": {

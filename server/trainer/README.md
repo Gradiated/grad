@@ -125,8 +125,8 @@ Multimodal checkpoints train their language model only: LoRA goes to the modules
 are the served checkpoint's (`model.language_model.layers.*`). MoE experts are 3-D parameters,
 not Linear modules, so LoRA on Qwen3.6-35B-A3B / Gemma 4 26B-A4B reaches attention, the shared
 expert (Qwen) and the dense MLP (Gemma). On CPU, and with `GRAD_TRAINER_VARLEN=0`, every model
-trains padded rows. Linear attention runs transformers' PyTorch Gated DeltaNet (correct, slower
-than `flash-linear-attention`, which the GPU image doesn't ship: see the table).
+trains padded rows. On CUDA, linear attention runs fla-core's kernels (the GPU image ships them;
+CPU runs transformers' PyTorch version, which is correct and slower).
 
 ### GPU memory and throughput
 
@@ -146,8 +146,27 @@ holds the same numbers for `estimated_duration_s`.
 | Qwen3-14B | 45.5 GiB (46.7 GiB over a full run) | 56 | 3,600 | 55 s |
 | Qwen3-32B | 76.6 GiB | not trainable in v0 | 1,600 | 117 s |
 
-Qwen3-32B leaves under 4 GB of an 80 GB GPU free even with 4,096-token micro-batches, so it is
-an eval and judge model only. A held-out eval costs about 20 s at 8B (285 records), against
+| Qwen3.5-0.8B | 6.9 GiB | 12 | 15,600 | 20 s |
+| Qwen3.5-2B | 11.3 GiB | 16 | 13,200 | 6 s |
+| Qwen3.5-4B | 20.8 GiB (17.5 GiB with fla-core) | 28 | 6,200 | 13 s |
+| Qwen3.5-9B | 33.1 GiB (30.1 with fla-core; 33.7 GiB on nvidia-smi over a DPO run) | 40 | 4,900 | 14 s |
+| Qwen3.8-27B | 60.1 GiB (63.0 GB on nvidia-smi over a full run) | 76 | 1,650 | 37 s |
+| Qwen3.6-35B-A3B | OOM at 4,096-token micro-batches (67.5 GiB of weights) | not trainable in v0 | | |
+| Gemma 4 E2B | 18.4 GiB | 24 | 8,000 | 15 s |
+| Gemma 4 E4B | 26.4 GiB | 32 | 5,500 | 15 s |
+| Gemma 4 12B | 37.9 GiB | 48 | 2,900 | 23 s |
+| Gemma 4 26B-A4B | 55.4 GiB | 68 | 4,600 | 21 s |
+| Gemma 4 31B | 73.5 GiB | not trainable in v0 | 1,350 | 145 s |
+
+The Qwen3.5+ and Gemma 4 rows (p4): peak from in-process probes at batch 128; tokens/s and
+load to first step from runs through the stack (grad-server, Postgres, S3, one worker; batch 32,
+warm page cache). Qwen3.5+ trains on padded rows with fla-core's Gated DeltaNet kernels; without
+them (transformers' PyTorch fallback) 4B ran at 3,459 tokens/s and 9B at 2,999. Triton compiles
+those kernels at a node's first Qwen3.5 run (measured in the GPU image: 187 s to the first step
+cold, 43 s with the cache, which sits in the model cache volume via `TRITON_CACHE_DIR`).
+
+Qwen3-32B and Gemma 4 31B leave under 7 GB of an 80 GB GPU free, and Qwen3.6-35B-A3B's
+weights alone take 67 GiB, so they are eval and judge models only. A held-out eval costs about 20 s at 8B (285 records), against
 under 2 s of training pause for a checkpoint, which is why evals default to every 25% of the
 run while checkpoints are taken every 10% of steps or 5 minutes. Writing a checkpoint
 (snapshot files, bundle, upload) runs beside training; a periodic one that falls due while the

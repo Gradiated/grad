@@ -1,0 +1,7 @@
+# The GPU image's direct dependencies: requirements.txt plus CUDA-only kernels.
+# fla-core: flash-linear-attention's Triton kernels for Qwen3.5+'s Gated DeltaNet layers, which
+# transformers uses when installed (measured on an H100: Qwen3.5-4B SFT 3,459 -> 7,039 tokens/s,
+# 9B 2,999 -> 3,784). Triton compiles them at the first step, so the image carries gcc and the
+# Python headers. Not in the CPU lock: its kernels don't run on CPU.
+-r requirements.txt
+fla-core==0.6.0
