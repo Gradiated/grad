@@ -14,6 +14,9 @@ import { invalid } from "./errors.js";
  */
 const TRAINING_GPU_MEMORY_GB = 80;
 
+/** What an "80 GB" H100 reports to a claim (79.6 GB): a run asking for more is never claimed. */
+const USABLE_GPU_MEMORY_GB = 79;
+
 interface GpuProfile {
   /** bf16 weight bytes in GB (what a frozen teacher adds to the GPU). */
   weights_gb: number;
@@ -193,7 +196,7 @@ export const assertFitsOneGpu = (
   teacher: TrainableModel | null,
   required: number | null,
 ): void => {
-  if (required === null || required <= TRAINING_GPU_MEMORY_GB) return;
+  if (required === null || required <= USABLE_GPU_MEMORY_GB) return;
 
   const withTeacher =
     teacher && teacher.id !== model.id
