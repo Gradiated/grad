@@ -770,13 +770,14 @@ class TrainerWorker:
         self, poll_s: float = 5.0, notice: Callable[[], float | None] | None = None
     ) -> None:
         """GRAD_TERMINATION_NOTICE=aws: poll EC2 metadata for a termination notice
-        (about two minutes ahead) and treat it like SIGTERM with that much grace."""
+        (about two minutes ahead) and treat it like SIGTERM with that much grace (less 5 s),
+        longer or shorter than GRAD_RECLAIM_GRACE_SECONDS: the instance goes then."""
         check = notice or aws_termination_notice
         while not self._shutdown.wait(poll_s):
             seconds = check()
             if seconds is not None:
                 _log(f"termination notice: the instance goes away in {seconds:.0f}s", "warn", seconds=round(seconds))
-                self.request_shutdown(grace_s=max(self.reclaim_grace_s, seconds - 5.0))
+                self.request_shutdown(grace_s=max(1.0, seconds - 5.0))
                 return
 
     def _gpu_info(self) -> dict[str, Any] | None:

@@ -91,6 +91,12 @@ spec:
             {{- with $.Values.models.mirror }}
             - {name: GRAD_MODELS_MIRROR, value: {{ . | quote }}}
             {{- end }}
+            {{- if not (hasKey ($w.env | default dict) "GRAD_RECLAIM_GRACE_SECONDS") }}
+            # A drain or an upgrade's emergency checkpoint may use the pod's grace, less 30 s to
+            # hand the attempt back and exit. On spot capacity the node goes before that: set
+            # env.GRAD_RECLAIM_GRACE_SECONDS (25 fits a 2-minute notice).
+            - {name: GRAD_RECLAIM_GRACE_SECONDS, value: {{ max 25 (sub (int $w.terminationGracePeriodSeconds) 30) | quote }}}
+            {{- end }}
             {{- if $k8s }}
             # The projected service-account token, re-read on every request (the kubelet rotates it).
             - {name: GRAD_WORKER_TOKEN_FILE, value: /var/run/secrets/grad/worker/token}

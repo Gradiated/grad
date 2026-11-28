@@ -754,7 +754,8 @@
         },
         "terminationGracePeriodSeconds": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "The pod's SIGTERM grace. Trainer workers get GRAD_RECLAIM_GRACE_SECONDS = this minus 30 (at least 25) to save an emergency checkpoint on a drain or upgrade; on spot capacity, whose node goes after its notice whatever the grace, set env.GRAD_RECLAIM_GRACE_SECONDS (25 fits a 2-minute notice)."
         },
         "env": {
           "type": "object"

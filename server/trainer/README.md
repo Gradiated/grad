@@ -72,13 +72,17 @@ Also: `GRAD_WORKER_ID` (a name prefix, default host-pid; every process appends a
 `GRAD_POLL_INTERVAL_S` (1.0), `GRAD_WORKDIR` (a temp dir; each job gets a locked directory in it,
 and a restarted worker deletes the ones a killed worker left, so a crash loop can't fill the disk).
 `GRAD_WORKER_GPU` (default: detected; `"none"` or `{"name": ..., "memory_gb": ...}` to declare it),
-`GRAD_RECLAIM_GRACE_SECONDS` (25: how long a reclaimed worker may spend saving a checkpoint),
+`GRAD_RECLAIM_GRACE_SECONDS` (25: how long a reclaimed worker may spend saving a checkpoint; the Helm chart sets the pod's grace less 30 s),
 `GRAD_TERMINATION_NOTICE` (`aws` polls the spot interruption notice) and `GRAD_WORKER_METRICS_HOST` (`0.0.0.0`).
 
 A training step that hasn't finished in 10 times the run's step time (at least 30 min) is hung (a
 wedged GPU, a stuck read): the worker hands the attempt back with a warning event and exits with
 code 70, so the container restarts and the run resumes from its last checkpoint elsewhere. Model
 loading, preparation and evals are not timed.
+A finished attempt retries its last requests (the artifact's upload ticket and PUT, `/complete`)
+through a grad-server outage for up to 30 min, then hands the attempt back as a worker error, so a
+server that keeps refusing one result can't hold the GPU; a SIGTERM meanwhile hands it back as a
+preemption. Waiting on another worker's sync of a model into a shared cache gives up after an hour.
 
 `GRAD_WORKER_METRICS_PORT` serves Prometheus metrics (`grad_trainer_*`: phase, step time,
 tokens/s, GPU utilisation and memory, checkpoint and upload times) on that port. Every

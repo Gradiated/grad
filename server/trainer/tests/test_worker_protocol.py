@@ -430,6 +430,11 @@ class WorkerProtocolTests(unittest.TestCase):
             notices = iter([None, 90.0])
             worker._watch_aws_notice(poll_s=0.001, notice=lambda: next(notices))
         shutdown.assert_called_once_with(grace_s=85.0)
+        # A longer configured grace (the chart's drain window) never outlasts the instance.
+        long_grace = self.worker(srv, termination_notice="aws", reclaim_grace_s=270.0)
+        with mock.patch.object(long_grace, "request_shutdown") as shutdown:
+            long_grace._watch_aws_notice(poll_s=0.001, notice=lambda: 90.0)
+        shutdown.assert_called_once_with(grace_s=85.0)
         with self.assertRaises(ValueError):
             self.worker(srv, termination_notice="gcp")
 

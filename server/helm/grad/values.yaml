@@ -272,7 +272,10 @@ workers:
       tag: "0.2.0-alpha.7-gpu"
     gpuCount: 1 # one per pod: a worker trains one run; add GPUs with replicaCount (or KEDA)
     # On SIGTERM a worker releases its attempt, which is billed, requeued and
-    # resumed from the latest checkpoint.
+    # resumed from the latest checkpoint. It may first spend up to this minus 30 s
+    # (GRAD_RECLAIM_GRACE_SECONDS) saving a checkpoint of the current step. On spot
+    # nodes, which go two minutes after their notice whatever this says, set
+    # env: {GRAD_RECLAIM_GRACE_SECONDS: "25"}.
     terminationGracePeriodSeconds: 300
     env: {}
     nodeSelector: {}
