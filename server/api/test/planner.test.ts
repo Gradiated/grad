@@ -588,6 +588,37 @@ describe("planRun", () => {
     ).toBeNull();
   });
 
+  it("plans SFT and DPO on the Qwen3.5+ and Gemma 4 bases with their own templates", () => {
+    const bases = catalog
+      .list()
+      .filter((m) => /^(qwen\/qwen3\.[0-9]|google\/gemma-4)/.test(m.id));
+    expect(bases.map((m) => m.id)).toHaveLength(11);
+    for (const model of bases) {
+      if (model.recipes.length === 0) {
+        // Too big to train on one 80 GB GPU: eval-only, like qwen3-32b.
+        expect(model.min_gpu_memory_gb).toBeGreaterThan(80);
+        expectCode(
+          () => plan({ kind: "sft", model: model.id }, records),
+          "recipe_not_supported_for_model",
+        );
+        continue;
+      }
+      expect(model.recipes).toEqual(["dpo", "sft"]);
+      expect(model.adapters).toEqual(["lora"]);
+      expect(model.min_gpu_memory_gb).toBeLessThanOrEqual(80);
+      const p = plan({ kind: "sft", model: model.id }, records);
+      expect(p.resolved_config.template_revision).toBe(model.template_revision);
+      expect(p.resolved_config.lr_source).toMatch(/calibrated/);
+      expectCode(
+        () => plan({ kind: "router", model: model.id }, records),
+        "recipe_not_supported_for_model",
+      );
+    }
+    expect(
+      bases.filter((m) => m.recipes.length === 0).map((m) => m.id),
+    ).toEqual(["qwen/qwen3.6-35b-a3b", "google/gemma-4-31b-it"]);
+  });
+
   it("rejects Wave 2 recipes", () => {
     expectCode(() => plan({ kind: "grpo" }, records), "recipe_deferred");
   });

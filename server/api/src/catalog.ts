@@ -85,6 +85,36 @@ const qwen = (
   min_gpu_memory_gb: minGpuMemoryGb,
 });
 
+/**
+ * Qwen3.5+ and Gemma 4 bases: multimodal checkpoints the trainer trains as language models
+ * (LoRA on the text decoder), SFT and DPO only. Eval-only entries (`lrs` empty) don't fit
+ * training on one 80 GB GPU. min_gpu_memory_gb: measured peak reserved + max(4 GB, 20%), rounded
+ * up to 4. LRs: the Qwen3 curve by size (LoRA r32, alpha 32), checked by a short sweep. Prices
+ * (placeholders) follow the Qwen3 per-size curve: total parameters, E2B/E4B by their effective size.
+ */
+const base = (
+  id: string,
+  hfRepo: string,
+  template: string,
+  maxContextTokens: number,
+  price: number,
+  minGpuMemoryGb: number,
+  lrs: Partial<Record<RecipeKind, number>>,
+  charsPerToken: number,
+): CatalogEntry => ({
+  id,
+  hf_repo: hfRepo,
+  family: "llm",
+  adapters: ["lora"],
+  default_for: [],
+  price_per_million_tokens_usd: price,
+  max_context_tokens: maxContextTokens,
+  template_revision: template,
+  calibrated_lrs: lrs,
+  min_gpu_memory_gb: minGpuMemoryGb,
+  chars_per_token: charsPerToken,
+});
+
 const BUILTIN_MODELS: readonly CatalogEntry[] = [
   // min_gpu_memory_gb: peak reserved memory at the defaults (SFT, the most demanding
   // recipe), measured on an H100 80 GB, plus headroom; see server/trainer/README.md.
@@ -108,6 +138,20 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
   ),
   qwen("qwen/qwen3-14b", "Qwen/Qwen3-14B", 0.7, 56, ["lora", "prefix_kv"], []),
   qwen("qwen/qwen3-32b", "Qwen/Qwen3-32B", 1.2, 96, ["lora", "prefix_kv"], []),
+  // prettier-ignore
+  ...[
+    base("qwen/qwen3.5-0.8b", "Qwen/Qwen3.5-0.8B", "qwen3.5@1", 262_144, 0.15, 12, { sft: 8e-4, dpo: 3e-5 }, 4.5),
+    base("qwen/qwen3.5-2b", "Qwen/Qwen3.5-2B", "qwen3.5@1", 262_144, 0.22, 16, { sft: 7e-4, dpo: 3e-5 }, 4.5),
+    base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.3, 28, { sft: 6e-4, dpo: 2.5e-5 }, 4.5),
+    base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 0.45, 40, { sft: 5e-4, dpo: 2e-5 }, 4.5),
+    base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 1.0, 76, { sft: 3e-4, dpo: 1e-5 }, 4.5),
+    base("qwen/qwen3.6-35b-a3b", "Qwen/Qwen3.6-35B-A3B", "qwen3.6@1", 262_144, 1.2, 96, {}, 4.5),
+    base("google/gemma-4-e2b-it", "google/gemma-4-E2B-it", "gemma4-e@1", 131_072, 0.22, 24, { sft: 7e-4, dpo: 3e-5 }, 4.5),
+    base("google/gemma-4-e4b-it", "google/gemma-4-E4B-it", "gemma4-e@1", 131_072, 0.3, 32, { sft: 6e-4, dpo: 2.5e-5 }, 4.5),
+    base("google/gemma-4-12b-it", "google/gemma-4-12B-it", "gemma4@1", 262_144, 0.6, 48, { sft: 4e-4, dpo: 1.5e-5 }, 4.5),
+    base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 0.9, 68, { sft: 3e-4, dpo: 1e-5 }, 4.5),
+    base("google/gemma-4-31b-it", "google/gemma-4-31B-it", "gemma4@1", 262_144, 1.2, 96, {}, 4.5),
+  ],
   {
     id: "gradiated/linden-1",
     hf_repo: null,

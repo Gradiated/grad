@@ -72,6 +72,74 @@ const PROFILES: Record<string, GpuProfile> = {
     load_s: 250,
     checkpoint_s: 3,
   },
+  // p4 (H100 80 GB, in-process probes at the defaults; load_s through the stack). Qwen3.5+
+  // trains on padded rows (linear attention can't be packed), Gemma 4 packed (varlen).
+  "qwen/qwen3.5-0.8b": {
+    weights_gb: 1.7,
+    train_tokens_per_s: 8_800,
+    load_s: 45,
+    checkpoint_s: 1,
+  },
+  "qwen/qwen3.5-2b": {
+    weights_gb: 4.5,
+    train_tokens_per_s: 7_600,
+    load_s: 45,
+    checkpoint_s: 1,
+  },
+  "qwen/qwen3.5-4b": {
+    weights_gb: 9.3,
+    train_tokens_per_s: 3_500,
+    load_s: 70,
+    checkpoint_s: 1,
+  },
+  "qwen/qwen3.5-9b": {
+    weights_gb: 19.3,
+    train_tokens_per_s: 3_000,
+    load_s: 85,
+    checkpoint_s: 1,
+  },
+  "qwen/qwen3.8-27b": {
+    weights_gb: 55.6,
+    train_tokens_per_s: 1_000,
+    load_s: 200,
+    checkpoint_s: 3,
+  },
+  "qwen/qwen3.6-35b-a3b": {
+    weights_gb: 71.9,
+    train_tokens_per_s: 1_000,
+    load_s: 250,
+    checkpoint_s: 3,
+  },
+  "google/gemma-4-e2b-it": {
+    weights_gb: 10.2,
+    train_tokens_per_s: 8_000,
+    load_s: 45,
+    checkpoint_s: 1,
+  },
+  "google/gemma-4-e4b-it": {
+    weights_gb: 16.0,
+    train_tokens_per_s: 5_500,
+    load_s: 60,
+    checkpoint_s: 1,
+  },
+  "google/gemma-4-12b-it": {
+    weights_gb: 23.9,
+    train_tokens_per_s: 2_900,
+    load_s: 95,
+    checkpoint_s: 2,
+  },
+  "google/gemma-4-26b-a4b-it": {
+    weights_gb: 51.6,
+    train_tokens_per_s: 4_700,
+    load_s: 90,
+    checkpoint_s: 2,
+  },
+  "google/gemma-4-31b-it": {
+    weights_gb: 62.5,
+    train_tokens_per_s: 1_350,
+    load_s: 200,
+    checkpoint_s: 3,
+  },
   // The CPU dev models (`grad local up --dev-models`): measured, a run trains in
   // 3-6 s and finishes about 10 s after it is claimed on a laptop-class CPU.
   "test/tiny-qwen3": DEV_PROFILE,

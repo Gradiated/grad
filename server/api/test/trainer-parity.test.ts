@@ -107,7 +107,10 @@ describe("trainer parity", () => {
         name: string;
         messages: ChatMessage[];
         tools: Array<Record<string, unknown>> | null;
-        options: Omit<RenderOptions, "templateRevision">;
+        options: Omit<RenderOptions, "templateRevision"> & {
+          template_revision?: string;
+          add_generation_prompt?: boolean;
+        };
         text?: string;
         trained_text?: string;
         error?: true;
@@ -120,12 +123,31 @@ describe("trainer parity", () => {
       }>;
     }>("render_parity.json");
 
-    it.each(render)("$name", (c) => {
+    // Generation prompts are the trainer's alone (router/distill prompts); plans add a fixed header.
+    const cases = render.filter((c) => !c.options.add_generation_prompt);
+    it("covers every template revision", () => {
+      const revisions = new Set(
+        cases.map((c) => c.options.template_revision ?? "qwen3@3"),
+      );
+      expect([...revisions].sort()).toEqual([
+        "gemma4-e@1",
+        "gemma4@1",
+        "qwen3.5@1",
+        "qwen3.6@1",
+        "qwen3.8@1",
+        "qwen3@3",
+      ]);
+    });
+
+    it.each(cases)("$name", (c) => {
       const run = () =>
         renderMessages(
           "r",
           c.messages,
-          { ...c.options, templateRevision: "qwen3@3" },
+          {
+            ...c.options,
+            templateRevision: c.options.template_revision ?? "qwen3@3",
+          },
           c.tools ?? undefined,
         );
       if (c.error) {

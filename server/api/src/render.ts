@@ -67,8 +67,14 @@ const stripNewlines = (text: string, end: "start" | "end" | "both"): string => {
 /** (reasoning, answer): `reasoning_content`, else what comes before a `</think>`. */
 const splitReasoning = (message: ChatMessage): [string, string] => {
   const content = messageText(message);
-  const reasoning = (message as { reasoning_content?: unknown })
-    .reasoning_content;
+  const fields = message as {
+    reasoning_content?: unknown;
+    reasoning?: unknown;
+  };
+  const reasoning =
+    typeof fields.reasoning_content === "string"
+      ? fields.reasoning_content
+      : fields.reasoning;
   if (typeof reasoning === "string") return [reasoning, content];
   if (!content.includes("</think>")) return ["", content];
 
@@ -119,10 +125,497 @@ const lastQueryIndex = (messages: readonly ChatMessage[]): number => {
   return messages.length - 1;
 };
 
+/** Qwen3.5 / 3.6 / 3.8 and Gemma 4 (large, E-series) template revisions. */
+const QWEN35_REVISIONS: Record<string, number> = {
+  "qwen3.5@1": 35,
+  "qwen3.6@1": 36,
+  "qwen3.8@1": 38,
+};
+const GEMMA4_REVISIONS: Record<string, boolean> = {
+  "gemma4@1": false,
+  "gemma4-e@1": true,
+};
+
+type Emit = (text: string, trained?: boolean) => void;
+
+interface Turn {
+  trained: boolean;
+  reasoning: string;
+  content: string;
+}
+
+/** Python's `str.strip()` (Jinja's `trim`): its whitespace set, not JavaScript's. */
+const pyStrip = (text: string): string =>
+  text.replace(
+    /^[\t\n\v\f\r\x1c-\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r\x1c-\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g,
+    "",
+  );
+
+/** Jinja's `|string` of a JSON value: Python's `str` (True, None). */
+const pyString = (value: unknown): string =>
+  typeof value === "string"
+    ? value
+    : value === true
+      ? "True"
+      : value === false
+        ? "False"
+        : value === null || value === undefined
+          ? "None"
+          : String(value);
+
+/** Every assistant message's reasoning, content and whether it trains (templates.py `_assistant_turns`). */
+const assistantTurns = (
+  recordId: string,
+  messages: readonly ChatMessage[],
+  options: RenderOptions,
+): Map<number, Turn> => {
+  let last = -1;
+  messages.forEach((m, i) => {
+    if (m.role === "assistant") last = i;
+  });
+  const turns = new Map<number, Turn>();
+  messages.forEach((message, i) => {
+    if (message.role !== "assistant") {
+      if (message.train === true) {
+        throw invalid(
+          "render_conflict",
+          `Record '${recordId}': only assistant turns can be trained (message ${i} is '${message.role}').`,
+        );
+      }
+      return;
+    }
+    const trained =
+      message.train ?? (options.train_on === "all_assistant" || i === last);
+    const [rawReasoning, content] = splitReasoning(message);
+    const reasoning = pyStrip(rawReasoning);
+    if (trained && options.thinking === "off" && reasoning) {
+      throw invalid(
+        "render_conflict",
+        `Record '${recordId}' message ${i} contains reasoning but thinking='off'.`,
+      );
+    }
+    if (trained && options.thinking === "on" && !reasoning) {
+      throw invalid(
+        "render_conflict",
+        `Record '${recordId}' message ${i} has no <think> reasoning but thinking='on'.`,
+      );
+    }
+    turns.set(i, { trained, reasoning, content: pyStrip(content) });
+  });
+
+  return turns;
+};
+
+/** The served request's `enable_thinking`: on when the trained answer reasons (auto) or thinking is on. */
+const enableThinking = (
+  turns: Map<number, Turn>,
+  options: RenderOptions,
+): boolean =>
+  options.thinking === "auto"
+    ? [...turns.values()].some((t) => t.trained && t.reasoning)
+    : options.thinking === "on";
+
+const toolCallParts = (
+  recordId: string,
+  call: Record<string, unknown>,
+): [string, unknown] => {
+  if (typeof call !== "object" || call === null || Array.isArray(call)) {
+    throw invalid(
+      "render_conflict",
+      `Record '${recordId}': tool_calls entries must be objects.`,
+    );
+  }
+  const fn = (call.function ?? call) as Record<string, unknown>;
+  let args = fn.arguments;
+  if (typeof args === "string" && args.trim()) {
+    try {
+      args = JSON.parse(args);
+    } catch {
+      throw invalid(
+        "render_conflict",
+        `Record '${recordId}': tool call arguments are not JSON.`,
+      );
+    }
+  }
+
+  return [String(fn.name ?? ""), args];
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const QWEN35_TOOLS =
+  "# Tools\n\nYou have access to the following functions:\n\n<tools>{tools}\n</tools>\n\nIf you choose to call a " +
+  "function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n" +
+  "<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for " +
+  "the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\n" +
+  "Reminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be " +
+  "nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide " +
+  "optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If " +
+  "there is no function call available, answer the question like normal with your current knowledge and do not " +
+  "tell the user about function calls\n</IMPORTANT>";
+const QWEN38_REASONING =
+  "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider " +
+  "plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+
+const isToolResponse = (text: string): boolean =>
+  text.startsWith("<tool_response>") && text.endsWith("</tool_response>");
+
+/** templates.py `_render_qwen35`: Qwen3.5 / 3.6 / 3.8's chat_template.jinja. */
+const renderQwen35 = (
+  recordId: string,
+  messages: readonly ChatMessage[],
+  options: RenderOptions,
+  version: number,
+  emit: Emit,
+  tools?: ReadonlyArray<Record<string, unknown>>,
+): void => {
+  const turns = assistantTurns(recordId, messages, options);
+  const text = messages.map((m) => pyStrip(messageText(m)));
+  const instructions =
+    version >= 38 && enableThinking(turns, options) ? QWEN38_REASONING : "";
+  const firstIsSystem = messages[0]?.role === "system";
+  const system = firstIsSystem ? (text[0] as string) : "";
+  if (tools && tools.length > 0) {
+    const listed = tools.map((tool) => `\n${toJson(tool)}`).join("");
+    emit(
+      `<|im_start|>system\n${instructions ? `${instructions}\n\n` : ""}${QWEN35_TOOLS.replace("{tools}", listed)}${system ? `\n\n${system}` : ""}<|im_end|>\n`,
+    );
+  } else if (version < 38 && firstIsSystem) {
+    emit(`<|im_start|>system\n${system}<|im_end|>\n`);
+  } else if (system || instructions) {
+    emit(
+      `<|im_start|>system\n${[instructions, system].filter(Boolean).join("\n\n")}<|im_end|>\n`,
+    );
+  }
+
+  let lastQuery = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "user" && !isToolResponse(text[i] as string)) {
+      lastQuery = i;
+      break;
+    }
+  }
+  if (lastQuery < 0) {
+    throw invalid(
+      "render_conflict",
+      `Record '${recordId}' has no user message.`,
+    );
+  }
+  const n = messages.length;
+  messages.forEach((message, i) => {
+    const { role } = message;
+    if (role === "system") {
+      if (i !== 0) {
+        throw invalid(
+          "render_conflict",
+          `Record '${recordId}': a system message must come first (message ${i}).`,
+        );
+      }
+    } else if (role === "user") {
+      emit(`<|im_start|>user\n${text[i] as string}<|im_end|>\n`);
+    } else if (role === "tool") {
+      if (i > 0 && messages[i - 1]?.role !== "tool") emit("<|im_start|>user");
+      emit(`\n<tool_response>\n${text[i] as string}\n</tool_response>`);
+      if (i === n - 1 || messages[i + 1]?.role !== "tool") emit("<|im_end|>\n");
+    } else {
+      const turn = turns.get(i) as Turn;
+      emit("<|im_start|>assistant\n");
+      if (i > lastQuery || options.preserve_thinking || version >= 38) {
+        emit(
+          `<think>\n${turn.reasoning}\n</think>\n\n`,
+          turn.trained && turn.reasoning.length > 0,
+        );
+      }
+      const calls = (message.tool_calls ?? []).map((call, k) => {
+        const [name, args] = toolCallParts(recordId, call);
+        const head = k === 0 ? (turn.content ? "\n\n" : "") : "\n";
+        const params = isRecord(args)
+          ? Object.entries(args)
+              .map(([key, value]) => {
+                const shown =
+                  typeof value === "string"
+                    ? value
+                    : version >= 36 ||
+                        (typeof value === "object" && value !== null)
+                      ? toJson(value)
+                      : pyString(value);
+
+                return `<parameter=${key}>\n${shown}\n</parameter>\n`;
+              })
+              .join("")
+          : "";
+
+        return `${head}<tool_call>\n<function=${name}>\n${params}</function>\n</tool_call>`;
+      });
+      emit(`${turn.content}${calls.join("")}<|im_end|>`, turn.trained);
+      emit("\n");
+    }
+  });
+};
+
+/** Jinja's `dictsort`: by key, case-insensitively. */
+const dictsort = (value: Record<string, unknown>): Array<[string, unknown]> =>
+  Object.entries(value).sort(([a], [b]) => {
+    const x = a.toLowerCase();
+    const y = b.toLowerCase();
+
+    return x < y ? -1 : x > y ? 1 : 0;
+  });
+
+const Q = '<|"|>';
+
+/** Gemma 4's `format_argument` macro. */
+const gemmaArg = (value: unknown, escapeKeys = true): string => {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "string") return `${Q}${value}${Q}`;
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (Array.isArray(value))
+    return `[${value.map((v) => gemmaArg(v, escapeKeys)).join(",")}]`;
+  if (isRecord(value)) {
+    return `{${dictsort(value)
+      .map(
+        ([k, v]) =>
+          `${escapeKeys ? `${Q}${k}${Q}` : k}:${gemmaArg(v, escapeKeys)}`,
+      )
+      .join(",")}}`;
+  }
+
+  return String(value);
+};
+
+const quotedList = (items: unknown): string =>
+  `[${(Array.isArray(items) ? items : []).map((r) => `${Q}${String(r)}${Q}`).join(",")}]`;
+
+const GEMMA_STANDARD_KEYS = new Set([
+  "description",
+  "type",
+  "properties",
+  "required",
+  "nullable",
+]);
+
+/** Gemma 4's `format_parameters` macro. */
+const gemmaParameters = (
+  properties: Record<string, unknown>,
+  filterKeys = false,
+): string =>
+  dictsort(properties)
+    .filter(([key]) => !(filterKeys && GEMMA_STANDARD_KEYS.has(key)))
+    .map(([key, raw]) => {
+      const value = isRecord(raw) ? raw : {};
+      const kind = String(value.type ?? "").toUpperCase();
+      const fields: string[] = [];
+      if (value.description)
+        fields.push(`description:${Q}${String(value.description)}${Q}`);
+      if (kind === "STRING" && value.enum) {
+        fields.push(`enum:${gemmaArg(value.enum)}`);
+      } else if (
+        kind === "ARRAY" &&
+        isRecord(value.items) &&
+        Object.keys(value.items).length > 0
+      ) {
+        const parts = dictsort(value.items)
+          .filter(([, v]) => v !== null && v !== undefined)
+          .map(([itemKey, itemValue]) => {
+            if (itemKey === "properties")
+              return `properties:{${isRecord(itemValue) ? gemmaParameters(itemValue) : ""}}`;
+            if (itemKey === "required")
+              return `required:${quotedList(itemValue)}`;
+            if (itemKey === "type") {
+              return `type:${gemmaArg(
+                typeof itemValue === "string"
+                  ? itemValue.toUpperCase()
+                  : (itemValue as unknown[]).map((t) =>
+                      String(t).toUpperCase(),
+                    ),
+              )}`;
+            }
+
+            return `${itemKey}:${gemmaArg(itemValue)}`;
+          });
+        fields.push(`items:{${parts.join(",")}}`);
+      }
+      if (value.nullable) fields.push("nullable:true");
+      if (kind === "OBJECT") {
+        fields.push(
+          `properties:{${isRecord(value.properties) ? gemmaParameters(value.properties) : gemmaParameters(value, true)}}`,
+        );
+        if (Array.isArray(value.required) && value.required.length > 0)
+          fields.push(`required:${quotedList(value.required)}`);
+      }
+      fields.push(`type:${Q}${kind}${Q}`);
+
+      return `${key}:{${fields.join(",")}}`;
+    })
+    .join(",");
+
+/** Gemma 4's `format_function_declaration` macro. */
+const gemmaTool = (tool: Record<string, unknown>): string => {
+  const fn = isRecord(tool.function) ? tool.function : {};
+  let out = `declaration:${String(fn.name ?? "")}{description:${Q}${String(fn.description ?? "")}${Q}`;
+  const params = fn.parameters;
+  if (isRecord(params) && Object.keys(params).length > 0) {
+    out += ",parameters:{";
+    if (
+      isRecord(params.properties) &&
+      Object.keys(params.properties).length > 0
+    )
+      out += `properties:{${gemmaParameters(params.properties)}},`;
+    if (Array.isArray(params.required) && params.required.length > 0)
+      out += `required:${quotedList(params.required)},`;
+    if (params.type)
+      out += `type:${Q}${String(params.type).toUpperCase()}${Q}}`;
+  }
+  if ("response" in fn) {
+    const response = isRecord(fn.response) ? fn.response : {};
+    out += ",response:{";
+    if (response.description)
+      out += `description:${Q}${String(response.description)}${Q},`;
+    if (String(response.type ?? "").toUpperCase() === "OBJECT")
+      out += `type:${Q}${String(response.type).toUpperCase()}${Q}}`;
+  }
+
+  return pyStrip(`${out}}`);
+};
+
+const gemmaStripThinking = (text: string): string =>
+  pyStrip(
+    text
+      .split("<channel|>")
+      .map((p) =>
+        p.includes("<|channel>") ? (p.split("<|channel>")[0] as string) : p,
+      )
+      .join(""),
+  );
+
+/** templates.py `_render_gemma4`: Gemma 4's chat_template.jinja. */
+const renderGemma4 = (
+  recordId: string,
+  messages: readonly ChatMessage[],
+  options: RenderOptions,
+  small: boolean,
+  emit: Emit,
+  tools?: ReadonlyArray<Record<string, unknown>>,
+): void => {
+  const turns = assistantTurns(recordId, messages, options);
+  const thinkingOn = enableThinking(turns, options);
+  emit("<bos>");
+  const firstIsSystem = messages[0]?.role === "system";
+  if (thinkingOn || (tools && tools.length > 0) || firstIsSystem) {
+    emit(
+      `<|turn>system\n${thinkingOn ? "<|think|>\n" : ""}${firstIsSystem ? pyStrip(messageText(messages[0] as ChatMessage)) : ""}${(tools ?? []).map((t) => `<|tool>${gemmaTool(t)}<tool|>`).join("")}<turn|>\n`,
+    );
+  }
+  const loop = messages
+    .map((message, index) => ({ message, index }))
+    .slice(firstIsSystem ? 1 : 0);
+  let lastUser = -1;
+  loop.forEach(({ message }, k) => {
+    if (message.role === "user") lastUser = k;
+  });
+  let finalTrained = -1;
+  turns.forEach((t, i) => {
+    if (t.trained) finalTrained = Math.max(finalTrained, i);
+  });
+  let prevRole: string | null = null;
+  loop.forEach(({ message, index }, k) => {
+    const { role } = message;
+    if (role === "tool") return;
+    if (role === "system") {
+      throw invalid(
+        "render_conflict",
+        `Record '${recordId}': a system message must come first (message ${index}).`,
+      );
+    }
+    let prevType: string | null = null;
+    const turn = turns.get(index);
+    const trained = turn?.trained ?? false;
+    if (!(role === "assistant" && prevRole === "assistant")) {
+      emit(`<|turn>${role === "assistant" ? "model" : role}\n`);
+    }
+    const calls = role === "assistant" ? (message.tool_calls ?? []) : [];
+    if (turn) {
+      if (
+        turn.reasoning &&
+        (k > lastUser || (options.preserve_thinking && calls.length > 0))
+      ) {
+        emit(`<|channel>thought\n${turn.reasoning}\n<channel|>`, trained);
+      } else if (
+        index === finalTrained &&
+        !turn.reasoning &&
+        !small &&
+        prevRole !== "assistant"
+      ) {
+        emit("<|channel>thought\n<channel|>");
+      }
+    }
+    const names: Array<[unknown, string]> = [];
+    if (calls.length > 0) {
+      const out = calls.map((call) => {
+        const [name, args] = toolCallParts(recordId, call);
+        names.push([call.id, name]);
+        if (args !== null && args !== undefined && !isRecord(args)) {
+          throw invalid(
+            "render_conflict",
+            `Record '${recordId}': tool call arguments must be a JSON object.`,
+          );
+        }
+        const body = dictsort(isRecord(args) ? args : {})
+          .map(([key, v]) => `${key}:${gemmaArg(v, false)}`)
+          .join(",");
+
+        return `<|tool_call>call:${name}{${body}}<tool_call|>`;
+      });
+      emit(out.join(""), trained);
+      prevType = "tool_call";
+    }
+    let answered = false;
+    if (calls.length > 0) {
+      for (let j = index + 1; j < messages.length; j += 1) {
+        const follow = messages[j] as ChatMessage;
+        if (follow.role !== "tool") break;
+        let name = follow.name || "unknown";
+        for (const [id, callName] of names) {
+          if (id === follow.tool_call_id) name = callName;
+        }
+        emit("<|tool_response>", trained);
+        emit(
+          `response:${name}{value:${gemmaArg(messageText(follow), false)}}<tool_response|>`,
+        );
+        answered = true;
+        prevType = "tool_response";
+      }
+    }
+    const content = turn
+      ? gemmaStripThinking(turn.content)
+      : pyStrip(messageText(message));
+    const nextRole =
+      loop.slice(k + 1).find(({ message: m }) => m.role !== "tool")?.message
+        .role ?? null;
+    const continues =
+      role === "assistant" &&
+      nextRole === "assistant" &&
+      (calls.length === 0 || answered);
+    emit(content, trained);
+    if (prevType === "tool_call" && !answered) {
+      emit("<|tool_response>", trained);
+    } else if (!continues && !(answered && !content && nextRole === null)) {
+      emit("<turn|>", trained);
+      emit("\n");
+    }
+    prevRole = role;
+  });
+};
+
+/** Special tokens count one each; the rest of a piece is estimated by characters. */
+const SPECIAL_TOKEN =
+  /<\|[a-z_"]*\|?>|<[a-z_]+\|>|<bos>|<\/?think>|<\/?tool_call>|<\/?tool_response>/g;
+
 /**
- * The trainer's chat rendering (templates.py `render_chat`, the Qwen3
- * template): the same text and the same trained spans, so the preview shows
- * what trains. Thinking follows it too: reasoning is `reasoning_content` or
+ * The trainer's chat rendering (templates.py `render_chat`: the Qwen3
+ * template, or Qwen3.5/3.6/3.8 and Gemma 4 by `templateRevision`): the same
+ * text and the same trained spans, so the preview shows what trains. Thinking follows it too: reasoning is `reasoning_content` or
  * what comes before a `</think>`; the turns after the last user query keep it
  * (the final answer gets an empty think block without), earlier turns lose
  * it unless `preserve_thinking`. Token counts are estimates (framing exact,
@@ -157,6 +650,29 @@ export const renderMessages = (
     estimateTextTokens(text, options.charsPerToken);
   const conflict = (detail: string) =>
     invalid("render_conflict", `Record '${recordId}' ${detail}`);
+
+  const version = QWEN35_REVISIONS[options.templateRevision];
+  const small = GEMMA4_REVISIONS[options.templateRevision];
+  if (version !== undefined || small !== undefined) {
+    const estimated: Emit = (text, trained = false) => {
+      const specials = text.match(SPECIAL_TOKEN)?.length ?? 0;
+      emit(text, specials + estimate(text.replace(SPECIAL_TOKEN, "")), trained);
+    };
+    if (version !== undefined) {
+      renderQwen35(recordId, messages, options, version, estimated, tools);
+    } else {
+      renderGemma4(
+        recordId,
+        messages,
+        options,
+        small as boolean,
+        estimated,
+        tools,
+      );
+    }
+
+    return summarize(recordId, options.templateRevision, spans);
+  }
 
   const first = messages[0];
   if (tools && tools.length > 0) {
@@ -242,6 +758,16 @@ export const renderMessages = (
     }
   });
 
+  return summarize(recordId, options.templateRevision, spans);
+};
+
+type Span = { text: string; trained: boolean; tokens: number };
+
+const summarize = (
+  recordId: string,
+  templateRevision: string,
+  spans: Span[],
+) => {
   const totalTokens = spans.reduce((sum, s) => sum + s.tokens, 0);
   const trainedTokens = spans.reduce(
     (sum, s) => sum + (s.trained ? s.tokens : 0),
@@ -250,7 +776,7 @@ export const renderMessages = (
 
   return {
     record_id: recordId,
-    template_revision: options.templateRevision,
+    template_revision: templateRevision,
     total_tokens: totalTokens,
     trained_tokens: trainedTokens,
     trained_fraction: totalTokens > 0 ? trainedTokens / totalTokens : 0,

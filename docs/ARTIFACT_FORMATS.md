@@ -132,12 +132,19 @@ def read_manifest(bundle_dir):
 
 
 def load_base(config, dtype):
-    """The base causal LM and its tokenizer, pinned to the revision the run trained on."""
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    """The base causal LM and its tokenizer, pinned to the revision the run trained on.
 
+    A multimodal base (Qwen3.5+, Gemma 4) loads as its own class: the adapter uses that class's
+    weight names (model.language_model.*), and PEFT refuses it on the text-only class."""
+    import transformers
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    repo = config["base_model_repo"]
     pin = {"revision": config["base_model_revision"]} if config["base_model_revision"] else {}
-    tokenizer = AutoTokenizer.from_pretrained(config["base_model_repo"], **pin)
-    model = AutoModelForCausalLM.from_pretrained(config["base_model_repo"], dtype=dtype, **pin)
+    tokenizer = AutoTokenizer.from_pretrained(repo, **pin)
+    arch = (AutoConfig.from_pretrained(repo, **pin).architectures or [""])[0]
+    cls = getattr(transformers, arch) if arch.endswith("ForConditionalGeneration") else AutoModelForCausalLM
+    model = cls.from_pretrained(repo, dtype=dtype, **pin)
     return tokenizer, model.eval()
 ```
 
@@ -145,10 +152,11 @@ The loaders below take the extracted directory (`dest`). `load_base` accepts the
 
 ## Prompts and chat templates
 
-The causal-LM formats (`peft_lora`, `cartridge`, `router_bundle`, `decision_bundle` and `reward_bundle`) were trained on prompts rendered with the base model's chat template. For Qwen3, grad's pinned renderer (`template_revision: "qwen3@3"`) reproduces the Hugging Face Qwen3 `chat_template` byte for byte, and a test checks this. Serving therefore renders with the base model's tokenizer (`apply_chat_template`) and tokenizes the result with `add_special_tokens=False`. `thinking` and `preserve_thinking` in the manifest record how the run handled reasoning:
+The causal-LM formats (`peft_lora`, `cartridge`, `router_bundle`, `decision_bundle` and `reward_bundle`) were trained on prompts rendered with the base model's chat template. grad's pinned renderers reproduce each base's Hugging Face `chat_template` byte for byte, and tests check them against the published templates: `qwen3@3` (Qwen3), `qwen3.5@1`, `qwen3.6@1` and `qwen3.8@1` (Qwen3.5, 3.6 and 3.8), `gemma4@1` (Gemma 4 12B, 26B-A4B and 31B) and `gemma4-e@1` (Gemma 4 E2B and E4B). Serving therefore renders with the base model's tokenizer (`apply_chat_template`) and tokenizes the result with `add_special_tokens=False`. `thinking` and `preserve_thinking` in the manifest record how the run handled reasoning:
 
 - `thinking: "off"` trains answers behind the empty `<think>\n\n</think>\n\n` block, which is what Qwen3's generation prompt contains with `enable_thinking=False`.
-- `preserve_thinking: true` kept the reasoning of earlier assistant turns, which the stock template drops. Serve such an artifact with conversations whose earlier reasoning is removed, or accept a small train/serve mismatch.
+- `preserve_thinking: true` kept the reasoning of earlier assistant turns, which the stock template drops. Serve such an artifact with conversations whose earlier reasoning is removed, or accept a small train/serve mismatch. (Qwen3.6 serves it with `chat_template_kwargs={"preserve_thinking": true}`; Qwen3.8 keeps earlier reasoning by default, and grad renders it so whatever the flag.)
+- On every template, reasoning is read from `reasoning_content` (or `reasoning`) or a leading `<think>...</think>` in the content, and a trained final answer starts the way the served generation prompt does: with thinking on when it has reasoning, off when it has none. Concretely, a Qwen3.8 answer with reasoning trains under the template's default "Reasoning effort is set to xhigh" system line (the served default), and a Gemma 4 12B/26B/31B answer without reasoning trains after the empty `<|channel>thought\n<channel|>` that the thinking-off generation prompt opens. Gemma 4 trains a tool-calling turn up to and including `<|tool_response>`, the token the model stops on; the tool's result is not trained.
 
 ## `peft_lora`
 
@@ -190,7 +198,7 @@ def load_lora(bundle_dir, dtype=torch.bfloat16):
     return tokenizer, PeftModel.from_pretrained(base, str(bundle_dir)).eval()
 ```
 
-The adapter is also ready for vLLM or SGLang as is:
+The adapter is also ready for vLLM or SGLang as is (for a Qwen3.5+ or Gemma 4 base, the adapter holds the language model only; vLLM loads it on the multimodal checkpoint):
 
 ```bash
 vllm serve Qwen/Qwen3-8B --revision <base_model_revision> --enable-lora --max-lora-rank 32 \
@@ -581,7 +589,7 @@ class RewardModel:
 `grad artifacts upload PATH --base MODEL [--format F] [--name N]` and `grad artifacts import hf://owner/name[@revision] --base MODEL ...` (and `artifacts.upload` / `from_hf` in the SDKs) turn files trained elsewhere into a bundle. An import worker extracts the upload (a tar, optionally gzip, of at most 1,024 entries and 10 GiB uncompressed; links, sparse and special files and unsafe paths are refused, and a single top-level directory is stripped) or downloads the repo's files at the commit the revision resolves to, keeps the files the format lists, and checks them against this spec and the base model's `config.json` (read on its own; the base weights are never downloaded). Every check that fails names the file:
 
 - **All formats:** the format's files sit at the paths it lists (a nested copy such as `sub/model.safetensors` is dropped, and a bundle's `head_file` is the format's own head file); JSON configs are at most 16 MiB; the format's config file validates against its schema; every `.safetensors` file has a valid header whose tensor offsets and sizes match its bytes. Pickle weights (`adapter_model.bin`, `.pt`, `.pth`, `.ckpt`) are refused.
-- **`peft_lora`** (and the adapter of a LoRA-backed router, decision or reward bundle): `peft_type` `LORA` and `task_type` `CAUSAL_LM`; `base_model_name_or_path` is the base's repo or catalog id; a non-null `revision` equals the base's pinned revision; no DoRA, rsLoRA, `modules_to_save`, per-module ranks or biases; `target_modules` is a list of linear layers the base decoder has (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` for Qwen3, Qwen2, Llama and Mistral layouts); every tensor is a `lora_A` or `lora_B` of a target module in a layer the base has, F32, F16 or BF16, shaped `[r, in_features]` or `[out_features, r]` from the base's hidden size, head counts and intermediate size, with both halves present. grad rewrites `base_model_name_or_path` and `revision` to the base's repo and pinned revision, so serving and continued training load the same base.
+- **`peft_lora`** (and the adapter of a LoRA-backed router, decision or reward bundle): `peft_type` `LORA` and `task_type` `CAUSAL_LM`; `base_model_name_or_path` is the base's repo or catalog id; a non-null `revision` equals the base's pinned revision; no DoRA, rsLoRA, `modules_to_save`, per-module ranks or biases; `target_modules` is a list of linear layers the base decoder has (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` for Qwen3, Qwen2, Llama and Mistral layouts; importing a LoRA for a Qwen3.5+ or Gemma 4 base is refused for now, while adapters grad trains on them work everywhere); every tensor is a `lora_A` or `lora_B` of a target module in a layer the base has, F32, F16 or BF16, shaped `[r, in_features]` or `[out_features, r]` from the base's hidden size, head counts and intermediate size, with both halves present. grad rewrites `base_model_name_or_path` and `revision` to the base's repo and pinned revision, so serving and continued training load the same base.
 - **`cartridge`:** `embeddings` is `[K, hidden_size]` of the base, `slot_token_ids` is `[K]`, and the metadata agrees (`num_tokens`, `hidden_size`, `base_model`). The manifest records `thinking: "auto"`.
 - **`merged_safetensors`, `encoder_safetensors`:** `config.json` has the base's `model_type`, `hidden_size` and `num_hidden_layers`; for an encoder, `grad_embedding.json`'s `dimensions` is the base's hidden size.
 - **`router_bundle`, `decision_bundle`, `reward_bundle`:** the config's `hidden_size` is the base's, every two-dimensional head tensor is `[n, hidden_size]`, and a LoRA backbone passes the `peft_lora` checks with the config's rank and alpha.
