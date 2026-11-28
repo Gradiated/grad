@@ -143,6 +143,9 @@ LOCAL_SKIP = [
     (re.compile(r"sources add gradiated|sources\.Gradiated"), "needs the harness's fake Gradiated Cloud API (--cloud)"),
     (re.compile(r"\./my-lora"), "uploads the harness's tiny LoRA (--cloud)"),
     (re.compile(r"langfuse|Langfuse|src_01"), "needs the harness's fake Langfuse"),
+    (re.compile(r"DecisionModelRecipe\(|--recipe decision|ticket-triage@"),
+     "the dev models have no decision recipe (422 recipe_not_supported_for_model; the harness's tiny-qwen3 has one)"),
+    (re.compile(r"from peft import"), "loads the dev model's weights, which only the stack's trainer container has"),
 ]
 
 
@@ -382,6 +385,15 @@ class Runner:
         views = re.findall(r"""\bname=["']([a-z0-9._-]+)["']""", code) if ".filter(" in code else []
         for name in set(re.findall(r"""datasets\.create\(["']([a-z0-9._-]+)""", code)) | set(views):
             code = re.sub(rf"(?<![\w-]){re.escape(name)}(?![\w-])", f"{name}-b{n}", code)
+        return code
+
+    def run_file(self, code: str, n: int) -> str:
+        """A `# name.yaml` block as the next blocks read it: without `model:` the recipe's default
+        base (a real Qwen) would train, so it gets the tiny one, like `grad train` without --model."""
+        code = self.rewrite(code, n)
+        recipe = re.search(r"^recipe:\s*(\S+)", code, re.M)
+        if self.cloud and recipe and not re.search(r"^model:", code, re.M):
+            code += f"model: {'test/tiny-bert' if recipe[1] == 'embedding' else 'test/tiny-qwen3'}\n"
         return code
 
     def dataset(self, name: str) -> None:
@@ -1014,7 +1026,7 @@ def main() -> int:
         runner = Runner(args.base_url, args.api_key, args.cloud, args.grad_bin, work, args.timeout, stack.info if stack else None, args.local)
         for n, b in enumerate(found):
             if b["lang"] == "file":
-                (work / b["name"]).write_text(runner.rewrite(b["code"], n))
+                (work / b["name"]).write_text(runner.run_file(b["code"], n))
                 continue
             where = f"{b['page']}:{b['line']} ({b['lang']})"
             reason = skip_reason(b, args)
