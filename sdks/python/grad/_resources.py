@@ -579,21 +579,23 @@ class Sources(_Resource):
         max_records_per_day: Any = UNSET,
         version_interval: Any = UNSET,
     ) -> Source:
-        """Change a source from its next sync. Arguments left out keep their value; ``filters``
-        replaces all of them (``{}`` clears them), ``None`` clears the schedule or a cap. Traces
-        already synced stay; ``sync(full=True)`` rebuilds the dataset with the new settings."""
-        body = {
-            key: dict(value) if key == "filters" else value
+        """Change a source from its next sync. Arguments left out (or ``None`` for ``filters``,
+        ``sample_rate`` and ``version_interval``) keep their value; ``filters`` replaces all of
+        them (``{}`` clears them), ``None`` clears the schedule or a cap. Traces already synced
+        stay; ``sync(full=True)`` rebuilds the dataset with the new settings."""
+        body: dict[str, Any] = {
+            key: value
             for key, value in (
-                ("filters", filters),
                 ("schedule", schedule),
-                ("sample_rate", sample_rate),
                 ("max_records_per_sync", max_records_per_sync),
                 ("max_records_per_day", max_records_per_day),
-                ("version_interval", version_interval),
             )
             if value is not UNSET
         }
+        # The server takes no null for these: None means "keep", like leaving them out.
+        for key, value in (("filters", filters), ("sample_rate", sample_rate), ("version_interval", version_interval)):
+            if value is not UNSET and value is not None:
+                body[key] = dict(value) if key == "filters" else value
         source_id = source.id if isinstance(source, Source) else str(source)
         return Source.from_api(self._wire.update_source(source_id, body), self._client)
 

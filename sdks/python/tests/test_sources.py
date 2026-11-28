@@ -141,6 +141,9 @@ class SourcesTests(unittest.TestCase):
         self.assertEqual(source.sample_rate, 0.5)
         client.sources.update("src_01J9X", filters={})
         self.assertEqual(sender.sent[-1].json, {"filters": {}})
+        # The server refuses null for these three, so None keeps them (like leaving them out).
+        client.sources.update("src_01J9X", filters=None, sample_rate=None, version_interval=None, max_records_per_sync=None)
+        self.assertEqual(sender.sent[-1].json, {"max_records_per_sync": None})
         self.assertIsNone(sender.sent[-1].header("Idempotency-Key"))
         with self.assertRaises(grad.ValidationError) as raised:
             client.sources.update("bad", filters={"tag": ["prod"]})

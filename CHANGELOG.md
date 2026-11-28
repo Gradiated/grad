@@ -19,6 +19,12 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
   workers and servers can roll out in either order. The spec marks these schemas `additionalProperties: false`.
   The CLI, whose typed requests used to drop such a key before sending, refuses it in run files, `split` and
   `--rubric` files with the same hint (`unknown recipe field 'adapter.merge_on_exprot' (did you mean ...)`).
+- **Python SDK:** `sources.update(sample_rate=None)` (or `version_interval=None`, `filters=None`) sent a JSON
+  `null` the server refuses (422); `None` now keeps those values, like leaving them out. `None` still clears
+  the schedule and the record caps.
+- **CLI:** `grad runs export` of an embedding run wrote `adapter: {kind: encoder_full}`, which `grad train -f`
+  refused (422); the export leaves it out. A shared fixture now exports every recipe kind's resolved config
+  and re-plans it to the same config.
 
 ## [0.2.0-alpha.8] - 2026-11-28
 
