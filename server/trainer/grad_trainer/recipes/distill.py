@@ -165,12 +165,6 @@ class OnPolicyDistillTask(TorchTask):
     def _generate(self, model: Any, prompts: list[list[int]], *, sample: bool) -> list[list[int]]:
         from transformers import GenerationConfig
 
-        width = max(len(p) for p in prompts)
-        ids = torch.full((len(prompts), width), self.pad_id, dtype=torch.long)
-        mask = torch.zeros((len(prompts), width), dtype=torch.long)
-        for i, prompt in enumerate(prompts):  # left padding for batched generation
-            ids[i, width - len(prompt) :] = torch.tensor(prompt, dtype=torch.long)
-            mask[i, width - len(prompt) :] = 1
         config = GenerationConfig(
             max_new_tokens=self.max_new_tokens,
             do_sample=sample,
@@ -181,14 +175,7 @@ class OnPolicyDistillTask(TorchTask):
             pad_token_id=self.pad_id,
             use_cache=True,
         )
-        # Gradient checkpointing keeps the student in train mode, which disables the KV cache.
-        training = model.training
-        model.eval()
-        try:
-            with torch.no_grad():
-                out = model.generate(input_ids=ids.to(self.device), attention_mask=mask.to(self.device), generation_config=config)
-        finally:
-            model.train(training)
+        out, width = tc.generate(model, prompts, pad_id=self.pad_id, device=self.device, config=config)
         answers = []
         for row in out[:, width:].tolist():
             if self.eos_id in row:

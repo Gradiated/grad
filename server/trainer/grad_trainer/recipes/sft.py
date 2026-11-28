@@ -16,12 +16,13 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 
 from ..backends import torch_common as tc
 from ..backends.torch_task import TorchTask
 from ..config import TrainSpec
+from ..engine import AdamW, LoraEngine
 from ..errors import RecipeDataError
+from ..losses import CrossEntropy, Datum
 from ..runner_types import BaseArtifact
 from ..telemetry import setup_step
 from ..trainer import EvalResult
@@ -50,24 +51,35 @@ class SFTTask(TorchTask):
         super().__init__(spec, workdir)
         self.resolved = self.resolve(spec.model, "causal_lm")
         self._template = self.template_revision(self.resolved)
-        self.tokenizer = tc.load_tokenizer(self.resolved)
-        base_lm = self.load_lm(self.resolved, packed=True)
+        # The forward, backward and optimizer steps are the engine's, shared with trainer
+        # sessions: a recipe step and a hand-written cross_entropy step are the same numbers.
+        self.engine = LoraEngine.load(
+            spec.model,
+            spec.adapter,
+            device=self.device,
+            seed=spec.seed,
+            adapter_dir=None if base is None else base.directory,
+            gradient_checkpointing=tc.use_gradient_checkpointing(spec, self.device),
+            micro_batch_tokens=spec.micro_batch_tokens,
+            max_seq_len=spec.max_seq_len,
+            template_revision=self._template,
+            resolved=self.resolved,
+        )
+        self.tokenizer = self.engine.tokenizer
+        self.model, self.lm, self.lora = self.engine.model, self.engine.lm, self.engine.lora
+        self.params, self.optimizer = self.engine.params, self.engine.optimizer
+        self.micro_batch_tokens = self.engine.micro_batch_tokens
+        self.max_len, self.varlen = self.engine.max_len, self.engine.varlen
         self.merge = bool(spec.adapter.get("merge_on_export", False))
         if self.merge:
-            tc.check_merged_export_fits(base_lm)
-        self.max_len = tc.model_max_len(base_lm, spec)
-        self.varlen = tc.uses_varlen(base_lm)
+            tc.check_merged_export_fits(self.lm)
         self.stats = {"skipped_no_messages": 0, "skipped_no_trained_tokens": 0, "truncated": 0}
         with setup_step("tokenize"):
             self.train_examples = self._encode(train)
             self.eval_examples = self._encode(held_out)
         if not self.train_examples:
             raise RecipeDataError("SFT needs at least one training record with a trained assistant turn.")
-        self.model, self.lora = self.lora_model(base_lm, self.resolved, base)
-        self.lm = tc.base_causal_lm(self.model)
-        self.init_optimizer(self.model)
         self.artifact_format = "peft_lora"
-        self.pad_id = int(self.tokenizer.pad_token_id)
 
     def _encode(self, records: list[dict[str, Any]]) -> list[tuple[np.ndarray, np.ndarray]]:
         out: list[tuple[np.ndarray, np.ndarray]] = []
@@ -94,32 +106,37 @@ class SFTTask(TorchTask):
     def item_tokens(self, index: int) -> int:
         return len(self.train_examples[index][0])
 
+    def datums(self, examples: list[tuple[np.ndarray, np.ndarray]]) -> list[Datum]:
+        """The batch as engine datums: cross-entropy weights for the configured reduction.
+        ``per_token`` weighs every trained token 1; ``per_example`` weighs each example's
+        trained tokens 1/count, so each example's weights add up to 1."""
+        out = []
+        for ids, mask in examples:
+            weights = mask.astype(np.float32)
+            weights[:1] = 0.0
+            if self.spec.reduction == "per_example":
+                weights /= float(weights.sum())
+            out.append(Datum(tokens=ids, weights=weights))
+        return out
+
     def _losses(self, examples: list[tuple[np.ndarray, np.ndarray]], *, grad: bool) -> tuple[float, float, int]:
-        """Batch loss under the configured reduction (backward when ``grad``)."""
-        lengths = [len(e[0]) for e in examples]
-        counts = torch.tensor([int(e[1][1:].sum()) for e in examples], dtype=torch.float32, device=self.device)
-        total_trained = float(counts.sum())
-        n = len(examples)
-        loss_sum = 0.0
-        correct_sum = 0.0
-        rows = tc.batch_rows(lengths, self.max_len, self.varlen)
-        for group in tc.group_rows(rows, lengths, self.micro_batch_tokens):
-            batch = tc.collate_packed(group, examples, self.pad_id, self.device, varlen=self.varlen)
-            with torch.set_grad_enabled(grad):
-                losses, seg, correct = tc.packed_token_losses(self.lm, batch)
-                if self.spec.reduction == "per_example":
-                    loss = (losses / (counts[seg] * n)).sum()
-                else:
-                    loss = losses.sum() / total_trained
-                if grad:
-                    loss.backward()
-            loss_sum += float(loss.detach())
-            correct_sum += float(correct.sum())
-        return loss_sum, correct_sum / max(total_trained, 1.0), int(total_trained)
+        """Batch loss under the configured reduction (backward when ``grad``): the mean over
+        trained tokens (``per_token``, CrossEntropy's default scale) or over examples."""
+        scale = 1.0 / len(examples) if self.spec.reduction == "per_example" else None
+        stats = self.engine.forward_backward(self.datums(examples), CrossEntropy(scale), backward=grad)
+        return stats["loss"], stats["token_accuracy"], int(stats["trained_tokens"])
 
     def accumulate(self, indices: list[int]) -> dict[str, float]:
         loss, accuracy, trained = self._losses([self.train_examples[i] for i in indices], grad=True)
         return {"loss": loss, "token_accuracy": accuracy, "trained_tokens": float(trained)}
+
+    def train_step(self, indices: list[int], lr: float) -> dict[str, float]:
+        stats = self.accumulate(indices)
+        opt = self.spec.optimizer
+        stats["grad_norm"] = self.engine.optim_step(
+            AdamW(lr=lr, beta1=opt.betas[0], beta2=opt.betas[1], eps=opt.eps, weight_decay=opt.weight_decay, grad_clip_norm=opt.grad_clip)
+        )
+        return stats
 
     def evaluate(self) -> EvalResult | None:
         if not self.eval_examples:

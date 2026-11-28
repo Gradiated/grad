@@ -8,7 +8,7 @@ import json
 import os
 import random
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -466,6 +466,8 @@ class PackedBatch:
     tokens: int  # non-padding tokens
     cu_seqlens: torch.Tensor | None = None  # varlen: [N+1] example boundaries in the single row
     max_seqlen: int = 0
+    # Per-token float inputs laid out like input_ids (a loss's weights or coefficients).
+    values: dict[str, torch.Tensor] = field(default_factory=dict)
 
 
 def pack_rows(lengths: Sequence[int], max_len: int) -> list[list[int]]:
@@ -518,12 +520,14 @@ def collate_packed(
     device: torch.device,
     segment_offset: dict[int, int] | None = None,
     varlen: bool = False,
+    values: dict[str, Sequence[Any]] | None = None,  # name -> one float array [T] per example
 ) -> PackedBatch:
     """Build tensors for a micro-batch. Each example only attends to itself (no leakage).
 
     ``varlen`` concatenates the rows into one unpadded row with example boundaries
     (``cu_seqlens``) for varlen attention. Otherwise every row holds one example, right-padded,
     with a padding mask: the model builds its own causal and sliding-window masks.
+    ``values`` are laid out like the tokens (``PackedBatch.values``).
     """
     if varlen:
         rows = [[i for row in rows for i in row]]
@@ -535,18 +539,22 @@ def collate_packed(
     pos = torch.zeros((n, width), dtype=torch.long)
     seg = torch.full((n, width), -1, dtype=torch.long)
     trained = torch.zeros((n, width), dtype=torch.bool)
+    laid = {name: torch.zeros((n, width), dtype=torch.float32) for name in values or {}}
     tokens = 0
     for r, row in enumerate(rows):
         cursor = 0
         for i in row:
             tok, mask = examples[i]
             length = len(tok)
-            ids[r, cursor : cursor + length] = torch.tensor(tok, dtype=torch.long)
+            ids[r, cursor : cursor + length] = torch.as_tensor(tok, dtype=torch.long)
             pos[r, cursor : cursor + length] = torch.arange(length)
             seg[r, cursor : cursor + length] = i if segment_offset is None else segment_offset[i]
-            trained[r, cursor : cursor + length] = torch.tensor(mask, dtype=torch.bool)
+            trained[r, cursor : cursor + length] = torch.as_tensor(mask, dtype=torch.bool)
+            for name, tensor in laid.items():
+                tensor[r, cursor : cursor + length] = torch.as_tensor(values[name][i], dtype=torch.float32)  # type: ignore[index]
             cursor += length
             tokens += length
+    moved = {name: tensor.to(device) for name, tensor in laid.items()}
     if varlen:
         lengths = [len(examples[i][0]) for i in rows[0]]
         return PackedBatch(
@@ -558,6 +566,7 @@ def collate_packed(
             tokens=tokens,
             cu_seqlens=torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32, device=device),
             max_seqlen=max(lengths),
+            values=moved,
         )
     return PackedBatch(
         input_ids=ids.to(device),
@@ -566,6 +575,7 @@ def collate_packed(
         segment_ids=seg.to(device),
         trained=trained.to(device),
         tokens=tokens,
+        values=moved,
     )
 
 
@@ -612,8 +622,23 @@ def chunked_cross_entropy(
     return torch.cat(losses), torch.cat(correct)
 
 
-def packed_token_losses(lm: Any, batch: PackedBatch) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Next-token CE at trained positions. Returns (losses [N], segment ids [N], correct [N]).
+@dataclass(frozen=True)
+class TokenLogprobs:
+    """Next-token log-probs at a batch's trained positions, in one flat order.
+
+    Position ``k`` is token ``position[k]`` of example ``segment[k]``, predicted from the tokens
+    before it; ``values`` are the batch's per-token inputs at the same positions.
+    """
+
+    logprobs: torch.Tensor  # [N] float32
+    segment: torch.Tensor  # [N] example index (segment id)
+    position: torch.Tensor  # [N] index in the example, >= 1
+    correct: torch.Tensor  # [N] float: the argmax is the token
+    values: dict[str, torch.Tensor]
+
+
+def packed_token_logprobs(lm: Any, batch: PackedBatch) -> TokenLogprobs:
+    """Log-probs of every trained token given the ones before it (the CE the loss uses, negated).
 
     The LM head runs only on positions whose next token is trained, in chunks
     (``chunked_cross_entropy``), which keeps memory low for large vocabularies.
@@ -637,7 +662,53 @@ def packed_token_losses(lm: Any, batch: PackedBatch) -> tuple[torch.Tensor, torc
     h = hidden[:, :-1][target_mask]
     targets = batch.input_ids[:, 1:][target_mask]
     losses, correct = chunked_cross_entropy(lm.lm_head, h, targets, softcap=logit_softcap(lm))
-    return losses, seg[:, 1:][target_mask], correct.float()
+    return TokenLogprobs(
+        logprobs=-losses,
+        segment=seg[:, 1:][target_mask],
+        position=batch.position_ids[:, 1:][target_mask],
+        correct=correct.float(),
+        values={name: v[:, 1:][target_mask] for name, v in batch.values.items()},
+    )
+
+
+def packed_token_losses(lm: Any, batch: PackedBatch) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Next-token CE at trained positions: (losses [N], segment ids [N], correct [N])."""
+    out = packed_token_logprobs(lm, batch)
+    return -out.logprobs, out.segment, out.correct
+
+
+def generate(
+    model: Any,
+    prompts: Sequence[Sequence[int]],
+    *,
+    pad_id: int,
+    device: torch.device,
+    config: Any,
+    **kwargs: Any,
+) -> tuple[Any, int]:
+    """``model.generate`` over left-padded ``prompts`` in eval mode (gradient checkpointing keeps
+    a trained model in train mode, which turns the KV cache off), under no_grad, with padded
+    SDPA attention (varlen attention reads packed rows and builds no mask). Returns the output
+    and the padded prompt width (the new tokens start there)."""
+    width = max(len(p) for p in prompts)
+    ids = torch.full((len(prompts), width), pad_id, dtype=torch.long)
+    mask = torch.zeros((len(prompts), width), dtype=torch.long)
+    for i, prompt in enumerate(prompts):
+        ids[i, width - len(prompt) :] = torch.tensor(list(prompt), dtype=torch.long)
+        mask[i, width - len(prompt) :] = 1
+    text_config = (model.get_base_model() if hasattr(model, "get_base_model") else model).config.get_text_config()
+    attention = text_config._attn_implementation
+    training = model.training
+    model.eval()
+    if attention == VARLEN_ATTENTION:
+        text_config._attn_implementation = "sdpa"
+    try:
+        with torch.no_grad():
+            out = model.generate(input_ids=ids.to(device), attention_mask=mask.to(device), generation_config=config, **kwargs)
+    finally:
+        text_config._attn_implementation = attention
+        model.train(training)
+    return out, width
 
 
 def padded_batch(

@@ -342,13 +342,13 @@ class MemoryTests(TorchCase):
         def oom(*_args, **_kwargs):
             raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 9.27 GiB")
 
-        with mock.patch.object(tc, "packed_token_losses", oom):
+        with mock.patch.object(tc, "packed_token_logprobs", oom):
             with self.assertRaises(GPUOutOfMemoryError) as caught:
                 run_recipe("sft", {**CONFIG, "epochs": 1}, RECORDS, self.tmpdir())
         err = caught.exception
         self.assertEqual((err.model, err.micro_batch_tokens, err.gpu, err.code), (QWEN_ID, 16384, "CPU", "gpu_out_of_memory"))
         self.assertIn(f"Out of GPU memory training {QWEN_ID} with micro_batch_tokens=16384", str(err))
-        with mock.patch.object(tc, "packed_token_losses", oom):
+        with mock.patch.object(tc, "packed_token_logprobs", oom):
             with self.assertRaises(GPUOutOfMemoryError) as caught:
                 run_recipe("sft", {**CONFIG, "epochs": 1, "micro_batch_tokens": 4096}, RECORDS, self.tmpdir())
         self.assertEqual(caught.exception.micro_batch_tokens, 4096)

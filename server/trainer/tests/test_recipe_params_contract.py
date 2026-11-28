@@ -45,8 +45,9 @@ class RecipeParamsContractTests(TorchCase):
 
         spec = spec_for("sft")
         task = SFTTask(spec, CHATS[:8], [], self.tmpdir())
+        task.train_step([0, 1], 1e-3)  # every AdamW field is applied on each step
         group = task.optimizer.param_groups[0]
-        self.assertEqual((group["betas"], group["weight_decay"]), ((0.8, 0.9), 0.1))
+        self.assertEqual((group["betas"], group["weight_decay"], group["lr"]), ((0.8, 0.9), 0.1, 1e-3))
         self.assertEqual((spec.optimizer.grad_clip, spec.reduction, spec.eval_every), (0.5, "per_token", 2))
 
         rec = Recorder(self.tmpdir())
