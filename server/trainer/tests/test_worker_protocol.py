@@ -315,11 +315,12 @@ class WorkerProtocolTests(unittest.TestCase):
 
     def test_lease_lost_on_heartbeat_never_completes(self) -> None:
         srv = self.server(jobs=[train_job()], heartbeat_reply=lambda n: (409, {}))
-        result = self.worker(
-            srv, StubRunner(steps=200, checkpoint_at=None, step_sleep=0.02)
-        ).run_once()
+        runner = StubRunner(steps=200, checkpoint_at=None, step_sleep=0.02)
+        result = self.worker(srv, runner).run_once()
         self.assertEqual(result, {"job_id": "run_1", "status": "lease_lost"})
         self.assertEqual(srv.bodies("complete"), [])
+        # The run stops at the next step: no final eval or export for another attempt's job.
+        self.assertEqual(runner.exports, 0)
 
     def _run_until_progress(self, worker: TrainerWorker, srv: FakeProtocolServer, n: int) -> tuple[threading.Thread, dict]:
         out: dict = {}

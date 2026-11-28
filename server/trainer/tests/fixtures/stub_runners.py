@@ -63,6 +63,7 @@ class StubRunner:
         self.status = status
         self.manifest = manifest if manifest is not None else {**STUB_MANIFEST, "kind": "final"}
         self.calls: list[dict[str, Any]] = []
+        self.exports = 0  # runs that got past the step loop (the real loop's final eval and export)
 
     def run(self, config, records, *, budget, callbacks, resume, workdir, base=None):  # type: ignore[no-untyped-def]
         resume_files = (
@@ -109,6 +110,7 @@ class StubRunner:
                 callbacks.on_checkpoint(
                     step, 0.5, ckpt, {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST}
                 )
+        self.exports += 1
         out = Path(workdir) / "artifact"
         write_lora(out)
         return RunOutput(

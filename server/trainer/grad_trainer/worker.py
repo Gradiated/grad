@@ -1112,7 +1112,7 @@ class TrainerWorker:
                 state.step_seconds = took if state.step_seconds is None else 0.7 * state.step_seconds + 0.3 * took
             state.last_step_at = now
             state.step = int(metric.get("step") or state.step)
-            if state.handed_back:
+            if state.handed_back or state.lease_lost:  # not ours any more: no final eval or export
                 raise LeaseLost()
             reported = False
             if state.reclaim_deadline is None:
