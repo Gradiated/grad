@@ -115,7 +115,7 @@ pub fn build_request(a: &TrainArgs) -> CliResult<PlanRunRequest> {
     }
     for s in &a.set {
         let (k, v) = trainfile::parse_set(s)?;
-        p.insert(k, v);
+        trainfile::set_path(p, &k, v);
     }
     if a.split.is_some() || a.eval_fraction.is_some() {
         let mut split = rf.split.take().unwrap_or_else(|| json!({}));

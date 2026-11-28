@@ -205,14 +205,24 @@ pub fn parse_str(path: &Path, raw: &str) -> CliResult<RunFile> {
     Ok(rf)
 }
 
-/// Parse `KEY=VALUE` with VALUE as a YAML scalar/flow value.
+/// Parse `KEY=VALUE` with VALUE as a YAML scalar/flow value. KEY is a recipe
+/// parameter or a dotted path into one (`adapter.merge_on_export=true`), the
+/// same fields a run file takes.
 pub fn parse_set(spec: &str) -> CliResult<(String, Value)> {
     let (k, v) = spec
         .split_once('=')
         .ok_or_else(|| CliError::usage(format!("--set expects KEY=VALUE, got '{}'", spec)))?;
     let k = k.trim().to_string();
-    if !is_recipe_key(&k) {
-        let hint = closest(&k, recipe_keys())
+    let val = yaml_to_json(Path::new("--set"), v)?;
+    let head = k.split('.').next().unwrap_or_default();
+    if !is_recipe_key(head) || !recipe_keeps(&k, &val) {
+        // A nested field set at the top (`merge_on_export`) names its parent.
+        let nested = recipe_keys()
+            .filter(|r| !recipe_keeps(&format!("{}.{}", r, PROBE), &val))
+            .map(|r| format!("{}.{}", r, k))
+            .find(|p| recipe_keeps(p, &val));
+        let hint = nested
+            .or_else(|| closest(&k, recipe_keys()).map(str::to_string))
             .map(|c| format!(" (did you mean '{}'?)", c))
             .unwrap_or_default();
         return Err(CliError::usage(format!(
@@ -220,8 +230,46 @@ pub fn parse_set(spec: &str) -> CliResult<(String, Value)> {
             k, hint
         )));
     }
-    let val = yaml_to_json(Path::new("--set"), v)?;
     Ok((k, val))
+}
+
+/// A key no schema declares: a field that keeps it takes free-form values.
+const PROBE: &str = "_grad_probe";
+
+/// Set `path` in `params`: a recipe parameter, or `PARENT.FIELD` (split at the
+/// first dot, so `pricing.qwen/qwen3.5-9b` works) merged into that mapping.
+pub fn set_path(params: &mut Map<String, Value>, path: &str, val: Value) {
+    let Some((parent, field)) = path.split_once('.') else {
+        params.insert(path.into(), val);
+        return;
+    };
+    let slot = params.entry(parent).or_insert_with(|| json!({}));
+    if !slot.is_object() {
+        *slot = json!({});
+    }
+    slot[field] = val;
+}
+
+/// Whether the recipe schema declares `path`: the generated `RecipeSpec` keeps
+/// it through a round trip. The server ignores undeclared nested keys, so a
+/// typo (`adapter.merge_on_exprot`) would train with the default.
+fn recipe_keeps(path: &str, val: &Value) -> bool {
+    if val.is_null() {
+        return true;
+    }
+    let mut params = Map::new();
+    set_path(&mut params, path, val.clone());
+    match serde_json::from_value::<RecipeSpec>(Value::Object(params)) {
+        // Declared with another type: build_request names it.
+        Err(_) => true,
+        Ok(spec) => serde_json::to_value(spec).is_ok_and(|v| {
+            let kept = match path.split_once('.') {
+                Some((parent, field)) => v.get(parent).and_then(|p| p.get(field)),
+                None => v.get(path),
+            };
+            kept.is_some()
+        }),
+    }
 }
 
 /// Assemble a typed request; field types are checked by the SDK model.
@@ -417,6 +465,40 @@ mod tests {
             .unwrap_err()
             .message
             .contains("warmup"));
+    }
+
+    #[test]
+    fn set_flags_take_nested_recipe_fields() {
+        let (k, v) = parse_set("adapter.merge_on_export=true").unwrap();
+        let mut params = Map::new();
+        set_path(&mut params, "adapter", json!({"kind": "lora", "rank": 64}));
+        set_path(&mut params, &k, v);
+        assert_eq!(
+            params["adapter"],
+            json!({"kind": "lora", "rank": 64, "merge_on_export": true})
+        );
+        let rf = RunFile {
+            dataset: Some("d".into()),
+            name: Some("n".into()),
+            recipe: Some("sft".into()),
+            params,
+            ..Default::default()
+        };
+        let adapter = build_request(rf).unwrap().recipe.adapter.unwrap();
+        assert_eq!(adapter.merge_on_export, Some(true));
+
+        // Free-form fields take any key; a typo in a declared one is refused.
+        let (k, v) = parse_set("pricing.qwen/qwen3.5-9b=0.4").unwrap();
+        let mut params = Map::new();
+        set_path(&mut params, &k, v);
+        assert_eq!(params["pricing"], json!({"qwen/qwen3.5-9b": 0.4}));
+        assert!(parse_set("adapter.merge_on_exprot=true").is_err());
+        let e = parse_set("merge_on_export=true").unwrap_err();
+        assert!(
+            e.message.contains("did you mean 'adapter.merge_on_export'"),
+            "{}",
+            e.message
+        );
     }
 
     #[test]

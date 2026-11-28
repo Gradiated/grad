@@ -646,7 +646,7 @@ pub struct TrainArgs {
     /// Idempotency-Key: rerunning with the same key returns the run it created
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,
-    /// Set any recipe parameter, e.g. --set warmup=0.05 (repeatable)
+    /// Set any recipe parameter, e.g. --set warmup=0.05 or --set adapter.merge_on_export=true (repeatable)
     #[arg(long = "set", value_name = "KEY=VALUE")]
     pub set: Vec<String>,
     /// Only plan: resolve defaults and estimate cost ($0)
