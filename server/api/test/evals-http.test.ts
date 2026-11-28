@@ -152,6 +152,40 @@ describe("evals HTTP API", () => {
     expect(results.status).toBe(409);
   });
 
+  it("refuses a dataset rubric that doesn't parse instead of scoring non_empty", async () => {
+    const created = await h.t.json<Json>("/v1/datasets", {
+      body: {
+        name: "graded",
+        metadata: {
+          rubric: [{ name: "ok", kind: "validator", validatr: "x" }],
+        },
+      },
+    });
+    expect(created.status).toBe(201);
+    await seedDataset(h.t, "graded", qaRecords(2));
+
+    for (const path of ["/v1/evals/plan", "/v1/evals"]) {
+      const res = await h.t.json<Json>(path, {
+        body: { models: ["qwen/qwen3-8b"], dataset: "graded" },
+      });
+      expect(res.status, path).toBe(422);
+      expect(res.body.code).toBe("validation_error");
+      expect(String(res.body.detail)).toMatch(
+        /^Dataset 'graded' has a metadata.rubric .*metadata\.rubric\.0\.validatr: unknown field/,
+      );
+    }
+
+    // The eval's own rubric still wins over the dataset's.
+    const own = await h.t.json<Json>("/v1/evals/plan", {
+      body: {
+        models: ["qwen/qwen3-8b"],
+        dataset: "graded",
+        rubric: [{ name: "ok", kind: "validator", validator: "non_empty" }],
+      },
+    });
+    expect(own.status).toBe(200);
+  });
+
   it("isolates workspaces and enforces scopes on every eval route", async () => {
     const created = await createEval({
       rubric: [{ name: "fn", kind: "code" }],

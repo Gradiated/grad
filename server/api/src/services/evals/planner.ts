@@ -14,7 +14,13 @@ import {
 } from "../../contracts.js";
 import { evalsOnCloud } from "../../cloud/gateway.js";
 import type { AppDependencies } from "../../deps.js";
-import { ApiError, invalid, unavailable } from "../../errors.js";
+import {
+  ApiError,
+  invalid,
+  issuesOf,
+  unavailable,
+  validationFailed,
+} from "../../errors.js";
 import {
   recordPromptAndReference,
   recordPromptAndResponse,
@@ -261,16 +267,27 @@ const DEFAULT_RUBRIC: EvalRubricItem[] = [
   { name: "non_empty", kind: "validator", weight: 1, validator: "non_empty" },
 ];
 
-/** A dataset's own rubric (`metadata.rubric`, set by benchmark imports), else non_empty. */
+const DatasetRubricSchema = z.object({
+  metadata: z.object({ rubric: z.array(EvalRubricItemSchema).min(1) }),
+});
+
+/**
+ * A dataset's own rubric (`metadata.rubric`, set by benchmark imports), else
+ * non_empty. One that doesn't parse is a 422, never a silent non_empty.
+ */
 const datasetRubric = (dataset: {
+  name: string;
   metadata: Record<string, unknown>;
 }): EvalRubricItem[] => {
-  const parsed = z
-    .array(EvalRubricItemSchema)
-    .min(1)
-    .safeParse(dataset.metadata.rubric);
+  const rubric = dataset.metadata.rubric;
+  if (rubric === undefined || rubric === null) return DEFAULT_RUBRIC;
 
-  return parsed.success ? parsed.data : DEFAULT_RUBRIC;
+  const parsed = DatasetRubricSchema.safeParse({ metadata: { rubric } });
+  if (parsed.success) return parsed.data.metadata.rubric;
+
+  throw validationFailed(
+    `Dataset '${dataset.name}' has a metadata.rubric that isn't a list of rubric items (fix the dataset's metadata, or pass rubric with the eval): ${issuesOf(parsed.error)}`,
+  );
 };
 
 const JUDGE_UNAVAILABLE_DETAIL =

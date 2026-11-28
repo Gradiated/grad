@@ -25,6 +25,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 - **CLI:** `grad runs export` of an embedding run wrote `adapter: {kind: encoder_full}`, which `grad train -f`
   refused (422); the export leaves it out. A shared fixture now exports every recipe kind's resolved config
   and re-plans it to the same config.
+- **Evals:** an eval on a dataset whose `metadata.rubric` isn't a list of rubric items used to score with
+  `non_empty` without a word; it now answers 422 `validation_error` naming the bad field
+  (`Dataset 'x' has a metadata.rubric that isn't ...: metadata.rubric.0.validatr: unknown field ...`). An eval
+  that passes its own `rubric` is unaffected.
 
 ## [0.2.0-alpha.8] - 2026-11-28
 
