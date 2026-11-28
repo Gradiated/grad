@@ -176,6 +176,24 @@ class LoopTests(TempDirCase):
         with self.assertRaises(LeaseLost):
             loop(FakeTask(), self.tmpdir(), recorder=rec, checkpoint_every_steps=2).run()
 
+    def test_checkpoints_queued_behind_a_failed_hand_over_are_deleted_too(self) -> None:
+        import time
+
+        workdir = self.tmpdir()
+
+        class FailsOnceTheNextIsQueued(Recorder):
+            def on_checkpoint(self, step, score, directory, metadata):  # type: ignore[no-untyped-def]
+                deadline = time.monotonic() + 5
+                while len(list((workdir / "checkpoints").iterdir())) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                raise OSError(f"disk full at step {step}")
+
+        # Every step evaluates, so every checkpoint is required and queues behind the first.
+        rec = FailsOnceTheNextIsQueued(self.tmpdir())
+        with self.assertRaisesRegex(OSError, "disk full at step 1"):
+            loop(FakeTask(), workdir, recorder=rec, eval_every_steps=1).run()
+        self.assertEqual(list((workdir / "checkpoints").iterdir()), [])
+
     def test_checkpoints_also_every_n_minutes_of_wall_clock(self) -> None:
         clock = iter(float(t) for t in range(0, 10_000, 100))  # 100 s per monotonic() call
         rec = Recorder(self.tmpdir())

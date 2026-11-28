@@ -284,6 +284,8 @@ class TrainingLoop:
 
         def finish() -> None:
             try:
+                if self._writer_error is not None:
+                    return  # an earlier one failed (the run is ending): drop this one
                 if snapshot is not None:
                     self.task.write_snapshot(snapshot, directory, state_dir / "weights", state_dir / "task")  # type: ignore[attr-defined]
                 if self.callbacks.on_checkpoint:
@@ -307,8 +309,7 @@ class TrainingLoop:
             try:
                 if job is None:
                     return
-                if self._writer_error is None:
-                    job()
+                job()
             except BaseException as exc:  # re-raised on the training thread
                 self._writer_error = exc
             finally:
