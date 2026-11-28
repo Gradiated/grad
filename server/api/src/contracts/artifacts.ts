@@ -47,14 +47,14 @@ export const ImportableFormatSchema = z
 
 export const ArtifactImportSourceSchema = z
   .discriminatedUnion("kind", [
-    z.object({
+    z.strictObject({
       kind: z.literal("upload"),
       upload_id: Sha256HexSchema.openapi({
         description:
           "A tar (optionally gzip) of the artifact's files, uploaded with POST /v1/uploads.",
       }),
     }),
-    z.object({
+    z.strictObject({
       kind: z.literal("hf"),
       repo: HfRepoSchema,
       revision: HfRevisionSchema.optional().openapi({
@@ -70,7 +70,7 @@ export const ArtifactImportSourceSchema = z
   .openapi("ArtifactImportSource");
 
 export const CreateArtifactImportRequestSchema = z
-  .object({
+  .strictObject({
     source: ArtifactImportSourceSchema,
     base_model: ModelIdSchema.openapi({
       description:

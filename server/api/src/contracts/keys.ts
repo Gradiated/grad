@@ -38,7 +38,7 @@ export type PlatformScope = (typeof PLATFORM_SCOPES)[number];
 export type Scope = ApiKeyScope | PlatformScope;
 
 export const CreateApiKeyRequestSchema = z
-  .object({
+  .strictObject({
     name: SlugSchema.openapi({ description: "Key name." }),
     scopes: z.array(ApiKeyScopeSchema).min(1).openapi({
       description:

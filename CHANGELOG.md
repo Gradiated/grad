@@ -7,6 +7,17 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **Breaking (API): request bodies are strict.** Every public request body refuses a field it doesn't declare
+  with 422 `unknown_field` instead of dropping it: run and eval plan/create (the recipe and everything nested
+  in it), dataset create, push, render, filter and score, imports, uploads, sources, secrets, keys, artifact
+  imports, resume and promote. A typo such as a run file's `adapter: {merge_on_exprot: true}` used to train with
+  the default; now the detail names the JSON path and the field it most likely meant:
+  `recipe.adapter.merge_on_exprot: unknown field (did you mean 'merge_on_export'?)` (a nested field set one level
+  too high, `recipe.merge_on_export`, suggests `adapter.merge_on_export`). Free-form maps stay free-form
+  (`metadata`, `pricing`, score maps, record contents); source `filters` are still checked per provider and an
+  unknown one now gets the same hint. Worker endpoints (`/v1/trainer-jobs/*`) still ignore unknown fields, so
+  workers and servers can roll out in either order. The spec marks these schemas `additionalProperties: false`.
+
 ## [0.2.0-alpha.8] - 2026-11-28
 
 A polish release: load-tested at scale, a structural clean-up of the server, faster GPU time per run, and

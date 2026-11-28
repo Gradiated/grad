@@ -16,7 +16,7 @@ import {
   type ResolvedRunConfig,
   type TrainableModel,
 } from "./contracts.js";
-import { invalid } from "./errors.js";
+import { closest, invalid } from "./errors.js";
 import {
   assertFitsOneGpu,
   assertMergedExportFits,
@@ -264,43 +264,12 @@ const assertRecipeSupported = (
   );
 };
 
-/** The closest catalog id by edit distance, when it is a plausible typo. */
-const closestModel = (
-  requested: string,
-  ids: readonly string[],
-): string | undefined => {
-  const distance = (a: string, b: string): number => {
-    let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
-    for (let i = 1; i <= a.length; i += 1) {
-      const row = [i];
-      for (let j = 1; j <= b.length; j += 1) {
-        row[j] = Math.min(
-          (prev[j] ?? 0) + 1,
-          (row[j - 1] ?? 0) + 1,
-          (prev[j - 1] ?? 0) + (a[i - 1] === b[j - 1] ? 0 : 1),
-        );
-      }
-      prev = row;
-    }
-
-    return prev[b.length] ?? 0;
-  };
-  const want = requested.trim().toLowerCase();
-  const best = ids
-    .map((id) => ({ id, d: distance(want, id) }))
-    .sort((x, y) => x.d - y.d)[0];
-
-  return best && best.d <= Math.max(2, Math.floor(want.length / 4))
-    ? best.id
-    : undefined;
-};
-
 /** "Not in the catalog", the closest id, and how to list the catalog. */
 const unknownModelMessage = (
   requested: string,
   catalog: ModelCatalog,
 ): string => {
-  const near = closestModel(
+  const near = closest(
     requested,
     catalog.list().map((m) => m.id),
   );

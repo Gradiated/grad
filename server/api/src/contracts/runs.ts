@@ -13,17 +13,17 @@ import { EvalRubricItemSchema } from "./evals.js";
 
 export const AdapterSpecSchema = z
   .discriminatedUnion("kind", [
-    z.object({
+    z.strictObject({
       kind: z.literal("lora"),
       rank: z.number().int().min(1).max(256).default(32),
       alpha: z.number().int().min(1).max(512).default(32),
       merge_on_export: z.boolean().default(false),
     }),
-    z.object({
+    z.strictObject({
       kind: z.literal("prefix_kv"),
       num_tokens: z.number().int().min(16).max(4096).default(256),
     }),
-    z.object({
+    z.strictObject({
       kind: z.literal("frozen_head"),
     }),
   ])
@@ -32,7 +32,7 @@ export const AdapterSpecSchema = z
 export type AdapterSpec = z.infer<typeof AdapterSpecSchema>;
 
 export const SplitSpecSchema = z
-  .object({
+  .strictObject({
     strategy: z
       .enum(["by_session", "by_group", "random"])
       .default("by_session"),
@@ -795,7 +795,7 @@ export const RunSchema = z
 export type Run = z.infer<typeof RunSchema>;
 
 export const ResumeRunRequestSchema = z
-  .object({
+  .strictObject({
     max_cost_usd: z.number().positive().optional(),
   })
   .openapi("ResumeRunRequest");
@@ -903,7 +903,7 @@ export const CheckpointSchema = z
 export type Checkpoint = z.infer<typeof CheckpointSchema>;
 
 export const PromoteCheckpointRequestSchema = z
-  .object({
+  .strictObject({
     name: SlugSchema.optional(),
   })
   .openapi("PromoteCheckpointRequest");

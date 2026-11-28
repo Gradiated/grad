@@ -153,6 +153,39 @@
       }
     },
     {
+      "name": "422 unknown field with a hint, parsed from detail",
+      "status": 422,
+      "headers": {
+        "content-type": "application/problem+json",
+        "x-request-id": "req_422u"
+      },
+      "body": {
+        "type": "https://gradiated.com/problems/unknown_field",
+        "title": "Unknown field",
+        "status": 422,
+        "detail": "recipe.adapter.merge_on_exprot: unknown field (did you mean 'merge_on_export'?); dataset: Invalid input: expected string, received undefined",
+        "code": "unknown_field",
+        "request_id": "req_422u"
+      },
+      "expect": {
+        "class": "ValidationError",
+        "status": 422,
+        "code": "unknown_field",
+        "request_id": "req_422u",
+        "retryable": false,
+        "field_errors": [
+          {
+            "field": "recipe.adapter.merge_on_exprot",
+            "message": "unknown field (did you mean 'merge_on_export'?)"
+          },
+          {
+            "field": "dataset",
+            "message": "Invalid input: expected string, received undefined"
+          }
+        ]
+      }
+    },
+    {
       "name": "422 with structured errors array",
       "status": 422,
       "headers": {

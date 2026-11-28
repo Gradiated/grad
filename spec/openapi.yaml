@@ -219,6 +219,7 @@ components:
       required:
         - name
         - scopes
+      additionalProperties: false
     Dataset:
       type: object
       properties:
@@ -279,6 +280,7 @@ components:
           description: Free-form metadata stored on the dataset.
       required:
         - name
+      additionalProperties: false
     PushDatasetRequest:
       type: object
       properties:
@@ -295,6 +297,7 @@ components:
           description: Keys merged into the dataset's metadata.
       required:
         - records
+      additionalProperties: false
     DatasetRecord:
       type: object
       properties:
@@ -729,6 +732,7 @@ components:
       required:
         - name
         - kind
+      additionalProperties: false
     EvalModelSummary:
       type: object
       properties:
@@ -835,6 +839,7 @@ components:
               pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
               description: "Name of the view. Default: `<dataset>-f-<hash of source, version and filter>`, so the same filter returns
                 the same view."
+          additionalProperties: false
     DatasetFilter:
       type: object
       properties:
@@ -880,6 +885,7 @@ components:
             maxLength: 160
           maxItems: 200000
           description: Keep only these record ids (what the SDKs send for a filter function they ran locally).
+      additionalProperties: false
     RenderDatasetResponse:
       type: object
       properties:
@@ -975,6 +981,7 @@ components:
           minimum: 1
           maximum: 20
           default: 3
+      additionalProperties: false
     UploadTicket:
       type: object
       properties:
@@ -1028,6 +1035,7 @@ components:
         - filename
         - size_bytes
         - sha256
+      additionalProperties: false
     ImportJob:
       type: object
       properties:
@@ -1145,6 +1153,7 @@ components:
           default: auto
       required:
         - source
+      additionalProperties: false
     ImportSource:
       oneOf:
         - type: object
@@ -1168,6 +1177,7 @@ components:
           required:
             - kind
             - upload_id
+          additionalProperties: false
         - type: object
           properties:
             kind:
@@ -1209,6 +1219,7 @@ components:
           required:
             - kind
             - repo
+          additionalProperties: false
         - type: object
           properties:
             kind:
@@ -1232,6 +1243,7 @@ components:
           required:
             - kind
             - benchmark
+          additionalProperties: false
     HfColumnMapping:
       type: object
       properties:
@@ -1268,6 +1280,7 @@ components:
           minLength: 1
           maxLength: 128
       default: {}
+      additionalProperties: false
     PlanRunResponse:
       type: object
       properties:
@@ -1436,6 +1449,7 @@ components:
                   default: false
               required:
                 - kind
+              additionalProperties: false
             - type: object
               properties:
                 kind:
@@ -1449,6 +1463,7 @@ components:
                   default: 256
               required:
                 - kind
+              additionalProperties: false
             - type: object
               properties:
                 kind:
@@ -1457,6 +1472,7 @@ components:
                     - frozen_head
               required:
                 - kind
+              additionalProperties: false
             - type: object
               properties:
                 kind:
@@ -2011,6 +2027,7 @@ components:
               default: false
           required:
             - kind
+          additionalProperties: false
         - type: object
           properties:
             kind:
@@ -2024,6 +2041,7 @@ components:
               default: 256
           required:
             - kind
+          additionalProperties: false
         - type: object
           properties:
             kind:
@@ -2032,6 +2050,7 @@ components:
                 - frozen_head
           required:
             - kind
+          additionalProperties: false
     RolloutSpec:
       oneOf:
         - type: object
@@ -2184,6 +2203,7 @@ components:
         seed:
           type: integer
           default: 42
+      additionalProperties: false
     Run:
       type: object
       properties:
@@ -3396,6 +3416,7 @@ components:
         max_cost_usd:
           type: number
           exclusiveMinimum: 0
+      additionalProperties: false
     Checkpoint:
       type: object
       properties:
@@ -3610,6 +3631,7 @@ components:
           minLength: 1
           maxLength: 64
           pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
+      additionalProperties: false
     ClaimJobResponse:
       type: object
       properties:
@@ -4777,6 +4799,7 @@ components:
       required:
         - source
         - base_model
+      additionalProperties: false
     ArtifactImportSource:
       oneOf:
         - type: object
@@ -4792,6 +4815,7 @@ components:
           required:
             - kind
             - upload_id
+          additionalProperties: false
         - type: object
           properties:
             kind:
@@ -4818,6 +4842,7 @@ components:
           required:
             - kind
             - repo
+          additionalProperties: false
     ImportableArtifactFormat:
       type: string
       enum:
@@ -5272,10 +5297,12 @@ components:
               - output_id
               - scorer
               - score
+            additionalProperties: false
           minItems: 1
           maxItems: 10000
       required:
         - scores
+      additionalProperties: false
     EvalTaskOutcome:
       type: object
       properties:
@@ -5365,6 +5392,7 @@ components:
       required:
         - name
         - value
+      additionalProperties: false
     Source:
       type: object
       properties:
@@ -5611,6 +5639,7 @@ components:
           example: 900
       required:
         - provider
+      additionalProperties: false
     SourceProvider:
       type: object
       properties:
@@ -5662,6 +5691,7 @@ components:
             min_score: 0.5
       required:
         - kind
+      additionalProperties: false
     UpdateSourceRequest:
       type: object
       properties:
@@ -5716,6 +5746,7 @@ components:
             source doesn't add a version a minute. 0: every sync commits. Manual and full syncs always commit, and so
             does removing the schedule or the source, or the source pausing."
           example: 900
+      additionalProperties: false
       description: Fields left out keep their value. Changes apply from the next sync; traces already synced stay (a full sync
         rebuilds the dataset with the new settings).
     SyncSourceRequest:
@@ -5725,6 +5756,7 @@ components:
           type: boolean
           default: false
           description: Rebuild the dataset from the provider as a new version (ignores the stored watermark).
+      additionalProperties: false
     SourcePageResponse:
       type: object
       properties:

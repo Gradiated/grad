@@ -12,7 +12,7 @@ export const SecretNameSchema = SlugSchema.openapi({
 export const MAX_SECRET_BYTES = 16 * 1024;
 
 export const SetSecretRequestSchema = z
-  .object({
+  .strictObject({
     name: SecretNameSchema,
     value: z
       .string()
@@ -100,7 +100,7 @@ const FILTERS_DESCRIPTION =
   "Which traces to sync; a trace must match every key. Values are a string or a list (any of which matches) unless noted: `tags` (list: every tag), `environment`, `model`, `version`, `release`, `name` (trace name or route), `user_id`, `session_id`, `metadata` (`{key: value}`, each equal), `from`/`to` (ISO 8601: the trace started in [from, to)), `has_feedback` (true: a score or a correction) and `min_score` (a number every score must reach, or `{name: number}`). Score filters are judged on the merged dataset, so feedback that arrives later still counts. LangSmith also takes `filter` (a LangSmith filter expression, AND-ed); gradiated takes `models`, `tasks` and `versions`. Any other key is 422 source_filter_unsupported. The response holds the effective filters (single values as lists).";
 
 export const SourceProviderSchema = z
-  .object({
+  .strictObject({
     kind: z
       .string()
       .min(1)
@@ -172,7 +172,7 @@ const VersionIntervalSchema = z
   });
 
 export const CreateSourceRequestSchema = z
-  .object({
+  .strictObject({
     provider: SourceProviderSchema,
     schedule: ScheduleSchema,
     sample_rate: SampleRateSchema.optional(),
@@ -183,7 +183,7 @@ export const CreateSourceRequestSchema = z
   .openapi("CreateSourceRequest");
 
 export const UpdateSourceRequestSchema = z
-  .object({
+  .strictObject({
     filters: z
       .record(z.string(), z.unknown())
       .optional()
@@ -300,7 +300,7 @@ export const SourceSchema = z
 export type Source = z.infer<typeof SourceSchema>;
 
 export const SyncSourceRequestSchema = z
-  .object({
+  .strictObject({
     full: z.boolean().default(false).openapi({
       description:
         "Rebuild the dataset from the provider as a new version (ignores the stored watermark).",

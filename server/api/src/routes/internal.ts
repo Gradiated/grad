@@ -22,7 +22,7 @@ import type { Clock } from "../clock.js";
 import {
   ApiError,
   insufficientScope,
-  issuesOf,
+  bodyInvalid,
   parseBearer,
   unauthorized,
   validationFailed,
@@ -133,7 +133,7 @@ export const createInternalApp = (deps: {
     const orchestrator = c.get("orchestrator");
     const parsed = MintWorkerTokenSchema.safeParse(await readJson(c));
     if (!parsed.success) {
-      throw validationFailed(issuesOf(parsed.error, "body"));
+      throw bodyInvalid(parsed.error);
     }
     const input = parsed.data;
     const denied = input.kinds.filter((k) => !orchestrator.kinds.includes(k));

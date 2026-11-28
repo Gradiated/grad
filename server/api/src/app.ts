@@ -5,7 +5,7 @@ import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 
 import type { AppDependencies } from "./deps.js";
-import { ApiError, issuesOf, parseBearer, validationFailed } from "./errors.js";
+import { ApiError, bodyInvalid, parseBearer } from "./errors.js";
 import { largeBodyGate, unauthenticatedGuard } from "./http-guards.js";
 import { documentIdempotencyHeader } from "./idempotency.js";
 import { registerArtifactRoutes } from "./routes/artifacts.js";
@@ -81,7 +81,7 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
   const app = new OpenAPIHono<AppEnv>({
     defaultHook: (result) => {
       if (!result.success) {
-        throw validationFailed(issuesOf(result.error, "body"));
+        throw bodyInvalid(result.error);
       }
 
       return undefined;

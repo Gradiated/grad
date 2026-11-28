@@ -352,8 +352,10 @@ describe("datasets, uploads and imports", () => {
       body: { records: [{ foo: "bar" }] },
     });
     expect(unknown.status).toBe(422);
-    expect(unknown.body).toMatchObject({ code: "validation_error" });
-    expect(String((unknown.body as { detail: string }).detail)).toMatch(/foo/);
+    expect(unknown.body).toMatchObject({ code: "unknown_field" });
+    expect(String((unknown.body as { detail: string }).detail)).toMatch(
+      /^records\.0\.foo: unknown field \(fields here: schema, id, /,
+    );
   });
 
   it("plans the documented DPO trajectory-group format and rejects shapes a recipe cannot train", async () => {

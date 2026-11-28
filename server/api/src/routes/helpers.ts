@@ -4,12 +4,7 @@ import { z } from "@hono/zod-openapi";
 
 import { hasScope, type AuthPrincipal } from "../adapters.js";
 import { ProblemSchema, type Scope } from "../contracts.js";
-import {
-  ApiError,
-  insufficientScope,
-  issuesOf,
-  validationFailed,
-} from "../errors.js";
+import { ApiError, insufficientScope, bodyInvalid } from "../errors.js";
 import {
   ObjectNotFoundError,
   StorageUnavailableError,
@@ -241,7 +236,7 @@ export const optionalJson = async <T extends z.ZodType>(
     }
   }
   const parsed = schema.safeParse(raw);
-  if (!parsed.success) throw validationFailed(issuesOf(parsed.error, "body"));
+  if (!parsed.success) throw bodyInvalid(parsed.error);
 
   return parsed.data;
 };

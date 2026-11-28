@@ -1,5 +1,75 @@
 import { z } from "@hono/zod-openapi";
 
+import { closest } from "../errors.js";
+
+type Shape = Readonly<Record<string, z.core.$ZodType>>;
+
+/** The object shapes a field's schema accepts, through optional, default, union, ... */
+const shapesOf = (schema: z.core.$ZodType | undefined): Shape[] => {
+  const def = schema?._zod.def;
+  switch (def?.type) {
+    case "object":
+      return [(def as z.core.$ZodObjectDef).shape];
+    case "optional":
+    case "nullable":
+    case "default":
+    case "prefault":
+    case "readonly":
+    case "nonoptional":
+    case "catch":
+      return shapesOf((def as z.core.$ZodOptionalDef).innerType);
+    case "pipe":
+      return shapesOf((def as z.core.$ZodPipeDef).in);
+    case "union":
+      return (def as z.core.$ZodUnionDef).options.flatMap(shapesOf);
+    default:
+      return [];
+  }
+};
+
+/**
+ * The field an unknown key in `shape` most likely meant: one of its own, or
+ * one a level down (`merge_on_export` in a recipe: `adapter.merge_on_export`).
+ */
+const meantField = (key: string, shape: Shape): string | undefined => {
+  const nested = Object.entries(shape).flatMap(([field, schema]) =>
+    shapesOf(schema).flatMap((inner) =>
+      Object.keys(inner).map((k) => [`${field}.${k}`, k] as const),
+    ),
+  );
+
+  return closest(key, [...Object.keys(shape), ...nested]);
+};
+
+/**
+ * Request bodies are strict: an unknown key is a 422 naming the key and the
+ * field it most likely meant, else the fields there are (`issuesOf` puts a
+ * single key in the path). No "; " in the text: the SDKs split on it.
+ */
+z.config({
+  customError: (issue) => {
+    if (issue.code !== "unrecognized_keys") return undefined;
+    const shape = shapesOf(issue.inst as z.core.$ZodType | undefined)[0] ?? {};
+    const keys = issue.keys.map((key) => ({
+      key,
+      meant: meantField(key, shape),
+    }));
+    const fields = keys.some((k) => !k.meant)
+      ? ` (fields here: ${Object.keys(shape).join(", ")})`
+      : "";
+    const [only] = keys;
+    if (keys.length === 1 && only) {
+      return only.meant
+        ? `unknown field (did you mean '${only.meant}'?)`
+        : `unknown field${fields}`;
+    }
+
+    return `unknown fields ${keys
+      .map((k) => `'${k.key}'${k.meant ? ` (did you mean '${k.meant}'?)` : ""}`)
+      .join(", ")}${fields}`;
+  },
+});
+
 export const SlugSchema = z
   .string()
   .min(1)

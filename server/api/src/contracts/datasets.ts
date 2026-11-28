@@ -109,7 +109,7 @@ export const DatasetSchema = z
 export type Dataset = z.infer<typeof DatasetSchema>;
 
 export const CreateDatasetRequestSchema = z
-  .object({
+  .strictObject({
     name: SlugSchema.openapi({
       description:
         "Dataset name: lowercase letters, digits, `.`, `_` and `-`, unique in the workspace.",
@@ -124,7 +124,7 @@ export const CreateDatasetRequestSchema = z
 export const MAX_PUSH_RECORDS = 50_000;
 
 export const PushDatasetRequestSchema = z
-  .object({
+  .strictObject({
     records: z.array(DatasetRecordSchema).min(1).max(MAX_PUSH_RECORDS).openapi({
       description:
         "Records to append; together they become the next dataset version.",
@@ -147,7 +147,7 @@ export const DatasetRecordsPageSchema = z
   .openapi("DatasetRecordsPage");
 
 export const RenderDatasetRequestSchema = z
-  .object({
+  .strictObject({
     model: ModelIdSchema.default("qwen/qwen3-8b"),
     train_on: z.enum(["last", "all_assistant"]).default("last"),
     thinking: z.enum(["auto", "on", "off"]).default("auto"),
@@ -211,7 +211,7 @@ export const UploadTicketSchema = z
 export type UploadTicket = z.infer<typeof UploadTicketSchema>;
 
 export const CreateUploadRequestSchema = z
-  .object({
+  .strictObject({
     purpose: z.enum(["dataset_import", "artifact_import"]).openapi({
       description:
         "dataset_import (needs datasets:write) or artifact_import (artifacts:write).",
@@ -237,7 +237,7 @@ export const CONNECTOR_NAMES = [
 ] as const;
 
 export const HfColumnMappingSchema = z
-  .object({
+  .strictObject({
     messages: z.string().min(1).max(128).optional(),
     prompt: z.string().min(1).max(128).optional(),
     completion: z.string().min(1).max(128).optional(),
@@ -271,12 +271,12 @@ export const HfRevisionSchema = z
 
 export const ImportSourceSchema = z
   .discriminatedUnion("kind", [
-    z.object({
+    z.strictObject({
       kind: z.literal("upload"),
       upload_id: z.string().min(1).max(160),
       format: z.enum(["auto", "jsonl", "json", "parquet"]).default("auto"),
     }),
-    z.object({
+    z.strictObject({
       kind: z.literal("hf"),
       repo: HfRepoSchema,
       split: z.string().min(1).max(64).default("train"),
@@ -289,7 +289,7 @@ export const ImportSourceSchema = z
           "Name of a workspace secret holding a Hugging Face token, for gated or private datasets. The worker receives the token at claim time.",
       }),
     }),
-    z.object({
+    z.strictObject({
       kind: z.literal("benchmark"),
       benchmark: z.enum(BENCHMARK_NAMES).openapi({
         description:
@@ -303,7 +303,7 @@ export const ImportSourceSchema = z
   .openapi("ImportSource");
 
 export const CreateImportRequestSchema = z
-  .object({
+  .strictObject({
     source: ImportSourceSchema,
     connector: z.enum(CONNECTOR_NAMES).default("auto"),
   })
@@ -373,7 +373,7 @@ export const MAX_FILTER_IDS = 200_000;
 const TimeBoundSchema = z.union([IsoTimestampSchema, z.iso.date()]);
 
 export const DatasetFilterSchema = z
-  .object({
+  .strictObject({
     scores: z
       .record(
         z.string().min(1).max(128),

@@ -21,7 +21,7 @@ export const BINARY_RUBRIC_KINDS = ["regex", "validator"] as const;
 export const MAX_REGEX_PATTERN_LENGTH = 256;
 
 export const EvalRubricItemSchema = z
-  .object({
+  .strictObject({
     name: z
       .string()
       .min(1)
@@ -367,10 +367,10 @@ export const EvalOutputSchema = z
 export type EvalOutput = z.infer<typeof EvalOutputSchema>;
 
 export const PostEvalScoresRequestSchema = z
-  .object({
+  .strictObject({
     scores: z
       .array(
-        z.object({
+        z.strictObject({
           output_id: z.string().min(1),
           scorer: z.string().min(1).max(80),
           score: z.number().min(0).max(1),

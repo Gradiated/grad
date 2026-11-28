@@ -1,7 +1,7 @@
 import { z } from "@hono/zod-openapi";
 
 import { SOURCE_FILTER_KEYS, type SourceProviderKind } from "../contracts.js";
-import { invalid } from "../errors.js";
+import { closest, invalid } from "../errors.js";
 
 /**
  * Validates a source's filters and returns the effective ones (single values
@@ -48,6 +48,12 @@ const VALUES: Record<string, z.ZodType> = {
   versions: list,
 };
 
+const hintFor = (key: string, allowed: readonly string[]): string => {
+  const near = closest(key, allowed);
+
+  return near ? ` (did you mean '${near}'?)` : "";
+};
+
 export const effectiveFilters = (
   kind: SourceProviderKind,
   filters: Record<string, unknown> | undefined,
@@ -59,7 +65,7 @@ export const effectiveFilters = (
     if (!allowed.includes(key) || !schema) {
       throw invalid(
         "source_filter_unsupported",
-        `The ${kind} source has no filter '${key}'. Its filters: ${allowed.join(", ")}.`,
+        `The ${kind} source has no filter '${key}'${hintFor(key, allowed)}. Its filters: ${allowed.join(", ")}.`,
       );
     }
     const parsed = schema.safeParse(value);

@@ -40,7 +40,7 @@ local stub that answers 404).
 
 --api-examples sends every request body the generated API reference shows
 (components/docs/training/api-examples.json, next to DOCS) to a live stack, in file order, and
-fails on any the server can't parse (400, or 422 validation_error). The core creates must
+fails on any the server can't parse (400, or 422 validation_error or unknown_field). The core creates must
 succeed; the rest may answer with a state error (a 404 for a placeholder id, a 409, a 501).
 With --capture FILE it then waits for the run, GETs every read endpoint and writes each 2xx
 response there, redacted: the API reference shows these recorded responses
@@ -924,7 +924,7 @@ def api_examples_check(examples_path: Path, base_url: str, api_key: str, capture
         res = send(op_id, body)
         problem = res.json() if "json" in res.headers.get("content-type", "") else {}
         code = problem.get("code") if res.status_code >= 400 else None
-        unparsed = res.status_code == 400 or code == "validation_error"
+        unparsed = res.status_code == 400 or code in ("validation_error", "unknown_field")
         ok = res.status_code < 300 if op_id in API_EXAMPLES_MUST_SUCCEED else not unparsed
         failures += not ok
         detail = f" {code}: {problem.get('detail', '')[:160]}" if code else ""
