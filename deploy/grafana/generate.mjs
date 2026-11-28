@@ -262,7 +262,7 @@ const platform = dashboard({
       title: "Overview",
       panels: [
         { type: "stat", w: 3, h: 4, title: "API replicas", description: "grad-server replicas Prometheus scrapes (0: down, or the scrape is broken).", noValue: "0", targets: [q(`count(grad_build_info${s()})`)] },
-        { type: "stat", w: 3, h: 4, title: "5xx ratio", unit: "ratio", thresholds: [[0.01, "orange"], [0.05, "red"]], description: "Share of API requests answered with a 5xx.", targets: [q(ratio(`${rate("grad_http_requests_total", "", 'status_class="5xx"')} or vector(0)`, rate("grad_http_requests_total")))] },
+        { type: "stat", w: 3, h: 4, title: "5xx ratio", unit: "ratio", thresholds: [[0.01, "orange"], [0.05, "red"]], description: "Share of API requests answered with a 5xx. A deliberate 501 (a capability this server lacks) is its own status class and doesn't count.", targets: [q(ratio(`${rate("grad_http_requests_total", "", 'status_class="5xx"')} or vector(0)`, rate("grad_http_requests_total")))] },
         { type: "stat", w: 3, h: 4, title: "p95 latency", unit: "s", thresholds: [[1, "orange"], [5, "red"]], targets: [q(p95("grad_http_request_duration_seconds"))] },
         { type: "stat", w: 3, h: 4, title: "Jobs waiting", description: "Claimable queued jobs, plus runs waiting for a GPU that fits.", targets: [q(`sum(max by (kind, status) (grad_jobs${s('status=~"queued|waiting_for_compute"')}))`)] },
         { type: "stat", w: 3, h: 4, title: "Oldest waiting", unit: "s", thresholds: [[600, "orange"], [1800, "red"]], targets: [q(`max(grad_job_oldest_queued_age_seconds${s()})`)] },

@@ -226,7 +226,7 @@
       "type": "stat",
       "id": 3,
       "title": "5xx ratio",
-      "description": "Share of API requests answered with a 5xx.",
+      "description": "Share of API requests answered with a 5xx. A deliberate 501 (a capability this server lacks) is its own status class and doesn't count.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"

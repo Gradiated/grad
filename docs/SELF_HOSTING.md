@@ -377,7 +377,7 @@ With `networkPolicy.enabled`, `metrics.allowFrom` says who may reach the metrics
 
 | Alert | Fires when | Setting |
 | --- | --- | --- |
-| `GradApiErrorRateHigh` | More than 5% of API requests return 5xx over 5 minutes (at more than 0.1 requests/s) | `error5xxRatio` |
+| `GradApiErrorRateHigh` | More than 5% of API requests return 5xx over 5 minutes (at more than 0.1 requests/s). A 501, a capability the server lacks by design (`keys_managed_by_cloud`, evals without `GRAD_INFERENCE_BASE_URL`), is its own `status_class="501"` and doesn't count | `error5xxRatio` |
 | `GradJobQueuedTooLong` | The oldest claimable job of a kind has waited over 30 minutes, for 5 minutes (the queue is stuck) | `oldestQueuedSeconds` |
 | `GradRunSetupSlow` | Runs take over 10 minutes (p90 over an hour) from claim to their first training step, for 30 minutes | `runSetupSeconds` |
 | `GradNoWorkersForQueuedJobs` | Train, import or eval jobs are queued and no worker of that kind has been online for 15 minutes | |
@@ -398,7 +398,7 @@ With `networkPolicy.enabled`, `metrics.allowFrom` says who may reach the metrics
 Each alert's `runbook_url` points at its entry here, at the chart's release tag. `kubectl` lines assume the release `grad` in namespace `grad`; every 5xx log line carries `request_id` and `trace_id`, and every job's lines carry `job_id`.
 
 #### GradApiErrorRateHigh
-More than 5% of API requests return 5xx. `kubectl -n grad logs -l app.kubernetes.io/component=api --since=15m | grep '"level":"error"'` shows the cause: `database_unavailable` (see [GradDatabaseErrors](#graddatabaseerrors)), `storage_unavailable` (see [GradStorageErrors](#gradstorageerrors)), `auth_unavailable` (Cloud: the auth view), `storage_object_missing` (the bucket lost objects the database names, or was restored from a copy older than the database: see [Backup and restore](#backup-and-restore)), or `internal_error` with a stack (a bug: report it with the `request_id`). If one replica alone fails (`sum by (pod)` on `grad_http_requests_total`), delete that pod.
+More than 5% of API requests return 5xx (501s, logged at `info`, don't count). `kubectl -n grad logs -l app.kubernetes.io/component=api --since=15m | grep '"level":"error"'` shows the cause: `database_unavailable` (see [GradDatabaseErrors](#graddatabaseerrors)), `storage_unavailable` (see [GradStorageErrors](#gradstorageerrors)), `auth_unavailable` (Cloud: the auth view), `storage_object_missing` (the bucket lost objects the database names, or was restored from a copy older than the database: see [Backup and restore](#backup-and-restore)), or `internal_error` with a stack (a bug: report it with the `request_id`). If one replica alone fails (`sum by (pod)` on `grad_http_requests_total`), delete that pod.
 
 #### GradJobQueuedTooLong
 The oldest claimable job of a kind has waited 30 minutes. Check that the kind's pool has running pods (`kubectl -n grad get pods -l app.kubernetes.io/component=worker`), that KEDA scaled it (`kubectl -n grad get scaledobject`), and, for `train`, that a GPU node fits the run (`grad_jobs_unfit` counts runs that need more GPU memory than any online worker has). Jobs held only by their workspace's running cap don't count here.

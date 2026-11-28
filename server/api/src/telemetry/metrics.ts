@@ -113,12 +113,12 @@ export const metrics = {
   // HTTP
   httpRequests: counter(
     "grad_http_requests_total",
-    "HTTP requests by route template, method and status class.",
+    "HTTP requests by route template, method and status class (`501`, a capability this server lacks by design, is its own class).",
     ["method", "route", "status_class"],
   ),
   httpDuration: histogram(
     "grad_http_request_duration_seconds",
-    "HTTP request duration by route template, method and status class.",
+    "HTTP request duration by route template, method and status class (`501`, a capability this server lacks by design, is its own class).",
     ["method", "route", "status_class"],
     BUCKETS.fast,
   ),
@@ -529,9 +529,17 @@ export const observeCheckpoint = (
   }
 };
 
-/** `2xx`, `4xx`, ... */
+/**
+ * `2xx`, `4xx`, `5xx`, ... A 501 is its own class: the server lacks that
+ * capability by design (keys managed by Cloud, evals without inference), so
+ * it stays out of the 5xx ratio and GradApiErrorRateHigh.
+ */
 export const statusClass = (status: number): string =>
-  `${Math.floor(status / 100)}xx`;
+  status === 501 ? "501" : `${Math.floor(status / 100)}xx`;
+
+/** A response the server failed to give: a 5xx other than a deliberate 501. */
+export const isServerFault = (status: number): boolean =>
+  status >= 500 && status !== 501;
 
 /** The model family label: `qwen/qwen3-8b` -> `qwen3`. */
 export const modelFamily = (model: string): string =>

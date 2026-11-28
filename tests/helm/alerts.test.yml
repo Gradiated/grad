@@ -70,6 +70,17 @@ tests:
       - eval_time: 18m
         alertname: GradJobFailureRateHigh
 
+  # 10% of requests are deliberate 501s (keys managed by Cloud, no inference for evals) at 2 req/s: quiet.
+  - interval: 1m
+    input_series:
+      - series: 'grad_http_requests_total{namespace="t", service="g-grad-api", pod="a", route="/v1/runs", method="GET", status_class="2xx"}'
+        values: '0+108x30'
+      - series: 'grad_http_requests_total{namespace="t", service="g-grad-api", pod="a", route="/v1/keys", method="GET", status_class="501"}'
+        values: '0+12x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GradApiErrorRateHigh
+
   # 10% of requests fail with 5xx at 2 req/s: fires; the maintenance tick stopped advancing: fires.
   - interval: 1m
     input_series:

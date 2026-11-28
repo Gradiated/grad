@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   createLocalApiKeyAuth,
@@ -11,6 +11,7 @@ import {
 import { buildOpenApiDocument } from "../src/app.js";
 import { ApiError } from "../src/errors.js";
 import { isDatabaseUnavailable } from "../src/store/postgres/db.js";
+import { metrics } from "../src/telemetry/metrics.js";
 import {
   ADMIN_KEY,
   makeTestApp,
@@ -117,6 +118,35 @@ describe("grad-server HTTP API", () => {
       }
       expect((await cloud.json("/v1/base-models")).status).toBe(200);
     } finally {
+      await cloud.close();
+    }
+  });
+
+  it("logs and counts a deliberate 501 apart from server faults", async () => {
+    const cloud = await makeTestApp({ settings: { keysManagedByCloud: true } });
+    const lines = vi.spyOn(console, "log").mockImplementation(() => {});
+    const keys5xx = async (statusClass: string) =>
+      (await metrics.httpRequests.get()).values
+        .filter((v) => {
+          const labels: Record<string, unknown> = v.labels;
+
+          return (
+            labels.route === "/v1/keys" && labels.status_class === statusClass
+          );
+        })
+        .reduce((sum, v) => sum + v.value, 0);
+    try {
+      const before = await keys5xx("5xx");
+      expect((await cloud.json("/v1/keys")).status).toBe(501);
+
+      expect(await keys5xx("5xx")).toBe(before);
+      expect(await keys5xx("501")).toBeGreaterThanOrEqual(1);
+      const logged = lines.mock.calls
+        .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>)
+        .filter((l) => l.msg === "request" && l.status === 501);
+      expect(logged.map((l) => l.level)).toEqual(["info"]);
+    } finally {
+      lines.mockRestore();
       await cloud.close();
     }
   });

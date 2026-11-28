@@ -2,7 +2,12 @@ import type { Context, MiddlewareHandler } from "hono";
 import { matchedRoutes } from "hono/route";
 
 import { log, withLogContext } from "./log.js";
-import { metrics, secondsSince, statusClass } from "./metrics.js";
+import {
+  isServerFault,
+  metrics,
+  secondsSince,
+  statusClass,
+} from "./metrics.js";
 import { contextFromHeaders, SpanKind, withSpan } from "./tracing.js";
 
 /** Requests slower than this are logged (warn). */
@@ -23,7 +28,7 @@ const routeTemplate = (c: Context): string =>
 /**
  * Per-request telemetry: grad_http_* metrics, a server span joined to an
  * incoming W3C traceparent, a log context (request_id, job_id), and a log
- * line for 5xx and slow requests only.
+ * line for 5xx (a deliberate 501 at info) and slow requests only.
  */
 export const httpTelemetry =
   (): MiddlewareHandler =>
@@ -52,8 +57,10 @@ export const httpTelemetry =
           "http.route": labels.route,
           "http.response.status_code": status,
         });
-        if (status >= 500 || seconds >= SLOW_REQUEST_SECONDS) {
-          log(status >= 500 ? "error" : "warn", "request", {
+        const fault = isServerFault(status);
+        const slow = seconds >= SLOW_REQUEST_SECONDS;
+        if (fault || slow || status === 501) {
+          log(fault ? "error" : slow ? "warn" : "info", "request", {
             method,
             route: labels.route,
             status,
@@ -80,7 +87,7 @@ export const httpTelemetry =
             await served(span);
             if (!span) return;
             span.updateName(`${method} ${routeTemplate(c)}`);
-            if (c.res.status >= 500) span.setStatus({ code: 2 });
+            if (isServerFault(c.res.status)) span.setStatus({ code: 2 });
           },
           {
             kind: SpanKind.SERVER,

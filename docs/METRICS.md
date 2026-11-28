@@ -23,9 +23,9 @@ grad-server serves these at `/metrics` in the Prometheus text format, plus the d
 | `grad_eval_judge_calls_total` | counter | `result` | Judge calls evals made, by result (ok, error). |
 | `grad_eval_outputs_total` | counter | `result` | Model outputs evals generated, by result (ok, error). |
 | `grad_http_errors_total` | counter | `code` | problem+json error responses by error code (queue_limit, lease_lost, auth_unavailable, ...). |
-| `grad_http_request_duration_seconds` | histogram | `method`, `route`, `status_class` | HTTP request duration by route template, method and status class. |
+| `grad_http_request_duration_seconds` | histogram | `method`, `route`, `status_class` | HTTP request duration by route template, method and status class (`501`, a capability this server lacks by design, is its own class). |
 | `grad_http_requests_in_flight` | gauge |  | HTTP requests being served. |
-| `grad_http_requests_total` | counter | `method`, `route`, `status_class` | HTTP requests by route template, method and status class. |
+| `grad_http_requests_total` | counter | `method`, `route`, `status_class` | HTTP requests by route template, method and status class (`501`, a capability this server lacks by design, is its own class). |
 | `grad_import_records_total` | counter | `kind`, `result` | Records import workers posted, by kind (import, sync) and result (accepted, dropped). |
 | `grad_job_attempts_total` | counter | `kind` | Job attempts started (claims). |
 | `grad_job_claim_latency_seconds` | histogram | `kind` | Time from creating a job to its first claim. |
