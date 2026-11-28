@@ -1,9 +1,10 @@
 """SFT: LoRA on a causal LM with assistant-only, thinking-aware loss masks and packing.
 
-Examples in an optimizer batch are packed into rows of up to ``max_seq_len`` tokens. Each
-example gets its own position ids and a block-diagonal causal mask, so no token attends
-across examples. On CUDA a micro-batch is one unpadded row cut at example boundaries for varlen
-flash attention (no dense mask); on CPU it is padded rows with a dense block-diagonal mask. ``reduction="per_example"`` averages the loss within each example and then
+On CUDA the examples of an optimizer batch are packed: a micro-batch is one unpadded row cut
+at example boundaries for varlen flash attention, each example with its own position ids, so
+no token attends across examples. Models whose layers can't be cut that way (linear
+attention, see ``torch_common.packable``) and CPU runs train one example per padded row.
+``reduction="per_example"`` averages the loss within each example and then
 over the batch; ``"per_token"`` averages over every trained token in the batch. Both are
 normalized over the whole optimizer batch, so micro-batching (gradient accumulation) gives
 the same gradient as one big batch.
@@ -55,7 +56,7 @@ class SFTTask(TorchTask):
         if self.merge:
             tc.check_merged_export_fits(base_lm)
         self.max_len = tc.model_max_len(base_lm, spec)
-        self.varlen = base_lm.config._attn_implementation == tc.VARLEN_ATTENTION
+        self.varlen = tc.uses_varlen(base_lm)
         self.stats = {"skipped_no_messages": 0, "skipped_no_trained_tokens": 0, "truncated": 0}
         with setup_step("tokenize"):
             self.train_examples = self._encode(train)
@@ -101,7 +102,7 @@ class SFTTask(TorchTask):
         n = len(examples)
         loss_sum = 0.0
         correct_sum = 0.0
-        rows = tc.pack_rows(lengths, self.max_len)
+        rows = tc.batch_rows(lengths, self.max_len, self.varlen)
         for group in tc.group_rows(rows, lengths, self.micro_batch_tokens):
             batch = tc.collate_packed(group, examples, self.pad_id, self.device, varlen=self.varlen)
             with torch.set_grad_enabled(grad):
@@ -158,7 +159,7 @@ class SFTTask(TorchTask):
             "reduction": self.spec.reduction,
             "max_seq_len": self.max_len,
             "adapter": {**self.lora, "kind": "lora", "merge_on_export": self.merge},
-            "packing": "block_diagonal",
+            "packing": "varlen" if self.varlen else "padded",
         }
 
     def final_report(self) -> dict[str, Any]:

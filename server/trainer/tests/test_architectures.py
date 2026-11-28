@@ -1,0 +1,216 @@
+"""Qwen3.5+ and Gemma 4 on tiny random models (CPU): what the trainer must get right for each
+architecture, from the shrunk configs in fixtures/tiny_configs (the real configs with small
+dimensions; no download).
+
+- Packed examples never see each other: grad's loss for a batch equals each example run alone
+  through the model's own forward (sliding windows, logit soft-capping and linear attention
+  included). Linear-attention models are not packable and train on padded rows.
+- LoRA adapts only the language model of a multimodal checkpoint, and the exported adapter loads.
+- SFT and DPO run end to end with each family's chat template.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+from helpers import QWEN_ID, Recorder, TorchCase, run_recipe
+
+CONFIGS = Path(__file__).parent / "fixtures" / "tiny_configs"
+# config file -> (catalog-style id, template revision)
+ARCHS = {
+    "qwen3_5": ("test/tiny-qwen3.5", "qwen3.5@1"),
+    "qwen3_5_moe": ("test/tiny-qwen3.6-moe", "qwen3.6@1"),
+    "gemma4_e": ("test/tiny-gemma4-e", "gemma4-e@1"),
+    "gemma4": ("test/tiny-gemma4", "gemma4@1"),
+    "gemma4_moe": ("test/tiny-gemma4-moe", "gemma4@1"),
+    "gemma4_unified": ("test/tiny-gemma4-unified", "gemma4@1"),
+}
+_built: dict[str, Path] = {}
+
+
+def build(name: str) -> Path:
+    """The tiny model of ``name`` (random weights, the dev Qwen3 tokenizer), built once."""
+    if name not in _built:
+        _built[name] = _build(name)
+    # TorchCase re-registers the dev models in GRAD_MODEL_PATHS per class: add these each time.
+    paths = json.loads(os.environ.get("GRAD_MODEL_PATHS", "{}"))
+    paths.update({ARCHS[n][0]: str(p) for n, p in _built.items()})
+    os.environ["GRAD_MODEL_PATHS"] = json.dumps(paths)
+    return _built[name]
+
+
+def _build(name: str) -> Path:
+    import torch
+    import transformers
+    from transformers import AutoTokenizer
+
+    from fixtures.tiny_models import ensure_tiny_models
+
+    tokenizer_dir = ensure_tiny_models()[QWEN_ID]
+    vocab = len(AutoTokenizer.from_pretrained(str(tokenizer_dir)))
+    raw = json.loads((CONFIGS / f"{name}.json").read_text())
+    text = raw["text_config"]
+    text["vocab_size"] = max(vocab, 512)
+    if "vocab_size_per_layer_input" in text:
+        text["vocab_size_per_layer_input"] = text["vocab_size"]
+    config = transformers.AutoConfig.for_model(raw.pop("model_type"), **raw)
+    torch.manual_seed(0)
+    model = getattr(transformers, raw["architectures"][0])(config)
+    root = Path(tempfile.mkdtemp(prefix=f"grad-tiny-{name}-"))
+    model.save_pretrained(str(root))
+    for item in tokenizer_dir.iterdir():
+        if item.name.startswith(("tokenizer", "special_tokens", "chat_template")):
+            shutil.copy(item, root / item.name)
+    return root
+
+
+def tearDownModule() -> None:
+    for path in _built.values():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def resolved(name: str):
+    from grad_trainer.models import resolve_model
+
+    build(name)
+    return resolve_model(ARCHS[name][0])
+
+
+class PackingTests(TorchCase):
+    def _alone_and_batched(self, name: str, varlen: bool) -> tuple[list[float], list[float], bool]:
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+
+        with mock.patch.object(tc, "use_varlen", return_value=varlen):
+            lm = tc.load_causal_lm(resolved(name), torch.device("cpu"), packed=True).eval()
+        # The reference: the model's own SDPA forward, one example at a time.
+        ref = tc.load_causal_lm(resolved(name), torch.device("cpu")).eval()
+        with torch.no_grad():
+            for model in (lm, ref):
+                model.lm_head.weight.mul_(40)  # logits past the soft cap, so a missing cap shows
+        torch.manual_seed(1)
+        lengths = [37, 20, 50]  # longer than the tiny sliding window (8)
+        seqs = [torch.randint(3, 400, (n,)) for n in lengths]
+        examples = [(s.numpy(), torch.ones(n, dtype=torch.bool).numpy()) for s, n in zip(seqs, lengths)]
+        with torch.no_grad():
+            alone = torch.cat(
+                [torch.nn.functional.cross_entropy(ref(input_ids=s[None]).logits[0, :-1].float(), s[1:], reduction="none") for s in seqs]
+            )
+            uses = tc.uses_varlen(lm)
+            batch = tc.collate_packed(tc.batch_rows(lengths, 4096, uses), examples, 0, torch.device("cpu"), varlen=uses)
+            losses, seg, _ = tc.packed_token_losses(lm, batch)
+        order = torch.argsort(seg, stable=True)
+        return alone.tolist(), losses[order].tolist(), uses
+
+    def test_no_example_sees_another(self) -> None:
+        for name in ARCHS:
+            for varlen in (True, False):
+                with self.subTest(name, varlen=varlen):
+                    alone, batched, uses = self._alone_and_batched(name, varlen)
+                    # Linear attention (Qwen3.5+) never packs: it would carry state across examples.
+                    self.assertEqual(uses, varlen and not name.startswith("qwen3_5"))
+                    self.assertEqual(len(alone), len(batched))
+                    self.assertLess(max(abs(a - b) for a, b in zip(alone, batched)), 1e-3)
+
+    def test_softcap_and_sliding_windows_are_what_the_model_computes(self) -> None:
+        from grad_trainer.backends import torch_common as tc
+
+        lm_config = json.loads((CONFIGS / "gemma4.json").read_text())["text_config"]
+        self.assertEqual((lm_config["final_logit_softcapping"], lm_config["sliding_window"]), (30.0, 8))
+        with mock.patch.object(tc, "logit_softcap", return_value=None):
+            alone, batched, _ = self._alone_and_batched("gemma4", True)
+        self.assertGreater(max(abs(a - b) for a, b in zip(alone, batched)), 0.1)
+
+
+class LoraTests(TorchCase):
+    def test_only_the_language_model_is_adapted_and_the_adapter_reloads(self) -> None:
+        import torch
+        from peft import PeftModel
+        from safetensors.torch import load_file
+
+        from grad_trainer.backends import torch_common as tc
+
+        for name in ("gemma4_e", "qwen3_5_moe", "gemma4_moe"):
+            with self.subTest(name):
+                res = resolved(name)
+                model = tc.apply_lora(tc.load_causal_lm(res, torch.device("cpu")), {"rank": 4, "alpha": 8})
+                trainable = [n for n, p in model.named_parameters() if p.requires_grad]
+                self.assertTrue(trainable)
+                self.assertTrue(all(".language_model." in n and "lora_" in n for n in trainable), trainable[:5])
+                out = self.tmpdir()
+                tc.export_peft_adapter(model, out, res)
+                keys = list(load_file(str(out / "adapter_model.safetensors")))
+                self.assertTrue(all(k.startswith("base_model.model.model.language_model.layers.") for k in keys), keys[:3])
+                config = json.loads((out / "adapter_config.json").read_text())
+                self.assertEqual(config["target_modules"], sorted(tc.DEFAULT_LORA_TARGETS))
+                ids = torch.tensor([[3, 7, 11, 2]])
+                with torch.no_grad():
+                    want = model(input_ids=ids).logits
+                    again = PeftModel.from_pretrained(tc.load_causal_lm(res, torch.device("cpu")), str(out)).eval()
+                    self.assertLess(float((again(input_ids=ids).logits - want).abs().max()), 1e-4)
+
+
+RECORDS = [
+    {
+        "id": f"r{i}",
+        "session_id": f"s{i}",
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": f"How do I reset my password {i}?"},
+            {"role": "assistant", "content": "Open Settings and choose Reset Password."},
+        ],
+    }
+    for i in range(12)
+]
+PAIRS = [
+    {
+        "id": f"p{i}",
+        "session_id": f"s{i}",
+        "prompt": f"How do I reset my password {i}?",
+        "chosen": "Open Settings and choose Reset Password.",
+        "rejected": "I don't know.",
+    }
+    for i in range(12)
+]
+
+
+class RecipeTests(TorchCase):
+    def test_sft_and_dpo_train_each_family(self) -> None:
+        for name, recipe in (("qwen3_5", "sft"), ("gemma4_e", "sft"), ("gemma4_unified", "sft"), ("qwen3_5", "dpo"), ("gemma4", "dpo")):
+            with self.subTest(name, recipe=recipe):
+                build(name)
+                model_id, template = ARCHS[name]
+                config = {
+                    "model": model_id, "template_revision": template, "batch_size": 4, "epochs": 1, "lr": 5e-3,
+                    "warmup": 0.0, "adapter": {"kind": "lora", "rank": 4, "alpha": 8}, "split": {"eval_fraction": 0.25, "seed": 1},
+                }
+                rec = Recorder(self.tmpdir())
+                out = run_recipe(recipe, config, RECORDS if recipe == "sft" else PAIRS, self.tmpdir(), recorder=rec)
+                self.assertEqual((out.status, out.artifact_format), ("completed", "peft_lora"))
+                self.assertTrue(rec.metrics)
+                manifest = json.loads((out.artifact_dir / "adapter_config.json").read_text())
+                self.assertEqual(manifest["base_model_name_or_path"], resolved(name).repo)
+
+    def test_merged_export_of_a_multimodal_base_keeps_its_class(self) -> None:
+        import torch
+        import transformers
+
+        build("qwen3_5")
+        model_id, template = ARCHS["qwen3_5"]
+        config = {
+            "model": model_id, "template_revision": template, "batch_size": 4, "epochs": 1, "lr": 5e-3, "warmup": 0.0,
+            "adapter": {"kind": "lora", "rank": 4, "alpha": 8, "merge_on_export": True}, "split": {"eval_fraction": 0.25, "seed": 1},
+        }
+        out = run_recipe("sft", config, RECORDS, self.tmpdir(), recorder=Recorder(self.tmpdir()))
+        self.assertEqual((out.status, out.artifact_format), ("completed", "merged_safetensors"))
+        merged = json.loads((out.artifact_dir / "config.json").read_text())
+        self.assertEqual(merged["architectures"], ["Qwen3_5ForConditionalGeneration"])
+        model = transformers.Qwen3_5ForConditionalGeneration.from_pretrained(str(out.artifact_dir))
+        with torch.no_grad():
+            self.assertTrue(torch.isfinite(model(input_ids=torch.tensor([[3, 7, 11]])).logits).all())

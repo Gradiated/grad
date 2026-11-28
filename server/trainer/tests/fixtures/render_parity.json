@@ -464,6 +464,3203 @@
    },
    "text": "<|im_start|>user\nGrüße, 東京?<|im_end|>\n<|im_start|>assistant\n<think>\nü\n</think>\n\nTōkyō<|im_end|>\n",
    "trained_text": "<think>\nü\n</think>\n\nTōkyō<|im_end|>"
+  },
+  {
+   "name": "qwen3.5@1: a plain answer",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n",
+   "trained_text": "4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.5@1: a system prompt, two turns, earlier reasoning dropped",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>add</think>4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6",
+     "reasoning_content": "add again"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\nadd again\n</think>\n\n6<|im_end|>\n",
+   "trained_text": "<think>\nadd again\n</think>\n\n6<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.5@1: thinking on",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "2 and 2"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "on",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n2 and 2\n</think>\n\n4<|im_end|>\n",
+   "trained_text": "<think>\n2 and 2\n</think>\n\n4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.5@1: thinking off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "off",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n",
+   "trained_text": "4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.5@1: all_assistant with preserve_thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "add"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6",
+     "reasoning_content": "more"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "all_assistant",
+    "thinking": "auto",
+    "preserve_thinking": true,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nadd\n</think>\n\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\nmore\n</think>\n\n6<|im_end|>\n",
+   "trained_text": "<think>\nadd\n</think>\n\n4<|im_end|><think>\nmore\n</think>\n\n6<|im_end|>"
+  },
+  {
+   "name": "qwen3.5@1: a tool call, its results and the answer",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me add.",
+     "reasoning_content": "call add",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "also 4"
+    },
+    {
+     "role": "assistant",
+     "content": "It is 4.",
+     "reasoning_content": "got it"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\ncall add\n</think>\n\nLet me add.\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response>\n<tool_response>\nalso 4\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\ngot it\n</think>\n\nIt is 4.<|im_end|>\n",
+   "trained_text": "<think>\ngot it\n</think>\n\nIt is 4.<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.5@1: typed tool arguments",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c2",
+       "type": "function",
+       "function": {
+        "name": "lookup",
+        "arguments": "{\"query\": \"Paris\", \"limit\": 3, \"exact\": true, \"tags\": [\"a\", \"b\"], \"filter\": null}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "{\"hits\": 2}"
+    },
+    {
+     "role": "assistant",
+     "content": "Two hits."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Search the index.",
+      "parameters": {
+       "type": "object",
+       "required": [
+        "query"
+       ],
+       "properties": {
+        "query": {
+         "type": "string",
+         "description": "Text to find."
+        },
+        "limit": {
+         "type": "integer",
+         "description": "At most this many.",
+         "nullable": true
+        },
+        "mode": {
+         "type": "string",
+         "enum": [
+          "fast",
+          "exact"
+         ]
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "filter": {
+         "type": "object",
+         "properties": {
+          "Year": {
+           "type": "integer"
+          },
+          "author": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "author"
+         ]
+        }
+       }
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "noop",
+      "description": "Nothing.",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"lookup\", \"description\": \"Search the index.\", \"parameters\": {\"type\": \"object\", \"required\": [\"query\"], \"properties\": {\"query\": {\"type\": \"string\", \"description\": \"Text to find.\"}, \"limit\": {\"type\": \"integer\", \"description\": \"At most this many.\", \"nullable\": true}, \"mode\": {\"type\": \"string\", \"enum\": [\"fast\", \"exact\"]}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"filter\": {\"type\": \"object\", \"properties\": {\"Year\": {\"type\": \"integer\"}, \"author\": {\"type\": \"string\"}}, \"required\": [\"author\"]}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"noop\", \"description\": \"Nothing.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=lookup>\n<parameter=query>\nParis\n</parameter>\n<parameter=limit>\n3\n</parameter>\n<parameter=exact>\nTrue\n</parameter>\n<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n<parameter=filter>\nNone\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"hits\": 2}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nTwo hits.<|im_end|>\n",
+   "trained_text": "Two hits.<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.5@1: an unanswered tool call ends the record",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n",
+   "trained_text": "<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.5@1: tool calls with preserve_thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "use add",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": true,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nuse add\n</think>\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n6<|im_end|>\n",
+   "trained_text": "6<|im_end|>"
+  },
+  {
+   "name": "qwen3.5@1: whitespace is trimmed",
+   "messages": [
+    {
+     "role": "system",
+     "content": "  Be brief.\n"
+    },
+    {
+     "role": "user",
+     "content": "\n What? "
+    },
+    {
+     "role": "assistant",
+     "content": "  4  "
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n",
+   "trained_text": "4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.5@1: unicode",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Grüße, 東京?"
+    },
+    {
+     "role": "assistant",
+     "content": "Tōkyō",
+     "reasoning_content": "ü"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>user\nGrüße, 東京?<|im_end|>\n<|im_start|>assistant\n<think>\nü\n</think>\n\nTōkyō<|im_end|>\n",
+   "trained_text": "<think>\nü\n</think>\n\nTōkyō<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.5@1: a generation prompt, thinking on",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+   "trained_text": "",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.5@1: a generation prompt, thinking off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+   "trained_text": "4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.5@1: a generation prompt after a tool result",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "template_revision": "qwen3.5@1"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n",
+   "trained_text": "<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.5@1: no user message is an error",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "assistant",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.5@1"
+   },
+   "error": true
+  },
+  {
+   "name": "qwen3.5@1: reasoning fails thinking=off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "sum"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "off",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.5@1"
+   },
+   "error": true
+  },
+  {
+   "name": "qwen3.6@1: a plain answer",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n",
+   "trained_text": "4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.6@1: a system prompt, two turns, earlier reasoning dropped",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>add</think>4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6",
+     "reasoning_content": "add again"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\nadd again\n</think>\n\n6<|im_end|>\n",
+   "trained_text": "<think>\nadd again\n</think>\n\n6<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.6@1: thinking on",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "2 and 2"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "on",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n2 and 2\n</think>\n\n4<|im_end|>\n",
+   "trained_text": "<think>\n2 and 2\n</think>\n\n4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.6@1: thinking off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "off",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n",
+   "trained_text": "4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.6@1: all_assistant with preserve_thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "add"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6",
+     "reasoning_content": "more"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "all_assistant",
+    "thinking": "auto",
+    "preserve_thinking": true,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nadd\n</think>\n\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\nmore\n</think>\n\n6<|im_end|>\n",
+   "trained_text": "<think>\nadd\n</think>\n\n4<|im_end|><think>\nmore\n</think>\n\n6<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.6@1: a tool call, its results and the answer",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me add.",
+     "reasoning_content": "call add",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "also 4"
+    },
+    {
+     "role": "assistant",
+     "content": "It is 4.",
+     "reasoning_content": "got it"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\ncall add\n</think>\n\nLet me add.\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response>\n<tool_response>\nalso 4\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\ngot it\n</think>\n\nIt is 4.<|im_end|>\n",
+   "trained_text": "<think>\ngot it\n</think>\n\nIt is 4.<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.6@1: typed tool arguments",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c2",
+       "type": "function",
+       "function": {
+        "name": "lookup",
+        "arguments": "{\"query\": \"Paris\", \"limit\": 3, \"exact\": true, \"tags\": [\"a\", \"b\"], \"filter\": null}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "{\"hits\": 2}"
+    },
+    {
+     "role": "assistant",
+     "content": "Two hits."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Search the index.",
+      "parameters": {
+       "type": "object",
+       "required": [
+        "query"
+       ],
+       "properties": {
+        "query": {
+         "type": "string",
+         "description": "Text to find."
+        },
+        "limit": {
+         "type": "integer",
+         "description": "At most this many.",
+         "nullable": true
+        },
+        "mode": {
+         "type": "string",
+         "enum": [
+          "fast",
+          "exact"
+         ]
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "filter": {
+         "type": "object",
+         "properties": {
+          "Year": {
+           "type": "integer"
+          },
+          "author": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "author"
+         ]
+        }
+       }
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "noop",
+      "description": "Nothing.",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"lookup\", \"description\": \"Search the index.\", \"parameters\": {\"type\": \"object\", \"required\": [\"query\"], \"properties\": {\"query\": {\"type\": \"string\", \"description\": \"Text to find.\"}, \"limit\": {\"type\": \"integer\", \"description\": \"At most this many.\", \"nullable\": true}, \"mode\": {\"type\": \"string\", \"enum\": [\"fast\", \"exact\"]}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"filter\": {\"type\": \"object\", \"properties\": {\"Year\": {\"type\": \"integer\"}, \"author\": {\"type\": \"string\"}}, \"required\": [\"author\"]}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"noop\", \"description\": \"Nothing.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=lookup>\n<parameter=query>\nParis\n</parameter>\n<parameter=limit>\n3\n</parameter>\n<parameter=exact>\ntrue\n</parameter>\n<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n<parameter=filter>\nnull\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"hits\": 2}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nTwo hits.<|im_end|>\n",
+   "trained_text": "Two hits.<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.6@1: an unanswered tool call ends the record",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n",
+   "trained_text": "<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.6@1: tool calls with preserve_thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "use add",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": true,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nuse add\n</think>\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n6<|im_end|>\n",
+   "trained_text": "6<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.6@1: whitespace is trimmed",
+   "messages": [
+    {
+     "role": "system",
+     "content": "  Be brief.\n"
+    },
+    {
+     "role": "user",
+     "content": "\n What? "
+    },
+    {
+     "role": "assistant",
+     "content": "  4  "
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n",
+   "trained_text": "4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.6@1: unicode",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Grüße, 東京?"
+    },
+    {
+     "role": "assistant",
+     "content": "Tōkyō",
+     "reasoning_content": "ü"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>user\nGrüße, 東京?<|im_end|>\n<|im_start|>assistant\n<think>\nü\n</think>\n\nTōkyō<|im_end|>\n",
+   "trained_text": "<think>\nü\n</think>\n\nTōkyō<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.6@1: a generation prompt, thinking on",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+   "trained_text": "",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.6@1: a generation prompt, thinking off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+   "trained_text": "4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.6@1: a generation prompt after a tool result",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "template_revision": "qwen3.6@1"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n",
+   "trained_text": "<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.6@1: no user message is an error",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "assistant",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.6@1"
+   },
+   "error": true
+  },
+  {
+   "name": "qwen3.6@1: reasoning fails thinking=off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "sum"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "off",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.6@1"
+   },
+   "error": true
+  },
+  {
+   "name": "qwen3.8@1: a plain answer",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n",
+   "trained_text": "4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.8@1: a system prompt, two turns, earlier reasoning dropped",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>add</think>4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6",
+     "reasoning_content": "add again"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nadd\n</think>\n\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\nadd again\n</think>\n\n6<|im_end|>\n",
+   "trained_text": "<think>\nadd again\n</think>\n\n6<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.8@1: thinking on",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "2 and 2"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "on",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n2 and 2\n</think>\n\n4<|im_end|>\n",
+   "trained_text": "<think>\n2 and 2\n</think>\n\n4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.8@1: thinking off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "off",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n",
+   "trained_text": "4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.8@1: all_assistant with preserve_thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "add"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6",
+     "reasoning_content": "more"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "all_assistant",
+    "thinking": "auto",
+    "preserve_thinking": true,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nadd\n</think>\n\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\nmore\n</think>\n\n6<|im_end|>\n",
+   "trained_text": "<think>\nadd\n</think>\n\n4<|im_end|><think>\nmore\n</think>\n\n6<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.8@1: a tool call, its results and the answer",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me add.",
+     "reasoning_content": "call add",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "also 4"
+    },
+    {
+     "role": "assistant",
+     "content": "It is 4.",
+     "reasoning_content": "got it"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\ncall add\n</think>\n\nLet me add.\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response>\n<tool_response>\nalso 4\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\ngot it\n</think>\n\nIt is 4.<|im_end|>\n",
+   "trained_text": "<think>\ngot it\n</think>\n\nIt is 4.<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.8@1: typed tool arguments",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c2",
+       "type": "function",
+       "function": {
+        "name": "lookup",
+        "arguments": "{\"query\": \"Paris\", \"limit\": 3, \"exact\": true, \"tags\": [\"a\", \"b\"], \"filter\": null}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "{\"hits\": 2}"
+    },
+    {
+     "role": "assistant",
+     "content": "Two hits."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Search the index.",
+      "parameters": {
+       "type": "object",
+       "required": [
+        "query"
+       ],
+       "properties": {
+        "query": {
+         "type": "string",
+         "description": "Text to find."
+        },
+        "limit": {
+         "type": "integer",
+         "description": "At most this many.",
+         "nullable": true
+        },
+        "mode": {
+         "type": "string",
+         "enum": [
+          "fast",
+          "exact"
+         ]
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "filter": {
+         "type": "object",
+         "properties": {
+          "Year": {
+           "type": "integer"
+          },
+          "author": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "author"
+         ]
+        }
+       }
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "noop",
+      "description": "Nothing.",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"lookup\", \"description\": \"Search the index.\", \"parameters\": {\"type\": \"object\", \"required\": [\"query\"], \"properties\": {\"query\": {\"type\": \"string\", \"description\": \"Text to find.\"}, \"limit\": {\"type\": \"integer\", \"description\": \"At most this many.\", \"nullable\": true}, \"mode\": {\"type\": \"string\", \"enum\": [\"fast\", \"exact\"]}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"filter\": {\"type\": \"object\", \"properties\": {\"Year\": {\"type\": \"integer\"}, \"author\": {\"type\": \"string\"}}, \"required\": [\"author\"]}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"noop\", \"description\": \"Nothing.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=lookup>\n<parameter=query>\nParis\n</parameter>\n<parameter=limit>\n3\n</parameter>\n<parameter=exact>\ntrue\n</parameter>\n<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n<parameter=filter>\nnull\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"hits\": 2}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nTwo hits.<|im_end|>\n",
+   "trained_text": "Two hits.<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.8@1: an unanswered tool call ends the record",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n",
+   "trained_text": "<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.8@1: tool calls with preserve_thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "use add",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": true,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nuse add\n</think>\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n6<|im_end|>\n",
+   "trained_text": "6<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.8@1: whitespace is trimmed",
+   "messages": [
+    {
+     "role": "system",
+     "content": "  Be brief.\n"
+    },
+    {
+     "role": "user",
+     "content": "\n What? "
+    },
+    {
+     "role": "assistant",
+     "content": "  4  "
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n",
+   "trained_text": "4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.8@1: unicode",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Grüße, 東京?"
+    },
+    {
+     "role": "assistant",
+     "content": "Tōkyō",
+     "reasoning_content": "ü"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nGrüße, 東京?<|im_end|>\n<|im_start|>assistant\n<think>\nü\n</think>\n\nTōkyō<|im_end|>\n",
+   "trained_text": "<think>\nü\n</think>\n\nTōkyō<|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.8@1: a generation prompt, thinking on",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+   "trained_text": "",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.8@1: a generation prompt, thinking off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+   "trained_text": "4<|im_end|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "qwen3.8@1: a generation prompt after a tool result",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "template_revision": "qwen3.8@1"
+   },
+   "text": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n",
+   "trained_text": "<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "qwen3.8@1: no user message is an error",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "assistant",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.8@1"
+   },
+   "error": true
+  },
+  {
+   "name": "qwen3.8@1: reasoning fails thinking=off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "sum"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "off",
+    "preserve_thinking": false,
+    "template_revision": "qwen3.8@1"
+   },
+   "error": true
+  },
+  {
+   "name": "gemma4@1: a plain answer",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>4<turn|>\n",
+   "trained_text": "4<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4@1: a system prompt, two turns, earlier reasoning dropped",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>add</think>4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6",
+     "reasoning_content": "add again"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n4<turn|>\n<|turn>user\nAnd 3+3?<turn|>\n<|turn>model\n<|channel>thought\nadd again\n<channel|>6<turn|>\n",
+   "trained_text": "<|channel>thought\nadd again\n<channel|>6<turn|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4@1: thinking on",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "2 and 2"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "on",
+    "preserve_thinking": false,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|channel>thought\n2 and 2\n<channel|>4<turn|>\n",
+   "trained_text": "<|channel>thought\n2 and 2\n<channel|>4<turn|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4@1: thinking off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "off",
+    "preserve_thinking": false,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>4<turn|>\n",
+   "trained_text": "4<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4@1: all_assistant with preserve_thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "add"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6",
+     "reasoning_content": "more"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "all_assistant",
+    "thinking": "auto",
+    "preserve_thinking": true,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n4<turn|>\n<|turn>user\nAnd 3+3?<turn|>\n<|turn>model\n<|channel>thought\nmore\n<channel|>6<turn|>\n",
+   "trained_text": "4<turn|><|channel>thought\nmore\n<channel|>6<turn|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4@1: a tool call, its results and the answer",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me add.",
+     "reasoning_content": "call add",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "also 4"
+    },
+    {
+     "role": "assistant",
+     "content": "It is 4.",
+     "reasoning_content": "got it"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:add{description:<|\"|><|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|channel>thought\ncall add\n<channel|><|tool_call>call:add{a:2,b:2}<tool_call|><|tool_response>response:add{value:<|\"|>4<|\"|>}<tool_response|><|tool_response>response:add{value:<|\"|>also 4<|\"|>}<tool_response|>Let me add.<|channel>thought\ngot it\n<channel|>It is 4.<turn|>\n",
+   "trained_text": "<|channel>thought\ngot it\n<channel|>It is 4.<turn|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4@1: typed tool arguments",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c2",
+       "type": "function",
+       "function": {
+        "name": "lookup",
+        "arguments": "{\"query\": \"Paris\", \"limit\": 3, \"exact\": true, \"tags\": [\"a\", \"b\"], \"filter\": null}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "{\"hits\": 2}"
+    },
+    {
+     "role": "assistant",
+     "content": "Two hits."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Search the index.",
+      "parameters": {
+       "type": "object",
+       "required": [
+        "query"
+       ],
+       "properties": {
+        "query": {
+         "type": "string",
+         "description": "Text to find."
+        },
+        "limit": {
+         "type": "integer",
+         "description": "At most this many.",
+         "nullable": true
+        },
+        "mode": {
+         "type": "string",
+         "enum": [
+          "fast",
+          "exact"
+         ]
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "filter": {
+         "type": "object",
+         "properties": {
+          "Year": {
+           "type": "integer"
+          },
+          "author": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "author"
+         ]
+        }
+       }
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "noop",
+      "description": "Nothing.",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>system\nBe brief.<|tool>declaration:lookup{description:<|\"|>Search the index.<|\"|>,parameters:{properties:{filter:{properties:{author:{type:<|\"|>STRING<|\"|>},Year:{type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>author<|\"|>],type:<|\"|>OBJECT<|\"|>},limit:{description:<|\"|>At most this many.<|\"|>,nullable:true,type:<|\"|>INTEGER<|\"|>},mode:{enum:[<|\"|>fast<|\"|>,<|\"|>exact<|\"|>],type:<|\"|>STRING<|\"|>},query:{description:<|\"|>Text to find.<|\"|>,type:<|\"|>STRING<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>}},required:[<|\"|>query<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:noop{description:<|\"|>Nothing.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|tool_call>call:lookup{exact:true,filter:null,limit:3,query:<|\"|>Paris<|\"|>,tags:[<|\"|>a<|\"|>,<|\"|>b<|\"|>]}<tool_call|><|tool_response>response:lookup{value:<|\"|>{\"hits\": 2}<|\"|>}<tool_response|>Two hits.<turn|>\n",
+   "trained_text": "Two hits.<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4@1: an unanswered tool call ends the record",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>system\n<|tool>declaration:add{description:<|\"|><|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|channel>thought\n<channel|><|tool_call>call:add{a:2,b:2}<tool_call|><|tool_response>",
+   "trained_text": "<|tool_call>call:add{a:2,b:2}<tool_call|><|tool_response>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4@1: tool calls with preserve_thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "use add",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": true,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>system\n<|tool>declaration:add{description:<|\"|><|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|channel>thought\nuse add\n<channel|><|tool_call>call:add{a:2,b:2}<tool_call|><|tool_response>response:add{value:<|\"|>4<|\"|>}<tool_response|>4<turn|>\n<|turn>user\nAnd 3+3?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>6<turn|>\n",
+   "trained_text": "6<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4@1: whitespace is trimmed",
+   "messages": [
+    {
+     "role": "system",
+     "content": "  Be brief.\n"
+    },
+    {
+     "role": "user",
+     "content": "\n What? "
+    },
+    {
+     "role": "assistant",
+     "content": "  4  "
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nWhat?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>4<turn|>\n",
+   "trained_text": "4<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4@1: unicode",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Grüße, 東京?"
+    },
+    {
+     "role": "assistant",
+     "content": "Tōkyō",
+     "reasoning_content": "ü"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nGrüße, 東京?<turn|>\n<|turn>model\n<|channel>thought\nü\n<channel|>Tōkyō<turn|>\n",
+   "trained_text": "<|channel>thought\nü\n<channel|>Tōkyō<turn|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4@1: a generation prompt, thinking on",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n",
+   "trained_text": "",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4@1: a generation prompt, thinking off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n4<turn|>\n<|turn>user\nAnd 3+3?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+   "trained_text": "4<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4@1: a generation prompt after a tool result",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:add{description:<|\"|><|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|tool_call>call:add{a:2,b:2}<tool_call|><|tool_response>response:add{value:<|\"|>4<|\"|>}<tool_response|><|channel>thought\n",
+   "trained_text": "<|tool_call>call:add{a:2,b:2}<tool_call|><|tool_response>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4@1: no user message is an error",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "assistant",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4@1"
+   },
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>hi<turn|>\n",
+   "trained_text": "hi<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4@1: reasoning fails thinking=off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "sum"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "off",
+    "preserve_thinking": false,
+    "template_revision": "gemma4@1"
+   },
+   "error": true
+  },
+  {
+   "name": "gemma4-e@1: a plain answer",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n4<turn|>\n",
+   "trained_text": "4<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4-e@1: a system prompt, two turns, earlier reasoning dropped",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>add</think>4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6",
+     "reasoning_content": "add again"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n4<turn|>\n<|turn>user\nAnd 3+3?<turn|>\n<|turn>model\n<|channel>thought\nadd again\n<channel|>6<turn|>\n",
+   "trained_text": "<|channel>thought\nadd again\n<channel|>6<turn|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4-e@1: thinking on",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "2 and 2"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "on",
+    "preserve_thinking": false,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|channel>thought\n2 and 2\n<channel|>4<turn|>\n",
+   "trained_text": "<|channel>thought\n2 and 2\n<channel|>4<turn|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4-e@1: thinking off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "off",
+    "preserve_thinking": false,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n4<turn|>\n",
+   "trained_text": "4<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4-e@1: all_assistant with preserve_thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "add"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6",
+     "reasoning_content": "more"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "all_assistant",
+    "thinking": "auto",
+    "preserve_thinking": true,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n4<turn|>\n<|turn>user\nAnd 3+3?<turn|>\n<|turn>model\n<|channel>thought\nmore\n<channel|>6<turn|>\n",
+   "trained_text": "4<turn|><|channel>thought\nmore\n<channel|>6<turn|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4-e@1: a tool call, its results and the answer",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me add.",
+     "reasoning_content": "call add",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "also 4"
+    },
+    {
+     "role": "assistant",
+     "content": "It is 4.",
+     "reasoning_content": "got it"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:add{description:<|\"|><|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|channel>thought\ncall add\n<channel|><|tool_call>call:add{a:2,b:2}<tool_call|><|tool_response>response:add{value:<|\"|>4<|\"|>}<tool_response|><|tool_response>response:add{value:<|\"|>also 4<|\"|>}<tool_response|>Let me add.<|channel>thought\ngot it\n<channel|>It is 4.<turn|>\n",
+   "trained_text": "<|channel>thought\ngot it\n<channel|>It is 4.<turn|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4-e@1: typed tool arguments",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c2",
+       "type": "function",
+       "function": {
+        "name": "lookup",
+        "arguments": "{\"query\": \"Paris\", \"limit\": 3, \"exact\": true, \"tags\": [\"a\", \"b\"], \"filter\": null}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "{\"hits\": 2}"
+    },
+    {
+     "role": "assistant",
+     "content": "Two hits."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup",
+      "description": "Search the index.",
+      "parameters": {
+       "type": "object",
+       "required": [
+        "query"
+       ],
+       "properties": {
+        "query": {
+         "type": "string",
+         "description": "Text to find."
+        },
+        "limit": {
+         "type": "integer",
+         "description": "At most this many.",
+         "nullable": true
+        },
+        "mode": {
+         "type": "string",
+         "enum": [
+          "fast",
+          "exact"
+         ]
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "filter": {
+         "type": "object",
+         "properties": {
+          "Year": {
+           "type": "integer"
+          },
+          "author": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "author"
+         ]
+        }
+       }
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "noop",
+      "description": "Nothing.",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>system\nBe brief.<|tool>declaration:lookup{description:<|\"|>Search the index.<|\"|>,parameters:{properties:{filter:{properties:{author:{type:<|\"|>STRING<|\"|>},Year:{type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>author<|\"|>],type:<|\"|>OBJECT<|\"|>},limit:{description:<|\"|>At most this many.<|\"|>,nullable:true,type:<|\"|>INTEGER<|\"|>},mode:{enum:[<|\"|>fast<|\"|>,<|\"|>exact<|\"|>],type:<|\"|>STRING<|\"|>},query:{description:<|\"|>Text to find.<|\"|>,type:<|\"|>STRING<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>}},required:[<|\"|>query<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:noop{description:<|\"|>Nothing.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|tool_call>call:lookup{exact:true,filter:null,limit:3,query:<|\"|>Paris<|\"|>,tags:[<|\"|>a<|\"|>,<|\"|>b<|\"|>]}<tool_call|><|tool_response>response:lookup{value:<|\"|>{\"hits\": 2}<|\"|>}<tool_response|>Two hits.<turn|>\n",
+   "trained_text": "Two hits.<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4-e@1: an unanswered tool call ends the record",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>system\n<|tool>declaration:add{description:<|\"|><|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|tool_call>call:add{a:2,b:2}<tool_call|><|tool_response>",
+   "trained_text": "<|tool_call>call:add{a:2,b:2}<tool_call|><|tool_response>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4-e@1: tool calls with preserve_thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "use add",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": true,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>system\n<|tool>declaration:add{description:<|\"|><|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|channel>thought\nuse add\n<channel|><|tool_call>call:add{a:2,b:2}<tool_call|><|tool_response>response:add{value:<|\"|>4<|\"|>}<tool_response|>4<turn|>\n<|turn>user\nAnd 3+3?<turn|>\n<|turn>model\n6<turn|>\n",
+   "trained_text": "6<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4-e@1: whitespace is trimmed",
+   "messages": [
+    {
+     "role": "system",
+     "content": "  Be brief.\n"
+    },
+    {
+     "role": "user",
+     "content": "\n What? "
+    },
+    {
+     "role": "assistant",
+     "content": "  4  "
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nWhat?<turn|>\n<|turn>model\n4<turn|>\n",
+   "trained_text": "4<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4-e@1: unicode",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Grüße, 東京?"
+    },
+    {
+     "role": "assistant",
+     "content": "Tōkyō",
+     "reasoning_content": "ü"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nGrüße, 東京?<turn|>\n<|turn>model\n<|channel>thought\nü\n<channel|>Tōkyō<turn|>\n",
+   "trained_text": "<|channel>thought\nü\n<channel|>Tōkyō<turn|>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4-e@1: a generation prompt, thinking on",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n",
+   "trained_text": "",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4-e@1: a generation prompt, thinking off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n4<turn|>\n<|turn>user\nAnd 3+3?<turn|>\n<|turn>model\n",
+   "trained_text": "4<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4-e@1: a generation prompt after a tool result",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "a": 2,
+         "b": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "4"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    }
+   ],
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>system\n<|think|>\n<|tool>declaration:add{description:<|\"|><|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n<|tool_call>call:add{a:2,b:2}<tool_call|><|tool_response>response:add{value:<|\"|>4<|\"|>}<tool_response|><|channel>thought\n",
+   "trained_text": "<|tool_call>call:add{a:2,b:2}<tool_call|><|tool_response>",
+   "upstream": true,
+   "enable_thinking": true
+  },
+  {
+   "name": "gemma4-e@1: no user message is an error",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "assistant",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "template_revision": "gemma4-e@1"
+   },
+   "text": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>model\nhi<turn|>\n",
+   "trained_text": "hi<turn|>",
+   "upstream": true,
+   "enable_thinking": false
+  },
+  {
+   "name": "gemma4-e@1: reasoning fails thinking=off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "sum"
+    }
+   ],
+   "tools": null,
+   "options": {
+    "train_on": "last",
+    "thinking": "off",
+    "preserve_thinking": false,
+    "template_revision": "gemma4-e@1"
+   },
+   "error": true
   }
  ],
  "prompts": [

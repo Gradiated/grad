@@ -87,7 +87,7 @@ class SFTTests(TorchCase):
         report = out.eval_report
         self.assertEqual((report["train_examples"], report["skipped_no_trained_tokens"]), (report["train_records"], 0))
         self.assertGreater(report["trained_token_fraction"], 0.1)
-        self.assertEqual(out.manifest["packing"], "block_diagonal")
+        self.assertEqual(out.manifest["packing"], "padded")  # CPU; "varlen" on CUDA
         self.assertEqual([c[0] for c in rec.checkpoints], [3, 6, 9, 12])
         promoted = rec.checkpoints[0][2]
         self.assertTrue((promoted / "adapter_config.json").is_file())
@@ -127,22 +127,33 @@ class SFTTests(TorchCase):
 
     def test_packing_has_no_cross_example_attention(self) -> None:
         import torch
+        from transformers import AutoModelForCausalLM
 
+        from fixtures.tiny_models import ensure_tiny_models
         from grad_trainer.backends import torch_common as tc
 
         lm = load_base()
+        varlen = AutoModelForCausalLM.from_pretrained(
+            str(ensure_tiny_models()[QWEN_ID]), dtype=torch.float32, attn_implementation=tc.VARLEN_ATTENTION
+        )
         examples = [((5, 9, 12, 40, 7), (False, False, True, True, True)), ((8, 3, 3, 21), (False, True, True, True))]
-        packed = tc.collate_packed([[0, 1]], examples, 0, torch.device("cpu"))
+        packed = tc.collate_packed([[0, 1]], examples, 0, torch.device("cpu"), varlen=True)
         self.assertEqual(packed.input_ids.shape, (1, 9))
         with torch.no_grad():
-            losses, seg, _ = tc.packed_token_losses(lm, packed)
+            losses, seg, _ = tc.packed_token_losses(varlen, packed)
             singles = [tc.packed_token_losses(lm, tc.collate_packed([[i]], examples, 0, torch.device("cpu")))[0] for i in (0, 1)]
+            padded, padded_seg, _ = tc.packed_token_losses(lm, tc.collate_packed([[0], [1]], examples, 0, torch.device("cpu")))
         self.assertEqual(seg.tolist(), [0, 0, 0, 1, 1, 1])
         self.assertTrue(torch.allclose(losses, torch.cat(singles), atol=1e-5))
+        self.assertEqual(padded_seg.tolist(), seg.tolist())
+        self.assertTrue(torch.allclose(padded, losses, atol=1e-5))
         # Only next tokens inside trained spans are scored: 3 + 3 targets.
         self.assertEqual(len(losses), sum(sum(t[1:]) for _, t in examples))
         self.assertEqual(tc.pack_rows([5, 4, 3, 2], 7), [[0, 3], [1, 2]])
+        self.assertEqual(tc.batch_rows([2, 5, 4], 7, varlen=False), [[1], [2], [0]])
         self.assertEqual(tc.group_rows([[0], [1], [2]], [4, 4, 4], 8), [[[0], [1]], [[2]]])
+        with self.assertRaises(ValueError):  # without varlen a row holds one example
+            tc.collate_packed([[0, 1]], examples, 0, torch.device("cpu"))
 
     def test_gradient_accumulation_is_exact(self) -> None:
         import torch
@@ -280,7 +291,7 @@ class MemoryTests(TorchCase):
         empty, right = tc.chunked_cross_entropy(head, h[:0], targets[:0])
         self.assertEqual((empty.shape, right.shape), ((0,), (0,)))
 
-    def test_varlen_packing_matches_the_dense_block_mask(self) -> None:
+    def test_varlen_packing_matches_padded_rows(self) -> None:
         import torch
         from transformers import AutoModelForCausalLM
 
@@ -292,7 +303,7 @@ class MemoryTests(TorchCase):
         varlen = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32, attn_implementation=tc.VARLEN_ATTENTION)
         examples = [((5, 9, 12, 40, 7), (False, False, True, True, True)), ((8, 3, 3, 21), (False, True, True, True)), ((4, 6, 8), (False, True, True))]
         rows = [[0, 1], [2]]
-        a = tc.collate_packed(rows, examples, 0, torch.device("cpu"))
+        a = tc.collate_packed([[0], [1], [2]], examples, 0, torch.device("cpu"))
         b = tc.collate_packed(rows, examples, 0, torch.device("cpu"), varlen=True)
         self.assertIsNone(b.attention_mask)
         self.assertEqual((b.input_ids.shape, b.cu_seqlens.tolist(), b.max_seqlen, b.tokens), ((1, 12), [0, 5, 9, 12], 5, a.tokens))
@@ -309,7 +320,7 @@ class MemoryTests(TorchCase):
         with torch.no_grad():
             ids = torch.tensor([[5, 9, 12, 40]])
             self.assertTrue(torch.allclose(dense(ids).logits, varlen(ids).logits, atol=1e-5))
-        self.assertFalse(tc.use_varlen(torch.device("cpu")))  # CPU tests keep the dense path
+        self.assertFalse(tc.use_varlen(torch.device("cpu")))  # CPU trains padded rows
 
     def test_default_micro_batch_tokens_scale_with_model_size(self) -> None:
         from unittest import mock

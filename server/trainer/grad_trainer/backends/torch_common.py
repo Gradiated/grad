@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import random
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -76,16 +77,41 @@ def load_tokenizer(resolved: ResolvedModel) -> Any:
 
 
 def load_causal_lm(resolved: ResolvedModel, device: torch.device, *, packed: bool = False) -> Any:
-    """Load a causal LM. ``packed`` models take varlen packed batches on CUDA (see collate_packed)."""
-    from transformers import AutoModelForCausalLM
+    """Load a causal LM. ``packed`` models take varlen packed batches on CUDA (see collate_packed)
+    when every layer is softmax attention (``packable``); the rest train on padded rows.
 
-    model = AutoModelForCausalLM.from_pretrained(
+    A multimodal checkpoint (``*ForConditionalGeneration``: Qwen3.5+, Gemma 4) loads as that
+    class, the one vLLM serves, so adapter keys match the served weights; only its language
+    model is trained (``apply_lora``). The attention implementation is set for the text model
+    alone: some towers (Gemma 4's audio encoder) have no SDPA path.
+    """
+    import transformers
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    config = AutoConfig.from_pretrained(str(resolved.path))
+    arch = next(iter(getattr(config, "architectures", None) or []), "")
+    cls = getattr(transformers, arch, None) if arch.endswith("ForConditionalGeneration") else None
+    impl = VARLEN_ATTENTION if packed and packable(config) and use_varlen(device) else "sdpa"
+    model = (cls or AutoModelForCausalLM).from_pretrained(
         str(resolved.path),
         dtype=pick_dtype(device),
-        attn_implementation=VARLEN_ATTENTION if packed and use_varlen(device) else "sdpa",
+        attn_implementation={"text_config": impl} if cls is not None else impl,
     )
     model.config.use_cache = False
     return model.to(device)
+
+
+def packable(config: Any) -> bool:
+    """Whether examples can share a row: every layer is softmax attention (full or sliding window),
+    which varlen cuts at example boundaries. Linear-attention layers (Qwen3.5's Gated DeltaNet)
+    carry a recurrent state and a causal conv across a packed row in transformers, so those
+    models train on padded rows (one example each)."""
+    types = set(getattr(config.get_text_config(), "layer_types", None) or ())
+    return types <= {"full_attention", "sliding_attention"}
+
+
+def uses_varlen(model: Any) -> bool:
+    return model.config.get_text_config()._attn_implementation == VARLEN_ATTENTION
 
 
 def parameter_count(model: torch.nn.Module) -> int:
@@ -108,7 +134,8 @@ VARLEN_ATTENTION = "grad_varlen"
 
 
 def use_varlen(device: torch.device) -> bool:
-    """Packed batches use varlen flash attention on CUDA; CPU keeps the dense block mask."""
+    """Packed batches use varlen flash attention on CUDA; CPU (and ``GRAD_TRAINER_VARLEN=0``)
+    trains padded rows."""
     if os.environ.get("GRAD_TRAINER_VARLEN", "").strip() == "0" or device.type != "cuda":
         return False
     try:
@@ -128,38 +155,48 @@ def varlen_attention(
     scaling: float | None = None,
     cu_seq_lens_q: torch.Tensor | None = None,
     max_length_q: int | None = None,
+    sliding_window: int | None = None,
     **kwargs: Any,
 ) -> tuple[torch.Tensor, None]:
     """transformers attention for one packed row ``[1, H, T, D]`` cut at ``cu_seq_lens_q``.
 
-    Causal within each example, nothing across examples, and no ``T x T`` mask. CUDA runs
-    torch's varlen flash attention; elsewhere each example runs SDPA on its own (tests).
+    Causal within each example (within the layer's ``sliding_window`` when it has one: a token
+    sees itself and the ``window - 1`` before it, as transformers' masks), nothing across
+    examples, and no ``T x T`` mask. CUDA runs torch's varlen flash attention; head dims flash
+    doesn't support (Gemma 4's 512-wide global layers) and CPU run SDPA per example.
     """
     from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
     if cu_seq_lens_q is None:
-        return sdpa_attention_forward(module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, **kwargs)
+        return sdpa_attention_forward(
+            module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, sliding_window=sliding_window, **kwargs
+        )
     q, k, v = (t[0].transpose(0, 1) for t in (query, key, value))  # [T, H, D]
-    if q.is_cuda:
+    if q.is_cuda and q.shape[-1] <= 256:
         from torch.nn.attention.varlen import varlen_attn
 
         cu = cu_seq_lens_q.to(device=q.device, dtype=torch.int32)
         out = varlen_attn(
             q.contiguous(), k.contiguous(), v.contiguous(), cu, cu, int(max_length_q or q.shape[0]),
-            int(max_length_q or q.shape[0]), scale=scaling, window_size=(-1, 0), enable_gqa=True,
+            int(max_length_q or q.shape[0]), scale=scaling, window_size=(sliding_window - 1 if sliding_window else -1, 0),
+            enable_gqa=True,
         )
-    else:
-        bounds = [int(b) for b in cu_seq_lens_q.tolist()]
-        out = torch.cat(
-            [
-                F.scaled_dot_product_attention(
-                    q[a:b].transpose(0, 1), k[a:b].transpose(0, 1), v[a:b].transpose(0, 1),
-                    is_causal=True, scale=scaling, enable_gqa=True,
-                ).transpose(0, 1)
-                for a, b in zip(bounds[:-1], bounds[1:])
-            ]
+        return out.unsqueeze(0), None
+    bounds = [int(b) for b in cu_seq_lens_q.tolist()]
+    parts = []
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        mask = None
+        if sliding_window and b - a > sliding_window:
+            pos = torch.arange(b - a, device=q.device)
+            gap = pos[:, None] - pos[None, :]
+            mask = (gap >= 0) & (gap < sliding_window)
+        parts.append(
+            F.scaled_dot_product_attention(
+                q[a:b].transpose(0, 1), k[a:b].transpose(0, 1), v[a:b].transpose(0, 1),
+                attn_mask=mask, is_causal=mask is None, scale=scaling, enable_gqa=True,
+            ).transpose(0, 1)
         )
-    return out.unsqueeze(0), None
+    return torch.cat(parts).unsqueeze(0), None
 
 
 def _register_varlen_attention() -> None:
@@ -205,7 +242,8 @@ def apply_lora(model: Any, adapter: dict[str, Any], gradient_checkpointing: bool
     from peft import LoraConfig, get_peft_model
 
     settings = lora_settings(adapter)
-    present = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules()}
+    decoder = language_model_prefix(model)
+    present = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules() if name.startswith(decoder + ".")}
     missing = [t for t in settings["target_modules"] if t not in present]
     if missing:
         raise RecipeConfigError(f"LoRA target modules not found in the base model: {missing}.")
@@ -213,6 +251,9 @@ def apply_lora(model: Any, adapter: dict[str, Any], gradient_checkpointing: bool
         r=settings["rank"],
         lora_alpha=settings["alpha"],
         target_modules=settings["target_modules"],
+        # Only the language model trains: a multimodal base's vision/audio towers reuse names
+        # like q_proj for modules PEFT can't (and vLLM wouldn't) adapt.
+        exclude_modules=rf"(?!{re.escape(decoder)}\.).*",
         lora_dropout=0.0,
         bias="none",
         task_type="CAUSAL_LM",
@@ -223,6 +264,13 @@ def apply_lora(model: Any, adapter: dict[str, Any], gradient_checkpointing: bool
     if gradient_checkpointing:
         peft_model.train()
     return peft_model
+
+
+def language_model_prefix(model: Any) -> str:
+    """The module path of the text decoder (``model`` for Qwen3, ``model.language_model`` for a
+    multimodal checkpoint)."""
+    decoder = model.get_decoder()
+    return next(name for name, module in model.named_modules() if module is decoder)
 
 
 def load_lora(
@@ -411,7 +459,7 @@ def export_merged(model: Any, tokenizer: Any, directory: Path, resolved: Resolve
 @dataclass(frozen=True)
 class PackedBatch:
     input_ids: torch.Tensor  # [R, L]
-    attention_mask: torch.Tensor | None  # [R, 1, L, L] bool, block-diagonal causal; None when varlen
+    attention_mask: torch.Tensor | None  # [R, L] padding mask (one example per row); None when varlen
     position_ids: torch.Tensor  # [R, L]
     segment_ids: torch.Tensor  # [R, L], -1 for padding
     trained: torch.Tensor  # [R, L] bool
@@ -435,6 +483,14 @@ def pack_rows(lengths: Sequence[int], max_len: int) -> list[list[int]]:
             rows.append([i])
             room.append(max_len - lengths[i])
     return rows
+
+
+def batch_rows(lengths: Sequence[int], max_len: int, varlen: bool) -> list[list[int]]:
+    """Rows for ``collate_packed``: examples packed up to ``max_len`` (varlen), else one example
+    per row, longest first so a micro-batch pads little."""
+    if varlen:
+        return pack_rows(lengths, max_len)
+    return [[i] for i in sorted(range(len(lengths)), key=lambda i: (-lengths[i], i))]
 
 
 def group_rows(rows: list[list[int]], lengths: Sequence[int], max_tokens: int) -> list[list[list[int]]]:
@@ -463,13 +519,16 @@ def collate_packed(
     segment_offset: dict[int, int] | None = None,
     varlen: bool = False,
 ) -> PackedBatch:
-    """Build tensors for packed rows. Each example only attends to itself (no leakage).
+    """Build tensors for a micro-batch. Each example only attends to itself (no leakage).
 
     ``varlen`` concatenates the rows into one unpadded row with example boundaries
-    (``cu_seqlens``) for varlen attention, instead of a dense block-diagonal mask.
+    (``cu_seqlens``) for varlen attention. Otherwise every row holds one example, right-padded,
+    with a padding mask: the model builds its own causal and sliding-window masks.
     """
     if varlen:
         rows = [[i for row in rows for i in row]]
+    elif any(len(row) != 1 for row in rows):
+        raise ValueError("Without varlen attention a row holds one example.")
     width = max(sum(len(examples[i][0]) for i in row) for row in rows)
     n = len(rows)
     ids = torch.full((n, width), pad_id, dtype=torch.long)
@@ -500,13 +559,9 @@ def collate_packed(
             cu_seqlens=torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32, device=device),
             max_seqlen=max(lengths),
         )
-    causal = torch.tril(torch.ones((width, width), dtype=torch.bool))
-    same = (seg[:, :, None] == seg[:, None, :]) & (seg[:, :, None] >= 0)
-    eye = torch.eye(width, dtype=torch.bool)[None]
-    attn = (same & causal[None]) | eye  # padding attends to itself so no row is empty
     return PackedBatch(
         input_ids=ids.to(device),
-        attention_mask=attn[:, None].to(device),
+        attention_mask=(seg >= 0).long().to(device),
         position_ids=pos.to(device),
         segment_ids=seg.to(device),
         trained=trained.to(device),
@@ -517,15 +572,25 @@ def collate_packed(
 CE_CHUNK_POSITIONS = 1024
 
 
-def _chunk_cross_entropy(lm_head: Any, h: torch.Tensor, targets: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def logit_softcap(lm: Any) -> float | None:
+    """The model's final-logit soft cap (Gemma 4: 30), which its own forward applies."""
+    return getattr(lm.config.get_text_config(), "final_logit_softcapping", None) or None
+
+
+def _chunk_cross_entropy(
+    lm_head: Any, h: torch.Tensor, targets: torch.Tensor, softcap: float | None
+) -> tuple[torch.Tensor, torch.Tensor]:
     logits = lm_head(h).float()
+    if softcap:
+        logits = torch.tanh(logits / softcap) * softcap
     return F.cross_entropy(logits, targets, reduction="none"), logits.argmax(-1) == targets
 
 
 def chunked_cross_entropy(
-    lm_head: Any, h: torch.Tensor, targets: torch.Tensor, chunk: int = CE_CHUNK_POSITIONS
+    lm_head: Any, h: torch.Tensor, targets: torch.Tensor, chunk: int = CE_CHUNK_POSITIONS, softcap: float | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-position CE of ``lm_head(h)`` and whether the argmax is right, ``chunk`` rows at a time.
+    """Per-position CE of ``lm_head(h)`` (soft-capped like the model's forward when ``softcap``)
+    and whether the argmax is right, ``chunk`` rows at a time.
 
     Full-vocabulary fp32 logits exist for one chunk at a time: under autograd each chunk is
     checkpointed, so the backward pass recomputes its logits instead of keeping them.
@@ -535,9 +600,11 @@ def chunked_cross_entropy(
     for start in range(0, h.shape[0], chunk):
         part, want = h[start : start + chunk], targets[start : start + chunk]
         if torch.is_grad_enabled() and part.requires_grad:
-            loss, right = torch.utils.checkpoint.checkpoint(_chunk_cross_entropy, lm_head, part, want, use_reentrant=False)
+            loss, right = torch.utils.checkpoint.checkpoint(
+                _chunk_cross_entropy, lm_head, part, want, softcap, use_reentrant=False
+            )
         else:
-            loss, right = _chunk_cross_entropy(lm_head, part, want)
+            loss, right = _chunk_cross_entropy(lm_head, part, want, softcap)
         losses.append(loss)
         correct.append(right)
     if not losses:
@@ -569,7 +636,7 @@ def packed_token_losses(lm: Any, batch: PackedBatch) -> tuple[torch.Tensor, torc
     target_mask = batch.trained[:, 1:] & (seg[:, 1:] == seg[:, :-1])
     h = hidden[:, :-1][target_mask]
     targets = batch.input_ids[:, 1:][target_mask]
-    losses, correct = chunked_cross_entropy(lm.lm_head, h, targets)
+    losses, correct = chunked_cross_entropy(lm.lm_head, h, targets, softcap=logit_softcap(lm))
     return losses, seg[:, 1:][target_mask], correct.float()
 
 

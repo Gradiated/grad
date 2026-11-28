@@ -1,6 +1,11 @@
-"""Writes render_parity.json: chats -> render_chat() text and trained text, and records ->
-prompt_messages() / prompt_key(). server/api/test/trainer-parity.test.ts replays it against
-renderMessages and the planner's prompt groups; run this after changing either rule."""
+"""Writes render_parity.json: chats -> render_chat() text and trained text for every chat
+template, and records -> prompt_messages() / prompt_key(). server/api/test/trainer-parity.test.ts
+replays it against renderMessages and the planner's prompt groups; run this after changing
+either rule.
+
+Cases of the Qwen3.5+ and Gemma 4 templates also carry ``upstream``: the official template
+(``chat_templates/*.jinja``, as published on Hugging Face) renders the same text; ``upstream_text``
+computes it and tests/test_templates.py checks both agree."""
 
 import json
 import sys
@@ -9,7 +14,67 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from grad_trainer.errors import RecipeDataError  # noqa: E402
 from grad_trainer.recipes.data import prompt_key, prompt_messages  # noqa: E402
-from grad_trainer.templates import render_chat  # noqa: E402
+from grad_trainer.templates import GEMMA4_REVISIONS, QWEN35_REVISIONS, _split_reasoning, render_chat  # noqa: E402
+
+TEMPLATES = Path(__file__).with_name("chat_templates")
+UPSTREAM = {
+    "qwen3.5@1": "qwen3.5.jinja", "qwen3.6@1": "qwen3.6.jinja", "qwen3.8@1": "qwen3.8.jinja",
+    "gemma4@1": "gemma4.jinja", "gemma4-e@1": "gemma4-e.jinja",
+}
+
+
+def _canonical(messages):
+    """The messages as the served request sends them: reasoning in reasoning_content, tool call
+    arguments as objects, no grad-only keys."""
+    out = []
+    for m in messages:
+        m = {k: v for k, v in m.items() if k != "train"}
+        if m["role"] == "assistant":
+            reasoning, content = _split_reasoning(m)
+            m = {**m, "content": content}
+            m.pop("reasoning", None)
+            m.pop("reasoning_content", None)
+            if reasoning.strip():
+                m["reasoning_content"] = reasoning
+            calls = []
+            for call in m.get("tool_calls") or []:
+                fn = dict(call.get("function") or call)
+                if isinstance(fn.get("arguments"), str):
+                    fn["arguments"] = json.loads(fn["arguments"]) if fn["arguments"].strip() else {}
+                calls.append({**call, "function": fn} if "function" in call else {"function": fn})
+            if calls:
+                m["tool_calls"] = calls
+        out.append(m)
+    return out
+
+
+def upstream_text(case, enable_thinking):
+    """The official template's text for a fixture case (see the module docstring)."""
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    revision = case["options"]["template_revision"]
+    template = (TEMPLATES / UPSTREAM[revision]).read_text()
+    messages = _canonical(case["messages"])
+    opts = {"preserve_thinking": True} if case["options"].get("preserve_thinking") else {}
+
+    def render(msgs, **kw):
+        return render_jinja_template(
+            conversations=[msgs], tools=case["tools"], chat_template=template, bos_token="<bos>",
+            enable_thinking=enable_thinking, **opts, **kw,
+        )[0][0]
+
+    if case["options"].get("add_generation_prompt"):
+        return render(messages, add_generation_prompt=True)
+    full = render(messages)
+    final = max((i for i, m in enumerate(case["messages"]) if m["role"] == "assistant" and m.get("train", True)), default=-1)
+    # Large Gemma 4: a trained final answer without reasoning starts as the thinking-off
+    # generation prompt does, with an empty thought channel.
+    before = [m["role"] for m in case["messages"][:final] if m["role"] != "tool"]
+    if revision == "gemma4@1" and before and not enable_thinking and before[-1] != "assistant":
+        head = render(messages[:final])
+        assert full.startswith(head + "<|turn>model\n"), (case["name"], head, full)
+        return render(messages[:final], add_generation_prompt=True) + full[len(head) + len("<|turn>model\n") :]
+    return full
 
 U = {"role": "user", "content": "What is 2+2?"}
 U2 = {"role": "user", "content": "And 3+3?"}
@@ -42,16 +107,71 @@ chats = [
     ("content parts and a trailing user turn", [{"role": "user", "content": [{"type": "text", "text": "hi "}, {"type": "text", "text": "there"}]}, a("hello"), U2], AUTO),
     ("unicode", [{"role": "user", "content": "Grüße, 東京?"}, a("<think>ü</think>Tōkyō")], AUTO),
 ]
+CALL2 = {"id": "c2", "type": "function", "function": {"name": "lookup", "arguments": '{"query": "Paris", "limit": 3, "exact": true, "tags": ["a", "b"], "filter": null}'}}
+RICH_TOOLS = [
+    {"type": "function", "function": {"name": "lookup", "description": "Search the index.", "parameters": {
+        "type": "object", "required": ["query"], "properties": {
+            "query": {"type": "string", "description": "Text to find."},
+            "limit": {"type": "integer", "description": "At most this many.", "nullable": True},
+            "mode": {"type": "string", "enum": ["fast", "exact"]},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "filter": {"type": "object", "properties": {"Year": {"type": "integer"}, "author": {"type": "string"}}, "required": ["author"]},
+        }}}},
+    {"type": "function", "function": {"name": "noop", "description": "Nothing.", "parameters": {"type": "object", "properties": {}}}},
+]
+QWEN35_CHATS = [
+    # Shared semantics on the Qwen3.5+ / Gemma 4 templates (system prompts, thinking, tools).
+    ("a plain answer", [U, a("4")], AUTO),
+    ("a system prompt, two turns, earlier reasoning dropped", [SYS, U, a("<think>add</think>4"), U2, a("6", reasoning_content="add again")], AUTO),
+    ("thinking on", [SYS, U, a("4", reasoning_content="2 and 2")], {**AUTO, "thinking": "on"}),
+    ("thinking off", [U, a("4")], {**AUTO, "thinking": "off"}),
+    ("all_assistant with preserve_thinking", [U, a("4", reasoning_content="add"), U2, a("6", reasoning_content="more")], {**AUTO, "train_on": "all_assistant", "preserve_thinking": True}),
+    ("a tool call, its results and the answer", [U, a("Let me add.", reasoning_content="call add", tool_calls=[CALL]), TOOL, {**TOOL, "content": "also 4"}, a("It is 4.", reasoning_content="got it")], {**AUTO, "tools": TOOLS}),
+    ("typed tool arguments", [SYS, U, a("", tool_calls=[CALL2]), {"role": "tool", "tool_call_id": "c2", "content": '{"hits": 2}'}, a("Two hits.")], {**AUTO, "tools": RICH_TOOLS}),
+    ("an unanswered tool call ends the record", [U, a("", tool_calls=[CALL])], {**AUTO, "tools": TOOLS}),
+    ("tool calls with preserve_thinking", [U, a("", reasoning_content="use add", tool_calls=[CALL]), TOOL, a("4"), U2, a("6")], {**AUTO, "tools": TOOLS, "preserve_thinking": True}),
+    ("whitespace is trimmed", [{"role": "system", "content": "  Be brief.\n"}, {"role": "user", "content": "\n What? "}, a("  4  ")], AUTO),
+    ("unicode", [{"role": "user", "content": "Grüße, 東京?"}, a("Tōkyō", reasoning_content="ü")], AUTO),
+    ("a generation prompt, thinking on", [SYS, U], {**AUTO, "add_generation_prompt": True, "enable_thinking": True}),
+    ("a generation prompt, thinking off", [U, a("4"), U2], {**AUTO, "add_generation_prompt": True, "enable_thinking": False}),
+    ("a generation prompt after a tool result", [U, a("", tool_calls=[CALL]), TOOL], {**AUTO, "tools": TOOLS, "add_generation_prompt": True, "enable_thinking": True}),
+    ("no user message is an error", [SYS, a("hi")], AUTO),
+    ("reasoning fails thinking=off", [U, a("4", reasoning_content="sum")], {**AUTO, "thinking": "off"}),
+]
+
 render = []
-for name, messages, opts in chats:
+
+
+def add_case(name, messages, opts, revision=None):
     opts = dict(opts)
     tools = opts.pop("tools", None)
+    if revision is not None:
+        opts["template_revision"] = revision
     try:
         r = render_chat(messages, tools=tools, **opts)
         expected = {"text": r.text, "trained_text": r.trained_text}
     except RecipeDataError:
         expected = {"error": True}
-    render.append({"name": name, "messages": messages, "tools": tools, "options": opts, **expected})
+    case = {"name": name if revision is None else f"{revision}: {name}", "messages": messages, "tools": tools, "options": opts, **expected}
+    # Qwen3.5's template has no preserve_thinking: grad keeps the reasoning, as Qwen3.6's does.
+    if revision is not None and "text" in expected and not (revision == "qwen3.5@1" and opts.get("preserve_thinking")):
+        case["upstream"] = True
+        case["enable_thinking"] = opts.get("enable_thinking", True) if opts.get("add_generation_prompt") else (
+            opts.get("thinking") == "on" or (opts.get("thinking") == "auto" and any(
+                m["role"] == "assistant" and _split_reasoning(m)[0].strip() and (m.get("train") or m is messages[-1] or opts.get("train_on") == "all_assistant")
+                for m in messages
+            ))
+        )
+        want = upstream_text(case, case["enable_thinking"])
+        assert want == r.text, f"{case['name']}:\n--- upstream\n{want!r}\n--- grad\n{r.text!r}"
+    render.append(case)
+
+
+for name, messages, opts in chats:
+    add_case(name, messages, opts)
+for revision in (*QWEN35_REVISIONS, *GEMMA4_REVISIONS):
+    for name, messages, opts in QWEN35_CHATS:
+        add_case(name, messages, opts, revision)
 
 records = [
     ("chat messages", {"messages": [U, a("4")]}),

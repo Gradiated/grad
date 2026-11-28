@@ -1,0 +1,100 @@
+{
+ "architectures": [
+  "Gemma4UnifiedForConditionalGeneration"
+ ],
+ "audio_config": {
+  "audio_embed_dim": 64,
+  "initializer_range": 0.02,
+  "model_type": "gemma4_unified_audio",
+  "rms_norm_eps": 1e-06
+ },
+ "audio_token_id": 486,
+ "boa_token_id": 488,
+ "boi_token_id": 488,
+ "dtype": "float32",
+ "eoa_token_index": 485,
+ "eoi_token_id": 488,
+ "eos_token_id": [
+  1,
+  106
+ ],
+ "image_token_id": 486,
+ "initializer_range": 0.02,
+ "model_type": "gemma4_unified",
+ "text_config": {
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "attention_k_eq_v": true,
+  "bos_token_id": 2,
+  "enable_moe_block": false,
+  "eos_token_id": 1,
+  "final_logit_softcapping": 30.0,
+  "head_dim": 16,
+  "hidden_activation": "gelu_pytorch_tanh",
+  "hidden_size": 64,
+  "hidden_size_per_layer_input": 0,
+  "initializer_range": 0.02,
+  "intermediate_size": 128,
+  "layer_types": [
+   "sliding_attention",
+   "sliding_attention",
+   "full_attention",
+   "sliding_attention",
+   "sliding_attention",
+   "full_attention"
+  ],
+  "max_position_embeddings": 2048,
+  "model_type": "gemma4_unified_text",
+  "moe_intermediate_size": null,
+  "num_attention_heads": 4,
+  "num_experts": null,
+  "num_hidden_layers": 6,
+  "num_key_value_heads": 2,
+  "num_kv_shared_layers": 0,
+  "pad_token_id": 0,
+  "per_layer_config": {
+   "2": {
+    "head_dim": 32,
+    "num_key_value_heads": 1
+   },
+   "5": {
+    "head_dim": 32,
+    "num_key_value_heads": 1
+   }
+  },
+  "rms_norm_eps": 1e-06,
+  "rope_parameters": {
+   "full_attention": {
+    "partial_rotary_factor": 0.25,
+    "rope_theta": 1000000.0,
+    "rope_type": "proportional"
+   },
+   "sliding_attention": {
+    "rope_theta": 10000.0,
+    "rope_type": "default"
+   }
+  },
+  "sliding_window": 8,
+  "tie_word_embeddings": true,
+  "top_k_experts": null,
+  "use_bidirectional_attention": "vision",
+  "use_cache": true,
+  "use_double_wide_mlp": false,
+  "vocab_size": 512,
+  "vocab_size_per_layer_input": 262144
+ },
+ "tie_word_embeddings": true,
+ "video_token_id": 486,
+ "vision_config": {
+  "initializer_range": 0.02,
+  "mm_embed_dim": 64,
+  "mm_posemb_size": 16,
+  "model_patch_size": 12,
+  "model_type": "gemma4_unified_vision",
+  "num_soft_tokens": 280,
+  "output_proj_dims": 64,
+  "patch_size": 4,
+  "pooling_kernel_size": 3,
+  "rms_norm_eps": 1e-06
+ }
+}

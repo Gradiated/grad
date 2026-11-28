@@ -182,6 +182,34 @@ class RenderParityFixtureTests(unittest.TestCase):
                 self.assertEqual(prompt_messages(case["record"]), case["prompt"])
                 self.assertEqual(prompt_key(case["record"]), case["key"])
 
+    def test_new_templates_match_the_official_jinja(self) -> None:
+        """Qwen3.5/3.6/3.8 and Gemma 4 cases: the templates published on Hugging Face
+        (fixtures/chat_templates) render the fixture's text byte for byte."""
+        from fixtures.render_parity import upstream_text
+
+        fixture = json.loads((Path(__file__).parent / "fixtures" / "render_parity.json").read_text())
+        cases = [c for c in fixture["render"] if c.get("upstream")]
+        self.assertGreater(len(cases), 60)
+        for case in cases:
+            with self.subTest(case["name"]):
+                self.assertEqual(upstream_text(case, case["enable_thinking"]), case["text"])
+
+    def test_new_templates_tokenize_trained_spans_on_token_boundaries(self) -> None:
+        """A trained span ends with the turn's end token for every new template, and nothing
+        outside an assistant (model) turn is trained."""
+        fixture = json.loads((Path(__file__).parent / "fixtures" / "render_parity.json").read_text())
+        for case in fixture["render"]:
+            revision = case["options"].get("template_revision", "qwen3@3")
+            if "text" not in case or revision == "qwen3@3" or case["options"].get("add_generation_prompt"):
+                continue
+            with self.subTest(case["name"]):
+                r = render_chat(case["messages"], tools=case["tools"], **case["options"])
+                ends = ("<turn|>", "<|tool_response>") if revision.startswith("gemma4") else ("<|im_end|>",)
+                trained = [seg.text for seg in r.segments if seg.trained]
+                self.assertTrue(trained and trained[-1].endswith(ends), trained)
+                self.assertNotIn("<|im_start|>user", r.trained_text)
+                self.assertNotIn("<|turn>user", r.trained_text)
+
 
 if __name__ == "__main__":
     unittest.main()

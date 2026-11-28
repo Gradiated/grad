@@ -107,7 +107,7 @@ class DPOTask(TorchTask):
         base_lm = self.load_lm(self.resolved, packed=True)
         self.max_len = tc.model_max_len(base_lm, spec)
         # CUDA: a micro-batch's sequences run as one unpadded varlen row (no padding, no mask).
-        self.varlen = base_lm.config._attn_implementation == tc.VARLEN_ATTENTION
+        self.varlen = tc.uses_varlen(base_lm)
         self.truncated = 0
         # Pairs are encoded as they are read: only their tokens are kept.
         self.dropped = 0  # _encode_all adds pairs with nothing left to train
@@ -175,7 +175,9 @@ class DPOTask(TorchTask):
             trained[i, : len(t)] = torch.tensor(t, dtype=torch.bool)
         hidden = self.lm.model(input_ids=ids, attention_mask=mask).last_hidden_state
         target = trained[:, 1:]
-        losses, _ = tc.chunked_cross_entropy(self.lm.lm_head, hidden[:, :-1][target], ids[:, 1:][target])
+        losses, _ = tc.chunked_cross_entropy(
+            self.lm.lm_head, hidden[:, :-1][target], ids[:, 1:][target], softcap=tc.logit_softcap(self.lm)
+        )
         token_logp = -losses
         rows = torch.arange(ids.shape[0], device=self.device)[:, None].expand_as(target)[target]
         return torch.zeros(ids.shape[0], device=self.device).index_add(0, rows, token_logp)

@@ -14,6 +14,17 @@ the text into segments marked trained / not trained:
   prompt contains with thinking off, so the model learns to answer directly.
 - Earlier assistant turns lose their reasoning, as upstream, unless ``preserve_thinking``.
 
+``qwen3.5@1``, ``qwen3.6@1`` and ``qwen3.8@1`` (Qwen3.5 / 3.6 / 3.8) and ``gemma4@1`` / ``gemma4-e@1``
+(Gemma 4; E2B/E4B) reproduce those models' Hugging Face templates the same way (the shared fixture
+``tests/fixtures/render_parity.json`` checks them against ``apply_chat_template``), with grad's
+loss-mask rules on top. Two choices apply to every template: reasoning is read from
+``reasoning_content`` (or ``reasoning``) or a leading ``<think>...</think>`` in the content, and a
+trained final turn starts exactly as the served generation prompt does with thinking on (it has
+reasoning) or off (it has none). A Qwen3.8 record with thinking on gets the template's default
+"Reasoning effort is set to xhigh" system line; Qwen3.8 keeps reasoning in earlier turns, as its
+template does by default. Gemma 4 trains a tool-calling turn up to and including the
+``<|tool_response>`` token the model stops on; the tool's answer is not trained.
+
 Tokenization runs once over the whole rendered string (with offsets), so token boundaries are
 exactly those of the full prompt; a token is trained when it starts inside a trained segment.
 A tokenized example is two numpy arrays (int32 ids, bool mask): 5 bytes a token, where tuples
@@ -32,6 +43,10 @@ from .errors import RecipeConfigError, RecipeDataError
 
 # systemone@1 (linden-1) uses ChatML framing identical to qwen3@3 for the prompts it reads.
 CHATML_REVISIONS = ("qwen3@3", "systemone@1")
+# Qwen3.5+ (version 35, 36, 38) and Gemma 4 (large, E-series) templates.
+QWEN35_REVISIONS = {"qwen3.5@1": 35, "qwen3.6@1": 36, "qwen3.8@1": 38}
+GEMMA4_REVISIONS = {"gemma4@1": False, "gemma4-e@1": True}
+TEMPLATE_REVISIONS = (*CHATML_REVISIONS, *QWEN35_REVISIONS, *GEMMA4_REVISIONS)
 THINKING_MODES = ("auto", "on", "off")
 
 
@@ -89,6 +104,8 @@ def _tojson(value: Any) -> str:
 def _split_reasoning(msg: dict[str, Any]) -> tuple[str, str]:
     content = message_text(msg.get("content"))
     reasoning = msg.get("reasoning_content")
+    if not isinstance(reasoning, str):
+        reasoning = msg.get("reasoning")
     if isinstance(reasoning, str):
         return reasoning, content
     if "</think>" in content:
@@ -140,7 +157,7 @@ def render_chat(
     enable_thinking: bool = True,
     template_revision: str = "qwen3@3",
 ) -> RenderedChat:
-    if template_revision not in CHATML_REVISIONS:
+    if template_revision not in TEMPLATE_REVISIONS:
         raise RecipeConfigError(f"Template '{template_revision}' has no chat renderer.")
     if thinking not in THINKING_MODES:
         raise RecipeConfigError(
@@ -151,7 +168,96 @@ def render_chat(
     for msg in messages:
         if not isinstance(msg, dict) or msg.get("role") not in ("system", "user", "assistant", "tool"):
             raise RecipeDataError(f"Record '{record_id}' has a message with an invalid role: {msg!r}.")
+    turns = _assistant_turns(messages, record_id, train_on, thinking)
+    if template_revision in QWEN35_REVISIONS:
+        segs = _render_qwen35(
+            messages, turns, record_id=record_id, tools=tools, version=QWEN35_REVISIONS[template_revision],
+            preserve_thinking=preserve_thinking, add_generation_prompt=add_generation_prompt,
+            enable_thinking=_enable_thinking(turns, thinking, add_generation_prompt, enable_thinking),
+        )
+    elif template_revision in GEMMA4_REVISIONS:
+        segs = _render_gemma4(
+            messages, turns, record_id=record_id, tools=tools, small=GEMMA4_REVISIONS[template_revision],
+            preserve_thinking=preserve_thinking, add_generation_prompt=add_generation_prompt,
+            enable_thinking=_enable_thinking(turns, thinking, add_generation_prompt, enable_thinking),
+        )
+    else:
+        segs = _render_qwen3(
+            messages, record_id=record_id, tools=tools, train_on=train_on, thinking=thinking,
+            preserve_thinking=preserve_thinking, add_generation_prompt=add_generation_prompt,
+            enable_thinking=enable_thinking,
+        )
+    return RenderedChat(segments=tuple(segs), template_revision=template_revision)
 
+
+@dataclass(frozen=True)
+class _Turn:
+    trained: bool
+    reasoning: str
+    content: str
+
+
+def _assistant_turns(
+    messages: Sequence[dict[str, Any]], record_id: str, train_on: str, thinking: str
+) -> dict[int, _Turn]:
+    """Every assistant message's reasoning, content and whether it is trained (grad's rules, for
+    the Qwen3.5+ and Gemma 4 renderers)."""
+    last = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1)
+    turns: dict[int, _Turn] = {}
+    for index, msg in enumerate(messages):
+        explicit = msg.get("train")
+        if msg["role"] != "assistant":
+            if explicit is not None and bool(explicit):
+                raise RecipeDataError(
+                    f"Record '{record_id}': only assistant turns can be trained (message {index} is '{msg['role']}')."
+                )
+            continue
+        trained = bool(explicit) if explicit is not None else (train_on == "all_assistant" or index == last)
+        reasoning, content = _split_reasoning(msg)
+        reasoning = reasoning.strip()
+        if trained and thinking == "off" and reasoning:
+            raise RecipeDataError(f"Record '{record_id}' message {index} contains reasoning but thinking='off'.")
+        if trained and thinking == "on" and not reasoning:
+            raise RecipeDataError(f"Record '{record_id}' message {index} has no <think> reasoning but thinking='on'.")
+        turns[index] = _Turn(trained, reasoning, content.strip())
+    return turns
+
+
+def _enable_thinking(turns: dict[int, _Turn], thinking: str, add_generation_prompt: bool, enable: bool) -> bool:
+    """What the served request had as ``enable_thinking``: the caller's choice for a prompt, else
+    on when the trained answer reasons (``thinking='auto'``) or thinking is on."""
+    if add_generation_prompt:
+        return enable
+    if thinking != "auto":
+        return thinking == "on"
+    return any(t.trained and t.reasoning for t in turns.values())
+
+
+def _tool_call_parts(call: Any, record_id: str) -> tuple[str, Any]:
+    """(name, arguments) of an OpenAI-style tool call; JSON-string arguments are parsed."""
+    if not isinstance(call, dict):
+        raise RecipeDataError(f"tool_calls entries must be objects, got {call!r}.")
+    fn = call.get("function") or call
+    args = fn.get("arguments")
+    if isinstance(args, str) and args.strip():
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError as exc:
+            raise RecipeDataError(f"Record '{record_id}': tool call arguments are not JSON: {args[:80]!r}.") from exc
+    return str(fn.get("name", "")), args
+
+
+def _render_qwen3(
+    messages: Sequence[dict[str, Any]],
+    *,
+    record_id: str,
+    tools: Sequence[dict[str, Any]] | None,
+    train_on: str,
+    thinking: str,
+    preserve_thinking: bool,
+    add_generation_prompt: bool,
+    enable_thinking: bool,
+) -> list[Segment]:
     segs: list[Segment] = []
 
     def emit(text: str, trained: bool = False) -> None:
@@ -230,8 +336,330 @@ def render_chat(
         emit("<|im_start|>assistant\n")
         if not enable_thinking:
             emit("<think>\n\n</think>\n\n")
+    return segs
 
-    return RenderedChat(segments=tuple(segs), template_revision=template_revision)
+
+QWEN35_TOOLS = (
+    "# Tools\n\nYou have access to the following functions:\n\n<tools>{tools}\n</tools>\n\nIf you choose to call a "
+    "function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n"
+    "<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for "
+    "the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\n"
+    "Reminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be "
+    "nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide "
+    "optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If "
+    "there is no function call available, answer the question like normal with your current knowledge and do not "
+    "tell the user about function calls\n</IMPORTANT>"
+)
+QWEN38_REASONING = (
+    "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider "
+    "plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+)
+
+
+def _jinja_string(value: Any) -> str:
+    """Jinja's ``|string`` of a JSON value (Python ``str``: True, None, 1.5)."""
+    return value if isinstance(value, str) else str(value)
+
+
+def _qwen35_arg(value: Any, version: int) -> str:
+    if isinstance(value, str):
+        return value
+    if version >= 36 or isinstance(value, (dict, list)):
+        return _tojson(value)
+    return _jinja_string(value)
+
+
+def _is_tool_response(text: str) -> bool:
+    return text.startswith("<tool_response>") and text.endswith("</tool_response>")
+
+
+def _render_qwen35(
+    messages: Sequence[dict[str, Any]],
+    turns: dict[int, _Turn],
+    *,
+    record_id: str,
+    tools: Sequence[dict[str, Any]] | None,
+    version: int,
+    preserve_thinking: bool,
+    add_generation_prompt: bool,
+    enable_thinking: bool,
+) -> list[Segment]:
+    """Qwen3.5 / 3.6 / 3.8 ``chat_template.jinja``: every content is trimmed, an assistant turn after
+    the last user query always carries a ``<think>`` block, tool calls are XML parameters."""
+    segs: list[Segment] = []
+
+    def emit(text: str, trained: bool = False) -> None:
+        if text:
+            segs.append(Segment(text, trained))
+
+    text = [message_text(m.get("content")).strip() for m in messages]
+    instructions = QWEN38_REASONING if version >= 38 and enable_thinking else ""
+    first_is_system = messages[0]["role"] == "system"
+    system = text[0] if first_is_system else ""
+    if tools:
+        listed = "".join("\n" + _tojson(tool) for tool in tools)
+        emit(
+            "<|im_start|>system\n" + (instructions + "\n\n" if instructions else "") + QWEN35_TOOLS.format(tools=listed)
+            + ("\n\n" + system if system else "") + "<|im_end|>\n"
+        )
+    elif version < 38 and first_is_system:
+        emit("<|im_start|>system\n" + system + "<|im_end|>\n")
+    elif system or instructions:
+        emit("<|im_start|>system\n" + "\n\n".join(p for p in (instructions, system) if p) + "<|im_end|>\n")
+
+    last_query = next(
+        (i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "user" and not _is_tool_response(text[i])),
+        None,
+    )
+    if last_query is None:
+        raise RecipeDataError(f"Record '{record_id}' has no user message.")
+    n = len(messages)
+    for index, msg in enumerate(messages):
+        role = msg["role"]
+        if role == "system":
+            if index != 0:
+                raise RecipeDataError(f"Record '{record_id}': a system message must come first (message {index}).")
+        elif role == "user":
+            emit(f"<|im_start|>user\n{text[index]}<|im_end|>\n")
+        elif role == "tool":
+            if index > 0 and messages[index - 1]["role"] != "tool":
+                emit("<|im_start|>user")
+            emit("\n<tool_response>\n" + text[index] + "\n</tool_response>")
+            if index == n - 1 or messages[index + 1]["role"] != "tool":
+                emit("<|im_end|>\n")
+        else:
+            turn = turns[index]
+            emit("<|im_start|>assistant\n")
+            if index > last_query or preserve_thinking or version >= 38:
+                emit("<think>\n" + turn.reasoning + "\n</think>\n\n", turn.trained and bool(turn.reasoning))
+            calls = []
+            for i, call in enumerate(msg.get("tool_calls") or []):
+                name, args = _tool_call_parts(call, record_id)
+                head = ("\n\n" if turn.content else "") if i == 0 else "\n"
+                calls.append(f"{head}<tool_call>\n<function={name}>\n")
+                if isinstance(args, dict) and not (version >= 38 and args == ""):
+                    for key, value in args.items():
+                        calls.append(f"<parameter={key}>\n{_qwen35_arg(value, version)}\n</parameter>\n")
+                calls.append("</function>\n</tool_call>")
+            emit(turn.content + "".join(calls) + "<|im_end|>", turn.trained)
+            emit("\n")
+
+    if add_generation_prompt:
+        emit("<|im_start|>assistant\n" + ("<think>\n" if enable_thinking else "<think>\n\n</think>\n\n"))
+    return segs
+
+
+def _dictsort(mapping: dict[str, Any]) -> list[tuple[str, Any]]:
+    """Jinja's ``dictsort``: by key, case-insensitively."""
+    return sorted(mapping.items(), key=lambda kv: str(kv[0]).lower())
+
+
+def _gemma_arg(value: Any, escape_keys: bool = True) -> str:
+    """Gemma 4's ``format_argument`` macro."""
+    if value is None:
+        return "null"
+    if isinstance(value, str):
+        return '<|"|>' + value + '<|"|>'
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, dict):
+        items = (
+            ('<|"|>' + str(k) + '<|"|>' if escape_keys else str(k)) + ":" + _gemma_arg(v, escape_keys)
+            for k, v in _dictsort(value)
+        )
+        return "{" + ",".join(items) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(_gemma_arg(v, escape_keys) for v in value) + "]"
+    return str(value)
+
+
+_GEMMA_STANDARD_KEYS = ("description", "type", "properties", "required", "nullable")
+
+
+def _gemma_parameters(properties: dict[str, Any], filter_keys: bool = False) -> str:
+    """Gemma 4's ``format_parameters`` macro (the JSON-schema properties of a tool)."""
+    out: list[str] = []
+    for key, value in _dictsort(properties):
+        if filter_keys and key in _GEMMA_STANDARD_KEYS:
+            continue
+        value = value if isinstance(value, dict) else {}
+        kind = str(value.get("type", "")).upper()
+        fields: list[str] = []
+        if value.get("description"):
+            fields.append('description:<|"|>' + str(value["description"]) + '<|"|>')
+        if kind == "STRING" and value.get("enum"):
+            fields.append("enum:" + _gemma_arg(value["enum"]))
+        elif kind == "ARRAY" and isinstance(value.get("items"), dict) and value["items"]:
+            items = value["items"]
+            parts: list[str] = []
+            for item_key, item_value in _dictsort(items):
+                if item_value is None:
+                    continue
+                if item_key == "properties":
+                    inner = _gemma_parameters(item_value) if isinstance(item_value, dict) else ""
+                    parts.append("properties:{" + inner + "}")
+                elif item_key == "required":
+                    parts.append("required:[" + ",".join('<|"|>' + str(r) + '<|"|>' for r in item_value) + "]")
+                elif item_key == "type":
+                    upper = item_value.upper() if isinstance(item_value, str) else [str(t).upper() for t in item_value]
+                    parts.append("type:" + _gemma_arg(upper))
+                else:
+                    parts.append(f"{item_key}:" + _gemma_arg(item_value))
+            fields.append("items:{" + ",".join(parts) + "}")
+        if value.get("nullable"):
+            fields.append("nullable:true")
+        if kind == "OBJECT":
+            if isinstance(value.get("properties"), dict):
+                fields.append("properties:{" + _gemma_parameters(value["properties"]) + "}")
+            else:
+                fields.append("properties:{" + _gemma_parameters(value, filter_keys=True) + "}")
+            if value.get("required"):
+                fields.append("required:[" + ",".join('<|"|>' + str(r) + '<|"|>' for r in value["required"]) + "]")
+        fields.append('type:<|"|>' + kind + '<|"|>')
+        out.append(f"{key}:{{" + ",".join(fields) + "}")
+    return ",".join(out)
+
+
+def _gemma_tool(tool: dict[str, Any]) -> str:
+    """Gemma 4's ``format_function_declaration`` macro."""
+    fn = tool.get("function") or {}
+    out = "declaration:" + str(fn.get("name", "")) + '{description:<|"|>' + str(fn.get("description", "")) + '<|"|>'
+    params = fn.get("parameters")
+    if params:
+        out += ",parameters:{"
+        if params.get("properties"):
+            out += "properties:{" + _gemma_parameters(params["properties"]) + "},"
+        if params.get("required"):
+            out += "required:[" + ",".join('<|"|>' + str(r) + '<|"|>' for r in params["required"]) + "],"
+        if params.get("type"):
+            out += 'type:<|"|>' + str(params["type"]).upper() + '<|"|>}'
+    if "response" in fn:
+        response = fn["response"] or {}
+        out += ",response:{"
+        if response.get("description"):
+            out += 'description:<|"|>' + str(response["description"]) + '<|"|>,'
+        if str(response.get("type", "")).upper() == "OBJECT":
+            out += 'type:<|"|>' + str(response["type"]).upper() + '<|"|>}'
+    return (out + "}").strip()
+
+
+def _gemma_strip_thinking(text: str) -> str:
+    parts = text.split("<channel|>")
+    return "".join(p.split("<|channel>")[0] if "<|channel>" in p else p for p in parts).strip()
+
+
+def _gemma_tool_response(name: str, body: str) -> str:
+    return "<|tool_response>response:" + name + "{value:" + _gemma_arg(body, escape_keys=False) + "}<tool_response|>"
+
+
+def _render_gemma4(
+    messages: Sequence[dict[str, Any]],
+    turns: dict[int, _Turn],
+    *,
+    record_id: str,
+    tools: Sequence[dict[str, Any]] | None,
+    small: bool,
+    preserve_thinking: bool,
+    add_generation_prompt: bool,
+    enable_thinking: bool,
+) -> list[Segment]:
+    """Gemma 4's ``chat_template.jinja``: ``<|turn>role ... <turn|>`` turns, the assistant is
+    ``model``, reasoning in a ``thought`` channel, tool results folded into the model's turn.
+    A tool message is rendered by the assistant message whose tool call it answers (as upstream)."""
+    segs: list[Segment] = []
+
+    def emit(text: str, trained: bool = False) -> None:
+        if text:
+            segs.append(Segment(text, trained))
+
+    emit("<bos>")
+    loop = list(enumerate(messages))
+    first_is_system = messages[0]["role"] == "system"
+    if enable_thinking or tools or first_is_system:
+        emit(
+            "<|turn>system\n" + ("<|think|>\n" if enable_thinking else "")
+            + (message_text(messages[0].get("content")).strip() if first_is_system else "")
+            + "".join("<|tool>" + _gemma_tool(tool) + "<tool|>" for tool in tools or [])
+            + "<turn|>\n"
+        )
+    if first_is_system:
+        loop = loop[1:]
+    last_user = max((k for k, (_, m) in enumerate(loop) if m["role"] == "user"), default=-1)
+    final_trained = max((i for i, t in turns.items() if t.trained), default=-1)
+    prev_type: str | None = "think" if enable_thinking else None
+    if tools:
+        prev_type = "tool"
+    prev_role: str | None = None
+    for k, (index, msg) in enumerate(loop):
+        role = msg["role"]
+        if role == "tool":
+            continue
+        if role == "system":
+            raise RecipeDataError(f"Record '{record_id}': a system message must come first (message {index}).")
+        prev_type = None
+        turn = turns.get(index)
+        trained = bool(turn and turn.trained)
+        if not (role == "assistant" and prev_role == "assistant"):
+            emit("<|turn>" + ("model" if role == "assistant" else role) + "\n")
+        calls = msg.get("tool_calls") or [] if role == "assistant" else []
+        if turn is not None:
+            if turn.reasoning and (k > last_user or (preserve_thinking and calls)):
+                emit("<|channel>thought\n" + turn.reasoning + "\n<channel|>", trained)
+            elif (
+                index == final_trained and not add_generation_prompt and not turn.reasoning and not small
+                and prev_role != "assistant"
+            ):
+                # The served generation prompt with thinking off opens an empty thought channel.
+                emit("<|channel>thought\n<channel|>")
+        if calls:
+            names: list[tuple[Any, str]] = []
+            out = []
+            for call in calls:
+                name, args = _tool_call_parts(call, record_id)
+                names.append((call.get("id"), name))
+                if args is not None and not isinstance(args, dict):
+                    raise RecipeDataError(f"Record '{record_id}': tool call arguments must be a JSON object.")
+                body = ",".join(f"{key}:{_gemma_arg(v, escape_keys=False)}" for key, v in _dictsort(args or {}))
+                out.append("<|tool_call>call:" + name + "{" + body + "}<tool_call|>")
+            emit("".join(out), trained)
+            prev_type = "tool_call"
+        answered = False
+        if calls:
+            for j in range(index + 1, len(messages)):
+                follow = messages[j]
+                if follow["role"] != "tool":
+                    break
+                name = follow.get("name") or "unknown"
+                for call_id, call_name in names:
+                    if call_id == follow.get("tool_call_id"):
+                        name = call_name
+                block = _gemma_tool_response(name, message_text(follow.get("content")))
+                # The model stops on <|tool_response>: it is trained, the tool's answer is not.
+                emit(block[: len("<|tool_response>")], trained)
+                emit(block[len("<|tool_response>") :])
+                answered = True
+                prev_type = "tool_response"
+        content = _gemma_strip_thinking(turn.content) if turn is not None else message_text(msg.get("content")).strip()
+        next_role = next((m["role"] for _, m in loop[k + 1 :] if m["role"] != "tool"), None)
+        continues = role == "assistant" and next_role == "assistant" and (not calls or answered)
+        if prev_type == "tool_call" and not answered:
+            emit(content, trained)
+            emit("<|tool_response>", trained)
+        elif continues:
+            emit(content, trained)
+        elif not (answered and not content and next_role is None):
+            emit(content, trained)
+            emit("<turn|>", trained)
+            emit("\n")
+        else:
+            emit(content, trained)
+        prev_role = role
+    if add_generation_prompt:
+        if prev_type not in ("tool_response", "tool_call"):
+            emit("<|turn>model\n" + ("" if enable_thinking or small else "<|channel>thought\n<channel|>"))
+        elif prev_type == "tool_response" and enable_thinking:
+            emit("<|channel>thought\n")
+    return segs
 
 
 def tokenize_rendered(

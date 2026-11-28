@@ -111,6 +111,23 @@ not public and must be provided this way.
 Other settings: `GRAD_TRAINER_DEVICE` (default `cuda` when available), `GRAD_TORCH_THREADS`.
 v0 trains on one device.
 
+Base families and what the trainer does differently for each (`backends/torch_common.py`,
+`templates.py`; `tests/test_architectures.py` checks each on a tiny random model):
+
+| Family | Catalog ids | Template | Loaded as | Batches |
+| --- | --- | --- | --- | --- |
+| Qwen3 | `qwen/qwen3-{0.6b,1.7b,4b,8b,14b}` (+ `32b` eval-only) | `qwen3@3` | `Qwen3ForCausalLM` | packed (varlen) |
+| Qwen3.5 / 3.8 | `qwen/qwen3.5-{0.8b,2b,4b,9b}`, `qwen/qwen3.8-27b` (+ `qwen/qwen3.6-35b-a3b` eval-only) | `qwen3.5@1`, `qwen3.8@1` (`qwen3.6@1`) | the checkpoint's `*ForConditionalGeneration` | padded: 3 in 4 layers are Gated DeltaNet linear attention, whose state and conv would cross a packed row |
+| Gemma 4 | `google/gemma-4-{e2b,e4b,12b,26b-a4b}-it` (+ `31b-it` eval-only) | `gemma4-e@1` (E2B/E4B), `gemma4@1` | the checkpoint's `*ForConditionalGeneration` | packed (varlen), each layer's sliding window kept; the final-logit soft cap (30) applied in the loss |
+
+Multimodal checkpoints train their language model only: LoRA goes to the modules under
+`get_decoder()` (`exclude_modules` keeps the vision and audio towers out), so the adapter's keys
+are the served checkpoint's (`model.language_model.layers.*`). MoE experts are 3-D parameters,
+not Linear modules, so LoRA on Qwen3.6-35B-A3B / Gemma 4 26B-A4B reaches attention, the shared
+expert (Qwen) and the dense MLP (Gemma). On CPU, and with `GRAD_TRAINER_VARLEN=0`, every model
+trains padded rows. Linear attention runs transformers' PyTorch Gated DeltaNet (correct, slower
+than `flash-linear-attention`, which the GPU image doesn't ship: see the table).
+
 ### GPU memory and throughput
 
 Measured on one H100 80 GB at the SFT defaults (LoRA rank 32, batch 128, gradient
@@ -165,7 +182,7 @@ because the CPU image is built for linux/amd64 and linux/arm64. Regenerate the l
 `requirements.txt`:
 
 ```bash
-uv pip compile requirements.txt --python-version 3.12 --python-platform x86_64-manylinux_2_28 --no-header --annotation-style line --index-url https://pypi.org/simple --generate-hashes --emit-index-url -o requirements-gpu.lock
+uv pip compile requirements-gpu.txt --python-version 3.12 --python-platform x86_64-manylinux_2_28 --no-header --annotation-style line --index-url https://pypi.org/simple --generate-hashes --emit-index-url -o requirements-gpu.lock
 uv pip compile requirements.txt --universal --python-version 3.13 --no-header --annotation-style line --override requirements-cpu-override.txt --index-url https://pypi.org/simple --generate-hashes --emit-index-url -o requirements-cpu.lock
 ```
 

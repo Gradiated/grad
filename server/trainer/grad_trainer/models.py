@@ -42,6 +42,18 @@ BUILTIN_MODELS: dict[str, CatalogModel] = {
     "qwen/qwen3-8b": CatalogModel("Qwen/Qwen3-8B", "causal_lm", "qwen3@3"),
     "qwen/qwen3-14b": CatalogModel("Qwen/Qwen3-14B", "causal_lm", "qwen3@3"),
     "qwen/qwen3-32b": CatalogModel("Qwen/Qwen3-32B", "causal_lm", "qwen3@3"),
+    # Multimodal checkpoints, trained as language models (torch_common.load_causal_lm).
+    "qwen/qwen3.5-0.8b": CatalogModel("Qwen/Qwen3.5-0.8B", "causal_lm", "qwen3.5@1"),
+    "qwen/qwen3.5-2b": CatalogModel("Qwen/Qwen3.5-2B", "causal_lm", "qwen3.5@1"),
+    "qwen/qwen3.5-4b": CatalogModel("Qwen/Qwen3.5-4B", "causal_lm", "qwen3.5@1"),
+    "qwen/qwen3.5-9b": CatalogModel("Qwen/Qwen3.5-9B", "causal_lm", "qwen3.5@1"),
+    "qwen/qwen3.8-27b": CatalogModel("Qwen/Qwen3.8-27B", "causal_lm", "qwen3.8@1"),
+    "qwen/qwen3.6-35b-a3b": CatalogModel("Qwen/Qwen3.6-35B-A3B", "causal_lm", "qwen3.6@1"),
+    "google/gemma-4-e2b-it": CatalogModel("google/gemma-4-E2B-it", "causal_lm", "gemma4-e@1"),
+    "google/gemma-4-e4b-it": CatalogModel("google/gemma-4-E4B-it", "causal_lm", "gemma4-e@1"),
+    "google/gemma-4-12b-it": CatalogModel("google/gemma-4-12B-it", "causal_lm", "gemma4@1"),
+    "google/gemma-4-26b-a4b-it": CatalogModel("google/gemma-4-26B-A4B-it", "causal_lm", "gemma4@1"),
+    "google/gemma-4-31b-it": CatalogModel("google/gemma-4-31B-it", "causal_lm", "gemma4@1"),
     # linden-1 weights are not public; self-hosted installs must provide them.
     "gradiated/linden-1": CatalogModel(None, "causal_lm", "systemone@1"),
     "baai/bge-small-en-v1.5": CatalogModel("BAAI/bge-small-en-v1.5", "encoder", "bge@1"),
