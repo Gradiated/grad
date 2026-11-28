@@ -35,7 +35,7 @@ use ratatui::widgets::{
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
-use crate::commands::train::{fmt_duration, parse_ts};
+use crate::commands::train::{attempt_of, fmt_duration, parse_ts};
 use crate::output::{compact, num, pct, thousands, usd, CliError};
 
 use wire::{AttemptKind, Gpu, Phase, RunEvent};
@@ -966,15 +966,6 @@ fn life_of(r: &Run) -> Option<Life> {
         message: r.queue_message.clone(),
         gpu: None,
     })
-}
-
-/// `3/10`, or just `12` once reclaimed GPUs (which don't count) pass the cap.
-fn attempt_of(r: &Run) -> String {
-    if r.attempt <= r.max_attempts {
-        format!("{}/{}", r.attempt, r.max_attempts)
-    } else {
-        r.attempt.to_string()
-    }
 }
 
 /// "Waiting for a worker (0 online)".

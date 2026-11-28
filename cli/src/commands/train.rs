@@ -944,6 +944,17 @@ fn run_rows(runs: &[Run]) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// `3/10`, or just `12` once reclaimed GPUs (which don't count) pass the cap.
+/// A run not yet started is on attempt 1, as its events and the console say.
+pub(crate) fn attempt_of(r: &Run) -> String {
+    let attempt = r.attempt.max(1);
+    if attempt <= r.max_attempts {
+        format!("{}/{}", attempt, r.max_attempts)
+    } else {
+        attempt.to_string()
+    }
+}
+
 fn print_run(out: &Out, r: &Run) {
     out.kv(&[
         ("id", r.id.clone()),
@@ -958,8 +969,10 @@ fn print_run(out: &Out, r: &Run) {
         (
             "progress",
             format!(
-                "step {}/{} (attempt {}/{})",
-                r.current_step, r.total_steps, r.attempt, r.max_attempts
+                "step {}/{} (attempt {})",
+                r.current_step,
+                r.total_steps,
+                attempt_of(r)
             ),
         ),
         ("tokens", thousands(r.tokens_processed)),
@@ -1284,6 +1297,19 @@ mod tests {
             .collect(),
         );
         assert_eq!(eval_metrics_cell(&m), format!("eval_loss={}", num(0.5)));
+    }
+
+    #[test]
+    fn attempt_counts_from_one_like_the_console() {
+        let mut r = Run {
+            max_attempts: 10,
+            ..Default::default()
+        };
+        assert_eq!(attempt_of(&r), "1/10");
+        r.attempt = 3;
+        assert_eq!(attempt_of(&r), "3/10");
+        r.attempt = 12;
+        assert_eq!(attempt_of(&r), "12");
     }
 
     #[test]
