@@ -89,7 +89,9 @@ const qwen = (
  * Qwen3.5+ and Gemma 4 bases: multimodal checkpoints the trainer trains as language models
  * (LoRA on the text decoder), SFT and DPO only. Eval-only entries (`lrs` empty) don't fit
  * training on one 80 GB GPU. min_gpu_memory_gb: measured peak reserved + max(4 GB, 20%), rounded
- * up to 4. LRs: the Qwen3 curve by size (LoRA r32, alpha 32), checked by a short sweep. Prices
+ * up to 4. LRs: the Qwen3 curve by size (LoRA r32, alpha 32); a 12-step sweep at 0.5-2x (Qwen3.5
+ * 2B/9B, Gemma E4B/12B) moved Qwen3.5 under 1% and favoured 1.5-2x on Gemma, so Gemma's SFT LRs
+ * are 1.5x the curve. Prices
  * (placeholders) follow the Qwen3 per-size curve: total parameters, E2B/E4B by their effective size.
  */
 const base = (
@@ -146,10 +148,10 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 0.45, 40, { sft: 5e-4, dpo: 2e-5 }, 4.5),
     base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 1.0, 76, { sft: 3e-4, dpo: 1e-5 }, 4.5),
     base("qwen/qwen3.6-35b-a3b", "Qwen/Qwen3.6-35B-A3B", "qwen3.6@1", 262_144, 1.2, 96, {}, 4.5),
-    base("google/gemma-4-e2b-it", "google/gemma-4-E2B-it", "gemma4-e@1", 131_072, 0.22, 24, { sft: 7e-4, dpo: 3e-5 }, 4.5),
-    base("google/gemma-4-e4b-it", "google/gemma-4-E4B-it", "gemma4-e@1", 131_072, 0.3, 32, { sft: 6e-4, dpo: 2.5e-5 }, 4.5),
-    base("google/gemma-4-12b-it", "google/gemma-4-12B-it", "gemma4@1", 262_144, 0.6, 48, { sft: 4e-4, dpo: 1.5e-5 }, 4.5),
-    base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 0.9, 68, { sft: 3e-4, dpo: 1e-5 }, 4.5),
+    base("google/gemma-4-e2b-it", "google/gemma-4-E2B-it", "gemma4-e@1", 131_072, 0.22, 24, { sft: 1e-3, dpo: 3e-5 }, 4.5),
+    base("google/gemma-4-e4b-it", "google/gemma-4-E4B-it", "gemma4-e@1", 131_072, 0.3, 32, { sft: 9e-4, dpo: 2.5e-5 }, 4.5),
+    base("google/gemma-4-12b-it", "google/gemma-4-12B-it", "gemma4@1", 262_144, 0.6, 48, { sft: 6e-4, dpo: 1.5e-5 }, 4.5),
+    base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 0.9, 68, { sft: 4.5e-4, dpo: 1e-5 }, 4.5),
     base("google/gemma-4-31b-it", "google/gemma-4-31B-it", "gemma4@1", 262_144, 1.2, 96, {}, 4.5),
   ],
   {

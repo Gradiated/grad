@@ -189,6 +189,8 @@ Eight recipes. Each one has calibrated defaults (learning rate, batch size, sche
 | [`DistillRecipe`](https://gradiated.com/docs/training/recipes/distillation/) | A small LoRA student that copies a larger teacher on your prompts | Prompts only, plus a `teacher` | `qwen/qwen3-4b` |
 | [`RewardModelRecipe`](https://gradiated.com/docs/training/recipes/reward-models/) | A model that scores answers in `[0, 1]`, for gating and best-of-N | `prompt` + `chosen` + `rejected` (and/or scored answers) | `qwen/qwen3-8b` |
 
+SFT and DPO also train the Qwen3.5 (0.8B, 2B, 4B, 9B), Qwen3.8-27B and Gemma 4 (E2B, E4B, 12B, 26B-A4B) bases on one 80 GB GPU; `GET /v1/base-models` lists every base with its recipes and `min_gpu_memory_gb`.
+
 The `gradiated/linden-1` weights are not public. Self-hosted, train a decision model on `qwen/qwen3-0.6b` or `qwen/qwen3-1.7b` (`DecisionModelRecipe(model="qwen/qwen3-1.7b")`) or supply the weights through `GRAD_MODEL_PATHS` ([trainer README](server/trainer/README.md)).
 
 What every run gives you:
