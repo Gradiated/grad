@@ -234,6 +234,8 @@ class SyncEngine:
                     take(raw)
                 except Exception as exc:  # one malformed row must not stop the sync
                     self._skip(f"{type(exc).__name__}: {exc}")
+                # Outside the try: a failed part upload, a stop or a lost lease ends the sync.
+                self._maybe_flush()
             resume = page.resume or resume
         return resume
 
@@ -281,7 +283,6 @@ class SyncEngine:
         self._seen[rid] = digest
         self._traces.pop(rid, None)
         self._traces[rid] = record
-        self._maybe_flush()
 
     def _leave_out(self, rid: str, why: str) -> None:
         self._seen[rid] = LEFT_OUT
@@ -300,7 +301,6 @@ class SyncEngine:
     def _add_score(self, update: ScoreUpdate) -> None:
         old = self._scores.get(update.trace_id)
         self._scores[update.trace_id] = old.merge(update) if old else update
-        self._maybe_flush()
 
     # -- batching -----------------------------------------------------------------------
 

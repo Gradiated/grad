@@ -82,6 +82,24 @@ class EngineTests(unittest.TestCase):
         self.assertEqual([len(b) for b in batches], [3, 3, 1])
         self.assertEqual(result.records, 7)
 
+    def test_a_failed_batch_upload_ends_the_sync_instead_of_dropping_the_batch(self) -> None:
+        # emit_batch uploads a part (or raises a stop or a lost lease): that is the sync's
+        # failure, not a malformed row. Taken for one, the batch's records were lost for good,
+        # as the watermark moved past them.
+        emitted: list[list[dict]] = []
+
+        def emit(batch: list[dict]) -> None:
+            if not emitted:
+                emitted.append(batch)
+                raise ConnectionError("part upload failed")
+            emitted.append(batch)
+
+        rows = [{"id": f"t{i}"} for i in range(5)]
+        engine = SyncEngine(Scripted([Page(rows)]), emit_batch=emit, now=lambda: NOW, batch_size=2)
+        with self.assertRaisesRegex(ConnectionError, "part upload failed"):
+            engine.run(None)
+        self.assertEqual(len(emitted), 1)
+
     def test_identical_rereads_are_dropped_changed_ones_reemitted(self) -> None:
         rows = [{"id": "a"}, {"id": "a"}, {"id": "b"}]
         batches, _ = run(Scripted([Page(rows[:2], "1"), Page(rows[1:])]), batch_size=1)
