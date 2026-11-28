@@ -29,6 +29,9 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
   `non_empty` without a word; it now answers 422 `validation_error` naming the bad field
   (`Dataset 'x' has a metadata.rubric that isn't ...: metadata.rubric.0.validatr: unknown field ...`). An eval
   that passes its own `rubric` is unaffected.
+- **Render preview** (`POST /v1/datasets/{name}/render`, `grad render`, the console): token counts use the
+  base's catalog `chars_per_token`, as run plans do, instead of 4 for every base. The Qwen3.5/3.6/3.8 and
+  Gemma 4 bases (4.5) used to read about 12% higher in a render than in the plan.
 
 ## [0.2.0-alpha.8] - 2026-11-28
 

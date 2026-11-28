@@ -316,6 +316,8 @@ export const createDatasetService = (deps: AppDependencies): DatasetService => {
             train_on: input.train_on,
             thinking: input.thinking,
             preserve_thinking: input.preserve_thinking,
+            // The plan's density, so render and plan token counts agree.
+            charsPerToken: deps.catalog.charsPerToken(model.id),
           },
           record.tools,
         ),

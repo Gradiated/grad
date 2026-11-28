@@ -428,6 +428,36 @@ describe("datasets, uploads and imports", () => {
     expect(conflict.body).toMatchObject({ code: "render_conflict" });
   });
 
+  it("estimates render tokens with the base's chars_per_token, like the plan", async () => {
+    const long = "word ".repeat(400);
+    await t.json("/v1/datasets/dense/records", {
+      body: {
+        records: [
+          {
+            messages: [
+              { role: "user", content: long },
+              { role: "assistant", content: long },
+            ],
+          },
+        ],
+      },
+    });
+    const tokens = async (model: string) =>
+      (
+        await t.json<{ examples: Array<{ total_tokens: number }> }>(
+          "/v1/datasets/dense/render",
+          { body: { model } },
+        )
+      ).body.examples[0]?.total_tokens ?? 0;
+
+    // Qwen3.5 has 4.5 characters a token in the catalog, Qwen3 the default 4.
+    expect(t.deps.catalog.charsPerToken("qwen/qwen3.5-4b")).toBe(4.5);
+    const qwen35 = await tokens("qwen/qwen3.5-4b");
+    const qwen3 = await tokens("qwen/qwen3-8b");
+    expect(qwen35).toBeLessThan(qwen3 * 0.95);
+    expect(qwen35).toBeGreaterThan(qwen3 * 0.85);
+  });
+
   it("renders the first conversations even when they sit past the first page of records", async () => {
     // 150 records with no prompt to render (more than one read page), then chats.
     const answersOnly = Array.from({ length: 150 }, (_, i) => ({
