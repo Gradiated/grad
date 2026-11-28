@@ -20,6 +20,9 @@ const FIXTURE = path.resolve(
   "../../../tests/fixtures/wire/resolved-configs.json",
 );
 
+/** `grad runs export` of each resolved config above (written by the CLI's trainfile test). */
+const EXPORTED = path.resolve(path.dirname(FIXTURE), "exported-runs.json");
+
 const catalog = createModelCatalog(
   JSON.stringify([
     {
@@ -50,6 +53,17 @@ const catalog = createModelCatalog(
       max_context_tokens: 2048,
       template_revision: "qwen3@3",
       calibrated_lrs: { cartridge: 1e-2 },
+    },
+    {
+      id: "test/tiny-linden",
+      hf_repo: null,
+      family: "llm",
+      adapters: ["lora", "frozen_head"],
+      default_for: [],
+      price_per_million_tokens_usd: 0.2,
+      max_context_tokens: 2048,
+      template_revision: "systemone@1",
+      calibrated_lrs: { decision: 3e-4 },
     },
     {
       id: "test/tiny-bert",
@@ -207,6 +221,19 @@ const FULL_REQUESTS: Record<
       ...chats.slice(0, 8).map((r, i) => ({ ...r, scores: { ok: i % 2 } })),
     ],
   },
+  decision: {
+    recipe: {
+      kind: "decision",
+      model: "test/tiny-linden",
+      adapter: { kind: "frozen_head" },
+      batch_size: 4,
+    },
+    records: chats.map((r, i) => ({
+      ...r,
+      state: { ticket: i },
+      expected_output: { label: i % 2 ? "yes" : "no" },
+    })),
+  },
   embedding: {
     recipe: {
       kind: "embedding",
@@ -246,6 +273,30 @@ describe("recipe parameters", () => {
       writeFileSync(FIXTURE, serialized);
     }
     expect(serialized).toBe(readFileSync(FIXTURE, "utf8"));
+  });
+
+  it("re-plans every recipe kind's exported run file to the same config", () => {
+    const resolved = JSON.parse(readFileSync(FIXTURE, "utf8")) as Record<
+      string,
+      Record<string, unknown>
+    >;
+    const exported = JSON.parse(readFileSync(EXPORTED, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(Object.keys(exported).sort()).toEqual(Object.keys(resolved).sort());
+    for (const [kind, request] of Object.entries(exported)) {
+      const again = planRun(
+        PlanRunRequestSchema.parse(request),
+        FULL_REQUESTS[kind]?.records ?? [],
+        { catalog, datasetVersion: 1 },
+      ).resolved_config;
+      // The exported file pins the resolved learning rate, so only its source differs.
+      expect({ ...again, lr_source: "" }, kind).toEqual({
+        ...resolved[kind],
+        lr_source: "",
+      });
+    }
   });
 
   it("defaults the optimizer, eval cadence and losses", () => {

@@ -442,6 +442,8 @@ pub fn export(run: &Run) -> CliResult<String> {
                 serde_json::json!(rc.eval_every_steps)
             }
             "eval_every" => Value::Null,
+            // An encoder trains in full: the only adapter it has, and not one a recipe names.
+            "adapter" if resolved["adapter"]["kind"] == "encoder_full" => Value::Null,
             // Resolved as the pooling kind; the recipe takes {kind: ...}.
             "pool" => match rc.recipe_params.get(k) {
                 Some(Value::String(kind)) => serde_json::json!({ "kind": kind }),
@@ -688,6 +690,41 @@ mod tests {
         assert_eq!(req.recipe.preserve_thinking, Some(false));
         assert_eq!(req.max_cost_usd, Some(0.0));
         assert_eq!(req.split.unwrap().seed, Some(0));
+    }
+
+    /// Every recipe kind's resolved config (tests/fixtures/wire/resolved-configs.json, written
+    /// by the planner test) exports to a run file whose request is pinned in
+    /// exported-runs.json; server/api/test/recipe-params.test.ts re-plans each one and
+    /// expects the same resolved config. Regenerate with GRAD_UPDATE_FIXTURES=1.
+    #[test]
+    fn export_round_trips_every_recipe_kind() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/wire");
+        let configs: Map<String, Value> = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("resolved-configs.json")).unwrap(),
+        )
+        .unwrap();
+        let mut exported = Map::new();
+        for (kind, rc) in &configs {
+            let run: Run = serde_json::from_value(json!({
+                "id": "run_1", "name": "run", "recipe_kind": kind, "resolved_config": rc,
+            }))
+            .unwrap();
+            let yaml = export(&run).unwrap();
+            let req = build_request(parse_str(Path::new("x.yaml"), &yaml).unwrap())
+                .unwrap_or_else(|e| panic!("{}: {:?}\n{}", kind, e, yaml));
+            exported.insert(kind.clone(), serde_json::to_value(&req).unwrap());
+        }
+        let serialized = format!("{}\n", serde_json::to_string_pretty(&exported).unwrap());
+        let fixture = dir.join("exported-runs.json");
+        if std::env::var("GRAD_UPDATE_FIXTURES").as_deref() == Ok("1") {
+            std::fs::write(&fixture, &serialized).unwrap();
+        }
+        assert_eq!(
+            serialized,
+            std::fs::read_to_string(&fixture).unwrap_or_default(),
+            "stale {} (GRAD_UPDATE_FIXTURES=1)",
+            fixture.display()
+        );
     }
 
     #[test]

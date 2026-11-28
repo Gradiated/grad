@@ -326,6 +326,51 @@
       "rubric": "ok"
     }
   },
+  "decision": {
+    "rule_version": "auto@2",
+    "dataset": "ds",
+    "dataset_version": 1,
+    "name": "run",
+    "recipe_kind": "decision",
+    "model": "test/tiny-linden",
+    "template_revision": "systemone@1",
+    "adapter": {
+      "kind": "frozen_head"
+    },
+    "lr": 0.000053,
+    "lr_source": "auto@2: calibrated for test/tiny-linden at batch 128, sqrt batch scaling",
+    "batch_size": 4,
+    "epochs": 1,
+    "schedule": "linear",
+    "warmup": 0.03,
+    "train_on": "last",
+    "thinking": "auto",
+    "preserve_thinking": false,
+    "reduction": "per_example",
+    "select": "best",
+    "checkpoint_every_steps": 1,
+    "eval_every_steps": 5,
+    "optimizer": {
+      "kind": "adamw",
+      "betas": [
+        0.9,
+        0.95
+      ],
+      "weight_decay": 0,
+      "grad_clip": 1
+    },
+    "checkpoint_ttl_days": 30,
+    "split": {
+      "strategy": "by_session",
+      "eval_fraction": 0.15,
+      "seed": 42,
+      "train_records": 18,
+      "eval_records": 6
+    },
+    "label_eval_id": null,
+    "base_artifact": null,
+    "recipe_params": {}
+  },
   "embedding": {
     "rule_version": "auto@2",
     "dataset": "ds",
