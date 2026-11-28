@@ -38,10 +38,10 @@
   "devDependencies": {
     "@types/node": "20.17.50",
     "@types/pg": "8.15.6",
-    "@vitest/coverage-v8": "4.1.11",
+    "@vitest/coverage-v8": "4.1.12",
     "prettier": "3.6.2",
     "tsx": "4.23.12",
     "typescript": "5.9.3",
-    "vitest": "4.1.11"
+    "vitest": "4.1.12"
   }
 }
