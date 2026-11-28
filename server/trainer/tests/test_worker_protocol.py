@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import Future
 from unittest import mock
 from pathlib import Path
 from typing import Any
@@ -575,6 +576,71 @@ class WorkerProtocolTests(unittest.TestCase):
         srv = self.server(jobs=[train_job()], fail_next={"complete": [503, 409]})
         result = self.worker(srv, StubRunner(checkpoint_at=None), complete_attempts=1).run_once()
         self.assertEqual(result["status"], "lease_lost")
+
+    def test_a_result_the_server_never_takes_is_handed_back_after_the_bound(self) -> None:
+        # Heartbeats go through but the artifact's upload ticket answers 5xx for good (a
+        # server bug for one payload): the attempt used to hold its lease and GPU forever.
+        srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 100_000})
+        worker = self.worker(srv, StubRunner(checkpoint_at=None))
+        worker.give_up_s = 0.3
+        out: dict = {}
+        thread = threading.Thread(target=lambda: out.setdefault("result", worker.run_once()), daemon=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            thread.start()
+            thread.join(10)
+        self.assertFalse(thread.is_alive(), "the final upload was retried past its bound")
+        complete = srv.bodies("complete")
+        self.assertEqual(len(complete), 1)
+        self.assertEqual((complete[0]["status"], complete[0]["reason"]), ("abandoned", "worker_error"))
+        self.assertIn("did not take the artifact upload for 0 min", complete[0]["error"])
+        self.assertEqual(complete[0]["tokens_processed"], 300)
+        warnings = [e["message"] for e in srv.bodies("events") if e.get("type") == "warning"]
+        self.assertTrue(any("was handed back: grad-server did not take" in w for w in warnings), warnings)
+        self.assertEqual(out["result"]["status"], "abandoned")
+
+    def test_a_sigterm_during_a_flaky_final_upload_is_a_preemption(self) -> None:
+        # The retry loop ends at the shutdown; that hand-back is compute_reclaimed (not counted
+        # toward max_attempts), not a crash (worker_error).
+        srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 100_000})
+        worker = self.worker(srv, StubRunner(checkpoint_at=None))
+        out: dict = {}
+        thread = threading.Thread(target=lambda: out.setdefault("result", worker.run_once()), daemon=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            thread.start()
+            for _ in range(500):
+                if srv.calls("uploads"):
+                    break
+                threading.Event().wait(0.01)
+            worker.request_shutdown()
+            thread.join(10)
+        self.assertFalse(thread.is_alive())
+        complete = srv.bodies("complete")
+        self.assertEqual(len(complete), 1)
+        self.assertEqual((complete[0]["status"], complete[0]["reason"]), ("abandoned", "compute_reclaimed"))
+        self.assertEqual(out["result"]["status"], "abandoned")
+
+    def test_the_hung_step_watchdog_exits_even_with_a_step_report_hung_in_flight(self) -> None:
+        # A hung training step and a hung tracker call together: the hand-back used to wait
+        # for that report forever, so the exit (and the GPU's release) never came.
+        srv = self.server()
+        worker = self.worker(srv)
+        state = worker_module._JobState(job_id="run_1", attempt=1)
+        state.phase, state.max_tokens = "training", 500
+        state.progress = Future()  # never resolves
+        exits: list[int] = []
+        worker._exit = exits.append
+        with mock.patch.object(worker_module, "_HAND_BACK_SETTLE_S", 0.2, create=True), contextlib.redirect_stdout(io.StringIO()):
+            thread = threading.Thread(target=worker._abandon_stalled, args=(state, 2000.0), daemon=True)
+            thread.start()
+            thread.join(5)
+        self.assertEqual(exits, [70])
+        complete = srv.bodies("complete")
+        self.assertEqual((complete[0]["status"], complete[0]["reason"]), ("abandoned", "worker_error"))
+        self.assertEqual(complete[0]["tokens_processed"], 500)
+        # Nothing stops the exit, not even a hand-back that blows up.
+        with mock.patch.object(worker, "_hand_back", side_effect=RuntimeError("boom")), contextlib.redirect_stdout(io.StringIO()):
+            worker._abandon_stalled(worker_module._JobState(job_id="run_2", attempt=1), 2000.0)
+        self.assertEqual(exits, [70, 70])
 
     def test_unexpected_error_abandons_instead_of_dropping_the_job(self) -> None:
         # The artifact upload ticket keeps failing: the job is handed back.

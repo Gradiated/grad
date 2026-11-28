@@ -34,6 +34,7 @@ import urllib.parse
 import urllib.request
 import zlib
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,6 +58,16 @@ PROTOCOL_VERSION = "grad.trainer-protocol/1"
 JOB_KINDS = ("train", "import")
 T = TypeVar("T")
 _CHUNK = 1024 * 1024
+#: How long a finished attempt retries a request grad-server doesn't answer (an upload ticket,
+#: the artifact PUT, /complete: see ``TrainerWorker._until_answered``), counted from the first
+#: failure, before it hands the attempt back (``worker_error``) and frees the GPU for the next
+#: job. Long enough to ride out an API restart or a storage blip; short enough that a server
+#: bug that refuses one payload can't hold a GPU for good. Little is lost: the run's last
+#: checkpoint is already in, so the next attempt resumes there and only re-exports.
+UNANSWERED_GIVE_UP_S = 30 * 60.0
+#: A hand-back waits at most this long for the step report in flight: the hand-back carries the
+#: attempt's tokens itself, and a hung tracker call must not keep a reclaimed or hung worker up.
+_HAND_BACK_SETTLE_S = 10.0
 
 
 def _log(message: str, level: str = "info", **fields: Any) -> None:
@@ -374,7 +385,11 @@ class LeaseLost(Exception):
 
 
 class _HandBack(Exception):
-    """The worker's compute is going away: hand the attempt back now."""
+    """The worker's compute is going away: hand the attempt back now (``compute_reclaimed``)."""
+
+
+class _Unanswered(Exception):
+    """grad-server didn't take a finished attempt's request for ``UNANSWERED_GIVE_UP_S``."""
 
 
 class _StopImport(Exception):
@@ -550,6 +565,7 @@ class TrainerWorker:
         self._reports = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-progress")
         # Steps shorter than this report in the background (see _report_step).
         self.background_report_max_step_s = 10.0
+        self.give_up_s = UNANSWERED_GIVE_UP_S
 
     # -- public API ---------------------------------------------------------
 
@@ -612,20 +628,26 @@ class TrainerWorker:
             return 0.0
         return max(0.0, state.step_seconds - (now - state.last_step_at))
 
-    def _hand_back(self, state: _JobState, reason: str = "compute_reclaimed") -> None:
+    def _hand_back(
+        self, state: _JobState, reason: str = "compute_reclaimed", error: str | None = None
+    ) -> dict[str, Any]:
+        """Ends the attempt as ``abandoned`` so the job requeues now: one round of retries
+        (``complete_attempts``) and a bounded wait for the step report in flight, so it never
+        holds up a worker whose compute is going away or that must exit."""
         state.handed_back = True
+        state.final_status = "abandoned"
+        payload: dict[str, Any] = {"status": "abandoned", "reason": reason, "tokens_processed": state.max_tokens}
+        if error:
+            payload["error"] = error[:4000]
+        self.telemetry.set_phase("completing")
         try:
-            self._complete(
-                state,
-                {
-                    "status": "abandoned",
-                    "reason": reason,
-                    "tokens_processed": state.max_tokens,
-                },
-                force=True,
-            )
+            self._settle_progress(state, quiet=True, timeout=_HAND_BACK_SETTLE_S)
+            return self._post(state, "complete", payload, attempts=self.complete_attempts, force=True)
+        except LeaseLost:
+            return {"job_id": state.job_id, "status": "lease_lost"}
         except Exception:  # the lease expiry requeues it anyway
             _log_traceback(f"hand-back of job {state.job_id} failed; its lease expiry requeues it", "warn")
+            return {"job_id": state.job_id, "status": "handed_back"}
 
     def _stalled(self, state: _JobState) -> float | None:
         """Seconds since training last moved, when that is far past its pace (a hung step: a
@@ -645,14 +667,15 @@ class TrainerWorker:
             "is restarting, and the run resumes from its last checkpoint."
         )
         _log(f"job {state.job_id}: {message}", "error", step=state.step, idle_s=round(idle))
-        self._shutdown.set()  # claim nothing more; the hand-back gives up after one retry round
+        self._shutdown.set()  # claim nothing more
         state.request_stop("stalled")
         try:
             self._note(state, "warning", message)
-        except Exception:  # the hand-back below matters more than the note
-            pass
-        self._hand_back(state, reason="worker_error")
-        self._exit(70)
+            self._hand_back(state, reason="worker_error")
+        except BaseException:  # nothing may stop the exit
+            _log_traceback(f"hand-back of hung job {state.job_id} failed", "warn")
+        finally:
+            self._exit(70)
 
     def _report(self, state: _JobState, payload: dict[str, Any]) -> None:
         """Best effort: a lifecycle event never fails the job."""
@@ -717,14 +740,17 @@ class TrainerWorker:
             self._settle_progress(state)
         return state.stop.is_set()
 
-    def _settle_progress(self, state: _JobState, *, quiet: bool = False) -> None:
-        """Waits for the step report in flight and applies its answer. ``quiet``: only wait
-        (the job is ending; its /complete gets the final word)."""
+    def _settle_progress(self, state: _JobState, *, quiet: bool = False, timeout: float | None = None) -> None:
+        """Waits for the step report in flight (at most ``timeout`` seconds) and applies its
+        answer. ``quiet``: only wait (the job is ending; its /complete gets the final word)."""
         pending, state.progress = state.progress, None
         if pending is None:
             return
         try:
-            resp = pending.result()
+            resp = pending.result(timeout=timeout)
+        except FutureTimeout:
+            _log(f"progress report still in flight after {timeout:.0f}s; not waiting for it", "warn")
+            return
         except (LeaseLost, WorkerAuthError):
             if quiet:
                 return
@@ -842,21 +868,17 @@ class TrainerWorker:
             return {"job_id": state.job_id, "status": "handed_back" if state.handed_back else "lease_lost"}
         except (WorkerAuthError, SystemExit, KeyboardInterrupt):
             raise
+        except _HandBack:  # shutting down while the server didn't answer: a preemption
+            return self._hand_back(state)
+        except _Unanswered as exc:
+            _log(f"job {state.job_id}: {exc}; handing the attempt back", "error")
+            self._note(state, "warning", f"Attempt {state.attempt} was handed back: {exc}")
+            return self._hand_back(state, "worker_error", str(exc))
         except Exception as exc:
             # Never silently drop a job (it would sit leased until expiry):
             # hand it back so another attempt runs it now.
             _log_traceback(f"job {state.job_id} attempt {state.attempt} crashed ({exc}); abandoning it")
-            try:
-                return self._complete(
-                    state,
-                    {
-                        "status": "abandoned",
-                        "reason": "worker_error",
-                        "tokens_processed": state.max_tokens,
-                    },
-                )
-            except LeaseLost:
-                return {"job_id": state.job_id, "status": "lease_lost"}
+            return self._hand_back(state, "worker_error")
         finally:
             heartbeat.done.set()
             heartbeat.join(timeout=5)
@@ -988,28 +1010,26 @@ class TrainerWorker:
             {"status": "abandoned", "reason": "worker_error", "error": why[:4000], "tokens_processed": state.max_tokens},
         )
 
-    def _complete(
-        self, state: _JobState, payload: dict[str, Any], *, force: bool = False
-    ) -> dict[str, Any]:
-        """Retries until the server answers: completion is idempotent per attempt,
-        and the bundle stays on disk meanwhile. Gives up only when the lease is
-        lost (409/404) or the worker is shutting down."""
+    def _complete(self, state: _JobState, payload: dict[str, Any]) -> dict[str, Any]:
+        """Retries until the server answers (see ``_until_answered``): completion is
+        idempotent per attempt, and the bundle stays on disk meanwhile."""
         self._settle_progress(state, quiet=True)
         state.final_status = str(payload.get("status") or "failed")
-        if not force:
-            state.completing = True
+        state.completing = True
         self.telemetry.set_phase("completing")
         return self._until_answered(
-            "complete",
-            lambda: self._post(state, "complete", payload, attempts=self.complete_attempts, force=force),
+            "/complete",
+            lambda: self._post(state, "complete", payload, attempts=self.complete_attempts),
         )
 
     def _until_answered(self, what: str, call: Callable[[], T]) -> T:
         """``call()`` again after a transient failure (unreachable, a lost response, 429/5xx)
         until it goes through. For the requests a finished attempt still has to make (its
         upload tickets and /complete, all idempotent, the bundle on disk meanwhile): a server
-        blip there must not cost the attempt. Gives up when the lease is lost (LeaseLost) or
-        the worker is shutting down."""
+        blip there must not cost the attempt. Ends with LeaseLost when the lease is lost,
+        ``_HandBack`` when the worker is shutting down (a preemption, not the attempt's fault),
+        and ``_Unanswered`` after ``give_up_s`` of failures."""
+        give_up_at: float | None = None
         while True:
             try:
                 return call()
@@ -1017,9 +1037,16 @@ class TrainerWorker:
                 if not _transient(exc):
                     raise
                 error = exc
+            give_up_at = give_up_at or time.monotonic() + self.give_up_s
+            if self._shutdown.is_set():
+                raise _HandBack() from error
+            if time.monotonic() >= give_up_at:
+                raise _Unanswered(
+                    f"grad-server did not take the {what} for {self.give_up_s / 60:.0f} min (last error: {error})"
+                ) from error
             _log(f"{what} failed ({error}); retrying until the server answers", "warn")
             if self._shutdown.wait(self.client.retry_cap_s):
-                raise error
+                raise _HandBack() from error
 
     # -- train jobs -----------------------------------------------------------
 
@@ -1215,10 +1242,7 @@ class TrainerWorker:
             except (LeaseLost, WorkerAuthError):
                 raise
             except _HandBack:
-                return self._complete(
-                    state,
-                    {"status": "abandoned", "reason": "compute_reclaimed", "tokens_processed": state.max_tokens},
-                )
+                return self._hand_back(state)
             except GPUOutOfMemoryError as exc:
                 # Every v0 worker has the same GPU, so another attempt at the same settings
                 # would run out too: retry here once at half the micro-batch, else fail.
@@ -1468,7 +1492,7 @@ class TrainerWorker:
                 source_page=source_page,
             )
             parts.close()
-        except (LeaseLost, WorkerAuthError):
+        except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
             raise
         except _StopImport:
             if state.lease_lost:
