@@ -117,7 +117,7 @@ Base families and what the trainer does differently for each (`backends/torch_co
 | Family | Catalog ids | Template | Loaded as | Batches |
 | --- | --- | --- | --- | --- |
 | Qwen3 | `qwen/qwen3-{0.6b,1.7b,4b,8b,14b}` (+ `32b` eval-only) | `qwen3@3` | `Qwen3ForCausalLM` | packed (varlen) |
-| Qwen3.5 / 3.8 | `qwen/qwen3.5-{0.8b,2b,4b,9b}`, `qwen/qwen3.8-27b` (+ `qwen/qwen3.6-35b-a3b` eval-only) | `qwen3.5@1`, `qwen3.8@1` (`qwen3.6@1`) | the checkpoint's `*ForConditionalGeneration` | padded: 3 in 4 layers are Gated DeltaNet linear attention, whose state and conv would cross a packed row |
+| Qwen3.5 / 3.6 / 3.8 | `qwen/qwen3.5-{0.8b,2b,4b,9b}`, `qwen/qwen3.8-27b`, `qwen/qwen3.6-35b-a3b` | `qwen3.5@1`, `qwen3.8@1`, `qwen3.6@1` | the checkpoint's `*ForConditionalGeneration` | padded: 3 in 4 layers are Gated DeltaNet linear attention, whose state and conv would cross a packed row |
 | Gemma 4 | `google/gemma-4-{e2b,e4b,12b,26b-a4b}-it` (+ `31b-it` eval-only) | `gemma4-e@1` (E2B/E4B), `gemma4@1` | the checkpoint's `*ForConditionalGeneration` | packed (varlen), each layer's sliding window kept; the final-logit soft cap (30) applied in the loss |
 
 Multimodal checkpoints train their language model only: LoRA goes to the modules under
@@ -151,7 +151,7 @@ holds the same numbers for `estimated_duration_s`.
 | Qwen3.5-4B | 20.8 GiB (17.5 GiB with fla-core) | 28 | 6,200 | 13 s |
 | Qwen3.5-9B | 33.1 GiB (30.1 with fla-core; 33.7 GiB on nvidia-smi over a DPO run) | 40 | 4,900 | 14 s |
 | Qwen3.8-27B | 60.1 GiB (63.0 GB on nvidia-smi over a full run) | 76 | 1,650 | 37 s |
-| Qwen3.6-35B-A3B | OOM at 4,096-token micro-batches (67.5 GiB of weights) | not trainable in v0 | | |
+| Qwen3.6-35B-A3B (MoE, 3B active) | 69.8 GiB (72.8 GB on nvidia-smi over a full run) | 76 (an "80 GB" H100 reports 79.6) | 4,400 | 38 s |
 | Gemma 4 E2B | 18.4 GiB | 24 | 8,000 | 15 s |
 | Gemma 4 E4B | 26.4 GiB | 32 | 5,500 | 15 s |
 | Gemma 4 12B | 37.9 GiB | 48 | 2,900 | 23 s |
@@ -165,8 +165,9 @@ them (transformers' PyTorch fallback) 4B ran at 3,459 tokens/s and 9B at 2,999. 
 those kernels at a node's first Qwen3.5 run (measured in the GPU image: 187 s to the first step
 cold, 43 s with the cache, which sits in the model cache volume via `TRITON_CACHE_DIR`).
 
-Qwen3-32B and Gemma 4 31B leave under 7 GB of an 80 GB GPU free, and Qwen3.6-35B-A3B's
-weights alone take 67 GiB, so they are eval and judge models only. A held-out eval costs about 20 s at 8B (285 records), against
+Qwen3-32B and Gemma 4 31B leave under 7 GB of an 80 GB GPU free, so they are eval and judge
+models only. Qwen3.6-35B-A3B leaves 9 GiB (its 67 GiB of weights are mostly experts, which LoRA
+doesn't touch), so it trains, on a whole 80 GB GPU. A held-out eval costs about 20 s at 8B (285 records), against
 under 2 s of training pause for a checkpoint, which is why evals default to every 25% of the
 run while checkpoints are taken every 10% of steps or 5 minutes. Writing a checkpoint
 (snapshot files, bundle, upload) runs beside training; a periodic one that falls due while the
