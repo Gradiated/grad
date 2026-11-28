@@ -42,7 +42,7 @@ export const RUST_MODELS = [
 ];
 
 /** Schemas whose property names the CLI checks user input against (`<Type>::FIELDS`). */
-export const RUST_FIELD_LISTS = ["RecipeSpec"];
+export const RUST_FIELD_LISTS = ["RecipeSpec", "AdapterSpec", "OptimizerSpec", "LossSpec", "RolloutSpec", "PoolingSpec", "RecipeEval", "LoggerSpec", "SplitSpec", "EvalRubricItem"];
 
 export const HEADER = "// AUTO-GENERATED from spec/openapi.yaml by scripts/generate-sdks.mjs. DO NOT EDIT.\n";
 

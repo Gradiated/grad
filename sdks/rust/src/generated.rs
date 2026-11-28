@@ -76,6 +76,11 @@ pub struct AdapterSpec {
     pub num_tokens: Option<i64>,
 }
 
+impl AdapterSpec {
+    /// Every property name in the schema.
+    pub const FIELDS: &'static [&'static str] = &["kind", "rank", "alpha", "merge_on_export", "num_tokens"];
+}
+
 string_enum! {
     /// Allowed values of `AdapterSpecKind`.
     AdapterSpecKind {
@@ -831,6 +836,11 @@ pub struct EvalRubricItem {
     pub runtime: Option<EvalRubricItemRuntime>,
 }
 
+impl EvalRubricItem {
+    /// Every property name in the schema.
+    pub const FIELDS: &'static [&'static str] = &["name", "kind", "weight", "pattern", "flags", "validator", "model", "prompt", "runtime"];
+}
+
 string_enum! {
     /// Allowed values of `EvalRubricItemKind`.
     EvalRubricItemKind {
@@ -1172,6 +1182,11 @@ pub struct LoggerSpec {
     pub experiment: Option<String>,
 }
 
+impl LoggerSpec {
+    /// Every property name in the schema.
+    pub const FIELDS: &'static [&'static str] = &["kind", "project", "entity", "host", "secret", "run_name", "tracking_uri", "experiment"];
+}
+
 string_enum! {
     /// Allowed values of `LoggerSpecKind`.
     LoggerSpecKind {
@@ -1193,6 +1208,11 @@ pub struct LossSpec {
     pub temp: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_k: Option<i64>,
+}
+
+impl LossSpec {
+    /// Every property name in the schema.
+    pub const FIELDS: &'static [&'static str] = &["kind", "reduction", "beta", "temp", "top_k"];
 }
 
 string_enum! {
@@ -1266,6 +1286,11 @@ pub struct OptimizerSpec {
     /// Max global gradient norm; 0 disables clipping.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grad_clip: Option<f64>,
+}
+
+impl OptimizerSpec {
+    /// Every property name in the schema.
+    pub const FIELDS: &'static [&'static str] = &["kind", "betas", "weight_decay", "grad_clip"];
 }
 
 string_enum! {
@@ -1421,6 +1446,11 @@ pub struct PoolingSpec {
     pub kind: PoolingSpecKind,
 }
 
+impl PoolingSpec {
+    /// Every property name in the schema.
+    pub const FIELDS: &'static [&'static str] = &["kind"];
+}
+
 string_enum! {
     /// Allowed values of `PoolingSpecKind`.
     PoolingSpecKind {
@@ -1471,6 +1501,11 @@ pub struct RecipeEval {
     /// Name of this eval in the report (default: the dataset name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+impl RecipeEval {
+    /// Every property name in the schema.
+    pub const FIELDS: &'static [&'static str] = &["dataset", "version", "rubric", "limit", "name"];
 }
 
 string_enum! {
@@ -1871,6 +1906,11 @@ pub struct RolloutSpec {
     pub max_new_tokens: Option<Value>,
 }
 
+impl RolloutSpec {
+    /// Every property name in the schema.
+    pub const FIELDS: &'static [&'static str] = &["kind", "max_new_tokens"];
+}
+
 string_enum! {
     /// Allowed values of `RolloutSpecKind`.
     RolloutSpecKind {
@@ -2054,6 +2094,11 @@ pub struct SplitSpec {
     pub eval_fraction: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
+}
+
+impl SplitSpec {
+    /// Every property name in the schema.
+    pub const FIELDS: &'static [&'static str] = &["strategy", "eval_fraction", "seed"];
 }
 
 string_enum! {

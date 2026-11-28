@@ -17,6 +17,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
   (`metadata`, `pricing`, score maps, record contents); source `filters` are still checked per provider and an
   unknown one now gets the same hint. Worker endpoints (`/v1/trainer-jobs/*`) still ignore unknown fields, so
   workers and servers can roll out in either order. The spec marks these schemas `additionalProperties: false`.
+  The CLI, whose typed requests used to drop such a key before sending, refuses it in run files, `split` and
+  `--rubric` files with the same hint (`unknown recipe field 'adapter.merge_on_exprot' (did you mean ...)`).
 
 ## [0.2.0-alpha.8] - 2026-11-28
 

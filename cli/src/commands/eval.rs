@@ -42,8 +42,11 @@ pub fn load_rubric(path: &Path) -> CliResult<Vec<EvalRubricItem>> {
             )))
         }
     };
-    let items: Vec<EvalRubricItem> = serde_json::from_value(items)
+    let typed: Vec<EvalRubricItem> = serde_json::from_value(items.clone())
         .map_err(|e| CliError::usage(format!("--rubric {}: {}", path.display(), e)))?;
+    crate::trainfile::check_kept("rubric", &items, &typed, EvalRubricItem::FIELDS)
+        .map_err(|e| CliError::usage(format!("--rubric {}: {}", path.display(), e.message)))?;
+    let items = typed;
     for it in &items {
         match &it.kind {
             EvalRubricItemKind::Regex | EvalRubricItemKind::Validator | EvalRubricItemKind::Judge => {}
@@ -355,5 +358,27 @@ pub async fn eval(ctx: &Ctx, top: EvalTop) -> CliResult {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rubric_files_refuse_a_misspelled_field() {
+        let dir = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!("grad-rubric-{}.yaml", std::process::id()));
+        std::fs::write(&path, "- {name: a, kind: regex, pattern: x, flag: i}\n").unwrap();
+        let e = load_rubric(&path).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            e.message
+                .ends_with("unknown rubric field '0.flag' (did you mean '0.flags'?)"),
+            "{}",
+            e.message
+        );
     }
 }

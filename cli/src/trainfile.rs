@@ -15,7 +15,10 @@
 //! Every other top-level key is a recipe parameter. Unknown keys are errors so
 //! a typo (`lerning_rate`) never trains silently with the default.
 
-use grad_sdk::{recipes, PlanRunRequest, RecipeSpec, Run, SplitSpec};
+use grad_sdk::{
+    recipes, AdapterSpec, EvalRubricItem, LoggerSpec, LossSpec, OptimizerSpec, PlanRunRequest,
+    PoolingSpec, RecipeEval, RecipeSpec, RolloutSpec, Run, SplitSpec,
+};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -29,6 +32,98 @@ fn recipe_keys() -> impl Iterator<Item = &'static str> {
 
 fn is_recipe_key(k: &str) -> bool {
     recipe_keys().any(|r| r == k)
+}
+
+/// The fields of a nested recipe object (`adapter`: AdapterSpec's, every
+/// variant's); None for a free-form map (`pricing`) or a scalar.
+fn nested_fields(parent: &str) -> Option<&'static [&'static str]> {
+    Some(match parent {
+        "adapter" => AdapterSpec::FIELDS,
+        "optimizer" => OptimizerSpec::FIELDS,
+        "loss" => LossSpec::FIELDS,
+        "rollout" => RolloutSpec::FIELDS,
+        "pool" => PoolingSpec::FIELDS,
+        "evals" => RecipeEval::FIELDS,
+        "loggers" => LoggerSpec::FIELDS,
+        "rubric" => EvalRubricItem::FIELDS,
+        "split" => SplitSpec::FIELDS,
+        _ => return None,
+    })
+}
+
+/// Dotted paths (under `at`) of the keys in `raw` that its typed round trip
+/// `kept` lost: serde drops a field the schema doesn't declare, so a typo
+/// (`adapter.merge_on_exprot`) would train with the default.
+fn lost_keys(raw: &Value, kept: &Value, at: &str, out: &mut Vec<String>) {
+    let under = |k: &str| {
+        if at.is_empty() {
+            k.to_string()
+        } else {
+            format!("{}.{}", at, k)
+        }
+    };
+    match (raw, kept) {
+        (Value::Object(r), Value::Object(k)) => {
+            for (key, v) in r {
+                match k.get(key) {
+                    Some(kv) => lost_keys(v, kv, &under(key), out),
+                    None if !v.is_null() => out.push(under(key)),
+                    None => {}
+                }
+            }
+        }
+        (Value::Array(r), Value::Array(k)) => {
+            for (i, (rv, kv)) in r.iter().zip(k).enumerate() {
+                lost_keys(rv, kv, &under(&i.to_string()), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `unknown recipe field 'adapter.merge_on_exprot' (did you mean 'adapter.merge_on_export'?)`
+/// for each lost key; `root` lists the top level's fields.
+pub fn unknown_fields(what: &str, lost: &[String], root: &'static [&'static str]) -> String {
+    lost.iter()
+        .map(|path| {
+            let (parent_path, leaf) = path.rsplit_once('.').unwrap_or(("", path));
+            let parent = parent_path
+                .rsplit('.')
+                .find(|s| s.parse::<usize>().is_err())
+                .unwrap_or("");
+            let fields = if parent.is_empty() {
+                Some(root)
+            } else {
+                nested_fields(parent)
+            };
+            let hint = fields
+                .and_then(|f| closest(leaf, f.iter().copied()))
+                .map(|c| match parent_path {
+                    "" => format!(" (did you mean '{}'?)", c),
+                    p => format!(" (did you mean '{}.{}'?)", p, c),
+                })
+                .unwrap_or_default();
+            format!("unknown {} field '{}'{}", what, path, hint)
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Refuses `raw` when its typed form `T` would lose a key (see `lost_keys`).
+pub fn check_kept<T: serde::Serialize>(
+    what: &str,
+    raw: &Value,
+    typed: &T,
+    root: &'static [&'static str],
+) -> CliResult<()> {
+    let kept = serde_json::to_value(typed).unwrap_or(Value::Null);
+    let mut lost = Vec::new();
+    lost_keys(raw, &kept, "", &mut lost);
+    if lost.is_empty() {
+        Ok(())
+    } else {
+        Err(CliError::usage(unknown_fields(what, &lost, root)))
+    }
 }
 
 const RUN_KEYS: &[&str] = &[
@@ -214,17 +309,25 @@ pub fn parse_set(spec: &str) -> CliResult<(String, Value)> {
         .ok_or_else(|| CliError::usage(format!("--set expects KEY=VALUE, got '{}'", spec)))?;
     let k = k.trim().to_string();
     let val = yaml_to_json(Path::new("--set"), v)?;
-    let head = k.split('.').next().unwrap_or_default();
-    if !is_recipe_key(head) || !recipe_keeps(&k, &val) {
-        // A nested field set at the top (`merge_on_export`) names its parent.
-        let nested = recipe_keys()
-            .filter(|r| !recipe_keeps(&format!("{}.{}", r, PROBE), &val))
-            .map(|r| format!("{}.{}", r, k))
-            .find(|p| recipe_keeps(p, &val));
-        let hint = nested
-            .or_else(|| closest(&k, recipe_keys()).map(str::to_string))
-            .map(|c| format!(" (did you mean '{}'?)", c))
-            .unwrap_or_default();
+    let known = match k.split_once('.') {
+        None => is_recipe_key(&k),
+        Some((parent, field)) => {
+            is_recipe_key(parent) && nested_fields(parent).is_none_or(|f| f.contains(&field))
+        }
+    };
+    if !known {
+        let hint = match k.split_once('.') {
+            Some((parent, field)) => nested_fields(parent)
+                .and_then(|f| closest(field, f.iter().copied()))
+                .map(|c| format!("{}.{}", parent, c)),
+            // A nested field set at the top (`merge_on_export`) names its parent.
+            None => recipe_keys()
+                .find(|r| nested_fields(r).is_some_and(|f| f.contains(&k.as_str())))
+                .map(|r| format!("{}.{}", r, k)),
+        }
+        .or_else(|| closest(&k, recipe_keys()).map(str::to_string))
+        .map(|c| format!(" (did you mean '{}'?)", c))
+        .unwrap_or_default();
         return Err(CliError::usage(format!(
             "--set: unknown recipe parameter '{}'{}",
             k, hint
@@ -232,9 +335,6 @@ pub fn parse_set(spec: &str) -> CliResult<(String, Value)> {
     }
     Ok((k, val))
 }
-
-/// A key no schema declares: a field that keeps it takes free-form values.
-const PROBE: &str = "_grad_probe";
 
 /// Set `path` in `params`: a recipe parameter, or `PARENT.FIELD` (split at the
 /// first dot, so `pricing.qwen/qwen3.5-9b` works) merged into that mapping.
@@ -248,28 +348,6 @@ pub fn set_path(params: &mut Map<String, Value>, path: &str, val: Value) {
         *slot = json!({});
     }
     slot[field] = val;
-}
-
-/// Whether the recipe schema declares `path`: the generated `RecipeSpec` keeps
-/// it through a round trip. The server ignores undeclared nested keys, so a
-/// typo (`adapter.merge_on_exprot`) would train with the default.
-fn recipe_keeps(path: &str, val: &Value) -> bool {
-    if val.is_null() {
-        return true;
-    }
-    let mut params = Map::new();
-    set_path(&mut params, path, val.clone());
-    match serde_json::from_value::<RecipeSpec>(Value::Object(params)) {
-        // Declared with another type: build_request names it.
-        Err(_) => true,
-        Ok(spec) => serde_json::to_value(spec).is_ok_and(|v| {
-            let kept = match path.split_once('.') {
-                Some((parent, field)) => v.get(parent).and_then(|p| p.get(field)),
-                None => v.get(path),
-            };
-            kept.is_some()
-        }),
-    }
 }
 
 /// Assemble a typed request; field types are checked by the SDK model.
@@ -309,12 +387,20 @@ pub fn build_request(rf: RunFile) -> CliResult<PlanRunRequest> {
             }));
         }
     };
+    check_kept(
+        "recipe",
+        &Value::Object(params),
+        &recipe,
+        RecipeSpec::FIELDS,
+    )?;
     let split: Option<SplitSpec> = match rf.split {
         None => None,
-        Some(v) => Some(
-            serde_json::from_value(v)
-                .map_err(|e| CliError::usage(format!("invalid split: {}", e)))?,
-        ),
+        Some(v) => {
+            let split = serde_json::from_value(v.clone())
+                .map_err(|e| CliError::usage(format!("invalid split: {}", e)))?;
+            check_kept("split", &v, &split, SplitSpec::FIELDS)?;
+            Some(split)
+        }
     };
     Ok(PlanRunRequest {
         dataset,
@@ -499,6 +585,43 @@ mod tests {
             "{}",
             e.message
         );
+    }
+
+    #[test]
+    fn run_files_refuse_nested_typos_the_typed_request_would_drop() {
+        let err = |raw: &str| build_request(p(raw).unwrap()).unwrap_err().message;
+        let base = "dataset: d\nname: n\nrecipe: sft\n";
+
+        assert_eq!(
+            err(&format!("{}adapter: {{merge_on_exprot: true}}\n", base)),
+            "unknown recipe field 'adapter.merge_on_exprot' (did you mean 'adapter.merge_on_export'?)"
+        );
+        assert_eq!(
+            err("dataset: d\nname: n\nrecipe: {kind: sft, optimizer: {weight_decy: 0.1}}\n"),
+            "unknown recipe field 'optimizer.weight_decy' (did you mean 'optimizer.weight_decay'?)"
+        );
+        assert_eq!(
+            err(&format!(
+                "{}evals: [{{dataset: gsm8k, rubric: [{{name: a, kind: regex, pattern: x, flag: i}}]}}]\n",
+                base
+            )),
+            "unknown recipe field 'evals.0.rubric.0.flag' (did you mean 'evals.0.rubric.0.flags'?)"
+        );
+        assert_eq!(
+            err(&format!("{}split: {{strategy: random, sed: 1}}\n", base)),
+            "unknown split field 'sed' (did you mean 'seed'?)"
+        );
+
+        // Free-form maps and every declared nested field still go through.
+        let ok = build_request(
+            p(&format!(
+                "{}adapter: {{kind: lora, rank: 8, merge_on_export: true}}\npricing: {{qwen/qwen3-8b: 0.4}}\nsplit: {{strategy: random, seed: 1}}\n",
+                base
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok.recipe.adapter.unwrap().merge_on_export, Some(true));
     }
 
     #[test]
