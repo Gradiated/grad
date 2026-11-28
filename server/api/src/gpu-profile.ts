@@ -74,7 +74,7 @@ const PROFILES: Record<string, GpuProfile> = {
   },
   // p4 (H100 80 GB): train_tokens_per_s is the median step rate through the stack (batch 32,
   // fla-core kernels for Qwen3.5+, which train on padded rows); load_s is claim-to-first-step plus
-  // last-step-to-completed (warm page cache). 35B-A3B and 31B are eval-only (probe numbers).
+  // last-step-to-completed (warm page cache). 35B-A3B: in-process probe; 31B is eval-only.
   "qwen/qwen3.5-0.8b": {
     weights_gb: 1.7,
     train_tokens_per_s: 15_600,
@@ -107,8 +107,8 @@ const PROFILES: Record<string, GpuProfile> = {
   },
   "qwen/qwen3.6-35b-a3b": {
     weights_gb: 71.9,
-    train_tokens_per_s: 1_000,
-    load_s: 250,
+    train_tokens_per_s: 4_400,
+    load_s: 80,
     checkpoint_s: 3,
   },
   "google/gemma-4-e2b-it": {

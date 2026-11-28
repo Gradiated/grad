@@ -605,7 +605,8 @@ describe("planRun", () => {
       }
       expect(model.recipes).toEqual(["dpo", "sft"]);
       expect(model.adapters).toEqual(["lora"]);
-      expect(model.min_gpu_memory_gb).toBeLessThanOrEqual(80);
+      // An "80 GB" H100 reports 79.6 GB to the claim: asking for 80 would never be claimed.
+      expect(model.min_gpu_memory_gb).toBeLessThan(79.6);
       const p = plan({ kind: "sft", model: model.id }, records);
       expect(p.resolved_config.template_revision).toBe(model.template_revision);
       expect(p.resolved_config.lr_source).toMatch(/calibrated/);
@@ -616,7 +617,7 @@ describe("planRun", () => {
     }
     expect(
       bases.filter((m) => m.recipes.length === 0).map((m) => m.id),
-    ).toEqual(["qwen/qwen3.6-35b-a3b", "google/gemma-4-31b-it"]);
+    ).toEqual(["google/gemma-4-31b-it"]);
   });
 
   it("rejects Wave 2 recipes", () => {
