@@ -345,6 +345,7 @@ class ModelResolutionTests(TempDirCase):
 
             def download_file(self, bucket, key, target):
                 if key.endswith(".safetensors") and state["fail"]:
+                    Path(f"{target}.3fA9b2c1").write_bytes(b"wei")  # s3transfer's temp file
                     raise OSError("connection reset")  # killed mid-sync: config.json is already there
                 downloads.append(key)
                 Path(target).write_bytes(objects[key])
@@ -366,6 +367,22 @@ class ModelResolutionTests(TempDirCase):
         self.assertEqual(results, [cache / "qwen/qwen3-4b"] * 4)
         self.assertEqual((cache / "qwen/qwen3-4b/model.safetensors").read_bytes(), b"weights")
         self.assertEqual(downloads, ["models/qwen/qwen3-4b/model.safetensors"])  # once, and config.json kept
+        self.assertEqual(sorted(p.name for p in (cache / "qwen/qwen3-4b").iterdir()), [".grad_synced", "config.json", "model.safetensors"])
+
+    def test_waiting_on_a_stuck_model_sync_hands_the_attempt_back(self) -> None:
+        import fcntl
+
+        from grad_trainer import models
+
+        cache = self.tmpdir()
+        os.environ.update({"GRAD_MODELS_MIRROR": "s3://bucket/models", "GRAD_MODELS_CACHE": str(cache), "GRAD_OFFLINE": "1"})
+        (cache / "qwen").mkdir()
+        with open(cache / "qwen" / ".qwen3-4b.lock", "a") as held:  # another worker, alive but stuck
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with mock.patch.object(models, "SYNC_LOCK_TIMEOUT_S", 0.2), mock.patch.dict(sys.modules, {"boto3": types.SimpleNamespace(client=lambda _name: None)}):
+                with self.assertRaisesRegex(ModelUnavailableError, "has been syncing") as ctx:
+                    resolve_model("qwen/qwen3-4b")
+        self.assertTrue(ctx.exception.transient)
 
 
 if __name__ == "__main__":

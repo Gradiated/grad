@@ -18,6 +18,8 @@ import contextlib
 import fcntl
 import json
 import os
+import string
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -121,7 +123,7 @@ def _sync_s3_prefix(uri: str, dest: Path) -> bool:
     bucket, _, prefix = uri[len("s3://") :].partition("/")
     prefix = prefix.rstrip("/") + "/"
     client = boto3.client("s3")
-    found = False
+    synced: set[str] = set()
     for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
             rel = obj["Key"][len(prefix) :]
@@ -131,13 +133,23 @@ def _sync_s3_prefix(uri: str, dest: Path) -> bool:
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.exists() or target.stat().st_size != obj["Size"]:
                 client.download_file(bucket, obj["Key"], str(target))
-            found = True
-    return found
+            synced.add(rel)
+    # A download killed mid-file leaves its temp file (s3transfer's ``<file>.<8 hex digits>``).
+    for path in dest.rglob("*") if synced else ():
+        stem, _, suffix = path.name.rpartition(".")
+        temp = len(suffix) == 8 and all(c in string.hexdigits for c in suffix)
+        if temp and path.is_file() and path.relative_to(dest).with_name(stem).as_posix() in synced:
+            path.unlink()
+    return bool(synced)
 
 
 #: Written into an s3:// mirror's local copy once every file is in: a sync cut short (a crash,
 #: a kill, a full disk) leaves no marker, so the next run finishes it instead of loading it.
 SYNCED_MARKER = ".grad_synced"
+#: How long a worker waits for another process sharing the cache to finish syncing a model
+#: before it hands its attempt back. A holder that died has released the lock already; this
+#: bounds one that is alive but stuck.
+SYNC_LOCK_TIMEOUT_S = 3600.0
 
 
 @contextlib.contextmanager
@@ -145,8 +157,21 @@ def _sync_lock(dest: Path) -> Iterator[None]:
     """One sync of ``dest`` at a time across the processes sharing the cache (a node's
     workers on one hostPath): the others wait, then find it synced."""
     dest.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + SYNC_LOCK_TIMEOUT_S
     with open(dest.parent / f".{dest.name}.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise ModelUnavailableError(
+                        f"Another process sharing the model cache has been syncing {dest} for over "
+                        f"{SYNC_LOCK_TIMEOUT_S / 60:.0f} min; this attempt is handed back.",
+                        transient=True,
+                    ) from None
+                time.sleep(min(1.0, left))
         yield
 
 
