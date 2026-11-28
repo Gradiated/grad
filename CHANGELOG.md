@@ -7,6 +7,21 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.2.0-alpha.8] - 2026-11-28
+
+A polish release: load-tested at scale, a structural clean-up of the server, faster GPU time per run, and
+fixes from independent reviews. The database upgrades in place (migrations 0011 to 0013 only add indexes and
+relax one unique index, so rolling back to the alpha.7 image is safe). Before upgrading, note:
+
+- **Breaking (clients):** `GET /v1/runs/{id}/metrics` no longer has a Server-Sent Events mode, so an
+  alpha.7 CLI's `grad runs logs --follow` fails against this server; upgrade the CLI. The Go SDK's lists and
+  `Resume` and the Rust SDK's lists and `create` calls take options structs (details below).
+- **Breaking (workers):** `/complete` with a status the job's kind doesn't support answers 422
+  `unsupported_completion` for every kind.
+- **Building the CLI from source needs Rust 1.88.**
+- **Helm:** the chart validates its values against `values.schema.json` (unknown keys fail the install),
+  `workers.auth` also takes a list, and API pods drain for `api.shutdownDrainSeconds` before stopping.
+
 - **Server at scale** (measured with 1k workspaces, 100k runs, 10M job events, a 1M-record dataset, 200
   workers and 5,000 event streams): every open run event stream leaked memory until the API ran out (upstream
   `@hono/node-server` bug, now 2.1.11); run plans, eval plans and dataset filters no longer load a whole dataset

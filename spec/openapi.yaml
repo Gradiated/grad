@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Gradiated Training & Serving API
-  version: 0.2.0-alpha.7
+  version: 0.2.0-alpha.8
 components:
   schemas:
     IdempotencyKey:
