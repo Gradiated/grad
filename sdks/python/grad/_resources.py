@@ -1265,6 +1265,8 @@ class Evals(_Resource):
         max_concurrency: int = 16,
         timeout_s: float = 600.0,
         seed: int | None = None,
+        thinking: Any = None,
+        preserve_thinking: bool | None = None,
     ) -> Eval:
         """Queue an eval; chain ``.wait()`` (which also runs local ``Scorer`` functions).
 
@@ -1293,10 +1295,13 @@ class Evals(_Resource):
             return create_env_eval(
                 self._client, env=env, models=models, dataset=dataset, tasks=tasks, name=name, baseline=baseline, baseline_eval=baseline_eval,
                 gate=gate, samples=samples, temperature=temperature, max_tokens=max_tokens, max_turns=max_turns, limit=limit,
-                dataset_version=dataset_version, max_concurrency=max_concurrency, timeout_s=timeout_s, seed=seed, idempotency_key=idempotency_key,
+                dataset_version=dataset_version, max_concurrency=max_concurrency, timeout_s=timeout_s, seed=seed,
+                thinking=thinking, preserve_thinking=preserve_thinking, idempotency_key=idempotency_key,
             )
         if tasks is not None:
             raise ValueError("tasks= is for agent evals (env=); a single-turn eval runs on dataset=.")
+        if thinking is not None or preserve_thinking is not None:
+            raise ValueError("thinking= and preserve_thinking= are for agent evals (env=).")
         body, local = h.eval_body(**_eval_kwargs(locals()))
         if gate is not None:
             if baseline is None and baseline_eval is None:
@@ -1330,6 +1335,8 @@ class Evals(_Resource):
         max_concurrency: int = 16,
         timeout_s: float = 600.0,
         seed: int | None = None,
+        thinking: Any = None,
+        preserve_thinking: bool | None = None,
     ) -> Eval:
         """Resume an agent eval by id; ``.wait()`` runs only the cells it has no output for."""
         from ._env_evals import resume_env_eval
@@ -1344,6 +1351,8 @@ class Evals(_Resource):
             max_concurrency=max_concurrency,
             timeout_s=timeout_s,
             seed=seed,
+            thinking=thinking,
+            preserve_thinking=preserve_thinking,
         )
 
     def list(

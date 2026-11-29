@@ -723,10 +723,16 @@ class Snapshot:
             prompt = {"messages": request.messages}
             if request.tools:
                 prompt["tools"] = request.tools
+            if getattr(request, "thinking", None) is not None:
+                prompt["thinking"] = request.thinking
         else:
             cont: dict[str, Any] = {"tokens": request.tokens, "messages": request.messages}
             if request.tools:
                 cont["tools"] = request.tools
+            if getattr(request, "thinking", None) is not None:
+                cont["thinking"] = request.thinking
+            if getattr(request, "preserve_thinking", None) is not None:
+                cont["preserve_thinking"] = bool(request.preserve_thinking)
             prompt = {"continue": cont}
         fut = self.sample(
             prompt,

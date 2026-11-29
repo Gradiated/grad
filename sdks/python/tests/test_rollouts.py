@@ -586,6 +586,25 @@ class Advantages(unittest.TestCase):
             self.assertEqual(d.tokens[0], 100)
             self.assertEqual({a for a, w in zip(d.advantages, d.weights) if not w}, {0.0})
 
+    def test_thinking_and_preserve_thinking_forwarded_to_policy(self) -> None:
+        seen: list[tuple[str | None, bool | None]] = []
+
+        class RecordingPolicy(CalcPolicy):
+            def turn(self, request: TurnRequest) -> TurnResult:
+                seen.append((request.thinking, request.preserve_thinking))
+                return super().turn(request)
+
+        groups = calc_env().rollout_groups(
+            RecordingPolicy(), TASKS[:1], group_size=1, thinking=False, preserve_thinking=True
+        )
+        self.assertEqual(len(groups), 1)
+        self.assertGreaterEqual(len(seen), 2)
+        self.assertTrue(all(item == ("off", True) for item in seen))
+        with self.assertRaises(ValueError):
+            calc_env().rollout_groups(RecordingPolicy(), TASKS[:1], group_size=1, thinking="bogus")
+        with self.assertRaises(ValueError):
+            calc_env().rollout_groups(RecordingPolicy(), TASKS[:1], group_size=1, preserve_thinking="yes")  # type: ignore[arg-type]
+
 
 class Patches(unittest.TestCase):
     def test_teardown_timeout_constant_bounds_the_stop(self) -> None:

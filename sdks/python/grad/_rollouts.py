@@ -40,6 +40,7 @@ from . import _aio
 from ._errors import AuthenticationError, GradAPIError, GradError, PermissionDeniedError, ScorerError, TrainerOpError
 from .environments import Action
 from .policies import TurnRequest, TurnResult, check_policies, info_of
+from .recipes import _thinking
 from .records import TokenSegment, Task, Trajectory
 from .rubrics import Rubric, _as_score, combine
 
@@ -126,7 +127,20 @@ class _Rollout:
 
 
 class _Runner:
-    def __init__(self, env: Any, policy: Any, *, max_turns: int, max_tokens: int, temperature: float, top_p: float, timeout_s: float, metadata: Mapping[str, str]) -> None:
+    def __init__(
+        self,
+        env: Any,
+        policy: Any,
+        *,
+        max_turns: int,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        timeout_s: float,
+        metadata: Mapping[str, str],
+        thinking: str | None = None,
+        preserve_thinking: bool | None = None,
+    ) -> None:
         self.env = env
         self.policy = policy
         self.max_turns = max_turns
@@ -135,6 +149,8 @@ class _Runner:
         self.top_p = top_p
         self.timeout_s = timeout_s
         self.metadata = dict(metadata)
+        self.thinking = thinking
+        self.preserve_thinking = preserve_thinking
         self.tools = env.tools()
         self.events: queue.Queue[tuple[str, _Rollout, Any]] = queue.Queue()
         self.stop = threading.Event()
@@ -238,6 +254,8 @@ class _Runner:
                 temperature=self.temperature,
                 top_p=self.top_p,
                 seed=None if r.seed is None else r.seed * 1000 + turn,
+                thinking=self.thinking,
+                preserve_thinking=self.preserve_thinking,
                 metadata=self.metadata,
             )
             try:
@@ -438,6 +456,8 @@ def iter_rollout_groups(
     max_concurrency: int = 32,
     timeout_s: float = 600.0,
     seed: int | None = None,
+    thinking: Any = None,
+    preserve_thinking: bool | None = None,
     judges: bool = False,
     metadata: Mapping[str, str] | None = None,
 ) -> Iterator[list[Trajectory]]:
@@ -466,6 +486,8 @@ def iter_rollout_groups(
         max_concurrency=max_concurrency,
         timeout_s=timeout_s,
         seed=seed,
+        thinking=thinking,
+        preserve_thinking=preserve_thinking,
         metadata=metadata or {},
     )
     groups: dict[int, list[Trajectory | None]] = {}
@@ -492,6 +514,8 @@ def run_rollouts(
     timeout_s: float,
     seed: int | None,
     metadata: Mapping[str, str],
+    thinking: Any = None,
+    preserve_thinking: bool | None = None,
     work_by_policy: Sequence[Sequence[tuple[int, Task, int]]] | None = None,
 ) -> Generator[tuple[int, Trajectory], None, None]:
     """Run ``(task_index, task, sample_index)`` rollouts for every policy (``policies[k]``) with
@@ -506,10 +530,24 @@ def run_rollouts(
         raise ValueError("max_concurrency must be at least 1.")
     if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or not timeout_s > 0:
         raise ValueError("timeout_s must be positive.")
+    thinking_mode: str | None = _thinking(thinking) if thinking is not None else None
+    if preserve_thinking is not None and not isinstance(preserve_thinking, bool):
+        raise ValueError(f"preserve_thinking must be a bool or None, got {preserve_thinking!r}.")
     with contextlib.ExitStack() as stack:
         scoped = [stack.enter_context(_policy_scope(p)) for p in policies]
         runners = [
-            _Runner(env, p, max_turns=max_turns, max_tokens=max_tokens, temperature=temperature, top_p=top_p, timeout_s=timeout_s, metadata=metadata)
+            _Runner(
+                env,
+                p,
+                max_turns=max_turns,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                timeout_s=timeout_s,
+                metadata=metadata,
+                thinking=thinking_mode,
+                preserve_thinking=preserve_thinking,
+            )
             for p in scoped
         ]
         events: queue.Queue[tuple[str, _Rollout, Any]] = queue.Queue()

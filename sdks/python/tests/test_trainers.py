@@ -460,6 +460,13 @@ class Phase2(unittest.TestCase):
         self.assertEqual((body["temperature"], body["seed"]), (0.7, 4))
         self.assertEqual(second.prompt_tokens, [5, 6, 7, 8, 50, 51])
 
+        snap.turn(TurnRequest(messages=[{"role": "user", "content": "q"}], max_tokens=8, thinking="off"))
+        snap.turn(TurnRequest(messages=msgs, tokens=[5, 6, 7, 8], max_tokens=8, thinking="on", preserve_thinking=True))
+        bodies = list(server.lane_bodies.values())
+        self.assertEqual(bodies[2]["prompts"][0]["thinking"], "off")
+        self.assertEqual(bodies[3]["prompts"][0]["continue"]["thinking"], "on")
+        self.assertIs(bodies[3]["prompts"][0]["continue"]["preserve_thinking"], True)
+
     def test_a_trainer_policy_snapshots_samples_and_releases(self) -> None:
         trainer, server, sender = setup()
         env = grad.environments.Tools([], rubric=grad.Rubric([grad.Scorer("any", fn=lambda t: 1.0)]))

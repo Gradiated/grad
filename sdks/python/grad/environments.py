@@ -205,6 +205,8 @@ class Environment(Generic[H]):
         max_concurrency: int = 32,
         timeout_s: float = 600.0,
         seed: int | None = None,
+        thinking: Any = None,
+        preserve_thinking: bool | None = None,
     ) -> Iterator[list[Trajectory]]:
         """Run the rollouts and yield each task's group as soon as all its rollouts finished,
         so training can start on the first groups while the rest still run.
@@ -230,6 +232,8 @@ class Environment(Generic[H]):
             max_concurrency=max_concurrency,
             timeout_s=timeout_s,
             seed=seed,
+            thinking=thinking,
+            preserve_thinking=preserve_thinking,
         )
 
 

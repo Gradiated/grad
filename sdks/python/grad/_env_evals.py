@@ -30,6 +30,7 @@ from ._errors import GradError
 from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX
 from ._rollouts import run_rollouts, tasks_of
 from .policies import check_policies, label_of
+from .recipes import _thinking
 from .records import Task, Trajectory
 from .rubrics import Rubric
 
@@ -231,6 +232,8 @@ def create_env_eval(
     max_concurrency: int = 16,
     timeout_s: float = 600.0,
     seed: int | None = None,
+    thinking: Any = None,
+    preserve_thinking: bool | None = None,
     idempotency_key: str | None = None,
 ) -> Eval:
     """``client.evals.create(env=...)``: dry-run the environment, then create (or, with the same
@@ -240,6 +243,9 @@ def create_env_eval(
     policies, owned = _policies(models)
     try:
         _check_run_params(max_turns, max_concurrency, timeout_s)
+        thinking_mode: str | None = _thinking(thinking) if thinking is not None else None
+        if preserve_thinking is not None and not isinstance(preserve_thinking, bool):
+            raise ValueError(f"preserve_thinking must be a bool or None, got {preserve_thinking!r}.")
         if baseline is not None and baseline_eval is not None:
             raise ValueError("Pass either baseline= or baseline_eval=, not both.")
         rubric = _rubric(env)
@@ -280,7 +286,19 @@ def create_env_eval(
             body["gate"] = gate.to_wire()
         ev = Eval.from_api(client.wire.create_eval(body, idempotency_key=idempotency_key), client)
         ev._gate = gate
-        ev._env_run = _EnvEvalRun(client, env, policies, owned, gate, max_turns=turns, max_concurrency=max_concurrency, timeout_s=timeout_s, seed=seed)
+        ev._env_run = _EnvEvalRun(
+            client,
+            env,
+            policies,
+            owned,
+            gate,
+            max_turns=turns,
+            max_concurrency=max_concurrency,
+            timeout_s=timeout_s,
+            seed=seed,
+            thinking=thinking_mode,
+            preserve_thinking=preserve_thinking,
+        )
         return ev
     except BaseException:
         for snap in owned:
@@ -299,11 +317,16 @@ def resume_env_eval(
     max_concurrency: int = 16,
     timeout_s: float = 600.0,
     seed: int | None = None,
+    thinking: Any = None,
+    preserve_thinking: bool | None = None,
 ) -> Eval:
     """Attach an environment and policies to an existing agent eval so ``.wait()`` runs any missing cells."""
     policies, owned = _policies(models)
     try:
         _check_run_params(max_turns, max_concurrency, timeout_s)
+        thinking_mode: str | None = _thinking(thinking) if thinking is not None else None
+        if preserve_thinking is not None and not isinstance(preserve_thinking, bool):
+            raise ValueError(f"preserve_thinking must be a bool or None, got {preserve_thinking!r}.")
         ev = client.evals.get(eval_id)
         if ev.raw.get("mode") not in (None, "env"):
             raise ValueError(f"Eval {eval_id} is mode {ev.raw.get('mode')!r}, not an agent eval ('env').")
@@ -311,7 +334,19 @@ def resume_env_eval(
         env_info: Mapping[str, Any] = raw_env if isinstance(raw_env, Mapping) else {}
         turns = int(max_turns if max_turns is not None else (env_info.get("max_turns") or env.max_turns))
         ev._gate = gate
-        ev._env_run = _EnvEvalRun(client, env, policies, owned, gate, max_turns=turns, max_concurrency=max_concurrency, timeout_s=timeout_s, seed=seed)
+        ev._env_run = _EnvEvalRun(
+            client,
+            env,
+            policies,
+            owned,
+            gate,
+            max_turns=turns,
+            max_concurrency=max_concurrency,
+            timeout_s=timeout_s,
+            seed=seed,
+            thinking=thinking_mode,
+            preserve_thinking=preserve_thinking,
+        )
         return ev
     except BaseException:
         for snap in owned:
@@ -342,7 +377,21 @@ def _baseline_eval(client: Grad, ref: Any) -> dict[str, Any]:
 class _EnvEvalRun:
     """Drives one env eval: the missing cells' rollouts, their outputs, ``complete``."""
 
-    def __init__(self, client: Grad, env: Environment[Any], policies: list[Any], owned: list[Any], gate: Gate | None, *, max_turns: int, max_concurrency: int, timeout_s: float, seed: int | None) -> None:
+    def __init__(
+        self,
+        client: Grad,
+        env: Environment[Any],
+        policies: list[Any],
+        owned: list[Any],
+        gate: Gate | None,
+        *,
+        max_turns: int,
+        max_concurrency: int,
+        timeout_s: float,
+        seed: int | None,
+        thinking: str | None = None,
+        preserve_thinking: bool | None = None,
+    ) -> None:
         self.client = client
         self.env = env
         self.policies = policies
@@ -352,6 +401,8 @@ class _EnvEvalRun:
         self.max_concurrency = max_concurrency
         self.timeout_s = timeout_s
         self.seed = seed
+        self.thinking = thinking
+        self.preserve_thinking = preserve_thinking
 
     def done_cells(self, eval_id: str) -> set[tuple[str, int, int]]:
         from ._models import CursorTrail
@@ -404,6 +455,8 @@ class _EnvEvalRun:
                 max_concurrency=self.max_concurrency,
                 timeout_s=self.timeout_s,
                 seed=self.seed,
+                thinking=self.thinking,
+                preserve_thinking=self.preserve_thinking,
                 metadata={"eval_id": ev.id, **({"workspace_id": ev.workspace_id} if ev.workspace_id else {})},
             )
             with contextlib.closing(rollouts):

@@ -50,6 +50,8 @@ class TurnRequest:
     top_p: float = 1.0
     seed: int | None = None
     deadline_s: float = 900.0
+    thinking: str | None = None
+    preserve_thinking: bool | None = None
     metadata: dict[str, str] = field(default_factory=dict)
 
 
@@ -128,6 +130,7 @@ class OpenAI:
         api_key: str | None = None,
         headers: Mapping[str, str] | None = None,
         label: str | None = None,
+        extra_body: Mapping[str, Any] | None = None,
         timeout_s: float = 600.0,
         retries: int = 3,
         transport: httpx.BaseTransport | None = None,
@@ -143,6 +146,7 @@ class OpenAI:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.label = label or model
+        self.extra_body = dict(extra_body) if extra_body is not None else None
         self.retries = retries
         auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._client = httpx.Client(timeout=timeout_s, headers={**auth, **dict(headers or {})}, transport=transport)
@@ -166,13 +170,16 @@ class OpenAI:
 
     def turn(self, request: TurnRequest) -> TurnResult:
         """One ``/chat/completions`` call."""
-        body: dict[str, Any] = {
-            "model": self.model,
-            "messages": [_wire_message(m) for m in request.messages],
-            "max_tokens": request.max_tokens,
-            "temperature": request.temperature,
-            "top_p": request.top_p,
-        }
+        body: dict[str, Any] = dict(self.extra_body) if self.extra_body else {}
+        body.update(
+            {
+                "model": self.model,
+                "messages": [_wire_message(m) for m in request.messages],
+                "max_tokens": request.max_tokens,
+                "temperature": request.temperature,
+                "top_p": request.top_p,
+            }
+        )
         if request.tools:
             body["tools"] = request.tools
         if request.seed is not None:

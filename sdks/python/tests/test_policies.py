@@ -116,6 +116,20 @@ class OpenAIPolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no tokens"):
             grad.with_advantages([[groups[0][0], groups[0][1]]], skip_zero_var=None)
 
+    def test_extra_body_merged_without_overwriting_core_fields(self) -> None:
+        transport, seen = endpoint([completion({"role": "assistant", "content": "ok"})])
+        p = policies.OpenAI(
+            "qwen/qwen3-1.7b",
+            base_url="http://x/v1",
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}, "model": "ignored"},
+            transport=transport,
+        )
+        p.turn(TurnRequest(messages=[{"role": "user", "content": "hi"}], max_tokens=16))
+        body = json.loads(seen[0].content)
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(body["model"], "qwen/qwen3-1.7b")
+        p.close()
+
 
 if __name__ == "__main__":
     unittest.main()
