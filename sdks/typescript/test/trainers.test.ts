@@ -529,4 +529,26 @@ describe("Trainer phase 2", () => {
     expect(body.weights).toBe("snapshot:1");
     expect(body.temperature).toBe(0.7);
   });
+
+  it("formats sample-lane TrainerOpError without 'seq null'", () => {
+    const err = new TrainerOpError({
+      id: "op_sample_1",
+      trainerId: "trn_1",
+      lane: "sample",
+      seq: null,
+      snapshotSeq: 2,
+      requestKey: "rk_1",
+      type: "sample",
+      status: "failed",
+      resultUrl: null,
+      error: { code: "invalid_continuation", message: "bad suffix" },
+      usage: { tokens: 0, costUsd: 0 },
+      computeMs: null,
+      createdAt: "2026-11-29T00:00:00Z",
+      startedAt: null,
+      finishedAt: "2026-11-29T00:00:01Z",
+    });
+    expect(err.message).toContain("sample lane");
+    expect(err.message).not.toContain("seq null");
+  });
 });

@@ -322,8 +322,8 @@ def resume_env_eval(
 def _baseline_eval(client: Grad, ref: Any) -> dict[str, Any]:
     """``{id, model}`` from ``("eval_…", "model")``, ``{"id", "model"}`` or ``"name:NAME@model"`` (the newest completed eval called NAME)."""
     if isinstance(ref, Mapping):
-        return {"id": str(ref["id"]), "model": str(ref["model"])}
-    if isinstance(ref, tuple) and len(ref) == 2:
+        eval_id, model = ref["id"], ref["model"]
+    elif isinstance(ref, tuple) and len(ref) == 2:
         eval_id, model = ref
     elif isinstance(ref, str) and "@" in ref:
         eval_id, model = ref.split("@", 1)

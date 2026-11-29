@@ -569,6 +569,8 @@ class Advantages(unittest.TestCase):
     def test_with_advantages_refuses_what_cannot_train(self) -> None:
         with self.assertRaisesRegex(ValueError, "top_p=0.9"):
             grad.with_advantages([[traj(1.0, top_p=0.9), traj(0.0)]])
+        with self.assertRaisesRegex(ValueError, "temperature=0.0"):
+            grad.with_advantages([[traj(1.0, temperature=0.0), traj(0.0, temperature=0.0)]])
         with self.assertRaisesRegex(ValueError, "different temperatures"):
             grad.with_advantages([[traj(1.0), traj(0.0)], [traj(1.0, temperature=0.7), traj(0.0, temperature=0.7)]])
         with self.assertRaisesRegex(ValueError, "no tokens"):

@@ -76,7 +76,13 @@ def with_advantages(groups: Sequence[Sequence[Trajectory]], estimator: Any = Non
                 )
             if float(t.sampling.get("top_p", 1.0)) != 1.0:
                 raise ValueError(f"Rollout {t.rollout_id} was sampled with top_p={t.sampling.get('top_p')}: RL needs top_p=1 (the nucleus changes the distribution).")
-            temperatures.add(float(t.sampling.get("temperature", 1.0)))
+            temp = float(t.sampling.get("temperature", 1.0))
+            if not math.isfinite(temp) or not 0.0 < temp <= 2.0:
+                raise ValueError(
+                    f"Rollout {t.rollout_id} was sampled with temperature={temp}: RL needs 0 < temperature <= 2 "
+                    "(greedy decoding is deterministic and cannot be trained with importance sampling)."
+                )
+            temperatures.add(temp)
         rewards: list[float] = []
         for t in kept:
             r = float(0.0 if t.reward is None else t.reward)

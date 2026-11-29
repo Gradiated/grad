@@ -1084,6 +1084,21 @@ class ResultAndPollResilience(unittest.TestCase):
         empty = trainer.forward_backward(grad.Batch([], temperature=1.0), loss=SimpleCE())
         self.assertEqual((empty.result().metrics.trained_tokens, len(sender.sent)), (0, before))
 
+    def test_trainer_op_error_formats_sample_lane_without_seq_none(self) -> None:
+        err = grad.TrainerOpError(
+            {
+                "id": "op_sample_1",
+                "trainer_id": "trn_1",
+                "lane": "sample",
+                "seq": None,
+                "snapshot_seq": 3,
+                "type": "sample",
+                "error": {"code": "invalid_continuation", "message": "bad suffix"},
+            }
+        )
+        self.assertIn("sample lane", str(err))
+        self.assertNotIn("seq None", str(err))
+
 
 if __name__ == "__main__":
     unittest.main()

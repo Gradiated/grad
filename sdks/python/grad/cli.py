@@ -103,7 +103,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--baseline", help="One of --models to compare the others against")
     p.add_argument("--baseline-eval", help="A completed eval to compare against: ID[@MODEL] or name:NAME[@MODEL] (newest completed eval with that name)")
     p.add_argument("--max-drop", type=float, help="Gate: fail (exit 8) when a model drops more than this against the baseline")
-    p.add_argument("--gate-rule", choices=("significant", "delta"), default="significant", help="significant: the paired 95%% CI's upper bound is below -max-drop (default); delta: the point estimate is")
+    p.add_argument("--gate-rule", choices=("significant", "delta"), default=None, help="significant: the paired 95%% CI's upper bound is below -max-drop (default); delta: the point estimate is")
     p.add_argument("--max-error-rate", type=float, default=0.05, help="Exit 9 when more rollouts than this share fail (environment errors, timeouts, endpoint errors); default 0.05")
     p.add_argument("--samples", type=int)
     p.add_argument("--max-turns", type=int)
@@ -176,6 +176,8 @@ def _validate_args(args: argparse.Namespace, models: Sequence[str]) -> Gate | No
         raise UsageError("Pass either --baseline or --baseline-eval, not both.")
     if args.max_drop is not None and args.baseline is None and args.baseline_eval is None:
         raise UsageError("--max-drop gates against a baseline: pass --baseline MODEL or --baseline-eval ID.")
+    if args.gate_rule is not None and args.max_drop is None:
+        raise UsageError("--gate-rule requires --max-drop.")
     if args.baseline is not None and args.baseline not in models:
         raise UsageError(f"--baseline {args.baseline} is not one of --models.")
     if args.baseline_eval is not None and "@" in args.baseline_eval:
@@ -198,7 +200,7 @@ def _validate_args(args: argparse.Namespace, models: Sequence[str]) -> Gate | No
         raise UsageError(f"--temperature must be between 0 and 2, got {args.temperature}.")
     try:
         Gate(max_error_rate=args.max_error_rate)
-        return Gate(max_drop=args.max_drop, rule=args.gate_rule, max_error_rate=args.max_error_rate) if args.max_drop is not None else None
+        return Gate(max_drop=args.max_drop, rule=args.gate_rule or "significant", max_error_rate=args.max_error_rate) if args.max_drop is not None else None
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
 

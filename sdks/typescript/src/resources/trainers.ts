@@ -262,7 +262,8 @@ export class TrainerOpError extends GradError {
 
   constructor(readonly op: TrainerOp) {
     const { code, message, ...details } = op.error ?? { code: "op_failed", message: "The op failed." };
-    super(`Trainer op ${op.id} (${op.type}, seq ${op.seq}) failed: ${code}: ${message}`, { code });
+    const where = op.seq !== null && op.seq !== undefined ? `seq ${op.seq}` : "sample lane";
+    super(`Trainer op ${op.id} (${op.type}, ${where}) failed: ${code}: ${message}`, { code });
     this.details = details;
   }
 }

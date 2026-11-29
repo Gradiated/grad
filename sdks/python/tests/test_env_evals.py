@@ -348,6 +348,15 @@ class EnvEvalClient(unittest.TestCase):
             gate=Gate(max_drop=0.02),
         )
         self.assertEqual(server.create_bodies[-1]["baseline_eval"], {"id": "ev_base99", "model": "calc-agent@3"})
+        # Mapping form with name: also resolves the baseline eval id.
+        client.evals.create(
+            env=calc_env(),
+            dataset="calc",
+            models=[p],
+            baseline_eval={"id": "name:nightly", "model": "calc-agent@3"},
+            gate=Gate(max_drop=0.02),
+        )
+        self.assertEqual(server.create_bodies[-1]["baseline_eval"], {"id": "ev_base99", "model": "calc-agent@3"})
 
     def test_dry_run_failure_prevents_create_and_releases_owned_snapshot(self) -> None:
         records = [{"id": "t0", "prompt": "hi"}]
@@ -599,6 +608,7 @@ class EnvEvalCLI(unittest.TestCase):
                 ["env-eval", "--env", f"{env_file}:env", "--models", "a", "--inference-url", "http://x/v1", "--max-error-rate", "1.5", "--json"],
                 ["env-eval", "--env", f"{env_file}:env", "--models", "a", "--inference-url", "http://x/v1", "--timeout-s", "0", "--json"],
                 ["env-eval", "--env", f"{env_file}:env", "--models", "a", "--inference-url", "http://x/v1", "--baseline", "a", "--baseline-eval", "ev_1@a", "--json"],
+                ["env-eval", "--env", f"{env_file}:env", "--models", "a", "--inference-url", "http://x/v1", "--baseline", "a", "--gate-rule", "delta", "--json"],
                 ["env-eval", "--env", f"{env_file}:env", "--models", "a", "--inference-url", "http://x/v1", "--baseline-eval", "ev_1@", "--json"],
             ):
                 eb = io.StringIO()

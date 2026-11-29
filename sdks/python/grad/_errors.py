@@ -223,8 +223,10 @@ class TrainerOpError(GradError):
     def __init__(self, op: Mapping[str, Any]) -> None:
         error = dict(op.get("error") or {})
         code = str(error.get("code") or "op_failed")
+        seq = op.get("seq")
+        where = f"seq {seq}" if seq is not None else "sample lane"
         super().__init__(
-            f"[{code}] {op.get('type', 'trainer')} op seq {op.get('seq')} of trainer {op.get('trainer_id')} failed: {error.get('message') or 'no message'}",
+            f"[{code}] {op.get('type', 'trainer')} op {where} of trainer {op.get('trainer_id')} failed: {error.get('message') or 'no message'}",
             code=code,
         )
         self.op = dict(op)
