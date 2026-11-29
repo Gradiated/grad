@@ -1,0 +1,628 @@
+{
+  "description": "Every SDK sends these trainer requests for the same calls and decodes these responses to the same values (tests/fixtures/wire/trainer-parity.json). `create` makes the trainer `trainer`; `session` then runs on it in order, so each op's seq is the trainer's next_seq (1) plus its index. Tensors are little-endian base64 (int32 tokens, float32 weights/coefficients/logprobs).",
+  "trainer": {
+    "id": "trn_0123456789abcdef01234567",
+    "name": "parity-trainer",
+    "model": "test/tiny-qwen3",
+    "adapter": {
+      "kind": "lora",
+      "rank": 8,
+      "alpha": 16
+    },
+    "status": "queued",
+    "step": 0,
+    "next_seq": 1,
+    "pending_ops": 0,
+    "usage": {
+      "tokens": 0,
+      "cost_usd": 0
+    },
+    "max_cost_usd": 5,
+    "reserved_cost_usd": 0,
+    "price_per_million_tokens": 0.5,
+    "idle_timeout_s": 120,
+    "max_seq_len": 8192,
+    "tokenizer": null,
+    "template_revision": null,
+    "stop_token_ids": null,
+    "queue_message": "Waiting for a GPU worker.",
+    "from_artifact": null,
+    "from_checkpoint": null,
+    "last_checkpoint": null,
+    "error": null,
+    "created_at": "2026-11-29T12:00:00.000Z",
+    "closed_at": null
+  },
+  "requests": [
+    {
+      "case": "create",
+      "method": "POST",
+      "path": "/v1/trainers",
+      "idempotency_key": "parity-trainer-key",
+      "body": {
+        "model": "test/tiny-qwen3",
+        "max_cost_usd": 5,
+        "adapter": {
+          "kind": "lora",
+          "rank": 8,
+          "alpha": 16
+        },
+        "idle_timeout_s": 120,
+        "autosave_every": 10,
+        "name": "parity-trainer"
+      }
+    },
+    {
+      "case": "create_from_artifact",
+      "method": "POST",
+      "path": "/v1/trainers",
+      "idempotency_key": null,
+      "body": {
+        "from_artifact": "support-sft@2026-11-27-1",
+        "max_cost_usd": 2
+      }
+    },
+    {
+      "case": "resume",
+      "method": "POST",
+      "path": "/v1/trainers",
+      "idempotency_key": null,
+      "body": {
+        "from_checkpoint": "ckpt_0123456789abcdef01234567",
+        "max_cost_usd": 3,
+        "name": "resumed"
+      }
+    },
+    {
+      "case": "list",
+      "method": "GET",
+      "path": "/v1/trainers",
+      "idempotency_key": null,
+      "body": null,
+      "query": {
+        "q": "parity",
+        "limit": "10"
+      }
+    },
+    {
+      "case": "close_abort",
+      "method": "POST",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/close",
+      "idempotency_key": null,
+      "body": {
+        "abort": true
+      }
+    }
+  ],
+  "session": [
+    {
+      "case": "forward_backward_tokens",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/forward_backward",
+      "body": {
+        "seq": 1,
+        "data": [
+          {
+            "tokens": {
+              "dtype": "int32",
+              "b64": "BQAAAAYAAAAHAAAA"
+            },
+            "weights": {
+              "dtype": "float32",
+              "b64": "AAAAAAAAgD8AAAA/"
+            }
+          }
+        ],
+        "loss": {
+          "type": "cross_entropy",
+          "scale": 0.5
+        }
+      }
+    },
+    {
+      "case": "forward_backward_linear",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/forward_backward",
+      "body": {
+        "seq": 2,
+        "data": [
+          {
+            "tokens": {
+              "dtype": "int32",
+              "b64": "BQAAAAYAAAAHAAAA"
+            },
+            "coefficients": {
+              "dtype": "float32",
+              "b64": "AAAAAAAAAL8AABBA"
+            }
+          }
+        ],
+        "loss": {
+          "type": "linear"
+        }
+      }
+    },
+    {
+      "case": "forward_backward_messages",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/forward_backward",
+      "body": {
+        "seq": 3,
+        "data": [
+          {
+            "messages": [
+              {
+                "role": "user",
+                "content": "What is 2 plus 2?"
+              },
+              {
+                "role": "assistant",
+                "content": "It is 4."
+              }
+            ],
+            "train_on": "all_assistant",
+            "thinking": "off"
+          }
+        ],
+        "loss": {
+          "type": "cross_entropy"
+        }
+      }
+    },
+    {
+      "case": "forward_base",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/forward",
+      "body": {
+        "seq": 4,
+        "data": [
+          {
+            "tokens": {
+              "dtype": "int32",
+              "b64": "BQAAAAYAAAAHAAAA"
+            }
+          }
+        ],
+        "weights": "base"
+      }
+    },
+    {
+      "case": "optim_step",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/optim_step",
+      "body": {
+        "seq": 5,
+        "lr": 0.0001,
+        "beta1": 0.9,
+        "beta2": 0.99,
+        "eps": 1e-08,
+        "weight_decay": 0.01,
+        "grad_clip_norm": 0.5
+      }
+    },
+    {
+      "case": "optim_step_defaults",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/optim_step",
+      "body": {
+        "seq": 6,
+        "lr": 0.0005,
+        "beta1": 0.9,
+        "beta2": 0.95,
+        "eps": 1e-08,
+        "weight_decay": 0,
+        "grad_clip_norm": 1
+      }
+    },
+    {
+      "case": "sample",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/sample",
+      "body": {
+        "seq": 7,
+        "prompts": [
+          {
+            "tokens": {
+              "dtype": "int32",
+              "b64": "BQAAAAYAAAA="
+            }
+          },
+          {
+            "messages": [
+              {
+                "role": "user",
+                "content": "What is 2 plus 2?"
+              }
+            ]
+          }
+        ],
+        "num_samples": 2,
+        "max_tokens": 8,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "stop": [
+          "\n",
+          151645
+        ],
+        "seed": 3
+      }
+    },
+    {
+      "case": "sample_defaults",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/sample",
+      "body": {
+        "seq": 8,
+        "prompts": [
+          {
+            "tokens": {
+              "dtype": "int32",
+              "b64": "BQAAAAYAAAA="
+            }
+          }
+        ],
+        "num_samples": 1,
+        "max_tokens": 4,
+        "temperature": 1,
+        "top_p": 1
+      }
+    },
+    {
+      "case": "save_state",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/save_state",
+      "body": {
+        "seq": 9,
+        "name": "step-1"
+      }
+    },
+    {
+      "case": "export",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/export",
+      "body": {
+        "seq": 10
+      }
+    },
+    {
+      "case": "render",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/render",
+      "body": {
+        "seq": 11,
+        "data": [
+          {
+            "messages": [
+              {
+                "role": "user",
+                "content": "What is 2 plus 2?"
+              },
+              {
+                "role": "assistant",
+                "content": "It is 4."
+              }
+            ],
+            "train_on": "last"
+          }
+        ]
+      }
+    },
+    {
+      "case": "forward_backward_from_sample",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/forward_backward",
+      "body": {
+        "seq": 12,
+        "data": [
+          {
+            "tokens": {
+              "dtype": "int32",
+              "b64": "BQAAAAYAAAAHAAAACAAAAAkAAAA="
+            },
+            "weights": {
+              "dtype": "float32",
+              "b64": "AAAAAAAAAAAAAIA/AACAPwAAgD8="
+            }
+          }
+        ],
+        "loss": {
+          "type": "cross_entropy"
+        }
+      }
+    },
+    {
+      "case": "close",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/close",
+      "body": {
+        "abort": false
+      }
+    }
+  ],
+  "ops": {
+    "forward_backward": {
+      "id": "op_000000000000000000000001",
+      "trainer_id": "trn_0123456789abcdef01234567",
+      "seq": 1,
+      "type": "forward_backward",
+      "status": "done",
+      "result_url": null,
+      "error": null,
+      "usage": {
+        "tokens": 5,
+        "cost_usd": 2.5e-06
+      },
+      "created_at": "2026-11-29T12:00:01.000Z",
+      "started_at": "2026-11-29T12:00:01.000Z",
+      "finished_at": "2026-11-29T12:00:02.000Z",
+      "result": {
+        "type": "forward_backward",
+        "loss": 1.25,
+        "loss_sum": 1.875,
+        "weight_sum": 1.5,
+        "metrics": {
+          "tokens": 5,
+          "trained_tokens": 3,
+          "token_accuracy": 0.5
+        }
+      }
+    },
+    "forward": {
+      "id": "op_000000000000000000000004",
+      "trainer_id": "trn_0123456789abcdef01234567",
+      "seq": 4,
+      "type": "forward",
+      "status": "done",
+      "result_url": null,
+      "error": null,
+      "usage": {
+        "tokens": 5,
+        "cost_usd": 2.5e-06
+      },
+      "created_at": "2026-11-29T12:00:01.000Z",
+      "started_at": "2026-11-29T12:00:01.000Z",
+      "finished_at": "2026-11-29T12:00:02.000Z",
+      "result": {
+        "type": "forward",
+        "logprobs": [
+          {
+            "dtype": "float32",
+            "b64": "AAAAAAAAwL8AAIC+"
+          }
+        ],
+        "loss": null,
+        "loss_sum": null,
+        "weight_sum": null,
+        "metrics": null
+      }
+    },
+    "optim_step": {
+      "id": "op_000000000000000000000005",
+      "trainer_id": "trn_0123456789abcdef01234567",
+      "seq": 5,
+      "type": "optim_step",
+      "status": "done",
+      "result_url": null,
+      "error": null,
+      "usage": {
+        "tokens": 0,
+        "cost_usd": 0
+      },
+      "created_at": "2026-11-29T12:00:01.000Z",
+      "started_at": "2026-11-29T12:00:01.000Z",
+      "finished_at": "2026-11-29T12:00:02.000Z",
+      "result": {
+        "type": "optim_step",
+        "step": 1,
+        "grad_norm": 0.75,
+        "skipped": false
+      }
+    },
+    "sample": {
+      "id": "op_000000000000000000000007",
+      "trainer_id": "trn_0123456789abcdef01234567",
+      "seq": 7,
+      "type": "sample",
+      "status": "done",
+      "result_url": null,
+      "error": null,
+      "usage": {
+        "tokens": 5,
+        "cost_usd": 2.5e-06
+      },
+      "created_at": "2026-11-29T12:00:01.000Z",
+      "started_at": "2026-11-29T12:00:01.000Z",
+      "finished_at": "2026-11-29T12:00:02.000Z",
+      "result": {
+        "type": "sample",
+        "results": [
+          {
+            "prompt_tokens": {
+              "dtype": "int32",
+              "b64": "BQAAAAYAAAA="
+            },
+            "samples": [
+              {
+                "tokens": {
+                  "dtype": "int32",
+                  "b64": "BwAAAAgAAAAJAAAA"
+                },
+                "logprobs": {
+                  "dtype": "float32",
+                  "b64": "AAAAvwAAgL4AAAC+"
+                },
+                "text": " It is",
+                "finish_reason": "length"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "save_state": {
+      "id": "op_000000000000000000000009",
+      "trainer_id": "trn_0123456789abcdef01234567",
+      "seq": 9,
+      "type": "save_state",
+      "status": "done",
+      "result_url": null,
+      "error": null,
+      "usage": {
+        "tokens": 0,
+        "cost_usd": 0
+      },
+      "created_at": "2026-11-29T12:00:01.000Z",
+      "started_at": "2026-11-29T12:00:01.000Z",
+      "finished_at": "2026-11-29T12:00:02.000Z",
+      "result": {
+        "type": "save_state",
+        "checkpoint": {
+          "id": "ckpt_0123456789abcdef01234567",
+          "step": 1
+        }
+      }
+    },
+    "export": {
+      "id": "op_00000000000000000000000a",
+      "trainer_id": "trn_0123456789abcdef01234567",
+      "seq": 10,
+      "type": "export",
+      "status": "done",
+      "result_url": null,
+      "error": null,
+      "usage": {
+        "tokens": 0,
+        "cost_usd": 0
+      },
+      "created_at": "2026-11-29T12:00:01.000Z",
+      "started_at": "2026-11-29T12:00:01.000Z",
+      "finished_at": "2026-11-29T12:00:02.000Z",
+      "result": {
+        "type": "export",
+        "artifact": {
+          "id": "my-lora@2026-11-27-1",
+          "workspace_id": "ws_a",
+          "name": "my-lora",
+          "version": "2026-11-27-1",
+          "run_id": null,
+          "checkpoint_id": null,
+          "base_model": "test/tiny-qwen3",
+          "recipe_kind": "sft",
+          "format": "peft_lora",
+          "sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+          "size_bytes": 2048,
+          "manifest": {
+            "schema": "grad.artifact/1",
+            "format": "peft_lora",
+            "format_version": 2,
+            "provenance": {
+              "source": "upload",
+              "uploader": "key_01J9UPLOADER"
+            }
+          },
+          "provenance": {
+            "source": "upload",
+            "run_id": null,
+            "uploader": "key_01J9UPLOADER",
+            "uri": null
+          },
+          "eval_report": null,
+          "pins": [],
+          "created_at": "2026-11-27T12:00:00.000Z"
+        }
+      }
+    },
+    "render": {
+      "id": "op_00000000000000000000000b",
+      "trainer_id": "trn_0123456789abcdef01234567",
+      "seq": 11,
+      "type": "render",
+      "status": "done",
+      "result_url": null,
+      "error": null,
+      "usage": {
+        "tokens": 0,
+        "cost_usd": 0
+      },
+      "created_at": "2026-11-29T12:00:01.000Z",
+      "started_at": "2026-11-29T12:00:01.000Z",
+      "finished_at": "2026-11-29T12:00:02.000Z",
+      "result": {
+        "type": "render",
+        "data": [
+          {
+            "tokens": {
+              "dtype": "int32",
+              "b64": "BQAAAAYAAAAHAAAACAAAAA=="
+            },
+            "weights": {
+              "dtype": "float32",
+              "b64": "AAAAAAAAAAAAAIA/AACAPw=="
+            },
+            "truncated": false
+          }
+        ]
+      }
+    },
+    "failed": {
+      "id": "op_00000000000000000000000c",
+      "trainer_id": "trn_0123456789abcdef01234567",
+      "seq": 12,
+      "type": "forward_backward",
+      "status": "failed",
+      "result_url": null,
+      "error": {
+        "code": "trainer_lost",
+        "message": "The worker was lost; resume from checkpoint ckpt_0123456789abcdef01234567.",
+        "checkpoint_id": "ckpt_0123456789abcdef01234567",
+        "step": 1,
+        "last_applied_seq": 9
+      },
+      "usage": {
+        "tokens": 5,
+        "cost_usd": 2.5e-06
+      },
+      "created_at": "2026-11-29T12:00:01.000Z",
+      "started_at": "2026-11-29T12:00:01.000Z",
+      "finished_at": "2026-11-29T12:00:02.000Z"
+    }
+  },
+  "expect": {
+    "forward_backward.loss": 1.25,
+    "forward_backward.loss_sum": 1.875,
+    "forward_backward.weight_sum": 1.5,
+    "forward_backward.metrics.trained_tokens": 3,
+    "forward_backward.metrics.token_accuracy": 0.5,
+    "forward.logprobs[0]": [
+      0,
+      -1.5,
+      -0.25
+    ],
+    "forward.loss": null,
+    "optim_step.step": 1,
+    "optim_step.grad_norm": 0.75,
+    "optim_step.skipped": false,
+    "sample.results[0].prompt_tokens": [
+      5,
+      6
+    ],
+    "sample.results[0].samples[0].tokens": [
+      7,
+      8,
+      9
+    ],
+    "sample.results[0].samples[0].logprobs": [
+      -0.5,
+      -0.25,
+      -0.125
+    ],
+    "sample.results[0].samples[0].text": " It is",
+    "sample.results[0].samples[0].finish_reason": "length",
+    "save_state.checkpoint.id": "ckpt_0123456789abcdef01234567",
+    "save_state.checkpoint.step": 1,
+    "export.artifact.name": "my-lora",
+    "export.artifact.version": "2026-11-27-1",
+    "render.data[0].tokens": [
+      5,
+      6,
+      7,
+      8
+    ],
+    "render.data[0].weights": [
+      0,
+      0,
+      1,
+      1
+    ],
+    "render.data[0].truncated": false,
+    "failed.code": "trainer_lost",
+    "failed.checkpoint_id": "ckpt_0123456789abcdef01234567"
+  }
+}
