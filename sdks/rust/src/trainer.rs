@@ -1208,7 +1208,7 @@ impl<'c> TrainerSession<'c> {
     }
 
     async fn output<T: OpOutput>(&self, op: TrainerOp) -> Result<T> {
-        if op.status == TrainerOpStatus::Failed {
+        if op.status == TrainerOpStatus::Failed || op.error.is_some() {
             return Err(Error::TrainerOp(Box::new(op)));
         }
         if op.r#type == TrainerOpType::OptimStep {

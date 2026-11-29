@@ -35,7 +35,16 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
-from ._errors import APIConnectionError, GradAPIError, GradError, NotAvailableInV0Error, TrainerOpError, WaitTimeoutError
+from ._errors import (
+    APIConnectionError,
+    GradAPIError,
+    GradError,
+    NotAvailableInV0Error,
+    NotFoundError,
+    PermissionDeniedError,
+    TrainerOpError,
+    WaitTimeoutError,
+)
 from ._models import APIObject, Artifact, AttrDict, Page, _attrdict
 from ._resources import DEFAULT_WAIT_TIMEOUT, _Resource
 from .records import PreferencePair, Record, Trajectory
@@ -760,6 +769,17 @@ def _definite(exc: BaseException) -> bool:
     return isinstance(exc, GradAPIError) and 400 <= (exc.status or 0) < 500 and exc.status not in (408, 429)
 
 
+def _transient(exc: BaseException) -> bool:
+    """A poll error that may pass (connection, timeout, 408, 429 or 5xx)."""
+    if isinstance(exc, APIConnectionError):
+        return True
+    if isinstance(exc, GradAPIError):
+        if exc.code == "inference_unavailable":
+            return False
+        return exc.status in (408, 429) or (exc.status is not None and exc.status >= 500)
+    return False
+
+
 @dataclass(kw_only=True, repr=False, eq=False)
 class Trainer(APIObject):
     """A trainer: a LoRA on one GPU worker that you drive op by op.
@@ -1034,16 +1054,30 @@ class Trainer(APIObject):
         if fut._done:
             return
         fut.op = dict(op)
-        if op.get("status") == "failed":
+        if op.get("status") == "failed" or op.get("error"):
             fut._fail(TrainerOpError(op))
         else:
             result = op.get("result")
-            if result is None and op.get("result_url"):
-                # A large result: a presigned GET, without the API key.
-                result = self._need_client()._transport.request("GET", str(op["result_url"]), auth=False)
-            fut._resolve(fut._decode(result))
-            if fut.type == "optim_step":  # keep trainer.step current without a refresh()
-                self.step = max(self.step, int((result or {}).get("step") or 0))
+            try:
+                if result is None and op.get("result_url"):
+                    # A large result: a presigned GET, without the API key.
+                    try:
+                        result = self._need_client()._transport.request("GET", str(op["result_url"]), auth=False)
+                    except (NotFoundError, PermissionDeniedError) as exc:
+                        raise GradError(
+                            f"Trainer op {op.get('id')}'s result is gone (large results are kept 24 h).",
+                            code="result_expired",
+                        ) from exc
+                if result is None:
+                    raise GradError(
+                        f"Trainer op {op.get('id')} is done without a result; this is a server bug.",
+                        code="missing_result",
+                    )
+                fut._resolve(fut._decode(result))
+                if fut.type == "optim_step":  # keep trainer.step current without a refresh()
+                    self.step = max(self.step, int((result or {}).get("step") or 0))
+            except GradError as exc:
+                fut._fail(exc)
         if fut.seq is None:
             self._lane.pop(str(op.get("id")), None)
         else:
@@ -1148,7 +1182,7 @@ class Trainer(APIObject):
                 failures = 0
             except GradError as exc:
                 failures += 1
-                if failures >= MAX_POLL_FAILURES:
+                if not _transient(exc) or failures >= MAX_POLL_FAILURES:
                     with self._bridge_lock:
                         for fut in self._bridged:
                             fut._error = exc
@@ -1156,11 +1190,12 @@ class Trainer(APIObject):
                             fut._error = None  # the op itself may still finish; result() keeps polling
                         self._bridged, self._pump = [], None
                     return
-                clock.sleep(min(30.0, 0.5 * 2**failures))
+                clock.sleep(min(10.0, 0.5 * 2 ** (failures - 1)))
 
     def _wait(self, fut: Future[Any], timeout: float | None) -> None:
         clock = self._need_client()._transport.clock
         deadline = clock.monotonic() + (DEFAULT_WAIT_TIMEOUT if timeout is None else timeout)
+        failures = 0
         while not fut._done:
             remaining = deadline - clock.monotonic()
             if remaining <= 0:
@@ -1170,7 +1205,17 @@ class Trainer(APIObject):
                     "it keeps running (call result() again).",
                     resource=fut,
                 )
-            self._poll(min(LONG_POLL_S, remaining), fut)
+            try:
+                self._poll(min(LONG_POLL_S, remaining), fut)
+                failures = 0
+            except GradError as exc:
+                failures += 1
+                if not _transient(exc) or failures >= MAX_POLL_FAILURES:
+                    raise
+                left = deadline - clock.monotonic()
+                if left <= 0:
+                    continue
+                clock.sleep(min(left, min(10.0, 0.5 * 2 ** (failures - 1))))
 
 
 # -------------------------------------------------------------------------- custom loss

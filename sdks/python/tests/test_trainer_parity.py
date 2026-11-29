@@ -91,6 +91,8 @@ class TrainerParity(unittest.TestCase):
             "export": lambda: trainer.export(),
             "render": lambda: trainer.render([{"messages": CHAT, "train_on": "last"}]),
             "forward_backward_from_sample": lambda: trainer.forward_backward([Datum.from_sample([5, 6], sample)]),
+            "optim_step_no_clip": lambda: trainer.optim_step(optim.AdamW(lr=5e-4, grad_clip=0)),
+            "sample_no_stop": lambda: trainer.sample([[5, 6]], max_tokens=4, stop=[]),
             "close": lambda: trainer.close(abort=False, timeout=0),
         }
         self.assertEqual(list(session), [c["case"] for c in PARITY["session"]])
@@ -119,7 +121,7 @@ class TrainerParity(unittest.TestCase):
         for name, op in PARITY["ops"].items():
             fut: grad.Future[Any] = grad.Future(trainer, op["seq"], op["type"], trainer._decoder(decoders[op["type"]]))
             trainer._settle(fut, op)
-            decoded[name] = fut.exception() if op["status"] == "failed" else fut.result()
+            decoded[name] = fut.exception() if op["status"] == "failed" or op.get("error") else fut.result()
         fb, fwd, step, sample, saved, exported, rendered = (decoded[k] for k in ("forward_backward", "forward", "optim_step", "sample", "save_state", "export", "render"))
         got = {
             "forward_backward.loss": fb.loss,
@@ -146,9 +148,11 @@ class TrainerParity(unittest.TestCase):
             "render.data[0].truncated": rendered.data[0].truncated,
             "failed.code": decoded["failed"].code,
             "failed.checkpoint_id": decoded["failed"].checkpoint_id,
+            "expired.code": decoded["expired"].code,
         }
         self.assertEqual(got, PARITY["expect"])
         self.assertIsInstance(decoded["failed"], grad.TrainerOpError)
+        self.assertIsInstance(decoded["expired"], grad.TrainerOpError)
         self.assertIsInstance(exported.artifact, grad.Artifact)
 
 

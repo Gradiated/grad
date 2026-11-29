@@ -13,6 +13,18 @@
     "step": 0,
     "next_seq": 1,
     "pending_ops": 0,
+    "closing": false,
+    "max_snapshots": 4,
+    "snapshot_ttl_s": 600,
+    "sample_queue": {
+      "queued": 0,
+      "running": 0
+    },
+    "utilization": {
+      "train_s": 0,
+      "sample_s": 0,
+      "ready_s": 0
+    },
     "usage": {
       "tokens": 0,
       "cost_usd": 0
@@ -190,7 +202,7 @@
         "lr": 0.0001,
         "beta1": 0.9,
         "beta2": 0.99,
-        "eps": 1e-08,
+        "eps": 1e-8,
         "weight_decay": 0.01,
         "grad_clip_norm": 0.5
       }
@@ -203,7 +215,7 @@
         "lr": 0.0005,
         "beta1": 0.9,
         "beta2": 0.95,
-        "eps": 1e-08,
+        "eps": 1e-8,
         "weight_decay": 0,
         "grad_clip_norm": 1
       }
@@ -319,6 +331,39 @@
       }
     },
     {
+      "case": "optim_step_no_clip",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/optim_step",
+      "body": {
+        "seq": 13,
+        "lr": 0.0005,
+        "beta1": 0.9,
+        "beta2": 0.95,
+        "eps": 1e-8,
+        "weight_decay": 0,
+        "grad_clip_norm": 0
+      }
+    },
+    {
+      "case": "sample_no_stop",
+      "path": "/v1/trainers/trn_0123456789abcdef01234567/sample",
+      "body": {
+        "seq": 14,
+        "prompts": [
+          {
+            "tokens": {
+              "dtype": "int32",
+              "b64": "BQAAAAYAAAA="
+            }
+          }
+        ],
+        "num_samples": 1,
+        "max_tokens": 4,
+        "temperature": 1,
+        "top_p": 1,
+        "stop": []
+      }
+    },
+    {
       "case": "close",
       "path": "/v1/trainers/trn_0123456789abcdef01234567/close",
       "body": {
@@ -331,14 +376,18 @@
       "id": "op_000000000000000000000001",
       "trainer_id": "trn_0123456789abcdef01234567",
       "seq": 1,
+      "lane": "train",
+      "snapshot_seq": null,
+      "request_key": null,
       "type": "forward_backward",
       "status": "done",
       "result_url": null,
       "error": null,
       "usage": {
         "tokens": 5,
-        "cost_usd": 2.5e-06
+        "cost_usd": 0.0000025
       },
+      "compute_ms": 100,
       "created_at": "2026-11-29T12:00:01.000Z",
       "started_at": "2026-11-29T12:00:01.000Z",
       "finished_at": "2026-11-29T12:00:02.000Z",
@@ -358,14 +407,18 @@
       "id": "op_000000000000000000000004",
       "trainer_id": "trn_0123456789abcdef01234567",
       "seq": 4,
+      "lane": "train",
+      "snapshot_seq": null,
+      "request_key": null,
       "type": "forward",
       "status": "done",
       "result_url": null,
       "error": null,
       "usage": {
         "tokens": 5,
-        "cost_usd": 2.5e-06
+        "cost_usd": 0.0000025
       },
+      "compute_ms": 100,
       "created_at": "2026-11-29T12:00:01.000Z",
       "started_at": "2026-11-29T12:00:01.000Z",
       "finished_at": "2026-11-29T12:00:02.000Z",
@@ -387,6 +440,9 @@
       "id": "op_000000000000000000000005",
       "trainer_id": "trn_0123456789abcdef01234567",
       "seq": 5,
+      "lane": "train",
+      "snapshot_seq": null,
+      "request_key": null,
       "type": "optim_step",
       "status": "done",
       "result_url": null,
@@ -395,6 +451,7 @@
         "tokens": 0,
         "cost_usd": 0
       },
+      "compute_ms": 100,
       "created_at": "2026-11-29T12:00:01.000Z",
       "started_at": "2026-11-29T12:00:01.000Z",
       "finished_at": "2026-11-29T12:00:02.000Z",
@@ -409,14 +466,18 @@
       "id": "op_000000000000000000000007",
       "trainer_id": "trn_0123456789abcdef01234567",
       "seq": 7,
+      "lane": "train",
+      "snapshot_seq": null,
+      "request_key": null,
       "type": "sample",
       "status": "done",
       "result_url": null,
       "error": null,
       "usage": {
         "tokens": 5,
-        "cost_usd": 2.5e-06
+        "cost_usd": 0.0000025
       },
+      "compute_ms": 100,
       "created_at": "2026-11-29T12:00:01.000Z",
       "started_at": "2026-11-29T12:00:01.000Z",
       "finished_at": "2026-11-29T12:00:02.000Z",
@@ -450,6 +511,9 @@
       "id": "op_000000000000000000000009",
       "trainer_id": "trn_0123456789abcdef01234567",
       "seq": 9,
+      "lane": "train",
+      "snapshot_seq": null,
+      "request_key": null,
       "type": "save_state",
       "status": "done",
       "result_url": null,
@@ -458,6 +522,7 @@
         "tokens": 0,
         "cost_usd": 0
       },
+      "compute_ms": 100,
       "created_at": "2026-11-29T12:00:01.000Z",
       "started_at": "2026-11-29T12:00:01.000Z",
       "finished_at": "2026-11-29T12:00:02.000Z",
@@ -473,6 +538,9 @@
       "id": "op_00000000000000000000000a",
       "trainer_id": "trn_0123456789abcdef01234567",
       "seq": 10,
+      "lane": "train",
+      "snapshot_seq": null,
+      "request_key": null,
       "type": "export",
       "status": "done",
       "result_url": null,
@@ -481,6 +549,7 @@
         "tokens": 0,
         "cost_usd": 0
       },
+      "compute_ms": 100,
       "created_at": "2026-11-29T12:00:01.000Z",
       "started_at": "2026-11-29T12:00:01.000Z",
       "finished_at": "2026-11-29T12:00:02.000Z",
@@ -523,6 +592,9 @@
       "id": "op_00000000000000000000000b",
       "trainer_id": "trn_0123456789abcdef01234567",
       "seq": 11,
+      "lane": "train",
+      "snapshot_seq": null,
+      "request_key": null,
       "type": "render",
       "status": "done",
       "result_url": null,
@@ -531,6 +603,7 @@
         "tokens": 0,
         "cost_usd": 0
       },
+      "compute_ms": 100,
       "created_at": "2026-11-29T12:00:01.000Z",
       "started_at": "2026-11-29T12:00:01.000Z",
       "finished_at": "2026-11-29T12:00:02.000Z",
@@ -555,6 +628,9 @@
       "id": "op_00000000000000000000000c",
       "trainer_id": "trn_0123456789abcdef01234567",
       "seq": 12,
+      "lane": "train",
+      "snapshot_seq": null,
+      "request_key": null,
       "type": "forward_backward",
       "status": "failed",
       "result_url": null,
@@ -567,8 +643,32 @@
       },
       "usage": {
         "tokens": 5,
-        "cost_usd": 2.5e-06
+        "cost_usd": 0.0000025
       },
+      "compute_ms": 100,
+      "created_at": "2026-11-29T12:00:01.000Z",
+      "started_at": "2026-11-29T12:00:01.000Z",
+      "finished_at": "2026-11-29T12:00:02.000Z"
+    },
+    "expired": {
+      "id": "op_00000000000000000000000d",
+      "trainer_id": "trn_0123456789abcdef01234567",
+      "seq": 13,
+      "lane": "train",
+      "snapshot_seq": null,
+      "request_key": null,
+      "type": "forward",
+      "status": "done",
+      "result_url": null,
+      "error": {
+        "code": "result_expired",
+        "message": "This result was kept 24 hours after the op finished and has been deleted."
+      },
+      "usage": {
+        "tokens": 5,
+        "cost_usd": 0.0000025
+      },
+      "compute_ms": 100,
       "created_at": "2026-11-29T12:00:01.000Z",
       "started_at": "2026-11-29T12:00:01.000Z",
       "finished_at": "2026-11-29T12:00:02.000Z"
@@ -623,6 +723,7 @@
     ],
     "render.data[0].truncated": false,
     "failed.code": "trainer_lost",
-    "failed.checkpoint_id": "ckpt_0123456789abcdef01234567"
+    "failed.checkpoint_id": "ckpt_0123456789abcdef01234567",
+    "expired.code": "result_expired"
   }
 }

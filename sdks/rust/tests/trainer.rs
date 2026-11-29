@@ -80,13 +80,7 @@ fn wire_op(op: &Value) -> Value {
 }
 
 fn op_template(fx: &Value, kind: &str) -> Value {
-    fx["ops"]
-        .as_object()
-        .unwrap()
-        .values()
-        .find(|o| o["type"] == kind && o["status"] == "done")
-        .cloned()
-        .unwrap()
+    fx["ops"][kind].clone()
 }
 
 fn handle(fx: &Value, base: &str, st: &mut State, r: &Recorded) -> Reply {
@@ -601,6 +595,7 @@ async fn shared_trainer_parity_fixture() {
                 match *mode2.lock().unwrap() {
                     "decode" => Reply::json(202, fx2["ops"][kind].clone()),
                     "fail" => Reply::json(202, fx2["ops"]["failed"].clone()),
+                    "expired" => Reply::json(202, fx2["ops"]["expired"].clone()),
                     // Session ops answer done at once: nothing to poll.
                     _ => Reply::json(202, fx2["ops"]["forward_backward"].clone()),
                 }
@@ -778,6 +773,23 @@ async fn shared_trainer_parity_fixture() {
                     .map(drop)
                     .unwrap()
             }
+            "optim_step_no_clip" => {
+                let a = AdamW {
+                    grad_clip_norm: 0.0,
+                    ..AdamW::new(0.0005)
+                };
+                s.optim_step(a).await.map(drop).unwrap()
+            }
+            "sample_no_stop" => {
+                let opts = SampleOptions {
+                    stop: Some(vec![]),
+                    ..SampleOptions::new(4)
+                };
+                s.sample(&[Prompt::Tokens(vec![5, 6])], &opts)
+                    .await
+                    .map(drop)
+                    .unwrap()
+            }
             "close" => {
                 s.close(false).await.unwrap();
             }
@@ -853,6 +865,18 @@ async fn shared_trainer_parity_fixture() {
     let Error::TrainerOp(failed_op) = &failed else {
         panic!("{failed:?}")
     };
+    *mode.lock().unwrap() = "expired";
+    let expired = d
+        .forward(&one, "current")
+        .await
+        .unwrap()
+        .result()
+        .await
+        .err()
+        .unwrap();
+    let Error::TrainerOp(_) = &expired else {
+        panic!("{expired:?}")
+    };
     let s0 = &sm[0].samples[0];
     let got = json!({
         "forward_backward.loss": fb.loss,
@@ -879,6 +903,7 @@ async fn shared_trainer_parity_fixture() {
         "render.data[0].truncated": rn[0].truncated,
         "failed.code": failed.code(),
         "failed.checkpoint_id": failed_op.error.as_ref().unwrap().additional_properties["checkpoint_id"],
+        "expired.code": expired.code(),
     });
     assert_eq!(norm(&got), norm(&fx["expect"]));
 }

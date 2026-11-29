@@ -130,6 +130,9 @@ func (r Regex) rubricItem() (generated.EvalRubricItem, error) {
 }
 
 func (r Rubric) wire() ([]generated.EvalRubricItem, map[string]ScorerFunc, error) {
+	if len(r) == 0 {
+		return nil, nil, nil
+	}
 	items := make([]generated.EvalRubricItem, 0, len(r))
 	local := map[string]ScorerFunc{}
 	for _, it := range r {

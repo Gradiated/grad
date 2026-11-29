@@ -264,11 +264,9 @@ func (o AdamW) optimStep(seq int) (*generated.OptimStepRequest, error) {
 	if eps == 0 {
 		eps = 1e-8
 	}
-	clip := o.GradClip
-	if clip == 0 {
-		clip = 1
-	} else if clip < 0 {
-		clip = 0
+	clip := 1.0
+	if o.GradClip != nil {
+		clip = *o.GradClip
 	}
 	return &generated.OptimStepRequest{Seq: seq, LR: o.LR, Beta1: ptr(betas[0]), Beta2: ptr(betas[1]), Eps: ptr(eps),
 		WeightDecay: ptr(o.WeightDecay), GradClipNorm: ptr(clip)}, nil
@@ -282,7 +280,7 @@ type SampleOptions struct {
 	// Temperature (default 1; grad.Float(0) is greedy) and TopP (default 1).
 	Temperature *float64
 	TopP        *float64
-	// Stop strings and token ids (they replace the base's stop tokens).
+	// Stop strings and token ids (they replace the base's stop tokens; []any{} runs to MaxTokens).
 	Stop []any
 	Seed *int
 }
@@ -529,7 +527,7 @@ func (t *Trainer) Forward(ctx context.Context, data []Datum, weights string, opt
 }
 
 // OptimStep takes one AdamW step on the pending gradients. Zero fields are the defaults
-// (betas 0.9/0.95, Eps 1e-8, WeightDecay 0, GradClip 1; a negative GradClip disables clipping).
+// (betas 0.9/0.95, Eps 1e-8, WeightDecay 0, GradClip 1; grad.Float(0) disables clipping).
 func (t *Trainer) OptimStep(ctx context.Context, o AdamW) *OpFuture[OptimStepResult] {
 	return submit(ctx, t, "optim_step", func(seq int) (any, error) { return o.optimStep(seq) }, decodeAs[OptimStepResult])
 }
@@ -1038,7 +1036,7 @@ func (t *Trainer) track(seq int, f settler, op *TrainerOp) {
 
 func (t *Trainer) settle(f settler, op *TrainerOp) {
 	f.track(op)
-	if op.Status == generated.TrainerOpStatusFailed {
+	if op.Status == generated.TrainerOpStatusFailed || op.Error != nil {
 		f.fail(newTrainerOpError(op))
 		return
 	}

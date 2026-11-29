@@ -116,12 +116,12 @@ func (c Context) apply(spec *RecipeSpec) error {
 }
 
 // AdamW sets the optimizer. Zero fields take the defaults (betas 0.9/0.95,
-// weight decay 0, grad clip 1); LR, when set, is the recipe's learning rate.
+// weight decay 0, grad clip 1; grad.Float(0) disables clipping); LR, when set, is the recipe's learning rate.
 type AdamW struct {
 	LR          float64
 	Betas       [2]float64
 	WeightDecay float64
-	GradClip    float64
+	GradClip    *float64
 	// Eps is a trainer setting (0: 1e-8); recipes train with 1e-8.
 	Eps float64
 }
@@ -234,9 +234,9 @@ func (c Common) spec(kind generated.RecipeKind) (RecipeSpec, error) {
 		if betas == [2]float64{} {
 			betas = [2]float64{0.9, 0.95}
 		}
-		clip := o.GradClip
-		if clip == 0 {
-			clip = 1
+		clip := 1.0
+		if o.GradClip != nil {
+			clip = *o.GradClip
 		}
 		s.Optimizer = &generated.OptimizerSpec{Kind: ptr(generated.OptimizerSpecKindAdamw), Betas: []any{betas[0], betas[1]},
 			WeightDecay: ptr(o.WeightDecay), GradClip: ptr(clip)}

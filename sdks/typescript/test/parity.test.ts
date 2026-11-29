@@ -369,6 +369,8 @@ describe("shared trainer parity fixture (tests/fixtures/wire/trainer-parity.json
       export: () => trainer.export(),
       render: () => trainer.render([{ messages: chat, trainOn: "last" }]),
       forward_backward_from_sample: () => trainer.forwardBackward([Datum.fromSample([5, 6], sample)]),
+      optim_step_no_clip: () => trainer.optimStep(optim.adamW({ lr: 0.0005, gradClip: 0 })),
+      sample_no_stop: () => trainer.sample([{ tokens: [5, 6] }], { maxTokens: 4, stop: [] }),
       close: () => trainer.close(),
     };
     expect(Object.keys(session)).toEqual(trainerParity.session.map((c) => c.case));
@@ -400,6 +402,8 @@ describe("shared trainer parity fixture (tests/fixtures/wire/trainer-parity.json
     const ren = await trainer.render([{ messages: chat }]).result();
     server.on("POST", `${T}/forward_backward`, () => json(ops.failed, 202));
     const failed = (await trainer.forwardBackward([{ tokens: [1] }]).result().catch((e: unknown) => e)) as TrainerOpError;
+    server.on("POST", `${T}/forward`, () => json(ops.expired, 202));
+    const expired = (await trainer.forward([{ tokens: [1] }]).result().catch((e: unknown) => e)) as TrainerOpError;
     const s0 = smp.results[0];
     expect({
       "forward_backward.loss": fb.loss,
@@ -426,6 +430,7 @@ describe("shared trainer parity fixture (tests/fixtures/wire/trainer-parity.json
       "render.data[0].truncated": ren.data[0]?.truncated,
       "failed.code": failed.code,
       "failed.checkpoint_id": failed.details.checkpoint_id,
+      "expired.code": expired.code,
     }).toEqual(trainerParity.expect);
   });
 });

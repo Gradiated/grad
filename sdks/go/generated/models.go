@@ -277,7 +277,7 @@ const (
 type ChatMessage struct {
 	Role       ChatMessageRole  `json:"role"`
 	Content    any              `json:"content,omitempty"`
-	ToolCalls  []map[string]any `json:"tool_calls,omitempty"`
+	ToolCalls  []map[string]any `json:"tool_calls,omitzero"`
 	ToolCallID *string          `json:"tool_call_id,omitempty"`
 	Name       *string          `json:"name,omitempty"`
 	Train      *bool            `json:"train,omitempty"`
@@ -589,8 +589,8 @@ type DatasetRecord struct {
 	Role           *DatasetRecordRole   `json:"role,omitempty"`
 	Source         *string              `json:"source,omitempty"`
 	Timestamp      *string              `json:"timestamp,omitempty"`
-	Messages       []ChatMessage        `json:"messages,omitempty"`
-	Tools          []map[string]any     `json:"tools,omitempty"`
+	Messages       []ChatMessage        `json:"messages,omitzero"`
+	Tools          []map[string]any     `json:"tools,omitzero"`
 	Input          *TrajectoryInput     `json:"input,omitempty"`
 	Output         *TrajectoryOutput    `json:"output,omitempty"`
 	Prompt         any                  `json:"prompt,omitempty"`
@@ -599,7 +599,7 @@ type DatasetRecord struct {
 	Rejected       any                  `json:"rejected,omitempty"`
 	Query          *string              `json:"query,omitempty"`
 	Positive       *string              `json:"positive,omitempty"`
-	Negatives      []string             `json:"negatives,omitempty"`
+	Negatives      []string             `json:"negatives,omitzero"`
 	State          any                  `json:"state,omitempty"`
 	Questions      map[string]any       `json:"questions,omitempty"`
 	ExpectedOutput any                  `json:"expected_output,omitempty"`
@@ -648,8 +648,8 @@ type Datum struct {
 	Coefficients     *Tensor          `json:"coefficients,omitempty"`
 	SamplingLogprobs *Tensor          `json:"sampling_logprobs,omitempty"`
 	Advantages       *Tensor          `json:"advantages,omitempty"`
-	Messages         []ChatMessage    `json:"messages,omitempty"`
-	Tools            []map[string]any `json:"tools,omitempty"`
+	Messages         []ChatMessage    `json:"messages,omitzero"`
+	Tools            []map[string]any `json:"tools,omitzero"`
 	TrainOn          *DatumTrainOn    `json:"train_on,omitempty"`
 	Thinking         *DatumThinking   `json:"thinking,omitempty"`
 }
@@ -871,7 +871,7 @@ type EvalReport struct {
 	// Rollout Written by: distill.
 	Rollout *EvalReportRollout `json:"rollout,omitempty"`
 	// Candidates Written by: router.
-	Candidates []string `json:"candidates,omitempty"`
+	Candidates []string `json:"candidates,omitzero"`
 	// FallbackModel Written by: router.
 	FallbackModel *string `json:"fallback_model,omitempty"`
 	// FallbackQuality Written by: router.
@@ -1154,7 +1154,7 @@ type FilterDatasetRequest struct {
 	// CreatedBefore Records whose `timestamp` is before this time.
 	CreatedBefore any `json:"created_before,omitempty"`
 	// IDs Keep only these record ids (what the SDKs send for a filter function they ran locally).
-	IDs []string `json:"ids,omitempty"`
+	IDs []string `json:"ids,omitzero"`
 	// Version Source version to filter (default: the current version).
 	Version *int `json:"version,omitempty"`
 	// Name Name of the view. Default: `<dataset>-f-<hash of source, version and filter>`, so the same filter returns the same view.
@@ -1915,7 +1915,7 @@ const (
 // OptimizerSpec is generated from the OpenAPI schema.
 type OptimizerSpec struct {
 	Kind        *OptimizerSpecKind `json:"kind,omitempty"`
-	Betas       []any              `json:"betas,omitempty"`
+	Betas       []any              `json:"betas,omitzero"`
 	WeightDecay *float64           `json:"weight_decay,omitempty"`
 	// GradClip Max global gradient norm; 0 disables clipping.
 	GradClip *float64 `json:"grad_clip,omitempty"`
@@ -1982,7 +1982,7 @@ type PlanEvalRequest struct {
 	// DatasetVersion The version to evaluate. Default: the current one, pinned when the eval is created.
 	DatasetVersion *int `json:"dataset_version,omitempty"`
 	// Rubric Default: the dataset's own rubric (a benchmark's answer check), else a non_empty validator.
-	Rubric []EvalRubricItem `json:"rubric,omitempty"`
+	Rubric []EvalRubricItem `json:"rubric,omitzero"`
 	// Samples Answers per task and model; 3 or more for decisions you will act on.
 	Samples *int `json:"samples,omitempty"`
 	// Temperature Sampling temperature of the model calls.
@@ -2144,7 +2144,7 @@ type RecipeEval struct {
 	// Version Dataset version (default: the current one, pinned at plan time).
 	Version *int `json:"version,omitempty"`
 	// Rubric Judges, regexes and validators (default: the dataset's own rubric, such as a benchmark's answer check). Code scorers can't run during training.
-	Rubric []EvalRubricItem `json:"rubric,omitempty"`
+	Rubric []EvalRubricItem `json:"rubric,omitzero"`
 	// Limit Evaluate the first N tasks at each checkpoint.
 	Limit *int `json:"limit,omitempty"`
 	// Name Name of this eval in the report (default: the dataset name).
@@ -2186,7 +2186,7 @@ type RecipeSpec struct {
 	Select            *RecipeSpecSelect    `json:"select,omitempty"`
 	CheckpointTTLDays *int                 `json:"checkpoint_ttl_days,omitempty"`
 	Beta              *float64             `json:"beta,omitempty"`
-	Models            []string             `json:"models,omitempty"`
+	Models            []string             `json:"models,omitzero"`
 	MaxQualityDrop    *float64             `json:"max_quality_drop,omitempty"`
 	ContextText       *string              `json:"context_text,omitempty"`
 	NumTokens         *int                 `json:"num_tokens,omitempty"`
@@ -2210,9 +2210,9 @@ type RecipeSpec struct {
 	// SlotToken CartridgeRecipe: a reserved token that marks where the cartridge goes (default: the first reserved token that tokenizes atomically).
 	SlotToken *string `json:"slot_token,omitempty"`
 	// Evals Extra evals on each checkpoint during training (the eval executor, billed like any eval). Results are in run.checkpoint_evals, the run's checkpoint_eval events and eval_report.checkpoint_evals.
-	Evals []RecipeEval `json:"evals,omitempty"`
+	Evals []RecipeEval `json:"evals,omitzero"`
 	// Loggers Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run.
-	Loggers []LoggerSpec `json:"loggers,omitempty"`
+	Loggers []LoggerSpec `json:"loggers,omitzero"`
 }
 
 // RecipeSpecReduction Default per_example.
@@ -2397,8 +2397,8 @@ type ResolvedRunConfig struct {
 	// RecipeParams The recipe's own settings (router candidates, DPO `beta`, a cartridge's context, ...).
 	RecipeParams map[string]any `json:"recipe_params"`
 	// CheckpointEvals recipe.evals, with the dataset version and rubric pinned.
-	CheckpointEvals []ResolvedRunConfigCheckpointEvalsItem `json:"checkpoint_evals,omitempty"`
-	Loggers         []LoggerSpec                           `json:"loggers,omitempty"`
+	CheckpointEvals []ResolvedRunConfigCheckpointEvalsItem `json:"checkpoint_evals,omitzero"`
+	Loggers         []LoggerSpec                           `json:"loggers,omitzero"`
 }
 
 // ResolvedRunConfigAdapter is a union of object shapes; set the fields of exactly one variant.
@@ -2668,7 +2668,7 @@ type Run struct {
 	// FinishedAt When the run reached a final status; null while it is queued or running.
 	FinishedAt *string `json:"finished_at"`
 	// Warnings Only on the response that created the run (POST /v1/runs): the plan's warnings, such as another queued or running run with the same name. They're also the run's first warning events.
-	Warnings []string `json:"warnings,omitempty"`
+	Warnings []string `json:"warnings,omitzero"`
 }
 
 // RunCounts is generated from the OpenAPI schema.
@@ -2821,7 +2821,7 @@ const (
 type SampleContinuation struct {
 	Tokens   Tensor                      `json:"tokens"`
 	Messages []ChatMessage               `json:"messages"`
-	Tools    []map[string]any            `json:"tools,omitempty"`
+	Tools    []map[string]any            `json:"tools,omitzero"`
 	Thinking *SampleContinuationThinking `json:"thinking,omitempty"`
 	// PreserveThinking Keep earlier turns' reasoning in the render, so a new user turn doesn't rewrite history (no reset) on templates that drop it.
 	PreserveThinking *bool `json:"preserve_thinking,omitempty"`
@@ -2840,8 +2840,8 @@ const (
 // SamplePrompt is a union of object shapes; set the fields of exactly one variant.
 type SamplePrompt struct {
 	Tokens   *Tensor               `json:"tokens,omitempty"`
-	Messages []ChatMessage         `json:"messages,omitempty"`
-	Tools    []map[string]any      `json:"tools,omitempty"`
+	Messages []ChatMessage         `json:"messages,omitzero"`
+	Tools    []map[string]any      `json:"tools,omitzero"`
 	Thinking *SamplePromptThinking `json:"thinking,omitempty"`
 	Continue *SampleContinuation   `json:"continue,omitempty"`
 }
@@ -2866,7 +2866,7 @@ type SampleRequest struct {
 	Temperature *float64       `json:"temperature,omitempty"`
 	TopP        *float64       `json:"top_p,omitempty"`
 	// Stop Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`.
-	Stop []any `json:"stop,omitempty"`
+	Stop []any `json:"stop,omitzero"`
 	// Seed Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).
 	Seed *int `json:"seed,omitempty"`
 }
@@ -2898,7 +2898,7 @@ type SampledAssistantMessage struct {
 	Role             SampledAssistantMessageRole            `json:"role"`
 	Content          string                                 `json:"content"`
 	ReasoningContent *string                                `json:"reasoning_content,omitempty"`
-	ToolCalls        []SampledAssistantMessageToolCallsItem `json:"tool_calls,omitempty"`
+	ToolCalls        []SampledAssistantMessageToolCallsItem `json:"tool_calls,omitzero"`
 }
 
 // SampledAssistantMessageRole is an enumeration of allowed values.
@@ -2985,7 +2985,7 @@ type SetSecretRequest struct {
 	// Value Write-only: stored encrypted and never returned by any endpoint.
 	Value string `json:"value"`
 	// AllowedHosts Hosts (`host[:port]`, or URLs) this secret may be sent to: a source's host, huggingface.co for HF imports, a logger's host. Default: the public hosts of the supported providers (cloud.langfuse.com, us.cloud.langfuse.com, api.smith.langchain.com, eu.api.smith.langchain.com, api.braintrust.dev, us.posthog.com, eu.posthog.com, app.phoenix.arize.com, huggingface.co, api.wandb.ai). A secret for a self-hosted tool must name its host. Replacing a secret replaces its hosts.
-	AllowedHosts []string `json:"allowed_hosts,omitempty"`
+	AllowedHosts []string `json:"allowed_hosts,omitzero"`
 }
 
 // Snapshot is generated from the OpenAPI schema.
@@ -3035,7 +3035,7 @@ type SnapshotSampleRequest struct {
 	Temperature *float64       `json:"temperature,omitempty"`
 	TopP        *float64       `json:"top_p,omitempty"`
 	// Stop Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`.
-	Stop []any `json:"stop,omitempty"`
+	Stop []any `json:"stop,omitzero"`
 	// Seed Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).
 	Seed *int `json:"seed,omitempty"`
 	// RequestKey Makes the POST idempotent: a resend with the same key and body returns the op it created (200); the same key with another body is `409 request_key_conflict`.
@@ -3445,15 +3445,15 @@ type TrainerOpResult struct {
 	// WeightSum `sum(w)`: the weights (or coefficients) the loss read.
 	WeightSum *float64            `json:"weight_sum,omitempty"`
 	Metrics   *TrainerLossMetrics `json:"metrics,omitempty"`
-	Logprobs  []Tensor            `json:"logprobs,omitempty"`
+	Logprobs  []Tensor            `json:"logprobs,omitzero"`
 	Step      *int                `json:"step,omitempty"`
 	GradNorm  *float64            `json:"grad_norm,omitempty"`
 	// Skipped No gradients were pending: nothing changed.
 	Skipped    *bool                        `json:"skipped,omitempty"`
-	Results    []TrainerOpResultResultsItem `json:"results,omitempty"`
+	Results    []TrainerOpResultResultsItem `json:"results,omitzero"`
 	Checkpoint *TrainerOpResultCheckpoint   `json:"checkpoint,omitempty"`
 	Artifact   *Artifact                    `json:"artifact,omitempty"`
-	Data       []RenderedDatum              `json:"data,omitempty"`
+	Data       []RenderedDatum              `json:"data,omitzero"`
 	Snapshot   *TrainerOpResultSnapshot     `json:"snapshot,omitempty"`
 }
 
@@ -3528,7 +3528,7 @@ type TrainerRenderRequest struct {
 // TrainerRenderRequestDataItem A chat the trainer renders with the base's pinned template into tokens, weight 1 on the trained assistant tokens and 0 elsewhere (`render` shows the result).
 type TrainerRenderRequestDataItem struct {
 	Messages []ChatMessage    `json:"messages"`
-	Tools    []map[string]any `json:"tools,omitempty"`
+	Tools    []map[string]any `json:"tools,omitzero"`
 	// TrainOn Which assistant turns get weight 1 (the rest of the chat is context), as in recipes.
 	TrainOn  *TrainerRenderRequestDataItemTrainOn  `json:"train_on,omitempty"`
 	Thinking *TrainerRenderRequestDataItemThinking `json:"thinking,omitempty"`
@@ -3615,9 +3615,9 @@ type TrainerUtilization struct {
 
 // TrajectoryInput is generated from the OpenAPI schema.
 type TrajectoryInput struct {
-	Messages []ChatMessage    `json:"messages,omitempty"`
-	Tools    []map[string]any `json:"tools,omitempty"`
-	Media    []map[string]any `json:"media,omitempty"`
+	Messages []ChatMessage    `json:"messages,omitzero"`
+	Tools    []map[string]any `json:"tools,omitzero"`
+	Media    []map[string]any `json:"media,omitzero"`
 	Features map[string]any   `json:"features,omitempty"`
 	Payload  any              `json:"payload,omitempty"`
 	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
@@ -3656,7 +3656,7 @@ func (m *TrajectoryInput) UnmarshalJSON(data []byte) error {
 
 // TrajectoryOutput is generated from the OpenAPI schema.
 type TrajectoryOutput struct {
-	Turns   []ChatMessage `json:"turns,omitempty"`
+	Turns   []ChatMessage `json:"turns,omitzero"`
 	Payload any           `json:"payload,omitempty"`
 	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
 	AdditionalProperties map[string]any `json:"-"`

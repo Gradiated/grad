@@ -223,7 +223,7 @@ export const generateGoFiles = async (ir) => {
     const t = typeOf(prop.type, `${structName}${fieldName}`);
     const nullable = prop.type.k === "nullable" || (prop.type.k === "ref" && isNullableSchema(prop.type.name));
     const pointer = (t.kind === "scalar" || t.kind === "struct") && (!prop.required || nullable);
-    return { fieldName, type: pointer ? `*${t.type}` : t.type, omit: !prop.required };
+    return { fieldName, type: pointer ? `*${t.type}` : t.type, omitTag: !prop.required ? (t.kind === "slice" ? ",omitzero" : ",omitempty") : "" };
   };
 
   const emitEnum = (enumName, node) => {
@@ -263,7 +263,7 @@ export const generateGoFiles = async (ir) => {
     for (const f of fields) {
       const desc = sanitizeSingleLine(f.prop.type.description ?? "");
       if (desc) rows.push(`// ${f.fieldName} ${desc}`);
-      rows.push([f.fieldName, f.type, `\`json:"${f.prop.name}${f.omit ? ",omitempty" : ""}"\``]);
+      rows.push([f.fieldName, f.type, `\`json:"${f.prop.name}${f.omitTag}"\``]);
     }
     if (hasExtra) {
       rows.push("// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).");

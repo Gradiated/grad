@@ -606,7 +606,7 @@ export class Trainer {
 
   async #settle(entry: Entry, op: TrainerOp): Promise<void> {
     entry.future._track(op);
-    if (op.status === "failed") {
+    if (op.status === "failed" || op.error) {
       entry.future._settle({ error: new TrainerOpError(op) });
       return;
     }

@@ -179,12 +179,8 @@ func (ft *fakeTrainer) post(typ string, w http.ResponseWriter, r *http.Request, 
 	}
 	ft.nextSeq++
 	op := map[string]any{}
-	for _, tmpl := range ft.fx.Ops {
-		if tmpl["type"] == typ && tmpl["status"] == "done" {
-			for k, v := range tmpl {
-				op[k] = v
-			}
-		}
+	for k, v := range ft.fx.Ops[typ] {
+		op[k] = v
 	}
 	op["id"] = fmt.Sprintf("op_%024d", req.Seq)
 	op["seq"], op["type"], op["status"], op["result_url"] = float64(req.Seq), typ, "queued", nil

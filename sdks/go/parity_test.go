@@ -84,7 +84,7 @@ func TestParityRequests(t *testing.T) {
 				Split: grad.BySession{EvalFraction: 0.2, Seed: 7},
 				Recipe: grad.SFTRecipe{MergeOnExport: true, Common: grad.Common{
 					Model: "test/tiny-qwen3", Adapter: grad.LoRA{Rank: 16, Alpha: 16}, LR: 0.0002, LRScale: 0.5,
-					Optimizer: &grad.AdamW{Betas: [2]float64{0.8, 0.9}, WeightDecay: 0.1, GradClip: 0.5},
+					Optimizer: &grad.AdamW{Betas: [2]float64{0.8, 0.9}, WeightDecay: 0.1, GradClip: grad.Float(0.5)},
 					BatchSize: 4, Epochs: 2, Schedule: "cosine", Warmup: 0.05, TrainOn: "all_assistant", Thinking: "off",
 					PreserveThinking: true, Reduction: "per_token", Select: "last", CheckpointTTLDays: 7, EvalEvery: 2,
 				}}})
@@ -471,6 +471,8 @@ func TestTrainerParity(t *testing.T) {
 			jsonValue(202, fx.Ops[typ])(w, r, body)
 		case "fail":
 			jsonValue(202, fx.Ops["failed"])(w, r, body)
+		case "expired":
+			jsonValue(202, fx.Ops["expired"])(w, r, body)
 		default:
 			var req struct{ Seq int }
 			_ = json.Unmarshal(body, &req)
@@ -572,7 +574,7 @@ func TestTrainerParity(t *testing.T) {
 		},
 		"forward_base": func() { tr.Forward(ctx, []grad.Datum{{Tokens: []int32{5, 6, 7}}}, "base") },
 		"optim_step": func() {
-			tr.OptimStep(ctx, grad.AdamW{LR: 0.0001, Betas: [2]float64{0.9, 0.99}, WeightDecay: 0.01, GradClip: 0.5})
+			tr.OptimStep(ctx, grad.AdamW{LR: 0.0001, Betas: [2]float64{0.9, 0.99}, WeightDecay: 0.01, GradClip: grad.Float(0.5)})
 		},
 		"optim_step_defaults": func() { tr.OptimStep(ctx, grad.AdamW{LR: 0.0005}) },
 		"sample": func() {
@@ -585,6 +587,10 @@ func TestTrainerParity(t *testing.T) {
 		"render":          func() { tr.Render(ctx, []grad.Datum{{Messages: chat, TrainOn: "last"}}) },
 		"forward_backward_from_sample": func() {
 			tr.ForwardBackward(ctx, []grad.Datum{grad.DatumFromSample([]int32{5, 6}, grad.Sample{Tokens: []int32{7, 8, 9}})}, nil)
+		},
+		"optim_step_no_clip": func() { tr.OptimStep(ctx, grad.AdamW{LR: 0.0005, GradClip: grad.Float(0)}) },
+		"sample_no_stop": func() {
+			tr.Sample(ctx, []grad.Prompt{{Tokens: []int32{5, 6}}}, grad.SampleOptions{MaxTokens: 4, Stop: []any{}})
 		},
 		"close": func() {
 			if err := tr.Close(ctx, false); err != nil {
@@ -639,6 +645,12 @@ func TestTrainerParity(t *testing.T) {
 	if !errors.As(ferr, &opErr) {
 		t.Fatalf("failed op: %v", ferr)
 	}
+	setMode("expired")
+	_, eerr := dec.Forward(ctx, one, "").Result(ctx)
+	var expErr *grad.TrainerOpError
+	if !errors.As(eerr, &expErr) {
+		t.Fatalf("expired op: %v", eerr)
+	}
 	s0 := smp.Results[0].Samples[0]
 	floats := func(xs []float32) []any {
 		out := make([]any, len(xs))
@@ -679,6 +691,7 @@ func TestTrainerParity(t *testing.T) {
 		"render.data[0].truncated":                   ren.Data[0].Truncated,
 		"failed.code":                                opErr.Code,
 		"failed.checkpoint_id":                       opErr.Details["checkpoint_id"],
+		"expired.code":                               expErr.Code,
 	}
 	if fwd.Loss != nil {
 		t.Errorf("forward.loss %v, want nil", *fwd.Loss)

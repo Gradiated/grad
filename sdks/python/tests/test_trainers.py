@@ -929,5 +929,80 @@ class NoTorch(unittest.TestCase):
                 trainer.forward_backward([Datum(tokens=[1, 2])], loss=SimpleCE())
 
 
+class ResultAndPollResilience(unittest.TestCase):
+    def test_expired_result_on_done_op_and_presigned_404_raise_result_expired(self) -> None:
+        trainer, server, sender = setup()
+        server.auto = False
+        fut = trainer.forward([Datum(tokens=[1, 2])])
+        server.ops[1].update(
+            status="done",
+            result=None,
+            result_url=None,
+            error={"code": "result_expired", "message": "expired"},
+        )
+        with self.assertRaises(grad.TrainerOpError) as ctx:
+            fut.result()
+        self.assertEqual(ctx.exception.code, "result_expired")
+
+        # Missing result with no error raises missing_result (never empty object).
+        fut2 = trainer.forward([Datum(tokens=[1, 2])])
+        server.ops[2].update(status="done", result=None, result_url=None, error=None)
+        with self.assertRaises(grad.GradError) as ctx2:
+            fut2.result()
+        self.assertEqual(ctx2.exception.code, "missing_result")
+
+        # 404 or 403 on presigned result_url maps to result_expired.
+        real = server.__call__
+
+        def gone(sent: Sent) -> Any:
+            if sent.url.startswith("https://bucket.test/"):
+                return json_reply({"code": "not_found", "message": "gone"}, 404 if "404" in sent.url else 403)
+            return real(sent)
+
+        sender.handler = gone
+        for code in (404, 403):
+            f = trainer.forward([Datum(tokens=[1, 2])])
+            server.ops[f.seq].update(status="done", result=None, result_url=f"https://bucket.test/{code}.json", error=None)  # type: ignore[index]
+            with self.assertRaises(grad.GradError) as exc:
+                f.result()
+            self.assertEqual(exc.exception.code, "result_expired")
+
+    def test_wait_retries_transient_poll_errors_and_fails_fast_on_non_transient(self) -> None:
+        trainer, server, sender = setup()
+        server.auto = False
+        fut = trainer.optim_step(optim.AdamW(lr=1e-4))
+        real = server.__call__
+        polls = 0
+
+        def flaky(sent: Sent) -> Any:
+            nonlocal polls
+            if sent.method == "GET" and sent.path.endswith("/ops"):
+                polls += 1
+                if polls < 10:
+                    return json_reply({"code": "internal_error", "message": "blip"}, 503)
+                server.finish(1, result={"type": "optim_step", "step": 1, "grad_norm": 0.1, "skipped": False})
+            return real(sent)
+
+        sender.handler = flaky
+        self.assertEqual(fut.result().step, 1)
+        self.assertEqual(polls, 10)
+
+        # Non-transient 404 fails immediately without retrying 20 times.
+        fut2 = trainer.optim_step(optim.AdamW(lr=1e-4))
+        polls404 = 0
+
+        def not_found(sent: Sent) -> Any:
+            nonlocal polls404
+            if sent.method == "GET" and sent.path.endswith("/ops"):
+                polls404 += 1
+                return json_reply({"code": "not_found", "message": "gone"}, 404)
+            return real(sent)
+
+        sender.handler = not_found
+        with self.assertRaises(grad.NotFoundError):
+            fut2.result()
+        self.assertEqual(polls404, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
