@@ -55,7 +55,7 @@ from .runner_types import BaseArtifact, Budget, ResumeState, RunCallbacks
 from .telemetry import WorkerTelemetry, recording_setup, setup_step, setup_summary
 
 PROTOCOL_VERSION = "grad.trainer-protocol/1"
-JOB_KINDS = ("train", "import")
+JOB_KINDS = ("train", "import", "trainer")
 T = TypeVar("T")
 _CHUNK = 1024 * 1024
 #: How long a finished attempt retries a request grad-server doesn't answer (an upload ticket,
@@ -404,6 +404,7 @@ class BundleTooLarge(ValueError):
 class _JobState:
     job_id: str
     attempt: int
+    kind: str = "train"
     stop: threading.Event = field(default_factory=threading.Event)
     stop_reason: str | None = None
     lease_lost: bool = False
@@ -583,6 +584,14 @@ class TrainerWorker:
                 return
             grace = self.reclaim_grace_s if grace_s is None else grace_s
             now = time.monotonic()
+            if state.kind == "trainer":
+                # The session stops its op between micro-batches (it changes nothing and runs
+                # again later), saves the state and parks; past the grace, a hand-back.
+                _log(f"trainer {state.job_id}: compute reclaimed; parking (grace {grace:.0f}s)", "warn", grace_s=round(grace))
+                state.reclaim_deadline = now + grace
+                state.request_stop("reclaimed")
+                self._arm_deadline(state, grace)
+                return
             if state.phase in ("uploading", "completing"):
                 # The result is nearly in: let it finish.
                 state.reclaim_deadline = now + grace
@@ -678,7 +687,10 @@ class TrainerWorker:
             self._exit(70)
 
     def _report(self, state: _JobState, payload: dict[str, Any]) -> None:
-        """Best effort: a lifecycle event never fails the job."""
+        """Best effort: a lifecycle event never fails the job. Trainers have no run events
+        (their ops are their history)."""
+        if state.kind == "trainer":
+            return
         try:
             self._post(state, "events", payload, attempts=2)
         except (LeaseLost, WorkerAuthError):
@@ -691,7 +703,8 @@ class TrainerWorker:
             return
         state.phase, state.phase_at = phase, time.monotonic()
         self.telemetry.set_phase(phase)
-        _log(f"phase {phase}", phase=phase, step=state.step if step is None else step)
+        if state.kind != "trainer" or phase not in ("training", "waiting"):  # a trainer flips per op
+            _log(f"phase {phase}", phase=phase, step=state.step if step is None else step)
         if phase == "checkpointing":
             state.checkpoint_started = time.monotonic()
         self._report(state, {"type": "phase", "phase": phase, "step": state.step if step is None else step})
@@ -793,7 +806,7 @@ class TrainerWorker:
         }
         if self.recipes:
             payload["recipes"] = self.recipes
-        gpu = self._gpu_info() if "train" in self.kinds else None
+        gpu = self._gpu_info() if {"train", "trainer"} & set(self.kinds) else None
         # A GPU worker gets only runs whose min_gpu_memory_gb fits gpu.memory_gb.
         payload["device"] = "gpu" if gpu else "cpu"
         if gpu:
@@ -814,8 +827,8 @@ class TrainerWorker:
         if job is None:
             return None
 
-        state = _JobState(job_id=str(job["id"]), attempt=int(job["attempt"]))
         kind = str(job.get("kind") or "train")
+        state = _JobState(job_id=str(job["id"]), attempt=int(job["attempt"]), kind=kind)
         owner = job.get("run") or job.get("import") or job.get("artifact_import") or {}
         run = job.get("run") or {}
         with logs.job_context(
@@ -833,7 +846,7 @@ class TrainerWorker:
             )
             result = self._run_claimed(job, state, kind)
             outcome = (result or {}).get("status")
-            clean = state.final_status in ("completed", "stopped_budget", "cancelled") and outcome not in (
+            clean = state.final_status in ("completed", "stopped_budget", "cancelled", "parked") and outcome not in (
                 "lease_lost",
                 "handed_back",
             )
@@ -864,6 +877,10 @@ class TrainerWorker:
                 return self._run_artifact_import(job, state, job_dir)
             if job.get("kind") == "import":
                 return self._run_import(job, state, job_dir)
+            if job.get("kind") == "trainer":
+                from .session import serve
+
+                return serve(self, job, state, job_dir)
             return self._run_train(job, state, job_dir)
         except LeaseLost:
             return {"job_id": state.job_id, "status": "handed_back" if state.handed_back else "lease_lost"}
@@ -968,12 +985,9 @@ class TrainerWorker:
         except WorkerAuthError:
             raise
         except ServerError as exc:
-            if exc.status in (404, 409) and suffix in (
-                "progress",
-                "parts",
-                "complete",
-                "uploads",
-                "source-page",
+            if exc.status in (404, 409) and (
+                suffix in ("progress", "parts", "complete", "uploads", "source-page", "ready", "states", "park")
+                or (suffix.startswith("ops/") and exc.code == "lease_lost")
             ):
                 state.lease_lost = True
                 state.request_stop("lease_lost")

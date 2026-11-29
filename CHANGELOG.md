@@ -7,6 +7,32 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Migration `0014_trainers.sql`
+(expand-only). Before upgrading, note:
+
+- **Breaking (API):** `Checkpoint.run_id` is nullable (a trainer's checkpoints have `trainer_id`), and
+  `ArtifactProvenance` has `trainer_id` and the `source` value `trainer`.
+- **Upgrade grad-server before trainer workers:** a worker of this release claims `trainer` jobs by default
+  (`GRAD_WORKER_KINDS` now defaults to `train,import,trainer`; the Helm GPU pool's `kinds` are
+  `[train, trainer]`), and an older server refuses that kind in a claim.
+
+- **Trainers** (`POST /v1/trainers`, `client.trainers.create(...)` in all four SDKs, `grad trainers list|show|close`,
+  and a Trainers page in the console): a LoRA on one GPU worker that a client drives with `forward_backward`
+  (`cross_entropy` or `linear`; Python's `losses.CustomLoss` computes any loss of the log-probs in local torch
+  and sends its gradient as a `linear` loss, with `grad-sdk[torch]`), `forward` (current, base or starting
+  weights), `optim_step` (AdamW), `sample`, `save_state`, `export` (a `peft_lora` artifact) and `render`. Every
+  op returns a future and carries a client-assigned `seq`, so retries are idempotent and ops run in order.
+  Per-token arrays are binary on the wire, and large requests and results live in storage, not in Postgres.
+  An idle trainer parks (state saved, GPU released, nothing billed) and resumes on the next op; a drain parks
+  it without losing the running op; a lost worker fails it loudly with the checkpoint to resume from.
+  `max_cost_usd` is a hard cap checked before every op, and usage flows through the Cloud usage export as
+  `kind: trainer`.
+- **One engine for recipes and trainers** (`grad_trainer/engine.py`): SFTRecipe's forward, backward and
+  optimizer steps moved onto it, and a parity test checks a hand-written loop gives SFTRecipe's losses.
+- **Fixed: batched generation on CUDA attended padding.** A model loaded for packed (varlen) training generated
+  left-padded batches without an attention mask, so distillation's student samples for short prompts saw the
+  padding. Generation now switches to padded SDPA.
+
 ## [0.2.0-alpha.9] - 2026-11-28
 
 New training bases (the current Qwen range and Gemma 4, GPU-tested) and strict request bodies. No database

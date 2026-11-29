@@ -1,0 +1,396 @@
+"""Trainer sessions: the op loop over a ``LoraEngine`` (docs/TRAINER_API.md).
+
+``Session`` turns one op (its wire request) into engine calls and a wire result, with no HTTP,
+so a server-side driver (GRPORecipe, later) can run the same loop in process. ``serve`` is the
+worker's driver: it loads the engine, takes ops from grad-server in seq order (prefetching the
+next while one runs, posting results in the background), saves and parks the state when idle,
+and closes.
+
+Wire tensors are ``{"dtype": "int32"|"float32", "b64": ...}`` (little-endian).
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import shutil
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+
+from .engine import AdamW, LoraEngine, OpAborted
+from .errors import RecipeConfigError, RecipeDataError
+from .losses import Datum, from_wire
+
+_DTYPES = {"int32": "<i4", "float32": "<f4"}
+
+
+def decode(t: dict[str, Any]) -> np.ndarray:
+    dtype = _DTYPES.get(str(t.get("dtype")))
+    if dtype is None:
+        raise RecipeDataError(f"Unknown tensor dtype {t.get('dtype')!r}.")
+    return np.frombuffer(base64.b64decode(str(t.get("b64", ""))), dtype=dtype)
+
+
+def encode(values: Any, dtype: str) -> dict[str, str]:
+    array = np.ascontiguousarray(np.asarray(values, dtype=_DTYPES[dtype]))
+    return {"dtype": dtype, "b64": base64.b64encode(array.tobytes()).decode("ascii")}
+
+
+@dataclass
+class Outcome:
+    """An op's result (wire JSON) and the tokens it processed (what it bills)."""
+
+    result: dict[str, Any]
+    tokens: int
+
+
+class Session:
+    """One trainer's engine and the ops it runs. ``applied_seq`` is the last op applied (a
+    saved state records it, and a resume checks it)."""
+
+    def __init__(self, engine: LoraEngine, *, applied_seq: int = 0) -> None:
+        self.engine = engine
+        self.applied_seq = applied_seq
+
+    def datums(self, data: list[dict[str, Any]]) -> tuple[list[Datum], int]:
+        """Wire datums as engine datums (chats rendered); and how many were cut to max_seq_len."""
+        out, truncated = [], 0
+        for i, d in enumerate(data):
+            if "messages" in d:
+                datum, cut = self.engine.render(
+                    d["messages"],
+                    tools=d.get("tools"),
+                    train_on=d.get("train_on", "last"),
+                    thinking=d.get("thinking", "auto"),
+                    record_id=f"data[{i}]",
+                )
+                out.append(datum)
+                truncated += int(cut)
+                continue
+            out.append(
+                Datum(
+                    tokens=decode(d["tokens"]).astype(np.int64),
+                    weights=None if d.get("weights") is None else decode(d["weights"]),
+                    coefficients=None if d.get("coefficients") is None else decode(d["coefficients"]),
+                )
+            )
+        self.engine.check_tokens(out)
+        return out, truncated
+
+    def prompt(self, p: dict[str, Any]) -> list[int]:
+        if "tokens" in p:
+            return decode(p["tokens"]).astype(np.int64).tolist()
+        return self.engine.prompt_tokens(p["messages"], tools=p.get("tools"), thinking=p.get("thinking", "auto"))
+
+    def run(self, op_type: str, request: dict[str, Any], *, abort: Callable[[], bool] | None = None) -> Outcome:
+        """Runs one op. A RecipeDataError (a bad datum) and OpAborted leave the state unchanged."""
+        e = self.engine
+        if op_type == "forward_backward":
+            datums, truncated = self.datums(request["data"])
+            m = e.forward_backward(datums, from_wire(request["loss"]), abort=abort)
+            metrics = {k: m[k] for k in ("tokens", "trained_tokens", "token_accuracy")}
+            if truncated:
+                metrics["truncated"] = truncated
+            return Outcome(
+                {"loss": m["loss"], "loss_sum": m["loss_sum"], "weight_sum": m["weight_sum"], "metrics": metrics},
+                int(m["tokens"]),
+            )
+        if op_type == "forward":
+            datums, _ = self.datums(request["data"])
+            logprobs, m = e.forward(datums, weights=request.get("weights", "current"), abort=abort)
+            return Outcome(
+                {
+                    "logprobs": [encode(lp, "float32") for lp in logprobs],
+                    "loss": None if m is None else m["loss"],
+                    "loss_sum": None if m is None else m["loss_sum"],
+                    "weight_sum": None if m is None else m["weight_sum"],
+                    "metrics": None if m is None else {k: m[k] for k in ("tokens", "trained_tokens", "token_accuracy")},
+                },
+                sum(len(d.tokens) for d in datums),
+            )
+        if op_type == "optim_step":
+            norm = e.optim_step(
+                AdamW(
+                    lr=float(request["lr"]),
+                    beta1=float(request.get("beta1", 0.9)),
+                    beta2=float(request.get("beta2", 0.95)),
+                    eps=float(request.get("eps", 1e-8)),
+                    weight_decay=float(request.get("weight_decay", 0.0)),
+                    grad_clip_norm=float(request.get("grad_clip_norm", 1.0)),
+                )
+            )
+            return Outcome({"step": e.step, "grad_norm": norm, "skipped": norm is None}, 0)
+        if op_type == "sample":
+            prompts = [self.prompt(p) for p in request["prompts"]]
+            n = int(request.get("num_samples", 1))
+            groups = e.sample(
+                prompts,
+                num_samples=n,
+                max_tokens=int(request["max_tokens"]),
+                temperature=float(request.get("temperature", 1.0)),
+                top_p=float(request.get("top_p", 1.0)),
+                stop=request.get("stop"),
+                seed=request.get("seed"),
+                abort=abort,
+            )
+            results, tokens = [], 0
+            for prompt, samples in zip(prompts, groups):
+                tokens += n * len(prompt) + sum(len(s["tokens"]) for s in samples)
+                results.append(
+                    {
+                        "prompt_tokens": encode(prompt, "int32"),
+                        "samples": [
+                            {
+                                "tokens": encode(s["tokens"], "int32"),
+                                "logprobs": encode(s["logprobs"], "float32"),
+                                "text": s["text"],
+                                "finish_reason": s["finish_reason"],
+                            }
+                            for s in samples
+                        ],
+                    }
+                )
+            return Outcome({"results": results}, tokens)
+        if op_type == "render":
+            out = []
+            for i, d in enumerate(request["data"]):
+                datum, cut = e.render(
+                    d["messages"],
+                    tools=d.get("tools"),
+                    train_on=d.get("train_on", "last"),
+                    thinking=d.get("thinking", "auto"),
+                    record_id=f"data[{i}]",
+                )
+                out.append({"tokens": encode(datum.tokens, "int32"), "weights": encode(datum.weights, "float32"), "truncated": cut})
+            return Outcome({"data": out}, 0)
+        raise RecipeDataError(f"Op type {op_type!r} is not run by Session.run.")
+
+    def save(self, directory: Path) -> None:
+        self.engine.save_state(directory, last_applied_seq=self.applied_seq)
+
+    def bundle_manifest(self, kind: str) -> dict[str, Any]:
+        return {
+            **self.engine.manifest(),
+            "kind": kind,
+            "format": "peft_lora",
+            "recipe_kind": "sft",
+            "step": self.engine.step,
+        }
+
+
+# -- the worker's driver -------------------------------------------------------------------
+
+
+class _Fetcher:
+    """Takes op ``seq`` from grad-server in the background, so the next op's request (megabytes
+    for an RL batch) downloads and decodes while the current one runs."""
+
+    def __init__(self, take: Callable[[int, float], dict[str, Any]], stop: threading.Event) -> None:
+        self.take = take
+        self.stop = stop
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-op-fetch")
+        self.pending: tuple[int, Future[dict[str, Any]]] | None = None
+
+    def get(self, after_seq: int, wait_s: float) -> dict[str, Any]:
+        """Op ``after_seq + 1``, waiting up to ``wait_s``; nothing as soon as the worker is told
+        to stop (an op the long-poll takes meanwhile is requeued when the trainer parks)."""
+        if self.pending is None or self.pending[0] != after_seq:
+            self.prefetch(after_seq, wait_s)
+        assert self.pending is not None
+        future = self.pending[1]
+        while not self.stop.is_set():
+            try:
+                answer = future.result(timeout=0.25)
+            except FutureTimeout:
+                continue
+            self.pending = None
+            return answer
+        self.pending = None
+        return {}
+
+    def prefetch(self, after_seq: int, wait_s: float) -> None:
+        self.pending = (after_seq, self.pool.submit(self.take, after_seq, wait_s))
+
+    def close(self) -> None:
+        self.pending = None
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[str, Any]:
+    """Runs a claimed trainer job until it closes, parks or fails; returns the worker's outcome."""
+    import torch
+
+    from .backends import torch_common as tc
+    from .bundles import bundle_directory
+    from .gpu import is_out_of_memory, release_gpu_memory
+
+    spec = job["trainer"]
+    worker._phase(state, "loading_model")
+    resume = worker._load_resume(job, job_dir)
+    base = worker._load_base(job, job_dir)
+    adapter_dir = resume.checkpoint_dir if resume else (base.directory if base else None)
+    device = tc.pick_device()
+    tc.setup_torch(0)
+    try:
+        engine = LoraEngine.load(
+            str(spec["model"]),
+            dict(spec["adapter"]),
+            device=device,
+            seed=0,
+            adapter_dir=adapter_dir,
+            max_seq_len=int(spec["max_seq_len"]),
+        )
+        expected = spec.get("applied_seq")
+        session = Session(engine, applied_seq=int(expected or 0))
+        if resume:
+            meta = engine.load_state(resume.checkpoint_dir)
+            if expected is not None and int(meta.get("last_applied_seq", -1)) != int(expected):
+                raise RecipeConfigError(
+                    f"The saved state applied ops through seq {meta.get('last_applied_seq')}, but the trainer applied {expected}: "
+                    "it is not the state to resume."
+                )
+    except (RecipeConfigError, RecipeDataError) as exc:
+        return worker._complete(state, {"status": "failed", "error": f"The trainer could not load: {exc}"[:4000]})
+    ref = worker._ref(state)
+    worker._post(
+        state,
+        "ready",
+        {
+            "tokenizer_repo": engine.resolved.repo,
+            "tokenizer_revision": engine.resolved.revision,
+            "template_revision": engine.template_revision,
+            "stop_token_ids": engine.stop_ids()[:64],
+            "max_seq_len": engine.max_len,
+        },
+    )
+    worker._phase(state, "waiting")
+
+    results = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-op-result")
+    posted: list[Future[Any]] = []
+
+    def take(after_seq: int, wait_s: float) -> dict[str, Any]:
+        out = worker._post(state, "ops/next", {"after_seq": after_seq, "wait_s": wait_s}, attempts=5)
+        op = out.get("op")
+        if op and op.get("request") is None and op.get("request_url"):
+            path = job_dir / f"op-{op['seq']}.json"
+            worker.client.download(str(op["request_url"]), path)
+            op["request"] = json.loads(path.read_text())
+            path.unlink(missing_ok=True)
+        return out
+
+    def post(seq: int, body: dict[str, Any]) -> None:
+        worker._until_answered(f"op {seq}'s result", lambda: worker._post(state, f"ops/{seq}/result", body, attempts=3))
+
+    def settle() -> None:
+        for future in posted:
+            future.result()
+        posted.clear()
+
+    def save(reason: str, name: str | None = None) -> str:
+        """The state as a checkpoint (one per applied seq); returns its id."""
+        directory = job_dir / f"state-{session.applied_seq}-{reason}"
+        shutil.rmtree(directory, ignore_errors=True)
+        session.save(directory)
+        bundle = job_dir / f"state-{session.applied_seq}.grad.tar.gz"
+        info = bundle_directory(directory, bundle, manifest=session.bundle_manifest("checkpoint"))
+        shutil.rmtree(directory, ignore_errors=True)
+        upload_id = worker._upload(state, "checkpoint", bundle, info.sha256, info.size_bytes)
+        bundle.unlink(missing_ok=True)
+        out = worker._post(
+            state,
+            "states",
+            {"seq": session.applied_seq, "step": engine.step, "upload_id": upload_id, "reason": reason, **({"name": name} if name else {})},
+        )
+        return str(out["checkpoint_id"])
+
+    def export(seq: int) -> tuple[str, dict[str, Any]]:
+        directory = job_dir / f"export-{seq}"
+        shutil.rmtree(directory, ignore_errors=True)
+        engine.export_peft(directory)
+        manifest = {**session.bundle_manifest("final"), "provenance": {"source": "trainer", "trainer_id": state.job_id}}
+        bundle = job_dir / f"export-{seq}.grad.tar.gz"
+        info = bundle_directory(directory, bundle, manifest=manifest)
+        shutil.rmtree(directory, ignore_errors=True)
+        upload_id = worker._upload(state, "artifact", bundle, info.sha256, info.size_bytes)
+        bundle.unlink(missing_ok=True)
+        return upload_id, manifest
+
+    fetcher = _Fetcher(take, state.stop)
+    idle_since = time.monotonic()
+    taken = session.applied_seq
+    autosave_every = spec.get("autosave_every")
+    try:
+        while True:
+            draining = state.stop.is_set()
+            idle_left = float(spec["idle_timeout_s"]) - (time.monotonic() - idle_since)
+            if draining or idle_left <= 0:
+                settle()
+                checkpoint = save("park")
+                out = worker._post(state, "park", {"checkpoint_id": checkpoint, "draining": draining})
+                if out.get("parked"):
+                    state.final_status = "parked"
+                    return {"job_id": state.job_id, "status": "parked"}
+                idle_since = time.monotonic()  # ops arrived while it saved: keep serving
+                continue
+            answer = fetcher.get(taken, min(20.0, max(idle_left, 0.0)))
+            if answer.get("close"):
+                settle()
+                save("close")
+                return worker._complete(state, {"status": "completed", "tokens_processed": 0})
+            op = answer.get("op")
+            if not op:
+                continue
+            seq, op_type, request = int(op["seq"]), str(op["type"]), dict(op.get("request") or {})
+            taken = seq
+            fetcher.prefetch(taken, 20.0)
+            worker._phase(state, "training")
+            state.last_step_at = time.monotonic()
+            body: dict[str, Any] = {"status": "done", "step": engine.step}
+            try:
+                if op_type == "save_state":
+                    settle()
+                    session.applied_seq = seq
+                    body["checkpoint_id"] = save("save_state", request.get("name"))
+                elif op_type == "export":
+                    upload_id, manifest = export(seq)
+                    body.update(upload_id=upload_id, manifest=manifest)
+                else:
+                    outcome = session.run(op_type, request, abort=state.stop.is_set)
+                    body.update(result=outcome.result, tokens=outcome.tokens, step=engine.step)
+            except OpAborted:
+                # Draining: it changed nothing; it runs again from the parked state.
+                fetcher.close()
+                settle()
+                post(seq, {"status": "requeue", "step": engine.step})
+                taken = seq - 1
+                fetcher = _Fetcher(take, state.stop)
+                continue
+            except RecipeDataError as exc:
+                body = {"status": "failed", "step": engine.step, "error": {"code": "invalid_datum", "message": str(exc)[:2000]}}
+            except Exception as exc:
+                if op_type == "optim_step" or not (is_out_of_memory(exc) or isinstance(exc, (ValueError, TypeError, KeyError))):
+                    raise  # the state may be half-updated: the trainer fails (worker._run_claimed hands it back)
+                release_gpu_memory()
+                message = "Out of GPU memory; send a smaller batch." if is_out_of_memory(exc) else f"The op failed: {exc}"
+                body = {"status": "failed", "step": engine.step, "error": {"code": "op_failed", "message": message[:2000]}}
+            session.applied_seq = seq
+            posted.append(results.submit(post, seq, body))
+            worker._phase(state, "waiting")
+            idle_since = time.monotonic()
+            if autosave_every and op_type == "optim_step" and body.get("result", {}).get("skipped") is False:
+                if engine.step % int(autosave_every) == 0:
+                    settle()
+                    save("autosave")
+    finally:
+        fetcher.close()
+        results.shutdown(wait=True)
+        del ref
+        if device.type == "cuda":
+            torch.cuda.synchronize()

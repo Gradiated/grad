@@ -193,6 +193,16 @@ SFT and DPO also train the Qwen3.5 (0.8B, 2B, 4B, 9B), Qwen3.8-27B, Qwen3.6-35B-
 
 The `gradiated/linden-1` weights are not public. Self-hosted, train a decision model on `qwen/qwen3-0.6b` or `qwen/qwen3-1.7b` (`DecisionModelRecipe(model="qwen/qwen3-1.7b")`) or supply the weights through `GRAD_MODEL_PATHS` ([trainer README](server/trainer/README.md)).
 
+For your own training loop there are **trainers**: a LoRA on one GPU that you drive op by op (`forward_backward` with `cross_entropy`, `linear` or your own torch loss, `forward`, `optim_step`, `sample`, `save_state`, `export`). Every call returns a future and runs in order on the server; an idle trainer parks (its state saved, no GPU held, nothing billed) and resumes on the next call. Trainers and recipes share one engine, so a hand-written cross-entropy loop and `SFTRecipe` give the same losses. See [docs/TRAINER_API.md](docs/TRAINER_API.md).
+
+```python
+with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
+    fb = trainer.forward_backward(batch, loss=losses.CrossEntropy())
+    trainer.optim_step(optim.AdamW(lr=5e-4))
+    print(fb.result().loss)
+    artifact = trainer.export("my-lora").result()
+```
+
 What every run gives you:
 
 - **Datasets from anywhere.** Push records or a `.jsonl`/`.json`/`.parquet` file (trace exports from OpenAI, OTel, Langfuse, PostHog, Braintrust and LangSmith are detected automatically), or pull a Hugging Face dataset server-side with `client.datasets.from_hf(...)`. Datasets are versioned, and every run pins the version it trained on.
@@ -364,7 +374,8 @@ v0 ships the eight recipes above. Next, in rough order:
 
 - [ ] `GRPORecipe` for multi-turn agents, with environments served from your machine by `grad env serve`
 - [ ] Chained runs (`run.then(...)`, e.g. SFT then DPO) and an async Python client
-- [ ] Interactive `Trainer` API: `forward_backward()`, `optim_step()`, custom losses
+- [x] Interactive `Trainer` API: `forward_backward()`, `optim_step()`, `sample()`, custom losses ([docs/TRAINER_API.md](docs/TRAINER_API.md))
+- [ ] RL on trainers: `importance_sampling` and `ppo` losses, `trainer.snapshot()`, client-side environments and agent evals
 - [ ] Canary and shadow deploys with automatic rollback on a quality drop
 - [ ] Managed sandboxes for untrusted environments and Python scorers
 - [ ] Multimodal records and larger MoE base models

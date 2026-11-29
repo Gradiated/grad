@@ -1,0 +1,162 @@
+# Trainer API
+
+A **trainer** is a LoRA on one GPU worker that a client drives op by op: send batches, choose a loss, step the optimizer, sample from the current weights, save and export. It is the building block for custom training loops (and, later, `GRPORecipe`). Recipes and trainers share one engine (`server/trainer/grad_trainer/engine.py`), so `SFTRecipe` and a hand-written cross-entropy loop give the same per-step losses (`tests/test_engine.py`, the parity test).
+
+Nothing new is needed to run it: a trainer is a job of kind `trainer` on the one Postgres queue, served by the GPU workers that serve train jobs, and its checkpoints and artifacts are the same registries runs use. Self-hosted parity holds (Postgres and S3 only).
+
+Status: phase 1 (`cross_entropy` and `linear` losses, `forward`, `optim_step`, `sample`, `save_state`, `export`, `render`). Phase 2 adds the RL losses (`importance_sampling`, `ppo`), `snapshot()` and client-side environments; phase 3 adds `GRPORecipe` on the same primitives. See [Later](#later).
+
+## Quick look
+
+```python
+from grad import Grad, losses, optim
+
+client = Grad()
+with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
+    fb = trainer.forward_backward(batch, loss=losses.CrossEntropy())  # a Future, queued
+    trainer.optim_step(optim.AdamW(lr=5e-4))                          # queued right behind it
+    print(fb.result().loss)                                           # waits once
+    ckpt = trainer.save_state().result()
+    artifact = trainer.export("my-lora").result()
+```
+
+## Wire API
+
+Public routes need `runs:write` (writes) or `runs:read` (reads): a trainer is an interactive run, so Cloud roles and existing keys need no new scope. Every request and response is in `spec/openapi.yaml` (tag `Trainers`); the four SDKs have generated transports for all of it.
+
+### Trainers
+
+| Route | What it does |
+| --- | --- |
+| `POST /v1/trainers` | Create. Exactly one of `model` (a trainable causal-LM catalog id), `from_artifact` (a `peft_lora` artifact: its weights, a fresh optimizer) or `from_checkpoint` (a trainer's saved state: weights, AdamW state, pending gradients, step). Also `adapter` (`{kind: "lora", rank: 32, alpha: 32}`), `max_cost_usd` (required, a hard cap), `idle_timeout_s` (300; 30 to 900), `autosave_every` (save the state every N optimizer steps), `name`, `Idempotency-Key`. Answers `202` with the trainer, `queued`. |
+| `GET /v1/trainers`, `GET /v1/trainers/{id}` | List (newest first, `?q=`) and get. |
+| `POST /v1/trainers/{id}/close` | Idempotent. Runs the ops already submitted, saves the final state as a checkpoint and releases the GPU. `{"abort": true}` fails the ops not finished yet (`trainer_closed`) instead. |
+
+`Trainer`: `id` (`trn_…`), `name`, `model`, `adapter`, `status` (`queued | loading | ready | parked | closed | failed`), `step` (optimizer steps), `next_seq` (the seq the next op must carry), `pending_ops`, `usage {tokens, cost_usd}`, `max_cost_usd`, `reserved_cost_usd` (the pending ops' worst case), `price_per_million_tokens`, `idle_timeout_s`, `max_seq_len`, `tokenizer {repo, revision}`, `template_revision` and `stop_token_ids` (once a worker has loaded it), `queue_message` (while queued), `from_artifact`, `from_checkpoint`, `last_checkpoint` (the latest saved state), `error`, `created_at`, `closed_at`.
+
+### Ops
+
+Each op POST returns an **Op** at once (the client's future) and the ops of a trainer run strictly in `seq` order:
+
+| Route | Body (besides `seq`) | Result |
+| --- | --- | --- |
+| `forward_backward` | `data: Datum[]`, `loss` | `{loss, loss_sum, weight_sum, metrics: {tokens, trained_tokens, token_accuracy}}` |
+| `forward` | `data`, `weights: current \| base \| initial` | `{logprobs: Tensor[], loss, loss_sum, weight_sum, metrics}` (the loss fields when every datum has weights, else null) |
+| `optim_step` | `lr`, `beta1 0.9`, `beta2 0.95`, `eps 1e-8`, `weight_decay 0`, `grad_clip_norm 1.0` | `{step, grad_norm, skipped}` |
+| `sample` | `prompts` (`{tokens}` or `{messages, tools?, thinking?}`), `num_samples 1`, `max_tokens`, `temperature 1`, `top_p 1`, `stop?` (strings and token ids), `seed?` | `{results: [{prompt_tokens, samples: [{tokens, logprobs, text, finish_reason}]}]}` |
+| `save_state` | `name?` | `{checkpoint: {id, step}}` |
+| `export` | `name?` (default: the trainer's) | `{artifact}`: a `peft_lora` release |
+| `render` | `data: MessagesDatum[]` | `{data: [{tokens, weights, truncated}]}`: exactly what a messages datum trains |
+
+`Op`: `id` (`op_…`), `trainer_id`, `seq`, `type`, `status` (`queued | running | done | failed`), `result` (once done), `result_url` (a result over 256 KiB: a presigned GET of its JSON, valid 15 min; results are kept 24 h), `error {code, message}`, `usage {tokens, cost_usd}`, `created_at`, `started_at`, `finished_at`.
+
+- `GET /v1/trainers/{id}/ops/{op_id}?wait=<≤30>` long-polls one op.
+- `GET /v1/trainers/{id}/ops?after_seq=N&wait=30` returns the finished ops after `N` in order, waiting for the first: one long-poll resolves every outstanding future. Without `after_seq` it lists all ops, newest first.
+
+**Seq.** Every op POST carries a client-assigned `seq`: the trainer's `next_seq`, then one more per op. A resend of the same seq with the same body returns the op it created (`200`, so retries are safe); any other seq is `409 seq_conflict` (its detail names the expected seq). That one field gives idempotency, submission order with concurrent senders, and safety for a custom loss's `forward` → `forward_backward` pair: an op from another sender in between makes the second POST fail instead of computing gradients on other weights. The SDKs assign seqs and send one POST at a time per trainer (POSTs return at once, so pipelining still works).
+
+### Data
+
+```
+Datum = {tokens: Tensor(int32)[T], weights?: Tensor(float32)[T], coefficients?: Tensor(float32)[T]}
+      | {messages, tools?, train_on: "last" | "all_assistant" = "last", thinking: "auto" | "on" | "off" = "auto"}
+Tensor = {dtype: "int32" | "float32", b64: <little-endian bytes, base64>}
+```
+
+- Every per-token array has length T and index `i` means token `i`: `weights[i]` weights predicting `tokens[i]` from `tokens[:i]`, and `logprobs[i]` is that log-probability. Nothing predicts token 0, so `weights[0]` and `coefficients[0]` must be 0 and `logprobs[0]` is 0.
+- A messages datum is rendered on the worker with the base's pinned chat template (`templates.py`, with render parity tests) into tokens and weight 1 on the trained assistant tokens. `render` returns exactly those tokens and weights.
+- Per-token arrays are binary on the wire (4 bytes an element, base64): an RL batch of 32×8K tokens with weights is about 2.7 MB of JSON, where JSON numbers would be about 13 MB. grad-server checks lengths and dtypes from the base64 length and decodes nothing; the worker checks token ids against the vocabulary before any compute.
+- `sample` results train exactly with `prompt_tokens + tokens`: never re-render the messages (the SDK's `Datum.from_sample(result, sample)` builds it).
+
+### Losses
+
+A loss is a weighted sum over tokens, additive over datums: `loss = scale · Σ w·term`.
+
+- `{type: "cross_entropy", scale?}`: `scale · Σ weights · (−logprob)`. `scale` defaults to `1/Σweights` of the call, the mean over trained tokens with 0/1 weights (SFTRecipe's `per_token`). To split one batch across several calls, pass `scale = 1/Σweights` of the whole batch to each.
+- `{type: "linear", scale?}`: `scale · Σ coefficients · logprob` (scale 1 by default). It reads token datums' `coefficients`.
+
+Every result reports `loss_sum` (`Σ w·term`), `weight_sum` (`Σ w`) and `loss`. Internally `cross_entropy` is `linear` with `coefficients = −weights`.
+
+**Custom losses** (Python, `grad-sdk[torch]`): a `losses.CustomLoss` subclass computes its loss in torch from the per-token log-probs. The SDK calls `forward`, runs `compute()` locally with autograd on the log-probs, and sends `forward_backward(loss=linear)` with the gradient as `coefficients`. No user code runs on GPU workers. The gradient is exact for any loss of the datum tokens' log-probs; it is not for losses of entropy, top-k or other vocabulary-wide outputs (a `linear` variant over other outputs can come later without a new method). A custom step costs a `forward` plus a `forward_backward` (about 1.25–1.33× the FLOPs of one `forward_backward` with gradient checkpointing; both are billed, see [Billing](#billing)) and a client round trip while the GPU waits.
+
+### Weights for `forward`
+
+`current` (the trained adapter), `base` (the LoRA disabled in place) or `initial` (the adapter the trainer started from: a `from_artifact`'s, swapped in place under `no_grad`; a fresh LoRA's is the base). Reference log-probs need no second model on the GPU; for an SFT→RL stage, `initial` is the SFT adapter, which is the right reference, where `base` would be the raw base model.
+
+## Lifecycle
+
+```
+queued ──claim──▶ loading ──ready──▶ ready ──idle──▶ parked ──op──▶ queued …
+                                       │ close / cap: token ops refused
+                                       ▼
+                                     closed           failed (worker lost, load error)
+```
+
+- **Placement.** A GPU worker whose kinds include `trainer` (Helm: GPU pools with `kinds: [train, trainer]`; a key that may claim train jobs may claim trainers) claims the job like a run, fits it to its GPU by the catalog's `min_gpu_memory_gb`, loads the base (models cache) and the adapter, reports `ready` and long-polls `POST /v1/trainer-jobs/{id}/ops/next`. Ops wake it through `LISTEN grad_trainers` (one connection per API replica, triggers on op inserts and status changes, a 1 s safety re-check). A trainer waiting to resume claims ahead of new runs.
+- **Parking.** After `idle_timeout_s` with no op, the worker saves the state (adapter, AdamW state, the pending gradients and how many calls they sum, RNG, step and the last op applied) as a checkpoint and asks to park. The server parks it under the trainer row's lock only if no op is pending; otherwise the worker keeps the GPU and runs them. A parked trainer holds no GPU and is never billed; the next op makes it claimable and the next claim resumes the parked state, checking it applied exactly the trainer's last op.
+- **Drain (SIGTERM, a spot notice) loses nothing.** The running op stops between micro-batches or decode steps (gradient accumulation is atomic per op, so it changed nothing), goes back to the queue, and the trainer parks from the last op boundary (`draining`: released even with ops queued, which wait for the next worker). Past the grace (`GRAD_RECLAIM_GRACE_SECONDS`) the attempt is handed back, which fails the trainer like a worker loss.
+- **Worker loss fails loudly.** A lease expiry (kill -9, OOM-kill, host loss) or a hand-back fails the trainer and marks the running and queued ops `trainer_lost`, with `checkpoint_id`, `step` and `last_applied_seq` of the last saved state in the error. It never requeues as another attempt: replaying ops or dropping optimizer steps would train something else. Resume with `from_checkpoint`; `autosave_every` bounds what a loss costs.
+- **Ending.** `close` ends it (its final state stays as a checkpoint). A parked trainer closes 7 days after its last op (maintenance). The cap does not end it (see [Budget](#budget)).
+
+Every state change of a trainer (an op's enqueue and budget reservation, a result, parking, close) takes the trainer row's `FOR UPDATE` lock, so concurrent submitters, a park and a close never race.
+
+## Budget
+
+`max_cost_usd` is a hard cap. At enqueue, under the row lock, an op that processes tokens reserves its worst case (`spent + reserved + worst ≤ max_cost_usd`, else `409 budget_exceeded` before anything runs); when it finishes the reservation settles to its real tokens. Worst cases: a token datum's T; a chat's UTF-8 bytes plus 64 a message plus 1 KiB (a token is at least one byte of rendered text, so this errs high); `sample` counts `num_samples × (prompt + max_tokens)` a prompt. At the cap, token ops are refused but `optim_step`, `save_state`, `export`, `render` and `close` still work, so nothing trained is lost. On Gradiated Cloud, create checks the balance for `max_cost_usd`, token ops are refused (`403 billing_denied`) while the workspace is out of balance, and a running trainer parks when its heartbeat says so.
+
+## Billing
+
+One usage row per op that processed tokens, in the existing ledger and Cloud usage export: `kind: trainer`, `ref_id` the trainer, idempotency key `trainer-usage:<trainer>:<attempt>:<tokens through>`, SKU `train:<model>` at the trainer's pinned price and price version, and the event tag `kind: trainer` (only on these rows). `forward_backward` and `forward` bill every datum token; `sample` bills `num_samples × prompt` plus the generated tokens. `GET /v1/usage` shows them as `trainer`.
+
+Open for Josh: sampled tokens and `forward` tokens bill at the train rate for now. HF decode at small batch costs far more GPU-seconds per token than training (the design review estimated about 200× at batch 1; see the measurements in the p6 report), and a forward costs about a third of a train step's FLOPs.
+
+## Limits and errors
+
+- A trainer op's body is at most 16 MiB (`413 payload_too_large`: split the batch, passing the whole batch's loss `scale` to each call). Trainer op bodies and worker results wait on their own large-body gate (4 per replica), not the 2-slot one dataset pushes use.
+- A datum (and a sample's prompt plus `max_tokens`) is at most `max_seq_len` tokens: `min(the base's context, 8192)` (`422 datum_too_long`). At most 4096 datums an op, 1024 prompts a sample, 64 samples a prompt.
+- Requests and results over 256 KiB are objects in storage (`ws/<ws>/trainers/<id>/ops/…`), never rows: the row keeps the key, and the worker or client fetches them through presigned URLs. A request object is deleted when its op finishes, a result object 24 h later; the orphaned-blob sweep and the workspace purge catch the rest.
+
+| Code | Status | When |
+| --- | --- | --- |
+| `seq_conflict` | 409 | The op's seq isn't the trainer's next (or a resend's body differs). |
+| `budget_exceeded` | 409 | The op could pass `max_cost_usd`. |
+| `trainer_closed` | 409 | The trainer is closed or closing (an op error too: aborted by `close`). |
+| `trainer_failed` | 409 | The trainer failed; see its `error`. |
+| `datum_too_long` | 422 | A datum or prompt is over `max_seq_len`. |
+| `invalid_datum` | 422 / op error | A datum lacks what its loss reads, a token id is outside the vocabulary, an index-0 weight isn't 0. |
+| `unknown_model`, `artifact_not_trainable`, `checkpoint_not_resumable` | 422 | Create: not a trainable causal LM, not a `peft_lora` artifact, not a trainer's checkpoint. |
+| `trainer_lost` | op error | The worker was lost; resume from the checkpoint in the error. |
+| `op_failed` | op error | The op failed without changing the state (out of GPU memory: send a smaller batch). |
+| `result_expired` | op error | A large result was deleted 24 h after its op. |
+
+## Worker protocol
+
+Under `trainer:worker` (`/v1/trainer-jobs/*`, internal): `claim` (kind `trainer`: `trainer` spec, `resume` (the state to resume), `base` (the starting artifact)), `ready` (tokenizer, template, stop ids), `ops/next {after_seq, wait_s}` (takes op `after_seq + 1`; the worker prefetches the next while one runs and posts results from a background thread, in order), `ops/{seq}/result` (stored once per seq; `requeue` puts a drained op back), `states` (registers a saved state, one per `(trainer, seq)`), `park {checkpoint_id, draining}`, `uploads` (checkpoint and artifact bundles) and `complete` (`completed` after close, `failed`, or `abandoned`, which fails the trainer like a lease loss).
+
+`grad_trainer/session.py` is the loop: `Session.run(op_type, request)` turns one wire op into engine calls with no HTTP (phase 3's in-process `GRPORecipe` driver reuses it), and `serve()` is the worker's driver around it.
+
+## Departures from the planned SDK shape and the design
+
+The planned SDK pages (`custom-loops.mdx`, `advanced-objectives.mdx` on the website) and the design (`trainer-api-design.md`, with its adopted review) differ from what ships here:
+
+- **`seq` on every op** (design review): not in the planned pages. The SDKs assign it.
+- **`weights`, not `loss_mask`**, and `Datum`, not `Record` with `token_ids`: honest for float weights and Tinker's name. `Record(messages=...)` still works as a datum in the Python SDK.
+- **Losses are weighted sums with `scale`** (design review): the planned pages left normalization open.
+- **`linear` reads `Datum.coefficients`**, not coefficients on the loss object (design review): one place validates per-token arrays.
+- **`forward(weights=current|base|initial)`**, not `trainer.evaluate(...)` and not `adapter: true|false`: the planned `evaluate` name is phase-2 sugar over `forward`, and `initial` is the right reference after a stage transition.
+- **`sample` on the trainer** in op order, not `trainer.snapshot().sample()`: `snapshot()` (frozen weights for off-policy sampling) is phase 2.
+- **Parking after 300 s idle**, not "closes after 30 minutes of inactivity": a parked trainer costs nothing and resumes on the next op; it closes 7 days after its last op.
+- **`grad_norm` is on the `optim_step` result**, not `fb.result().metrics["grad_norm"]` (it doesn't exist until the step).
+- **Status names** are `queued | loading | ready | parked | closed | failed`, not `completed | failed | interrupted`.
+- **`adapter`, not `lora`**, on create: the recipes' word and shape (`{kind, rank, alpha}`); no `target_modules` (recipes have none either).
+- **`render` is a trainer op** (`POST /v1/trainers/{id}/render`), not the dataset render endpoint: that one estimates tokens in TypeScript; only the worker has the tokenizer.
+- **Not in phase 1:** environments, `snapshot()`, `TensorRef`, `MediaRef`, `heads`, `param_groups`, `WeightAnchor`, `artifacts.merge`, `lr="auto"`, `fit_batch`, the RL losses and the `sampling_logprobs`/`advantages` datum fields (they come with phase 2's losses, without a change to datums).
+- **AdamW defaults are the recipes'** (`eps 1e-8`, clip 1.0, betas 0.9/0.95), not Tinker's (`eps 1e-12`, no clip), so a hand loop and SFTRecipe agree.
+- **`autosave_every` runs synchronously** between ops (it pauses the op loop for the snapshot write and upload), not on the recipes' background snapshot writer: simpler, and a hard loss is rare.
+- **Recipe kind of an export is `sft`** (it is a LoRA that continues like an SFT adapter, as uploads and imports record), with `provenance: {source: "trainer", trainer_id}`.
+- **CustomLoss is Python only** (it needs torch): TypeScript, Go and Rust have the same `Trainer` otherwise.
+
+## Later
+
+- **Phase 2:** `importance_sampling` and `ppo` losses (with `kl_sample_train` and `sample_train_max_diff` diagnostics; `temperature` on `forward`/`forward_backward`, top_p = 1 for them), the `sampling_logprobs` and `advantages` datum fields, `trainer.snapshot()`, client-side `Environment` rollouts and agent evals.
+- **Phase 3:** `GRPORecipe` as a managed loop over `Session` in the worker, `grad env serve`, a fast colocated sampler, multiplexing if idle measurements justify it.

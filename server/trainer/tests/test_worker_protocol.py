@@ -139,7 +139,7 @@ class WorkerProtocolTests(unittest.TestCase):
             claim,
             {
                 "lease_seconds": 180,
-                "kinds": ["train", "import"],
+                "kinds": ["train", "import", "trainer"],
                 "recipes": ["sft"],
                 "device": "cpu",
             },
@@ -1037,7 +1037,7 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(worker.kinds, ["import"])
         self.assertIsNone(worker.claim())
         self.assertEqual(json.loads(srv.calls("claim")[0].body)["kinds"], ["import"])
-        self.assertEqual(worker_from_env({"GRAD_SERVER_URL": srv.base_url}).kinds, ["train", "import"])
+        self.assertEqual(worker_from_env({"GRAD_SERVER_URL": srv.base_url}).kinds, ["train", "import", "trainer"])
         with self.assertRaisesRegex(ValueError, "subset of train, import.*grad-server worker --kinds eval"):
             worker_from_env({"GRAD_WORKER_KINDS": "train,eval"})
 
