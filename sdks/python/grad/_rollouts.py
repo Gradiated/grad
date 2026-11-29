@@ -492,9 +492,20 @@ def run_rollouts(
     timeout_s: float,
     seed: int | None,
     metadata: Mapping[str, str],
+    work_by_policy: Sequence[Sequence[tuple[int, Task, int]]] | None = None,
 ) -> Generator[tuple[int, Trajectory], None, None]:
     """Run ``(task_index, task, sample_index)`` rollouts for every policy (``policies[k]``) with
-    one ``max_concurrency`` across them, yielding ``(k, trajectory)`` as each finishes."""
+    one ``max_concurrency`` across them, yielding ``(k, trajectory)`` as each finishes.
+
+    Pass ``work_by_policy`` (one sequence per policy) when policies have different missing cells
+    (e.g. resuming an agent eval); cells are interleaved across policies by ``(task_index, sample_index)``.
+    """
+    if isinstance(max_turns, bool) or max_turns < 1:
+        raise ValueError("max_turns must be at least 1.")
+    if isinstance(max_concurrency, bool) or max_concurrency < 1:
+        raise ValueError("max_concurrency must be at least 1.")
+    if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or not timeout_s > 0:
+        raise ValueError("timeout_s must be positive.")
     with contextlib.ExitStack() as stack:
         scoped = [stack.enter_context(_policy_scope(p)) for p in policies]
         runners = [
@@ -504,18 +515,25 @@ def run_rollouts(
         events: queue.Queue[tuple[str, _Rollout, Any]] = queue.Queue()
         for runner in runners:
             runner.events = events
-        todo = [(k, t, task, s) for k in range(len(runners)) for (t, task, s) in work]
+        if work_by_policy is not None:
+            if len(work_by_policy) != len(runners):
+                raise ValueError("work_by_policy must have one entry per policy.")
+            todo = sorted(
+                ((k, t, task, s) for k, items in enumerate(work_by_policy) for (t, task, s) in items),
+                key=lambda item: (item[1], item[3], item[0]),
+            )
+        else:
+            todo = [(k, t, task, s) for k in range(len(runners)) for (t, task, s) in work]
         todo.reverse()
+        sample_stride = max((item[3] for item in todo), default=0) + 1
         owner: dict[int, int] = {}
         live: list[_Rollout] = []  # threads still running (their slot is taken)
         fatal: BaseException | None = None
-        n = 0
         total, yielded = len(todo), 0
         try:
             while yielded < total:
                 while todo and len(live) < max_concurrency and fatal is None:
                     k, t, task, s = todo.pop()
-                    n += 1
                     traj = Trajectory(
                         task_id=task.id,
                         task_index=t,
@@ -526,7 +544,8 @@ def run_rollouts(
                         tools=runners[k].tools,
                         sampling={"temperature": temperature, "top_p": top_p, "max_tokens": max_tokens},
                     )
-                    r = _Rollout(t, s, task, None if seed is None else seed + n, traj)
+                    cell_seed = None if seed is None else seed + t * sample_stride + s + 1
+                    r = _Rollout(t, s, task, cell_seed, traj)
                     owner[id(r)] = k
                     r.thread = threading.Thread(target=runners[k].run, args=(r,), name=f"grad-rollout-{traj.rollout_id}", daemon=True)
                     live.append(r)

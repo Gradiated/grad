@@ -18,6 +18,8 @@ runs only the cells it has no output for, so a crashed or cancelled job resumes.
 from __future__ import annotations
 
 import builtins
+import contextlib
+import math
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -25,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import _helpers as h
 from ._errors import GradError
+from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX
 from ._rollouts import run_rollouts, tasks_of
 from .policies import check_policies, label_of
 from .records import Task, Trajectory
@@ -61,12 +64,17 @@ class Gate:
     max_error_rate: float = 0.05
 
     def __post_init__(self) -> None:
-        if not 0.0 <= self.max_drop <= 1.0:
-            raise ValueError(f"Gate max_drop must be in [0, 1], got {self.max_drop}.")
+        if isinstance(self.max_drop, bool) or not isinstance(self.max_drop, (int, float)) or not math.isfinite(self.max_drop) or not 0.0 <= self.max_drop <= 1.0:
+            raise ValueError(f"Gate max_drop must be in [0, 1], got {self.max_drop!r}.")
         if self.rule not in ("significant", "delta"):
             raise ValueError(f"Gate rule is 'significant' or 'delta', got {self.rule!r}.")
-        if not 0.0 <= self.max_error_rate <= 1.0:
-            raise ValueError(f"Gate max_error_rate must be in [0, 1], got {self.max_error_rate}.")
+        if (
+            isinstance(self.max_error_rate, bool)
+            or not isinstance(self.max_error_rate, (int, float))
+            or not math.isfinite(self.max_error_rate)
+            or not 0.0 <= self.max_error_rate <= 1.0
+        ):
+            raise ValueError(f"Gate max_error_rate must be in [0, 1], got {self.max_error_rate!r}.")
 
     def to_wire(self) -> dict[str, Any]:
         """The eval's ``gate`` field (``max_error_rate`` is checked here, not on the server)."""
@@ -120,6 +128,14 @@ class GateResult:
         )
 
 
+def _check_unique_labels(labels: Sequence[str]) -> list[str]:
+    out = list(labels)
+    dupes = sorted({x for x in out if out.count(x) > 1})
+    if dupes:
+        raise ValueError(f"Policy labels must be unique in an eval; duplicated: {', '.join(dupes)} (pass label= to tell them apart).")
+    return out
+
+
 def _policies(models: Any) -> tuple[list[Any], list[Any]]:
     """The policies, and the snapshots taken here of trainers (a fixed step for the whole eval; released after it)."""
     from .trainers import Trainer
@@ -139,10 +155,7 @@ def _policies(models: Any) -> tuple[list[Any], list[Any]]:
             owned.append(m)
         out.append(m)
     check_policies(out)
-    labels = [label_of(p) for p in out]
-    dupes = sorted({x for x in labels if labels.count(x) > 1})
-    if dupes:
-        raise ValueError(f"Policy labels must be unique in an eval; duplicated: {', '.join(dupes)} (pass label= to tell them apart).")
+    _check_unique_labels([label_of(p) for p in out])
     return out, owned
 
 
@@ -154,7 +167,16 @@ def _labels(policies: Sequence[Any]) -> list[str]:
         if isinstance(p, Snapshot):
             p.step  # noqa: B018 - waits until the snapshot is applied, so its label has its step
         out.append(label_of(p))
-    return out
+    return _check_unique_labels(out)
+
+
+def _check_run_params(max_turns: int | None, max_concurrency: int, timeout_s: float) -> None:
+    if max_turns is not None and (isinstance(max_turns, bool) or max_turns < 1):
+        raise ValueError(f"max_turns must be at least 1, got {max_turns!r}.")
+    if isinstance(max_concurrency, bool) or max_concurrency < 1:
+        raise ValueError(f"max_concurrency must be at least 1, got {max_concurrency!r}.")
+    if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or not timeout_s > 0:
+        raise ValueError(f"timeout_s must be positive, got {timeout_s!r}.")
 
 
 def _eval_tasks(client: Grad, dataset: str, version: int | None, limit: int | None) -> list[tuple[Task, dict[str, Any]]]:
@@ -217,7 +239,11 @@ def create_env_eval(
 
     policies, owned = _policies(models)
     try:
+        _check_run_params(max_turns, max_concurrency, timeout_s)
+        if baseline is not None and baseline_eval is not None:
+            raise ValueError("Pass either baseline= or baseline_eval=, not both.")
         rubric = _rubric(env)
+        turns = int(env.max_turns if max_turns is None else max_turns)
         if dataset is None:
             if tasks is None and env.tasks is None:
                 raise ValueError("Pass dataset= (a dataset name) or tasks=[Task, ...], or give the environment tasks=.")
@@ -235,7 +261,7 @@ def create_env_eval(
             "models": labels,
             "dataset": dataset,
             "rubric": rubric.to_wire_items(),
-            "env": {"name": type(env).__name__, "max_turns": int(max_turns or env.max_turns), "fingerprint": env.fingerprint()},
+            "env": {"name": type(env).__name__, "max_turns": turns, "fingerprint": env.fingerprint()},
         }
         if name is not None:
             body["name"] = h.check_slug(name, "eval name")
@@ -254,7 +280,7 @@ def create_env_eval(
             body["gate"] = gate.to_wire()
         ev = Eval.from_api(client.wire.create_eval(body, idempotency_key=idempotency_key), client)
         ev._gate = gate
-        ev._env_run = _EnvEvalRun(client, env, policies, owned, gate, max_turns=int(max_turns or env.max_turns), max_concurrency=max_concurrency, timeout_s=timeout_s, seed=seed)
+        ev._env_run = _EnvEvalRun(client, env, policies, owned, gate, max_turns=turns, max_concurrency=max_concurrency, timeout_s=timeout_s, seed=seed)
         return ev
     except BaseException:
         for snap in owned:
@@ -277,12 +303,13 @@ def resume_env_eval(
     """Attach an environment and policies to an existing agent eval so ``.wait()`` runs any missing cells."""
     policies, owned = _policies(models)
     try:
+        _check_run_params(max_turns, max_concurrency, timeout_s)
         ev = client.evals.get(eval_id)
         if ev.raw.get("mode") not in (None, "env"):
             raise ValueError(f"Eval {eval_id} is mode {ev.raw.get('mode')!r}, not an agent eval ('env').")
         raw_env = ev.raw.get("env")
         env_info: Mapping[str, Any] = raw_env if isinstance(raw_env, Mapping) else {}
-        turns = int(max_turns or env_info.get("max_turns") or env.max_turns)
+        turns = int(max_turns if max_turns is not None else (env_info.get("max_turns") or env.max_turns))
         ev._gate = gate
         ev._env_run = _EnvEvalRun(client, env, policies, owned, gate, max_turns=turns, max_concurrency=max_concurrency, timeout_s=timeout_s, seed=seed)
         return ev
@@ -327,13 +354,17 @@ class _EnvEvalRun:
         self.seed = seed
 
     def done_cells(self, eval_id: str) -> set[tuple[str, int, int]]:
+        from ._models import CursorTrail
+
         cells: set[tuple[str, int, int]] = set()
+        trail = CursorTrail(f"evals.outputs({eval_id})")
         cursor: str | None = None
         while True:
-            page = self.client.wire.list_eval_outputs(eval_id, fields="key", limit=1000, cursor=cursor)
-            for o in page.get("data") or []:
+            page = self.client.wire.list_eval_outputs(eval_id, fields="key", limit=LIST_EVAL_OUTPUTS_LIMIT_MAX, cursor=cursor)
+            items = page.get("data") or []
+            for o in items:
                 cells.add((str(o["model"]), int(o["task_index"]), int(o["sample_index"])))
-            cursor = page.get("next_cursor")
+            cursor = trail.follow(page.get("next_cursor"), items)
             if not cursor:
                 return cells
 
@@ -360,13 +391,12 @@ class _EnvEvalRun:
         ran = 0
         buffer: list[dict[str, Any]] = []
         last = time.monotonic()
-        for k, (policy, work) in enumerate(zip(policies, work_by_policy)):
-            if not work:
-                continue
-            for _, traj in run_rollouts(
+        if total > 0:
+            rollouts = run_rollouts(
                 self.env,
-                [policy],
-                work,
+                policies,
+                (),
+                work_by_policy=work_by_policy,
                 max_turns=self.max_turns,
                 max_tokens=int(ev.max_tokens or 1024),
                 temperature=float(ev.temperature if ev.temperature is not None else 0.7),
@@ -375,15 +405,17 @@ class _EnvEvalRun:
                 timeout_s=self.timeout_s,
                 seed=self.seed,
                 metadata={"eval_id": ev.id, **({"workspace_id": ev.workspace_id} if ev.workspace_id else {})},
-            ):
-                task, record = tasks[traj.task_index or 0]
-                buffer.append(_output(labels[k], task, record, traj))
-                ran += 1
-                if on_progress is not None:
-                    on_progress(ran, total)
-                if len(buffer) >= OUTPUTS_PER_REQUEST or time.monotonic() - last > FLUSH_S:
-                    self.post(ev.id, buffer)
-                    buffer, last = [], time.monotonic()
+            )
+            with contextlib.closing(rollouts):
+                for k, traj in rollouts:
+                    task, record = tasks[traj.task_index or 0]
+                    buffer.append(_output(labels[k], task, record, traj))
+                    ran += 1
+                    if on_progress is not None:
+                        on_progress(ran, total)
+                    if len(buffer) >= OUTPUTS_PER_REQUEST or time.monotonic() - last > FLUSH_S:
+                        self.post(ev.id, buffer)
+                        buffer, last = [], time.monotonic()
         self.post(ev.id, buffer)
         self.client.wire.complete_eval(ev.id, {})
         return ran

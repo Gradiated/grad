@@ -4592,3 +4592,99 @@ fn eval_single_turn_gate_exits_8_on_regression_and_writes_step_summary() {
         json!({"max_drop": 0.02, "rule": "significant"})
     );
 }
+
+#[test]
+fn eval_plan_rejects_env_and_baseline_eval_name_paginates() {
+    let sb = Sandbox::new("eval-plan-env");
+    let base_eval = json!({
+        "id": "ev_base_p2",
+        "name": "nightly",
+        "mode": "eval",
+        "status": "completed",
+        "models": ["qwen/qwen3-8b"],
+        "samples": 1,
+        "pass_threshold": 0.5,
+        "total_cost_usd": 0.0,
+        "summary": [],
+        "progress": {"generated": 50, "total_outputs": 50, "pending_local_scores": 0},
+        "created_at": "2026-11-29T00:00:00Z"
+    });
+    let other_eval = json!({
+        "id": "ev_other",
+        "name": "nightly-extra",
+        "mode": "eval",
+        "status": "completed",
+        "models": ["qwen/qwen3-8b"],
+        "samples": 1,
+        "pass_threshold": 0.5,
+        "total_cost_usd": 0.0,
+        "summary": [],
+        "progress": {"generated": 50, "total_outputs": 50, "pending_local_scores": 0},
+        "created_at": "2026-11-29T00:00:00Z"
+    });
+    let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/evals") if r.query().contains("cursor=p2") => {
+            Reply::json(200, json!({"data": [base_eval], "next_cursor": null}))
+        }
+        ("GET", "/v1/evals") => Reply::json(
+            200,
+            json!({"data": [other_eval], "next_cursor": "p2"}),
+        ),
+        ("GET", "/v1/evals/ev_base_p2") => Reply::json(200, base_eval.clone()),
+        ("POST", "/v1/evals/plan") => Reply::json(
+            200,
+            json!({
+                "dataset_version": 1,
+                "estimated_tasks": 50,
+                "estimated_model_calls": 50,
+                "estimated_judge_calls": 0,
+                "estimated_cost_usd": 0.1,
+                "pass_threshold": 0.5,
+                "judge_models": [],
+                "warnings": []
+            }),
+        ),
+        _ => Reply::problem(404, "not_found", r.path()),
+    });
+
+    // `grad eval plan --env ...` must refuse --env before making any API call.
+    let bad = run(
+        sb.grad(Some(&srv.url)),
+        &[
+            "eval",
+            "plan",
+            "--env",
+            "agent/env.py:env",
+            "--models",
+            "m1",
+            "--dataset",
+            "calc",
+            "--json",
+        ],
+    );
+    assert_eq!(bad.code, 2, "stdout={} stderr={}", bad.stdout, bad.stderr);
+    assert_eq!(bad.err_json()["error"]["code"], "usage_error");
+    assert!(srv.requests().is_empty(), "plan --env should fail locally");
+
+    // `name:nightly` resolves across pagination pages.
+    let ok = run(
+        sb.grad(Some(&srv.url)),
+        &[
+            "eval",
+            "plan",
+            "--models",
+            "m1",
+            "--dataset",
+            "calc",
+            "--baseline-eval",
+            "name:nightly",
+            "--json",
+        ],
+    );
+    assert_eq!(ok.code, 0, "stdout={} stderr={}", ok.stdout, ok.stderr);
+    let body = srv.last("POST", "/v1/evals/plan").unwrap().json();
+    assert_eq!(
+        body["baseline_eval"],
+        json!({"id": "ev_base_p2", "model": "qwen/qwen3-8b"})
+    );
+}

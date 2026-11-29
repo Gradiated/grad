@@ -213,7 +213,17 @@ class Gates(unittest.TestCase):
     def test_gate_validation_and_exit_codes(self) -> None:
         self.assertEqual(Gate().to_wire(), {"max_drop": 0.0, "rule": "significant"})
         self.assertEqual(Gate(max_drop=0.05, rule="delta", max_error_rate=0.1).to_wire(), {"max_drop": 0.05, "rule": "delta"})
-        for bad in ({"max_drop": -0.1}, {"max_drop": 1.1}, {"rule": "other"}, {"max_error_rate": -0.01}, {"max_error_rate": 2.0}):
+        for bad in (
+            {"max_drop": -0.1},
+            {"max_drop": 1.1},
+            {"max_drop": True},
+            {"max_drop": float("nan")},
+            {"rule": "other"},
+            {"max_error_rate": -0.01},
+            {"max_error_rate": 2.0},
+            {"max_error_rate": False},
+            {"max_error_rate": float("inf")},
+        ):
             with self.assertRaises(ValueError):
                 Gate(**bad)  # type: ignore[arg-type]
 
@@ -411,6 +421,95 @@ class EnvEvalClient(unittest.TestCase):
         self.assertEqual(err_out["scores"], {})
         self.assertIn("timeout", err_out["error"] or "")
 
+    def test_multi_model_eval_runs_policies_concurrently(self) -> None:
+        records = [{"id": "t0", "prompt": "1+1", "expected_output": "2"}]
+        server = FakeEnvEvalServer(datasets={"calc": records})
+        client, _ = wire_env_eval_client(server)
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        class BarrierPolicy:
+            def __init__(self, label: str) -> None:
+                self.label = label
+
+            def turn(self, req: TurnRequest) -> TurnResult:
+                barrier.wait()
+                return TurnResult(message={"role": "assistant", "content": "2"}, text="2")
+
+        env: Environment[None] = Environment(rubric=Rubric([Scorer("ok", fn=lambda _t: 1.0)]))
+        ev = client.evals.create(
+            env=env,
+            dataset="calc",
+            models=[BarrierPolicy("a"), BarrierPolicy("b")],
+            samples=1,
+            max_concurrency=2,
+        )
+        ev.wait()
+        self.assertEqual(len(server.outputs[ev.id]), 2)
+
+    def test_done_cells_uses_api_max_limit_and_detects_cursor_loops(self) -> None:
+        records = [{"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output} for t in TASKS[:1]]
+        seen_limits: list[int] = []
+        loop_mode = [False]
+
+        class CheckingServer(FakeEnvEvalServer):
+            def handle(self, req: Sent) -> Any:
+                if req.method == "GET" and req.path.endswith("/outputs"):
+                    lim = int(req.query.get("limit", ["0"])[0])
+                    seen_limits.append(lim)
+                    if lim > 200:
+                        return problem(422, "validation_error", "limit must be <= 200")
+                    if loop_mode[0]:
+                        return json_reply({"data": [{"model": "m1", "task_index": 0, "sample_index": 0}], "next_cursor": "same-cursor"})
+                return super().handle(req)
+
+        server = CheckingServer(datasets={"calc": records})
+        client, _ = wire_env_eval_client(server)
+        p = CalcPolicy()
+        p.label = "m1"
+        ev = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1).wait()
+        self.assertEqual(ev.status, "completed")
+        self.assertEqual(seen_limits, [200])
+
+        loop_mode[0] = True
+        ev2 = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1)
+        with self.assertRaises(grad.PaginationLoopError):
+            ev2.wait()
+
+    def test_duplicate_snapshot_labels_and_invalid_max_turns_are_rejected(self) -> None:
+        from grad.trainers import Snapshot
+
+        records = [{"id": "t0", "prompt": "hi"}]
+        server = FakeEnvEvalServer(datasets={"calc": records})
+        client, _ = wire_env_eval_client(server)
+        env: Environment[None] = Environment(rubric=Rubric([Scorer("ok", fn=lambda _t: 1.0)]))
+
+        class FakeSameStepSnap(Snapshot):
+            def __init__(self, seq: int) -> None:
+                self.seq = seq
+                self._resolved: int | None = None
+
+            @property
+            def step(self) -> int:
+                self._resolved = 5
+                return 5
+
+            @property
+            def label(self) -> str:
+                return f"trn_1@{self._resolved}" if self._resolved is not None else f"trn_1@snapshot:{self.seq}"
+
+            def turn(self, req: TurnRequest) -> TurnResult:
+                raise AssertionError("not called")
+
+        with self.assertRaisesRegex(ValueError, "unique"):
+            client.evals.create(env=env, dataset="calc", models=[FakeSameStepSnap(1), FakeSameStepSnap(2)])
+
+        p = CalcPolicy()
+        p.label = "m1"
+        with self.assertRaises(ValueError):
+            client.evals.create(env=env, dataset="calc", models=[p], max_turns=0)
+        with self.assertRaises(ValueError):
+            client.evals.create(env=env, dataset="calc", models=[p], baseline="m1", baseline_eval="ev_1@m1")
+
 
 class EnvEvalCLI(unittest.TestCase):
     def test_cli_step_summary_json_github_run_id_and_exit_codes(self) -> None:
@@ -492,6 +591,52 @@ class EnvEvalCLI(unittest.TestCase):
                 code2 = grad_cli.main(["env-eval", "--env", "badref", "--models", "a", "--inference-url", "http://x/v1", "--json"])
             self.assertEqual(code2, 2)
             self.assertEqual(json.loads(err_buf2.getvalue())["error"]["code"], "usage_error")
+
+            # Invalid flag values / argparse errors in --json mode also exit 2 with clean JSON (not tracebacks).
+            for bad_argv in (
+                ["env-eval", "--unknown-flag", "--json"],
+                ["env-eval", "--env", f"{env_file}:env", "--models", "a", "--inference-url", "http://x/v1", "--baseline", "a", "--max-drop", "2.0", "--json"],
+                ["env-eval", "--env", f"{env_file}:env", "--models", "a", "--inference-url", "http://x/v1", "--max-error-rate", "1.5", "--json"],
+                ["env-eval", "--env", f"{env_file}:env", "--models", "a", "--inference-url", "http://x/v1", "--timeout-s", "0", "--json"],
+                ["env-eval", "--env", f"{env_file}:env", "--models", "a", "--inference-url", "http://x/v1", "--baseline", "a", "--baseline-eval", "ev_1@a", "--json"],
+                ["env-eval", "--env", f"{env_file}:env", "--models", "a", "--inference-url", "http://x/v1", "--baseline-eval", "ev_1@", "--json"],
+            ):
+                eb = io.StringIO()
+                ob = io.StringIO()
+                with mock.patch("grad.client.Grad", return_value=client), contextlib.redirect_stdout(ob), contextlib.redirect_stderr(eb):
+                    rc = grad_cli.main(bad_argv)
+                self.assertEqual(rc, 2, f"{bad_argv} -> {rc}: {eb.getvalue()}")
+                self.assertEqual(ob.getvalue(), "", f"unexpected stdout for {bad_argv}")
+                self.assertEqual(json.loads(eb.getvalue())["error"]["code"], "usage_error")
+
+            # GradAPIError subclasses map to standard CLI exit codes (e.g. NotFound -> 4, Auth -> 3).
+            for exc, want_rc in (
+                (grad.AuthenticationError(method="POST", url="/v1/evals", status=401, code="unauthorized", title="Unauthorized", detail="bad key", request_id=None, errors=[]), 3),
+                (grad.NotFoundError(method="GET", url="/v1/evals/ev_1", status=404, code="not_found", title="Not Found", detail="missing", request_id=None, errors=[]), 4),
+                (grad.ValidationError(method="POST", url="/v1/evals", status=422, code="validation_error", title="Unprocessable", detail="bad", request_id=None, errors=[]), 5),
+                (grad.GradConfigError("no key"), 2),
+            ):
+                eb = io.StringIO()
+                with mock.patch("grad.client.Grad", side_effect=exc), contextlib.redirect_stderr(eb):
+                    rc = grad_cli.main(["env-eval", "--env", f"{env_file}:env", "--models", "a", "--inference-url", "http://x/v1", "--json"])
+                self.assertEqual(rc, want_rc)
+                self.assertEqual(json.loads(eb.getvalue())["error"]["exit_code"], want_rc)
+
+            # step_summary escapes markdown pipes, backticks, and newlines in names/models.
+            fake_ev = mock.Mock(
+                name="ev",
+                id="ev_1",
+                summary=[mock.Mock(model="a|b\nc`d", overall=0.5, ci_low=0.4, ci_high=0.6, vs_baseline=None, tasks=10)],
+            )
+            fake_ev.name = "eval`name\ninject"
+            fake_gate = GateResult(passed=True, regressed=[], errored=[], error_rates={"a|b\nc`d": 0.0})
+            md_safe = grad_cli.step_summary(fake_ev, fake_gate)
+            self.assertNotIn("a|b", md_safe)
+            self.assertIn(r"a\|b", md_safe)
+            self.assertNotIn("\ninject", md_safe)
+            for line in md_safe.splitlines():
+                if line.startswith("| ") and "a\\|b" in line:
+                    self.assertEqual(line.count("|") - line.count(r"\|"), 7)
 
 
 if __name__ == "__main__":

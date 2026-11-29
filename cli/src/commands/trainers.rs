@@ -198,6 +198,11 @@ pub(crate) fn op_outcome(op: &TrainerOp) -> String {
             .map(|a| format!("artifact {}", a.reference()))
             .unwrap_or_else(|| "-".into()),
         "render" => format!("{} rendered", r.data.as_ref().map_or(0, Vec::len)),
+        "snapshot" => r
+            .snapshot
+            .as_ref()
+            .map(|s| format!("snapshot #{} (step {})", s.seq, s.step))
+            .unwrap_or_else(|| "-".into()),
         _ => "-".into(),
     }
 }
@@ -401,6 +406,10 @@ mod tests {
             (
                 json!({"type": "render", "status": "done", "result": {"type": "render", "data": [{}]}}),
                 "1 rendered",
+            ),
+            (
+                json!({"type": "snapshot", "status": "done", "result": {"type": "snapshot", "snapshot": {"seq": 4, "step": 2}}}),
+                "snapshot #4 (step 2)",
             ),
             (
                 json!({"type": "forward", "status": "done", "result_url": "https://s3/x"}),

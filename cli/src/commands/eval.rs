@@ -2,8 +2,8 @@
 
 use grad_sdk::{
     CreateOptions, EvalBaselineRef, EvalFilter, EvalGateInput, EvalGateResult, EvalGateRule,
-    EvalRubricItem, EvalRubricItemKind, EvalRun, EvalStatus, ListParams, PlanEvalRequest,
-    PlanEvalResponse, WaitOptions,
+    EvalRubricItem, EvalRubricItemKind, EvalRun, EvalStatus, PlanEvalRequest, PlanEvalResponse,
+    WaitOptions,
 };
 use serde_json::{json, Value};
 use std::io::Write;
@@ -146,9 +146,8 @@ async fn resolve_baseline_eval(c: &grad_sdk::Client, raw: &str) -> CliResult<Eva
             status: vec!["completed".into()],
             search: Some(wanted.to_string()),
         };
-        let page = c.evals().list(&filter, &ListParams::default()).await?;
-        let found = page
-            .data
+        let all = c.evals().list_all(&filter).await?;
+        let found = all
             .into_iter()
             .find(|e| e.name == wanted)
             .ok_or_else(|| {
@@ -284,13 +283,20 @@ fn print_summary(out: &Out, ev: &EvalRun) {
     }
 }
 
-fn write_step_summary(ev: &EvalRun, gate: &EvalGateResult) {
-    let Ok(path) = std::env::var("GITHUB_STEP_SUMMARY") else {
-        return;
-    };
-    if path.is_empty() {
-        return;
-    }
+fn escape_md_inline(text: &str) -> String {
+    text.replace('\r', " ")
+        .replace('\n', " ")
+        .replace('`', "'")
+}
+
+fn escape_md_cell(text: &str) -> String {
+    text.replace('\r', " ")
+        .replace('\n', " ")
+        .replace('|', r"\|")
+        .replace('`', "'")
+}
+
+fn format_step_summary(ev: &EvalRun, gate: &EvalGateResult) -> String {
     let verdict = match gate.passed {
         Some(true) => "passed",
         Some(false) => "**regressed**",
@@ -298,8 +304,8 @@ fn write_step_summary(ev: &EvalRun, gate: &EvalGateResult) {
     };
     let mut md = format!(
         "### Eval `{}` ({})\n\nGate: {} ({}, max drop {}; paired tasks {}; min detectable drop {})\n\n| model | overall | 95% CI | vs baseline | tasks | errors |\n| --- | --- | --- | --- | --- | --- |\n",
-        ev.name,
-        ev.id,
+        escape_md_inline(&ev.name),
+        escape_md_inline(&ev.id),
         verdict,
         gate.rule,
         num(gate.max_drop),
@@ -326,7 +332,7 @@ fn write_step_summary(ev: &EvalRun, gate: &EvalGateResult) {
         };
         md.push_str(&format!(
             "| {}{} | {} | {}–{} | {} | {} | {} |\n",
-            s.model,
+            escape_md_cell(&s.model),
             mark,
             pct(s.overall),
             pct(s.ci_low),
@@ -336,6 +342,17 @@ fn write_step_summary(ev: &EvalRun, gate: &EvalGateResult) {
             s.errors
         ));
     }
+    md
+}
+
+fn write_step_summary(ev: &EvalRun, gate: &EvalGateResult) {
+    let Ok(path) = std::env::var("GITHUB_STEP_SUMMARY") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    let md = format_step_summary(ev, gate);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -471,7 +488,21 @@ fn env_eval(ctx: &Ctx, a: &EvalRunArgs) -> CliResult {
     let status = cmd
         .status()
         .map_err(|e| CliError::usage(format!("could not run {python}: {e}")))?;
-    std::process::exit(status.code().unwrap_or(crate::output::EXIT_INTERRUPTED));
+    let code = status.code().unwrap_or_else(|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            status
+                .signal()
+                .map(|s| 128 + s)
+                .unwrap_or(crate::output::EXIT_INTERRUPTED)
+        }
+        #[cfg(not(unix))]
+        {
+            crate::output::EXIT_INTERRUPTED
+        }
+    });
+    std::process::exit(code);
 }
 
 pub async fn eval(ctx: &Ctx, top: EvalTop) -> CliResult {
@@ -518,6 +549,11 @@ pub async fn eval(ctx: &Ctx, top: EvalTop) -> CliResult {
             let c = ctx.client()?;
             match cmd {
                 EvalCmd::Plan(a) => {
+                    if a.env.is_some() {
+                        return Err(CliError::usage(
+                            "--env runs an agent eval locally and cannot be used with `grad eval plan`",
+                        ));
+                    }
                     let baseline_eval = match &a.baseline_eval {
                         Some(raw) => Some(resolve_baseline_eval(&c, raw).await?),
                         None => None,
@@ -643,5 +679,38 @@ mod tests {
             "{}",
             e.message
         );
+    }
+
+    #[test]
+    fn step_summary_escapes_markdown_pipes_backticks_and_newlines() {
+        let ev: EvalRun = serde_json::from_value(json!({
+            "id": "ev_1",
+            "name": "eval`name\ninject",
+            "status": "completed",
+            "models": ["a|b\nc`d"],
+            "summary": [{
+                "model": "a|b\nc`d",
+                "overall": 0.75,
+                "ci_low": 0.65,
+                "ci_high": 0.85,
+                "tasks": 40,
+                "errors": 0,
+                "pass_at_k": {}
+            }]
+        }))
+        .unwrap();
+        let gate: EvalGateResult = serde_json::from_value(json!({
+            "max_drop": 0.02,
+            "rule": "significant",
+            "passed": true,
+            "regressed": [],
+            "paired_tasks": 40,
+            "min_detectable_drop": 0.03
+        }))
+        .unwrap();
+        let md = format_step_summary(&ev, &gate);
+        assert!(md.starts_with("### Eval `eval'name inject` (ev_1)\n"), "{md}");
+        assert!(!md.contains("a|b"), "{md}");
+        assert!(md.contains(r"| a\|b c'd |"), "{md}");
     }
 }
