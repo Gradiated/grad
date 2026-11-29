@@ -674,6 +674,150 @@ class VerifiersIntegrationTests(unittest.TestCase):
             with self.assertRaises(NotImplementedError):
                 env_none.evaluate(handle, grad.Trajectory())
 
+    def test_inspect_ai_awaits_future_forwards_top_k_tool_choice_and_unparsed_policy(self) -> None:
+        from dataclasses import dataclass
+
+        @dataclass
+        class ToolFunction:
+            name: str
+
+        class AwaitOnlyFuture:
+            def __init__(self, result: Any) -> None:
+                self._result = result
+                self.awaited = False
+
+            def result(self, timeout: float | None = None) -> Any:
+                raise AssertionError("GradInspectModel must await grad.Future, not block in fut.result()")
+
+            def __await__(self) -> Any:
+                async def _go() -> Any:
+                    await asyncio.sleep(0)
+                    self.awaited = True
+                    return self._result
+
+                return _go().__await__()
+
+        with stub_inspect_ai() as stub:
+            m = stub["model"]
+            t = stub["tool"]
+            seen_calls: list[dict[str, Any]] = []
+            fut_holder: list[AwaitOnlyFuture] = []
+
+            from grad.trainers import Sample, SampledPrompt, SampleResult
+
+            class FakeSnap:
+                label = "trn_1@0"
+
+                def sample(self, prompt: Any, **kwargs: Any) -> Any:
+                    seen_calls.append({"prompt": prompt, **kwargs})
+                    res = SampleResult(
+                        results=[
+                            SampledPrompt(
+                                prompt_tokens=[1, 2],
+                                reset=False,
+                                samples=[
+                                    Sample(
+                                        tokens=[3],
+                                        logprobs=[-0.1],
+                                        text="ok",
+                                        finish_reason="stop",
+                                        message={"role": "assistant", "content": "ok"},
+                                        parsed=True,
+                                    )
+                                ],
+                            )
+                        ]
+                    )
+                    fut = AwaitOnlyFuture(res)
+                    fut_holder.append(fut)
+                    return fut
+
+            api = GradInspectModel(model_name="trn_1@0", snapshot=FakeSnap())  # type: ignore[arg-type]
+            tools = [
+                t.ToolInfo(name="calc", description="calc", parameters=t.ToolParams()),
+                t.ToolInfo(name="search", description="search", parameters=t.ToolParams()),
+            ]
+            cfg = m.GenerateConfig(max_tokens=64, temperature=0.5, top_p=0.9)
+            cfg.top_k = 32
+            out = asyncio.run(api.generate([m.ChatMessageUser(content="hi")], tools, ToolFunction(name="calc"), cfg))
+            self.assertTrue(fut_holder[0].awaited)
+            self.assertEqual(seen_calls[0]["top_k"], 32)
+            self.assertEqual([x["function"]["name"] for x in seen_calls[0]["prompt"]["tools"]], ["calc"])
+            self.assertEqual(out.completion, "ok")
+
+            # Policy returning parsed=False must use raw text as content
+            from grad.policies import TurnResult
+
+            class UnparsedPolicy:
+                label = "unparsed"
+
+                def turn(self, req: Any) -> TurnResult:
+                    return TurnResult(
+                        message={"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "bad", "arguments": "{"}}]},
+                        finish_reason="stop",
+                        parsed=False,
+                        text="raw malformed text",
+                    )
+
+            api_pol = GradInspectModel(model_name="unparsed", policy=UnparsedPolicy())
+            out_pol = asyncio.run(api_pol.generate([m.ChatMessageUser(content="hi")], [], "auto", m.GenerateConfig()))
+            self.assertEqual(out_pol.completion, "raw malformed text")
+            self.assertFalse(out_pol.choices[0].message.tool_calls)
+
+    def test_verifiers_prerelease_guard_and_rubric_score_alignment(self) -> None:
+        class DummyEnv:
+            pass
+
+        # Prereleases of 0.4.0 (< 0.4.0), 0.5.0 prereleases, and unparseable versions must be rejected.
+        for bad_ver in ("0.4.0a1", "0.4.0rc1", "0.4.0.dev0", "0.5.0a1", "0.5.0.dev0", "not-a-version"):
+            with self.subTest(bad_ver=bad_ver), stub_verifiers(version=bad_ver):
+                with self.assertRaises(RuntimeError):
+                    from_verifiers(DummyEnv())
+
+        # Post/prereleases strictly inside >=0.4.0,<0.5.0 are accepted.
+        for ok_ver in ("0.4.0", "0.4.1rc1", "0.4.2.dev0", "0.4.1.post1"):
+            with self.subTest(ok_ver=ok_ver), stub_verifiers(version=ok_ver):
+                env = from_verifiers(DummyEnv())
+                self.assertIsInstance(env, VerifiersEnvironment)
+
+        # Custom score_rollout returning a dict without "reward" key and no .funcs must NOT zero out reward!
+        class CustomDictRubric:
+            def score_rollout(self, **kwargs: Any) -> dict[str, float]:
+                return {"accuracy": 1.0, "format": 0.5}
+
+        class CustomDictEnv:
+            rubric = CustomDictRubric()
+
+            def env_response(self, msgs: Any, st: Any, extra: int = 1) -> str:
+                return ""
+
+        # Rubric with funcs where score_rollout returns a bare float, and weights shorter than funcs.
+        def m1(completion: Any) -> float:
+            return 1.0
+
+        def m2(completion: Any) -> float:
+            return 0.5
+
+        class ScalarWithFuncsRubric:
+            funcs = [m1, m2]
+            weights = [2.0]  # shorter than funcs: m2 should default to 1.0, not be dropped!
+
+            def score_rollout(self, **kwargs: Any) -> float:
+                return 0.6
+
+        class ScalarWithFuncsEnv:
+            rubric = ScalarWithFuncsRubric()
+
+        with stub_verifiers(version="0.4.2"):
+            env_custom = from_verifiers(CustomDictEnv())
+            g1 = env_custom.rollout_groups(CalcPolicy(), tasks=[Task(prompt="What is 1 * 1?", expected_output="1")], group_size=1)
+            self.assertAlmostEqual(g1[0][0].reward or 0.0, 0.75, places=4)
+
+            env_scalar = from_verifiers(ScalarWithFuncsEnv())
+            self.assertEqual([i.name for i in env_scalar.rubric.items], ["m1", "m2"])  # type: ignore[union-attr]
+            g2 = env_scalar.rollout_groups(CalcPolicy(), tasks=[Task(prompt="What is 1 * 1?", expected_output="1")], group_size=1)
+            self.assertAlmostEqual(g2[0][0].reward or 0.0, 0.6, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

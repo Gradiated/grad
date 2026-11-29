@@ -23,6 +23,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .. import policies
+from .._errors import GradError
 from ..recipes import _thinking
 from ..trainers import LONG_POLL_S, SAMPLE_DEADLINE_S, Sample, Snapshot, Trainer, _values
 
@@ -158,9 +159,20 @@ def _schema_from_param(param: Any) -> dict[str, Any]:
     return out
 
 
+def _forced_tool_name(tool_choice: Any) -> str | None:
+    if tool_choice is None or isinstance(tool_choice, str):
+        return None
+    if isinstance(tool_choice, Mapping):
+        name = tool_choice.get("name")
+        return str(name) if isinstance(name, str) and name else None
+    name = getattr(tool_choice, "name", None)
+    return str(name) if isinstance(name, str) and name else None
+
+
 def _inspect_tools_to_grad(tools: Sequence[Any], tool_choice: Any) -> list[dict[str, Any]] | None:
     if not tools or tool_choice == "none":
         return None
+    forced = _forced_tool_name(tool_choice)
     out: list[dict[str, Any]] = []
     for tool in tools:
         if isinstance(tool, Mapping):
@@ -171,6 +183,8 @@ def _inspect_tools_to_grad(tools: Sequence[Any], tool_choice: Any) -> list[dict[
             name = str(getattr(tool, "name", "") or "")
             desc = str(getattr(tool, "description", "") or "")
             params = getattr(tool, "parameters", None)
+        if forced is not None and name != forced:
+            continue
         schema = _schema_from_param(params) if params is not None else {"type": "object", "properties": {}}
         if "type" not in schema:
             schema["type"] = "object"
@@ -184,7 +198,7 @@ def _inspect_tools_to_grad(tools: Sequence[Any], tool_choice: Any) -> list[dict[
                 },
             }
         )
-    return out
+    return out or None
 
 
 def _parse_tool_args(raw: Any) -> dict[str, Any]:
@@ -228,12 +242,13 @@ def _map_stop_reason(finish_reason: str | None, has_tool_calls: bool) -> str:
 def _build_assistant_message(model_mod: Any, msg: Mapping[str, Any], *, model_name: str) -> tuple[Any, bool]:
     text = str(msg.get("content") or "")
     reasoning = msg.get("reasoning_content")
-    content_reasoning_cls = getattr(model_mod, "ContentReasoning", None)
-    content_text_cls = getattr(model_mod, "ContentText", None)
+    content_mod = _optional_inspect_module("inspect_ai.content")
+    content_reasoning_cls = getattr(model_mod, "ContentReasoning", None) or (getattr(content_mod, "ContentReasoning", None) if content_mod is not None else None)
+    content_text_cls = getattr(model_mod, "ContentText", None) or (getattr(content_mod, "ContentText", None) if content_mod is not None else None)
     content: Any
-    if isinstance(reasoning, str) and reasoning and content_reasoning_cls is not None and content_text_cls is not None:
+    if isinstance(reasoning, str) and reasoning and content_reasoning_cls is not None and (not text or content_text_cls is not None):
         content = [content_reasoning_cls(reasoning=reasoning)]
-        if text:
+        if text and content_text_cls is not None:
             content.append(content_text_cls(text=text))
     else:
         content = text
@@ -356,7 +371,7 @@ class GradInspectModel(_ModelAPIBase):  # type: ignore[misc]
     async def aclose(self) -> None:
         self.close()
 
-    def _generate_sync(
+    def _generate_policy_sync(
         self,
         messages: list[dict[str, Any]],
         grad_tools: list[dict[str, Any]] | None,
@@ -364,38 +379,11 @@ class GradInspectModel(_ModelAPIBase):  # type: ignore[misc]
         max_tokens: int,
         temperature: float,
         top_p: float,
-        stop_seqs: list[str] | None,
         seed: int | None,
         num_choices: int,
     ) -> tuple[list[tuple[dict[str, Any], str]], int, int]:
-        if self._snapshot is not None or self._trainer is not None:
-            prompt: dict[str, Any] = {"messages": messages}
-            if grad_tools:
-                prompt["tools"] = grad_tools
-            if self._thinking is not None:
-                prompt["thinking"] = self._thinking
-            target: Snapshot | Trainer = self._snapshot if self._snapshot is not None else self._trainer  # type: ignore[assignment]
-            fut = target.sample(
-                prompt,
-                max_tokens=max_tokens,
-                num_samples=num_choices,
-                temperature=temperature,
-                top_p=top_p,
-                stop=stop_seqs,
-                seed=seed,
-            )
-            out = fut.result(timeout=SAMPLE_DEADLINE_S + LONG_POLL_S)
-            res = out.results[0]
-            prompt_tokens = len(_values(res.prompt_tokens))
-            completion_tokens = 0
-            entries: list[tuple[dict[str, Any], str]] = []
-            for smp in res.samples:
-                completion_tokens += len(_values(smp.tokens))
-                entries.append((_sample_to_message(smp), str(smp.finish_reason or "stop")))
-            return entries, prompt_tokens, completion_tokens
-
         assert self._policy is not None
-        entries = []
+        entries: list[tuple[dict[str, Any], str]] = []
         prompt_tokens = 0
         completion_tokens = 0
         for idx in range(num_choices):
@@ -409,9 +397,56 @@ class GradInspectModel(_ModelAPIBase):  # type: ignore[misc]
                 thinking=self._thinking,
             )
             turn_res = self._policy.turn(req)
-            entries.append((dict(turn_res.message), str(turn_res.finish_reason or "stop")))
+            msg = dict(turn_res.message) if getattr(turn_res, "parsed", True) and isinstance(turn_res.message, Mapping) else {"role": "assistant", "content": str(getattr(turn_res, "text", "") or "")}
+            entries.append((msg, str(turn_res.finish_reason or "stop")))
             prompt_tokens += int(turn_res.usage.get("prompt_tokens") or 0)
             completion_tokens += int(turn_res.usage.get("completion_tokens") or 0)
+        return entries, prompt_tokens, completion_tokens
+
+    async def _generate_target(
+        self,
+        messages: list[dict[str, Any]],
+        grad_tools: list[dict[str, Any]] | None,
+        *,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int | None,
+        stop_seqs: list[str] | None,
+        seed: int | None,
+        num_choices: int,
+    ) -> tuple[list[tuple[dict[str, Any], str]], int, int]:
+        prompt: dict[str, Any] = {"messages": messages}
+        if grad_tools:
+            prompt["tools"] = grad_tools
+        if self._thinking is not None:
+            prompt["thinking"] = self._thinking
+        target: Snapshot | Trainer = self._snapshot if self._snapshot is not None else self._trainer  # type: ignore[assignment]
+        sample_kwargs: dict[str, Any] = {
+            "max_tokens": max_tokens,
+            "num_samples": num_choices,
+            "temperature": temperature,
+            "top_p": top_p,
+            "stop": stop_seqs,
+            "seed": seed,
+        }
+        if top_k is not None:
+            sample_kwargs["top_k"] = top_k
+        fut = await asyncio.to_thread(target.sample, prompt, **sample_kwargs)
+        timeout = SAMPLE_DEADLINE_S + LONG_POLL_S
+        if hasattr(fut, "__await__"):
+            out = await asyncio.wait_for(fut, timeout=timeout)
+        else:
+            out = await asyncio.to_thread(fut.result, timeout=timeout)
+        if not out.results:
+            raise GradError("Trainer sample op returned no results.", code="invalid_result")
+        res = out.results[0]
+        prompt_tokens = len(_values(res.prompt_tokens))
+        completion_tokens = 0
+        entries: list[tuple[dict[str, Any], str]] = []
+        for smp in res.samples:
+            completion_tokens += len(_values(smp.tokens))
+            entries.append((_sample_to_message(smp), str(smp.finish_reason or "stop")))
         return entries, prompt_tokens, completion_tokens
 
     async def generate(
@@ -430,23 +465,37 @@ class GradInspectModel(_ModelAPIBase):  # type: ignore[misc]
         temperature = 1.0 if temp_val is None else float(temp_val)
         top_p_val = getattr(config, "top_p", None)
         top_p = 1.0 if top_p_val is None else float(top_p_val)
+        top_k_val = getattr(config, "top_k", None)
+        top_k = None if top_k_val is None else int(top_k_val)
         raw_stop = getattr(config, "stop_seqs", None)
         stop_seqs = [str(s) for s in raw_stop] if raw_stop else None
         seed_val = getattr(config, "seed", None)
         seed = None if seed_val is None else int(seed_val)
         num_choices = max(1, int(getattr(config, "num_choices", None) or 1))
 
-        entries, prompt_tokens, completion_tokens = await asyncio.to_thread(
-            self._generate_sync,
-            messages,
-            grad_tools,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            stop_seqs=stop_seqs,
-            seed=seed,
-            num_choices=num_choices,
-        )
+        if self._snapshot is not None or self._trainer is not None:
+            entries, prompt_tokens, completion_tokens = await self._generate_target(
+                messages,
+                grad_tools,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                stop_seqs=stop_seqs,
+                seed=seed,
+                num_choices=num_choices,
+            )
+        else:
+            entries, prompt_tokens, completion_tokens = await asyncio.to_thread(
+                self._generate_policy_sync,
+                messages,
+                grad_tools,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                seed=seed,
+                num_choices=num_choices,
+            )
 
         choice_cls = getattr(model_mod, "ChatCompletionChoice")
         usage_cls = getattr(model_mod, "ModelUsage")

@@ -27,19 +27,23 @@ from ..rubrics import Rubric, StatefulScorer
 
 __all__ = ["VerifiersEnvironment", "from_verifiers"]
 
-_MIN_VERSION = (0, 4)
-_MAX_VERSION = (0, 5)
-_VER_RE = re.compile(r"^\s*(\d+)\.(\d+)(?:\.(\d+))?")
+_MIN_VERSION = (0, 4, 0)
+_MAX_VERSION = (0, 5, 0)
+_VER_RE = re.compile(
+    r"^\s*v?(\d+)\.(\d+)(?:\.(\d+))?(?:[._-]?(a|alpha|b|beta|rc|dev)\d*)?",
+    re.IGNORECASE,
+)
 _NAME_CLEAN_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 _INSTALL_HINT = "pip install 'grad-sdk[verifiers]' (verifiers>=0.4.0,<0.5.0)"
 
 
-def _parse_version(raw: str) -> tuple[int, int, int] | None:
+def _parse_version(raw: str) -> tuple[int, int, int, bool] | None:
+    """Parse ``major.minor[.patch]`` and whether a PEP 440 pre/dev-release tag is present."""
     match = _VER_RE.match(raw)
     if not match:
         return None
-    major, minor, patch = match.groups()
-    return int(major), int(minor), int(patch or 0)
+    major, minor, patch, pre = match.groups()
+    return int(major), int(minor), int(patch or 0), pre is not None
 
 
 def _require_verifiers_v1() -> Any:
@@ -60,17 +64,21 @@ def _require_verifiers_v1() -> Any:
 
     if raw_version is not None:
         parsed = _parse_version(raw_version)
-        if parsed is not None:
-            major_minor = (parsed[0], parsed[1])
-            if major_minor < _MIN_VERSION:
-                raise RuntimeError(
-                    f"Unsupported verifiers=={raw_version}: the v0 API was removed in verifiers>=0.4.0 "
-                    f"(verifiers.v1). Upgrade with: {_INSTALL_HINT}"
-                )
-            if major_minor >= _MAX_VERSION:
-                raise RuntimeError(
-                    f"Unsupported verifiers=={raw_version}: grad pins verifiers>=0.4.0,<0.5.0 (verifiers.v1 API)."
-                )
+        if parsed is None:
+            raise RuntimeError(
+                f"Unparseable verifiers version {raw_version!r}: grad pins verifiers>=0.4.0,<0.5.0 (verifiers.v1 API)."
+            )
+        release = (parsed[0], parsed[1], parsed[2])
+        is_prerelease = parsed[3]
+        if release < _MIN_VERSION or (release == _MIN_VERSION and is_prerelease):
+            raise RuntimeError(
+                f"Unsupported verifiers=={raw_version}: the v0 API was removed in verifiers>=0.4.0 "
+                f"(verifiers.v1). Upgrade with: {_INSTALL_HINT}"
+            )
+        if release >= _MAX_VERSION:
+            raise RuntimeError(
+                f"Unsupported verifiers=={raw_version}: grad pins verifiers>=0.4.0,<0.5.0 (verifiers.v1 API)."
+            )
 
     try:
         return importlib.import_module("verifiers.v1")
@@ -109,10 +117,11 @@ def _invoke_env_method(fn: Callable[..., Any], *, messages: list[dict[str, Any]]
         for p in sig.parameters.values()
         if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
-    if len(positional) == 1:
+    required_pos = [p for p in positional if p.default is inspect.Parameter.empty]
+    if len(positional) == 1 or (len(required_pos) == 1 and "messages" not in sig.parameters and "state" not in sig.parameters):
         arg = state if positional[0].name == "state" else messages
         return _aio.resolve(fn(arg))
-    if len(positional) == 2:
+    if len(positional) == 2 or (len(required_pos) == 2 and not ({"messages", "state"} <= set(sig.parameters))):
         if positional[0].name == "state" and positional[1].name == "messages":
             return _aio.resolve(fn(state, messages))
         return _aio.resolve(fn(messages, state))
@@ -205,7 +214,7 @@ def _normalize_env_messages(raw: Any) -> list[dict[str, Any]]:
     return [{"role": "user", "content": str(raw), "train": False}]
 
 
-def _extract_rubric_funcs(vf_rubric: Any) -> list[tuple[str, Callable[..., Any], float]]:
+def _extract_rubric_funcs(vf_rubric: Any) -> list[tuple[str, str, Callable[..., Any], float]]:
     if vf_rubric is None:
         return []
     funcs = getattr(vf_rubric, "funcs", None)
@@ -216,24 +225,26 @@ def _extract_rubric_funcs(vf_rubric: Any) -> list[tuple[str, Callable[..., Any],
     weights = getattr(vf_rubric, "weights", None)
     if weights is None:
         weights = getattr(vf_rubric, "reward_weights", None)
-    if weights is None:
-        weights = [1.0] * len(funcs)
-    out: list[tuple[str, Callable[..., Any], float]] = []
+    weight_list = [1.0] * len(funcs) if weights is None else list(weights)
+    if len(weight_list) < len(funcs):
+        weight_list.extend([1.0] * (len(funcs) - len(weight_list)))
+    out: list[tuple[str, str, Callable[..., Any], float]] = []
     seen: set[str] = set()
-    for idx, (fn, weight) in enumerate(zip(funcs, weights)):
+    for idx, (fn, weight) in enumerate(zip(funcs, weight_list)):
         if not callable(fn):
             continue
         w = float(weight)
         if w <= 0.0:
             continue
-        base = _sanitize_name(getattr(fn, "__name__", f"metric_{idx}"), f"metric_{idx}")
+        raw_name = str(getattr(fn, "__name__", f"metric_{idx}") or f"metric_{idx}")
+        base = _sanitize_name(raw_name, f"metric_{idx}")
         name = base
         suffix = 2
         while name in seen:
             name = f"{base[:72]}_{suffix}"
             suffix += 1
         seen.add(name)
-        out.append((name, fn, w))
+        out.append((name, raw_name, fn, w))
     return out
 
 
@@ -281,7 +292,7 @@ class VerifiersEnvironment(Environment[_VerifiersHandle]):
         self._vf_funcs = _extract_rubric_funcs(vf_rubric)
         if self._vf_funcs:
             rubric = Rubric(
-                [StatefulScorer(item_name, fn=lambda _t, _h: 0.0, weight=w) for item_name, _, w in self._vf_funcs]
+                [StatefulScorer(item_name, fn=lambda _t, _h: 0.0, weight=w) for item_name, _, _, w in self._vf_funcs]
             )
         else:
             rubric = Rubric([StatefulScorer("reward", fn=lambda _t, _h: 0.0, weight=1.0)])
@@ -360,6 +371,36 @@ class VerifiersEnvironment(Environment[_VerifiersHandle]):
 
         return Observation(done=False, messages=new_messages)
 
+    def _align_scores(self, scores: Mapping[str, Any]) -> dict[str, float]:
+        """Map a verifier score dict onto the synthesized ``grad.Rubric`` item names."""
+        coerced = {str(k): _coerce_score(v) for k, v in scores.items()}
+        if self._vf_funcs:
+            matched: dict[str, float] = {}
+            for item_name, raw_name, _, _ in self._vf_funcs:
+                if item_name in coerced:
+                    matched[item_name] = coerced[item_name]
+                elif raw_name in coerced:
+                    matched[item_name] = coerced[raw_name]
+            if matched:
+                return matched
+            if "reward" in coerced:
+                return {item_name: coerced["reward"] for item_name, _, _, _ in self._vf_funcs}
+            if coerced:
+                mean_val = sum(coerced.values()) / len(coerced)
+                return {item_name: mean_val for item_name, _, _, _ in self._vf_funcs}
+            return {item_name: 0.0 for item_name, _, _, _ in self._vf_funcs}
+        if "reward" in coerced:
+            return coerced
+        if coerced:
+            return {**coerced, "reward": sum(coerced.values()) / len(coerced)}
+        return {"reward": 0.0}
+
+    def _broadcast_scalar(self, value: Any) -> dict[str, float]:
+        score = _coerce_score(value)
+        if self._vf_funcs:
+            return {item_name: score for item_name, _, _, _ in self._vf_funcs}
+        return {"reward": score}
+
     def evaluate(self, handle: _VerifiersHandle, trajectory: Trajectory) -> float | Mapping[str, float]:
         prompt_msgs = handle.state.get("prompt")
         prompt = list(prompt_msgs) if isinstance(prompt_msgs, list) else handle.task.prompt_messages()
@@ -380,23 +421,21 @@ class VerifiersEnvironment(Environment[_VerifiersHandle]):
         if callable(score_rollout):
             result = _invoke_kw(score_rollout, available)
             if isinstance(result, Mapping):
-                return {str(k): _coerce_score(v) for k, v in result.items()}
+                return self._align_scores(result)
             metrics = getattr(result, "metrics", None)
             if self._vf_funcs and isinstance(metrics, Mapping):
-                matched = {name: _coerce_score(metrics[name]) for name, _, _ in self._vf_funcs if name in metrics}
+                matched = self._align_scores(metrics)
                 if matched:
                     return matched
             reward = getattr(result, "reward", None)
             if reward is not None:
-                if self._vf_funcs:
-                    return {name: _coerce_score(reward) for name, _, _ in self._vf_funcs}
-                return {"reward": _coerce_score(reward)}
+                return self._broadcast_scalar(reward)
             if isinstance(result, (bool, int, float)):
-                return {"reward": _coerce_score(result)}
+                return self._broadcast_scalar(result)
 
         if self._vf_funcs:
             scores: dict[str, float] = {}
-            for item_name, fn, _ in self._vf_funcs:
+            for item_name, _, fn, _ in self._vf_funcs:
                 scores[item_name] = _coerce_score(_invoke_kw(fn, available))
             return scores
 
@@ -404,8 +443,8 @@ class VerifiersEnvironment(Environment[_VerifiersHandle]):
         if callable(env_eval):
             raw = _invoke_kw(env_eval, available)
             if isinstance(raw, Mapping):
-                return {str(k): _coerce_score(v) for k, v in raw.items()}
-            return {"reward": _coerce_score(raw)}
+                return self._align_scores(raw)
+            return self._broadcast_scalar(raw)
 
         raise NotImplementedError(
             f"verifiers environment {self.name!r} exposes neither rubric.score_rollout, rubric.funcs/reward_funcs, nor evaluate()."
