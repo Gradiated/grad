@@ -1,0 +1,109 @@
+"""RL on a trainer, client side: rollout groups -> advantages -> datums.
+
+    groups = env.rollout_groups(trainer, batch, group_size=8)
+    data = grad.with_advantages(groups, advantages.GroupStd())
+    trainer.forward_backward(data, loss=losses.PPO())   # data.temperature is the sampling one
+    trainer.optim_step(optim.AdamW(lr=4e-5))
+"""
+
+from __future__ import annotations
+
+import builtins
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+from ._rollouts import rollout_metrics
+from .records import Trajectory
+from .specs import advantages
+from .trainers import Datum, _values
+
+__all__ = ["Batch", "mean_reward", "recompute_logprobs", "with_advantages"]
+
+
+class Batch(builtins.list[Datum]):
+    """The datums of rollout groups, ready for ``forward_backward``. ``temperature`` is the
+    sampling temperature (``forward_backward`` uses it), ``sources[i]`` is datum ``i``'s
+    ``(trainer_id, snapshot_seq)`` and ``metrics`` the rollouts' rates (``rollout_metrics``)
+    plus ``groups``, ``groups_used``, ``groups_skipped`` and ``datums``."""
+
+    def __init__(self, datums: Iterable[Datum] = (), *, temperature: float = 1.0, sources: Sequence[tuple[str | None, int | None]] = (), metrics: dict[str, float] | None = None) -> None:
+        super().__init__(datums)
+        self.temperature = temperature
+        self.sources = list(sources)
+        self.metrics = dict(metrics or {})
+
+
+def with_advantages(groups: Sequence[Sequence[Trajectory]], estimator: Any = None, *, skip_zero_var: float | None = 1e-6) -> Batch:
+    """Turn rollout groups into a :class:`Batch`: each trajectory's advantage (``estimator`` of
+    its group's rewards, default ``advantages.GroupStd()``) on every sampled token of each of its
+    segments.
+
+    * Failed rollouts (``error``, ``timeout``) are dropped: an infrastructure fault is not the
+      policy's. A group left with fewer than 2 is skipped.
+    * A group whose rewards' standard deviation is below ``skip_zero_var`` is skipped (it has no
+      signal); ``None`` keeps it (its advantages are 0, which costs no compute but is billed).
+    * It refuses rollouts sampled with ``top_p != 1`` (the logprobs are not the policy's),
+      rollouts at different temperatures, and rollouts without tokens (``policies.OpenAI``).
+
+    Every argument after ``groups`` is keyword-only, so a KL penalty can come later as one
+    more (``kl=``) without breaking calls.
+    """
+    estimator = advantages.GroupStd() if estimator is None else estimator
+    temperatures = set()
+    datums: list[Datum] = []
+    sources: list[tuple[str | None, int | None]] = []
+    used = skipped = 0
+    for group in groups:
+        kept = [t for t in group if not t.failed]
+        for t in kept:
+            if not t.segments:
+                raise ValueError(
+                    f"Rollout {t.rollout_id} has no tokens (policy {t.policy.get('label')}): train on rollouts of a trainer or a snapshot, "
+                    "not of a message-level policy such as policies.OpenAI."
+                )
+            if float(t.sampling.get("top_p", 1.0)) != 1.0:
+                raise ValueError(f"Rollout {t.rollout_id} was sampled with top_p={t.sampling.get('top_p')}: RL needs top_p=1 (the nucleus changes the distribution).")
+            temperatures.add(float(t.sampling.get("temperature", 1.0)))
+        rewards = [float(t.reward or 0.0) for t in kept]
+        if len(kept) < 2 or (skip_zero_var is not None and _std(rewards) < skip_zero_var):
+            skipped += 1
+            continue
+        used += 1
+        for t, a in zip(kept, estimator(rewards)):
+            for d in Datum.from_trajectory(t, a):
+                datums.append(d)
+                sources.append((t.policy.get("trainer_id"), t.policy.get("snapshot_seq")))
+    if len(temperatures) > 1:
+        raise ValueError(f"The rollouts were sampled at different temperatures ({sorted(temperatures)}); train each temperature's batch separately.")
+    metrics = rollout_metrics(groups)
+    metrics.update({"groups": float(len(groups)), "groups_used": float(used), "groups_skipped": float(skipped), "datums": float(len(datums))})
+    return Batch(datums, temperature=temperatures.pop() if temperatures else 1.0, sources=sources, metrics=metrics)
+
+
+def _std(values: Sequence[float]) -> float:
+    if not values:
+        return 0.0
+    mean = sum(values) / len(values)
+    return float((sum((v - mean) ** 2 for v in values) / len(values)) ** 0.5)
+
+
+def mean_reward(groups: Sequence[Sequence[Trajectory]]) -> float:
+    """The mean reward of the rollouts that did not fail."""
+    rewards = [t.reward for g in groups for t in g if not t.failed and t.reward is not None]
+    return sum(rewards) / len(rewards) if rewards else 0.0
+
+
+def recompute_logprobs(trainer: Any, batch: Batch, weights: Any = "current") -> Batch:
+    """A copy of ``batch`` whose ``sampling_logprobs`` are the trainer's own ``forward`` at the
+    batch temperature (``weights``: ``"current"`` before the first update, or a live snapshot),
+    so PPO's ratios start at exactly 1 with the trainer's kernel as the denominator. Tokens with
+    weight 0 keep log-prob 0."""
+    if not batch:
+        return Batch([], temperature=batch.temperature, sources=batch.sources, metrics=batch.metrics)
+    out = trainer.forward(list(batch), weights, temperature=batch.temperature).result()
+    fresh = []
+    for d, lp in zip(batch, out.logprobs):
+        values = _values(lp)
+        w = _values(d.weights)
+        fresh.append(Datum(tokens=d.tokens, weights=d.weights, sampling_logprobs=[v if wi else 0.0 for v, wi in zip(values, w)], advantages=d.advantages))
+    return Batch(fresh, temperature=batch.temperature, sources=batch.sources, metrics=batch.metrics)

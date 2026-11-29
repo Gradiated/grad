@@ -92,11 +92,12 @@ from .environments import (
     Action,
     Environment,
     Observation,
-    StepOutcome,
     ToolCall,
     ToolsEnvironment,
     environments,
 )
+from . import policies
+from ._rollouts import EnvironmentHung, rollout_metrics
 from .recipes import (
     CartridgeRecipe,
     DecisionModelRecipe,
@@ -108,8 +109,8 @@ from .recipes import (
     RouterRecipe,
     SFTRecipe,
 )
-from .records import Context, PreferencePair, Record, Task, Trajectory, Triplet
-from .rubrics import Judge, Rubric, Scorer, StatefulScorer
+from .records import Context, PreferencePair, Record, Task, TokenSegment, Trajectory, Triplet
+from .rubrics import Judge, Rubric, Scorer, StatefulScorer, combine
 from . import sources
 from .trainers import (
     CustomLossOutput,
@@ -125,13 +126,27 @@ from .trainers import (
     SampledPrompt,
     SampleResult,
     SaveStateResult,
+    Snapshot,
+    SnapshotInfo,
     Trainer,
     masked_mean,
 )
+from ._rl import Batch, mean_reward, recompute_logprobs, with_advantages
 from .specs import adapters, advantages, heads, loggers, losses, mergers, optim, pooling, splits
 from .recipes import EvalSpec
 
 __all__ = [
+    "Batch",
+    "EnvironmentHung",
+    "Snapshot",
+    "SnapshotInfo",
+    "TokenSegment",
+    "combine",
+    "mean_reward",
+    "policies",
+    "recompute_logprobs",
+    "rollout_metrics",
+    "with_advantages",
     "CustomLossOutput",
     "Datum",
     "ExportResult",
@@ -233,7 +248,6 @@ __all__ = [
     "ScorerError",
     "ServerError",
     "StatefulScorer",
-    "StepOutcome",
     "Task",
     "ToolCall",
     "ToolsEnvironment",

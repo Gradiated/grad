@@ -1,4 +1,4 @@
-"""The typed Wave 2 environment definitions (v0 servers do not run them)."""
+"""Environment, ToolsEnvironment and their pieces (the rollout runner is test_rollouts.py)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import _fakes  # noqa: F401  (puts the SDK on sys.path)
 
 import grad
 from grad import Action, Environment, Observation, Rubric, Scorer, StatefulScorer, Task, Trajectory, environments
-from grad.environments import StepOutcome, ToolCall, tool_schema
+from grad.environments import ToolCall, tool_schema
 
 
 class EnvironmentTests(unittest.TestCase):
@@ -83,7 +83,6 @@ class EnvironmentTests(unittest.TestCase):
         traj = Trajectory(messages=[{"role": "user", "content": "q"}, {"role": "assistant", "content": "hi"}])
         self.assertEqual(scored.evaluate("state", traj), {"says_hi": 1.0, "handle": 1.0})
         self.assertEqual((scored.max_turns, scored.system_prompt), (2, "Be brief."))
-        self.assertEqual(StepOutcome("o", done=True, reward=1.0).observation, "o")
 
 
 if __name__ == "__main__":

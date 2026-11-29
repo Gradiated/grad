@@ -345,8 +345,11 @@ class RecordTests(unittest.TestCase):
             tools=[{"type": "function"}],
         )
         traj.scores["tests_passed"] = 1.0
-        traj.append_env_tokens("obs").with_targets(scores={"y": 0.5}, expected_output="z")
+        traj.messages.append({"role": "tool", "content": "obs", "train": False})
+        traj.with_targets(scores={"y": 0.5}, expected_output="z")
+        traj.reward, traj.finish_reason, traj.turns = 0.5, "done", 1  # runtime fields: not in the record
         data = traj.to_dict()
+        self.assertEqual(traj.to_record(), data)
         self.assertTrue(set(data) <= RECORD_FIELDS)
         self.assertEqual(data["messages"][-1], {"role": "tool", "content": "obs", "train": False})
         self.assertEqual(data["expected_output"], "z")

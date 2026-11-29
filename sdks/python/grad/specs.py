@@ -138,6 +138,25 @@ class losses:
         return LossSpec(kind="linear", scale=_scale(scale))
 
     @staticmethod
+    def ImportanceSampling(scale: float | None = None) -> LossSpec:
+        """Trainers only (RL): ``scale * sum(w * -ratio * advantage)`` with ``ratio =
+        exp(logprob - sampling_logprob)``. Reads token datums' ``weights`` (the mask),
+        ``sampling_logprobs`` and ``advantages`` (``grad.with_advantages`` builds them);
+        ``scale`` defaults to ``1 / sum(weights)`` of the call."""
+        return LossSpec(kind="importance_sampling", scale=_scale(scale))
+
+    @staticmethod
+    def PPO(clip_low: float = 0.2, clip_high: float = 0.2, *, scale: float | None = None) -> LossSpec:
+        """Trainers only (RL): the clipped surrogate ``scale * sum(w * -min(ratio * A,
+        clip(ratio, 1 - clip_low, 1 + clip_high) * A))``, over the same datum fields as
+        :meth:`ImportanceSampling`. With one optimizer step per batch the ratio stays near 1 and
+        the clip never fires: take several minibatch steps per batch to use it."""
+        for name, value in (("clip_low", clip_low), ("clip_high", clip_high)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+                raise ValueError(f"PPO {name} must be in [0, 1], got {value!r}.")
+        return LossSpec(kind="ppo", clip_low=float(clip_low), clip_high=float(clip_high), scale=_scale(scale))
+
+    @staticmethod
     def DPO(beta: float = 0.1) -> LossSpec:
         """Direct Preference Optimization. Higher ``beta`` stays closer to the starting model."""
         if beta <= 0:
@@ -337,16 +356,46 @@ class pooling:
 
 @dataclass(frozen=True)
 class AdvantageSpec(_Spec):
-    """How RL attempt scores become advantages (GRPORecipe, Wave 2)."""
+    """How a group's rewards become advantages: call it on the rewards (``grad.with_advantages``
+    does), or pass it to ``GRPORecipe``."""
+
+    min_std: float | None = None
+
+    def __call__(self, rewards: list[float]) -> list[float]:
+        """The advantages of one group's rewards (population statistics)."""
+        n = len(rewards)
+        if n == 0:
+            return []
+        mean = sum(rewards) / n
+        if self.kind == "group_mean":
+            return [r - mean for r in rewards]
+        if self.kind == "rloo":
+            if n < 2:
+                raise ValueError("RLOO needs at least 2 rollouts in a group.")
+            return [(r - mean) * n / (n - 1) for r in rewards]
+        if self.kind == "group_std":
+            std = (sum((r - mean) ** 2 for r in rewards) / n) ** 0.5
+            return [(r - mean) / max(std, 1e-6 if self.min_std is None else self.min_std) for r in rewards]
+        raise ValueError(f"Unknown advantage estimator {self.kind!r}.")
 
 
 class advantages:
-    """Advantage estimators for RL recipes (Wave 2)."""
+    """Advantage estimators: ``grad.with_advantages(groups, advantages.GroupStd())``.
+
+    Each maps one group's rewards ``r`` to advantages:
+
+    * ``GroupStd(min_std=1e-6)``: ``(r - mean) / max(std, min_std)`` (GRPO). A larger
+      ``min_std`` (say 0.1) stops near-equal continuous rewards from becoming unit advantages.
+    * ``GroupMean()``: ``r - mean`` (Dr. GRPO; the safer choice for continuous rewards).
+    * ``RLOO()``: ``r_i - mean of the others`` (needs 2 or more rollouts a group).
+    """
 
     @staticmethod
-    def GroupStd() -> AdvantageSpec:
+    def GroupStd(min_std: float = 1e-6) -> AdvantageSpec:
         """Normalise by the group mean and standard deviation (the default)."""
-        return AdvantageSpec(kind="group_std")
+        if not min_std > 0:
+            raise ValueError(f"min_std must be positive, got {min_std}.")
+        return AdvantageSpec(kind="group_std", min_std=float(min_std))
 
     @staticmethod
     def GroupMean() -> AdvantageSpec:

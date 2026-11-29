@@ -1,0 +1,518 @@
+"""The rollout runner with fake policies: segments, outcomes, timeouts, teardown, concurrency,
+async environments, and with_advantages in closed form. No server: test_live_rl.py runs the
+same loop on the CPU trainer worker."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+import unittest
+from typing import Any
+from unittest import mock
+
+import _fakes  # noqa: F401  (puts the SDK on sys.path)
+
+import grad
+from grad import Environment, Observation, Rubric, Scorer, Task, TrainerOpError, Trajectory, advantages, environments
+from grad import _rollouts
+from grad.policies import PolicyError, TurnRequest, TurnResult
+
+EOT = 999
+
+
+def calculator(expression: str) -> str:
+    """Evaluate an arithmetic expression."""
+    return str(eval(expression, {"__builtins__": {}}))  # noqa: S307 - test fixture
+
+
+def correct(t: Trajectory) -> bool:
+    return t.text.rsplit(" ", 1)[-1] == t.expected_output
+
+
+TASKS = [Task(prompt=f"What is {a} * {b}?", expected_output=str(a * b), id=f"t{i}", metadata={"expr": f"{a} * {b}"}) for i, (a, b) in enumerate([(12, 7), (31, 3), (5, 5)])]
+
+
+def calc_env(**kw: Any) -> grad.ToolsEnvironment:
+    return environments.Tools([calculator], rubric=Rubric([Scorer("correct", fn=correct)]), max_turns=4, **kw)
+
+
+class CalcPolicy:
+    """A token policy shaped like a trainer snapshot: turn 0 renders the chat, later turns
+    extend the trajectory's tokens by a delta; the 'model' calls the calculator once, then
+    answers with what it returned (or ``wrong`` on the given sample indexes)."""
+
+    label = "fake@0"
+
+    def __init__(self, *, wrong: set[str] | None = None, delay: float = 0.0, reset_on: int | None = None, unparsed: bool = False) -> None:
+        self.wrong = wrong or set()
+        self.delay = delay
+        self.reset_on = reset_on
+        self.unparsed = unparsed
+        self.calls = 0
+        self.lock = threading.Lock()
+
+    def info(self) -> dict[str, Any]:
+        return {"label": self.label, "trainer_id": "trn_fake", "snapshot_seq": 3, "step": 0}
+
+    def turn(self, req: TurnRequest) -> TurnResult:
+        with self.lock:
+            self.calls += 1
+        if self.delay:
+            time.sleep(self.delay)
+        turn = sum(1 for m in req.messages if m["role"] == "assistant")
+        if req.tokens is None:
+            prompt = [100 + i for i in range(3 * len(req.messages))]
+        elif self.reset_on == turn:
+            prompt = [400 + i for i in range(3 * len(req.messages))]
+        else:
+            prompt = list(req.tokens) + [200] * 3
+        last = req.messages[-1]
+        if self.unparsed:
+            msg = {"role": "assistant", "content": "<tool_call>{bad"}
+            return TurnResult(message=msg, text="<tool_call>{bad", parsed=False, prompt_tokens=prompt, tokens=[7, 8, EOT], logprobs=[-0.5, -0.5, -0.1])
+        if last["role"] == "user" or "error" in str(last["content"]):  # a tool error: call again
+            expr = next(m for m in req.messages if m["role"] == "user")["content"].removeprefix("What is ").removesuffix("?")
+            msg = {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "calculator", "arguments": json.dumps({"expression": expr})}}]}
+            tokens = [10, 11, 12, EOT]
+        else:
+            result = "0" if req.seed is not None and req.seed // 1000 % 2 == 0 and self.wrong else last["content"]
+            msg = {"role": "assistant", "content": f"The answer is {result}"}
+            tokens = [20, 21, EOT]
+        return TurnResult(message=msg, text=str(msg["content"]), prompt_tokens=prompt, tokens=tokens, logprobs=[-0.25] * len(tokens), reset=self.reset_on == turn and req.tokens is not None, usage={"prompt_tokens": len(prompt), "completion_tokens": len(tokens), "cost_usd": 0.001})
+
+
+class Runner(unittest.TestCase):
+    def test_tool_rollouts_build_exact_segments_scores_and_groups_in_task_order(self) -> None:
+        env = calc_env(tasks=TASKS)
+        groups = env.rollout_groups(CalcPolicy(), group_size=2, max_tokens=64)
+        self.assertEqual([g[0].task_id for g in groups], ["t0", "t1", "t2"])
+        t = groups[0][0]
+        self.assertEqual((t.finish_reason, t.turns, t.reward, t.scores), ("done", 2, 1.0, {"correct": 1.0}))
+        self.assertEqual([m["role"] for m in t.messages], ["user", "assistant", "tool", "assistant"])
+        self.assertEqual(t.messages[2]["content"], "84")
+        self.assertEqual(len(t.segments), 1)
+        seg = t.segments[0]
+        # turn 0: 3 prompt tokens + 4 sampled; turn 1: 3 delta tokens + 3 sampled
+        self.assertEqual(seg.tokens, [100, 101, 102, 10, 11, 12, EOT, 200, 200, 200, 20, 21, EOT])
+        self.assertEqual(seg.weights, [0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1])
+        self.assertEqual(seg.turn_ids, [-1, -1, -1, 0, 0, 0, 0, -1, -1, -1, 1, 1, 1])
+        self.assertEqual(seg.sampling_logprobs[:4], [0.0, 0.0, 0.0, -0.25])
+        self.assertTrue(all(len(x) == len(seg.tokens) for x in (seg.weights, seg.sampling_logprobs, seg.turn_ids)))
+        self.assertEqual(t.usage["completion_tokens"], 7)
+        self.assertAlmostEqual(t.usage["cost_usd"], 0.002)
+        self.assertEqual(t.policy["snapshot_seq"], 3)
+        self.assertEqual(t.sampling, {"temperature": 1.0, "top_p": 1.0, "max_tokens": 64})
+        self.assertEqual((t.task_index, t.sample_index), (0, 0))
+        self.assertNotIn("segments", t.to_record())
+        self.assertNotIn("reward", t.to_record())
+        m = grad.rollout_metrics(groups)
+        self.assertEqual((m["rollouts"], m["mean_reward"], m["error_rate"], m["timeout_rate"], m["mean_turns"]), (6.0, 1.0, 0.0, 0.0, 2.0))
+
+    def test_iter_rollout_groups_streams_groups_as_they_finish(self) -> None:
+        class SlowFirst(CalcPolicy):
+            def turn(self, req: TurnRequest) -> TurnResult:
+                if "12 * 7" in req.messages[0]["content"]:
+                    time.sleep(0.3)
+                return super().turn(req)
+
+        env = calc_env()
+        order = [g[0].task_id for g in env.iter_rollout_groups(SlowFirst(), TASKS, group_size=2)]
+        self.assertEqual(order[-1], "t0")
+        self.assertEqual(sorted(order), ["t0", "t1", "t2"])
+
+    def test_a_reset_opens_a_new_segment(self) -> None:
+        groups = calc_env().rollout_groups(CalcPolicy(reset_on=1), TASKS[:1], group_size=1)
+        t = groups[0][0]
+        self.assertEqual(len(t.segments), 2)
+        self.assertEqual(t.segments[1].tokens[:3], [400, 401, 402])
+        self.assertEqual(t.segments[1].weights[0], 0.0)
+        self.assertEqual(t.metrics["resets"], 1.0)
+        self.assertEqual(grad.rollout_metrics(groups)["reset_rate"], 1.0)
+        self.assertEqual(len(grad.Datum.from_trajectory(t, 0.5)), 2)
+
+    def test_prompt_tokens_that_do_not_extend_the_trajectory_are_an_error(self) -> None:
+        class Broken(CalcPolicy):
+            def turn(self, req: TurnRequest) -> TurnResult:
+                out = super().turn(req)
+                if req.tokens is not None:
+                    out.prompt_tokens = [1] + list(out.prompt_tokens or [])[1:]
+                return out
+
+        t = calc_env().rollout_groups(Broken(), TASKS[:1], group_size=1)[0][0]
+        self.assertEqual(t.finish_reason, "error")
+        self.assertIn("do not extend", t.error or "")
+
+    def test_an_unparsed_reply_goes_to_the_environment_as_text_and_ends_the_rollout(self) -> None:
+        groups = calc_env().rollout_groups(CalcPolicy(unparsed=True), TASKS[:1], group_size=2)
+        t = groups[0][0]
+        self.assertEqual((t.finish_reason, t.turns, t.reward), ("done", 1, 0.0))
+        self.assertEqual(t.messages[-1], {"role": "assistant", "content": "<tool_call>{bad"})
+        self.assertEqual(t.segments[0].weights[-3:], [1.0, 1.0, 1.0])  # trained on: the policy's mistake
+        self.assertEqual(grad.rollout_metrics(groups)["parse_fail_rate"], 1.0)
+
+    def test_length_and_context_full_end_the_rollout_and_are_trained_on(self) -> None:
+        class Truncated(CalcPolicy):
+            def turn(self, req: TurnRequest) -> TurnResult:
+                out = super().turn(req)
+                out.finish_reason = "length"
+                return out
+
+        t = calc_env().rollout_groups(Truncated(), TASKS[:1], group_size=1)[0][0]
+        self.assertEqual((t.finish_reason, t.turns, t.failed), ("length", 1, False))
+        self.assertEqual(grad.rollout_metrics([[t]])["truncation_rate"], 1.0)
+
+    def test_max_turns_and_observation_rewards(self) -> None:
+        class Loop(Environment[None]):
+            def step(self, handle: None, action: grad.Action) -> Observation:
+                return Observation(text="again", reward=0.25)
+
+            def evaluate(self, handle: None, trajectory: Trajectory) -> float:
+                return 0.5
+
+        t = Loop(max_turns=2).rollout_groups(CalcPolicy(), TASKS[:1], group_size=1)[0][0]
+        self.assertEqual((t.finish_reason, t.turns), ("max_turns", 2))
+        self.assertEqual(t.scores, {"reward": 0.5, "step_reward": 0.5})
+        self.assertEqual(t.reward, 0.5)  # no rubric: the scores weighted equally
+        self.assertEqual(t.messages[2], {"role": "user", "content": "again", "train": False})
+
+    def test_an_invalid_continuation_ends_the_rollout_like_a_truncation(self) -> None:
+        class NoContinue(CalcPolicy):
+            def turn(self, req: TurnRequest) -> TurnResult:
+                if req.tokens is not None:
+                    raise grad.GradAPIError(status=422, code="invalid_continuation", title="x", detail="the last turn did not end with the end-of-turn token", request_id=None, method="POST", url="u")
+                return super().turn(req)
+
+        t = calc_env().rollout_groups(NoContinue(), TASKS[:1], group_size=1)[0][0]
+        self.assertEqual((t.finish_reason, t.turns), ("length", 1))
+
+
+class Failures(unittest.TestCase):
+    def test_a_hung_environment_times_out_tears_down_and_the_others_finish(self) -> None:
+        release = threading.Event()
+        torn: list[Any] = []
+
+        class Hangs(Environment[dict[str, Any]]):
+            def setup(self, task: Task, rollout_id: str) -> dict[str, Any]:
+                return {"task": task.id}
+
+            def step(self, handle: dict[str, Any], action: grad.Action) -> Observation:
+                if handle["task"] == "t1":
+                    release.wait(10)
+                return Observation(done=True)
+
+            def evaluate(self, handle: dict[str, Any], trajectory: Trajectory) -> float:
+                return 1.0
+
+            def teardown(self, handle: dict[str, Any]) -> None:
+                torn.append(handle["task"])
+
+        start = time.monotonic()
+        groups = Hangs().rollout_groups(CalcPolicy(), TASKS, group_size=2, max_concurrency=3, timeout_s=0.3)
+        self.assertLess(time.monotonic() - start, 5)
+        by_task = {g[0].task_id: g for g in groups}
+        self.assertEqual([t.finish_reason for t in by_task["t1"]], ["timeout", "timeout"])
+        self.assertTrue(all(t.failed and t.reward is None for t in by_task["t1"]))
+        self.assertIn("timeout_s=0.3", by_task["t1"][0].error or "")
+        self.assertEqual([t.finish_reason for t in by_task["t0"] + by_task["t2"]], ["done"] * 4)
+        self.assertEqual(sorted(torn), ["t0", "t0", "t1", "t1", "t2", "t2"])  # teardown ran for the hung ones too
+        self.assertEqual(grad.rollout_metrics(groups)["timeout_rate"], 2 / 6)
+        release.set()
+
+    def test_waiting_for_the_policy_does_not_count_against_timeout_s(self) -> None:
+        t = calc_env().rollout_groups(CalcPolicy(delay=0.15), TASKS[:1], group_size=1, timeout_s=0.1)[0][0]
+        self.assertEqual(t.finish_reason, "done")
+        self.assertLess(t.metrics["env_seconds"], 0.1)
+
+    def test_when_every_slot_is_held_by_a_hung_call_it_raises_environment_hung(self) -> None:
+        release = threading.Event()
+
+        class AllHang(Environment[None]):
+            def step(self, handle: None, action: grad.Action) -> Observation:
+                release.wait(10)
+                return Observation(done=True)
+
+        with self.assertRaises(grad.EnvironmentHung):
+            list(AllHang().iter_rollout_groups(CalcPolicy(), TASKS, group_size=2, max_concurrency=2, timeout_s=0.1))
+        release.set()
+
+    def test_an_async_environment_runs_on_the_shared_loop_and_a_hung_call_is_cancelled(self) -> None:
+        cancelled: list[str] = []
+        loops: set[int] = set()
+
+        class AsyncEnv(Environment[str]):
+            async def setup(self, task: Task, rollout_id: str) -> str:
+                loops.add(id(asyncio.get_running_loop()))
+                return str(task.id)
+
+            async def step(self, handle: str, action: grad.Action) -> Observation:
+                if handle == "t2":
+                    try:
+                        await asyncio.sleep(10)
+                    except asyncio.CancelledError:
+                        cancelled.append(handle)
+                        raise
+                await asyncio.sleep(0.01)
+                return Observation(done=True)
+
+            async def evaluate(self, handle: str, trajectory: Trajectory) -> dict[str, float]:
+                return {"ok": 1.0}
+
+        groups = AsyncEnv().rollout_groups(CalcPolicy(), TASKS, group_size=2, timeout_s=0.3)
+        reasons = {g[0].task_id: [t.finish_reason for t in g] for g in groups}
+        self.assertEqual(reasons, {"t0": ["done", "done"], "t1": ["done", "done"], "t2": ["timeout", "timeout"]})
+        self.assertEqual(len(loops), 1)
+        for _ in range(50):
+            if len(cancelled) == 2:
+                break
+            time.sleep(0.02)
+        self.assertEqual(cancelled, ["t2", "t2"])
+
+    def test_a_flaky_tool_is_returned_to_the_model_as_a_tool_error(self) -> None:
+        calls = {"n": 0}
+
+        def flaky(expression: str) -> str:
+            """Evaluate, failing every other call."""
+            calls["n"] += 1
+            if calls["n"] % 2:
+                raise ConnectionError("upstream reset")
+            return calculator(expression)
+
+        env = environments.Tools([flaky], rubric=Rubric([Scorer("correct", fn=correct)]), max_turns=4)
+        env.functions = {"calculator": flaky}  # the policy calls it "calculator"
+        t = env.rollout_groups(CalcPolicy(), TASKS[:1], group_size=1, max_concurrency=1)[0][0]
+        self.assertIn("ConnectionError: upstream reset", t.messages[2]["content"])
+        self.assertEqual([m["role"] for m in t.messages], ["user", "assistant", "tool", "assistant", "tool", "assistant"])
+        self.assertEqual((t.finish_reason, t.turns, t.reward), ("done", 3, 1.0))
+
+    def test_setup_is_retried_once_and_step_and_evaluate_errors_are_typed(self) -> None:
+        attempts: dict[str, int] = {}
+
+        class Flaky(Environment[str]):
+            def setup(self, task: Task, rollout_id: str) -> str:
+                attempts[rollout_id] = attempts.get(rollout_id, 0) + 1
+                if task.id == "t0" and attempts[rollout_id] == 1:
+                    raise OSError("first setup fails")
+                if task.id == "t1":
+                    raise OSError("setup always fails")
+                return str(task.id)
+
+            def step(self, handle: str, action: grad.Action) -> Observation:
+                if handle == "t2":
+                    raise ValueError("step broke")
+                return Observation(done=True)
+
+            def evaluate(self, handle: str, trajectory: Trajectory) -> float:
+                return 1.0
+
+        groups = {g[0].task_id: g[0] for g in Flaky().rollout_groups(CalcPolicy(), TASKS, group_size=1)}
+        self.assertEqual(groups["t0"].finish_reason, "done")
+        self.assertEqual((groups["t1"].finish_reason, groups["t1"].error), ("error", "OSError: setup always fails"))
+        self.assertEqual((groups["t2"].finish_reason, groups["t2"].error), ("error", "ValueError: step broke"))
+        self.assertEqual(sorted(attempts.values()), [1, 2, 2])
+
+    def test_evaluate_must_return_scores_in_range(self) -> None:
+        class Bad(Environment[None]):
+            def evaluate(self, handle: None, trajectory: Trajectory) -> float:
+                return 3.0
+
+        t = Bad().rollout_groups(CalcPolicy(), TASKS[:1], group_size=1)[0][0]
+        self.assertEqual(t.finish_reason, "error")
+        self.assertIn("[0, 1]", t.error or "")
+
+    def test_a_policy_error_fails_the_rollout_and_a_fatal_one_stops_everything_once(self) -> None:
+        class Flaky(CalcPolicy):
+            def turn(self, req: TurnRequest) -> TurnResult:
+                if "31 * 3" in req.messages[0]["content"]:
+                    raise PolicyError("endpoint answered 503")
+                return super().turn(req)
+
+        groups = {g[0].task_id: g[0] for g in calc_env().rollout_groups(Flaky(), TASKS, group_size=1)}
+        self.assertEqual(groups["t1"].finish_reason, "error")
+        self.assertIn("policy: PolicyError", groups["t1"].error or "")
+
+        torn: list[str] = []
+
+        class Torn(Environment[str]):
+            def setup(self, task: Task, rollout_id: str) -> str:
+                return str(task.id)
+
+            def teardown(self, handle: str) -> None:
+                torn.append(handle)
+
+        class Broke(CalcPolicy):
+            def turn(self, req: TurnRequest) -> TurnResult:
+                time.sleep(0.05)
+                raise TrainerOpError({"id": "op_1", "type": "sample", "seq": None, "error": {"code": "budget_exceeded", "message": "cap"}})
+
+        with self.assertRaises(TrainerOpError) as ctx:
+            Torn().rollout_groups(Broke(), TASKS * 4, group_size=2, max_concurrency=4)
+        self.assertEqual(ctx.exception.code, "budget_exceeded")
+        self.assertEqual(len(torn), 4)  # only the live ones were set up, and all were torn down
+
+    def test_a_bug_in_a_policy_is_raised(self) -> None:
+        class Bug(CalcPolicy):
+            def turn(self, req: TurnRequest) -> TurnResult:
+                raise KeyError("oops")
+
+        with self.assertRaises(KeyError):
+            calc_env().rollout_groups(Bug(), TASKS, group_size=1)
+
+    def test_live_handles_never_exceed_max_concurrency(self) -> None:
+        lock = threading.Lock()
+        state = {"live": 0, "peak": 0}
+
+        class Counted(Environment[None]):
+            def setup(self, task: Task, rollout_id: str) -> None:
+                with lock:
+                    state["live"] += 1
+                    state["peak"] = max(state["peak"], state["live"])
+
+            def step(self, handle: None, action: grad.Action) -> Observation:
+                time.sleep(0.005)
+                return Observation(done=True)
+
+            def evaluate(self, handle: None, trajectory: Trajectory) -> float:
+                return 0.0
+
+            def teardown(self, handle: None) -> None:
+                with lock:
+                    state["live"] -= 1
+
+        groups = Counted().rollout_groups(CalcPolicy(), TASKS * 8, group_size=4, max_concurrency=6)  # 96 rollouts, 16x the limit
+        self.assertEqual(sum(len(g) for g in groups), 96)
+        self.assertLessEqual(state["peak"], 6)
+        self.assertEqual(state["live"], 0)
+
+    def test_leaving_the_iterator_early_stops_and_tears_down(self) -> None:
+        torn: list[str] = []
+
+        class Slow(Environment[str]):
+            def setup(self, task: Task, rollout_id: str) -> str:
+                return str(task.id)
+
+            def step(self, handle: str, action: grad.Action) -> Observation:
+                if handle != "t0":
+                    time.sleep(0.2)
+                return Observation(done=True)
+
+            def evaluate(self, handle: str, trajectory: Trajectory) -> float:
+                return 1.0
+
+            def teardown(self, handle: str) -> None:
+                torn.append(handle)
+
+        it = Slow().iter_rollout_groups(CalcPolicy(), TASKS, group_size=1)
+        first = next(it)
+        it.close()
+        self.assertEqual(first[0].task_id, "t0")
+        self.assertEqual(sorted(torn), ["t0", "t1", "t2"])
+
+    def test_a_judge_is_refused_in_training_rollouts(self) -> None:
+        env = environments.Tools([calculator], rubric=Rubric([grad.Judge(model="qwen/qwen3-32b")]))
+        with self.assertRaisesRegex(ValueError, "Judge items"):
+            env.rollout_groups(CalcPolicy(), TASKS)
+
+    def test_bad_arguments(self) -> None:
+        env = calc_env()
+        with self.assertRaises(ValueError):
+            env.rollout_groups(CalcPolicy(), [])
+        with self.assertRaises(ValueError):
+            env.rollout_groups(CalcPolicy(), None)
+        with self.assertRaises(ValueError):
+            env.rollout_groups(CalcPolicy(), TASKS, group_size=0)
+        with self.assertRaises(ValueError):
+            env.rollout_groups(CalcPolicy(), TASKS, timeout_s=0)
+        with self.assertRaises(TypeError):
+            env.rollout_groups(object(), TASKS)
+        with self.assertRaises(TypeError):
+            env.rollout_groups(CalcPolicy(), [3])
+        records = [{"prompt": "What is 2 * 3?", "expected_output": "6", "id": "r1"}]
+        self.assertEqual(env.rollout_groups(CalcPolicy(), records, group_size=1)[0][0].reward, 1.0)
+
+
+def traj(reward: float | None, *, reason: str = "done", top_p: float = 1.0, temperature: float = 1.0, tokens: bool = True) -> Trajectory:
+    t = Trajectory(reward=reward, finish_reason=reason, sampling={"temperature": temperature, "top_p": top_p}, policy={"trainer_id": "trn_x", "snapshot_seq": 5})
+    if tokens:
+        seg = grad.TokenSegment()
+        seg.add([1, 2])
+        seg.add([3, 4], 0, [-0.5, -0.25])
+        t.segments.append(seg)
+    return t
+
+
+class Advantages(unittest.TestCase):
+    def test_estimators_in_closed_form(self) -> None:
+        r = [1.0, 0.0, 0.0, 1.0]
+        self.assertEqual(advantages.GroupMean()(r), [0.5, -0.5, -0.5, 0.5])
+        self.assertEqual(advantages.GroupStd()(r), [1.0, -1.0, -1.0, 1.0])  # std 0.5
+        for got, want in zip(advantages.RLOO()(r), [2 / 3, -2 / 3, -2 / 3, 2 / 3]):
+            self.assertAlmostEqual(got, want, places=12)
+        self.assertAlmostEqual(advantages.GroupStd(min_std=1.0)([0.6, 0.4])[0], 0.1)  # std 0.1 < min_std: divided by 1
+        self.assertAlmostEqual(advantages.GroupStd()([0.6, 0.4])[0], 1.0)
+        self.assertEqual(advantages.GroupStd()([1.0, 1.0]), [0.0, 0.0])  # constant: 0, not NaN
+        with self.assertRaises(ValueError):
+            advantages.RLOO()([1.0])
+        with self.assertRaises(ValueError):
+            advantages.GroupStd(min_std=0)
+
+    def test_with_advantages_builds_datums_and_drops_what_it_should(self) -> None:
+        groups = [
+            [traj(1.0), traj(0.0), traj(None, reason="timeout")],  # the timeout is dropped
+            [traj(0.5), traj(0.5)],  # zero variance: skipped
+            [traj(1.0), traj(None, reason="error")],  # one left: skipped
+        ]
+        batch = grad.with_advantages(groups, advantages.GroupMean())
+        self.assertEqual(len(batch), 2)
+        self.assertEqual(batch.temperature, 1.0)
+        self.assertEqual(batch[0].advantages, [0.0, 0.0, 0.5, 0.5])
+        self.assertEqual(batch[1].advantages, [0.0, 0.0, -0.5, -0.5])
+        self.assertEqual(batch[0].sampling_logprobs, [0.0, 0.0, -0.5, -0.25])
+        self.assertEqual(batch[0].weights, [0.0, 0.0, 1.0, 1.0])
+        self.assertEqual(batch.sources, [("trn_x", 5), ("trn_x", 5)])
+        self.assertEqual((batch.metrics["groups_used"], batch.metrics["groups_skipped"], batch.metrics["datums"]), (1.0, 2.0, 2.0))
+        self.assertEqual(batch.metrics["timeout_rate"], 1 / 7)
+        kept = grad.with_advantages([[traj(0.5), traj(0.5)]], skip_zero_var=None)
+        self.assertEqual([d.advantages for d in kept], [[0.0] * 4, [0.0] * 4])
+        self.assertEqual(grad.mean_reward(groups), (1 + 0 + 0.5 + 0.5 + 1) / 5)
+
+    def test_with_advantages_refuses_what_cannot_train(self) -> None:
+        with self.assertRaisesRegex(ValueError, "top_p=0.9"):
+            grad.with_advantages([[traj(1.0, top_p=0.9), traj(0.0)]])
+        with self.assertRaisesRegex(ValueError, "different temperatures"):
+            grad.with_advantages([[traj(1.0), traj(0.0)], [traj(1.0, temperature=0.7), traj(0.0, temperature=0.7)]])
+        with self.assertRaisesRegex(ValueError, "no tokens"):
+            grad.with_advantages([[traj(1.0, tokens=False), traj(0.0)]])
+        with self.assertRaisesRegex(ValueError, "no tokens"):
+            grad.Datum.from_trajectory(traj(1.0, tokens=False))
+        self.assertEqual(grad.with_advantages([]).metrics, {"groups": 0.0, "groups_used": 0.0, "groups_skipped": 0.0, "datums": 0.0})
+
+    def test_rollout_tokens_round_trip_to_with_advantages(self) -> None:
+        groups = calc_env().rollout_groups(CalcPolicy(wrong={"x"}), TASKS[:2], group_size=4, seed=1)
+        batch = grad.with_advantages(groups)
+        for d in batch:
+            self.assertEqual(d.tokens[0], 100)
+            self.assertEqual({a for a, w in zip(d.advantages, d.weights) if not w}, {0.0})
+
+
+class Patches(unittest.TestCase):
+    def test_teardown_timeout_constant_bounds_the_stop(self) -> None:
+        release = threading.Event()
+
+        class Stuck(Environment[None]):
+            def teardown(self, handle: None) -> None:
+                release.wait(10)
+
+        with mock.patch.object(_rollouts, "TEARDOWN_S", 0.2):
+            start = time.monotonic()
+            it = Stuck().iter_rollout_groups(CalcPolicy(delay=0.5), TASKS, group_size=1)
+            with self.assertRaises(KeyboardInterrupt):
+                with mock.patch.object(_rollouts.queue.Queue, "get", side_effect=KeyboardInterrupt):
+                    next(it)
+            self.assertLess(time.monotonic() - start, 3)
+        release.set()
+
+
+if __name__ == "__main__":
+    unittest.main()

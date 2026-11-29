@@ -67,6 +67,7 @@ RESULTS: dict[str, Any] = {
     "save_state": {"type": "save_state", "checkpoint": {"id": "ckpt_1", "step": 1}},
     "export": {"type": "export", "artifact": {"id": "art_1", "name": "my-lora", "version": "2026-11-29-1"}},
     "render": {"type": "render", "data": [{"tokens": i32([5, 6, 7]), "weights": f32([0, 0, 1]), "truncated": False}]},
+    "snapshot": {"type": "snapshot", "snapshot": {"seq": 1, "step": 0}},
 }
 
 
@@ -85,6 +86,11 @@ class FakeTrainerServer:
         self.post_faults: list[Any] = []  # replies (or exceptions) for the next op POSTs, before the real answer
         self.forward_logprobs: list[dict[str, str]] = []
         self.storage: dict[str, Any] = {}
+        self.lane_ops: dict[str, dict[str, Any]] = {}
+        self.lane_bodies: dict[str, dict[str, Any]] = {}
+        self.lane_faults: list[Any] = []
+        self.released: list[int] = []
+        self.waits: list[list[str]] = []
 
     def finish(self, seq: int, *, result: Any = None, error: dict[str, Any] | None = None, result_url: str | None = None) -> None:
         op = self.ops[seq]
@@ -99,10 +105,71 @@ class FakeTrainerServer:
             return {"type": "forward", "logprobs": self.forward_logprobs, "loss": None, "loss_sum": None, "weight_sum": None, "metrics": None}
         return self.results[op["type"]]
 
+    def lane(self, sent: Sent) -> Reply | None:
+        """The snapshot routes and ops/wait (sample-lane ops have an id, no seq)."""
+        path = sent.path
+        base = f"/v1/trainers/{TID}/snapshots"
+        if sent.method == "POST" and path.startswith(base) and path.endswith("/sample"):
+            body = sent.json
+            key = body["request_key"]
+            if self.lane_faults:
+                fault = self.lane_faults.pop(0)
+                if isinstance(fault, tuple):
+                    self._lane_insert(int(path.split("/")[-2]), key, body)
+                    return fault[1]
+                return fault
+            for op in self.lane_ops.values():
+                if op["request_key"] == key:
+                    return json_reply(op, 200)
+            return json_reply(self._lane_insert(int(path.split("/")[-2]), key, body), 202)
+        if sent.method == "DELETE" and path.startswith(base + "/"):
+            seq = int(path.rsplit("/", 1)[1])
+            self.released.append(seq)
+            return json_reply({"trainer_id": TID, "seq": seq, "step": 0, "status": "released", "created_at": "t", "last_sample_at": None, "released_at": "t"})
+        if sent.method == "GET" and path == base:
+            return json_reply({"data": [{"trainer_id": TID, "seq": 3, "step": 2, "status": "live", "created_at": "t", "last_sample_at": None, "released_at": None}]})
+        if sent.method == "POST" and path == f"/v1/trainers/{TID}/ops/wait":
+            ids = sent.json["ids"]
+            self.waits.append(ids)
+            by_id = {op["id"]: op for op in [*self.ops.values(), *self.lane_ops.values()]}
+            if self.auto:
+                for i in ids:
+                    op = by_id.get(i)
+                    if op is not None and op["status"] == "queued":
+                        if op["seq"] is None:
+                            op.update(status="done", result=self.lane_result(op))
+                        else:
+                            self.finish(op["seq"])
+            done = [by_id[i] for i in ids if i in by_id and by_id[i]["status"] in ("done", "failed")]
+            if not done:
+                self.clock.now += float(sent.json["wait_s"])
+            return json_reply({"data": done})
+        return None
+
+    def _lane_insert(self, snapshot_seq: int, key: str, body: dict[str, Any]) -> dict[str, Any]:
+        n = len(self.lane_ops) + 1
+        op = {"id": f"op_lane{n:020d}", "trainer_id": TID, "seq": None, "lane": "sample", "snapshot_seq": snapshot_seq, "request_key": key, "type": "sample", "status": "queued", "result_url": None, "error": None, "usage": {"tokens": 9, "cost_usd": 0.002}, "compute_ms": None}
+        self.lane_ops[op["id"]] = op
+        self.lane_bodies[op["id"]] = body
+        return dict(op)
+
+    def lane_result(self, op: dict[str, Any]) -> Any:
+        body = self.lane_bodies[op["id"]]
+        prompt = body["prompts"][0]
+        if "continue" in prompt:
+            prompt_tokens = unpack(prompt["continue"]["tokens"]) + [50, 51]
+        else:
+            prompt_tokens = [5, 6]
+        msg = {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "calc", "arguments": "{}"}}]}
+        return {"type": "sample", "results": [{"prompt_tokens": i32(prompt_tokens), "reset": False, "samples": [{"tokens": i32([7, 8]), "logprobs": f32([-0.5, -0.25]), "text": "x", "finish_reason": "stop", "message": msg, "parsed": True}]}]}
+
     def __call__(self, sent: Sent) -> Reply | BaseException:
         path = sent.path
         if sent.url.startswith("https://storage.test/"):
             return json_reply(self.storage[sent.url])
+        lane = self.lane(sent)
+        if lane is not None:
+            return lane
         if sent.method == "POST" and path == "/v1/trainers":
             return json_reply(trainer_json(next_seq=self.next_seq, status="queued"), 202)
         if sent.method == "GET" and path == f"/v1/trainers/{TID}":
@@ -309,6 +376,113 @@ class AsyncBridge(unittest.TestCase):
         broken["on"] = False
         server.finish(1)
         self.assertEqual(fut.result().checkpoint.id, "ckpt_1")
+
+
+class Phase2(unittest.TestCase):
+    def test_rl_losses_temperature_and_snapshot_weights_on_the_wire(self) -> None:
+        trainer, _, sender = setup()
+        d = Datum(tokens=[5, 6, 7], weights=[0, 1, 1], sampling_logprobs=[0, -0.5, -0.25], advantages=[0, 1, 1])
+        trainer.forward_backward([d], loss=losses.PPO(clip_low=0.2, clip_high=0.28))
+        trainer.forward_backward([d], loss=losses.ImportanceSampling(scale=0.5), temperature=0.7)
+        trainer.forward([d], weights="snapshot:3", temperature=0.7)
+        trainer.forward_backward([d], loss=losses.CrossEntropy())
+        bodies = [s.json for s in op_posts(sender)]
+        self.assertEqual(bodies[0]["data"][0], {"tokens": i32([5, 6, 7]), "weights": f32([0, 1, 1]), "sampling_logprobs": f32([0, -0.5, -0.25]), "advantages": f32([0, 1, 1])})
+        self.assertEqual(bodies[0]["loss"], {"type": "ppo", "clip_low": 0.2, "clip_high": 0.28})
+        self.assertEqual(bodies[0]["temperature"], 1.0)  # an RL loss always says its temperature
+        self.assertEqual((bodies[1]["loss"], bodies[1]["temperature"]), ({"type": "importance_sampling", "scale": 0.5}, 0.7))
+        self.assertEqual((bodies[2]["weights"], bodies[2]["temperature"]), ("snapshot:3", 0.7))
+        self.assertNotIn("temperature", bodies[3])
+        with self.assertRaises(ValueError):
+            losses.PPO(clip_low=1.5)
+        with self.assertRaisesRegex(ValueError, "clip_low"):
+            trainer.forward_backward([d], loss=losses.CrossEntropy(scale=None).__class__(kind="importance_sampling", clip_low=0.1))
+
+    def test_snapshot_sample_uses_the_lane_and_ops_wait(self) -> None:
+        trainer, server, sender = setup()
+        server.auto = False
+        trainer.forward_backward([Datum(tokens=[1, 2], weights=[0, 1])])
+        trainer.optim_step(optim.AdamW(lr=1e-4))
+        with trainer.snapshot() as snap:
+            self.assertEqual(snap.seq, 3)
+            self.assertEqual(snap.label, f"{TID}@snapshot:3")
+            fut = snap.sample([{"role": "user", "content": "q"}], max_tokens=4, request_key="k1", deadline_s=60)
+            self.assertIsNone(fut.seq)
+            self.assertIn("sample lane", repr(fut))
+            post = [x for x in sender.sent if x.path.endswith("/snapshots/3/sample")][0]
+            self.assertEqual(post.json, {"prompts": [{"messages": [{"role": "user", "content": "q"}]}], "num_samples": 1, "max_tokens": 4, "temperature": 1.0, "top_p": 1.0, "request_key": "k1", "deadline_s": 60})
+            server.auto = True
+            out = fut.result()
+            self.assertEqual(server.waits[0][0], fut.op_id)  # the target first, then the train-lane ops
+            self.assertEqual(len(server.waits[0]), 4)
+            self.assertEqual(out.results[0].samples[0].message["tool_calls"][0]["function"]["name"], "calc")  # type: ignore[index]
+            self.assertTrue(out.results[0].samples[0].parsed)
+            self.assertFalse(out.results[0].reset)
+            self.assertEqual(snap.step, 0)
+            self.assertEqual(snap.label, f"{TID}@0")
+            self.assertEqual(snap.info(), {"label": f"{TID}@0", "trainer_id": TID, "snapshot_seq": 3, "step": 0})
+            self.assertEqual(trainer.snapshots()[0].status, "live")
+        self.assertEqual(server.released, [3])
+        self.assertIsNone(snap.release())  # idempotent
+        with self.assertRaises(grad.GradError):
+            snap.sample([[1]], max_tokens=1)
+
+    def test_a_lane_resend_after_a_lost_answer_returns_the_same_op(self) -> None:
+        trainer, server, sender = setup()
+        snap = trainer.snapshot()
+        server.lane_faults = [("after", reset())]  # created, then the connection dropped
+        fut = snap.sample([[1, 2]], max_tokens=2)
+        self.assertEqual(len(server.lane_ops), 1)
+        self.assertEqual(fut.result().results[0].samples[0].text, "x")
+        server.lane_faults = [problem(409, "too_many_snapshots", "full")]
+        refused = snap.sample([[1, 2]], max_tokens=2)
+        self.assertEqual(refused.exception().code, "too_many_snapshots")  # type: ignore[union-attr]
+
+    def test_snapshot_turn_continues_from_the_trajectory_tokens(self) -> None:
+        from grad.policies import TurnRequest
+
+        trainer, server, _ = setup()
+        snap = trainer.snapshot()
+        first = snap.turn(TurnRequest(messages=[{"role": "user", "content": "q"}], tools=[{"type": "function"}], max_tokens=8, temperature=0.7))
+        self.assertEqual((first.prompt_tokens, first.tokens, first.logprobs), ([5, 6], [7, 8], [-0.5, -0.25]))
+        self.assertEqual(first.usage, {"prompt_tokens": 2, "completion_tokens": 2, "cost_usd": 0.002})
+        msgs = [{"role": "user", "content": "q"}, first.message, {"role": "tool", "content": "4", "tool_call_id": "c1"}]
+        second = snap.turn(TurnRequest(messages=msgs, tokens=[5, 6, 7, 8], max_tokens=8, temperature=0.7, seed=4))
+        body = list(server.lane_bodies.values())[1]
+        self.assertEqual(body["prompts"][0]["continue"]["tokens"], i32([5, 6, 7, 8]))
+        self.assertEqual(body["prompts"][0]["continue"]["messages"][-1]["role"], "tool")
+        self.assertEqual((body["temperature"], body["seed"]), (0.7, 4))
+        self.assertEqual(second.prompt_tokens, [5, 6, 7, 8, 50, 51])
+
+    def test_a_trainer_policy_snapshots_samples_and_releases(self) -> None:
+        trainer, server, sender = setup()
+        env = grad.environments.Tools([], rubric=grad.Rubric([grad.Scorer("any", fn=lambda t: 1.0)]))
+        groups = env.rollout_groups(trainer, [grad.Task(prompt="q", id="t")], group_size=3)
+        t = groups[0][0]
+        self.assertEqual(t.segments[0].tokens, [5, 6, 7, 8])
+        self.assertEqual(t.policy, {"label": f"{TID}@0", "trainer_id": TID, "snapshot_seq": 1, "step": 0})
+        self.assertEqual(server.released, [1])
+        batch = grad.with_advantages([[t, groups[0][1]]], skip_zero_var=None)
+        trainer.optim_step(optim.AdamW(lr=1e-4))  # one step after the snapshot
+        fb = trainer.forward_backward(batch, loss=losses.PPO()).result()
+        self.assertEqual((fb.metrics.staleness_mean, fb.metrics.staleness_max), (1.0, 1))
+        self.assertEqual(op_posts(sender)[-1].json["temperature"], 1.0)
+        with self.assertRaisesRegex(ValueError, "temperature 1.0"):
+            trainer.forward_backward(batch, loss=losses.PPO(), temperature=0.7)
+        before = len(sender.sent)
+        empty = trainer.forward_backward(grad.Batch([], temperature=1.0), loss=losses.PPO())
+        self.assertEqual((empty.result().metrics.trained_tokens, len(sender.sent)), (0, before))  # no request
+
+    def test_recompute_logprobs_scores_the_batch_on_the_trainer(self) -> None:
+        trainer, server, sender = setup()
+        batch = grad.Batch([Datum(tokens=[1, 2, 3], weights=[0, 1, 1], sampling_logprobs=[0, -9, -9], advantages=[0, 1, 1])], temperature=0.7)
+        server.forward_logprobs = [f32([0, -0.5, -0.25])]
+        fresh = grad.recompute_logprobs(trainer, batch)
+        self.assertEqual(op_posts(sender)[-1].json["temperature"], 0.7)
+        self.assertEqual(fresh[0].sampling_logprobs, [0.0, -0.5, -0.25])
+        self.assertEqual(fresh[0].advantages, [0, 1, 1])
+        self.assertEqual(fresh.temperature, 0.7)
+        self.assertEqual(len(grad.recompute_logprobs(trainer, grad.Batch([]))), 0)
 
 
 class Retries(unittest.TestCase):

@@ -30,6 +30,7 @@ import importlib
 import numbers
 import sys
 import threading
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
@@ -37,7 +38,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 from ._errors import APIConnectionError, GradAPIError, GradError, NotAvailableInV0Error, TrainerOpError, WaitTimeoutError
 from ._models import APIObject, Artifact, AttrDict, Page, _attrdict
 from ._resources import DEFAULT_WAIT_TIMEOUT, _Resource
-from .records import PreferencePair, Record
+from .records import PreferencePair, Record, Trajectory
 from .specs import AdamWSpec, AdapterSpec, losses
 
 if TYPE_CHECKING:
@@ -57,6 +58,8 @@ __all__ = [
     "SampleResult",
     "SampledPrompt",
     "SaveStateResult",
+    "Snapshot",
+    "SnapshotInfo",
     "Trainer",
     "Trainers",
     "masked_mean",
@@ -79,6 +82,13 @@ LONG_POLL_S = 30.0
 CLOSE_POLL_S = 1.0
 #: Ops one long-poll returns at most.
 OPS_PAGE_LIMIT = 200
+#: Long-poll length while snapshot samples are outstanding: short, because a wait only covers the
+#: ops known when it started, and rollouts submit new samples all the time.
+LANE_POLL_S = 2.0
+#: Ids one ``ops/wait`` takes at most.
+WAIT_IDS_MAX = 1024
+#: A snapshot sample's server deadline: queued longer, it fails ``deadline_exceeded`` unrun and unbilled.
+SAMPLE_DEADLINE_S = 900
 #: Failed background polls in a row (each already retried by the transport) before awaited ops fail.
 MAX_POLL_FAILURES = 20
 _FINISHED = ("done", "failed")
@@ -149,27 +159,49 @@ def _values(x: Any) -> builtins.list[Any]:
 
 @dataclass
 class Datum:
-    """A token datum: ``tokens`` (length T) with optional per-token ``weights`` and ``coefficients``.
+    """A token datum: ``tokens`` (length T) with optional per-token arrays.
 
     Index ``i`` means token ``i`` in every array: ``weights[i]`` weights predicting ``tokens[i]``
-    from ``tokens[:i]`` (cross-entropy) and ``coefficients[i]`` is the linear loss's
-    d(loss)/d(logprob). Nothing predicts token 0, so ``weights[0]`` and ``coefficients[0]``
-    must be 0. Arrays may be lists, ``array.array``, numpy or torch arrays. For chats pass
-    ``Record(messages=...)`` or ``{"messages": ..., "train_on": ..., "thinking": ...}``.
+    from ``tokens[:i]`` (cross-entropy; the mask of the RL losses), ``coefficients[i]`` is the
+    linear loss's d(loss)/d(logprob), and the RL losses read ``sampling_logprobs[i]`` (the
+    log-prob the token had when it was sampled) and ``advantages[i]``. Nothing predicts token
+    0, so every array's ``[0]`` must be 0. Arrays may be lists, ``array.array``, numpy or torch
+    arrays. For chats pass ``Record(messages=...)`` or ``{"messages": ..., "train_on": ...}``.
     """
 
     tokens: Any
     weights: Any = None
     coefficients: Any = None
+    sampling_logprobs: Any = None
+    advantages: Any = None
 
     def to_dict(self) -> dict[str, Any]:
         """The wire form (tensors base64-encoded)."""
         out: dict[str, Any] = {"tokens": encode_tensor(self.tokens, "int32")}
-        if self.weights is not None:
-            out["weights"] = encode_tensor(self.weights, "float32")
-        if self.coefficients is not None:
-            out["coefficients"] = encode_tensor(self.coefficients, "float32")
+        for name in ("weights", "coefficients", "sampling_logprobs", "advantages"):
+            value = getattr(self, name)
+            if value is not None:
+                out[name] = encode_tensor(value, "float32")
         return out
+
+    @classmethod
+    def from_trajectory(cls, trajectory: Trajectory, advantage: float = 0.0) -> builtins.list[Datum]:
+        """The datums a rollout trains: one per token segment, with its sampled ``weights`` and
+        ``sampling_logprobs``, and ``advantage`` on every sampled token (0 elsewhere)."""
+        if not trajectory.segments:
+            raise ValueError(
+                f"Trajectory {trajectory.rollout_id or ''} has no tokens: it came from a message-level policy "
+                "(policies.OpenAI) or never sampled. Train on rollouts of a trainer or a snapshot."
+            )
+        return [
+            cls(
+                tokens=list(seg.tokens),
+                weights=list(seg.weights),
+                sampling_logprobs=list(seg.sampling_logprobs),
+                advantages=[advantage if w else 0.0 for w in seg.weights],
+            )
+            for seg in trajectory.segments
+        ]
 
     @classmethod
     def from_sample(cls, prompt_tokens: Any, sample: Any) -> Datum:
@@ -192,7 +224,7 @@ class RenderedDatum(Datum):
     truncated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return Datum(self.tokens, self.weights, self.coefficients).to_dict()
+        return Datum(self.tokens, self.weights, self.coefficients, self.sampling_logprobs, self.advantages).to_dict()
 
 
 #: A dataset record's fields that say nothing about how its chat trains (``dataset.records()``
@@ -250,6 +282,10 @@ def _one_prompt(prompts: Any) -> bool:
 
 
 def _prompt(item: Any) -> dict[str, Any]:
+    if isinstance(item, Mapping) and "continue" in item:  # a multi-turn continuation
+        cont = dict(item["continue"])
+        cont["tokens"] = encode_tensor(cont["tokens"], "int32")
+        return {"continue": cont}
     if isinstance(item, (Datum, Record, Mapping)):
         wire = _datum(item)
         if "tokens" in wire:
@@ -260,21 +296,31 @@ def _prompt(item: Any) -> dict[str, Any]:
     return {"tokens": encode_tensor(item, "int32")}
 
 
+#: The losses a trainer runs, and the settings each takes besides ``scale``.
+_TRAINER_LOSSES: dict[str, tuple[str, ...]] = {"cross_entropy": (), "linear": (), "importance_sampling": (), "ppo": ("clip_low", "clip_high")}
+RL_LOSSES = frozenset({"importance_sampling", "ppo"})
+
+
 def _loss(loss: Any) -> dict[str, Any]:
     spec = dict(loss.to_dict() if hasattr(loss, "to_dict") else loss)
     kind = spec.pop("kind", None) or spec.pop("type", None)
-    if kind not in ("cross_entropy", "linear"):
+    if kind not in _TRAINER_LOSSES:
         raise NotAvailableInV0Error(
             f"loss {kind!r} on a trainer",
-            "phase 1 trainers take losses.CrossEntropy(scale=), losses.Linear(scale=) or a losses.CustomLoss subclass.",
+            "trainers take losses.CrossEntropy(scale=), losses.Linear(scale=), losses.ImportanceSampling(scale=), "
+            "losses.PPO(clip_low=, clip_high=, scale=) or a losses.CustomLoss subclass.",
         )
-    scale = spec.pop("scale", None)
+    out: dict[str, Any] = {"type": kind}
+    for name in ("scale", *_TRAINER_LOSSES[kind]):
+        if spec.get(name) is not None:
+            out[name] = spec.pop(name)
+        spec.pop(name, None)
     if spec:
         raise ValueError(
-            f"{', '.join(sorted(spec))}= is a recipe setting; a trainer's loss takes scale= only "
-            "(cross-entropy defaults to 1/sum(weights) of the call: the mean over trained tokens)."
+            f"{', '.join(sorted(spec))}= is a recipe setting; a trainer's {kind} loss takes "
+            f"{', '.join(('scale', *_TRAINER_LOSSES[kind]))}= only (cross-entropy's scale defaults to 1/sum(weights) of the call)."
         )
-    return {"type": kind} if scale is None else {"type": kind, "scale": scale}
+    return out
 
 
 def _optim(opt: Any) -> dict[str, Any]:
@@ -353,13 +399,17 @@ class OptimStepResult(APIObject):
 
 @dataclass(kw_only=True, repr=False, eq=False)
 class Sample(APIObject):
-    """One sample: ``tokens`` (a stop token included), their ``logprobs``, ``text`` and
-    ``finish_reason`` (``stop`` or ``length``)."""
+    """One sample: ``tokens`` (a stop token included), their ``logprobs``, ``text``,
+    ``finish_reason`` (``stop``, ``length`` or ``context_full``), the parsed assistant
+    ``message`` (OpenAI form: ``content``, ``reasoning_content``, ``tool_calls``) and ``parsed``
+    (False when the reply had malformed markup: ``message.content`` is then the raw text)."""
 
     tokens: Any = None
     logprobs: Any = None
     text: str = ""
     finish_reason: str | None = None
+    message: dict[str, Any] | None = None
+    parsed: bool = True
 
     _repr_fields = ("text", "finish_reason")
     _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {"tokens": _tensor, "logprobs": _tensor}
@@ -371,10 +421,13 @@ def _samples(value: Any, client: Any) -> Any:
 
 @dataclass(kw_only=True, repr=False, eq=False)
 class SampledPrompt(APIObject):
-    """One prompt's ``prompt_tokens`` (a chat as rendered with its generation header) and its
-    ``samples``. Train on them with ``Datum.from_sample(prompt, sample)``."""
+    """One prompt's ``prompt_tokens`` (a chat as rendered with its generation header; a
+    ``continue`` as its tokens plus the new turns) and its ``samples``. ``reset`` says a
+    ``continue``'s template rewrote earlier turns, so ``prompt_tokens`` are a fresh render.
+    Train on them with ``Datum.from_sample(prompt, sample)``."""
 
     prompt_tokens: Any = None
+    reset: bool = False
     samples: list[Sample] = field(default_factory=list)
 
     _repr_fields = ("samples",)
@@ -446,7 +499,7 @@ class Future(Generic[T]):
     Both are served by one background long-poll per trainer, however many ops are awaited.
     """
 
-    def __init__(self, trainer: Trainer, seq: int, op_type: str, decode: Callable[[Any], T]) -> None:
+    def __init__(self, trainer: Trainer, seq: int | None, op_type: str, decode: Callable[[Any], T]) -> None:
         self.seq = seq
         self.type = op_type
         self.op: dict[str, Any] | None = None
@@ -459,7 +512,8 @@ class Future(Generic[T]):
 
     def __repr__(self) -> str:
         state = "failed" if self._error is not None else "done" if self._done else "pending"
-        return f"Future({self.type}, seq={self.seq}, {state})"
+        where = "sample lane" if self.seq is None else f"seq={self.seq}"
+        return f"Future({self.type}, {where}, {state})"
 
     @property
     def op_id(self) -> str | None:
@@ -536,6 +590,168 @@ class Future(Generic[T]):
                 self._publish()
 
 
+# --------------------------------------------------------------------------- snapshots
+
+
+def _sample_body(prompts: Any, max_tokens: int, num_samples: int, temperature: float, top_p: float, stop: Sequence[str | int] | None, seed: int | None) -> dict[str, Any]:
+    if isinstance(prompts, (str, bytes)):
+        raise TypeError("sample takes token arrays or chats, not text: pass [{'role': 'user', 'content': ...}].")
+    items = [prompts] if _one_prompt(prompts) else list(prompts)
+    if not items:
+        raise ValueError("Pass at least one prompt.")
+    body: dict[str, Any] = {
+        "prompts": [_prompt(p) for p in items],
+        "num_samples": num_samples,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": top_p,
+    }
+    if stop is not None:
+        body["stop"] = list(stop)
+    if seed is not None:
+        body["seed"] = seed
+    return body
+
+
+@dataclass(kw_only=True, repr=False, eq=False)
+class SnapshotInfo(APIObject):
+    """A snapshot as the server has it: ``seq``, ``step`` (``None`` until applied), ``status``
+    (``pending``, ``live`` or ``released``), ``created_at``, ``last_sample_at``, ``released_at``."""
+
+    seq: int = 0
+    step: int | None = None
+    status: str = "pending"
+    trainer_id: str | None = None
+    created_at: str | None = None
+    last_sample_at: str | None = None
+    released_at: str | None = None
+
+    _repr_fields = ("seq", "step", "status")
+
+
+class Snapshot:
+    """Frozen weights of a trainer (``trainer.snapshot()``): an exact copy of the adapter after
+    the ops before it, to sample from while training continues. ``seq`` is its id in the trainer
+    (printed ``trn_…@step``); ``step`` waits until it is applied.
+
+    ``sample()`` runs on the trainer's sample lane: it takes no seq, batches with other
+    rollouts' turns and runs between training ops. A snapshot is also a policy
+    (``env.rollout_groups(snapshot, ...)``). Release it (or leave its ``with`` block) when done.
+    """
+
+    def __init__(self, trainer: Trainer, op: Future[SnapshotInfo]) -> None:
+        self.trainer = trainer
+        self.seq: int = int(op.seq or 0)
+        self._op = op
+        self._released = False
+
+    def __repr__(self) -> str:
+        return f"Snapshot({self.label})"
+
+    def __enter__(self) -> Snapshot:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        with contextlib.suppress(GradError):
+            self.release()
+
+    @property
+    def step(self) -> int:
+        """The trainer's optimizer step the snapshot froze (waits until it is applied)."""
+        return int(self._op.result().step or 0)
+
+    def _known_step(self) -> int | None:
+        if self._op._done and self._op._error is None:
+            return self._op._value.step  # type: ignore[no-any-return]
+        return None
+
+    @property
+    def label(self) -> str:
+        """``trn_…@<step>`` (``trn_…@snapshot:<seq>`` until it is applied)."""
+        step = self._known_step()
+        return f"{self.trainer.id}@{step}" if step is not None else f"{self.trainer.id}@snapshot:{self.seq}"
+
+    def info(self) -> dict[str, Any]:
+        """``Trajectory.policy`` of its rollouts."""
+        return {"label": self.label, "trainer_id": self.trainer.id, "snapshot_seq": self.seq, "step": self._known_step()}
+
+    def sample(
+        self,
+        prompts: Any,
+        *,
+        max_tokens: int,
+        num_samples: int = 1,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        stop: Sequence[str | int] | None = None,
+        seed: int | None = None,
+        request_key: str | None = None,
+        deadline_s: int = SAMPLE_DEADLINE_S,
+    ) -> Future[SampleResult]:
+        """Sample from the snapshot, like ``trainer.sample`` (prompts may also be
+        ``{"continue": {"tokens", "messages", "tools"}}``). ``request_key`` (default: random)
+        makes a resend return the same op; a sample still queued ``deadline_s`` after it was
+        sent fails ``deadline_exceeded`` without running or billing."""
+        if self._released:
+            raise GradError(f"Snapshot {self.seq} of trainer {self.trainer.id} was released.", code="snapshot_released")
+        body = _sample_body(prompts, max_tokens, num_samples, temperature, top_p, stop, seed)
+        body["request_key"] = request_key or uuid.uuid4().hex
+        body["deadline_s"] = int(deadline_s)
+        return self.trainer._submit_lane(self.seq, body, self.trainer._decoder(SampleResult))
+
+    def turn(self, request: Any) -> Any:
+        """One rollout turn (the policy protocol): the chat on the first turn, then a ``continue``
+        from the trajectory's own tokens, so sampled tokens are never re-tokenized."""
+        from .policies import TurnResult
+
+        prompt: dict[str, Any]
+        if request.tokens is None:
+            prompt = {"messages": request.messages}
+            if request.tools:
+                prompt["tools"] = request.tools
+        else:
+            cont: dict[str, Any] = {"tokens": request.tokens, "messages": request.messages}
+            if request.tools:
+                cont["tools"] = request.tools
+            prompt = {"continue": cont}
+        fut = self.sample(
+            prompt,
+            max_tokens=request.max_tokens,
+            temperature=request.temperature,
+            top_p=request.top_p,
+            seed=request.seed,
+            deadline_s=int(request.deadline_s),
+        )
+        out = fut.result(timeout=request.deadline_s + LONG_POLL_S)
+        res = out.results[0]
+        smp = res.samples[0]
+        tokens = [int(t) for t in _values(smp.tokens)]
+        prompt_tokens = [int(t) for t in _values(res.prompt_tokens)]
+        usage = (fut.op or {}).get("usage") or {}
+        return TurnResult(
+            message=dict(smp.message or {"role": "assistant", "content": smp.text}),
+            finish_reason=str(smp.finish_reason or "stop"),
+            parsed=bool(smp.parsed),
+            text=smp.text,
+            prompt_tokens=prompt_tokens,
+            tokens=tokens,
+            logprobs=[float(x) for x in _values(smp.logprobs)],
+            reset=bool(res.reset),
+            usage={"prompt_tokens": len(prompt_tokens), "completion_tokens": len(tokens), "cost_usd": float(usage.get("cost_usd") or 0.0)},
+        )
+
+    def release(self) -> SnapshotInfo | None:
+        """Release it (idempotent): its queued samples fail ``snapshot_released``."""
+        if self._released:
+            return None
+        if self._op._done and self._op._error is not None:  # never created
+            self._released = True
+            return None
+        info = SnapshotInfo.from_api(self.trainer._need_client().wire.release_trainer_snapshot(self.trainer.id, str(self.seq)), self.trainer._client)
+        self._released = True
+        return info
+
+
 # ----------------------------------------------------------------------------- trainer
 
 
@@ -592,6 +808,8 @@ class Trainer(APIObject):
         self._bridge_lock = threading.Lock()
         self._bridged: builtins.list[Future[Any]] = []
         self._pump: threading.Thread | None = None
+        self._lane: dict[str, Future[Any]] = {}  # snapshot samples by op id (they have no seq)
+        self._optim_seqs: builtins.list[int] = []
 
     # -- lifecycle
 
@@ -627,7 +845,7 @@ class Trainer(APIObject):
             return self
         clock = client._transport.clock
         deadline = clock.monotonic() + (DEFAULT_WAIT_TIMEOUT if timeout is None else timeout)
-        for fut in sorted(self._pending.values(), key=lambda f: f.seq, reverse=True):  # the last one settles the rest
+        for fut in sorted(self._pending.values(), key=lambda f: f.seq or 0, reverse=True):  # the last one settles the rest
             with contextlib.suppress(TrainerOpError, GradAPIError):
                 fut.result(max(0.0, deadline - clock.monotonic()))
         while self.status not in _CLOSED:
@@ -639,22 +857,64 @@ class Trainer(APIObject):
 
     # -- ops
 
-    def forward_backward(self, data: Any, loss: Any = None) -> Future[ForwardBackwardResult]:
+    def forward_backward(self, data: Any, loss: Any = None, *, temperature: float | None = None) -> Future[ForwardBackwardResult]:
         """Add the gradient of ``loss`` over ``data`` (gradients accumulate until ``optim_step``).
 
-        ``loss`` is ``losses.CrossEntropy()`` (the default), ``losses.Linear()`` or a
-        :class:`losses.CustomLoss`. A custom loss blocks until its ``forward`` (and, for chats,
-        ``render``) results are back, then returns the ``forward_backward`` future.
+        ``loss`` is ``losses.CrossEntropy()`` (the default), ``losses.Linear()``,
+        ``losses.ImportanceSampling()``, ``losses.PPO()`` or a :class:`losses.CustomLoss`. A custom
+        loss blocks until its ``forward`` (and, for chats, ``render``) results are back, then
+        returns the ``forward_backward`` future.
+
+        ``temperature`` divides the logits before the log-softmax; the RL losses need the
+        sampling temperature. ``data`` from ``grad.with_advantages`` carries it (an explicit
+        different value is refused), and its result's metrics add ``staleness_mean`` and
+        ``staleness_max``: optimizer steps between each rollout's snapshot and this call.
+        An empty batch (every group skipped) resolves at once without a request.
         """
+        from ._rl import Batch
+
         loss = losses.CrossEntropy() if loss is None else loss
         if isinstance(loss, losses.CustomLoss):
             return _custom_forward_backward(self, data, loss)
-        return self._submit("forward_backward", {"data": [_datum(d) for d in _items(data)], "loss": _loss(loss)}, self._decoder(ForwardBackwardResult))
+        wire_loss = _loss(loss)
+        staleness: builtins.list[int] = []
+        if isinstance(data, Batch):
+            if temperature is not None and temperature != data.temperature:
+                raise ValueError(f"This batch was sampled at temperature {data.temperature}; forward_backward(temperature={temperature}) would mis-score it.")
+            temperature = data.temperature
+            if not data:
+                fut: Future[ForwardBackwardResult] = Future(self, -1, "forward_backward", self._decoder(ForwardBackwardResult))
+                fut._resolve(ForwardBackwardResult(metrics=AttrDict({"tokens": 0, "trained_tokens": 0})))
+                return fut
+            staleness = self._staleness(data)
+        elif wire_loss["type"] in RL_LOSSES and temperature is None:
+            temperature = 1.0
+        body: dict[str, Any] = {"data": [_datum(d) for d in _items(data)], "loss": wire_loss}
+        if temperature is not None:
+            body["temperature"] = temperature
+        decode = self._decoder(ForwardBackwardResult)
+        if staleness:
 
-    def forward(self, data: Any, weights: Literal["current", "base", "initial"] = "current") -> Future[ForwardResult]:
-        """Per-token log-probs of ``data`` under the ``current`` adapter, the ``base`` model or the
-        ``initial`` adapter (the one the trainer started from); no gradient."""
-        return self._submit("forward", {"data": [_datum(d) for d in _items(data)], "weights": weights}, self._decoder(ForwardResult))
+            def with_staleness(result: Any) -> ForwardBackwardResult:
+                out: ForwardBackwardResult = decode(result)
+                out.metrics["staleness_mean"] = sum(staleness) / len(staleness)
+                out.metrics["staleness_max"] = max(staleness)
+                return out
+
+            return self._submit("forward_backward", body, with_staleness)
+        return self._submit("forward_backward", body, decode)
+
+    def forward(self, data: Any, weights: str = "current", *, temperature: float | None = None) -> Future[ForwardResult]:
+        """Per-token log-probs of ``data`` under the ``current`` adapter, the ``base`` model, the
+        ``initial`` adapter (the one the trainer started from) or a live snapshot
+        (``"snapshot:<seq>"``, or pass the :class:`Snapshot`); no gradient. ``temperature``
+        scores the tokens as sampled at that temperature."""
+        if isinstance(weights, Snapshot):
+            weights = f"snapshot:{weights.seq}"
+        body: dict[str, Any] = {"data": [_datum(d) for d in _items(data)], "weights": weights}
+        if temperature is not None:
+            body["temperature"] = temperature
+        return self._submit("forward", body, self._decoder(ForwardResult))
 
     def optim_step(self, optimizer: Any) -> Future[OptimStepResult]:
         """One AdamW step from the accumulated gradients: ``optim.AdamW(lr=5e-4, ...)``."""
@@ -676,22 +936,7 @@ class Trainer(APIObject):
         messages, ``Record(messages=...)`` or ``{"messages": ...}``). ``stop`` (strings and token
         ids) replaces the base's stop tokens. Each result's ``prompt_tokens`` are what
         to train on (``Datum.from_sample``)."""
-        if isinstance(prompts, (str, bytes)):
-            raise TypeError("sample takes token arrays or chats, not text: pass [{'role': 'user', 'content': ...}].")
-        items = [prompts] if _one_prompt(prompts) else list(prompts)
-        if not items:
-            raise ValueError("Pass at least one prompt.")
-        body: dict[str, Any] = {
-            "prompts": [_prompt(p) for p in items],
-            "num_samples": num_samples,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "top_p": top_p,
-        }
-        if stop is not None:
-            body["stop"] = list(stop)
-        if seed is not None:
-            body["seed"] = seed
+        body = _sample_body(prompts, max_tokens, num_samples, temperature, top_p, stop, seed)
         return self._submit("sample", body, self._decoder(SampleResult))
 
     def save_state(self, name: str | None = None) -> Future[SaveStateResult]:
@@ -705,6 +950,30 @@ class Trainer(APIObject):
     def render(self, data: Any) -> Future[RenderResult]:
         """Render chats with the base's chat template: exactly the tokens and weights they train."""
         return self._submit("render", {"data": [_datum(d) for d in _items(data)]}, self._decoder(RenderResult))
+
+    def snapshot(self) -> Snapshot:
+        """Freeze the adapter as it is after the ops submitted so far, to sample from while
+        training goes on. Usable at once (its samples queue until it is applied); use it as a
+        context manager to release it on exit. A trainer holds ``max_snapshots`` (4) at most:
+        another is refused (``too_many_snapshots``) until one is released, and the server
+        releases one that has had no sample for ``snapshot_ttl_s`` (600 s)."""
+        fut: Future[SnapshotInfo] = self._submit("snapshot", {}, lambda r: SnapshotInfo.from_api(dict((r or {}).get("snapshot") or {}), self._client))
+        if fut.seq is not None and fut.seq < 0:  # the POST was refused
+            fut.result()
+        return Snapshot(self, fut)
+
+    def snapshots(self) -> builtins.list[SnapshotInfo]:
+        """The trainer's pending and live snapshots."""
+        data = self._need_client().wire.list_trainer_snapshots(self.id).get("data") or []
+        return [SnapshotInfo.from_api(d, self._client) for d in data]
+
+    def _staleness(self, batch: Any) -> builtins.list[int]:
+        """Optimizer steps submitted between each datum's snapshot op and now (exact: ops run in seq order)."""
+        out = []
+        for trainer_id, seq in batch.sources:
+            if trainer_id == self.id and seq is not None:
+                out.append(sum(1 for s in self._optim_seqs if s > seq))
+        return out
 
     # -- the op machinery
 
@@ -751,6 +1020,8 @@ class Trainer(APIObject):
                 self._seq = None
                 raise
             self._seq = seq + 1
+            if op_type == "optim_step":
+                self._optim_seqs.append(seq)
             fut.op = dict(op)
             if op.get("status") in _FINISHED:
                 self._settle(fut, op)
@@ -759,6 +1030,8 @@ class Trainer(APIObject):
             return fut
 
     def _settle(self, fut: Future[Any], op: Mapping[str, Any]) -> None:
+        if fut._done:
+            return
         fut.op = dict(op)
         if op.get("status") == "failed":
             fut._fail(TrainerOpError(op))
@@ -770,7 +1043,10 @@ class Trainer(APIObject):
             fut._resolve(fut._decode(result))
             if fut.type == "optim_step":  # keep trainer.step current without a refresh()
                 self.step = max(self.step, int((result or {}).get("step") or 0))
-        self._pending.pop(fut.seq, None)
+        if fut.seq is None:
+            self._lane.pop(str(op.get("id")), None)
+        else:
+            self._pending.pop(fut.seq, None)
 
     def _poll(self, wait: float, target: Future[Any] | None = None) -> None:
         """Resolve every outstanding future whose op finished, waiting up to ``wait`` seconds for
@@ -778,12 +1054,17 @@ class Trainer(APIObject):
         for a later one it long-polls that op, then lists once without waiting (ops finish in seq
         order, so every earlier one has finished too): two requests however many ops are queued."""
         with self._poll_lock:
+            if target is not None and target._done:
+                return  # another thread's poll settled it while this one waited for the lock
+            if self._lane:
+                self._wait_ops(wait, target)
+                return
             if not self._pending:
                 return
             wire = self._need_client().wire
             timeout = wait + self._need_client()._transport.timeout
             low = min(self._pending)
-            if target is not None and target.seq > low and target.op_id and target.seq in self._pending:
+            if target is not None and target.seq is not None and target.seq > low and target.op_id and target.seq in self._pending:
                 op = wire.get_trainer_op(self.id, target.op_id, wait=wait, timeout=timeout)
                 if op.get("status") not in _FINISHED:
                     return
@@ -803,6 +1084,46 @@ class Trainer(APIObject):
                 if op.get("status") in _FINISHED:
                     self._settle(first, op)
 
+    def _wait_ops(self, wait: float, target: Future[Any] | None) -> None:
+        """While snapshot samples are outstanding: one ``ops/wait`` over every outstanding op of
+        both lanes (the target first), which answers as soon as one of them finished."""
+        wire = self._need_client().wire
+        ids: builtins.list[str] = []
+        if target is not None and target.op_id:
+            ids.append(target.op_id)
+        ids.extend(i for i in self._lane if i not in ids)
+        ids.extend(f.op_id for _, f in sorted(self._pending.items()) if f.op_id and f.op_id not in ids)
+        ids = ids[:WAIT_IDS_MAX]
+        wait = min(wait, LANE_POLL_S)
+        page = wire.wait_trainer_ops(self.id, {"ids": ids, "wait_s": wait}, timeout=wait + self._need_client()._transport.timeout)
+        for op in page.get("data") or []:
+            if op.get("status") not in _FINISHED:
+                continue
+            fut = self._lane.get(str(op.get("id"))) if op.get("seq") is None else self._pending.get(int(op["seq"]))
+            if fut is not None:
+                self._settle(fut, op)
+
+    def _submit_lane(self, snapshot_seq: int, body: dict[str, Any], decode: Callable[[Any], T]) -> Future[T]:
+        """POST a snapshot sample (no seq; its ``request_key`` makes a resend return the same op)."""
+        wire = self._need_client().wire
+        fut: Future[T] = Future(self, None, "sample", decode)
+        try:
+            try:
+                op = wire.sample_trainer_snapshot(self.id, str(snapshot_seq), body)
+            except (APIConnectionError, GradAPIError) as exc:
+                if _definite(exc):
+                    raise
+                op = wire.sample_trainer_snapshot(self.id, str(snapshot_seq), body)  # same request_key: the same op
+        except GradError as exc:
+            fut._fail(exc)
+            return fut
+        fut.op = dict(op)
+        if op.get("status") in _FINISHED:
+            self._settle(fut, op)
+        else:
+            self._lane[str(op["id"])] = fut
+        return fut
+
     def _start_pump(self) -> None:
         """Start the background poller for awaited / ``future()`` ops (caller holds the bridge lock)."""
         if self._pump is None:
@@ -820,7 +1141,7 @@ class Trainer(APIObject):
                 if not self._bridged:
                     self._pump = None
                     return
-                target = min(self._bridged, key=lambda f: f.seq)
+                target = min(self._bridged, key=lambda f: (f.seq is not None, f.seq or 0))
             try:
                 self._poll(LONG_POLL_S, target)
                 failures = 0
@@ -842,8 +1163,9 @@ class Trainer(APIObject):
         while not fut._done:
             remaining = deadline - clock.monotonic()
             if remaining <= 0:
+                where = "a snapshot sample" if fut.seq is None else f"seq {fut.seq}"
                 raise WaitTimeoutError(
-                    f"The {fut.type} op (seq {fut.seq}) of trainer {self.id} has not finished after {timeout}s; "
+                    f"The {fut.type} op ({where}) of trainer {self.id} has not finished after {timeout}s; "
                     "it keeps running (call result() again).",
                     resource=fut,
                 )

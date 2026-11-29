@@ -19,6 +19,7 @@ __all__ = [
     "PreferencePair",
     "Record",
     "Task",
+    "TokenSegment",
     "Trajectory",
     "TrajectoryInput",
     "TrajectoryOutput",
@@ -67,12 +68,56 @@ class TrajectoryOutput:
 
 
 @dataclass
+class TokenSegment:
+    """One stretch of a rollout's tokens exactly as the policy saw and sampled them.
+
+    The four lists have one entry per token. Sampled tokens have ``weights`` 1, the sampler's
+    ``sampling_logprobs`` and their turn index in ``turn_ids``; prompt and environment tokens
+    have weight 0, log-prob 0 and turn ``-1``. A rollout is one segment unless the chat
+    template rewrote earlier turns (the server says ``reset``), which starts a new one.
+    """
+
+    tokens: list[int] = field(default_factory=list)
+    weights: list[float] = field(default_factory=list)
+    sampling_logprobs: list[float] = field(default_factory=list)
+    turn_ids: list[int] = field(default_factory=list)
+
+    def add(self, tokens: Sequence[int], turn: int | None = None, logprobs: Sequence[float] | None = None) -> None:
+        """Append prompt/environment tokens (``turn=None``) or one sampled turn's tokens."""
+        n = len(tokens)
+        self.tokens.extend(int(t) for t in tokens)
+        if turn is None:
+            self.weights.extend([0.0] * n)
+            self.sampling_logprobs.extend([0.0] * n)
+            self.turn_ids.extend([-1] * n)
+            return
+        if logprobs is None or len(logprobs) != n:
+            raise ValueError(f"A sampled turn needs one log-prob per token ({n}), got {None if logprobs is None else len(logprobs)}.")
+        self.weights.extend([1.0] * n)
+        self.sampling_logprobs.extend(float(x) for x in logprobs)
+        self.turn_ids.extend([turn] * n)
+
+
+#: Trajectory fields set by the rollout runner: they describe one run, not the record, so
+#: ``to_record()`` leaves them out.
+RUNTIME_FIELDS = ("segments", "reward", "finish_reason", "error", "policy", "sampling", "usage", "turns", "task_id", "task_index", "sample_index", "rollout_id")
+
+
+@dataclass
 class Trajectory:
     """A logged multi-turn interaction, the unit of training data and of scoring.
 
     ``messages`` use the OpenAI chat format; set ``"train": False`` on a message to
     exclude it from the loss. ``scores``, ``metrics`` and ``metadata`` travel with the
     record and are what filters, routers and scorers read.
+
+    A rollout (``env.rollout_groups``) also fills the runtime fields: ``segments`` (the exact
+    tokens, :class:`TokenSegment`), ``reward`` (``rubric.combine(scores)``), ``finish_reason``
+    (``done | max_turns | length | context_full | timeout | error``), ``error``, ``policy``
+    (``label``, ``trainer_id``, ``snapshot_seq``, ``step``), ``sampling`` (``temperature``,
+    ``top_p``, ``max_tokens``), ``usage`` (``prompt_tokens``, ``completion_tokens``,
+    ``cost_usd``), ``turns``, ``task_id``, ``task_index``, ``sample_index`` and ``rollout_id``. ``to_record()``
+    drops them.
     """
 
     messages: list[dict[str, Any]] = field(default_factory=list)
@@ -87,6 +132,23 @@ class Trajectory:
     id: str | None = None
     source: str | None = None
     timestamp: str | None = None
+    segments: list[TokenSegment] = field(default_factory=list)
+    reward: float | None = None
+    finish_reason: str | None = None
+    error: str | None = None
+    policy: dict[str, Any] = field(default_factory=dict)
+    sampling: dict[str, Any] = field(default_factory=dict)
+    usage: dict[str, Any] = field(default_factory=dict)
+    turns: int = 0
+    task_id: str | None = None
+    task_index: int | None = None
+    sample_index: int | None = None
+    rollout_id: str | None = None
+
+    @property
+    def failed(self) -> bool:
+        """True for an infrastructure failure (``error`` or ``timeout``): dropped from training."""
+        return self.finish_reason in ("error", "timeout")
 
     @classmethod
     def from_messages(
@@ -171,11 +233,6 @@ class Trajectory:
         """Text of the final assistant turn; ``""`` if the trajectory has no answer yet."""
         return self.output.text
 
-    def append_env_tokens(self, content: str, *, role: str = "tool") -> Trajectory:
-        """Append an environment/tool observation that is never trained on."""
-        self.messages.append({"role": role, "content": content, "train": False})
-        return self
-
     def with_targets(self, *, scores: Mapping[str, float] | None = None, expected_output: Any = None) -> Trajectory:
         """Attach outcome scores and/or a gold ``expected_output``; returns ``self``."""
         if scores:
@@ -185,7 +242,11 @@ class Trajectory:
         return self
 
     def to_dict(self) -> dict[str, Any]:
-        """The ``DatasetRecord`` wire form."""
+        """The ``DatasetRecord`` wire form (same as :meth:`to_record`)."""
+        return self.to_record()
+
+    def to_record(self) -> dict[str, Any]:
+        """The ``DatasetRecord`` wire form, without the rollout's runtime fields."""
         out: dict[str, Any] = {"messages": [dict(m) for m in self.messages]}
         for key in ("session_id", "group_id", "role", "id", "source", "timestamp"):
             value = getattr(self, key)

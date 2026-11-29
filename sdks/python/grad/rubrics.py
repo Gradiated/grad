@@ -1,18 +1,26 @@
 """Rubrics: weighted combinations of ``Judge`` (LLM-as-judge), built-in ``validators`` and
 Python ``Scorer`` functions.
 
-Where each item runs in v0:
+Where each item runs:
 
-* ``Judge`` and ``validators.*`` run on the server during evaluations.
-* ``Scorer(name, fn=your_function)`` runs **in your Python process** (``runtime="local"``,
-  the v0 default; there is no sandbox yet). The eval waits in ``awaiting_scores`` and
-  ``ev.wait()`` pulls the model outputs, calls your function and posts the scores.
+* ``Judge`` runs on the server during evaluations (agent evals too, over the posted
+  trajectories). Training rewards have no judge: ``rollout_groups`` refuses one.
+* ``validators.*`` run on the server in single-turn evals and in your process for
+  environment rollouts (the same code, so the same score).
+* ``Scorer(name, fn=your_function)`` runs **in your Python process** (``runtime="local"``;
+  there is no sandbox). A single-turn eval waits in ``awaiting_scores`` and ``ev.wait()``
+  pulls the model outputs, calls your function and posts the scores.
 * ``StatefulScorer(name, fn=f(traj, handle))`` scores an environment rollout against the
-  environment's live state; it is only usable inside an ``Environment`` rubric.
+  environment's live state (its handle); it is only usable inside an ``Environment`` rubric.
+
+A rubric's one number is :func:`combine`: the weighted mean of the item scores (a missing
+score counts as 0), rounded to 4 decimals exactly as the server does. It is the training
+reward of a rollout and the score an eval aggregates.
 """
 
 from __future__ import annotations
 
+import decimal
 import importlib.metadata
 import math
 import re
@@ -24,7 +32,7 @@ from ._errors import NotAvailableInV0Error, ScorerError
 from .records import Trajectory
 from .validators import Validator
 
-__all__ = ["Judge", "Rubric", "Scorer", "StatefulScorer", "coerce_rubric", "model_ref"]
+__all__ = ["Judge", "Rubric", "Scorer", "StatefulScorer", "coerce_rubric", "combine", "model_ref"]
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
 _REQ_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(?:(==|>=|<=|~=|!=|>|<)\s*([^\s;,]+))?")
@@ -203,8 +211,8 @@ class Scorer:
 class StatefulScorer:
     """Scores an environment rollout from its live state: ``fn(traj, handle) -> float``.
 
-    Usable in an :class:`grad.Environment` rubric (Wave 2). Evals and training rubrics
-    cannot carry one in v0.
+    Usable in an :class:`grad.Environment` rubric: it runs in your process during rollouts
+    and agent evals (``client.evals.create(env=...)``), before the handle is torn down.
     """
 
     def __init__(
@@ -229,12 +237,8 @@ class StatefulScorer:
         return StatefulScorer(self.name, self.fn, weight=weight, requirements=self.requirements)
 
     def to_wire_item(self) -> dict[str, Any]:
-        """Not serialisable: stateful scorers need a live environment handle."""
-        raise NotAvailableInV0Error(
-            f"StatefulScorer '{self.name}' in an eval or training rubric",
-            "it needs an environment handle, and environment-backed evals and RL arrive in Wave 2.",
-            alternative="Use a Scorer in eval rubrics.",
-        )
+        """The ``EvalRubricItem`` of an agent eval: a local code item (the SDK posts its scores)."""
+        return {"name": self.name, "kind": "code", "runtime": "local", "weight": self.weight}
 
     def score(self, traj: Trajectory, handle: Any, *, where: str = "a rollout") -> float:
         """Run the check against ``handle`` and return a score in [0, 1]."""
@@ -319,15 +323,19 @@ class Rubric:
         self.check_requirements()
         return {name: s.score(traj, where="a sample record (dry run)") for name, s in self.local_scorers.items()}
 
-    def score_local(self, traj: Trajectory, handle: Any = None) -> dict[str, float]:
-        """Score every item in this process (environment rollouts). Judges need the server."""
+    def score_local(self, traj: Trajectory, handle: Any = None, *, skip_judges: bool = False) -> dict[str, float]:
+        """Score every non-judge item in this process (environment rollouts). A ``Judge`` raises
+        unless ``skip_judges`` (agent evals, where the server runs it over the trajectory)."""
         out: dict[str, float] = {}
         for item in self.items:
             if isinstance(item, Judge):
+                if skip_judges:
+                    continue
                 raise NotAvailableInV0Error(
-                    f"Judge '{item.name}' inside an environment rubric",
-                    "judges run on the server during evals; an environment worker has no judge endpoint.",
-                    alternative="Score the rollout with a Scorer or StatefulScorer.",
+                    f"Judge '{item.name}' in a training reward",
+                    "judges run on the server, over the posted trajectories of an agent eval; a training "
+                    "rollout's reward is computed in your process.",
+                    alternative="Score rollouts with a Scorer, StatefulScorer or validator; keep the Judge for evals.",
                 )
             if isinstance(item, StatefulScorer):
                 out[item.name] = item.score(traj, handle)
@@ -338,9 +346,8 @@ class Rubric:
         return out
 
     def overall(self, scores: Mapping[str, float]) -> float:
-        """Weighted mean of ``scores`` over the rubric's items (missing items count as 0)."""
-        total = sum(item.weight for item in self.items)
-        return sum(scores.get(item.name, 0.0) * item.weight for item in self.items) / total
+        """:func:`combine` of ``scores`` with this rubric."""
+        return combine(self, scores)
 
     def __repr__(self) -> str:
         return f"Rubric({self.items!r})"
@@ -353,3 +360,26 @@ def coerce_rubric(rubric: Any) -> Rubric:
     if isinstance(rubric, (list, tuple)) and not (len(rubric) == 2 and isinstance(rubric[1], (int, float)) and not isinstance(rubric[1], bool)):
         return Rubric(list(rubric))
     return Rubric([rubric])
+
+
+_FOUR_PLACES = decimal.Decimal("0.0001")
+
+
+def combine(rubric: Any, scores: Mapping[str, float]) -> float:
+    """The one score of a rubric: the weighted mean of ``scores`` over its items, a missing score
+    counting as 0, rounded to 4 decimals. It equals the server's ``combineScores`` bit for bit
+    (JavaScript's ``toFixed(4)``: the exact binary value rounded half away from zero), so a
+    rollout's training reward is the number an eval of the same scores aggregates.
+
+    ``rubric`` is a :class:`Rubric`, its items, or wire items (``{"name", "weight"}`` dicts).
+    """
+    items = rubric.items if isinstance(rubric, Rubric) else list(rubric)
+    weighted = 0.0
+    total = 0.0
+    for item in items:
+        name, weight = (item["name"], item["weight"]) if isinstance(item, Mapping) else (item.name, item.weight)
+        weighted += float(scores.get(name, 0.0)) * float(weight)
+        total += float(weight)
+    if not total > 0:
+        return 0.0
+    return float(decimal.Decimal(weighted / total).quantize(_FOUR_PLACES, rounding=decimal.ROUND_HALF_UP))

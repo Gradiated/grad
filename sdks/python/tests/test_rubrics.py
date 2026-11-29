@@ -109,8 +109,7 @@ class ScorerTests(unittest.TestCase):
     def test_stateful_scorer(self) -> None:
         scorer = StatefulScorer("refund_state", weight=0.7, fn=lambda traj, store: 1.0 if store["refunded"] else 0.0)
         self.assertEqual(scorer.score(answer("x"), {"refunded": True}), 1.0)
-        with self.assertRaises(grad.NotAvailableInV0Error):
-            scorer.to_wire_item()
+        self.assertEqual(scorer.to_wire_item(), {"name": "refund_state", "kind": "code", "runtime": "local", "weight": 0.7})
         with self.assertRaises(grad.ScorerError):
             StatefulScorer("s", fn=lambda t, h: h["missing"]).score(answer("x"), {})
         with self.assertRaises(TypeError):
@@ -228,8 +227,20 @@ class RubricTests(unittest.TestCase):
         self.assertAlmostEqual(rubric.overall(scores), (1.0 + 0.5 + 2.0) / 4)
         with self.assertRaises(grad.NotAvailableInV0Error):
             Rubric([Judge(model="m")]).score_local(answer("x"))
-        with self.assertRaises(grad.NotAvailableInV0Error):
-            rubric.to_wire_items()
+        self.assertEqual(Rubric([Judge(model="m"), Scorer("len", fn=lambda t: 0.5)]).score_local(answer("x"), skip_judges=True), {"len": 0.5})
+        self.assertEqual([i["kind"] for i in rubric.to_wire_items()], ["validator", "code", "code"])
+
+    def test_combine_matches_the_servers_rounding(self) -> None:
+        # combineScores rounds with toFixed(4): the exact binary value, ties away from zero.
+        # Python's round()/format would round 1/32 = 0.03125 (exact) to 0.0312, not 0.0313.
+        self.assertEqual(grad.combine([{"name": "a", "weight": 1}], {"a": 0.03125}), 0.0313)
+        self.assertEqual(grad.combine([{"name": "a", "weight": 1}], {"a": 0.00005}), 0.0001)  # 5.0000000000000002396e-05
+        self.assertEqual(grad.combine([{"name": "a", "weight": 3}, {"name": "b", "weight": 1}], {"a": 1.0}), 0.75)
+        self.assertEqual(grad.combine([{"name": "a", "weight": 1}, {"name": "b", "weight": 2}], {"a": 1.0, "c": 1.0}), 0.3333)
+        self.assertEqual(grad.combine([], {"a": 1.0}), 0.0)
+        rubric = Rubric([Scorer("a", fn=lambda t: 1.0, weight=1), Scorer("b", fn=lambda t: 1.0, weight=2)])
+        self.assertEqual(grad.combine(rubric, {"a": 1.0, "b": 0.5}), rubric.overall({"a": 1.0, "b": 0.5}))
+        self.assertEqual(rubric.overall({"a": 1.0, "b": 0.5}), 0.6667)
 
     def test_coerce(self) -> None:
         r = Rubric([validators.JSON()])

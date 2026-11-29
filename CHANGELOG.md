@@ -35,6 +35,26 @@ Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Mig
   `sampling_logprobs` and `advantages` with `weights` as the mask, and report `kl_sample_train`,
   `kl_sample_train_v2`, `sample_train_max_diff`, `ratio_mean`, `ratio_max` and (ppo) `clip_fraction`.
   `forward` and `forward_backward` take `temperature` (the soft-capped logits divided by it, as the sampler does).
+- **Environments run, on your machine (Python).** `env.rollout_groups(policy, tasks, group_size=8)` and
+  `env.iter_rollout_groups(...)` (groups as they finish) run multi-turn rollouts of an `Environment` or
+  `ToolsEnvironment` (sync or `async def`; `setup=` gives tools per-rollout `state`) against a policy: a
+  `Trainer` (snapshot, sample, release), a `trainer.snapshot()`, or `policies.OpenAI(model, base_url=)`. Each
+  rollout runs on its own thread; `timeout_s` counts environment time only, and a timeout or an environment
+  error is a typed `error`/`timeout` outcome, dropped from training and reported (`grad.rollout_metrics`:
+  `timeout_rate`, `error_rate`, `parse_fail_rate`, `reset_rate`, `truncation_rate`). Teardown always runs;
+  abandoned hung calls count against `max_concurrency` (`EnvironmentHung` when they hold every slot). A
+  `Trajectory` carries its exact token `segments` (`TokenSegment`) and runtime fields that `to_record()` drops;
+  `Datum.from_trajectory`, `grad.with_advantages(groups, advantages.GroupStd(min_std=) | GroupMean() | RLOO(),
+  skip_zero_var=1e-6)` -> `Batch` (with its sampling temperature), `grad.recompute_logprobs`, `grad.mean_reward`.
+  The reward is `grad.combine(rubric, scores)`, the server's `combineScores` exactly. **Removed:**
+  `StepOutcome` and `Trajectory.append_env_tokens` (0.1 stubs); `StatefulScorer` now serialises as a local code
+  item.
+- **Python trainer phase 2 client:** `losses.ImportanceSampling()`, `losses.PPO(clip_low, clip_high)`, `Datum`
+  `sampling_logprobs`/`advantages`, `temperature=` on `forward`/`forward_backward`, `forward(weights=snapshot)`,
+  `trainer.snapshot()` (a context manager; `snap.sample(...)` on the sample lane with `request_key` and
+  `deadline_s`), `trainer.snapshots()`, `{"continue": {...}}` prompts, and `Sample.message`/`parsed`,
+  `SampledPrompt.reset`. Outstanding snapshot samples resolve through `ops/wait`. `forward_backward(batch)`
+  reports `staleness_mean`/`staleness_max` (optimizer steps between each rollout's snapshot and the call).
 - **One engine for recipes and trainers** (`grad_trainer/engine.py`): SFTRecipe's forward, backward and
   optimizer steps moved onto it, and a parity test checks a hand-written loop gives SFTRecipe's losses.
 - **Fixed: batched generation on CUDA attended padding.** A model loaded for packed (varlen) training generated

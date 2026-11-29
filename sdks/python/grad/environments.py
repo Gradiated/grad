@@ -1,6 +1,6 @@
-"""Typed environment definitions for Wave 2 RL (``GRPORecipe(env=...)``).
+"""Environments: multi-turn tasks that run in your process, for RL rollouts and agent evals.
 
-An :class:`Environment` hands out one *handle* per rollout, so parallel attempts never
+An :class:`Environment` hands out one *handle* per rollout, so parallel rollouts never
 share mutable state::
 
     class TicketEnv(Environment[Store]):
@@ -9,19 +9,24 @@ share mutable state::
         def evaluate(self, handle: Store, trajectory: Trajectory) -> float | dict[str, float]: ...
         def teardown(self, handle: Store) -> None: ...
 
-v0 servers do not run environments; the classes are typed so code written against them
-keeps importing when Wave 2 lands.
+Every method may be a plain function or an ``async def``: async ones run on one shared
+event-loop thread. ``env.rollout_groups(policy, tasks, group_size=8)`` runs the rollouts
+(``grad._rollouts``) and ``client.evals.create(env=env, ...)`` evaluates policies on them.
+Nothing here runs on grad's servers: the environment, its tools and its scorers are your
+code on your machine or in your CI.
 """
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import typing
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
+from . import _aio
 from .records import Task, Trajectory
 from .rubrics import Rubric, Scorer, coerce_rubric
 
@@ -29,7 +34,6 @@ __all__ = [
     "Action",
     "Environment",
     "Observation",
-    "StepOutcome",
     "ToolCall",
     "ToolsEnvironment",
     "environments",
@@ -49,14 +53,21 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class Action:
-    """The model's turn: its text and any tool calls."""
+    """The model's turn: its text and any tool calls.
+
+    ``parsed`` is False when the reply could not be parsed (a malformed tool call): ``text``
+    is then the raw reply and ``tool_calls`` is empty, so a :class:`ToolsEnvironment` ends the
+    rollout and the rubric scores what the model wrote. The turn is trained on: a malformed
+    call is the policy's mistake.
+    """
 
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     message: dict[str, Any] = field(default_factory=dict)
+    parsed: bool = True
 
     @classmethod
-    def from_message(cls, message: Mapping[str, Any]) -> Action:
+    def from_message(cls, message: Mapping[str, Any], *, parsed: bool = True) -> Action:
         """Parse an OpenAI-format assistant message."""
         calls = []
         for raw in message.get("tool_calls") or []:
@@ -69,16 +80,17 @@ class Action:
                     args = {"_raw": args}
             calls.append(ToolCall(name=str(fn.get("name", "")), arguments=dict(args) if isinstance(args, Mapping) else {"_raw": args}, id=raw.get("id")))
         content = message.get("content")
-        return cls(text=content if isinstance(content, str) else "", tool_calls=calls, message=dict(message))
+        return cls(text=content if isinstance(content, str) else "", tool_calls=calls if parsed else [], message=dict(message), parsed=parsed)
 
 
 @dataclass
 class Observation:
     """What the environment returns after a step.
 
-    ``text`` is shown to the model as the next (untrained) turn; set ``messages`` to
+    ``text`` is shown to the model as the next (untrained) user turn; set ``messages`` to
     control the exact turns (e.g. ``tool`` results with ``tool_call_id``). ``done`` ends
-    the rollout.
+    the rollout. ``reward`` (in [0, 1]) is summed over the steps into the score
+    ``step_reward``, which the reward combines like any other score.
     """
 
     text: str = ""
@@ -87,39 +99,48 @@ class Observation:
     info: dict[str, Any] = field(default_factory=dict)
     messages: list[dict[str, Any]] | None = None
 
-
-class StepOutcome(Observation):
-    """Alias of :class:`Observation` (0.1 SDK name; ``observation`` is ``text``)."""
-
-    def __init__(self, observation: str = "", done: bool = False, reward: float | None = None, info: dict[str, Any] | None = None) -> None:
-        super().__init__(text=observation, done=done, reward=reward, info=dict(info or {}))
-
-    @property
-    def observation(self) -> str:
-        """The observation text."""
-        return self.text
+    def turn_messages(self) -> list[dict[str, Any]]:
+        """The messages this observation adds to the conversation."""
+        if self.messages is not None:
+            return [dict(m) for m in self.messages]
+        return [{"role": "user", "content": self.text, "train": False}] if self.text else []
 
 
 class Environment(Generic[H]):
-    """Base class for environments. Override ``setup``/``step``/``evaluate``/``teardown``.
+    """Base class for environments. Override ``setup``/``step``/``evaluate``/``teardown``
+    (plain or ``async def``).
 
     The default is a single-turn environment: the model answers once and the answer is
-    scored by ``rubric`` (``Scorer``/``StatefulScorer``/validators, run in this process).
-    One instance serves many rollouts concurrently, so keep per-rollout state in the
-    handle ``setup`` returns.
+    scored by ``rubric`` (``Scorer``/``StatefulScorer``/validators, run in this process;
+    a ``Judge`` only in evals). One instance serves many rollouts concurrently, so keep
+    per-rollout state in the handle ``setup`` returns. ``tasks`` are the default tasks for
+    rollouts and evals. ``version`` goes into :meth:`fingerprint`: bump it when the
+    environment's behaviour changes, so evals before and after are not paired as comparable.
     """
 
     max_turns: int = 1
     system_prompt: str | None = None
+    version: str | None = None
 
-    def __init__(self, rubric: Any = None, *, max_turns: int | None = None, system_prompt: str | None = None) -> None:
+    def __init__(
+        self,
+        rubric: Any = None,
+        *,
+        tasks: Any = None,
+        max_turns: int | None = None,
+        system_prompt: str | None = None,
+        version: str | None = None,
+    ) -> None:
         self.rubric: Rubric | None = None if rubric is None else coerce_rubric(rubric)
+        self.tasks = tasks
         if max_turns is not None:
             if max_turns < 1:
                 raise ValueError("max_turns must be at least 1.")
             self.max_turns = max_turns
         if system_prompt is not None:
             self.system_prompt = system_prompt
+        if version is not None:
+            self.version = version
 
     def tools(self) -> list[dict[str, Any]] | None:
         """OpenAI tool definitions offered to the model (``None`` for none)."""
@@ -134,17 +155,82 @@ class Environment(Generic[H]):
         return Observation(done=True)
 
     def evaluate(self, handle: H, trajectory: Trajectory) -> float | Mapping[str, float]:
-        """Score the finished rollout: a float, or named scores combined by the rubric weights."""
+        """Score the finished rollout: named scores in [0, 1] (combined by the rubric's weights), or one float."""
         if self.rubric is None:
             raise NotImplementedError(
                 f"{type(self).__name__} has no rubric and does not override evaluate(); "
                 "pass rubric=Rubric([...]) or implement evaluate(handle, trajectory)."
             )
-        return self.rubric.score_local(trajectory, handle)
+        return self.rubric.score_local(trajectory, handle, skip_judges=True)
 
     def teardown(self, handle: H) -> None:
-        """Release the rollout's resources (always called, even after errors)."""
+        """Release the rollout's resources (always called, even after errors and timeouts)."""
         return None
+
+    def check_requirements(self) -> None:
+        """Raise :class:`grad.ScorerError` when the rubric's declared requirements are not installed."""
+        if self.rubric is not None:
+            for item in self.rubric.items:
+                check = getattr(item, "check_requirements", None)
+                if callable(check):
+                    check()
+
+    def fingerprint(self) -> str:
+        """A hash of what makes two evals of this environment comparable: the tool schemas,
+        the system prompt, ``max_turns``, the rubric's items and weights and ``version``."""
+        rubric = None if self.rubric is None else [(i.name, i.weight, type(i).__name__) for i in self.rubric.items]
+        blob = json.dumps(
+            {"tools": self.tools(), "system": self.system_prompt, "max_turns": self.max_turns, "rubric": rubric, "version": self.version},
+            sort_keys=True,
+            default=str,
+        )
+        return "sha256:" + hashlib.sha256(blob.encode()).hexdigest()[:32]
+
+    def rollout_groups(self, policy: Any, tasks: Any = None, **options: Any) -> list[list[Trajectory]]:
+        """Run ``group_size`` rollouts of every task with ``policy`` and return the groups in task
+        order. See :func:`grad._rollouts.iter_rollout_groups` for the options."""
+        groups = list(self.iter_rollout_groups(policy, tasks, **options))
+        return sorted(groups, key=lambda g: g[0].task_index or 0)
+
+    def iter_rollout_groups(
+        self,
+        policy: Any,
+        tasks: Any = None,
+        *,
+        group_size: int = 8,
+        max_turns: int | None = None,
+        max_tokens: int = 1024,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        max_concurrency: int = 32,
+        timeout_s: float = 600.0,
+        seed: int | None = None,
+    ) -> Iterator[list[Trajectory]]:
+        """Run the rollouts and yield each task's group as soon as all its rollouts finished,
+        so training can start on the first groups while the rest still run.
+
+        ``policy`` is a :class:`grad.Trainer` (snapshot now, sample, release at the end), a
+        snapshot or any policy (``policies.OpenAI``). ``tasks`` default to the environment's.
+        ``max_concurrency`` bounds live rollouts (setup to teardown) and their threads;
+        ``timeout_s`` bounds the time a rollout spends inside environment calls (waiting for
+        the policy does not count). A rollout over it ends ``timeout`` and, like an environment
+        error, is dropped from training and reported in ``timeout_rate``.
+        """
+        from ._rollouts import iter_rollout_groups
+
+        yield from iter_rollout_groups(
+            self,
+            policy,
+            self.tasks if tasks is None else tasks,
+            group_size=group_size,
+            max_turns=max_turns,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            max_concurrency=max_concurrency,
+            timeout_s=timeout_s,
+            seed=seed,
+        )
 
 
 def _json_type(annotation: Any) -> dict[str, Any]:
@@ -172,14 +258,15 @@ def _json_type(annotation: Any) -> dict[str, Any]:
     return {}
 
 
-def tool_schema(fn: Callable[..., Any]) -> dict[str, Any]:
-    """An OpenAI ``function`` tool definition from a typed Python function and its docstring."""
+def tool_schema(fn: Callable[..., Any], *, skip: Sequence[str] = ()) -> dict[str, Any]:
+    """An OpenAI ``function`` tool definition from a typed Python function and its docstring
+    (parameters named in ``skip`` are left out)."""
     sig = inspect.signature(fn)
     hints = typing.get_type_hints(fn)
     props: dict[str, Any] = {}
     required = []
     for name, param in sig.parameters.items():
-        if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
+        if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD) or name in skip:
             continue
         props[name] = _json_type(hints.get(name, param.annotation))
         if param.default is inspect.Parameter.empty:
@@ -195,41 +282,62 @@ def tool_schema(fn: Callable[..., Any]) -> dict[str, Any]:
     }
 
 
-class ToolsEnvironment(Environment[None]):
+class ToolsEnvironment(Environment[Any]):
     """Multi-turn tool use: the model calls your Python functions until it answers in text.
 
-    Each function's signature and docstring become its JSON schema. Tool exceptions are
-    returned to the model as an error result. ``requirements`` are checked against the
-    locally installed packages when the worker starts.
+    Each function's signature and docstring become its JSON schema. Tools may be ``async def``.
+    A tool's exception is returned to the model as an error result, so it can retry (a flaky
+    tool is part of the task). A reply that could not be parsed ends the rollout.
+
+    ``setup(task)`` makes per-rollout state (a sandbox directory, a fake database); a tool with
+    a parameter named ``state`` receives it (it is not in the schema), and ``teardown(state)``
+    releases it. ``requirements`` are checked before the first rollout.
     """
 
     def __init__(
         self,
         tools: Sequence[Callable[..., Any]],
         *,
+        setup: Callable[[Task], Any] | None = None,
+        teardown: Callable[[Any], Any] | None = None,
         tasks: Any = None,
         rubric: Any = None,
         max_turns: int | None = None,
         system_prompt: str | None = None,
         requirements: Sequence[str] | None = None,
+        version: str | None = None,
     ) -> None:
-        super().__init__(rubric, max_turns=max_turns if max_turns is not None else (10 if tools else 1), system_prompt=system_prompt)
+        super().__init__(rubric, tasks=tasks, max_turns=max_turns if max_turns is not None else (10 if tools else 1), system_prompt=system_prompt, version=version)
         self.functions = {fn.__name__: fn for fn in tools}
         if len(self.functions) != len(tools):
             raise ValueError("Tool function names must be unique.")
-        self.tasks = tasks
         self.requirements = [str(r) for r in (requirements or [])]
-        self._schemas = [tool_schema(fn) for fn in tools]
+        self._setup = setup
+        self._teardown = teardown
+        self._stateful = {name for name, fn in self.functions.items() if "state" in inspect.signature(fn).parameters}
+        if self._stateful and setup is None:
+            raise ValueError(f"Tools {sorted(self._stateful)} take state=, so pass setup= (a function of the task that returns the state).")
+        self._schemas = [tool_schema(fn, skip=("state",)) for fn in tools]
 
     def check_requirements(self) -> None:
-        """Raise when a declared requirement is not installed."""
+        """Raise when a declared requirement (the tools' or the rubric's) is not installed."""
         Scorer("tools", fn=lambda _t: 0.0, requirements=self.requirements).check_requirements()
+        super().check_requirements()
 
     def tools(self) -> list[dict[str, Any]] | None:
         """The tool definitions."""
         return list(self._schemas) or None
 
-    def step(self, handle: None, action: Action) -> Observation:
+    def setup(self, task: Task, rollout_id: str) -> Any:
+        """The rollout's state: ``setup(task)``, or ``None``."""
+        return None if self._setup is None else _aio.resolve(self._setup(task))
+
+    def teardown(self, handle: Any) -> None:
+        """``teardown(state)``."""
+        if self._teardown is not None:
+            _aio.resolve(self._teardown(handle))
+
+    def step(self, handle: Any, action: Action) -> Observation:
         """Run each requested tool; the rollout ends on a turn without tool calls."""
         if not action.tool_calls:
             return Observation(done=True)
@@ -240,7 +348,10 @@ class ToolsEnvironment(Environment[None]):
                 content = json.dumps({"error": f"unknown tool {call.name!r}; available: {sorted(self.functions)}"})
             else:
                 try:
-                    result = fn(**call.arguments)
+                    kwargs = dict(call.arguments)
+                    if call.name in self._stateful:
+                        kwargs["state"] = handle
+                    result = _aio.resolve(fn(**kwargs))
                     content = result if isinstance(result, str) else json.dumps(result, default=str)
                 except Exception as exc:  # the model sees the failure and can retry
                     content = json.dumps({"error": f"{type(exc).__name__}: {exc}"})
