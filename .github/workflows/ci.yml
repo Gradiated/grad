@@ -134,7 +134,7 @@ jobs:
       - name: Install toolchain via mise
         uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
         with:
-          install_args: node pnpm python
+          install_args: node pnpm python go
 
       # The split parity check runs server/api code; the live worker tests start
       # tests/harness/stack.ts (its own Postgres container).
@@ -166,6 +166,17 @@ jobs:
         run: |
           /tmp/trainer-venv/bin/pip install --no-cache-dir "httpx==0.29.0"
           PYTHONPATH=sdks/python /tmp/trainer-venv/bin/python -m unittest discover -s sdks/python/tests -p "test_*trainer*.py" -v
+
+      # The TypeScript and Go SDKs' Trainer live on the same CPU trainer worker (their own jobs
+      # have no torch, so these tests skip there). The Rust one runs locally (cargo build is slow).
+      - name: TypeScript and Go SDK trainer live tests (torch worker)
+        env:
+          HF_HUB_OFFLINE: "1"
+          GRAD_TRAINER_PYTHON: /tmp/trainer-venv/bin/python
+        run: |
+          pnpm -C sdks/typescript install --frozen-lockfile
+          pnpm -C sdks/typescript exec vitest run --config vitest.live.config.ts test/live/trainer.live.test.ts
+          (cd sdks/go && go test -count=1 -run TestLiveTrainer -v .)
 
       # Tokenless upload (OIDC); a failed upload never fails CI.
       - name: Upload trainer coverage to Codecov
