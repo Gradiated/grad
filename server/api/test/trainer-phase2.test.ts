@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { createNoopBillingAdapter } from "../src/adapters.js";
 import { makeTestApp, type TestApp } from "./fixtures/app.js";
 import { tensor, trainerClient } from "./fixtures/trainer.js";
 import { FakeWorker } from "./fixtures/worker.js";
@@ -842,5 +843,133 @@ describe("trainer phase 2", () => {
     });
     expect(res.status).toBe(200);
     expect(res.body.accepted).toBe(true);
+  });
+
+  it("lists both train-lane and sample-lane ops newest-first with cursor pagination while after_seq stays train-lane", async () => {
+    const { trainer, job } = await live();
+    // Submit interleaved sample-lane and train-lane ops after seq 1 (snapshot).
+    const s1 = await sample(trainer.id, 1, "list-s1");
+    expect(s1.status).toBe(202);
+    const fb = await c.submit(trainer.id, "forward_backward", {
+      seq: 2,
+      data: [rl(4)],
+      loss: { type: "ppo", clip_low: 0.2, clip_high: 0.28 },
+    });
+    expect(fb.status).toBe(202);
+    const s2 = await sample(trainer.id, 1, "list-s2");
+    expect(s2.status).toBe(202);
+
+    // Complete the sample ops and train op so after_seq sees finished train ops too.
+    const claimed = (await claimSamples(job)).body.ops;
+    for (const op of claimed) await sampleResult(job, op.id);
+    const pulled = await next(job, 1);
+    expect(pulled.body.op?.seq).toBe(2);
+    const done2 = await c.result(job, 2, {
+      tokens: 4,
+      compute_ms: 5,
+      result: {
+        loss: 0.1,
+        loss_sum: 0.1,
+        weight_sum: 1,
+        metrics: { tokens: 4, trained_tokens: 3 },
+      },
+    });
+    expect(done2.status).toBe(200);
+
+    // Page through GET /ops without after_seq with limit=2: must return all 4 ops newest-first.
+    const seen: LaneOp[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 5; i++) {
+      const url: string = cursor
+        ? `/v1/trainers/${trainer.id}/ops?limit=2&cursor=${encodeURIComponent(cursor)}`
+        : `/v1/trainers/${trainer.id}/ops?limit=2`;
+      const page = await t.json<{ data: LaneOp[]; next_cursor: string | null }>(
+        url,
+      );
+      expect(page.status).toBe(200);
+      seen.push(...page.body.data);
+      cursor = page.body.next_cursor;
+      if (!cursor) break;
+    }
+    expect(cursor).toBeNull();
+    expect(
+      seen.map((o) => ({
+        lane: o.lane,
+        type: o.type,
+        seq: o.seq,
+        snapshot_seq: o.snapshot_seq,
+      })),
+    ).toEqual([
+      { lane: "sample", type: "sample", seq: null, snapshot_seq: 1 },
+      { lane: "train", type: "forward_backward", seq: 2, snapshot_seq: null },
+      { lane: "sample", type: "sample", seq: null, snapshot_seq: 1 },
+      { lane: "train", type: "snapshot", seq: 1, snapshot_seq: null },
+    ]);
+
+    // after_seq=0 still returns only finished train-lane ops ordered by seq ASC.
+    const after = await t.json<{ data: LaneOp[] }>(
+      `/v1/trainers/${trainer.id}/ops?after_seq=0`,
+    );
+    expect(after.status).toBe(200);
+    expect(after.body.data.map((o) => [o.lane, o.seq])).toEqual([
+      ["train", 1],
+      ["train", 2],
+    ]);
+  });
+
+  it("releases pending snapshots when failPending fails their snapshot op on billing_denied", async () => {
+    let balance = true;
+    const app = await makeTestApp({
+      settings: { maxAttempts: 3 },
+      billing: {
+        ...createNoopBillingAdapter(),
+        canContinue: async () => balance,
+      },
+    });
+    try {
+      const w = new FakeWorker(app);
+      const tc = trainerClient(app, w);
+      const trainer = await tc.create({ max_snapshots: 1 });
+      const job = await tc.claim();
+      // Park the trainer cleanly so the next op wakes it and triggers onClaim canContinue().
+      const ckpt = await tc.saveState(job, 0);
+      expect((await tc.park(job, ckpt)).body.parked).toBe(true);
+
+      // Enqueue a snapshot op while parked (creates pending snapshot seq 1, wakes trainer to queued).
+      const snapOp = await tc.submit(trainer.id, "snapshot", { seq: 1 });
+      expect(snapOp.status).toBe(202);
+
+      // Balance runs out before worker claims the woken trainer -> onClaim fails pending ops & parks.
+      balance = false;
+      const claimAttempt = await w.claim({ kinds: ["trainer"] });
+      expect(claimAttempt).toBeNull();
+
+      // The failed snapshot op must have released its pending snapshot so max_snapshots isn't leaked!
+      const snaps = await app.json<{
+        data: Array<{ seq: number; status: string }>;
+      }>(`/v1/trainers/${trainer.id}/snapshots`);
+      expect(snaps.status).toBe(200);
+      expect(snaps.body.data).toEqual([]);
+
+      // Once balance is topped up, sampling the released pending snapshot fails 409 snapshot_released,
+      // and taking a fresh snapshot succeeds (the max_snapshots=1 slot was not leaked).
+      balance = true;
+      const smp = await app.json<{ code: string }>(
+        `/v1/trainers/${trainer.id}/snapshots/1/sample`,
+        {
+          body: {
+            prompts: [{ tokens: tensor([1, 2], "int32") }],
+            max_tokens: 4,
+            request_key: "after-billing-denied",
+          },
+        },
+      );
+      expect(smp.status).toBe(409);
+      expect(smp.body.code).toBe("snapshot_released");
+      const freshSnap = await tc.submit(trainer.id, "snapshot", { seq: 2 });
+      expect(freshSnap.status).toBe(202);
+    } finally {
+      await app.close();
+    }
   });
 });

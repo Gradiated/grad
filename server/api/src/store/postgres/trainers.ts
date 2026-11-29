@@ -307,12 +307,19 @@ export const createTrainerRepository = (
     listOps: async (trainerId, page) => {
       const after = decodeCursor(page.cursor, ["int"]);
       const rows = await db.query(
-        `SELECT * FROM grad_trainer_ops WHERE trainer_id = $1 AND lane = 'train' AND ($2::int IS NULL OR seq < $2)
-         ORDER BY seq DESC LIMIT $3`,
+        `SELECT * FROM grad_trainer_ops
+         WHERE trainer_id = $1 AND ($2::bigint IS NULL OR queue_order < $2)
+         ORDER BY queue_order DESC LIMIT $3`,
         [trainerId, after ? after[0] : null, page.limit + 1],
       );
 
-      return toPage(rows.map(toOp), page.limit, (op) => [op.seq ?? 0]);
+      const paged = toPage(rows, page.limit, (row) => [
+        Number(row.queue_order),
+      ]);
+      return {
+        data: paged.data.map(toOp),
+        next_cursor: paged.next_cursor,
+      };
     },
 
     listFinishedAfter: async (trainerId, afterSeq, limit) =>
@@ -584,14 +591,23 @@ export const createTrainerRepository = (
       (
         await db.query(
           `WITH failed AS (
-             SELECT id, request_key FROM grad_trainer_ops
+             SELECT id, seq, type, request_key FROM grad_trainer_ops
              WHERE trainer_id = $1 AND status = ANY($4::text[]) FOR UPDATE
+           ),
+           updated_ops AS (
+             UPDATE grad_trainer_ops o
+             SET status = 'failed', error = $2::jsonb, finished_at = $3::timestamptz,
+                 request = NULL, request_key = NULL
+             FROM failed WHERE o.trainer_id = $1 AND o.id = failed.id
+           ),
+           released_snaps AS (
+             UPDATE grad_trainer_snapshots s
+             SET status = 'released', released_at = $3::timestamptz
+             FROM failed
+             WHERE s.trainer_id = $1 AND s.status = 'pending'
+               AND failed.type = 'snapshot' AND s.seq = failed.seq
            )
-           UPDATE grad_trainer_ops o
-           SET status = 'failed', error = $2::jsonb, finished_at = $3::timestamptz,
-               request = NULL, request_key = NULL
-           FROM failed WHERE o.trainer_id = $1 AND o.id = failed.id
-           RETURNING failed.request_key`,
+           SELECT request_key FROM failed`,
           [trainerId, JSON.stringify(error), nowIso(clock), statuses],
         )
       )

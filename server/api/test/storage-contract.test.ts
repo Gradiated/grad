@@ -251,9 +251,10 @@ describe("S3ObjectStore presigned URLs (SeaweedFS)", () => {
   it("expires presigned downloads", async () => {
     const key = uniqueKey("expiring.bin");
     await store.put(key, Buffer.from("soon gone"));
-    const url = await store.presignDownload(key, 1);
+    // SigV4 X-Amz-Date truncates to whole seconds; 3s leaves >2s even near a second boundary under parallel load.
+    const url = await store.presignDownload(key, 3);
     expect((await fetch(url)).status).toBe(200);
-    await new Promise((r) => setTimeout(r, 2_100));
+    await new Promise((r) => setTimeout(r, 3_200));
     expect((await fetch(url)).status).toBe(403);
   });
 
