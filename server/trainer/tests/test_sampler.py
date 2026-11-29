@@ -8,6 +8,7 @@ import select
 import shutil
 import socket
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -724,7 +725,7 @@ class VLLMSamplerFakeWorkerTests(TorchCase):
             eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="initial")
             eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="initial")
             assert sampler._initial_lora is not None
-            self.assertTrue(sampler._initial_lora[1].exists())
+            self.assertTrue(sampler._initial_lora[2].exists())
 
             lora_root = sampler._lora_root
             assert lora_root is not None
@@ -915,6 +916,101 @@ class VLLMSamplerFakeWorkerTests(TorchCase):
             s_sleep._proc.wait(timeout=5.0)
             s_sleep.on_train_start()
         self.assertIsNone(s_sleep._proc)
+
+    def test_sleep_swap_sleeps_before_zero_max_tokens_prompt_logprobs_and_evicts_stale_caches(self) -> None:
+        eng = engine()
+        sampler, log_file = self._attach_fake_vllm(eng, memory_mode="sleep")
+        prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+        eng.take_snapshot(5)
+        eng.initial = {n: p.detach().to("cpu", copy=True) for n, p in eng.params.items()}
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_file)}):
+            # 1) Wake vLLM via normal sample on snapshot:5 and initial
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="snapshot:5")
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="initial")
+            self.assertFalse(sampler._asleep)
+            snap5_id_before = sampler._snapshot_loras[5][0]
+            init_id_before = sampler._initial_lora[1] if sampler._initial_lora else None
+
+            # 2) max_tokens=0 + prompt_logprobs=True runs PyTorch forward: MUST sleep vLLM first in sleep-swap mode
+            out = eng.sample(
+                [prompt],
+                num_samples=1,
+                max_tokens=0,
+                temperature=0.0,
+                top_p=1.0,
+                stop=[],
+                prompt_logprobs=True,
+                weights="snapshot:5",
+            )
+            self.assertEqual(len(out[0][0]["prompt_logprobs"]), len(prompt))
+            self.assertTrue(sampler._asleep)
+
+            # 3) Overwriting snapshot:5 via take_snapshot(5) must evict the old cached LoRA
+            eng.take_snapshot(5)
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="snapshot:5")
+            self.assertGreater(sampler._snapshot_loras[5][0], snap5_id_before)
+
+            # 4) load_state restoring snapshot:5 and initial must evict BOTH cached snapshot:5 and initial LoRAs
+            ckpt_dir = self.tmpdir() / "ckpt"
+            eng.save_state(ckpt_dir, last_applied_seq=5)
+            snap5_id_mid = sampler._snapshot_loras[5][0]
+            eng.load_state(ckpt_dir)
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="snapshot:5")
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="initial")
+            self.assertGreater(sampler._snapshot_loras[5][0], snap5_id_mid)
+            self.assertIsNotNone(sampler._initial_lora)
+            assert sampler._initial_lora is not None and init_id_before is not None
+            self.assertGreater(sampler._initial_lora[1], init_id_before)
+        eng.close()
+
+    def test_cgroup_ram_accounts_for_reclaimable_page_cache_and_malformed_values(self) -> None:
+        from grad_trainer.sampler import VLLMSampler, _available_host_ram_bytes, _self_cgroup_v2_dirs
+
+        # Cgroup v2: 64 GiB max, 36 GiB current of which 28 GiB is reclaimable inactive_file -> 56 GiB working avail
+        cg = self.tmpdir() / "cg_reclaim"
+        cg.mkdir()
+        (cg / "memory.max").write_text(str(64 * 1024**3))
+        (cg / "memory.current").write_text(str(36 * 1024**3))
+        (cg / "memory.stat").write_text(f"anon {8 * 1024**3}\ninactive_file {28 * 1024**3}\n")
+        meminfo = self.tmpdir() / "meminfo_big"
+        meminfo.write_text("MemTotal:       131072000 kB\nMemAvailable:   120000000 kB\n")
+        avail = _available_host_ram_bytes(cgroup_root=cg, meminfo_path=meminfo)
+        self.assertEqual(avail, 56 * 1024**3)
+
+        # Nested cgroup hierarchy via /proc/self/cgroup walks ancestors up to root
+        proc_cg = self.tmpdir() / "proc_cgroup"
+        proc_cg.write_text("0::/kubepods.slice/pod-abc\n")
+        self.assertEqual(
+            _self_cgroup_v2_dirs(cg, proc_cg),
+            [cg, cg / "kubepods.slice" / "pod-abc", cg / "kubepods.slice"],
+        )
+
+        # Malformed memory.current must not raise ValueError; falls back cleanly to /proc/meminfo
+        cg_bad = self.tmpdir() / "cg_bad"
+        cg_bad.mkdir()
+        (cg_bad / "memory.max").write_text(str(64 * 1024**3))
+        (cg_bad / "memory.current").write_text("not-a-number\n")
+        avail_bad = _available_host_ram_bytes(cgroup_root=cg_bad, meminfo_path=meminfo)
+        self.assertEqual(avail_bad, 120000000 * 1024)
+
+        # _reap_resources cleans up socket, running proc, and lora_root directory
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        lora_dir = self.tmpdir() / "reap-lora"
+        lora_dir.mkdir()
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            VLLMSampler._reap_resources(proc, a, lora_dir)
+            self.assertIsNotNone(proc.poll())
+            self.assertFalse(lora_dir.exists())
+        finally:
+            b.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+        # resolve_stops ignores booleans (isinstance(True, int) in Python)
+        eng = engine()
+        self.assertEqual(eng.resolve_stops([True, False, 42, "END"]), ([42], ["END"]))
 
 
 class VLLMWorkerUnitTests(unittest.TestCase):
@@ -1228,15 +1324,26 @@ class VLLMWorkerUnitTests(unittest.TestCase):
 
         # _accepted_kwargs for non-dataclass classes (with and without **kwargs)
         class Fixed:
-            def __init__(self, model: str, cudagraph_capture_sizes: list[int] | None = None) -> None:
+            def __init__(
+                self,
+                model: str,
+                logprobs_mode: str = "processed_logprobs",
+                generation_config: str = "vllm",
+                cudagraph_capture_sizes: list[int] | None = None,
+            ) -> None:
                 self.model = model
+                self.logprobs_mode = logprobs_mode
+                self.generation_config = generation_config
                 self.cudagraph_capture_sizes = cudagraph_capture_sizes
 
         class Flexible:
             def __init__(self, **kw: Any) -> None:
                 self.kw = kw
 
-        self.assertEqual(w._accepted_kwargs(Fixed), {"model", "cudagraph_capture_sizes"})
+        self.assertEqual(
+            w._accepted_kwargs(Fixed),
+            {"model", "logprobs_mode", "generation_config", "cudagraph_capture_sizes"},
+        )
         self.assertIsNone(w._accepted_kwargs(Flexible))
 
         # Direct cudagraph_capture_sizes path in _create_vllm_engine
@@ -1267,15 +1374,29 @@ class VLLMWorkerUnitTests(unittest.TestCase):
             )
         self.assertEqual(captured["args"].cudagraph_capture_sizes, w.DEFAULT_CUDAGRAPH_CAPTURE_SIZES)
 
-        # Oversized frame error & EOF exit
+        # Oversized frame error on send & recv, plus EOF exit
         a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             a.sendall((w.MAX_FRAME_BYTES + 1).to_bytes(4, "big"))
             with self.assertRaises(ValueError):
                 w.recv_msg(b)
+            with mock.patch.object(w, "MAX_FRAME_BYTES", 8):
+                with self.assertRaises(ValueError):
+                    w.send_msg(a, {"payload": "0123456789"})
         finally:
             a.close()
             b.close()
+
+        # main() exits cleanly if parent already died (mismatched GRAD_VLLM_PARENT_PID)
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        raw_fd = os.dup(child.fileno())
+        child.close()
+        try:
+            with mock.patch("os.dup2"), mock.patch.dict(os.environ, {"GRAD_VLLM_PARENT_PID": "99999999"}):
+                rc = w.main(["--ipc-fd", str(raw_fd)])
+            self.assertEqual(rc, 0)
+        finally:
+            parent.close()
 
         # main() parses --ipc-fd, redirects stdout->stderr, runs serve_loop, closes socket on EOF
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1286,6 +1407,144 @@ class VLLMWorkerUnitTests(unittest.TestCase):
             rc = w.main(["--ipc-fd", str(raw_fd)])
         self.assertEqual(rc, 0)
         mock_dup2.assert_called_once_with(2, 1)
+
+    def test_greedy_top_p_num_samples_and_failed_request_cleanup(self) -> None:
+        from grad_trainer import _vllm_worker as w
+
+        @dataclass
+        class LP:
+            logprob: float
+
+        class StrictGreedySP:
+            """Mirrors real vLLM SamplingParams greedy checks (top_p==1, top_k==-1, n==1)."""
+
+            def __init__(self, **kw: Any) -> None:
+                if kw.get("temperature", 1.0) == 0.0:
+                    if kw.get("top_p", 1.0) < 1.0:
+                        raise ValueError("top_p must be 1 when using greedy sampling.")
+                    if kw.get("top_k", -1) != -1:
+                        raise ValueError("top_k must be -1 when using greedy sampling.")
+                    if kw.get("n", 1) != 1:
+                        raise ValueError("n must be 1 when using greedy sampling.")
+                self.kw = kw
+
+        greedy_item = {
+            "prompt_tokens": [1, 2, 3],
+            "num_samples": 3,
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "top_p": 0.85,
+            "top_k": 20,
+            "stop_ids": [],
+            "stop_strings": [],
+            "seed": 7,
+        }
+        sp = w._build_sampling_params(greedy_item, StrictGreedySP)
+        self.assertEqual(sp.kw["top_p"], 1.0)
+        self.assertEqual(sp.kw["top_k"], -1)
+        self.assertEqual(sp.kw["n"], 1)
+
+        # In _run_sample, greedy with num_samples=3 replicates the single deterministic completion 3x
+        class GreedyEngine:
+            def __init__(self) -> None:
+                self.reqs: dict[str, Any] = {}
+                self.aborted: list[str] = []
+                self.fail_second_add = False
+
+            def add_request(self, rid: str, prompt: Any, params: Any, lora_request: Any = None) -> None:
+                if self.fail_second_add and rid.endswith("-1"):
+                    raise ValueError("bad second item")
+                self.reqs[rid] = params
+
+            def has_unfinished_requests(self) -> bool:
+                return bool(self.reqs)
+
+            def abort_request(self, rid: str) -> None:
+                self.aborted.append(rid)
+                self.reqs.pop(rid, None)
+
+            def step(self) -> list[Any]:
+                outs = []
+                for rid in list(self.reqs):
+                    self.reqs.pop(rid)
+                    outs.append(
+                        SimpleNamespace(
+                            request_id=rid,
+                            finished=True,
+                            outputs=[
+                                SimpleNamespace(
+                                    index=0,
+                                    token_ids=[10, 11],
+                                    logprobs=[{10: LP(-0.2)}, {11: LP(-0.3)}],
+                                    finish_reason="stop",
+                                )
+                            ],
+                        )
+                    )
+                return outs
+
+        class FakePrompt:
+            def __init__(self, prompt_token_ids: list[int]) -> None:
+                self.prompt_token_ids = prompt_token_ids
+
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            eng = GreedyEngine()
+            rep = w._run_sample(
+                child,
+                eng,
+                StrictGreedySP,
+                FakePrompt,
+                object,
+                {"cmd": "sample", "req_seq": 1, "items": [greedy_item], "lora": None},
+            )
+            self.assertTrue(rep["ok"])
+            self.assertEqual(len(rep["results"][0]), 3)
+            self.assertEqual([s["tokens"] for s in rep["results"][0]], [[10, 11]] * 3)
+
+            # If item 1 fails in add_request, item 0 MUST be aborted from engine (no leaked request)
+            eng.fail_second_add = True
+            with self.assertRaisesRegex(ValueError, "bad second item"):
+                w._run_sample(
+                    child,
+                    eng,
+                    StrictGreedySP,
+                    FakePrompt,
+                    object,
+                    {"cmd": "sample", "req_seq": 2, "items": [greedy_item, greedy_item], "lora": None},
+                )
+            self.assertEqual(eng.aborted, ["r2-0"])
+            self.assertFalse(eng.has_unfinished_requests())
+        finally:
+            parent.close()
+            child.close()
+
+    def test_create_vllm_engine_fails_closed_when_logprobs_mode_missing(self) -> None:
+        from grad_trainer import _vllm_worker as w
+
+        @dataclass
+        class OldEngineArgs:
+            model: str
+            generation_config: str = "vllm"
+
+        vllm_mod = types.ModuleType("vllm")
+        vllm_mod.EngineArgs = OldEngineArgs  # type: ignore[attr-defined]
+        vllm_mod.LLMEngine = object  # type: ignore[attr-defined]
+        vllm_mod.SamplingParams = object  # type: ignore[attr-defined]
+        inputs_mod = types.ModuleType("vllm.inputs")
+        inputs_mod.TokensPrompt = object  # type: ignore[attr-defined]
+        lora_mod = types.ModuleType("vllm.lora")
+        lora_req_mod = types.ModuleType("vllm.lora.request")
+        lora_req_mod.LoRARequest = object  # type: ignore[attr-defined]
+
+        with mock.patch.dict(
+            sys.modules,
+            {"vllm": vllm_mod, "vllm.inputs": inputs_mod, "vllm.lora": lora_mod, "vllm.lora.request": lora_req_mod},
+        ):
+            with self.assertRaisesRegex(RuntimeError, "logprobs_mode"):
+                w._create_vllm_engine(
+                    {"model": "/m", "max_lora_rank": 64, "max_model_len": 1024, "gpu_memory_utilization": 0.4}
+                )
 
 
 if __name__ == "__main__":  # pragma: no cover

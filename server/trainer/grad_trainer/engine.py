@@ -111,6 +111,8 @@ class LoraEngine:
         self.step = 0
         # Monotonic version bumped on every non-skipped optim_step and load_state (tracks weights="current").
         self._weights_version = 0
+        # Monotonic version bumped whenever self.initial is replaced (tracks weights="initial").
+        self._initial_version = 0
         # forward_backward calls whose gradients are pending.
         self.pending_calls = 0
         # The adapter the trainer started from when it isn't a fresh LoRA (forward weights="initial").
@@ -315,7 +317,10 @@ class LoraEngine:
     def take_snapshot(self, seq: int) -> None:
         """Freezes the adapter as it is now as snapshot ``seq``: a copy of every trainable
         parameter on the device (an adapter's size: about 350 MB in fp32 at 8B rank 32)."""
-        self.snapshots[int(seq)] = {n: p.detach().clone() for n, p in self.params.items()}
+        key = int(seq)
+        if key in self.snapshots:
+            self._sampler.drop_snapshots(set(self.snapshots) - {key})
+        self.snapshots[key] = {n: p.detach().clone() for n, p in self.params.items()}
 
     def drop_snapshots(self, keep: Iterable[int]) -> None:
         """Frees every snapshot not in ``keep``."""
@@ -362,6 +367,7 @@ class LoraEngine:
     def _prompt_logprobs(self, prompts: Sequence[Sequence[int]], *, abort: Abort = None) -> list[np.ndarray]:
         """Per-token log-probs ``[T]`` for each prompt under the currently active weights (index 0
         is 0: nothing predicts it), matching ``forward`` at ``temperature=1.0``."""
+        self._sampler.on_train_start()
         datums = [Datum(tokens=np.asarray(p, dtype=np.int64)) for p in prompts]
         mask = []
         for d in datums:
@@ -454,7 +460,11 @@ class LoraEngine:
 
     def resolve_stops(self, stop: Sequence[str | int] | None) -> tuple[list[int], list[str]]:
         """Normalize ``stop`` into ``(stop_ids, stop_strings)``."""
-        ids = self.stop_ids() if stop is None else sorted({s for s in stop if isinstance(s, int)})
+        ids = (
+            self.stop_ids()
+            if stop is None
+            else sorted({s for s in stop if isinstance(s, int) and not isinstance(s, bool)})
+        )
         strings = [s for s in stop or [] if isinstance(s, str) and s]
         return ids, strings
 
@@ -629,6 +639,8 @@ class LoraEngine:
             param.grad = grad.to(param.device, param.dtype)
         initial = state / "initial" / "weights.safetensors"
         self.initial = load_file(str(initial)) if initial.is_file() else None
+        self._initial_version += 1
+        self._sampler.drop_snapshots(set())
         self.snapshots = {}
         for path in sorted((state / "snapshots").glob("*/weights.safetensors")):
             loaded = load_file(str(path))
@@ -638,7 +650,6 @@ class LoraEngine:
         self.step = int(meta["step"])
         self._weights_version += 1
         self.pending_calls = int(meta.get("pending_calls", 0))
-        self._sampler.drop_snapshots(set(self.snapshots))
         return meta
 
     @staticmethod

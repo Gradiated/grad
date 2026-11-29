@@ -10,11 +10,13 @@ never corrupt IPC or the parent's structured JSON stdout.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import inspect
 import json
 import math
 import os
 import select
+import signal
 import socket
 import struct
 import sys
@@ -22,6 +24,8 @@ from typing import Any, Callable, Sequence
 
 MAX_FRAME_BYTES = 256 * 1024 * 1024
 DEFAULT_CUDAGRAPH_CAPTURE_SIZES = [1, 2, 4, 8, 16, 32, 64, 128]
+_REQUIRED_ENGINE_ARGS = ("logprobs_mode", "generation_config")
+_PR_SET_PDEATHSIG = 1
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -36,6 +40,8 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
 
 def send_msg(sock: socket.socket, obj: dict[str, Any]) -> None:
     payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    if len(payload) > MAX_FRAME_BYTES:
+        raise ValueError(f"IPC frame too large to send: {len(payload)} bytes")
     sock.sendall(struct.pack("!I", len(payload)) + payload)
 
 
@@ -129,15 +135,18 @@ def _build_sampling_params(item: dict[str, Any], sampling_params_cls: Any) -> An
     stop_strings = [s for s in (item.get("stop_strings") or []) if s]
     stop_ids = [int(i) for i in (item.get("stop_ids") or [])]
     temperature = float(item["temperature"])
+    greedy = temperature == 0.0
     raw_top_k = item.get("top_k")
-    top_k = int(raw_top_k) if (raw_top_k is not None and temperature > 0) else -1
+    top_k = int(raw_top_k) if (raw_top_k is not None and not greedy) else -1
+    top_p = 1.0 if greedy else float(item["top_p"])
+    num_samples = 1 if greedy else int(item["num_samples"])
     top_logprobs = int(item.get("top_logprobs") or 0)
     want_prompt_logprobs = bool(item.get("prompt_logprobs", False))
     base_kwargs: dict[str, Any] = {
-        "n": int(item["num_samples"]),
+        "n": num_samples,
         "max_tokens": int(item["max_tokens"]),
         "temperature": temperature,
-        "top_p": float(item["top_p"]),
+        "top_p": top_p,
         "top_k": top_k,
         "min_p": 0.0,
         "repetition_penalty": 1.0,
@@ -201,6 +210,12 @@ def _create_vllm_engine(cfg: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
         "gpu_memory_utilization": float(cfg["gpu_memory_utilization"]),
     }
     accepted = _accepted_kwargs(EngineArgs)
+    if accepted is not None:
+        missing = [k for k in _REQUIRED_ENGINE_ARGS if k not in accepted]
+        if missing:
+            raise RuntimeError(
+                f"vLLM EngineArgs is missing required RL-parity parameter(s): {', '.join(missing)}"
+            )
     if accepted is None or "cudagraph_capture_sizes" in accepted:
         raw_kwargs["cudagraph_capture_sizes"] = capture_sizes
     elif "compilation_config" in accepted:
@@ -212,6 +227,21 @@ def _create_vllm_engine(cfg: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
     args = EngineArgs(**raw_kwargs)
     engine = LLMEngine.from_engine_args(args)
     return engine, SamplingParams, TokensPrompt, LoRARequest
+
+
+def _abort_pending(engine: Any, pending: dict[str, int]) -> None:
+    """Abort every still-pending request id in ``engine`` so no orphaned request leaks."""
+    for rid in list(pending):
+        try:
+            engine.abort_request(rid)
+        except Exception:
+            pass
+    pending.clear()
+    if engine.has_unfinished_requests():
+        try:
+            engine.step()
+        except Exception:
+            pass
 
 
 def _poll_abort(sock: socket.socket, req_seq: int) -> bool:
@@ -245,44 +275,49 @@ def _run_sample(
     )
 
     pending: dict[str, int] = {}
-    for idx, item in enumerate(items):
-        rid = f"r{req_seq}-{idx}"
-        prompt = tokens_prompt_cls(prompt_token_ids=[int(t) for t in item["prompt_tokens"]])
-        params = _build_sampling_params(item, sampling_params_cls)
-        engine.add_request(rid, prompt, params, lora_request=lora_req)
-        pending[rid] = idx
-
     finished: list[list[dict[str, Any]] | None] = [None] * len(items)
     prompt_lps: list[list[float] | None] = [None] * len(items)
     any_prompt_lp = any(bool(it.get("prompt_logprobs", False)) for it in items)
-    while engine.has_unfinished_requests():
-        if _poll_abort(sock, req_seq):
-            for rid in list(pending):
-                engine.abort_request(rid)
-            if engine.has_unfinished_requests():
-                engine.step()
-            return {"ok": False, "aborted": True, "req_seq": req_seq}
-        for req_out in engine.step():
-            if getattr(req_out, "finished", False) and req_out.request_id in pending:
-                idx = pending.pop(req_out.request_id)
-                item = items[idx]
-                req_top_lp = int(item.get("top_logprobs") or 0)
-                if bool(item.get("prompt_logprobs", False)):
-                    prompt_lps[idx] = _extract_prompt_logprobs(
-                        item["prompt_tokens"], getattr(req_out, "prompt_logprobs", None)
-                    )
-                ordered = sorted(req_out.outputs, key=lambda o: getattr(o, "index", 0))
-                group: list[dict[str, Any]] = []
-                for o in ordered:
-                    entry: dict[str, Any] = {
-                        "tokens": [int(t) for t in o.token_ids],
-                        "logprobs": _extract_logprobs(o.token_ids, o.logprobs),
-                        "finish_reason": "stop" if o.finish_reason == "stop" else "length",
-                    }
-                    if req_top_lp > 0:
-                        entry["top_logprobs"] = _extract_top_logprobs(o.token_ids, o.logprobs, req_top_lp)
-                    group.append(entry)
-                finished[idx] = group
+    try:
+        for idx, item in enumerate(items):
+            rid = f"r{req_seq}-{idx}"
+            prompt = tokens_prompt_cls(prompt_token_ids=[int(t) for t in item["prompt_tokens"]])
+            params = _build_sampling_params(item, sampling_params_cls)
+            engine.add_request(rid, prompt, params, lora_request=lora_req)
+            pending[rid] = idx
+
+        while engine.has_unfinished_requests():
+            if _poll_abort(sock, req_seq):
+                _abort_pending(engine, pending)
+                return {"ok": False, "aborted": True, "req_seq": req_seq}
+            for req_out in engine.step():
+                if getattr(req_out, "finished", False) and req_out.request_id in pending:
+                    idx = pending.pop(req_out.request_id)
+                    item = items[idx]
+                    req_top_lp = int(item.get("top_logprobs") or 0)
+                    if bool(item.get("prompt_logprobs", False)):
+                        prompt_lps[idx] = _extract_prompt_logprobs(
+                            item["prompt_tokens"], getattr(req_out, "prompt_logprobs", None)
+                        )
+                    ordered = sorted(req_out.outputs, key=lambda o: getattr(o, "index", 0))
+                    group: list[dict[str, Any]] = []
+                    for o in ordered:
+                        entry: dict[str, Any] = {
+                            "tokens": [int(t) for t in o.token_ids],
+                            "logprobs": _extract_logprobs(o.token_ids, o.logprobs),
+                            "finish_reason": "stop" if o.finish_reason == "stop" else "length",
+                        }
+                        if req_top_lp > 0:
+                            entry["top_logprobs"] = _extract_top_logprobs(o.token_ids, o.logprobs, req_top_lp)
+                        group.append(entry)
+                    want_n = int(item["num_samples"])
+                    if float(item["temperature"]) == 0.0 and len(group) == 1 and want_n > 1:
+                        group = [dict(group[0]) for _ in range(want_n)]
+                    finished[idx] = group
+    except BaseException:
+        if pending:
+            _abort_pending(engine, pending)
+        raise
 
     if any(group is None for group in finished):
         raise RuntimeError("vLLM engine finished with incomplete sample outputs.")
@@ -354,14 +389,28 @@ def serve_loop(
                 return
 
 
+def _bind_parent_death_signal(parent_pid: int | None) -> bool:
+    """Ask Linux to SIGTERM this worker if the parent trainer dies; return False if already orphaned."""
+    if sys.platform == "linux":
+        try:
+            ctypes.CDLL("libc.so.6").prctl(_PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0)
+        except OSError:  # pragma: no cover
+            pass
+    return parent_pid is None or os.getppid() == parent_pid
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Isolated vLLM sampler worker")
     parser.add_argument("--ipc-fd", type=int, required=True)
     args = parser.parse_args(argv)
     # Route any vLLM stdout spam to stderr so the parent's JSON stdout stays clean.
     os.dup2(2, 1)
+    raw_ppid = os.environ.get("GRAD_VLLM_PARENT_PID", "").strip()
+    parent_pid = int(raw_ppid) if raw_ppid.isdigit() else None
     sock = socket.socket(fileno=args.ipc_fd)
     try:
+        if not _bind_parent_death_signal(parent_pid):
+            return 0
         serve_loop(sock)
     finally:
         sock.close()

@@ -370,6 +370,46 @@ class PolicyGradientTests(TorchCase):
             with self.assertRaisesRegex(RecipeDataError, "dro"):
                 DRO(beta=bad_beta)
 
+    def test_cispo_boundary_ties_extreme_both_signs_and_microbatch_parity(self) -> None:
+        """Verify CISPO exact boundary gradients for A>0 and A<0, CISPO/DRO stability at ±150
+        log-ratios, and diagnostic parity across microbatches."""
+        import json
+        import torch
+
+        from grad_trainer.losses import CISPO, DRO
+
+        cispo = CISPO(clip_low=0.2, clip_high=0.3)
+        for target_r, a in ((0.8, 1.0), (0.8, -1.0), (1.3, 1.0), (1.3, -1.0), (0.5, 1.0), (2.0, -1.0)):
+            lp = torch.tensor([math.log(target_r)], dtype=torch.float64, requires_grad=True)
+            val = cispo.terms(
+                lp,
+                {"w": torch.tensor([1.0], dtype=torch.float64), "slp": torch.tensor([0.0], dtype=torch.float64), "adv": torch.tensor([a], dtype=torch.float64)},
+            )
+            val.backward()
+            sg_r = min(max(target_r, 0.8), 1.3)
+            self.assertAlmostEqual(float(lp.grad.item()), -sg_r * a, places=6, msg=(target_r, a))
+
+        # Extreme ±150 log-ratios on both CISPO and DRO: 0 NaN/Inf grads and JSON-valid metrics
+        for loss in (CISPO(clip_low=0.2, clip_high=0.2), DRO(beta=0.05)):
+            for delta in (-150.0, 150.0):
+                eng = engine()
+                datums = rl_datums(eng, advantages=(1.0, -1.0), delta=delta)
+                out = eng.forward_backward(datums, loss)
+                json.dumps(out, allow_nan=False)
+                self.assertTrue(all(torch.isfinite(p.grad).all() for p in eng.params.values()), (loss.name, delta))
+
+        # Microbatch diagnostic parity for CISPO and DRO
+        for loss in (CISPO(clip_low=0.2, clip_high=0.2), DRO(beta=0.1)):
+            whole, split = engine(), engine()
+            split.micro_batch_tokens = 32
+            datums = rl_datums(whole, delta=0.25)
+            a = whole.forward_backward(datums, loss, backward=False)
+            b = split.forward_backward(datums, loss, backward=False)
+            for key in ("loss", "kl_sample_train", "kl_sample_train_v2", "sample_train_max_diff", "ratio_mean", "ratio_max"):
+                self.assertAlmostEqual(a[key], b[key], places=5, msg=(loss.name, key))
+            if loss.name == "cispo":
+                self.assertAlmostEqual(a["clip_fraction"], b["clip_fraction"], places=5)
+
 
 class TemperatureTests(TorchCase):
     def test_forward_at_a_temperature_is_the_log_softmax_of_the_logits_over_it(self) -> None:

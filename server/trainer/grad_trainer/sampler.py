@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
-import json
 import math
 import os
 import select
 import shutil
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
@@ -23,6 +22,9 @@ from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
 import torch
 
 from . import logs
+from ._vllm_worker import MAX_FRAME_BYTES as _MAX_FRAME_BYTES
+from ._vllm_worker import recv_msg as _recv_msg
+from ._vllm_worker import send_msg as _send_msg
 from .backends import torch_common as tc
 from .errors import RecipeConfigError, RecipeDataError
 
@@ -33,7 +35,6 @@ Abort = Callable[[], bool] | None
 
 _MiB = 1024**2
 _GiB = 1024**3
-_MAX_FRAME_BYTES = 256 * _MiB
 _VLLM_LARGE_GPU_BYTES = 60 * _GiB
 _VLLM_LARGE_GPU_BATCH_TOKENS = 256 * 1024
 _ABORT_POLL_S = 0.02
@@ -323,29 +324,6 @@ class HFSampler:
 # -- colocated vLLM sampler & planning ------------------------------------------------------
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            raise EOFError("vLLM worker IPC socket closed")
-        buf.extend(chunk)
-    return bytes(buf)
-
-
-def _send_msg(sock: socket.socket, obj: dict[str, Any]) -> None:
-    payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
-    sock.sendall(struct.pack("!I", len(payload)) + payload)
-
-
-def _recv_msg(sock: socket.socket) -> dict[str, Any]:
-    (length,) = struct.unpack("!I", _recv_exact(sock, 4))
-    if length > _MAX_FRAME_BYTES:
-        raise ValueError(f"vLLM worker IPC frame too large: {length} bytes")
-    data = _recv_exact(sock, length)
-    return json.loads(data.decode("utf-8"))
-
-
 def _allowed_vllm_archs() -> frozenset[str]:
     raw = os.environ.get("GRAD_VLLM_ALLOW_ARCHS", "").strip()
     if not raw:
@@ -376,25 +354,76 @@ def _vllm_importable(python_bin: str) -> bool:
         return False
 
 
+def _cgroup_stat_field(stat_path: Path, key: str) -> int:
+    try:
+        for line in stat_path.read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == key:
+                return max(0, int(parts[1]))
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _cgroup_v2_avail(cg_dir: Path) -> int | None:
+    try:
+        raw_max = (cg_dir / "memory.max").read_text().strip()
+        if not raw_max.isdigit():
+            return None
+        cur = int((cg_dir / "memory.current").read_text().strip())
+        # Subtract reclaimable clean page cache (Kubernetes cAdvisor working_set) so reading
+        # 16-30 GiB model weights into page cache doesn't falsely reject sleep-swap on 64 GiB pods.
+        reclaimable = min(cur, _cgroup_stat_field(cg_dir / "memory.stat", "inactive_file"))
+        return max(0, int(raw_max) - (cur - reclaimable))
+    except (OSError, ValueError):
+        return None
+
+
+def _self_cgroup_v2_dirs(cgroup_root: Path, proc_cgroup: Path) -> list[Path]:
+    """Ancestors from the process's own cgroup v2 path up to ``cgroup_root`` (tightest limit wins)."""
+    dirs: list[Path] = [cgroup_root]
+    try:
+        for line in proc_cgroup.read_text().splitlines():
+            if line.startswith("0::"):
+                rel = line[3:].strip().lstrip("/")
+                if rel:
+                    cur = cgroup_root / rel
+                    while cur != cgroup_root and cur.parent != cur:
+                        dirs.append(cur)
+                        cur = cur.parent
+                break
+    except OSError:
+        pass
+    return dirs
+
+
 def _available_host_ram_bytes(
     *,
     cgroup_root: Path = Path("/sys/fs/cgroup"),
     meminfo_path: Path = Path("/proc/meminfo"),
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
 ) -> int | None:
-    """Available host RAM in bytes, respecting cgroup v2/v1 memory limits."""
+    """Available host RAM in bytes, respecting cgroup v2/v1 memory limits and reclaimable cache."""
     cgroup_avail: int | None = None
-    try:
-        raw_max = (cgroup_root / "memory.max").read_text().strip()
-        if raw_max.isdigit():
-            raw_cur = (cgroup_root / "memory.current").read_text().strip()
-            cgroup_avail = max(0, int(raw_max) - int(raw_cur))
-    except OSError:
+    v2_dirs = (
+        _self_cgroup_v2_dirs(cgroup_root, proc_cgroup_path)
+        if cgroup_root == Path("/sys/fs/cgroup")
+        else [cgroup_root]
+    )
+    for d in v2_dirs:
+        avail = _cgroup_v2_avail(d)
+        if avail is not None:
+            cgroup_avail = avail if cgroup_avail is None else min(cgroup_avail, avail)
+
+    if cgroup_avail is None:
         try:
-            raw_lim = (cgroup_root / "memory" / "memory.limit_in_bytes").read_text().strip()
+            v1_dir = cgroup_root / "memory"
+            raw_lim = (v1_dir / "memory.limit_in_bytes").read_text().strip()
             if raw_lim.isdigit() and int(raw_lim) < (1 << 60):
-                raw_use = (cgroup_root / "memory" / "memory.usage_in_bytes").read_text().strip()
-                cgroup_avail = max(0, int(raw_lim) - int(raw_use))
-        except OSError:
+                use = int((v1_dir / "memory.usage_in_bytes").read_text().strip())
+                reclaimable = min(use, _cgroup_stat_field(v1_dir / "memory.stat", "total_inactive_file"))
+                cgroup_avail = max(0, int(raw_lim) - (use - reclaimable))
+        except (OSError, ValueError):
             pass
 
     meminfo_avail: int | None = None
@@ -572,7 +601,37 @@ class VLLMSampler:
         self._lora_root: Path | None = None
         self._snapshot_loras: dict[int, tuple[int, Path]] = {}
         self._current_lora: tuple[int, int, Path] | None = None  # (weights_version, lora_id, path)
-        self._initial_lora: tuple[int, Path] | None = None
+        self._initial_lora: tuple[int, int, Path] | None = None  # (initial_version, lora_id, path)
+        self._finalizer: weakref.finalize | None = None
+
+    @staticmethod
+    def _reap_resources(
+        proc: subprocess.Popen[Any] | None,
+        sock: socket.socket | None,
+        lora_root: Path | None,
+    ) -> None:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:  # pragma: no cover
+                pass
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=_SHUTDOWN_WAIT_S)
+            except Exception:  # pragma: no cover
+                pass
+        if lora_root is not None:
+            shutil.rmtree(lora_root, ignore_errors=True)
+
+    def _refresh_finalizer(self) -> None:
+        if self._finalizer is not None:
+            self._finalizer.detach()
+            self._finalizer = None
+        if self._proc is not None or self._sock is not None or self._lora_root is not None:
+            self._finalizer = weakref.finalize(
+                self, self._reap_resources, self._proc, self._sock, self._lora_root
+            )
 
     def _next_id(self) -> int:
         self._next_lora_id += 1
@@ -582,6 +641,7 @@ class VLLMSampler:
         if self._lora_root is None:
             self._lora_root = _select_lora_root(self.engine, shm_dir=self._shm_dir)
             self._lora_root.mkdir(parents=True, exist_ok=True)
+            self._refresh_finalizer()
         return self._lora_root
 
     def _export_bf16(self, state_dict: dict[str, torch.Tensor], name: str) -> Path:
@@ -616,11 +676,18 @@ class VLLMSampler:
         if weights == "initial":
             if self.engine.initial is None:
                 return None
-            if self._initial_lora is None:
-                lid = self._next_id()
-                path = self._export_bf16(self.engine.initial, f"initial-{lid}")
-                self._initial_lora = (lid, path)
-            lid, path = self._initial_lora
+            init_ver = getattr(self.engine, "_initial_version", 0)
+            if self._initial_lora is not None and self._initial_lora[0] == init_ver:
+                _, lid, path = self._initial_lora
+                return {"id": lid, "name": f"initial-{lid}", "path": str(path)}
+            old_init = self._initial_lora
+            lid = self._next_id()
+            path = self._export_bf16(self.engine.initial, f"initial-{lid}")
+            self._initial_lora = (init_ver, lid, path)
+            if old_init is not None:
+                _, old_id, old_path = old_init
+                self._best_effort_remove_lora(old_id)
+                shutil.rmtree(old_path, ignore_errors=True)
             return {"id": lid, "name": f"initial-{lid}", "path": str(path)}
         if weights == "current":
             ver = self.engine._weights_version
@@ -654,6 +721,7 @@ class VLLMSampler:
         env["VLLM_NO_USAGE_STATS"] = "1"
         env["DO_NOT_TRACK"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
+        env["GRAD_VLLM_PARENT_PID"] = str(os.getpid())
         if (
             self.engine.device.type == "cuda"
             and self.engine.device.index is not None
@@ -663,31 +731,36 @@ class VLLMSampler:
         return env
 
     def _cleanup_worker(self, *, graceful: bool) -> None:
+        if self._finalizer is not None:
+            self._finalizer.detach()
+            self._finalizer = None
         proc, sock = self._proc, self._sock
         self._proc = None
         self._sock = None
         self._asleep = False
-        if proc is not None:
-            if graceful and sock is not None and proc.poll() is None:
-                try:
-                    _send_msg(sock, {"cmd": "shutdown"})
-                    sock.settimeout(_SHUTDOWN_WAIT_S)
-                    _recv_msg(sock)
-                except Exception:
-                    pass
+        if proc is not None and graceful and sock is not None and proc.poll() is None:
             try:
-                proc.wait(timeout=_SHUTDOWN_WAIT_S if graceful else 0.5)
+                _send_msg(sock, {"cmd": "shutdown"})
+                sock.settimeout(_SHUTDOWN_WAIT_S)
+                _recv_msg(sock)
+            except Exception:
+                pass
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:  # pragma: no cover
+                pass
+        if proc is not None:
+            if not graceful and proc.poll() is None:
+                proc.kill()
+            try:
+                proc.wait(timeout=_SHUTDOWN_WAIT_S)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 try:
                     proc.wait(timeout=_SHUTDOWN_WAIT_S)
                 except subprocess.TimeoutExpired:  # pragma: no cover
                     pass
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:  # pragma: no cover
-                pass
         if self._lora_root is not None:
             shutil.rmtree(self._lora_root, ignore_errors=True)
             self._lora_root = None
@@ -742,6 +815,7 @@ class VLLMSampler:
         child_sock.close()
         self._proc = proc
         self._sock = parent_sock
+        self._refresh_finalizer()
         try:
             self._rpc(
                 {
