@@ -757,9 +757,9 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(sender.sent[-1].query, {"limit": ["5"], "q": ["t"]})
         sender.handler = server
         art = grad.Artifact.from_api({"id": "art_1", "name": "sft", "version": "2026-11-29-1"})
-        client.trainers.create(art, max_cost_usd=2, adapter=grad.adapters.LoRA(8, alpha=16), idle_timeout_s=60, autosave_every=5, name="n", idempotency_key="k")
+        client.trainers.create(art, max_cost_usd=2, adapter=grad.adapters.LoRA(8, alpha=16), idle_timeout_s=60, autosave_every=5, max_snapshots=6, snapshot_ttl_s=120, name="n", idempotency_key="k")
         create = sender.sent[-1]
-        self.assertEqual(create.json, {"from_artifact": "sft@2026-11-29-1", "max_cost_usd": 2, "adapter": {"kind": "lora", "rank": 8, "alpha": 16}, "idle_timeout_s": 60, "autosave_every": 5, "name": "n"})
+        self.assertEqual(create.json, {"from_artifact": "sft@2026-11-29-1", "max_cost_usd": 2, "adapter": {"kind": "lora", "rank": 8, "alpha": 16}, "idle_timeout_s": 60, "autosave_every": 5, "max_snapshots": 6, "snapshot_ttl_s": 120, "name": "n"})
         self.assertEqual(create.header("idempotency-key"), "k")
         client.trainers.create("sft@2026-11-29-1", max_cost_usd=1)
         self.assertEqual(sender.sent[-1].json, {"from_artifact": "sft@2026-11-29-1", "max_cost_usd": 1})

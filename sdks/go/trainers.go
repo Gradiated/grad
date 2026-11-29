@@ -1287,7 +1287,11 @@ type TrainerParams struct {
 	IdleTimeoutS int
 	// AutosaveEvery saves the state every N optimizer steps.
 	AutosaveEvery int
-	Name          string
+	// MaxSnapshots caps concurrent pending or live snapshots (1 to 8; default 4).
+	MaxSnapshots int
+	// SnapshotTTLS releases an idle snapshot after this many seconds without a sample (30 to 86400; default 600).
+	SnapshotTTLS int
+	Name         string
 	// IdempotencyKey makes a retried Create (even from another process) return the same trainer.
 	IdempotencyKey string
 }
@@ -1297,7 +1301,8 @@ func (p TrainerParams) wire(withAdapter bool) (*generated.CreateTrainerRequest, 
 		return nil, newError("invalid_request", "TrainerParams.MaxCostUSD is required")
 	}
 	req := &generated.CreateTrainerRequest{MaxCostUSD: p.MaxCostUSD, IdleTimeoutS: optInt(p.IdleTimeoutS),
-		AutosaveEvery: optInt(p.AutosaveEvery), Name: optString(p.Name)}
+		AutosaveEvery: optInt(p.AutosaveEvery), MaxSnapshots: optInt(p.MaxSnapshots),
+		SnapshotTTLS: optInt(p.SnapshotTTLS), Name: optString(p.Name)}
 	if p.Adapter != nil {
 		if !withAdapter {
 			return nil, newError("invalid_request", "a resumed trainer keeps its checkpoint's adapter; Adapter is refused")

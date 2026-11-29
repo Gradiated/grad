@@ -463,6 +463,10 @@ pub struct TrainerOptions {
     pub idle_timeout_s: Option<u32>,
     /// Save the state every N optimizer steps.
     pub autosave_every: Option<u32>,
+    /// Maximum concurrent pending or live snapshots (1 to 8; default 4).
+    pub max_snapshots: Option<u32>,
+    /// Release an idle snapshot after this many seconds without a sample (30 to 86400; default 600).
+    pub snapshot_ttl_s: Option<u32>,
     pub name: Option<String>,
     /// Your own `Idempotency-Key`, to retry the create across processes.
     pub idempotency_key: Option<String>,
@@ -489,6 +493,12 @@ impl TrainerOptions {
         }
         if let Some(v) = self.autosave_every {
             body.insert("autosave_every".into(), json!(v));
+        }
+        if let Some(v) = self.max_snapshots {
+            body.insert("max_snapshots".into(), json!(v));
+        }
+        if let Some(v) = self.snapshot_ttl_s {
+            body.insert("snapshot_ttl_s".into(), json!(v));
         }
         if let Some(v) = &self.name {
             body.insert("name".into(), json!(v));

@@ -1352,6 +1352,8 @@ class Trainers(_Resource):
         adapter: Any = None,
         idle_timeout_s: int | None = None,
         autosave_every: int | None = None,
+        max_snapshots: int | None = None,
+        snapshot_ttl_s: int | None = None,
         name: str | None = None,
         idempotency_key: str | None = None,
     ) -> Trainer:
@@ -1359,12 +1361,14 @@ class Trainers(_Resource):
         (``"name@version"``, an :class:`grad.Artifact` or an ``export()`` result: its weights
         with a fresh optimizer). ``max_cost_usd`` is a hard cap. ``adapter`` defaults to
         ``adapters.LoRA(32, alpha=32)``; ``idle_timeout_s`` (300) parks an idle trainer;
-        ``autosave_every`` saves the state every N optimizer steps.
+        ``autosave_every`` saves the state every N optimizer steps; ``max_snapshots`` (1–8,
+        default 4) caps concurrent snapshots and ``snapshot_ttl_s`` (30–86400, default 600)
+        releases an unused one.
         """
         body: dict[str, Any] = {**_start(model), "max_cost_usd": max_cost_usd}
         if adapter is not None:
             body["adapter"] = _adapter(adapter)
-        return self._create(body, idle_timeout_s, autosave_every, name, idempotency_key)
+        return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, name, idempotency_key)
 
     def resume(
         self,
@@ -1373,6 +1377,8 @@ class Trainers(_Resource):
         max_cost_usd: float,
         idle_timeout_s: int | None = None,
         autosave_every: int | None = None,
+        max_snapshots: int | None = None,
+        snapshot_ttl_s: int | None = None,
         name: str | None = None,
         idempotency_key: str | None = None,
     ) -> Trainer:
@@ -1380,10 +1386,25 @@ class Trainers(_Resource):
         step): a ``save_state()`` result or future, or a checkpoint id such as a failed
         trainer's ``last_checkpoint``."""
         body: dict[str, Any] = {"from_checkpoint": _checkpoint_id(checkpoint), "max_cost_usd": max_cost_usd}
-        return self._create(body, idle_timeout_s, autosave_every, name, idempotency_key)
+        return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, name, idempotency_key)
 
-    def _create(self, body: dict[str, Any], idle_timeout_s: int | None, autosave_every: int | None, name: str | None, key: str | None) -> Trainer:
-        for field_name, value in (("idle_timeout_s", idle_timeout_s), ("autosave_every", autosave_every), ("name", name)):
+    def _create(
+        self,
+        body: dict[str, Any],
+        idle_timeout_s: int | None,
+        autosave_every: int | None,
+        max_snapshots: int | None,
+        snapshot_ttl_s: int | None,
+        name: str | None,
+        key: str | None,
+    ) -> Trainer:
+        for field_name, value in (
+            ("idle_timeout_s", idle_timeout_s),
+            ("autosave_every", autosave_every),
+            ("max_snapshots", max_snapshots),
+            ("snapshot_ttl_s", snapshot_ttl_s),
+            ("name", name),
+        ):
             if value is not None:
                 body[field_name] = value
         return Trainer.from_api(self._wire.create_trainer(body, idempotency_key=key), self._client)

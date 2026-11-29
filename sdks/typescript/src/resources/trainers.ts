@@ -875,11 +875,15 @@ export interface TrainerOptions {
   idleTimeoutS?: number | undefined;
   /** Save the state every N optimizer steps (bounds what a lost worker costs). */
   autosaveEvery?: number | undefined;
+  /** Maximum concurrent pending or live snapshots (1 to 8; default 4). */
+  maxSnapshots?: number | undefined;
+  /** Release an idle snapshot after this many seconds without a sample (30 to 86400; default 600). */
+  snapshotTtlS?: number | undefined;
   name?: string | undefined;
 }
 
 const trainerBody = (options: TrainerOptions, withAdapter: boolean) => {
-  const { maxCostUsd, adapter, idleTimeoutS, autosaveEvery, name, ...rest } = options as TrainerOptions & Record<string, unknown>;
+  const { maxCostUsd, adapter, idleTimeoutS, autosaveEvery, maxSnapshots, snapshotTtlS, name, ...rest } = options as TrainerOptions & Record<string, unknown>;
   const unknown = Object.keys(rest).filter((k) => rest[k] !== undefined);
   if (unknown.length > 0) throw new GradUsageError(`trainers do not take ${unknown.map((k) => `'${k}'`).join(", ")}.`, "invalid_trainer");
   let wireAdapter: { kind: "lora"; rank?: number; alpha?: number } | undefined;
@@ -895,6 +899,8 @@ const trainerBody = (options: TrainerOptions, withAdapter: boolean) => {
     ...(wireAdapter !== undefined ? { adapter: wireAdapter } : {}),
     ...(idleTimeoutS !== undefined ? { idleTimeoutS } : {}),
     ...(autosaveEvery !== undefined ? { autosaveEvery } : {}),
+    ...(maxSnapshots !== undefined ? { maxSnapshots } : {}),
+    ...(snapshotTtlS !== undefined ? { snapshotTtlS } : {}),
     ...(name !== undefined ? { name } : {}),
   };
 };
