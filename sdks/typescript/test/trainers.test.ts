@@ -561,4 +561,55 @@ describe("Trainer phase 2", () => {
     expect(err.message).toContain("sample lane");
     expect(err.message).not.toContain("seq null");
   });
+
+  it("sends topK/topLogprobs/promptLogprobs on sample and decodes topLogprobs + promptLogprobs", async () => {
+    const { server, grad } = setup();
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    server.on("POST", `${T}/sample`, () =>
+      json(
+        {
+          id: "op_000000000000000000000001",
+          trainer_id: fx.trainer.id,
+          lane: "train",
+          seq: 1,
+          type: "sample",
+          status: "done",
+          result_url: null,
+          error: null,
+          result: {
+            type: "sample",
+            results: [
+              {
+                prompt_tokens: int32Tensor([1, 2, 3]),
+                prompt_logprobs: float32Tensor([0, -0.5, -1]),
+                reset: false,
+                samples: [
+                  {
+                    tokens: int32Tensor([9]),
+                    logprobs: float32Tensor([-0.2]),
+                    top_logprobs: [[{ token_id: 9, logprob: -0.2 }, { token_id: 4, logprob: -1.5 }]],
+                    text: "ok",
+                    finish_reason: "stop",
+                    message: { role: "assistant", content: "ok" },
+                    parsed: true,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        202,
+      ),
+    );
+    const out = await trainer.sample([[1, 2, 3]], { maxTokens: 4, topK: 40, topLogprobs: 2, promptLogprobs: true });
+    const body = server.lastBody<{ top_k: number; top_logprobs: number; prompt_logprobs: boolean }>("POST", `${T}/sample`);
+    expect(body).toMatchObject({ top_k: 40, top_logprobs: 2, prompt_logprobs: true });
+    expect(out.results[0]?.promptLogprobs).toEqual(new Float32Array([0, -0.5, -1]));
+    expect(out.results[0]?.samples[0]?.topLogprobs).toEqual([
+      [
+        { tokenId: 9, logprob: -0.2 },
+        { tokenId: 4, logprob: -1.5 },
+      ],
+    ]);
+  });
 });

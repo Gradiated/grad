@@ -6914,6 +6914,8 @@ components:
             properties:
               prompt_tokens:
                 $ref: "#/components/schemas/Tensor"
+              prompt_logprobs:
+                $ref: "#/components/schemas/Tensor"
               reset:
                 type: boolean
                 description: "A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta
@@ -6930,8 +6932,9 @@ components:
         - type
         - results
       description: "Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as
-        `tokens` plus the rendered rest) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered
-        messages."
+        `tokens` plus the rendered rest), optional `prompt_logprobs` (float32, length `len(prompt_tokens)`, index 0 is
+        `0.0`, present when `prompt_logprobs: true`), and its samples. Train on `prompt_tokens + tokens`, never on
+        re-rendered messages."
     TrainerSample:
       type: object
       properties:
@@ -6939,6 +6942,14 @@ components:
           $ref: "#/components/schemas/Tensor"
         logprobs:
           $ref: "#/components/schemas/Tensor"
+        top_logprobs:
+          type: array
+          items:
+            type: array
+            items:
+              $ref: "#/components/schemas/TopLogprob"
+          description: "Present when `top_logprobs > 0`: for each sampled token, up to K `(token_id, logprob)` pairs ordered
+            highest logprob first."
         text:
           type: string
         finish_reason:
@@ -6963,9 +6974,20 @@ components:
         - message
         - parsed
       description: "`tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): each
-        token's log-prob in the distribution it was sampled from (the logits over `temperature`, renormalised over the
-        `top_p` nucleus; at `temperature` 0, the plain log-probs), so importance ratios are exact. At temperature 1 and
-        top_p 1 it is what `forward` scores, close but not bit-equal."
+        token's log-prob in the distribution it was sampled from (the logits over `temperature`, truncated by `top_k`
+        and renormalised over the `top_p` nucleus; at `temperature` 0, the plain log-probs), so importance ratios are
+        exact. At temperature 1, top_p 1 and no top_k it is what `forward` scores, close but not bit-equal."
+    TopLogprob:
+      type: object
+      properties:
+        token_id:
+          type: integer
+          minimum: 0
+        logprob:
+          type: number
+      required:
+        - token_id
+        - logprob
     SampledAssistantMessage:
       type: object
       properties:
@@ -7455,6 +7477,23 @@ components:
           exclusiveMinimum: 0
           maximum: 1
           default: 1
+        top_k:
+          anyOf:
+            - type: integer
+              minimum: 1
+              maximum: 1000
+            - type: "null"
+          description: "Keep only the top K tokens before sampling (omitted or null: disabled)."
+        top_logprobs:
+          type: integer
+          minimum: 0
+          maximum: 20
+          description: "Number of highest-probability `(token_id, logprob)` pairs to return per generated token from the processed
+            distribution (default 0: omitted)."
+        prompt_logprobs:
+          type: boolean
+          description: Return per-prompt-token logprobs under the active weights (`float32` length `len(prompt_tokens)`, index 0
+            is `0.0`; default false).
         stop:
           type: array
           items:
@@ -7746,6 +7785,23 @@ components:
           exclusiveMinimum: 0
           maximum: 1
           default: 1
+        top_k:
+          anyOf:
+            - type: integer
+              minimum: 1
+              maximum: 1000
+            - type: "null"
+          description: "Keep only the top K tokens before sampling (omitted or null: disabled)."
+        top_logprobs:
+          type: integer
+          minimum: 0
+          maximum: 20
+          description: "Number of highest-probability `(token_id, logprob)` pairs to return per generated token from the processed
+            distribution (default 0: omitted)."
+        prompt_logprobs:
+          type: boolean
+          description: Return per-prompt-token logprobs under the active weights (`float32` length `len(prompt_tokens)`, index 0
+            is `0.0`; default false).
         stop:
           type: array
           items:

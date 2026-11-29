@@ -1522,17 +1522,24 @@ export interface SampleRequest {
   maxTokens: number;
   temperature?: number | undefined;
   topP?: number | undefined;
+  /** Keep only the top K tokens before sampling (omitted or null: disabled). */
+  topK?: number | null | undefined;
+  /** Number of highest-probability `(token_id, logprob)` pairs to return per generated token from the processed distribution (default 0: omitted). */
+  topLogprobs?: number | undefined;
+  /** Return per-prompt-token logprobs under the active weights (`float32` length `len(prompt_tokens)`, index 0 is `0.0`; default false). */
+  promptLogprobs?: boolean | undefined;
   /** Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`. */
   stop?: Array<string | number> | undefined;
   /** Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others). */
   seed?: number | undefined;
 }
 
-/** Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages. */
+/** Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest), optional `prompt_logprobs` (float32, length `len(prompt_tokens)`, index 0 is `0.0`, present when `prompt_logprobs: true`), and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages. */
 export interface SampleResult {
   type: "sample";
   results: Array<{
     promptTokens: Tensor;
+    promptLogprobs?: Tensor | undefined;
     /** A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta (the trajectory starts a new segment). False for other prompts. */
     reset: boolean;
     samples: Array<TrainerSample>;
@@ -1629,6 +1636,12 @@ export interface SnapshotSampleRequest {
   maxTokens: number;
   temperature?: number | undefined;
   topP?: number | undefined;
+  /** Keep only the top K tokens before sampling (omitted or null: disabled). */
+  topK?: number | null | undefined;
+  /** Number of highest-probability `(token_id, logprob)` pairs to return per generated token from the processed distribution (default 0: omitted). */
+  topLogprobs?: number | undefined;
+  /** Return per-prompt-token logprobs under the active weights (`float32` length `len(prompt_tokens)`, index 0 is `0.0`; default false). */
+  promptLogprobs?: boolean | undefined;
   /** Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`. */
   stop?: Array<string | number> | undefined;
   /** Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others). */
@@ -1733,6 +1746,11 @@ export interface SyncSourceRequest {
 export interface Tensor {
   dtype: "int32" | "float32";
   b64: string;
+}
+
+export interface TopLogprob {
+  tokenId: number;
+  logprob: number;
 }
 
 export interface TrainableModel {
@@ -1909,10 +1927,12 @@ export interface TrainerRenderRequest {
   }>;
 }
 
-/** `tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): each token's log-prob in the distribution it was sampled from (the logits over `temperature`, renormalised over the `top_p` nucleus; at `temperature` 0, the plain log-probs), so importance ratios are exact. At temperature 1 and top_p 1 it is what `forward` scores, close but not bit-equal. */
+/** `tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): each token's log-prob in the distribution it was sampled from (the logits over `temperature`, truncated by `top_k` and renormalised over the `top_p` nucleus; at `temperature` 0, the plain log-probs), so importance ratios are exact. At temperature 1, top_p 1 and no top_k it is what `forward` scores, close but not bit-equal. */
 export interface TrainerSample {
   tokens: Tensor;
   logprobs: Tensor;
+  /** Present when `top_logprobs > 0`: for each sampled token, up to K `(token_id, logprob)` pairs ordered highest logprob first. */
+  topLogprobs?: Array<Array<TopLogprob>> | undefined;
   text: string;
   /** stop: a stop token or string; length: `max_tokens` (or, on a `continue`, the room left in `max_seq_len`); context_full: a `continue` with no room left, no tokens. */
   finishReason: "stop" | "length" | "context_full";

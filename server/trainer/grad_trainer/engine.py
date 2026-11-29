@@ -359,6 +359,25 @@ class LoraEngine:
                     p.copy_(saved[n])
             del saved
 
+    def _prompt_logprobs(self, prompts: Sequence[Sequence[int]], *, abort: Abort = None) -> list[np.ndarray]:
+        """Per-token log-probs ``[T]`` for each prompt under the currently active weights (index 0
+        is 0: nothing predicts it), matching ``forward`` at ``temperature=1.0``."""
+        datums = [Datum(tokens=np.asarray(p, dtype=np.int64)) for p in prompts]
+        mask = []
+        for d in datums:
+            m = np.ones(len(d.tokens), dtype=np.float32)
+            m[:1] = 0.0
+            mask.append(m)
+        logprobs = [np.zeros(len(d.tokens), dtype=np.float32) for d in datums]
+        for out in self._micro(datums, mask, {}, grad=False, abort=abort, temperature=1.0):
+            seg = out.segment.cpu().numpy()
+            pos = out.position.cpu().numpy()
+            lp = out.logprobs.float().cpu().numpy()
+            for s in np.unique(seg):
+                rows = seg == s
+                logprobs[int(s)][pos[rows]] = lp[rows]
+        return logprobs
+
     def forward(
         self, datums: Sequence[Datum], *, weights: str = "current", abort: Abort = None, temperature: float = 1.0
     ) -> tuple[list[np.ndarray], dict[str, float] | None]:
@@ -440,12 +459,23 @@ class LoraEngine:
         return ids, strings
 
     def _validate_sample_params(
-        self, *, num_samples: int, max_tokens: int, temperature: float, top_p: float
+        self,
+        *,
+        num_samples: int,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int | None = None,
+        top_logprobs: int = 0,
     ) -> None:
         if not (math.isfinite(temperature) and 0.0 <= temperature <= 2.0):
             raise RecipeDataError(f"temperature must be in [0, 2], not {temperature}.")
         if not (math.isfinite(top_p) and 0.0 < top_p <= 1.0):
             raise RecipeDataError(f"top_p must be in (0, 1], not {top_p}.")
+        if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int) or not (1 <= top_k <= 1000)):
+            raise RecipeDataError(f"top_k must be an integer in [1, 1000], not {top_k!r}.")
+        if isinstance(top_logprobs, bool) or not isinstance(top_logprobs, int) or not (0 <= top_logprobs <= 20):
+            raise RecipeDataError(f"top_logprobs must be an integer in [0, 20], not {top_logprobs!r}.")
         if num_samples < 1:
             raise RecipeDataError(f"num_samples must be >= 1, not {num_samples}.")
         if max_tokens < 0:
@@ -466,6 +496,8 @@ class LoraEngine:
                 max_tokens=item.max_tokens,
                 temperature=item.temperature,
                 top_p=item.top_p,
+                top_k=item.top_k,
+                top_logprobs=item.top_logprobs,
             )
             if len(item.prompt_tokens) + item.max_tokens > self.max_len:
                 raise RecipeDataError(
@@ -483,6 +515,9 @@ class LoraEngine:
         max_tokens: int,
         temperature: float,
         top_p: float,
+        top_k: int | None = None,
+        top_logprobs: int = 0,
+        prompt_logprobs: bool = False,
         stop: Sequence[str | int] | None = None,
         seed: int | None = None,
         abort: Abort = None,
@@ -491,20 +526,25 @@ class LoraEngine:
         """``num_samples`` continuations of each prompt with the current weights, batched to
         ``sample_batch_tokens`` (longest first, so rows pad little): tokens (a stop token
         included), text, the log-prob each token had in the distribution it was drawn from
-        (the model's logits over ``temperature``, renormalised over the top-p nucleus;
-        ``temperature`` 0 is greedy and reports the plain log-probs; at temperature 1 and top_p
-        1 it is what ``forward`` scores, close but not bit-equal) and ``finish_reason`` (stop or
-        length). The request is the whole sampling setup: the checkpoint's generation_config
-        adds nothing (``tc.generate``). ``stop`` None stops at ``stop_ids()``; a list of
-        strings and token ids replaces them (``[]``: only ``max_tokens``). ``seed`` draws from
-        its own generator; without one the trainer's RNG advances (a saved state keeps it), and
-        an aborted call puts it back. ``weights`` as for ``forward`` (a snapshot's for the
-        sample lane)."""
+        (the model's logits over ``temperature``, truncated to ``top_k`` and renormalised over
+        the ``top_p`` nucleus; ``temperature`` 0 is greedy and reports the plain log-probs; at
+        temperature 1, top_k None and top_p 1 it is what ``forward`` scores, close but not
+        bit-equal) and ``finish_reason`` (stop or length). When ``top_logprobs > 0`` each
+        sample also carries per-token top-k ``{token_id, logprob}`` entries from that same
+        processed distribution. When ``prompt_logprobs`` is True each sample carries the
+        prompt's per-token log-probs (index 0 = 0.0). The request is the whole sampling setup:
+        the checkpoint's generation_config adds nothing (``tc.generate``). ``stop`` None stops
+        at ``stop_ids()``; a list of strings and token ids replaces them (``[]``: only
+        ``max_tokens``). ``seed`` draws from its own generator; without one the trainer's RNG
+        advances (a saved state keeps it), and an aborted call puts it back. ``weights`` as for
+        ``forward`` (a snapshot's for the sample lane)."""
         self._validate_sample_params(
             num_samples=num_samples,
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
+            top_k=top_k,
+            top_logprobs=top_logprobs,
         )
         ids, strings = self.resolve_stops(stop)
         items = [
@@ -517,6 +557,9 @@ class LoraEngine:
                 stop_ids=list(ids),
                 stop_strings=list(strings),
                 seed=seed,
+                top_k=top_k,
+                top_logprobs=top_logprobs,
+                prompt_logprobs=prompt_logprobs,
             )
             for p in prompts
         ]

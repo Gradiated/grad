@@ -77,6 +77,7 @@ export {
   type PromptInput,
   type RenderOutput,
   type Sample,
+  type SampleOptions,
   type SampleOutput,
   type SaveStateOutput,
   type TokenArray,

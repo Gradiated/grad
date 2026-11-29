@@ -1132,6 +1132,47 @@ class ResultAndPollResilience(unittest.TestCase):
         self.assertIn("sample lane", str(err))
         self.assertNotIn("seq None", str(err))
 
+    def test_sample_top_k_top_logprobs_and_prompt_logprobs(self) -> None:
+        from grad.trainers import encode_tensor
+
+        trainer, server, sender = setup()
+        server.auto = False
+        fut = trainer.sample([[1, 2, 3]], max_tokens=4, top_k=40, top_logprobs=2, prompt_logprobs=True)
+        sent_body = [s for s in sender.sent if s.method == "POST" and s.path.endswith("/sample")][-1].json
+        self.assertEqual(sent_body["top_k"], 40)
+        self.assertEqual(sent_body["top_logprobs"], 2)
+        self.assertTrue(sent_body["prompt_logprobs"])
+        server.finish(
+            1,
+            result={
+                "type": "sample",
+                "results": [
+                    {
+                        "prompt_tokens": encode_tensor([1, 2, 3], "int32"),
+                        "prompt_logprobs": encode_tensor([0.0, -0.5, -1.0], "float32"),
+                        "reset": False,
+                        "samples": [
+                            {
+                                "tokens": encode_tensor([9], "int32"),
+                                "logprobs": encode_tensor([-0.2], "float32"),
+                                "top_logprobs": [[{"token_id": 9, "logprob": -0.2}, {"token_id": 4, "logprob": -1.5}]],
+                                "text": "ok",
+                                "finish_reason": "stop",
+                                "message": {"role": "assistant", "content": "ok"},
+                                "parsed": True,
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        out = fut.result()
+        self.assertEqual(list(out.results[0].prompt_logprobs), [0.0, -0.5, -1.0])
+        self.assertEqual(
+            out.results[0].samples[0].top_logprobs,
+            [[{"token_id": 9, "logprob": -0.2}, {"token_id": 4, "logprob": -1.5}]],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

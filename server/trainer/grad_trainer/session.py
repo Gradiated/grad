@@ -65,11 +65,15 @@ def _generation_key(request: dict[str, Any]) -> tuple[Any, ...]:
     """What one ``generate`` call shares: normalized sampling parameters (defaults canonicalized
     so omitted and explicit defaults match)."""
     stop = request.get("stop")
+    top_k = request.get("top_k")
     return (
         int(request.get("num_samples", 1)),
         int(request["max_tokens"]),
         float(request.get("temperature", 1.0)),
         float(request.get("top_p", 1.0)),
+        None if top_k is None else int(top_k),
+        int(request.get("top_logprobs", 0) or 0),
+        bool(request.get("prompt_logprobs", False)),
         None if stop is None else tuple(stop),
     )
 
@@ -291,8 +295,6 @@ class Session:
     ) -> None:
         """Validate one sample request's rendered prompts and generation parameters before batching,
         so a single bad prompt/op never poisons healthy sibling ops in a sample batch."""
-        import math
-
         e = self.engine
         wire = request["prompts"]
         if len(prompts) != len(wire):
@@ -301,14 +303,16 @@ class Session:
         asked = int(request["max_tokens"])
         temperature = float(request.get("temperature", 1.0))
         top_p = float(request.get("top_p", 1.0))
-        if not (math.isfinite(temperature) and 0.0 <= temperature <= 2.0):
-            raise RecipeDataError(f"temperature must be in [0, 2], not {temperature}.")
-        if not (math.isfinite(top_p) and 0.0 < top_p <= 1.0):
-            raise RecipeDataError(f"top_p must be in (0, 1], not {top_p}.")
-        if n < 1:
-            raise RecipeDataError(f"num_samples must be >= 1, not {n}.")
-        if asked < 0:
-            raise RecipeDataError(f"max_tokens must be >= 0, not {asked}.")
+        raw_top_k = request.get("top_k")
+        raw_top_lp = request.get("top_logprobs", 0)
+        e._validate_sample_params(
+            num_samples=n,
+            max_tokens=asked,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=raw_top_k,
+            top_logprobs=0 if raw_top_lp is None else raw_top_lp,
+        )
         e.check_tokens([tokens for tokens, _ in prompts], "prompts", check_max_len=False)
         for i, (p, (tokens, _)) in enumerate(zip(wire, prompts)):
             if "continue" not in p and len(tokens) + asked > e.max_len:
@@ -335,15 +339,24 @@ class Session:
         asked = int(request["max_tokens"])
         temperature = float(request.get("temperature", 1.0))
         top_p = float(request.get("top_p", 1.0))
+        raw_top_k = request.get("top_k")
+        top_k = None if raw_top_k is None else int(raw_top_k)
+        top_logprobs = int(request.get("top_logprobs", 0) or 0)
+        prompt_logprobs = bool(request.get("prompt_logprobs", False))
         stop_ids, stop_strings = e.resolve_stops(request.get("stop"))
         budgets = [min(asked, e.max_len - len(tokens)) if "continue" in p else asked for p, (tokens, _) in zip(wire, prompts)]
         budget_rank = {b: idx for idx, b in enumerate(sorted(set(budgets)))}
         groups: list[list[dict[str, Any]]] = [[] for _ in prompts]
         active_indices: list[int] = []
         active_items: list[SampleItem] = []
+        full_plp_indices: list[int] = []
         for i, ((tokens, _), budget) in enumerate(zip(prompts, budgets)):
             if budget <= 0:
-                empty = {"tokens": [], "logprobs": [], "text": "", "finish_reason": "context_full"}
+                empty: dict[str, Any] = {"tokens": [], "logprobs": [], "text": "", "finish_reason": "context_full"}
+                if top_logprobs > 0:
+                    empty["top_logprobs"] = []
+                if prompt_logprobs and len(tokens) <= e.max_len:
+                    full_plp_indices.append(i)
                 groups[i] = [dict(empty) for _ in range(n)]
                 continue
             item_seed = None if seed is None else (int(seed) + budget_rank[budget]) % (2**31)
@@ -358,8 +371,18 @@ class Session:
                     stop_ids=list(stop_ids),
                     stop_strings=list(stop_strings),
                     seed=item_seed,
+                    top_k=top_k,
+                    top_logprobs=top_logprobs,
+                    prompt_logprobs=prompt_logprobs,
                 )
             )
+        if full_plp_indices:
+            with e._weights(weights):
+                plps = e._prompt_logprobs([prompts[i][0] for i in full_plp_indices], abort=abort)
+            for i, plp in zip(full_plp_indices, plps):
+                plp_list = plp.tolist()
+                for s in groups[i]:
+                    s["prompt_logprobs"] = plp_list
         if active_items:
             out = e.sample_many(active_items, weights=weights, abort=abort)
             for i, samples in zip(active_indices, out):
@@ -370,7 +393,7 @@ class Session:
             with self.renderer._lock:
                 raws = [decode_raw(e.tokenizer, s["tokens"]) for s in samples]
             parsed = [parse_assistant(raw, e.template_revision, tools) for raw in raws]
-            result = {
+            result: dict[str, Any] = {
                 "prompt_tokens": encode(prompt, "int32"),
                 "reset": reset,
                 "samples": [
@@ -381,10 +404,13 @@ class Session:
                         "finish_reason": s["finish_reason"],
                         "message": message,
                         "parsed": ok,
+                        **({"top_logprobs": s["top_logprobs"]} if top_logprobs > 0 and "top_logprobs" in s else {}),
                     }
                     for s, (message, ok) in zip(samples, parsed)
                 ],
             }
+            if prompt_logprobs and samples and "prompt_logprobs" in samples[0]:
+                result["prompt_logprobs"] = encode(samples[0]["prompt_logprobs"], "float32")
             results.append((result, n * len(prompt) + sum(len(s["tokens"]) for s in samples)))
         return results
 

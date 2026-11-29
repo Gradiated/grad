@@ -476,13 +476,19 @@ impl AdamW {
 }
 
 /// `sample` options; `SampleOptions::new(max_tokens)` has the defaults (1 sample,
-/// temperature 1, top_p 1, the base's stop tokens).
+/// temperature 1, top_p 1, top_k None, top_logprobs None, prompt_logprobs false, the base's stop tokens).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampleOptions {
     pub max_tokens: u32,
     pub num_samples: u32,
     pub temperature: f64,
     pub top_p: f64,
+    /// Keep only the top K tokens before sampling (`None`: disabled).
+    pub top_k: Option<u32>,
+    /// Number of highest-probability `(token_id, logprob)` pairs to return per generated token (`0` or `None`: omitted).
+    pub top_logprobs: Option<u32>,
+    /// Return per-prompt-token logprobs under the active weights (index 0 is `0.0`).
+    pub prompt_logprobs: bool,
     /// Stop strings and token ids (they replace the base's stop tokens).
     pub stop: Option<Vec<Value>>,
     pub seed: Option<u64>,
@@ -495,6 +501,9 @@ impl SampleOptions {
             num_samples: 1,
             temperature: 1.0,
             top_p: 1.0,
+            top_k: None,
+            top_logprobs: None,
+            prompt_logprobs: false,
             stop: None,
             seed: None,
         }
@@ -569,24 +578,26 @@ pub struct ForwardOutput {
     pub metrics: Option<TrainerLossMetrics>,
 }
 
-/// One generated continuation: its tokens and log-probs, `text`, `finish_reason` (`stop`,
-/// `length` or `context_full`) and the parsed assistant `message` (`parsed` false: a malformed
-/// tool call, the raw text in `message.content`).
+/// One generated continuation: its tokens and log-probs, optional `top_logprobs`, `text`,
+/// `finish_reason` (`stop`, `length` or `context_full`) and the parsed assistant `message`
+/// (`parsed` false: a malformed tool call, the raw text in `message.content`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub tokens: Vec<i32>,
     pub logprobs: Vec<f32>,
+    pub top_logprobs: Option<Vec<Vec<TopLogprob>>>,
     pub text: String,
     pub finish_reason: String,
     pub message: SampledAssistantMessage,
     pub parsed: bool,
 }
 
-/// One prompt's tokens (as rendered; train on them) and its samples. `reset`: a continue whose
-/// template rewrote history, so `prompt_tokens` are a fresh render.
+/// One prompt's tokens (as rendered; train on them), optional `prompt_logprobs`, and its samples.
+/// `reset`: a continue whose template rewrote history, so `prompt_tokens` are a fresh render.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampleGroup {
     pub prompt_tokens: Vec<i32>,
+    pub prompt_logprobs: Option<Vec<f32>>,
     pub reset: bool,
     pub samples: Vec<Sample>,
 }
@@ -678,6 +689,11 @@ impl OpOutput for Vec<SampleGroup> {
             .map(|g| {
                 Ok(SampleGroup {
                     prompt_tokens: decode_int32(&g.prompt_tokens)?,
+                    prompt_logprobs: g
+                        .prompt_logprobs
+                        .as_ref()
+                        .map(decode_float32)
+                        .transpose()?,
                     reset: g.reset,
                     samples: g
                         .samples
@@ -686,6 +702,7 @@ impl OpOutput for Vec<SampleGroup> {
                             Ok(Sample {
                                 tokens: decode_int32(&s.tokens)?,
                                 logprobs: decode_float32(&s.logprobs)?,
+                                top_logprobs: s.top_logprobs.clone(),
                                 text: s.text.clone(),
                                 finish_reason: s.finish_reason.as_str().to_string(),
                                 message: s.message.clone(),
@@ -1348,6 +1365,15 @@ fn sample_body(prompts: &[Prompt], o: &SampleOptions) -> Value {
         "prompts": prompts.iter().map(Prompt::wire).collect::<Vec<_>>(),
         "num_samples": o.num_samples, "max_tokens": o.max_tokens, "temperature": o.temperature, "top_p": o.top_p,
     });
+    if let Some(top_k) = o.top_k {
+        body["top_k"] = json!(top_k);
+    }
+    if let Some(top_logprobs) = o.top_logprobs.filter(|&k| k > 0) {
+        body["top_logprobs"] = json!(top_logprobs);
+    }
+    if o.prompt_logprobs {
+        body["prompt_logprobs"] = json!(true);
+    }
     if let Some(stop) = &o.stop {
         body["stop"] = json!(stop);
     }

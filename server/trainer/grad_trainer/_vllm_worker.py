@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import math
 import os
 import select
 import socket
@@ -71,15 +72,73 @@ def _extract_logprobs(token_ids: Sequence[int], raw_logprobs: Any) -> list[float
     return out
 
 
+def _extract_top_logprobs(
+    token_ids: Sequence[int], raw_logprobs: Any, k: int
+) -> list[list[dict[str, Any]]]:
+    """Extract per-token top-k ``{token_id, logprob}`` lists sorted by descending logprob."""
+    if not token_ids:
+        return []
+    if raw_logprobs is None:
+        raise RuntimeError("vLLM completion output is missing logprobs for top_logprobs.")
+    if len(raw_logprobs) != len(token_ids):
+        raise RuntimeError(
+            f"vLLM returned {len(raw_logprobs)} logprobs for {len(token_ids)} tokens."
+        )
+    out: list[list[dict[str, Any]]] = []
+    for entry in raw_logprobs:
+        if not hasattr(entry, "items"):
+            raise RuntimeError("vLLM top_logprobs requires dict logprob entries.")
+        pairs: list[tuple[int, float]] = []
+        for tid, val in entry.items():
+            lp = float(val.logprob if hasattr(val, "logprob") else val)
+            if math.isfinite(lp):
+                pairs.append((int(tid), lp))
+        pairs.sort(key=lambda pair: (-pair[1], pair[0]))
+        out.append([{"token_id": tid, "logprob": lp} for tid, lp in pairs[:k]])
+    return out
+
+
+def _extract_prompt_logprobs(prompt_tokens: Sequence[int], raw_prompt_logprobs: Any) -> list[float]:
+    """Extract per-token prompt log-probs (index 0 is 0.0, matching ``LoraEngine.forward``)."""
+    if not prompt_tokens:
+        return []
+    if raw_prompt_logprobs is None:
+        raise RuntimeError("vLLM request output is missing prompt_logprobs.")
+    if len(raw_prompt_logprobs) != len(prompt_tokens):
+        raise RuntimeError(
+            f"vLLM returned {len(raw_prompt_logprobs)} prompt_logprobs for {len(prompt_tokens)} prompt tokens."
+        )
+    out: list[float] = [0.0]
+    for tok_id, entry in zip(prompt_tokens[1:], raw_prompt_logprobs[1:]):
+        tid = int(tok_id)
+        if entry is None:
+            raise RuntimeError(f"vLLM prompt_logprobs missing entry for token id {tid}.")
+        if isinstance(entry, (int, float)):
+            out.append(float(entry))
+        elif hasattr(entry, "logprob"):
+            out.append(float(entry.logprob))
+        else:
+            lp = entry.get(tid) if hasattr(entry, "get") else entry[tid]
+            if lp is None:
+                raise RuntimeError(f"vLLM prompt_logprobs missing prompt token id {tid}.")
+            out.append(float(lp.logprob if hasattr(lp, "logprob") else lp))
+    return out
+
+
 def _build_sampling_params(item: dict[str, Any], sampling_params_cls: Any) -> Any:
     stop_strings = [s for s in (item.get("stop_strings") or []) if s]
     stop_ids = [int(i) for i in (item.get("stop_ids") or [])]
+    temperature = float(item["temperature"])
+    raw_top_k = item.get("top_k")
+    top_k = int(raw_top_k) if (raw_top_k is not None and temperature > 0) else -1
+    top_logprobs = int(item.get("top_logprobs") or 0)
+    want_prompt_logprobs = bool(item.get("prompt_logprobs", False))
     base_kwargs: dict[str, Any] = {
         "n": int(item["num_samples"]),
         "max_tokens": int(item["max_tokens"]),
-        "temperature": float(item["temperature"]),
+        "temperature": temperature,
         "top_p": float(item["top_p"]),
-        "top_k": -1,
+        "top_k": top_k,
         "min_p": 0.0,
         "repetition_penalty": 1.0,
         "frequency_penalty": 0.0,
@@ -91,6 +150,10 @@ def _build_sampling_params(item: dict[str, Any], sampling_params_cls: Any) -> An
         "detokenize": bool(stop_strings),
         "seed": item.get("seed"),
     }
+    if want_prompt_logprobs:
+        base_kwargs["prompt_logprobs"] = 1
+    if top_logprobs > 0:
+        return sampling_params_cls(**base_kwargs, logprobs=top_logprobs)
     for lp_count in (0, 1):
         try:
             try:
@@ -132,6 +195,7 @@ def _create_vllm_engine(cfg: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
         "max_model_len": int(cfg["max_model_len"]),
         "enable_prefix_caching": True,
         "logprobs_mode": "processed_logprobs",
+        "max_logprobs": 20,
         "generation_config": "vllm",
         "enable_sleep_mode": bool(cfg.get("enable_sleep_mode", False)),
         "gpu_memory_utilization": float(cfg["gpu_memory_utilization"]),
@@ -189,6 +253,8 @@ def _run_sample(
         pending[rid] = idx
 
     finished: list[list[dict[str, Any]] | None] = [None] * len(items)
+    prompt_lps: list[list[float] | None] = [None] * len(items)
+    any_prompt_lp = any(bool(it.get("prompt_logprobs", False)) for it in items)
     while engine.has_unfinished_requests():
         if _poll_abort(sock, req_seq):
             for rid in list(pending):
@@ -199,19 +265,31 @@ def _run_sample(
         for req_out in engine.step():
             if getattr(req_out, "finished", False) and req_out.request_id in pending:
                 idx = pending.pop(req_out.request_id)
+                item = items[idx]
+                req_top_lp = int(item.get("top_logprobs") or 0)
+                if bool(item.get("prompt_logprobs", False)):
+                    prompt_lps[idx] = _extract_prompt_logprobs(
+                        item["prompt_tokens"], getattr(req_out, "prompt_logprobs", None)
+                    )
                 ordered = sorted(req_out.outputs, key=lambda o: getattr(o, "index", 0))
-                finished[idx] = [
-                    {
+                group: list[dict[str, Any]] = []
+                for o in ordered:
+                    entry: dict[str, Any] = {
                         "tokens": [int(t) for t in o.token_ids],
                         "logprobs": _extract_logprobs(o.token_ids, o.logprobs),
                         "finish_reason": "stop" if o.finish_reason == "stop" else "length",
                     }
-                    for o in ordered
-                ]
+                    if req_top_lp > 0:
+                        entry["top_logprobs"] = _extract_top_logprobs(o.token_ids, o.logprobs, req_top_lp)
+                    group.append(entry)
+                finished[idx] = group
 
     if any(group is None for group in finished):
         raise RuntimeError("vLLM engine finished with incomplete sample outputs.")
-    return {"ok": True, "req_seq": req_seq, "results": finished}
+    reply: dict[str, Any] = {"ok": True, "req_seq": req_seq, "results": finished}
+    if any_prompt_lp:
+        reply["prompt_logprobs"] = prompt_lps
+    return reply
 
 
 def serve_loop(

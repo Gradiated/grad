@@ -3030,13 +3030,19 @@ type SampleRequest struct {
 	MaxTokens   int            `json:"max_tokens"`
 	Temperature *float64       `json:"temperature,omitempty"`
 	TopP        *float64       `json:"top_p,omitempty"`
+	// TopK Keep only the top K tokens before sampling (omitted or null: disabled).
+	TopK *int `json:"top_k,omitempty"`
+	// TopLogprobs Number of highest-probability `(token_id, logprob)` pairs to return per generated token from the processed distribution (default 0: omitted).
+	TopLogprobs *int `json:"top_logprobs,omitempty"`
+	// PromptLogprobs Return per-prompt-token logprobs under the active weights (`float32` length `len(prompt_tokens)`, index 0 is `0.0`; default false).
+	PromptLogprobs *bool `json:"prompt_logprobs,omitempty"`
 	// Stop Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`.
 	Stop []any `json:"stop,omitzero"`
 	// Seed Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).
 	Seed *int `json:"seed,omitempty"`
 }
 
-// SampleResult Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.
+// SampleResult Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest), optional `prompt_logprobs` (float32, length `len(prompt_tokens)`, index 0 is `0.0`, present when `prompt_logprobs: true`), and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.
 type SampleResult struct {
 	Type    SampleResultType          `json:"type"`
 	Results []SampleResultResultsItem `json:"results"`
@@ -3044,7 +3050,8 @@ type SampleResult struct {
 
 // SampleResultResultsItem is generated from the OpenAPI schema.
 type SampleResultResultsItem struct {
-	PromptTokens Tensor `json:"prompt_tokens"`
+	PromptTokens   Tensor  `json:"prompt_tokens"`
+	PromptLogprobs *Tensor `json:"prompt_logprobs,omitempty"`
 	// Reset A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta (the trajectory starts a new segment). False for other prompts.
 	Reset   bool            `json:"reset"`
 	Samples []TrainerSample `json:"samples"`
@@ -3199,6 +3206,12 @@ type SnapshotSampleRequest struct {
 	MaxTokens   int            `json:"max_tokens"`
 	Temperature *float64       `json:"temperature,omitempty"`
 	TopP        *float64       `json:"top_p,omitempty"`
+	// TopK Keep only the top K tokens before sampling (omitted or null: disabled).
+	TopK *int `json:"top_k,omitempty"`
+	// TopLogprobs Number of highest-probability `(token_id, logprob)` pairs to return per generated token from the processed distribution (default 0: omitted).
+	TopLogprobs *int `json:"top_logprobs,omitempty"`
+	// PromptLogprobs Return per-prompt-token logprobs under the active weights (`float32` length `len(prompt_tokens)`, index 0 is `0.0`; default false).
+	PromptLogprobs *bool `json:"prompt_logprobs,omitempty"`
 	// Stop Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`.
 	Stop []any `json:"stop,omitzero"`
 	// Seed Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).
@@ -3368,6 +3381,12 @@ const (
 	TensorDtypeInt32   TensorDtype = "int32"
 	TensorDtypeFloat32 TensorDtype = "float32"
 )
+
+// TopLogprob is generated from the OpenAPI schema.
+type TopLogprob struct {
+	TokenID int     `json:"token_id"`
+	Logprob float64 `json:"logprob"`
+}
 
 // TrainableModel is generated from the OpenAPI schema.
 type TrainableModel struct {
@@ -3637,7 +3656,8 @@ type TrainerOpResultCheckpoint struct {
 
 // TrainerOpResultResultsItem is generated from the OpenAPI schema.
 type TrainerOpResultResultsItem struct {
-	PromptTokens Tensor `json:"prompt_tokens"`
+	PromptTokens   Tensor  `json:"prompt_tokens"`
+	PromptLogprobs *Tensor `json:"prompt_logprobs,omitempty"`
 	// Reset A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta (the trajectory starts a new segment). False for other prompts.
 	Reset   bool            `json:"reset"`
 	Samples []TrainerSample `json:"samples"`
@@ -3725,11 +3745,13 @@ const (
 	TrainerRenderRequestDataItemTrainOnAllAssistant TrainerRenderRequestDataItemTrainOn = "all_assistant"
 )
 
-// TrainerSample `tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): each token's log-prob in the distribution it was sampled from (the logits over `temperature`, renormalised over the `top_p` nucleus; at `temperature` 0, the plain log-probs), so importance ratios are exact. At temperature 1 and top_p 1 it is what `forward` scores, close but not bit-equal.
+// TrainerSample `tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): each token's log-prob in the distribution it was sampled from (the logits over `temperature`, truncated by `top_k` and renormalised over the `top_p` nucleus; at `temperature` 0, the plain log-probs), so importance ratios are exact. At temperature 1, top_p 1 and no top_k it is what `forward` scores, close but not bit-equal.
 type TrainerSample struct {
 	Tokens   Tensor `json:"tokens"`
 	Logprobs Tensor `json:"logprobs"`
-	Text     string `json:"text"`
+	// TopLogprobs Present when `top_logprobs > 0`: for each sampled token, up to K `(token_id, logprob)` pairs ordered highest logprob first.
+	TopLogprobs [][]TopLogprob `json:"top_logprobs,omitzero"`
+	Text        string         `json:"text"`
 	// FinishReason stop: a stop token or string; length: `max_tokens` (or, on a `continue`, the room left in `max_seq_len`); context_full: a `continue` with no room left, no tokens.
 	FinishReason TrainerSampleFinishReason `json:"finish_reason"`
 	Message      SampledAssistantMessage   `json:"message"`

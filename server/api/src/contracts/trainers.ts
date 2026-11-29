@@ -556,6 +556,18 @@ const SampleShape = {
   max_tokens: z.number().int().min(1).max(8192),
   temperature: z.number().min(0).max(2).default(1),
   top_p: z.number().gt(0).max(1).default(1),
+  top_k: nullable(z.number().int().min(1).max(1000)).optional().openapi({
+    description:
+      "Keep only the top K tokens before sampling (omitted or null: disabled).",
+  }),
+  top_logprobs: z.number().int().min(0).max(20).optional().openapi({
+    description:
+      "Number of highest-probability `(token_id, logprob)` pairs to return per generated token from the processed distribution (default 0: omitted).",
+  }),
+  prompt_logprobs: z.boolean().optional().openapi({
+    description:
+      "Return per-prompt-token logprobs under the active weights (`float32` length `len(prompt_tokens)`, index 0 is `0.0`; default false).",
+  }),
   stop: z
     .array(z.union([z.string().min(1).max(64), z.number().int().min(0)]))
     .max(16)
@@ -720,10 +732,21 @@ export const AssistantMessageSchema = z
       "The sample parsed with the base's template (reasoning and OpenAI-style tool calls, `arguments` a JSON string), from its tokens decoded with special tokens kept. Unparseable markup stays in `content` and `parsed` is false.",
   });
 
+export const TopLogprobSchema = z
+  .object({
+    token_id: z.number().int().min(0),
+    logprob: z.number(),
+  })
+  .openapi("TopLogprob");
+
 const SampleSchema = z
   .object({
     tokens: TensorSchema,
     logprobs: TensorSchema,
+    top_logprobs: z.array(z.array(TopLogprobSchema)).optional().openapi({
+      description:
+        "Present when `top_logprobs > 0`: for each sampled token, up to K `(token_id, logprob)` pairs ordered highest logprob first.",
+    }),
     text: z.string(),
     finish_reason: z.enum(["stop", "length", "context_full"]).openapi({
       description:
@@ -737,7 +760,7 @@ const SampleSchema = z
   })
   .openapi("TrainerSample", {
     description:
-      "`tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): each token's log-prob in the distribution it was sampled from (the logits over `temperature`, renormalised over the `top_p` nucleus; at `temperature` 0, the plain log-probs), so importance ratios are exact. At temperature 1 and top_p 1 it is what `forward` scores, close but not bit-equal.",
+      "`tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): each token's log-prob in the distribution it was sampled from (the logits over `temperature`, truncated by `top_k` and renormalised over the `top_p` nucleus; at `temperature` 0, the plain log-probs), so importance ratios are exact. At temperature 1, top_p 1 and no top_k it is what `forward` scores, close but not bit-equal.",
   });
 
 const RenderedSchema = z
@@ -790,6 +813,7 @@ export const TrainerOpResultSchema = z
         results: z.array(
           z.object({
             prompt_tokens: TensorSchema,
+            prompt_logprobs: TensorSchema.optional(),
             reset: z.boolean().openapi({
               description:
                 "A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta (the trajectory starts a new segment). False for other prompts.",
@@ -800,7 +824,7 @@ export const TrainerOpResultSchema = z
       })
       .openapi("SampleResult", {
         description:
-          "Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.",
+          "Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest), optional `prompt_logprobs` (float32, length `len(prompt_tokens)`, index 0 is `0.0`, present when `prompt_logprobs: true`), and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.",
       }),
     z
       .object({

@@ -366,6 +366,10 @@ def _tensor(value: Any, _client: Any) -> Any:
     return decode_tensor(value)
 
 
+def _opt_tensor(value: Any, _client: Any) -> Any:
+    return None if value is None else decode_tensor(value)
+
+
 def _tensors(value: Any, _client: Any) -> Any:
     return [decode_tensor(v) for v in value]
 
@@ -415,13 +419,15 @@ class OptimStepResult(APIObject):
 
 @dataclass(kw_only=True, repr=False, eq=False)
 class Sample(APIObject):
-    """One sample: ``tokens`` (a stop token included), their ``logprobs``, ``text``,
+    """One sample: ``tokens`` (a stop token included), their ``logprobs``, optional per-token
+    ``top_logprobs`` (list of ``[{"token_id": int, "logprob": float}, ...]``), ``text``,
     ``finish_reason`` (``stop``, ``length`` or ``context_full``), the parsed assistant
     ``message`` (OpenAI form: ``content``, ``reasoning_content``, ``tool_calls``) and ``parsed``
     (False when the reply had malformed markup: ``message.content`` is then the raw text)."""
 
     tokens: Any = None
     logprobs: Any = None
+    top_logprobs: list[list[dict[str, Any]]] | None = None
     text: str = ""
     finish_reason: str | None = None
     message: dict[str, Any] | None = None
@@ -438,16 +444,22 @@ def _samples(value: Any, client: Any) -> Any:
 @dataclass(kw_only=True, repr=False, eq=False)
 class SampledPrompt(APIObject):
     """One prompt's ``prompt_tokens`` (a chat as rendered with its generation header; a
-    ``continue`` as its tokens plus the new turns) and its ``samples``. ``reset`` says a
+    ``continue`` as its tokens plus the new turns), optional ``prompt_logprobs`` (float32,
+    index 0 is 0.0, when ``prompt_logprobs=True``) and its ``samples``. ``reset`` says a
     ``continue``'s template rewrote earlier turns, so ``prompt_tokens`` are a fresh render.
     Train on them with ``Datum.from_sample(prompt, sample)``."""
 
     prompt_tokens: Any = None
+    prompt_logprobs: Any = None
     reset: bool = False
     samples: list[Sample] = field(default_factory=list)
 
     _repr_fields = ("samples",)
-    _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {"prompt_tokens": _tensor, "samples": _samples}
+    _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {
+        "prompt_tokens": _tensor,
+        "prompt_logprobs": _opt_tensor,
+        "samples": _samples,
+    }
 
 
 def _prompts(value: Any, client: Any) -> Any:
@@ -614,7 +626,18 @@ class Future(Generic[T]):
 # --------------------------------------------------------------------------- snapshots
 
 
-def _sample_body(prompts: Any, max_tokens: int, num_samples: int, temperature: float, top_p: float, stop: Sequence[str | int] | None, seed: int | None) -> dict[str, Any]:
+def _sample_body(
+    prompts: Any,
+    max_tokens: int,
+    num_samples: int,
+    temperature: float,
+    top_p: float,
+    stop: Sequence[str | int] | None,
+    seed: int | None,
+    top_k: int | None = None,
+    top_logprobs: int | None = None,
+    prompt_logprobs: bool = False,
+) -> dict[str, Any]:
     if isinstance(prompts, (str, bytes)):
         raise TypeError("sample takes token arrays or chats, not text: pass [{'role': 'user', 'content': ...}].")
     items = [prompts] if _one_prompt(prompts) else list(prompts)
@@ -627,6 +650,12 @@ def _sample_body(prompts: Any, max_tokens: int, num_samples: int, temperature: f
         "temperature": temperature,
         "top_p": top_p,
     }
+    if top_k is not None:
+        body["top_k"] = top_k
+    if top_logprobs is not None and top_logprobs > 0:
+        body["top_logprobs"] = top_logprobs
+    if prompt_logprobs:
+        body["prompt_logprobs"] = True
     if stop is not None:
         body["stop"] = list(stop)
     if seed is not None:
@@ -704,6 +733,9 @@ class Snapshot:
         num_samples: int = 1,
         temperature: float = 1.0,
         top_p: float = 1.0,
+        top_k: int | None = None,
+        top_logprobs: int | None = None,
+        prompt_logprobs: bool = False,
         stop: Sequence[str | int] | None = None,
         seed: int | None = None,
         request_key: str | None = None,
@@ -715,7 +747,18 @@ class Snapshot:
         sent fails ``deadline_exceeded`` without running or billing."""
         if self._released:
             raise GradError(f"Snapshot {self.seq} of trainer {self.trainer.id} was released.", code="snapshot_released")
-        body = _sample_body(prompts, max_tokens, num_samples, temperature, top_p, stop, seed)
+        body = _sample_body(
+            prompts,
+            max_tokens,
+            num_samples,
+            temperature,
+            top_p,
+            stop,
+            seed,
+            top_k=top_k,
+            top_logprobs=top_logprobs,
+            prompt_logprobs=prompt_logprobs,
+        )
         body["request_key"] = request_key or uuid.uuid4().hex
         body["deadline_s"] = int(deadline_s)
         return self.trainer._submit_lane(self.seq, body, self.trainer._decoder(SampleResult))
@@ -1010,15 +1053,31 @@ class Trainer(APIObject):
         num_samples: int = 1,
         temperature: float = 1.0,
         top_p: float = 1.0,
+        top_k: int | None = None,
+        top_logprobs: int | None = None,
+        prompt_logprobs: bool = False,
         stop: Sequence[str | int] | None = None,
         seed: int | None = None,
     ) -> Future[SampleResult]:
         """Sample from the current weights, in op order. ``prompts`` is one prompt or a list of
         them; a prompt is a token array (list, numpy or torch), a ``Datum`` or a chat (a list of
-        messages, ``Record(messages=...)`` or ``{"messages": ...}``). ``stop`` (strings and token
-        ids) replaces the base's stop tokens. Each result's ``prompt_tokens`` are what
-        to train on (``Datum.from_sample``)."""
-        body = _sample_body(prompts, max_tokens, num_samples, temperature, top_p, stop, seed)
+        messages, ``Record(messages=...)`` or ``{"messages": ...}``). ``top_k`` truncates the
+        sampling distribution to the top K tokens; ``top_logprobs`` (0–20) returns per-token top-K
+        log-probs; ``prompt_logprobs=True`` returns per-prompt-token log-probs (index 0 is 0.0).
+        ``stop`` (strings and token ids) replaces the base's stop tokens. Each result's
+        ``prompt_tokens`` are what to train on (``Datum.from_sample``)."""
+        body = _sample_body(
+            prompts,
+            max_tokens,
+            num_samples,
+            temperature,
+            top_p,
+            stop,
+            seed,
+            top_k=top_k,
+            top_logprobs=top_logprobs,
+            prompt_logprobs=prompt_logprobs,
+        )
         return self._submit("sample", body, self._decoder(SampleResult))
 
     def save_state(self, name: str | None = None) -> Future[SaveStateResult]:

@@ -1062,4 +1062,105 @@ describe("trainer phase 2", () => {
     expect(JSON.stringify(refused.body)).toContain("test/tiny-qwen3-teacher");
     expect(JSON.stringify(refused.body)).toContain("rl");
   });
+
+  it("validates top_k, top_logprobs, and prompt_logprobs on sample, separates sample_key batches, and round-trips outputs", async () => {
+    const { trainer, job } = await live();
+
+    // Validation bounds rejected with 422
+    expect(
+      (await sample(trainer.id, 1, "bad-topk-0", { top_k: 0 })).status,
+    ).toBe(422);
+    expect(
+      (await sample(trainer.id, 1, "bad-topk-hi", { top_k: 1001 })).status,
+    ).toBe(422);
+    expect(
+      (await sample(trainer.id, 1, "bad-toplp", { top_logprobs: 21 })).status,
+    ).toBe(422);
+
+    // Different top_k / top_logprobs / prompt_logprobs produce distinct sample_keys so claimSamples batches cleanly
+    const a1 = await sample(trainer.id, 1, "tk-a1", {
+      top_k: 40,
+      top_logprobs: 3,
+      prompt_logprobs: true,
+    });
+    const a2 = await sample(trainer.id, 1, "tk-a2", {
+      top_k: 40,
+      top_logprobs: 3,
+      prompt_logprobs: true,
+    });
+    const b1 = await sample(trainer.id, 1, "tk-b1", {
+      top_k: 20,
+      top_logprobs: 3,
+      prompt_logprobs: true,
+    });
+    const c1 = await sample(trainer.id, 1, "tk-c1", {
+      top_k: 40,
+      top_logprobs: 0,
+      prompt_logprobs: false,
+    });
+    expect([a1.status, a2.status, b1.status, c1.status]).toEqual([
+      202, 202, 202, 202,
+    ]);
+
+    const batch1 = (await claimSamples(job)).body.ops;
+    expect(batch1.map((o) => o.id)).toEqual([a1.body.id, a2.body.id]);
+    expect(batch1[0]?.request).toMatchObject({
+      top_k: 40,
+      top_logprobs: 3,
+      prompt_logprobs: true,
+    });
+
+    // Post result carrying top_logprobs and prompt_logprobs and read back
+    const done = await sampleResult(job, a1.body.id, {
+      result: {
+        results: [
+          {
+            prompt_tokens: tensor([1, 2, 3], "int32"),
+            prompt_logprobs: tensor([0.0, -0.4, -0.8], "float32"),
+            reset: false,
+            samples: [
+              {
+                tokens: tensor([4], "int32"),
+                logprobs: tensor([-0.2], "float32"),
+                top_logprobs: [
+                  [
+                    { token_id: 4, logprob: -0.2 },
+                    { token_id: 5, logprob: -1.1 },
+                  ],
+                ],
+                text: "x",
+                finish_reason: "stop",
+                message: { role: "assistant", content: "x" },
+                parsed: true,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(done.status).toBe(200);
+    const got = await t.json<{
+      result: {
+        results: Array<{
+          prompt_logprobs?: { dtype: string; b64: string };
+          samples: Array<{
+            top_logprobs?: Array<Array<{ token_id: number; logprob: number }>>;
+          }>;
+        }>;
+      };
+    }>(`/v1/trainers/${trainer.id}/ops/${a1.body.id}`);
+    expect(got.body.result.results[0]?.prompt_logprobs?.dtype).toBe("float32");
+    expect(got.body.result.results[0]?.samples[0]?.top_logprobs).toEqual([
+      [
+        { token_id: 4, logprob: -0.2 },
+        { token_id: 5, logprob: -1.1 },
+      ],
+    ]);
+
+    // Second claim takes only b1 (different top_k), third takes c1 (different top_logprobs/prompt_logprobs)
+    const batch2 = (await claimSamples(job)).body.ops;
+    expect(batch2.map((o) => o.id)).toEqual([b1.body.id]);
+    const batch3 = (await claimSamples(job)).body.ops;
+    expect(batch3.map((o) => o.id)).toEqual([c1.body.id]);
+  });
 });

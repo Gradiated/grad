@@ -106,12 +106,18 @@ while True:
                 mode = "normal"
                 continue
         results = []
+        prompt_lps = []
+        any_prompt_lp = any(bool(it.get("prompt_logprobs", False)) for it in msg["items"])
         for item in msg["items"]:
             n = int(item["num_samples"])
             mt = int(item["max_tokens"])
             stop_ids = list(item.get("stop_ids") or [])
             stop_strings = list(item.get("stop_strings") or [])
             seed = int(item["seed"] or 0)
+            req_top_lp = int(item.get("top_logprobs") or 0)
+            want_plp = bool(item.get("prompt_logprobs", False))
+            prompt_toks = list(item.get("prompt_tokens") or [])
+            prompt_lps.append([0.0] + [-0.1 * (i + 1) for i in range(len(prompt_toks) - 1)] if want_plp else None)
             group = []
             for k in range(n):
                 if stop_ids and mt >= 2:
@@ -123,13 +129,22 @@ while True:
                 else:
                     toks = [20 + ((seed + k + t) % 13) for t in range(mt)]
                     fr = "length"
-                group.append({
+                entry = {
                     "tokens": toks,
                     "logprobs": [-0.25 - 0.01 * t for t in range(len(toks))],
                     "finish_reason": fr,
-                })
+                }
+                if req_top_lp > 0:
+                    entry["top_logprobs"] = [
+                        [{"token_id": tok + j, "logprob": -0.25 - 0.1 * j} for j in range(req_top_lp)]
+                        for tok in toks
+                    ]
+                group.append(entry)
             results.append(group)
-        send_msg(sock, {"ok": True, "req_seq": req_seq, "results": results})
+        reply = {"ok": True, "req_seq": req_seq, "results": results}
+        if any_prompt_lp:
+            reply["prompt_logprobs"] = prompt_lps
+        send_msg(sock, reply)
     elif cmd in ("sleep", "wake_up", "remove_lora"):
         send_msg(sock, {"ok": True})
     elif cmd == "shutdown":
@@ -201,6 +216,80 @@ class HFSamplerParityTests(TorchCase):
         self.assertEqual(len(many[0][0]["tokens"]), 3)
         self.assertEqual(many[1][0]["tokens"], [])
         self.assertEqual(len(many[2][0]["tokens"]), 5)
+        eng.close()
+
+    def test_hf_top_k_top_logprobs_and_prompt_logprobs(self) -> None:
+        import math
+
+        import numpy as np
+
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.losses import Datum
+        from grad_trainer.session import Session, decode, encode
+
+        eng = engine()
+        prompt = eng.prompt_tokens([{"role": "user", "content": "Hello"}])
+
+        # top_k=1 concentrates 100% of probability mass on the argmax token (logprob == 0.0)
+        greedy = eng.sample([prompt], num_samples=1, max_tokens=4, temperature=0.0, top_p=1.0, stop=[])
+        top1 = eng.sample([prompt], num_samples=1, max_tokens=4, temperature=1.0, top_p=1.0, top_k=1, top_logprobs=3, stop=[], seed=7)
+        self.assertEqual(top1[0][0]["tokens"], greedy[0][0]["tokens"])
+        for lp in top1[0][0]["logprobs"]:
+            self.assertAlmostEqual(lp, 0.0, places=5)
+        # Only finite entries are kept when top_k < top_logprobs (top_k=1 -> 1 finite token)
+        for step_top in top1[0][0]["top_logprobs"]:
+            self.assertEqual(len(step_top), 1)
+            self.assertAlmostEqual(step_top[0]["logprob"], 0.0, places=5)
+
+        # top_k=4 + top_logprobs=4 -> probabilities sum to ~1.0, sorted descending, sampled token in top 4
+        top4 = eng.sample([prompt], num_samples=1, max_tokens=3, temperature=1.0, top_p=1.0, top_k=4, top_logprobs=4, stop=[], seed=11)
+        s4 = top4[0][0]
+        self.assertEqual(len(s4["top_logprobs"]), len(s4["tokens"]))
+        for tok, lp, candidates in zip(s4["tokens"], s4["logprobs"], s4["top_logprobs"]):
+            self.assertEqual(len(candidates), 4)
+            lps = [c["logprob"] for c in candidates]
+            self.assertEqual(lps, sorted(lps, reverse=True))
+            self.assertAlmostEqual(sum(math.exp(x) for x in lps), 1.0, places=4)
+            by_id = {c["token_id"]: c["logprob"] for c in candidates}
+            self.assertIn(tok, by_id)
+            self.assertAlmostEqual(by_id[tok], lp, places=5)
+
+        # prompt_logprobs matches engine.forward() at temperature=1.0 (index 0 = 0.0)
+        fwd_lps, _ = eng.forward([Datum(tokens=np.asarray(prompt, dtype=np.int64))])
+        plp_out = eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.8, top_p=0.9, prompt_logprobs=True, stop=[], seed=3)
+        self.assertEqual(plp_out[0][0]["prompt_logprobs"][0], 0.0)
+        np.testing.assert_allclose(plp_out[0][0]["prompt_logprobs"], fwd_lps[0], atol=1e-5, rtol=1e-5)
+
+        # max_tokens == 0 also returns prompt_logprobs and empty top_logprobs
+        zero_plp = eng.sample([prompt], num_samples=1, max_tokens=0, temperature=1.0, top_p=1.0, top_logprobs=3, prompt_logprobs=True)
+        self.assertEqual(zero_plp[0][0]["top_logprobs"], [])
+        np.testing.assert_allclose(zero_plp[0][0]["prompt_logprobs"], fwd_lps[0], atol=1e-5, rtol=1e-5)
+
+        # Session wire roundtrip (including base64 prompt_logprobs and top_logprobs)
+        session = Session(eng)
+        outcome = session.sample(
+            {
+                "prompts": [{"tokens": encode(prompt, "int32")}],
+                "max_tokens": 3,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": 5,
+                "top_logprobs": 3,
+                "prompt_logprobs": True,
+                "stop": [],
+                "seed": 19,
+            }
+        )
+        wire_res = outcome.result["results"][0]
+        self.assertIn("prompt_logprobs", wire_res)
+        np.testing.assert_allclose(decode(wire_res["prompt_logprobs"]), fwd_lps[0], atol=1e-5, rtol=1e-5)
+        self.assertEqual(len(wire_res["samples"][0]["top_logprobs"]), 3)
+        self.assertEqual(len(wire_res["samples"][0]["top_logprobs"][0]), 3)
+
+        # Validation bounds
+        for bad in ({"top_k": 0}, {"top_k": 1001}, {"top_k": True}, {"top_logprobs": -1}, {"top_logprobs": 21}, {"top_logprobs": True}):
+            with self.assertRaises(RecipeDataError):
+                eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1.0, top_p=1.0, **bad)  # type: ignore[arg-type]
         eng.close()
 
 
@@ -533,6 +622,46 @@ class VLLMSamplerFakeWorkerTests(TorchCase):
         self.assertIsNone(sample_cmds[3]["lora"])  # weights="base"
         self.assertIsNone(sample_cmds[4]["lora"])  # weights="initial" on fresh LoRA
 
+    def test_vllm_sampler_forwards_top_k_top_logprobs_and_prompt_logprobs(self) -> None:
+        import numpy as np
+
+        from grad_trainer.losses import Datum
+
+        eng = engine()
+        sampler, log_file = self._attach_fake_vllm(eng)
+        prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+        fwd_lps, _ = eng.forward([Datum(tokens=np.asarray(prompt, dtype=np.int64))])
+
+        # max_tokens == 0 + prompt_logprobs computes locally without spawning worker
+        zero = eng.sample([prompt], num_samples=1, max_tokens=0, temperature=1.0, top_p=1.0, top_logprobs=2, prompt_logprobs=True)
+        self.assertIsNone(sampler._proc)
+        self.assertEqual(zero[0][0]["top_logprobs"], [])
+        np.testing.assert_allclose(zero[0][0]["prompt_logprobs"], fwd_lps[0], atol=1e-5, rtol=1e-5)
+
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_file)}):
+            out = eng.sample(
+                [prompt],
+                num_samples=2,
+                max_tokens=3,
+                temperature=0.8,
+                top_p=0.95,
+                top_k=40,
+                top_logprobs=3,
+                prompt_logprobs=True,
+                stop=[],
+                seed=12,
+            )
+        self.assertEqual(len(out[0]), 2)
+        for s in out[0]:
+            self.assertEqual(len(s["top_logprobs"]), 3)
+            self.assertEqual(len(s["top_logprobs"][0]), 3)
+            self.assertEqual(len(s["prompt_logprobs"]), len(prompt))
+            self.assertEqual(s["prompt_logprobs"][0], 0.0)
+        events = _read_events(log_file)
+        sample_cmd = next(e["msg"] for e in events if e["event"] == "cmd" and e["msg"]["cmd"] == "sample")
+        item = sample_cmd["items"][0]
+        self.assertEqual((item["top_k"], item["top_logprobs"], item["prompt_logprobs"]), (40, 3, True))
+
     def test_lora_lifecycle_snapshots_current_initial_and_shm_fallback(self) -> None:
         from safetensors.torch import load_file
 
@@ -850,6 +979,49 @@ class VLLMWorkerUnitTests(unittest.TestCase):
         self.assertEqual(sp2.kw["logprobs"], 1)
         self.assertFalse(sp2.kw["detokenize"])
         self.assertIsNone(sp2.kw["stop"])
+
+        # top_k, top_logprobs > 0 (disables flat_logprobs), and prompt_logprobs
+        sp3 = w._build_sampling_params(
+            {**item, "top_k": 25, "top_logprobs": 5, "prompt_logprobs": True},
+            SPModern,
+        )
+        self.assertEqual(sp3.kw["top_k"], 25)
+        self.assertEqual(sp3.kw["logprobs"], 5)
+        self.assertNotIn("flat_logprobs", sp3.kw)
+        self.assertEqual(sp3.kw["prompt_logprobs"], 1)
+
+        # Greedy (temperature=0) disables top_k in vLLM just like HFSampler
+        sp_greedy = w._build_sampling_params({**item, "temperature": 0.0, "top_k": 25}, SPModern)
+        self.assertEqual(sp_greedy.kw["top_k"], -1)
+
+        # _extract_top_logprobs sorts descending, filters non-finite, and truncates to k
+        top = w._extract_top_logprobs(
+            [10, 11],
+            [
+                {10: LP(-0.4), 2: LP(-0.1), 3: LP(-2.0), 4: LP(float("-inf"))},
+                {11: -0.2, 5: -0.5, 6: -0.05},
+            ],
+            2,
+        )
+        self.assertEqual(
+            top,
+            [
+                [{"token_id": 2, "logprob": -0.1}, {"token_id": 10, "logprob": -0.4}],
+                [{"token_id": 6, "logprob": -0.05}, {"token_id": 11, "logprob": -0.2}],
+            ],
+        )
+        self.assertEqual(w._extract_top_logprobs([], None, 3), [])
+        with self.assertRaises(RuntimeError):
+            w._extract_top_logprobs([10], None, 2)
+
+        # _extract_prompt_logprobs sets index 0 to 0.0 and extracts token logprobs
+        plp = w._extract_prompt_logprobs([5, 6, 7], [None, {6: LP(-1.2), 9: LP(-0.3)}, {7: -0.8}])
+        self.assertEqual(plp, [0.0, -1.2, -0.8])
+        self.assertEqual(w._extract_prompt_logprobs([], None), [])
+        with self.assertRaises(RuntimeError):
+            w._extract_prompt_logprobs([5, 6], None)
+        with self.assertRaises(RuntimeError):
+            w._extract_prompt_logprobs([5, 6], [None, {99: LP(-0.1)}])
 
     def test_create_vllm_engine_passes_required_engine_args(self) -> None:
         from grad_trainer import _vllm_worker as w

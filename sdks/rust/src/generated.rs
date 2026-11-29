@@ -2265,7 +2265,7 @@ string_enum! {
     }
 }
 
-/// Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.
+/// Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest), optional `prompt_logprobs` (float32, length `len(prompt_tokens)`, index 0 is `0.0`, present when `prompt_logprobs: true`), and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SampleResult {
@@ -2278,6 +2278,8 @@ pub struct SampleResult {
 #[serde(default)]
 pub struct SampleResultResultsItem {
     pub prompt_tokens: Tensor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_logprobs: Option<Tensor>,
     /// A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta (the trajectory starts a new segment). False for other prompts.
     pub reset: bool,
     pub samples: Vec<TrainerSample>,
@@ -2458,6 +2460,14 @@ string_enum! {
         Int32 => "int32",
         Float32 => "float32",
     }
+}
+
+/// Generated from the OpenAPI schema `TopLogprob`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TopLogprob {
+    pub token_id: i64,
+    pub logprob: f64,
 }
 
 /// Generated from the OpenAPI schema `TrainableModel`.
@@ -2693,6 +2703,8 @@ pub struct TrainerOpResultCheckpoint {
 #[serde(default)]
 pub struct TrainerOpResultResultsItem {
     pub prompt_tokens: Tensor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_logprobs: Option<Tensor>,
     /// A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta (the trajectory starts a new segment). False for other prompts.
     pub reset: bool,
     pub samples: Vec<TrainerSample>,
@@ -2744,12 +2756,15 @@ string_enum! {
     }
 }
 
-/// `tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): each token's log-prob in the distribution it was sampled from (the logits over `temperature`, renormalised over the `top_p` nucleus; at `temperature` 0, the plain log-probs), so importance ratios are exact. At temperature 1 and top_p 1 it is what `forward` scores, close but not bit-equal.
+/// `tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): each token's log-prob in the distribution it was sampled from (the logits over `temperature`, truncated by `top_k` and renormalised over the `top_p` nucleus; at `temperature` 0, the plain log-probs), so importance ratios are exact. At temperature 1, top_p 1 and no top_k it is what `forward` scores, close but not bit-equal.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrainerSample {
     pub tokens: Tensor,
     pub logprobs: Tensor,
+    /// Present when `top_logprobs > 0`: for each sampled token, up to K `(token_id, logprob)` pairs ordered highest logprob first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_logprobs: Option<Vec<Vec<TopLogprob>>>,
     pub text: String,
     /// stop: a stop token or string; length: `max_tokens` (or, on a `continue`, the room left in `max_seq_len`); context_full: a `continue` with no room left, no tokens.
     pub finish_reason: TrainerSampleFinishReason,

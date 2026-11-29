@@ -1464,6 +1464,9 @@ SampleRequest = TypedDict(
         "max_tokens": "int",
         "temperature": "NotRequired[float]",
         "top_p": "NotRequired[float]",
+        "top_k": "NotRequired[int | None]",
+        "top_logprobs": "NotRequired[int]",
+        "prompt_logprobs": "NotRequired[bool]",
         "stop": "NotRequired[list[str | int]]",
         "seed": "NotRequired[int]",
     },
@@ -1569,6 +1572,9 @@ SnapshotSampleRequest = TypedDict(
         "max_tokens": "int",
         "temperature": "NotRequired[float]",
         "top_p": "NotRequired[float]",
+        "top_k": "NotRequired[int | None]",
+        "top_logprobs": "NotRequired[int]",
+        "prompt_logprobs": "NotRequired[bool]",
         "stop": "NotRequired[list[str | int]]",
         "seed": "NotRequired[int]",
         "request_key": "str",
@@ -1669,6 +1675,14 @@ Tensor = TypedDict(
     {
         "dtype": "Literal['int32', 'float32']",
         "b64": "str",
+    },
+)
+
+TopLogprob = TypedDict(
+    "TopLogprob",
+    {
+        "token_id": "int",
+        "logprob": "float",
     },
 )
 
@@ -2039,6 +2053,7 @@ TrainerSample = TypedDict(
     {
         "tokens": "Tensor",
         "logprobs": "Tensor",
+        "top_logprobs": "NotRequired[list[list[TopLogprob]]]",
         "text": "str",
         "finish_reason": "Literal['stop', 'length', 'context_full']",
         "message": "SampledAssistantMessage",
@@ -2509,7 +2524,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RunEventsPage": frozenset({"data", "next_cursor", "run_id", "status", "tail_cursor"}),
     "RunInterruption": frozenset({"at", "attempt", "message", "reason", "resume_step", "step"}),
     "SampleContinuation": frozenset({"messages", "preserve_thinking", "thinking", "tokens", "tools"}),
-    "SampleRequest": frozenset({"max_tokens", "num_samples", "prompts", "seed", "seq", "stop", "temperature", "top_p"}),
+    "SampleRequest": frozenset({"max_tokens", "num_samples", "prompt_logprobs", "prompts", "seed", "seq", "stop", "temperature", "top_k", "top_logprobs", "top_p"}),
     "SampleResult": frozenset({"results", "type"}),
     "SampledAssistantMessage": frozenset({"content", "reasoning_content", "role", "tool_calls"}),
     "SaveStateRequest": frozenset({"name", "seq"}),
@@ -2520,7 +2535,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "Snapshot": frozenset({"created_at", "last_sample_at", "released_at", "seq", "status", "step", "trainer_id"}),
     "SnapshotRequest": frozenset({"seq"}),
     "SnapshotResult": frozenset({"snapshot", "type"}),
-    "SnapshotSampleRequest": frozenset({"deadline_s", "max_tokens", "num_samples", "prompts", "request_key", "seed", "stop", "temperature", "top_p"}),
+    "SnapshotSampleRequest": frozenset({"deadline_s", "max_tokens", "num_samples", "prompt_logprobs", "prompts", "request_key", "seed", "stop", "temperature", "top_k", "top_logprobs", "top_p"}),
     "Source": frozenset({"consecutive_failures", "created_at", "dataset", "id", "last_error", "last_error_at", "last_sync", "last_synced_at", "max_records_per_day", "max_records_per_sync", "next_sync_at", "paused_reason", "pending_full", "pending_records", "provider", "records_today", "sample_rate", "schedule", "status", "updated_at", "version_interval", "workspace_id"}),
     "SourcePageRequest": frozenset({"attempt", "cursor", "worker_id"}),
     "SourcePageResponse": frozenset({"cursor", "has_more", "records"}),
@@ -2529,6 +2544,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "SplitSpec": frozenset({"eval_fraction", "seed", "strategy"}),
     "SyncSourceRequest": frozenset({"full"}),
     "Tensor": frozenset({"b64", "dtype"}),
+    "TopLogprob": frozenset({"logprob", "token_id"}),
     "TrainableModel": frozenset({"adapters", "calibrated_lrs", "default_for", "family", "hf_repo", "id", "max_context_tokens", "min_gpu_memory_gb", "price_per_million_tokens_usd", "recipes", "template_revision"}),
     "Trainer": frozenset({"adapter", "calibrated_lrs", "closed_at", "closing", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "max_cost_usd", "max_seq_len", "max_snapshots", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "usage", "utilization"}),
     "TrainerAdapter": frozenset({"alpha", "kind", "rank"}),
@@ -2556,7 +2572,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrainerParkResponse": frozenset({"parked"}),
     "TrainerReadyRequest": frozenset({"attempt", "max_seq_len", "stop_token_ids", "template_revision", "tokenizer_repo", "tokenizer_revision", "worker_id"}),
     "TrainerRenderRequest": frozenset({"data", "seq"}),
-    "TrainerSample": frozenset({"finish_reason", "logprobs", "message", "parsed", "text", "tokens"}),
+    "TrainerSample": frozenset({"finish_reason", "logprobs", "message", "parsed", "text", "tokens", "top_logprobs"}),
     "TrainerSampleClaimRequest": frozenset({"attempt", "gather_ms", "max_tokens", "worker_id"}),
     "TrainerSampleClaimResponse": frozenset({"ops"}),
     "TrainerSampleResultRequest": frozenset({"attempt", "compute_ms", "error", "result", "status", "tokens", "worker_id"}),

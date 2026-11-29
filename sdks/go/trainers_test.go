@@ -881,3 +881,55 @@ func TestTrainerSnapshotReadyNoDeadlockUnderRapidCreation(t *testing.T) {
 		}
 	}
 }
+
+func TestTrainerSampleTopKTopLogprobsAndPromptLogprobs(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	ft.f.routes["POST "+ft.base+"/sample"] = jsonValue(202, map[string]any{
+		"id":         "op_000000000000000000000001",
+		"trainer_id": ft.fx.Trainer["id"],
+		"seq":        1,
+		"type":       "sample",
+		"status":     "done",
+		"result_url": nil,
+		"error":      nil,
+		"result": map[string]any{
+			"type": "sample",
+			"results": []any{map[string]any{
+				"prompt_tokens":   grad.Int32Tensor([]int32{1, 2, 3}),
+				"prompt_logprobs": grad.Float32Tensor([]float32{0, -0.5, -1.0}),
+				"reset":           false,
+				"samples": []any{map[string]any{
+					"tokens":        grad.Int32Tensor([]int32{9}),
+					"logprobs":      grad.Float32Tensor([]float32{-0.2}),
+					"top_logprobs":  []any{[]any{map[string]any{"token_id": 9, "logprob": -0.2}, map[string]any{"token_id": 4, "logprob": -1.5}}},
+					"text":          "ok",
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": "ok"},
+					"parsed":        true,
+				}},
+			}},
+		},
+	})
+	tr := createTrainer(t, ft.client(t))
+	out, err := tr.Sample(ctx, []grad.Prompt{{Tokens: []int32{1, 2, 3}}}, grad.SampleOptions{
+		MaxTokens:      4,
+		TopK:           grad.Int(40),
+		TopLogprobs:    grad.Int(2),
+		PromptLogprobs: true,
+	}).Result(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	_ = json.Unmarshal(ft.f.last("POST", ft.base+"/sample").Body, &body)
+	if body["top_k"] != 40.0 || body["top_logprobs"] != 2.0 || body["prompt_logprobs"] != true {
+		t.Fatalf("sample body = %v", body)
+	}
+	if len(out.Results[0].PromptLogprobs) != 3 || out.Results[0].PromptLogprobs[1] != -0.5 {
+		t.Fatalf("prompt_logprobs = %v", out.Results[0].PromptLogprobs)
+	}
+	if len(out.Results[0].Samples[0].TopLogprobs) != 1 || out.Results[0].Samples[0].TopLogprobs[0][0].TokenID != 9 {
+		t.Fatalf("top_logprobs = %+v", out.Results[0].Samples[0].TopLogprobs)
+	}
+}

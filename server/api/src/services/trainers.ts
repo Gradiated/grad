@@ -196,7 +196,13 @@ const SNAPSHOT_RELEASED: TrainerOpError = {
 /** What one generate call shares (sample-lane batching): every field but the prompts. */
 const sampleKey = (request: Record<string, unknown>): string | null => {
   if (request.seed !== undefined && request.seed !== null) return null; // a seeded op runs alone
-  const { prompts: _, ...config } = request;
+  const { prompts: _, ...rest } = request;
+  const config: Record<string, unknown> = {
+    ...rest,
+    top_k: rest.top_k ?? null,
+    top_logprobs: rest.top_logprobs ?? 0,
+    prompt_logprobs: rest.prompt_logprobs ?? false,
+  };
 
   return sha256(JSON.stringify(config, Object.keys(config).sort()));
 };

@@ -309,9 +309,14 @@ type SampleOptions struct {
 	MaxTokens int
 	// NumSamples per prompt (default 1).
 	NumSamples int
-	// Temperature (default 1; grad.Float(0) is greedy) and TopP (default 1).
+	// Temperature (default 1; grad.Float(0) is greedy), TopP (default 1), and optional TopK (1..1000).
 	Temperature *float64
 	TopP        *float64
+	TopK        *int
+	// TopLogprobs (0..20) returns per-token top-K (token_id, logprob) pairs from the processed distribution.
+	TopLogprobs *int
+	// PromptLogprobs requests per-prompt-token log-probs (float32, index 0 is 0.0).
+	PromptLogprobs bool
 	// Stop strings and token ids (they replace the base's stop tokens; []any{} runs to MaxTokens).
 	Stop []any
 	Seed *int
@@ -338,24 +343,30 @@ type ForwardResult struct {
 	Metrics   *TrainerLossMetrics
 }
 
-// Sample is one generated continuation: its tokens and log-probs, Text, FinishReason (stop,
-// length or context_full) and the parsed assistant Message (Parsed false: a malformed tool call,
-// the raw text in Message.Content).
+// TopLogprob is one (token_id, logprob) entry returned when SampleOptions.TopLogprobs > 0.
+type TopLogprob = generated.TopLogprob
+
+// Sample is one generated continuation: its tokens and log-probs, optional TopLogprobs, Text,
+// FinishReason (stop, length or context_full) and the parsed assistant Message (Parsed false:
+// a malformed tool call, the raw text in Message.Content).
 type Sample struct {
 	Tokens       []int32
 	Logprobs     []float32
+	TopLogprobs  [][]TopLogprob
 	Text         string
 	FinishReason string
 	Message      SampledMessage
 	Parsed       bool
 }
 
-// SampleGroup is one prompt's tokens (as rendered; train on them) and its samples. Reset: a
-// Continue whose template rewrote history, so PromptTokens are a fresh render.
+// SampleGroup is one prompt's tokens (as rendered; train on them), optional PromptLogprobs
+// (when requested), and its samples. Reset: a Continue whose template rewrote history, so
+// PromptTokens are a fresh render.
 type SampleGroup struct {
-	PromptTokens []int32
-	Reset        bool
-	Samples      []Sample
+	PromptTokens   []int32
+	PromptLogprobs []float32
+	Reset          bool
+	Samples        []Sample
 }
 
 // SampleResult holds one SampleGroup per prompt.
@@ -571,7 +582,7 @@ func (t *Trainer) Sample(ctx context.Context, prompts []Prompt, o SampleOptions)
 		if err != nil {
 			return nil, err
 		}
-		return &generated.SampleRequest{Seq: seq, Prompts: req.Prompts, NumSamples: req.NumSamples, MaxTokens: req.MaxTokens, Temperature: req.Temperature, TopP: req.TopP, Stop: req.Stop, Seed: req.Seed}, nil
+		return &generated.SampleRequest{Seq: seq, Prompts: req.Prompts, NumSamples: req.NumSamples, MaxTokens: req.MaxTokens, Temperature: req.Temperature, TopP: req.TopP, TopK: req.TopK, TopLogprobs: req.TopLogprobs, PromptLogprobs: req.PromptLogprobs, Stop: req.Stop, Seed: req.Seed}, nil
 	}, decodeSample)
 }
 
@@ -590,7 +601,11 @@ func sampleRequest(prompts []Prompt, o SampleOptions) (*generated.SnapshotSample
 	if o.TopP != nil {
 		topP = *o.TopP
 	}
-	req := &generated.SnapshotSampleRequest{NumSamples: &n, MaxTokens: o.MaxTokens, Temperature: &temp, TopP: &topP, Stop: o.Stop, Seed: o.Seed}
+	var promptLP *bool
+	if o.PromptLogprobs {
+		promptLP = ptr(true)
+	}
+	req := &generated.SnapshotSampleRequest{NumSamples: &n, MaxTokens: o.MaxTokens, Temperature: &temp, TopP: &topP, TopK: o.TopK, TopLogprobs: o.TopLogprobs, PromptLogprobs: promptLP, Stop: o.Stop, Seed: o.Seed}
 	for i, p := range prompts {
 		switch {
 		case p.Continue != nil:
@@ -628,6 +643,11 @@ func decodeSample(raw json.RawMessage) (SampleResult, error) {
 		if out.Results[i].PromptTokens, err = DecodeInt32(g.PromptTokens); err != nil {
 			return SampleResult{}, err
 		}
+		if g.PromptLogprobs != nil {
+			if out.Results[i].PromptLogprobs, err = DecodeFloat32(*g.PromptLogprobs); err != nil {
+				return SampleResult{}, err
+			}
+		}
 		out.Results[i].Reset = g.Reset
 		for _, s := range g.Samples {
 			tokens, err := DecodeInt32(s.Tokens)
@@ -638,7 +658,7 @@ func decodeSample(raw json.RawMessage) (SampleResult, error) {
 			if err != nil {
 				return SampleResult{}, err
 			}
-			out.Results[i].Samples = append(out.Results[i].Samples, Sample{Tokens: tokens, Logprobs: logprobs, Text: s.Text, FinishReason: string(s.FinishReason), Message: s.Message, Parsed: s.Parsed})
+			out.Results[i].Samples = append(out.Results[i].Samples, Sample{Tokens: tokens, Logprobs: logprobs, TopLogprobs: s.TopLogprobs, Text: s.Text, FinishReason: string(s.FinishReason), Message: s.Message, Parsed: s.Parsed})
 		}
 	}
 	return out, nil

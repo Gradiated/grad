@@ -400,3 +400,26 @@ async fn a_refused_snapshot_is_the_error() {
     let err = t.snapshot().await.err().unwrap();
     assert_eq!(err.code(), "too_many_snapshots");
 }
+
+#[tokio::test]
+async fn snapshot_sample_sends_top_k_top_logprobs_and_prompt_logprobs() {
+    let (srv, state) = start();
+    let c = client(&srv.url);
+    let t = c
+        .trainers()
+        .create("test/tiny-qwen3", &TrainerOptions::new(5.0))
+        .await
+        .unwrap();
+    let snap = t.snapshot().await.unwrap();
+    let mut o = SnapshotSampleOptions::new(4);
+    o.sample.top_k = Some(40);
+    o.sample.top_logprobs = Some(2);
+    o.sample.prompt_logprobs = true;
+    let fut = snap.sample(&[Prompt::Tokens(vec![5, 6])], &o).await.unwrap();
+    let _ = fut.result().await.unwrap();
+    let st = state.lock().unwrap();
+    let body = &st.samples[0].1;
+    assert_eq!(body["top_k"], json!(40));
+    assert_eq!(body["top_logprobs"], json!(2));
+    assert_eq!(body["prompt_logprobs"], json!(true));
+}

@@ -8,6 +8,7 @@ import type {
   SampledAssistantMessage,
   Snapshot as SnapshotData,
   Tensor,
+  TopLogprob,
   Trainer as TrainerData,
   TrainerLoss,
   TrainerOp,
@@ -259,18 +260,19 @@ const toOptimStep = (adam: AdamWInput) => {
 export type ForwardBackwardOutput = Omit<ForwardBackwardResult, "type">;
 export type ForwardOutput = Omit<ForwardResultData, "type" | "logprobs"> & { logprobs: Float32Array[] };
 export type OptimStepOutput = Omit<OptimStepResult, "type">;
-/** One sample: its tokens and log-probs, `text`, the parsed assistant `message` (`parsed` false: a malformed tool call, raw text in `content`). */
+/** One sample: its tokens and log-probs, optional per-token `topLogprobs`, `text`, the parsed assistant `message` (`parsed` false: a malformed tool call, raw text in `content`). */
 export interface Sample {
   tokens: Int32Array;
   logprobs: Float32Array;
+  topLogprobs?: TopLogprob[][] | undefined;
   text: string;
   finishReason: "stop" | "length" | "context_full";
   message: SampledAssistantMessage;
   parsed: boolean;
 }
-/** Per prompt: `promptTokens` (what to train on), `reset` (a continue's template rewrote history: a fresh render) and the samples. */
+/** Per prompt: `promptTokens` (what to train on), optional `promptLogprobs` (when requested), `reset` (a continue's template rewrote history: a fresh render) and the samples. */
 export interface SampleOutput {
-  results: { promptTokens: Int32Array; reset: boolean; samples: Sample[] }[];
+  results: { promptTokens: Int32Array; promptLogprobs?: Float32Array | undefined; reset: boolean; samples: Sample[] }[];
 }
 export type SaveStateOutput = Omit<SaveStateResult, "type">;
 export interface ExportOutput {
@@ -451,10 +453,7 @@ export class Trainer {
   }
 
   /** Samples from the current weights, in op order. Train a sample with `Datum.fromSample(result, sample)`. */
-  sample(
-    prompts: readonly PromptInput[] | TokenArray,
-    options: { maxTokens: number; numSamples?: number; temperature?: number; topP?: number; stop?: (string | number)[]; seed?: number },
-  ): OpFuture<SampleOutput> {
+  sample(prompts: readonly PromptInput[] | TokenArray, options: SampleOptions): OpFuture<SampleOutput> {
     return this.#submit("sample", () => sampleBody(prompts, options), decodeSample);
   }
 
@@ -791,14 +790,30 @@ export class Trainer {
 }
 
 type SampleOutputWire = {
-  results: { promptTokens: Tensor; reset?: boolean; samples: { tokens: Tensor; logprobs: Tensor; text: string; finishReason: Sample["finishReason"]; message?: SampledAssistantMessage; parsed?: boolean }[] }[];
+  results: {
+    promptTokens: Tensor;
+    promptLogprobs?: Tensor | undefined;
+    reset?: boolean;
+    samples: {
+      tokens: Tensor;
+      logprobs: Tensor;
+      topLogprobs?: TopLogprob[][] | undefined;
+      text: string;
+      finishReason: Sample["finishReason"];
+      message?: SampledAssistantMessage;
+      parsed?: boolean;
+    }[];
+  }[];
 };
 
-interface SampleOptions {
+export interface SampleOptions {
   maxTokens: number;
   numSamples?: number;
   temperature?: number;
   topP?: number;
+  topK?: number | null;
+  topLogprobs?: number;
+  promptLogprobs?: boolean;
   stop?: (string | number)[];
   seed?: number;
 }
@@ -809,6 +824,9 @@ const sampleBody = (prompts: readonly PromptInput[] | TokenArray, options: Sampl
   maxTokens: options.maxTokens,
   temperature: options.temperature ?? 1,
   topP: options.topP ?? 1,
+  ...(options.topK !== undefined && options.topK !== null ? { topK: options.topK } : {}),
+  ...(options.topLogprobs !== undefined && options.topLogprobs > 0 ? { topLogprobs: options.topLogprobs } : {}),
+  ...(options.promptLogprobs ? { promptLogprobs: true } : {}),
   ...(options.stop !== undefined ? { stop: options.stop } : {}),
   ...(options.seed !== undefined ? { seed: options.seed } : {}),
 });
@@ -816,10 +834,12 @@ const sampleBody = (prompts: readonly PromptInput[] | TokenArray, options: Sampl
 const decodeSample = (r: unknown): SampleOutput => ({
   results: (r as SampleOutputWire).results.map((res) => ({
     promptTokens: ints(res.promptTokens),
+    ...(res.promptLogprobs !== undefined ? { promptLogprobs: floats(res.promptLogprobs) } : {}),
     reset: res.reset ?? false,
     samples: res.samples.map((s) => ({
       tokens: ints(s.tokens),
       logprobs: floats(s.logprobs),
+      ...(s.topLogprobs !== undefined ? { topLogprobs: s.topLogprobs } : {}),
       text: s.text,
       finishReason: s.finishReason,
       message: s.message ?? { role: "assistant", content: s.text },

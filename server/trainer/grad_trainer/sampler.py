@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import json
+import math
 import os
 import select
 import shutil
@@ -55,6 +56,9 @@ class SampleItem:
     stop_ids: list[int]
     stop_strings: list[str]
     seed: int | None
+    top_k: int | None = None
+    top_logprobs: int = 0
+    prompt_logprobs: bool = False
 
 
 class Sampler(Protocol):
@@ -74,32 +78,51 @@ class Sampler(Protocol):
 
 
 class _SampledLogprobs:
-    """A logits processor that applies ``temperature`` and top-p itself (transformers' own
-    warpers, so the numbers are theirs) and keeps the log-prob of each sampled token under
-    that processed distribution: what ``generate`` samples from (its warpers stay off). Custom
-    processors get the logits before transformers' warpers, and the token sampled from step
-    t is the last of ``input_ids`` at step t + 1. It holds one step's ``[rows, vocab]``;
-    ``output_logits``/``output_scores`` keep every step's for the whole call (Qwen3: 608 KB a
-    generated token, four times its KV cache at 8B), so a KV-budget batch ran out of GPU
-    memory. ``temperature`` 0 (greedy) applies nothing: the plain log-probs."""
+    """A logits processor that applies ``temperature``, ``top_k`` and ``top_p`` itself
+    (transformers' own warpers, so the numbers are theirs) and keeps the log-prob (and optional
+    ``top_logprobs``) of each sampled token under that processed distribution: what ``generate``
+    samples from (its warpers stay off). Custom processors get the logits before transformers'
+    warpers, and the token sampled from step t is the last of ``input_ids`` at step t + 1. It
+    holds one step's ``[rows, vocab]``; ``output_logits``/``output_scores`` keep every step's for
+    the whole call (Qwen3: 608 KB a generated token, four times its KV cache at 8B), so a
+    KV-budget batch ran out of GPU memory. ``temperature`` 0 (greedy) applies nothing: the plain
+    log-probs."""
 
-    def __init__(self, temperature: float = 1.0, top_p: float = 1.0) -> None:
-        from transformers import TemperatureLogitsWarper, TopPLogitsWarper
+    def __init__(
+        self,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int | None = None,
+        top_logprobs: int = 0,
+    ) -> None:
+        from transformers import TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWarper
 
         self.warpers: list[Any] = []
         if temperature > 0 and temperature != 1.0:
             self.warpers.append(TemperatureLogitsWarper(temperature))
+        if temperature > 0 and top_k is not None:
+            self.warpers.append(TopKLogitsWarper(int(top_k)))
         if temperature > 0 and top_p < 1.0:
             self.warpers.append(TopPLogitsWarper(top_p))
+        self.top_logprobs = int(top_logprobs)
         self.last: torch.Tensor | None = None
+        self.last_top: tuple[torch.Tensor, torch.Tensor] | None = None
         self.steps: list[torch.Tensor] = []
+        self.top_steps: list[tuple[torch.Tensor, torch.Tensor]] = []
 
     def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
         if self.last is not None:
             self.steps.append(self.last.gather(-1, input_ids[:, -1:]).squeeze(-1))
+            if self.last_top is not None:
+                self.top_steps.append(self.last_top)
         for warper in self.warpers:
             scores = warper(input_ids, scores)
-        self.last = torch.log_softmax(scores.float(), dim=-1)
+        lp = torch.log_softmax(scores.float(), dim=-1)
+        self.last = lp
+        if self.top_logprobs > 0:
+            k = min(self.top_logprobs, int(lp.shape[-1]))
+            vals, idxs = torch.topk(lp, k=k, dim=-1, sorted=True)
+            self.last_top = (idxs.detach().cpu(), vals.detach().cpu())
         return scores
 
     def finish(self, new: torch.Tensor) -> torch.Tensor:
@@ -107,7 +130,22 @@ class _SampledLogprobs:
         if self.last is not None:
             self.steps.append(self.last.gather(-1, new[:, len(self.steps) : len(self.steps) + 1]).squeeze(-1))
             self.last = None
+            if self.last_top is not None:
+                self.top_steps.append(self.last_top)
+                self.last_top = None
         return torch.stack(self.steps, dim=1) if self.steps else new.new_zeros((new.shape[0], 0), dtype=torch.float32)
+
+    def top_logprobs_for(self, row: int, end: int) -> list[list[dict[str, Any]]]:
+        """Top-K ``{token_id, logprob}`` entries for ``row`` across its ``end`` generated tokens."""
+        out: list[list[dict[str, Any]]] = []
+        for idxs, vals in self.top_steps[:end]:
+            entries = [
+                {"token_id": int(tid), "logprob": float(v)}
+                for tid, v in zip(idxs[row].tolist(), vals[row].tolist())
+                if math.isfinite(float(v))
+            ]
+            out.append(entries)
+        return out
 
 
 class HFSampler:
@@ -139,6 +177,9 @@ class HFSampler:
                 item.max_tokens,
                 item.temperature,
                 item.top_p,
+                item.top_k,
+                item.top_logprobs,
+                item.prompt_logprobs,
                 tuple(item.stop_ids),
                 tuple(item.stop_strings),
                 item.seed,
@@ -150,13 +191,37 @@ class HFSampler:
         rng = tc.rng_state() if any_unseeded else None
         try:
             with e._weights(weights):
-                for (max_tokens, temperature, top_p, stop_id_tuple, stop_str_tuple, seed), indices in groups.items():
+                prompt_lp_map: dict[int, list[float]] = {}
+                plp_indices = [idx for idx, item in enumerate(items) if item.prompt_logprobs]
+                if plp_indices:
+                    plps = e._prompt_logprobs([items[idx].prompt_tokens for idx in plp_indices], abort=abort)
+                    for idx, plp in zip(plp_indices, plps):
+                        prompt_lp_map[idx] = plp.tolist()
+                for (
+                    max_tokens,
+                    temperature,
+                    top_p,
+                    top_k,
+                    top_logprobs,
+                    _prompt_logprobs,
+                    stop_id_tuple,
+                    stop_str_tuple,
+                    seed,
+                ), indices in groups.items():
                     if max_tokens == 0:
                         if abort is not None and abort():
                             raise OpAborted()
                         for idx in indices:
+                            plp_list = prompt_lp_map.get(idx)
                             results[idx] = [
-                                {"tokens": [], "text": "", "logprobs": [], "finish_reason": "length"}
+                                {
+                                    "tokens": [],
+                                    "text": "",
+                                    "logprobs": [],
+                                    "finish_reason": "length",
+                                    **({"top_logprobs": []} if top_logprobs > 0 else {}),
+                                    **({"prompt_logprobs": plp_list} if plp_list is not None else {}),
+                                }
                                 for _ in range(items[idx].num_samples)
                             ]
                         continue
@@ -193,9 +258,9 @@ class HFSampler:
                         for chunk in tc.chunk_by_tokens(order, [len(p) + max_tokens for p in flat], e.sample_batch_tokens):
                             rows = [flat[i] for i in chunk]
                             stops = _Stops(max(len(p) for p in rows))
-                            scorer = _SampledLogprobs(temperature, top_p)
-                            # generate's own warpers stay off (temperature 1, top_p 1): the scorer applies
-                            # them, so what it records is exactly what generate samples from.
+                            scorer = _SampledLogprobs(temperature, top_p, top_k, top_logprobs)
+                            # generate's own warpers stay off (temperature 1, top_p 1, top_k 0): the scorer
+                            # applies them, so what it records is exactly what generate samples from.
                             config = GenerationConfig(
                                 max_new_tokens=max_tokens,
                                 do_sample=temperature > 0,
@@ -220,16 +285,24 @@ class HFSampler:
                             for r, i in enumerate(chunk):
                                 end = stops.ends.get(r, logprobs.shape[1])
                                 tokens = new[r, :end].tolist()
-                                out[i] = {
+                                sample_dict: dict[str, Any] = {
                                     "tokens": tokens,
                                     "text": e.tokenizer.decode(tokens, skip_special_tokens=True),
                                     "logprobs": logprobs[r, :end].tolist(),
                                     "finish_reason": "stop" if r in stops.ends else "length",
                                 }
+                                if top_logprobs > 0:
+                                    sample_dict["top_logprobs"] = scorer.top_logprobs_for(r, end)
+                                out[i] = sample_dict
                     cursor = 0
                     for idx in indices:
                         count = items[idx].num_samples
-                        results[idx] = out[cursor : cursor + count]
+                        group = out[cursor : cursor + count]
+                        plp_list = prompt_lp_map.get(idx)
+                        if plp_list is not None:
+                            for s in group:
+                                s["prompt_logprobs"] = plp_list
+                        results[idx] = group
                         cursor += count
         except BaseException:
             if rng is not None:
@@ -766,15 +839,34 @@ class VLLMSampler:
         results: list[list[dict[str, Any]]] = [[] for _ in items]
         active_indices: list[int] = []
         active_items: list[SampleItem] = []
+        zero_plp_indices: list[int] = []
         for idx, item in enumerate(items):
             if item.max_tokens == 0:
+                if item.prompt_logprobs:
+                    zero_plp_indices.append(idx)
                 results[idx] = [
-                    {"tokens": [], "text": "", "logprobs": [], "finish_reason": "length"}
+                    {
+                        "tokens": [],
+                        "text": "",
+                        "logprobs": [],
+                        "finish_reason": "length",
+                        **({"top_logprobs": []} if item.top_logprobs > 0 else {}),
+                    }
                     for _ in range(item.num_samples)
                 ]
             else:
                 active_indices.append(idx)
                 active_items.append(item)
+
+        if zero_plp_indices:
+            with self.engine._weights(weights):
+                plps = self.engine._prompt_logprobs(
+                    [items[idx].prompt_tokens for idx in zero_plp_indices], abort=abort
+                )
+            for idx, plp in zip(zero_plp_indices, plps):
+                plp_list = plp.tolist()
+                for s in results[idx]:
+                    s["prompt_logprobs"] = plp_list
 
         if not active_items:
             return results
@@ -805,6 +897,9 @@ class VLLMSampler:
                         "max_tokens": item.max_tokens,
                         "temperature": item.temperature,
                         "top_p": item.top_p,
+                        "top_k": item.top_k,
+                        "top_logprobs": item.top_logprobs,
+                        "prompt_logprobs": item.prompt_logprobs,
                         "stop_ids": list(item.stop_ids),
                         "stop_strings": list(item.stop_strings),
                         "seed": seed,
@@ -821,11 +916,21 @@ class VLLMSampler:
                 abort=abort,
             )
             raw_groups = reply["results"]
+            raw_prompt_lps = reply.get("prompt_logprobs")
             if len(raw_groups) != len(active_items):
                 raise RuntimeError(
                     f"vLLM worker returned {len(raw_groups)} prompt groups for {len(active_items)} items."
                 )
-            for orig_idx, group in zip(active_indices, raw_groups):
+            for pos, (orig_idx, item, group) in enumerate(zip(active_indices, active_items, raw_groups)):
+                plp_list: list[float] | None = None
+                if item.prompt_logprobs:
+                    if raw_prompt_lps is None or pos >= len(raw_prompt_lps) or raw_prompt_lps[pos] is None:
+                        raise RuntimeError("vLLM worker did not return requested prompt_logprobs.")
+                    plp_list = [float(x) for x in raw_prompt_lps[pos]]
+                    if len(plp_list) != len(item.prompt_tokens):
+                        raise RuntimeError(
+                            f"vLLM returned {len(plp_list)} prompt_logprobs for {len(item.prompt_tokens)} prompt tokens."
+                        )
                 decoded_group: list[dict[str, Any]] = []
                 for sample in group:
                     tokens = [int(t) for t in sample["tokens"]]
@@ -834,14 +939,25 @@ class VLLMSampler:
                         raise RuntimeError(
                             f"vLLM sample returned {len(logprobs)} logprobs for {len(tokens)} tokens."
                         )
-                    decoded_group.append(
-                        {
-                            "tokens": tokens,
-                            "text": self.engine.tokenizer.decode(tokens, skip_special_tokens=True),
-                            "logprobs": logprobs,
-                            "finish_reason": "stop" if sample.get("finish_reason") == "stop" else "length",
-                        }
-                    )
+                    sample_dict: dict[str, Any] = {
+                        "tokens": tokens,
+                        "text": self.engine.tokenizer.decode(tokens, skip_special_tokens=True),
+                        "logprobs": logprobs,
+                        "finish_reason": "stop" if sample.get("finish_reason") == "stop" else "length",
+                    }
+                    if item.top_logprobs > 0:
+                        raw_top = sample.get("top_logprobs")
+                        if raw_top is None or len(raw_top) != len(tokens):
+                            raise RuntimeError(
+                                f"vLLM sample returned {0 if raw_top is None else len(raw_top)} top_logprobs for {len(tokens)} tokens."
+                            )
+                        sample_dict["top_logprobs"] = [
+                            [{"token_id": int(e["token_id"]), "logprob": float(e["logprob"])} for e in step]
+                            for step in raw_top
+                        ]
+                    if plp_list is not None:
+                        sample_dict["prompt_logprobs"] = plp_list
+                    decoded_group.append(sample_dict)
                 results[orig_idx] = decoded_group
         except BaseException:
             if rng is not None:
