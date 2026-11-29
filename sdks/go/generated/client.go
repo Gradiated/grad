@@ -5,6 +5,7 @@ package generated
 import (
 	"context"
 	"net/url"
+	"strconv"
 )
 
 // ListAPIKeysLimitMax is the largest limit accepted by ListAPIKeys (the server clamps larger values).
@@ -1020,6 +1021,22 @@ func (c *Client) ListTrainerOps(ctx context.Context, id string, params *ListTrai
 	return &out, nil
 }
 
+// ListTrainerSnapshots calls GET /v1/trainers/{id}/snapshots.
+//
+// List a trainer's pending and live snapshots.
+func (c *Client) ListTrainerSnapshots(ctx context.Context, id string, opts ...RequestOption) (*ListTrainerSnapshotsResponse, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/trainers/" + p0 + "/snapshots"}
+	var out ListTrainerSnapshotsResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ListTrainers calls GET /v1/trainers.
 //
 // List trainers (newest first).
@@ -1164,6 +1181,26 @@ func (c *Client) PushDatasetRecords(ctx context.Context, name string, body *Push
 	return &out, nil
 }
 
+// ReleaseTrainerSnapshot calls DELETE /v1/trainers/{id}/snapshots/{seq}.
+//
+// Release a snapshot (idempotent): its queued samples fail snapshot_released.
+func (c *Client) ReleaseTrainerSnapshot(ctx context.Context, id string, seq int, opts ...RequestOption) (*Snapshot, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	p1, err := EscapePathParam("seq", strconv.Itoa(seq))
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "DELETE", Path: "/v1/trainers/" + p0 + "/snapshots/" + p1}
+	var out Snapshot
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // RenderDataset calls POST /v1/datasets/{name}/render.
 //
 // Preview chat-template rendering and loss masks (estimated token counts).
@@ -1209,6 +1246,29 @@ func (c *Client) RevokeAPIKey(ctx context.Context, id string, opts ...RequestOpt
 	}
 	spec := RequestSpec{Method: "DELETE", Path: "/v1/keys/" + p0}
 	var out APIKey
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SampleTrainerSnapshot calls POST /v1/trainers/{id}/snapshots/{seq}/sample.
+//
+// Sample from a snapshot on the sample lane (no seq; runs between train ops).
+func (c *Client) SampleTrainerSnapshot(ctx context.Context, id string, seq int, body *SnapshotSampleRequest, opts ...RequestOption) (*TrainerOp, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	p1, err := EscapePathParam("seq", strconv.Itoa(seq))
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "SampleTrainerSnapshot: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/snapshots/" + p1 + "/sample", Body: body, Idempotent: true}
+	var out TrainerOp
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}
@@ -1398,6 +1458,25 @@ func (c *Client) TrainerSaveState(ctx context.Context, id string, body *SaveStat
 	return &out, nil
 }
 
+// TrainerSnapshot calls POST /v1/trainers/{id}/snapshot.
+//
+// Freeze the adapter as a snapshot to sample from while training goes on.
+func (c *Client) TrainerSnapshot(ctx context.Context, id string, body *SnapshotRequest, opts ...RequestOption) (*TrainerOp, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "TrainerSnapshot: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/snapshot", Body: body, Idempotent: true}
+	var out TrainerOp
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // UpdateSource calls PATCH /v1/sources/{id}.
 //
 // Change a source's filters, sampling, record caps or schedule (from its next sync).
@@ -1411,6 +1490,25 @@ func (c *Client) UpdateSource(ctx context.Context, id string, body *UpdateSource
 	}
 	spec := RequestSpec{Method: "PATCH", Path: "/v1/sources/" + p0, Body: body}
 	var out Source
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// WaitTrainerOps calls POST /v1/trainers/{id}/ops/wait.
+//
+// Long-poll many ops (either lane): the finished ones among ids, as soon as there is one.
+func (c *Client) WaitTrainerOps(ctx context.Context, id string, body *WaitTrainerOpsRequest, opts ...RequestOption) (*WaitTrainerOpsResponse, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "WaitTrainerOps: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/ops/wait", Body: body, Idempotent: true}
+	var out WaitTrainerOpsResponse
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

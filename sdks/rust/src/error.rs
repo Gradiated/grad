@@ -347,7 +347,10 @@ impl fmt::Display for Error {
             Error::UnsafeArchive(msg) => write!(f, "refusing to extract artifact bundle: {}", msg),
             Error::TrainerOp(op) => {
                 let (code, msg) = op.error.as_ref().map(|e| (e.code.as_str(), e.message.as_str())).unwrap_or(("op_failed", "the op failed"));
-                write!(f, "trainer op {} ({}, seq {}) failed: {}: {}", op.id, op.r#type.as_str(), op.seq, code, msg)
+                match op.seq {
+                    Some(seq) => write!(f, "trainer op {} ({}, seq {}) failed: {}: {}", op.id, op.r#type.as_str(), seq, code, msg),
+                    None => write!(f, "trainer op {} ({}, sample lane) failed: {}: {}", op.id, op.r#type.as_str(), code, msg),
+                }
             }
             Error::RunFailed(run) => {
                 write!(

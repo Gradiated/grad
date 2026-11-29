@@ -339,6 +339,8 @@ CreateTrainerRequest = TypedDict(
         "idle_timeout_s": "NotRequired[int]",
         "name": "NotRequired[str]",
         "autosave_every": "NotRequired[int]",
+        "max_snapshots": "NotRequired[int]",
+        "snapshot_ttl_s": "NotRequired[int]",
     },
 )
 
@@ -614,6 +616,7 @@ ForwardBackwardRequest = TypedDict(
         "seq": "int",
         "data": "list[Datum]",
         "loss": "TrainerLoss",
+        "temperature": "NotRequired[float]",
     },
 )
 
@@ -633,7 +636,8 @@ ForwardRequest = TypedDict(
     {
         "seq": "int",
         "data": "list[Datum]",
-        "weights": "NotRequired[Literal['current', 'base', 'initial']]",
+        "weights": "NotRequired[str]",
+        "temperature": "NotRequired[float]",
     },
 )
 
@@ -699,6 +703,14 @@ ImportSource: TypeAlias = "dict[str, Any]"
 ImportStatus: TypeAlias = "Literal['queued', 'running', 'completed', 'failed']"
 
 ImportableArtifactFormat: TypeAlias = "Literal['peft_lora', 'merged_safetensors', 'cartridge', 'encoder_safetensors', 'router_bundle', 'decision_bundle', 'reward_bundle']"
+
+ImportanceSamplingLoss = TypedDict(
+    "ImportanceSamplingLoss",
+    {
+        "type": "Literal['importance_sampling']",
+        "scale": "NotRequired[float]",
+    },
+)
 
 InterruptionReason: TypeAlias = "Literal['lease_lost', 'compute_reclaimed', 'worker_error', 'oom']"
 
@@ -959,6 +971,16 @@ PostTrainerEvalOutputsResponse = TypedDict(
         "accepted": "int",
         "generated": "int",
         "should_stop": "bool",
+    },
+)
+
+PpoLoss = TypedDict(
+    "PpoLoss",
+    {
+        "type": "Literal['ppo']",
+        "scale": "NotRequired[float]",
+        "clip_low": "NotRequired[float]",
+        "clip_high": "NotRequired[float]",
     },
 )
 
@@ -1284,6 +1306,17 @@ RunPhase: TypeAlias = "Literal['queued', 'waiting_for_compute', 'starting', 'loa
 
 RunStatus: TypeAlias = "Literal['queued', 'running', 'completed', 'failed', 'cancelled', 'stopped_budget', 'stopped_balance']"
 
+SampleContinuation = TypedDict(
+    "SampleContinuation",
+    {
+        "tokens": "Tensor",
+        "messages": "list[ChatMessage]",
+        "tools": "NotRequired[list[dict[str, Any]]]",
+        "thinking": "NotRequired[Literal['auto', 'on', 'off']]",
+        "preserve_thinking": "NotRequired[bool]",
+    },
+)
+
 SamplePrompt: TypeAlias = "dict[str, Any]"
 
 SampleRequest = TypedDict(
@@ -1305,6 +1338,16 @@ SampleResult = TypedDict(
     {
         "type": "Literal['sample']",
         "results": "list[dict[str, Any]]",
+    },
+)
+
+SampledAssistantMessage = TypedDict(
+    "SampledAssistantMessage",
+    {
+        "role": "Literal['assistant']",
+        "content": "str",
+        "reasoning_content": "NotRequired[str]",
+        "tool_calls": "NotRequired[list[dict[str, Any]]]",
     },
 )
 
@@ -1353,6 +1396,51 @@ SetSecretRequest = TypedDict(
         "allowed_hosts": "NotRequired[list[str]]",
     },
 )
+
+Snapshot = TypedDict(
+    "Snapshot",
+    {
+        "trainer_id": "str",
+        "seq": "int",
+        "step": "int | None",
+        "status": "SnapshotStatus",
+        "created_at": "str",
+        "last_sample_at": "str | None",
+        "released_at": "str | None",
+    },
+)
+
+SnapshotRequest = TypedDict(
+    "SnapshotRequest",
+    {
+        "seq": "int",
+    },
+)
+
+SnapshotResult = TypedDict(
+    "SnapshotResult",
+    {
+        "type": "Literal['snapshot']",
+        "snapshot": "dict[str, Any]",
+    },
+)
+
+SnapshotSampleRequest = TypedDict(
+    "SnapshotSampleRequest",
+    {
+        "prompts": "list[SamplePrompt]",
+        "num_samples": "NotRequired[int]",
+        "max_tokens": "int",
+        "temperature": "NotRequired[float]",
+        "top_p": "NotRequired[float]",
+        "stop": "NotRequired[list[str | int]]",
+        "seed": "NotRequired[int]",
+        "request_key": "str",
+        "deadline_s": "NotRequired[int]",
+    },
+)
+
+SnapshotStatus: TypeAlias = "Literal['pending', 'live', 'released']"
 
 Source = TypedDict(
     "Source",
@@ -1476,6 +1564,11 @@ Trainer = TypedDict(
         "step": "int",
         "next_seq": "int",
         "pending_ops": "int",
+        "closing": "bool",
+        "max_snapshots": "int",
+        "snapshot_ttl_s": "int",
+        "sample_queue": "dict[str, Any]",
+        "utilization": "dict[str, Any]",
         "usage": "TrainerUsage",
         "max_cost_usd": "float",
         "reserved_cost_usd": "float",
@@ -1620,7 +1713,7 @@ TrainerJob = TypedDict(
     },
 )
 
-TrainerLoss: TypeAlias = "CrossEntropyLoss | LinearLoss"
+TrainerLoss: TypeAlias = "CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss"
 
 TrainerLossMetrics = TypedDict(
     "TrainerLossMetrics",
@@ -1628,6 +1721,13 @@ TrainerLossMetrics = TypedDict(
         "tokens": "int",
         "trained_tokens": "int",
         "token_accuracy": "float",
+        "truncated": "NotRequired[int]",
+        "kl_sample_train": "NotRequired[float]",
+        "kl_sample_train_v2": "NotRequired[float]",
+        "sample_train_max_diff": "NotRequired[float]",
+        "ratio_mean": "NotRequired[float]",
+        "ratio_max": "NotRequired[float]",
+        "clip_fraction": "NotRequired[float]",
     },
 )
 
@@ -1646,6 +1746,8 @@ TrainerNextOpResponse = TypedDict(
     {
         "op": "TrainerWorkerOp | None",
         "close": "bool",
+        "samples": "int",
+        "snapshots": "list[int]",
     },
 )
 
@@ -1654,13 +1756,17 @@ TrainerOp = TypedDict(
     {
         "id": "str",
         "trainer_id": "str",
-        "seq": "int",
+        "seq": "int | None",
+        "lane": "TrainerOpLane",
+        "snapshot_seq": "int | None",
+        "request_key": "str | None",
         "type": "TrainerOpType",
         "status": "TrainerOpStatus",
         "result": "NotRequired[TrainerOpResult]",
         "result_url": "str | None",
         "error": "TrainerOpError | None",
         "usage": "TrainerUsage",
+        "compute_ms": "int | None",
         "created_at": "str",
         "started_at": "str | None",
         "finished_at": "str | None",
@@ -1675,7 +1781,9 @@ TrainerOpError = TypedDict(
     },
 )
 
-TrainerOpResult: TypeAlias = "ForwardBackwardResult | ForwardResult | OptimStepResult | SampleResult | SaveStateResult | ExportResult | RenderResult"
+TrainerOpLane: TypeAlias = "Literal['train', 'sample']"
+
+TrainerOpResult: TypeAlias = "ForwardBackwardResult | ForwardResult | OptimStepResult | SampleResult | SaveStateResult | ExportResult | RenderResult | SnapshotResult"
 
 TrainerOpResultRequest = TypedDict(
     "TrainerOpResultRequest",
@@ -1691,6 +1799,7 @@ TrainerOpResultRequest = TypedDict(
         "upload_id": "NotRequired[str]",
         "manifest": "NotRequired[dict[str, Any]]",
         "fatal": "NotRequired[bool]",
+        "compute_ms": "NotRequired[int]",
     },
 )
 
@@ -1703,7 +1812,7 @@ TrainerOpResultResponse = TypedDict(
 
 TrainerOpStatus: TypeAlias = "Literal['queued', 'running', 'done', 'failed']"
 
-TrainerOpType: TypeAlias = "Literal['forward_backward', 'forward', 'optim_step', 'sample', 'save_state', 'export', 'render']"
+TrainerOpType: TypeAlias = "Literal['forward_backward', 'forward', 'optim_step', 'sample', 'save_state', 'export', 'render', 'snapshot']"
 
 TrainerParkRequest = TypedDict(
     "TrainerParkRequest",
@@ -1749,7 +1858,39 @@ TrainerSample = TypedDict(
         "tokens": "Tensor",
         "logprobs": "Tensor",
         "text": "str",
-        "finish_reason": "Literal['stop', 'length']",
+        "finish_reason": "Literal['stop', 'length', 'context_full']",
+        "message": "SampledAssistantMessage",
+        "parsed": "bool",
+    },
+)
+
+TrainerSampleClaimRequest = TypedDict(
+    "TrainerSampleClaimRequest",
+    {
+        "worker_id": "str",
+        "attempt": "int",
+        "max_tokens": "int",
+        "gather_ms": "NotRequired[int]",
+    },
+)
+
+TrainerSampleClaimResponse = TypedDict(
+    "TrainerSampleClaimResponse",
+    {
+        "ops": "list[TrainerWorkerSampleOp]",
+    },
+)
+
+TrainerSampleResultRequest = TypedDict(
+    "TrainerSampleResultRequest",
+    {
+        "worker_id": "str",
+        "attempt": "int",
+        "status": "Literal['done', 'failed', 'requeue']",
+        "result": "NotRequired[dict[str, Any]]",
+        "error": "NotRequired[TrainerOpError]",
+        "tokens": "NotRequired[int]",
+        "compute_ms": "NotRequired[int]",
     },
 )
 
@@ -1780,6 +1921,16 @@ TrainerWorkerOp = TypedDict(
         "id": "str",
         "seq": "int",
         "type": "TrainerOpType",
+        "request": "dict[str, Any] | None",
+        "request_url": "str | None",
+    },
+)
+
+TrainerWorkerSampleOp = TypedDict(
+    "TrainerWorkerSampleOp",
+    {
+        "id": "str",
+        "snapshot_seq": "int",
         "request": "dict[str, Any] | None",
         "request_url": "str | None",
     },
@@ -1908,6 +2059,14 @@ UsageSummary = TypedDict(
     },
 )
 
+WaitTrainerOpsRequest = TypedDict(
+    "WaitTrainerOpsRequest",
+    {
+        "ids": "list[str]",
+        "wait_s": "NotRequired[float]",
+    },
+)
+
 WarningEvent = TypedDict(
     "WarningEvent",
     {
@@ -2033,6 +2192,13 @@ ListTrainerOpsResponse = TypedDict(
     },
 )
 
+ListTrainerSnapshotsResponse = TypedDict(
+    "ListTrainerSnapshotsResponse",
+    {
+        "data": "list[Snapshot]",
+    },
+)
+
 ListTrainersResponse = TypedDict(
     "ListTrainersResponse",
     {
@@ -2046,6 +2212,13 @@ ListUsageResponse = TypedDict(
     {
         "data": "list[UsageRecord]",
         "next_cursor": "str | None",
+    },
+)
+
+WaitTrainerOpsResponse = TypedDict(
+    "WaitTrainerOpsResponse",
+    {
+        "data": "list[TrainerOp]",
     },
 )
 
@@ -2073,7 +2246,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateDatasetRequest": frozenset({"metadata", "name"}),
     "CreateImportRequest": frozenset({"connector", "source"}),
     "CreateSourceRequest": frozenset({"max_records_per_day", "max_records_per_sync", "provider", "sample_rate", "schedule", "version_interval"}),
-    "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "model", "name"}),
+    "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "model", "name", "snapshot_ttl_s"}),
     "CreateUploadRequest": frozenset({"filename", "purpose", "sha256", "size_bytes"}),
     "CreatedApiKey": frozenset({"key", "secret"}),
     "CrossEntropyLoss": frozenset({"scale", "type"}),
@@ -2089,13 +2262,14 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "EvalRun": frozenset({"baseline", "completed_at", "created_at", "error", "id", "judge_models", "local_scorers", "max_tokens", "mode", "models", "name", "pass_threshold", "progress", "rubric", "samples", "scored_dataset_version", "status", "summary", "task_source", "temperature", "total_cost_usd", "updated_at", "waiting_reason", "workspace_id"}),
     "EvalTaskOutcome": frozenset({"judge_model", "model", "passed", "record", "sample_scores", "score", "task_id"}),
     "ExportResult": frozenset({"artifact", "type"}),
-    "ForwardBackwardRequest": frozenset({"data", "loss", "seq"}),
+    "ForwardBackwardRequest": frozenset({"data", "loss", "seq", "temperature"}),
     "ForwardBackwardResult": frozenset({"loss", "loss_sum", "metrics", "type", "weight_sum"}),
-    "ForwardRequest": frozenset({"data", "seq", "weights"}),
+    "ForwardRequest": frozenset({"data", "seq", "temperature", "weights"}),
     "ForwardResult": frozenset({"logprobs", "loss", "loss_sum", "metrics", "type", "weight_sum"}),
     "GpuInfo": frozenset({"memory_gb", "name"}),
     "HfColumnMapping": frozenset({"answer", "chosen", "completion", "messages", "positive", "prompt", "query", "rejected"}),
     "ImportJob": frozenset({"attempt", "connector", "created_at", "dataset", "dataset_version", "detected_scores", "drop_reasons", "dropped_count", "error", "id", "imported_count", "source", "status", "updated_at", "workspace_id"}),
+    "ImportanceSamplingLoss": frozenset({"scale", "type"}),
     "LinearLoss": frozenset({"scale", "type"}),
     "LogEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
     "MetricEvent": frozenset({"attempt", "metric", "run_id", "seq", "step", "timestamp", "type"}),
@@ -2117,6 +2291,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PostEvalScoresResponse": frozenset({"accepted", "pending_local_scores", "status"}),
     "PostTrainerEvalOutputsRequest": frozenset({"attempt", "calls", "outputs", "worker_id"}),
     "PostTrainerEvalOutputsResponse": frozenset({"accepted", "generated", "should_stop"}),
+    "PpoLoss": frozenset({"clip_high", "clip_low", "scale", "type"}),
     "Problem": frozenset({"code", "detail", "request_id", "status", "title", "type"}),
     "PromoteCheckpointRequest": frozenset({"name"}),
     "PushDatasetRequest": frozenset({"metadata", "records"}),
@@ -2139,13 +2314,19 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RunCounts": frozenset({"by_status", "total"}),
     "RunEventsPage": frozenset({"data", "next_cursor", "run_id", "status", "tail_cursor"}),
     "RunInterruption": frozenset({"at", "attempt", "message", "reason", "resume_step", "step"}),
+    "SampleContinuation": frozenset({"messages", "preserve_thinking", "thinking", "tokens", "tools"}),
     "SampleRequest": frozenset({"max_tokens", "num_samples", "prompts", "seed", "seq", "stop", "temperature", "top_p"}),
     "SampleResult": frozenset({"results", "type"}),
+    "SampledAssistantMessage": frozenset({"content", "reasoning_content", "role", "tool_calls"}),
     "SaveStateRequest": frozenset({"name", "seq"}),
     "SaveStateResult": frozenset({"checkpoint", "type"}),
     "ScoreDatasetRequest": frozenset({"limit", "name", "rubric", "version"}),
     "Secret": frozenset({"allowed_hosts", "created_at", "name", "updated_at", "workspace_id"}),
     "SetSecretRequest": frozenset({"allowed_hosts", "name", "value"}),
+    "Snapshot": frozenset({"created_at", "last_sample_at", "released_at", "seq", "status", "step", "trainer_id"}),
+    "SnapshotRequest": frozenset({"seq"}),
+    "SnapshotResult": frozenset({"snapshot", "type"}),
+    "SnapshotSampleRequest": frozenset({"deadline_s", "max_tokens", "num_samples", "prompts", "request_key", "seed", "stop", "temperature", "top_p"}),
     "Source": frozenset({"consecutive_failures", "created_at", "dataset", "id", "last_error", "last_error_at", "last_sync", "last_synced_at", "max_records_per_day", "max_records_per_sync", "next_sync_at", "paused_reason", "pending_full", "pending_records", "provider", "records_today", "sample_rate", "schedule", "status", "updated_at", "version_interval", "workspace_id"}),
     "SourcePageRequest": frozenset({"attempt", "cursor", "worker_id"}),
     "SourcePageResponse": frozenset({"cursor", "has_more", "records"}),
@@ -2155,7 +2336,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "SyncSourceRequest": frozenset({"full"}),
     "Tensor": frozenset({"b64", "dtype"}),
     "TrainableModel": frozenset({"adapters", "calibrated_lrs", "default_for", "family", "hf_repo", "id", "max_context_tokens", "min_gpu_memory_gb", "price_per_million_tokens_usd", "recipes", "template_revision"}),
-    "Trainer": frozenset({"adapter", "closed_at", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "max_cost_usd", "max_seq_len", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "usage"}),
+    "Trainer": frozenset({"adapter", "closed_at", "closing", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "max_cost_usd", "max_seq_len", "max_snapshots", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "usage", "utilization"}),
     "TrainerAdapter": frozenset({"alpha", "kind", "rank"}),
     "TrainerCheckpointRequest": frozenset({"attempt", "name", "reason", "seq", "step", "upload_id", "worker_id"}),
     "TrainerCheckpointResponse": frozenset({"checkpoint_id", "step"}),
@@ -2166,21 +2347,25 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrainerHeartbeatRequest": frozenset({"attempt", "lease_seconds", "stats", "worker_id"}),
     "TrainerHeartbeatResponse": frozenset({"lease_expires_at", "should_stop", "status", "stop_reason"}),
     "TrainerJob": frozenset({"artifact_import", "attempt", "base", "dataset", "eval", "id", "import", "kind", "lease_expires_at", "lease_seconds", "loggers", "max_cost_usd", "price_per_million_tokens", "resume", "run", "traceparent", "trainer"}),
-    "TrainerLossMetrics": frozenset({"token_accuracy", "tokens", "trained_tokens"}),
+    "TrainerLossMetrics": frozenset({"clip_fraction", "kl_sample_train", "kl_sample_train_v2", "ratio_max", "ratio_mean", "sample_train_max_diff", "token_accuracy", "tokens", "trained_tokens", "truncated"}),
     "TrainerNextOpRequest": frozenset({"after_seq", "attempt", "wait_s", "worker_id"}),
-    "TrainerNextOpResponse": frozenset({"close", "op"}),
-    "TrainerOp": frozenset({"created_at", "error", "finished_at", "id", "result", "result_url", "seq", "started_at", "status", "trainer_id", "type", "usage"}),
+    "TrainerNextOpResponse": frozenset({"close", "op", "samples", "snapshots"}),
+    "TrainerOp": frozenset({"compute_ms", "created_at", "error", "finished_at", "id", "lane", "request_key", "result", "result_url", "seq", "snapshot_seq", "started_at", "status", "trainer_id", "type", "usage"}),
     "TrainerOpError": frozenset({"code", "message"}),
-    "TrainerOpResultRequest": frozenset({"attempt", "checkpoint_id", "error", "fatal", "manifest", "result", "status", "step", "tokens", "upload_id", "worker_id"}),
+    "TrainerOpResultRequest": frozenset({"attempt", "checkpoint_id", "compute_ms", "error", "fatal", "manifest", "result", "status", "step", "tokens", "upload_id", "worker_id"}),
     "TrainerOpResultResponse": frozenset({"accepted"}),
     "TrainerParkRequest": frozenset({"attempt", "checkpoint_id", "draining", "worker_id"}),
     "TrainerParkResponse": frozenset({"parked"}),
     "TrainerReadyRequest": frozenset({"attempt", "max_seq_len", "stop_token_ids", "template_revision", "tokenizer_repo", "tokenizer_revision", "worker_id"}),
     "TrainerRenderRequest": frozenset({"data", "seq"}),
-    "TrainerSample": frozenset({"finish_reason", "logprobs", "text", "tokens"}),
+    "TrainerSample": frozenset({"finish_reason", "logprobs", "message", "parsed", "text", "tokens"}),
+    "TrainerSampleClaimRequest": frozenset({"attempt", "gather_ms", "max_tokens", "worker_id"}),
+    "TrainerSampleClaimResponse": frozenset({"ops"}),
+    "TrainerSampleResultRequest": frozenset({"attempt", "compute_ms", "error", "result", "status", "tokens", "worker_id"}),
     "TrainerUploadRequest": frozenset({"attempt", "kind", "sha256", "size_bytes", "worker_id"}),
     "TrainerUsage": frozenset({"cost_usd", "tokens"}),
     "TrainerWorkerOp": frozenset({"id", "request", "request_url", "seq", "type"}),
+    "TrainerWorkerSampleOp": frozenset({"id", "request", "request_url", "snapshot_seq"}),
     "TrainerWorkerStats": frozenset({"gpu_memory_used_bytes", "gpu_utilization", "phase", "tokens_per_second"}),
     "TrajectoryInput": frozenset({"features", "media", "messages", "payload", "tools"}),
     "TrajectoryOutput": frozenset({"payload", "turns"}),
@@ -2191,6 +2376,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "UsageRecord": frozenset({"attempt", "billed_by", "cost_usd", "created_at", "id", "idempotency_key", "kind", "price_version", "ref_id", "ref_name", "run_id", "tokens", "tokens_from", "tokens_through"}),
     "UsageRefTotal": frozenset({"cost_usd", "id", "kind", "name", "tokens"}),
     "UsageSummary": frozenset({"by_kind", "cost_usd", "from", "group_by", "groups", "records", "to", "tokens", "top_evals", "top_runs"}),
+    "WaitTrainerOpsRequest": frozenset({"ids", "wait_s"}),
     "WarningEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
 }
 """Property names of every object schema (for client-side typo checks)."""
@@ -2208,8 +2394,10 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "RecipeKind": ("sft", "dpo", "router", "decision", "cartridge", "embedding", "distill", "reward", "grpo",),
     "RunPhase": ("queued", "waiting_for_compute", "starting", "loading_model", "training", "evaluating", "checkpointing", "uploading", "completing", "stopping",),
     "RunStatus": ("queued", "running", "completed", "failed", "cancelled", "stopped_budget", "stopped_balance",),
+    "SnapshotStatus": ("pending", "live", "released",),
+    "TrainerOpLane": ("train", "sample",),
     "TrainerOpStatus": ("queued", "running", "done", "failed",),
-    "TrainerOpType": ("forward_backward", "forward", "optim_step", "sample", "save_state", "export", "render",),
+    "TrainerOpType": ("forward_backward", "forward", "optim_step", "sample", "save_state", "export", "render", "snapshot",),
     "TrainerStatus": ("queued", "loading", "ready", "parked", "closed", "failed",),
     "UsageGroupBy": ("day", "week", "month", "model", "recipe", "kind",),
     "UsageKind": ("training", "trainer", "eval", "scoring", "labeling", "teacher",),
@@ -2264,6 +2452,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "list_secrets": ("GET", "/v1/secrets"),
     "list_sources": ("GET", "/v1/sources"),
     "list_trainer_ops": ("GET", "/v1/trainers/{id}/ops"),
+    "list_trainer_snapshots": ("GET", "/v1/trainers/{id}/snapshots"),
     "list_trainers": ("GET", "/v1/trainers"),
     "list_usage": ("GET", "/v1/usage"),
     "plan_eval": ("POST", "/v1/evals/plan"),
@@ -2271,9 +2460,11 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "post_eval_scores": ("POST", "/v1/evals/{id}/scores"),
     "promote_checkpoint": ("POST", "/v1/checkpoints/{id}/promote"),
     "push_dataset_records": ("POST", "/v1/datasets/{name}/records"),
+    "release_trainer_snapshot": ("DELETE", "/v1/trainers/{id}/snapshots/{seq}"),
     "render_dataset": ("POST", "/v1/datasets/{name}/render"),
     "resume_run": ("POST", "/v1/runs/{id}/resume"),
     "revoke_api_key": ("DELETE", "/v1/keys/{id}"),
+    "sample_trainer_snapshot": ("POST", "/v1/trainers/{id}/snapshots/{seq}/sample"),
     "score_dataset": ("POST", "/v1/datasets/{name}/score"),
     "set_secret": ("POST", "/v1/secrets"),
     "sync_source": ("POST", "/v1/sources/{id}/sync"),
@@ -2284,7 +2475,9 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "trainer_render": ("POST", "/v1/trainers/{id}/render"),
     "trainer_sample": ("POST", "/v1/trainers/{id}/sample"),
     "trainer_save_state": ("POST", "/v1/trainers/{id}/save_state"),
+    "trainer_snapshot": ("POST", "/v1/trainers/{id}/snapshot"),
     "update_source": ("PATCH", "/v1/sources/{id}"),
+    "wait_trainer_ops": ("POST", "/v1/trainers/{id}/ops/wait"),
 }
 """Public operationId (snake_case) -> (HTTP method, path template)."""
 
@@ -2509,6 +2702,10 @@ class GeneratedApiClient:
         """List a trainer's ops (newest first), or with after_seq the finished ones after it, in order, waiting for the first."""
         return cast("ListTrainerOpsResponse", self._t.request("GET", f"/v1/trainers/{quote_path_param(id, 'id')}/ops", query={"limit": limit, "cursor": cursor, "after_seq": after_seq, "wait": wait}, timeout=timeout))
 
+    def list_trainer_snapshots(self, id: str, *, timeout: float | None = None) -> ListTrainerSnapshotsResponse:
+        """List a trainer's pending and live snapshots."""
+        return cast("ListTrainerSnapshotsResponse", self._t.request("GET", f"/v1/trainers/{quote_path_param(id, 'id')}/snapshots", timeout=timeout))
+
     def list_trainers(self, *, limit: int | None = None, cursor: str | None = None, q: str | None = None, timeout: float | None = None) -> ListTrainersResponse:
         """List trainers (newest first)."""
         return cast("ListTrainersResponse", self._t.request("GET", "/v1/trainers", query={"limit": limit, "cursor": cursor, "q": q}, timeout=timeout))
@@ -2537,6 +2734,10 @@ class GeneratedApiClient:
         """Append records as a new dataset version (creates the dataset if needed)."""
         return cast("Dataset", self._t.request("POST", f"/v1/datasets/{quote_path_param(name, 'name')}/records", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
+    def release_trainer_snapshot(self, id: str, seq: str, *, timeout: float | None = None) -> Snapshot:
+        """Release a snapshot (idempotent): its queued samples fail snapshot_released."""
+        return cast("Snapshot", self._t.request("DELETE", f"/v1/trainers/{quote_path_param(id, 'id')}/snapshots/{quote_path_param(seq, 'seq')}", timeout=timeout))
+
     def render_dataset(self, name: str, body: RenderDatasetRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> RenderDatasetResponse:
         """Preview chat-template rendering and loss masks (estimated token counts)."""
         return cast("RenderDatasetResponse", self._t.request("POST", f"/v1/datasets/{quote_path_param(name, 'name')}/render", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
@@ -2548,6 +2749,10 @@ class GeneratedApiClient:
     def revoke_api_key(self, id: str, *, timeout: float | None = None) -> ApiKey:
         """Revoke a workspace API key."""
         return cast("ApiKey", self._t.request("DELETE", f"/v1/keys/{quote_path_param(id, 'id')}", timeout=timeout))
+
+    def sample_trainer_snapshot(self, id: str, seq: str, body: SnapshotSampleRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
+        """Sample from a snapshot on the sample lane (no seq; runs between train ops)."""
+        return cast("TrainerOp", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/snapshots/{quote_path_param(seq, 'seq')}/sample", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def score_dataset(self, name: str, body: ScoreDatasetRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> EvalRun:
         """Score a dataset's records with a rubric (async; the scores become the next version)."""
@@ -2589,6 +2794,14 @@ class GeneratedApiClient:
         """Save the weights, optimizer, pending gradients and step as a checkpoint."""
         return cast("TrainerOp", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/save_state", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
+    def trainer_snapshot(self, id: str, body: SnapshotRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
+        """Freeze the adapter as a snapshot to sample from while training goes on."""
+        return cast("TrainerOp", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/snapshot", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
     def update_source(self, id: str, body: UpdateSourceRequest | Mapping[str, Any], *, timeout: float | None = None) -> Source:
         """Change a source's filters, sampling, record caps or schedule (from its next sync)."""
         return cast("Source", self._t.request("PATCH", f"/v1/sources/{quote_path_param(id, 'id')}", json_body=body, timeout=timeout))
+
+    def wait_trainer_ops(self, id: str, body: WaitTrainerOpsRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> WaitTrainerOpsResponse:
+        """Long-poll many ops (either lane): the finished ones among ids, as soon as there is one."""
+        return cast("WaitTrainerOpsResponse", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/ops/wait", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))

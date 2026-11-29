@@ -39,6 +39,7 @@ export const TRAINER_OP_TYPES = [
   "save_state",
   "export",
   "render",
+  "snapshot",
 ] as const;
 export const TrainerOpTypeSchema = z
   .enum(TRAINER_OP_TYPES)
@@ -63,6 +64,8 @@ export const TrainerAdapterSchema = z
 export type TrainerAdapter = z.infer<typeof TrainerAdapterSchema>;
 
 const MAX_IDLE_TIMEOUT_S = 900;
+/** Live or pending snapshots a trainer may hold (create's `max_snapshots`). */
+export const MAX_SNAPSHOTS = 8;
 
 export const CreateTrainerRequestSchema = z
   .strictObject({
@@ -96,6 +99,20 @@ export const CreateTrainerRequestSchema = z
     autosave_every: z.number().int().min(1).max(1_000_000).optional().openapi({
       description:
         "Save the state every N optimizer steps (between ops), so a lost worker costs at most N steps.",
+    }),
+    max_snapshots: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_SNAPSHOTS)
+      .default(4)
+      .openapi({
+        description:
+          "Snapshots (frozen copies of the adapter to sample from) it may hold at once, pending or live; one more is `409 too_many_snapshots`. Each is an adapter-sized copy in GPU memory (about 350 MB at 8B rank 32).",
+      }),
+    snapshot_ttl_s: z.number().int().min(30).max(86_400).default(600).openapi({
+      description:
+        "A snapshot with no sample queued or running for this long is released (a crashed client's snapshots don't hold the slots).",
     }),
   })
   .superRefine((body, ctx) => {
@@ -143,8 +160,34 @@ export const TrainerSchema = z
       description: "The `seq` the next op must carry.",
     }),
     pending_ops: z.number().int().min(0).openapi({
-      description: "Ops submitted and not finished yet.",
+      description:
+        "Train-lane ops (the seq-ordered ones) submitted and not finished yet.",
     }),
+    closing: z.boolean().openapi({
+      description:
+        "`close` was called: the ops already submitted run (or failed, with abort), then it closes. It takes no new op.",
+    }),
+    max_snapshots: z.number().int().min(1),
+    snapshot_ttl_s: z.number().int().min(1),
+    sample_queue: z
+      .object({
+        queued: z.number().int().min(0),
+        running: z.number().int().min(0),
+      })
+      .openapi({
+        description:
+          "Sample-lane ops (snapshot samples) waiting and running. At most 1024 together (`429 sample_queue_full`).",
+      }),
+    utilization: z
+      .object({
+        train_s: z.number().min(0),
+        sample_s: z.number().min(0),
+        ready_s: z.number().min(0),
+      })
+      .openapi({
+        description:
+          "Cumulative worker compute time per lane (`train_s`: train-lane ops, `sample_s`: sample-lane batches) and wall time spent loaded (`ready_s`). The GPU's busy fraction over an interval is the change in `train_s + sample_s` over the change in `ready_s`.",
+      }),
     usage: TrainerUsageSchema,
     max_cost_usd: z.number().positive(),
     reserved_cost_usd: z.number().min(0).openapi({
@@ -228,16 +271,25 @@ const checkDtype = (
   }
 };
 
+/** The per-token float32 fields of a token datum (each of length T). */
+export const PER_TOKEN_FIELDS = [
+  "weights",
+  "coefficients",
+  "sampling_logprobs",
+  "advantages",
+] as const;
+
 export const TokensDatumSchema = z
   .strictObject({
     tokens: TensorSchema,
     weights: TensorSchema.optional(),
     coefficients: TensorSchema.optional(),
+    sampling_logprobs: TensorSchema.optional(),
+    advantages: TensorSchema.optional(),
   })
   .superRefine((d, ctx) => {
     checkDtype(ctx, d.tokens, "int32", "tokens");
-    checkDtype(ctx, d.weights, "float32", "weights");
-    checkDtype(ctx, d.coefficients, "float32", "coefficients");
+    for (const key of PER_TOKEN_FIELDS) checkDtype(ctx, d[key], "float32", key);
     const length = tensorLength(d.tokens);
     if (!Number.isInteger(length) || length < 1) {
       ctx.addIssue({
@@ -246,7 +298,7 @@ export const TokensDatumSchema = z
         path: ["tokens"],
       });
     }
-    for (const key of ["weights", "coefficients"] as const) {
+    for (const key of PER_TOKEN_FIELDS) {
       const v = d[key];
       if (v !== undefined && tensorLength(v) !== length) {
         ctx.addIssue({
@@ -259,7 +311,7 @@ export const TokensDatumSchema = z
   })
   .openapi({
     description:
-      "Token ids (`tokens`, int32, length T) and per-token float32 fields of the same length, index i meaning token i: `weights` (how much predicting `tokens[i]` from `tokens[:i]` counts in cross_entropy) and `coefficients` (the linear loss's d(loss)/d(logprob), what a client-side custom loss sends). Index 0 of each must be 0: nothing predicts the first token.",
+      "Token ids (`tokens`, int32, length T) and per-token float32 fields of the same length, index i meaning token i: `weights` (how much predicting `tokens[i]` from `tokens[:i]` counts: cross_entropy's weights, the RL losses' mask and weighting), `coefficients` (the linear loss's d(loss)/d(logprob), what a client-side custom loss sends), `sampling_logprobs` (the log-prob each token had when it was sampled: a sample's `logprobs`, 0 on prompt and environment tokens) and `advantages` (the RL losses' per-token advantage). Index 0 of each must be 0: nothing predicts the first token.",
   });
 
 const ToolsSchema = z.array(z.record(z.string(), z.unknown()));
@@ -311,6 +363,30 @@ export const LossSchema = z
         description:
           "`scale * sum(coefficients * logprobs)` over token datums' `coefficients`: exact for any loss of the tokens' log-probs (not of entropy or other vocabulary-wide outputs).",
       }),
+    z
+      .strictObject({
+        type: z.literal("importance_sampling"),
+        scale: ScaleSchema.openapi({
+          description: "Default `1 / sum(weights)` of this call.",
+        }),
+      })
+      .openapi("ImportanceSamplingLoss", {
+        description:
+          "`scale * sum(w * -(r * A))` with `r = exp(logprob - sampling_logprob)`: the off-policy policy gradient. Reads token datums' `weights`, `sampling_logprobs` and `advantages`; send `temperature` equal to the sampling temperature.",
+      }),
+    z
+      .strictObject({
+        type: z.literal("ppo"),
+        scale: ScaleSchema.openapi({
+          description: "Default `1 / sum(weights)` of this call.",
+        }),
+        clip_low: z.number().min(0).max(1).default(0.2),
+        clip_high: z.number().min(0).max(1).default(0.2),
+      })
+      .openapi("PpoLoss", {
+        description:
+          "`scale * sum(w * -min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A))` with `r = exp(logprob - sampling_logprob)`: PPO's clipped surrogate. Reads `weights`, `sampling_logprobs` and `advantages`.",
+      }),
   ])
   .openapi("TrainerLoss", {
     description:
@@ -330,18 +406,40 @@ const SeqShape = {
 
 const DataSchema = z.array(DatumSchema).max(4096);
 
+const TemperatureSchema = z.number().gt(0).max(2).default(1).openapi({
+  description:
+    "Divides the (soft-capped) logits before the log-softmax: the log-probs are those of the distribution sampled at this temperature. The RL losses need the sampling temperature here.",
+});
+
 export const ForwardBackwardRequestSchema = z
-  .strictObject({ ...SeqShape, data: DataSchema, loss: LossSchema })
+  .strictObject({
+    ...SeqShape,
+    data: DataSchema,
+    loss: LossSchema,
+    temperature: TemperatureSchema,
+  })
   .openapi("ForwardBackwardRequest");
+
+/** `forward`'s weights: current, base, initial, or `snapshot:<seq>` (a snapshot's frozen weights). */
+export const FORWARD_WEIGHTS_RE =
+  /^(current|base|initial|snapshot:[1-9][0-9]{0,9})$/;
 
 export const ForwardRequestSchema = z
   .strictObject({
     ...SeqShape,
     data: DataSchema,
-    weights: z.enum(["current", "base", "initial"]).default("current").openapi({
-      description:
-        "current: the trained adapter; base: the base model (the LoRA disabled in place); initial: the adapter the trainer started from (a from_artifact's; a fresh LoRA's is the base). Reference log-probs without a second model.",
-    }),
+    weights: z
+      .string()
+      .regex(
+        FORWARD_WEIGHTS_RE,
+        "Use current, base, initial or snapshot:<seq>.",
+      )
+      .default("current")
+      .openapi({
+        description:
+          "current: the trained adapter; base: the base model (the LoRA disabled in place); initial: the adapter the trainer started from (a from_artifact's; a fresh LoRA's is the base); `snapshot:<seq>`: a live snapshot's frozen weights (exact PPO ratios against the weights that sampled). Reference log-probs without a second model.",
+      }),
+    temperature: TemperatureSchema,
   })
   .openapi("ForwardRequest");
 
@@ -362,6 +460,33 @@ export const OptimStepRequestSchema = z
       "One AdamW step from the gradients accumulated since the last; every field applies to this step (the defaults are the recipes'). With no gradients pending it is skipped.",
   });
 
+const ENV_ROLES = new Set(["tool", "user"]);
+
+export const ContinuationSchema = z
+  .strictObject({
+    tokens: TensorSchema.refine(
+      (t) => t.dtype === "int32" && tensorLength(t) >= 1,
+      "tokens must be a non-empty int32 tensor.",
+    ),
+    messages: z
+      .array(ChatMessageSchema)
+      .min(2)
+      .refine(
+        (m) => ENV_ROLES.has(String(m.at(-1)?.role)),
+        "The messages must end with the environment's new messages (tool or user).",
+      ),
+    tools: ToolsSchema.optional(),
+    thinking: z.enum(["auto", "on", "off"]).default("auto"),
+    preserve_thinking: z.boolean().default(false).openapi({
+      description:
+        "Keep earlier turns' reasoning in the render, so a new user turn doesn't rewrite history (no reset) on templates that drop it.",
+    }),
+  })
+  .openapi("SampleContinuation", {
+    description:
+      "The next turn of a multi-turn rollout: `tokens` is the trajectory so far (prompt and sampled tokens, ending with the last sampled turn's end-of-turn token), `messages` the whole conversation ending with the environment's new messages. The worker renders the conversation with the pinned template; when it starts with `decode(tokens)` the prompt is `tokens` plus the rendered rest (sampled tokens are never re-tokenized), else the template rewrote history and the prompt is a fresh render (`reset: true`). `max_tokens` is clamped to what fits `max_seq_len`; no room at all is `finish_reason: context_full` with no tokens.",
+  });
+
 export const SamplePromptSchema = z
   .union([
     z
@@ -372,31 +497,91 @@ export const SamplePromptSchema = z
       tools: ToolsSchema.optional(),
       thinking: z.enum(["auto", "on", "off"]).default("auto"),
     }),
+    z.strictObject({ continue: ContinuationSchema }),
   ])
   .openapi("SamplePrompt", {
     description:
-      "Prompt tokens, or a chat rendered with the generation header (the result's `prompt_tokens` are what to train on).",
+      "Prompt tokens, a chat rendered with the generation header, or the `continue` of a multi-turn rollout (the result's `prompt_tokens` are what to train on).",
   });
 
+const SampleShape = {
+  prompts: z.array(SamplePromptSchema).min(1).max(1024),
+  num_samples: z.number().int().min(1).max(64).default(1),
+  max_tokens: z.number().int().min(1).max(8192),
+  temperature: z.number().min(0).max(2).default(1),
+  top_p: z.number().gt(0).max(1).default(1),
+  stop: z
+    .array(z.union([z.string().min(1).max(64), z.number().int().min(0)]))
+    .max(16)
+    .optional()
+    .openapi({
+      description:
+        "Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`.",
+    }),
+  seed: z.number().int().min(0).max(MAX_TRAINER_SEQ).optional().openapi({
+    description:
+      "Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).",
+  }),
+};
+
 export const SampleRequestSchema = z
-  .strictObject({
-    ...SeqShape,
-    prompts: z.array(SamplePromptSchema).min(1).max(1024),
-    num_samples: z.number().int().min(1).max(64).default(1),
-    max_tokens: z.number().int().min(1).max(8192),
-    temperature: z.number().min(0).max(2).default(1),
-    top_p: z.number().gt(0).max(1).default(1),
-    stop: z
-      .array(z.union([z.string().min(1).max(64), z.number().int().min(0)]))
-      .max(16)
-      .optional()
-      .openapi({
-        description:
-          "Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`.",
-      }),
-    seed: z.number().int().min(0).optional(),
-  })
+  .strictObject({ ...SeqShape, ...SampleShape })
   .openapi("SampleRequest");
+
+export const SnapshotRequestSchema = z
+  .strictObject({ ...SeqShape })
+  .openapi("SnapshotRequest", {
+    description:
+      "Freeze the adapter as it is after the ops before this one: a snapshot to sample from (`/snapshots/{seq}/sample`) while training goes on.",
+  });
+
+export const SnapshotSampleRequestSchema = z
+  .strictObject({
+    ...SampleShape,
+    request_key: z.string().min(1).max(128).openapi({
+      description:
+        "Makes the POST idempotent: a resend with the same key and body returns the op it created (200); the same key with another body is `409 request_key_conflict`.",
+    }),
+    deadline_s: z.number().int().min(1).max(3600).default(900).openapi({
+      description:
+        "A sample still queued this long after its POST fails `deadline_exceeded`, unrun and unbilled (a crashed client's turns don't run).",
+    }),
+  })
+  .openapi("SnapshotSampleRequest");
+
+export const SnapshotStatusSchema = z
+  .enum(["pending", "live", "released"])
+  .openapi("SnapshotStatus", {
+    description:
+      "pending: its op has not run yet (samples queue and run once it has); live: frozen weights on the worker; released: gone (its queued samples failed `snapshot_released`).",
+  });
+
+export const SnapshotSchema = z
+  .object({
+    trainer_id: z.string().min(1),
+    seq: z.number().int().min(1).openapi({
+      description: "The snapshot op's seq: its id within the trainer.",
+    }),
+    step: nullable(z.number().int().min(0)).openapi({
+      description: "The optimizer step it froze (null while pending).",
+    }),
+    status: SnapshotStatusSchema,
+    created_at: IsoTimestampSchema,
+    last_sample_at: nullable(IsoTimestampSchema),
+    released_at: nullable(IsoTimestampSchema),
+  })
+  .openapi("Snapshot");
+export type Snapshot = z.infer<typeof SnapshotSchema>;
+
+export const WaitOpsRequestSchema = z
+  .strictObject({
+    ids: z.array(z.string().min(1).max(64)).min(1).max(1024),
+    wait_s: z.number().min(0).max(30).default(20),
+  })
+  .openapi("WaitTrainerOpsRequest", {
+    description:
+      "Long-poll many ops of either lane: answers with the finished ones among `ids` as soon as there is one (or none after `wait_s`).",
+  });
 
 export const SaveStateRequestSchema = z
   .strictObject({ ...SeqShape, name: z.string().min(1).max(128).optional() })
@@ -446,15 +631,63 @@ const LossMetricsSchema = z
       description: "Tokens the loss reads (nonzero weight or coefficient).",
     }),
     token_accuracy: z.number().min(0).max(1),
+    truncated: z.number().int().min(0).optional(),
+    kl_sample_train: z.number().optional().openapi({
+      description:
+        "RL losses: mean(sampling_logprob - logprob) over the trained tokens (k1; it can cancel to about 0).",
+    }),
+    kl_sample_train_v2: z.number().min(0).optional().openapi({
+      description: "RL losses: 0.5 * mean((sampling_logprob - logprob)^2).",
+    }),
+    sample_train_max_diff: z.number().min(0).optional().openapi({
+      description: "RL losses: max |sampling_logprob - logprob|.",
+    }),
+    ratio_mean: z.number().min(0).optional(),
+    ratio_max: z.number().min(0).optional(),
+    clip_fraction: z.number().min(0).max(1).optional().openapi({
+      description:
+        "ppo: the share of trained tokens whose ratio was clipped (their gradient is 0).",
+    }),
   })
-  .openapi("TrainerLossMetrics");
+  .openapi("TrainerLossMetrics", {
+    description:
+      "Over the tokens the loss reads. The RL fields come with `importance_sampling` and `ppo`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.",
+  });
+
+export const AssistantMessageSchema = z
+  .object({
+    role: z.literal("assistant"),
+    content: z.string(),
+    reasoning_content: z.string().optional(),
+    tool_calls: z
+      .array(
+        z.object({
+          id: z.string(),
+          type: z.literal("function"),
+          function: z.object({ name: z.string(), arguments: z.string() }),
+        }),
+      )
+      .optional(),
+  })
+  .openapi("SampledAssistantMessage", {
+    description:
+      "The sample parsed with the base's template (reasoning and OpenAI-style tool calls, `arguments` a JSON string), from its tokens decoded with special tokens kept. Unparseable markup stays in `content` and `parsed` is false.",
+  });
 
 const SampleSchema = z
   .object({
     tokens: TensorSchema,
     logprobs: TensorSchema,
     text: z.string(),
-    finish_reason: z.enum(["stop", "length"]),
+    finish_reason: z.enum(["stop", "length", "context_full"]).openapi({
+      description:
+        "stop: a stop token or string; length: `max_tokens` (or, on a `continue`, the room left in `max_seq_len`); context_full: a `continue` with no room left, no tokens.",
+    }),
+    message: AssistantMessageSchema,
+    parsed: z.boolean().openapi({
+      description:
+        "The reply parsed cleanly (no malformed tool call). False: `message.content` holds the raw text, which an environment gets as text.",
+    }),
   })
   .openapi("TrainerSample", {
     description:
@@ -507,13 +740,17 @@ export const TrainerOpResultSchema = z
         results: z.array(
           z.object({
             prompt_tokens: TensorSchema,
+            reset: z.boolean().openapi({
+              description:
+                "A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta (the trajectory starts a new segment). False for other prompts.",
+            }),
             samples: z.array(SampleSchema),
           }),
         ),
       })
       .openapi("SampleResult", {
         description:
-          "Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.",
+          "Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.",
       }),
     z
       .object({
@@ -530,6 +767,15 @@ export const TrainerOpResultSchema = z
     z
       .object({ type: z.literal("render"), data: z.array(RenderedSchema) })
       .openapi("RenderResult"),
+    z
+      .object({
+        type: z.literal("snapshot"),
+        snapshot: z.object({
+          seq: z.number().int().min(1),
+          step: z.number().int().min(0),
+        }),
+      })
+      .openapi("SnapshotResult"),
   ])
   .openapi("TrainerOpResult", {
     description:
@@ -544,11 +790,27 @@ export const TrainerOpErrorSchema = z
       "`trainer_lost` also carries `checkpoint_id`, `step` and `last_applied_seq`: what to resume from and how many ops that loses.",
   });
 
+export const TrainerOpLaneSchema = z
+  .enum(["train", "sample"])
+  .openapi("TrainerOpLane", {
+    description:
+      "train: the seq-ordered ops; sample: samples from a snapshot, which take no seq and run between train ops.",
+  });
+
 export const TrainerOpSchema = z
   .object({
     id: z.string().min(1).openapi({ description: "`op_` and 24 hex." }),
     trainer_id: z.string().min(1),
-    seq: z.number().int().min(1),
+    seq: nullable(z.number().int().min(1)).openapi({
+      description: "Its place in the train lane; null on the sample lane.",
+    }),
+    lane: TrainerOpLaneSchema,
+    snapshot_seq: nullable(z.number().int().min(1)).openapi({
+      description: "A snapshot sample: the snapshot it samples from.",
+    }),
+    request_key: nullable(z.string()).openapi({
+      description: "A snapshot sample's idempotency key.",
+    }),
     type: TrainerOpTypeSchema,
     status: TrainerOpStatusSchema,
     result: TrainerOpResultSchema.optional(),
@@ -558,9 +820,13 @@ export const TrainerOpSchema = z
     }),
     error: nullable(TrainerOpErrorSchema).openapi({
       description:
-        "Why it failed: `invalid_datum`, `trainer_lost` (the worker died; ops after its last saved state are gone), `trainer_closed`, `op_failed`, `result_expired`.",
+        "Why it failed: `invalid_datum`, `invalid_continuation`, `trainer_lost` (the worker died; ops after its last saved state are gone), `trainer_closed`, `op_failed`, `result_expired`, `snapshot_released`, `deadline_exceeded`, `result_too_large`.",
     }),
     usage: TrainerUsageSchema,
+    compute_ms: nullable(z.number().int().min(0)).openapi({
+      description:
+        "Worker compute time (a sample-lane op: its batch's, shared by the ops batched together). `started_at` is when the worker took the op, which may be before it ran (prefetch).",
+    }),
     created_at: IsoTimestampSchema,
     started_at: nullable(IsoTimestampSchema),
     finished_at: nullable(IsoTimestampSchema),
@@ -647,8 +913,59 @@ export const NextOpResponseSchema = z
       description:
         "Every op submitted before close has run: save the final state and complete the attempt.",
     }),
+    samples: z.number().int().min(0).openapi({
+      description:
+        "Runnable sample-lane ops queued (their snapshot is live, their deadline not passed): claim them with `samples/claim` between train ops. The long-poll answers early when there are any.",
+    }),
+    snapshots: z.array(z.number().int().min(1)).openapi({
+      description:
+        "The trainer's pending and live snapshots: drop any other from memory.",
+    }),
   })
   .openapi("TrainerNextOpResponse");
+
+export const SampleClaimRequestSchema = z
+  .object({
+    ...AttemptShape,
+    max_tokens: z.number().int().min(1).openapi({
+      description:
+        "The batch's budget in worst-case tokens (rows × (prompt + max_tokens)); the first op is taken whatever its size.",
+    }),
+    gather_ms: z.number().int().min(0).max(500).default(50).openapi({
+      description:
+        "Wait up to this long for more ops of the same snapshot and generation config while the budget isn't full.",
+    }),
+  })
+  .openapi("TrainerSampleClaimRequest");
+
+export const WorkerSampleOpSchema = z
+  .object({
+    id: z.string().min(1),
+    snapshot_seq: z.number().int().min(1),
+    request: nullable(z.record(z.string(), z.unknown())),
+    request_url: nullable(z.string()),
+  })
+  .openapi("TrainerWorkerSampleOp");
+
+export const SampleClaimResponseSchema = z
+  .object({
+    ops: z.array(WorkerSampleOpSchema).openapi({
+      description:
+        "The oldest runnable sample op and the queued ones it batches with (the same snapshot and generation config, none seeded), oldest first, now running for this attempt.",
+    }),
+  })
+  .openapi("TrainerSampleClaimResponse");
+
+export const SampleResultRequestSchema = z
+  .object({
+    ...AttemptShape,
+    status: z.enum(["done", "failed", "requeue"]),
+    result: z.record(z.string(), z.unknown()).optional(),
+    error: TrainerOpErrorSchema.optional(),
+    tokens: z.number().int().min(0).default(0),
+    compute_ms: z.number().int().min(0).default(0),
+  })
+  .openapi("TrainerSampleResultRequest");
 
 export const OpResultRequestSchema = z
   .object({
@@ -672,6 +989,7 @@ export const OpResultRequestSchema = z
       description:
         "It failed after it may have changed the trainer's state: the trainer fails.",
     }),
+    compute_ms: z.number().int().min(0).default(0),
   })
   .openapi("TrainerOpResultRequest");
 

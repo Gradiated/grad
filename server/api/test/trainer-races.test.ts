@@ -50,7 +50,7 @@ describe("trainer races", () => {
     expect((await c.result(job, 1, c.skipped)).body.accepted).toBe(false);
     // ...and the next poll says close, instead of idling out the GPU.
     const answer = await c.next(job, 1);
-    expect(answer.body).toEqual({ op: null, close: true });
+    expect(answer.body).toMatchObject({ op: null, close: true });
     const done = await c.worker.call(`/v1/trainer-jobs/${job.id}/complete`, {
       ...c.worker.ref(job),
       status: "completed",

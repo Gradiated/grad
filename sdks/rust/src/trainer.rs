@@ -874,9 +874,9 @@ impl<'c> TrainerSession<'c> {
         let mut ops = self.ops.lock().unwrap();
         for done in page.data.into_iter().chain([op]) {
             if matches!(done.status, TrainerOpStatus::Done | TrainerOpStatus::Failed)
-                && ops.outstanding.remove(&done.seq).is_some()
+                && ops.outstanding.remove(&done.seq.unwrap_or(0)).is_some()
             {
-                ops.finished.insert(done.seq, done);
+                ops.finished.insert(done.seq.unwrap_or(0), done);
             }
         }
         Ok(())
@@ -897,8 +897,8 @@ impl<'c> TrainerSession<'c> {
         for op in page.data {
             if matches!(op.status, TrainerOpStatus::Done | TrainerOpStatus::Failed) {
                 let mut ops = self.ops.lock().unwrap();
-                if ops.outstanding.remove(&op.seq).is_some() {
-                    ops.finished.insert(op.seq, op);
+                if ops.outstanding.remove(&op.seq.unwrap_or(0)).is_some() {
+                    ops.finished.insert(op.seq.unwrap_or(0), op);
                 }
             }
         }

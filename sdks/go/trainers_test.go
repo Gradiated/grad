@@ -275,7 +275,7 @@ func TestTrainerSeqOrderAndFutures(t *testing.T) {
 	if r, err := ren.Result(ctx); err != nil || fmt.Sprint(r.Data[0].Weights) != "[0 0 1 1]" {
 		t.Fatalf("render: %+v %v", r, err)
 	}
-	if !fb.Done() || fb.Op() == nil || fb.Op().Seq != 1 {
+	if !fb.Done() || fb.Op() == nil || fb.Op().Seq == nil || *fb.Op().Seq != 1 {
 		t.Fatalf("future state: done %v op %+v", fb.Done(), fb.Op())
 	}
 	if got := fmt.Sprint(ft.postSeqs()); got != "[1 2 3 4 5 6 7]" {
@@ -410,7 +410,7 @@ func TestTrainerFailedOpAndOutOfOrderFinishes(t *testing.T) {
 	}
 	_, err := a.Result(ctx)
 	var opErr *grad.TrainerOpError
-	if !errors.As(err, &opErr) || opErr.Code != "trainer_lost" || opErr.Details["checkpoint_id"] != "ckpt_0123456789abcdef01234567" || opErr.Op.Seq != 1 {
+	if !errors.As(err, &opErr) || opErr.Code != "trainer_lost" || opErr.Details["checkpoint_id"] != "ckpt_0123456789abcdef01234567" || opErr.Op.Seq == nil || *opErr.Op.Seq != 1 {
 		t.Fatalf("want TrainerOpError trainer_lost, got %v", err)
 	}
 	var gerr *grad.GradError

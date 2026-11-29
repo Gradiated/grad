@@ -4761,7 +4761,49 @@ components:
         pending_ops:
           type: integer
           minimum: 0
-          description: Ops submitted and not finished yet.
+          description: Train-lane ops (the seq-ordered ones) submitted and not finished yet.
+        closing:
+          type: boolean
+          description: "`close` was called: the ops already submitted run (or failed, with abort), then it closes. It takes no new
+            op."
+        max_snapshots:
+          type: integer
+          minimum: 1
+        snapshot_ttl_s:
+          type: integer
+          minimum: 1
+        sample_queue:
+          type: object
+          properties:
+            queued:
+              type: integer
+              minimum: 0
+            running:
+              type: integer
+              minimum: 0
+          required:
+            - queued
+            - running
+          description: Sample-lane ops (snapshot samples) waiting and running. At most 1024 together (`429 sample_queue_full`).
+        utilization:
+          type: object
+          properties:
+            train_s:
+              type: number
+              minimum: 0
+            sample_s:
+              type: number
+              minimum: 0
+            ready_s:
+              type: number
+              minimum: 0
+          required:
+            - train_s
+            - sample_s
+            - ready_s
+          description: "Cumulative worker compute time per lane (`train_s`: train-lane ops, `sample_s`: sample-lane batches) and
+            wall time spent loaded (`ready_s`). The GPU's busy fraction over an interval is the change in `train_s +
+            sample_s` over the change in `ready_s`."
         usage:
           $ref: "#/components/schemas/TrainerUsage"
         max_cost_usd:
@@ -4851,6 +4893,11 @@ components:
         - step
         - next_seq
         - pending_ops
+        - closing
+        - max_snapshots
+        - snapshot_ttl_s
+        - sample_queue
+        - utilization
         - usage
         - max_cost_usd
         - reserved_cost_usd
@@ -6095,6 +6142,20 @@ components:
           minimum: 1
           maximum: 1000000
           description: Save the state every N optimizer steps (between ops), so a lost worker costs at most N steps.
+        max_snapshots:
+          type: integer
+          minimum: 1
+          maximum: 8
+          default: 4
+          description: Snapshots (frozen copies of the adapter to sample from) it may hold at once, pending or live; one more is
+            `409 too_many_snapshots`. Each is an adapter-sized copy in GPU memory (about 350 MB at 8B rank 32).
+        snapshot_ttl_s:
+          type: integer
+          minimum: 30
+          maximum: 86400
+          default: 600
+          description: A snapshot with no sample queued or running for this long is released (a crashed client's snapshots don't
+            hold the slots).
       required:
         - max_cost_usd
       additionalProperties: false
@@ -6138,8 +6199,24 @@ components:
           type: string
           minLength: 1
         seq:
-          type: integer
-          minimum: 1
+          anyOf:
+            - type: integer
+              minimum: 1
+            - type: "null"
+          description: Its place in the train lane; null on the sample lane.
+        lane:
+          $ref: "#/components/schemas/TrainerOpLane"
+        snapshot_seq:
+          anyOf:
+            - type: integer
+              minimum: 1
+            - type: "null"
+          description: "A snapshot sample: the snapshot it samples from."
+        request_key:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: A snapshot sample's idempotency key.
         type:
           $ref: "#/components/schemas/TrainerOpType"
         status:
@@ -6156,10 +6233,18 @@ components:
           anyOf:
             - $ref: "#/components/schemas/TrainerOpError"
             - type: "null"
-          description: "Why it failed: `invalid_datum`, `trainer_lost` (the worker died; ops after its last saved state are gone),
-            `trainer_closed`, `op_failed`, `result_expired`."
+          description: "Why it failed: `invalid_datum`, `invalid_continuation`, `trainer_lost` (the worker died; ops after its
+            last saved state are gone), `trainer_closed`, `op_failed`, `result_expired`, `snapshot_released`,
+            `deadline_exceeded`, `result_too_large`."
         usage:
           $ref: "#/components/schemas/TrainerUsage"
+        compute_ms:
+          anyOf:
+            - type: integer
+              minimum: 0
+            - type: "null"
+          description: "Worker compute time (a sample-lane op: its batch's, shared by the ops batched together). `started_at` is
+            when the worker took the op, which may be before it ran (prefetch)."
         created_at:
           type: string
           format: date-time
@@ -6177,14 +6262,24 @@ components:
         - id
         - trainer_id
         - seq
+        - lane
+        - snapshot_seq
+        - request_key
         - type
         - status
         - result_url
         - error
         - usage
+        - compute_ms
         - created_at
         - started_at
         - finished_at
+    TrainerOpLane:
+      type: string
+      enum:
+        - train
+        - sample
+      description: "train: the seq-ordered ops; sample: samples from a snapshot, which take no seq and run between train ops."
     TrainerOpType:
       type: string
       enum:
@@ -6195,6 +6290,7 @@ components:
         - save_state
         - export
         - render
+        - snapshot
     TrainerOpStatus:
       type: string
       enum:
@@ -6211,6 +6307,7 @@ components:
         - $ref: "#/components/schemas/SaveStateResult"
         - $ref: "#/components/schemas/ExportResult"
         - $ref: "#/components/schemas/RenderResult"
+        - $ref: "#/components/schemas/SnapshotResult"
       discriminator:
         propertyName: type
         mapping:
@@ -6221,6 +6318,7 @@ components:
           save_state: "#/components/schemas/SaveStateResult"
           export: "#/components/schemas/ExportResult"
           render: "#/components/schemas/RenderResult"
+          snapshot: "#/components/schemas/SnapshotResult"
       description: An op's result once it is done (by `type`); absent while it is pending, and when it is large (then `result_url`).
     ForwardBackwardResult:
       type: object
@@ -6260,10 +6358,37 @@ components:
           type: number
           minimum: 0
           maximum: 1
+        truncated:
+          type: integer
+          minimum: 0
+        kl_sample_train:
+          type: number
+          description: "RL losses: mean(sampling_logprob - logprob) over the trained tokens (k1; it can cancel to about 0)."
+        kl_sample_train_v2:
+          type: number
+          minimum: 0
+          description: "RL losses: 0.5 * mean((sampling_logprob - logprob)^2)."
+        sample_train_max_diff:
+          type: number
+          minimum: 0
+          description: "RL losses: max |sampling_logprob - logprob|."
+        ratio_mean:
+          type: number
+          minimum: 0
+        ratio_max:
+          type: number
+          minimum: 0
+        clip_fraction:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: "ppo: the share of trained tokens whose ratio was clipped (their gradient is 0)."
       required:
         - tokens
         - trained_tokens
         - token_accuracy
+      description: "Over the tokens the loss reads. The RL fields come with `importance_sampling` and `ppo`: with snapshot
+        sampling and no step in between they measure numerics only, otherwise numerics plus staleness."
     ForwardResult:
       type: object
       properties:
@@ -6354,18 +6479,24 @@ components:
             properties:
               prompt_tokens:
                 $ref: "#/components/schemas/Tensor"
+              reset:
+                type: boolean
+                description: "A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta
+                  (the trajectory starts a new segment). False for other prompts."
               samples:
                 type: array
                 items:
                   $ref: "#/components/schemas/TrainerSample"
             required:
               - prompt_tokens
+              - reset
               - samples
       required:
         - type
         - results
-      description: "Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header) and its samples.
-        Train on `prompt_tokens + tokens`, never on re-rendered messages."
+      description: "Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as
+        `tokens` plus the rendered rest) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered
+        messages."
     TrainerSample:
       type: object
       properties:
@@ -6380,15 +6511,68 @@ components:
           enum:
             - stop
             - length
+            - context_full
+          description: "stop: a stop token or string; length: `max_tokens` (or, on a `continue`, the room left in `max_seq_len`);
+            context_full: a `continue` with no room left, no tokens."
+        message:
+          $ref: "#/components/schemas/SampledAssistantMessage"
+        parsed:
+          type: boolean
+          description: "The reply parsed cleanly (no malformed tool call). False: `message.content` holds the raw text, which an
+            environment gets as text."
       required:
         - tokens
         - logprobs
         - text
         - finish_reason
+        - message
+        - parsed
       description: "`tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): each
         token's log-prob in the distribution it was sampled from (the logits over `temperature`, renormalised over the
         `top_p` nucleus; at `temperature` 0, the plain log-probs), so importance ratios are exact. At temperature 1 and
         top_p 1 it is what `forward` scores, close but not bit-equal."
+    SampledAssistantMessage:
+      type: object
+      properties:
+        role:
+          type: string
+          enum:
+            - assistant
+        content:
+          type: string
+        reasoning_content:
+          type: string
+        tool_calls:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              type:
+                type: string
+                enum:
+                  - function
+              function:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  arguments:
+                    type: string
+                required:
+                  - name
+                  - arguments
+            required:
+              - id
+              - type
+              - function
+      required:
+        - role
+        - content
+      description: The sample parsed with the base's template (reasoning and OpenAI-style tool calls, `arguments` a JSON
+        string), from its tokens decoded with special tokens kept. Unparseable markup stays in `content` and `parsed` is
+        false.
     SaveStateResult:
       type: object
       properties:
@@ -6450,6 +6634,28 @@ components:
         - tokens
         - weights
         - truncated
+    SnapshotResult:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - snapshot
+        snapshot:
+          type: object
+          properties:
+            seq:
+              type: integer
+              minimum: 1
+            step:
+              type: integer
+              minimum: 0
+          required:
+            - seq
+            - step
+      required:
+        - type
+        - snapshot
     TrainerOpError:
       type: object
       properties:
@@ -6481,6 +6687,13 @@ components:
           maxItems: 4096
         loss:
           $ref: "#/components/schemas/TrainerLoss"
+        temperature:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 2
+          default: 1
+          description: "Divides the (soft-capped) logits before the log-softmax: the log-probs are those of the distribution
+            sampled at this temperature. The RL losses need the sampling temperature here."
       required:
         - seq
         - data
@@ -6496,13 +6709,19 @@ components:
               $ref: "#/components/schemas/Tensor"
             coefficients:
               $ref: "#/components/schemas/Tensor"
+            sampling_logprobs:
+              $ref: "#/components/schemas/Tensor"
+            advantages:
+              $ref: "#/components/schemas/Tensor"
           required:
             - tokens
           additionalProperties: false
           description: "Token ids (`tokens`, int32, length T) and per-token float32 fields of the same length, index i meaning
-            token i: `weights` (how much predicting `tokens[i]` from `tokens[:i]` counts in cross_entropy) and
-            `coefficients` (the linear loss's d(loss)/d(logprob), what a client-side custom loss sends). Index 0 of each
-            must be 0: nothing predicts the first token."
+            token i: `weights` (how much predicting `tokens[i]` from `tokens[:i]` counts: cross_entropy's weights, the
+            RL losses' mask and weighting), `coefficients` (the linear loss's d(loss)/d(logprob), what a client-side
+            custom loss sends), `sampling_logprobs` (the log-prob each token had when it was sampled: a sample's
+            `logprobs`, 0 on prompt and environment tokens) and `advantages` (the RL losses' per-token advantage). Index
+            0 of each must be 0: nothing predicts the first token."
         - type: object
           properties:
             messages:
@@ -6539,11 +6758,15 @@ components:
       oneOf:
         - $ref: "#/components/schemas/CrossEntropyLoss"
         - $ref: "#/components/schemas/LinearLoss"
+        - $ref: "#/components/schemas/ImportanceSamplingLoss"
+        - $ref: "#/components/schemas/PpoLoss"
       discriminator:
         propertyName: type
         mapping:
           cross_entropy: "#/components/schemas/CrossEntropyLoss"
           linear: "#/components/schemas/LinearLoss"
+          importance_sampling: "#/components/schemas/ImportanceSamplingLoss"
+          ppo: "#/components/schemas/PpoLoss"
       description: "A weighted sum over tokens, additive over datums: `scale * sum(w * term)`."
     CrossEntropyLoss:
       type: object
@@ -6577,6 +6800,49 @@ components:
       additionalProperties: false
       description: "`scale * sum(coefficients * logprobs)` over token datums' `coefficients`: exact for any loss of the
         tokens' log-probs (not of entropy or other vocabulary-wide outputs)."
+    ImportanceSamplingLoss:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - importance_sampling
+        scale:
+          type: number
+          exclusiveMinimum: 0
+          description: Default `1 / sum(weights)` of this call.
+      required:
+        - type
+      additionalProperties: false
+      description: "`scale * sum(w * -(r * A))` with `r = exp(logprob - sampling_logprob)`: the off-policy policy gradient.
+        Reads token datums' `weights`, `sampling_logprobs` and `advantages`; send `temperature` equal to the sampling
+        temperature."
+    PpoLoss:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - ppo
+        scale:
+          type: number
+          exclusiveMinimum: 0
+          description: Default `1 / sum(weights)` of this call.
+        clip_low:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0.2
+        clip_high:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0.2
+      required:
+        - type
+      additionalProperties: false
+      description: "`scale * sum(w * -min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A))` with `r = exp(logprob -
+        sampling_logprob)`: PPO's clipped surrogate. Reads `weights`, `sampling_logprobs` and `advantages`."
     ForwardRequest:
       type: object
       properties:
@@ -6593,14 +6859,19 @@ components:
           maxItems: 4096
         weights:
           type: string
-          enum:
-            - current
-            - base
-            - initial
+          pattern: ^(current|base|initial|snapshot:[1-9][0-9]{0,9})$
           default: current
           description: "current: the trained adapter; base: the base model (the LoRA disabled in place); initial: the adapter the
-            trainer started from (a from_artifact's; a fresh LoRA's is the base). Reference log-probs without a second
+            trainer started from (a from_artifact's; a fresh LoRA's is the base); `snapshot:<seq>`: a live snapshot's
+            frozen weights (exact PPO ratios against the weights that sampled). Reference log-probs without a second
             model."
+        temperature:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 2
+          default: 1
+          description: "Divides the (soft-capped) logits before the log-softmax: the log-probs are those of the distribution
+            sampled at this temperature. The RL losses need the sampling temperature here."
       required:
         - seq
         - data
@@ -6696,6 +6967,8 @@ components:
         seed:
           type: integer
           minimum: 0
+          maximum: 2147483647
+          description: Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).
       required:
         - seq
         - prompts
@@ -6732,7 +7005,52 @@ components:
           required:
             - messages
           additionalProperties: false
-      description: Prompt tokens, or a chat rendered with the generation header (the result's `prompt_tokens` are what to train on).
+        - type: object
+          properties:
+            continue:
+              $ref: "#/components/schemas/SampleContinuation"
+          required:
+            - continue
+          additionalProperties: false
+      description: Prompt tokens, a chat rendered with the generation header, or the `continue` of a multi-turn rollout (the
+        result's `prompt_tokens` are what to train on).
+    SampleContinuation:
+      type: object
+      properties:
+        tokens:
+          $ref: "#/components/schemas/Tensor"
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+          minItems: 2
+        tools:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+        thinking:
+          type: string
+          enum:
+            - auto
+            - on
+            - off
+          default: auto
+        preserve_thinking:
+          type: boolean
+          default: false
+          description: Keep earlier turns' reasoning in the render, so a new user turn doesn't rewrite history (no reset) on
+            templates that drop it.
+      required:
+        - tokens
+        - messages
+      additionalProperties: false
+      description: "The next turn of a multi-turn rollout: `tokens` is the trajectory so far (prompt and sampled tokens,
+        ending with the last sampled turn's end-of-turn token), `messages` the whole conversation ending with the
+        environment's new messages. The worker renders the conversation with the pinned template; when it starts with
+        `decode(tokens)` the prompt is `tokens` plus the rendered rest (sampled tokens are never re-tokenized), else the
+        template rewrote history and the prompt is a fresh render (`reset: true`). `max_tokens` is clamped to what fits
+        `max_seq_len`; no room at all is `finish_reason: context_full` with no tokens."
     SaveStateRequest:
       type: object
       properties:
@@ -6815,6 +7133,151 @@ components:
         - seq
         - data
       additionalProperties: false
+    SnapshotRequest:
+      type: object
+      properties:
+        seq:
+          type: integer
+          minimum: 1
+          maximum: 2147483647
+          description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
+            same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
+      required:
+        - seq
+      additionalProperties: false
+      description: "Freeze the adapter as it is after the ops before this one: a snapshot to sample from
+        (`/snapshots/{seq}/sample`) while training goes on."
+    WaitTrainerOpsRequest:
+      type: object
+      properties:
+        ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+          minItems: 1
+          maxItems: 1024
+        wait_s:
+          type: number
+          minimum: 0
+          maximum: 30
+          default: 20
+      required:
+        - ids
+      additionalProperties: false
+      description: "Long-poll many ops of either lane: answers with the finished ones among `ids` as soon as there is one (or
+        none after `wait_s`)."
+    Snapshot:
+      type: object
+      properties:
+        trainer_id:
+          type: string
+          minLength: 1
+        seq:
+          type: integer
+          minimum: 1
+          description: "The snapshot op's seq: its id within the trainer."
+        step:
+          anyOf:
+            - type: integer
+              minimum: 0
+            - type: "null"
+          description: The optimizer step it froze (null while pending).
+        status:
+          $ref: "#/components/schemas/SnapshotStatus"
+        created_at:
+          type: string
+          format: date-time
+        last_sample_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        released_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+      required:
+        - trainer_id
+        - seq
+        - step
+        - status
+        - created_at
+        - last_sample_at
+        - released_at
+    SnapshotStatus:
+      type: string
+      enum:
+        - pending
+        - live
+        - released
+      description: "pending: its op has not run yet (samples queue and run once it has); live: frozen weights on the worker;
+        released: gone (its queued samples failed `snapshot_released`)."
+    SnapshotSampleRequest:
+      type: object
+      properties:
+        prompts:
+          type: array
+          items:
+            $ref: "#/components/schemas/SamplePrompt"
+          minItems: 1
+          maxItems: 1024
+        num_samples:
+          type: integer
+          minimum: 1
+          maximum: 64
+          default: 1
+        max_tokens:
+          type: integer
+          minimum: 1
+          maximum: 8192
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+          default: 1
+        top_p:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 1
+          default: 1
+        stop:
+          type: array
+          items:
+            anyOf:
+              - type: string
+                minLength: 1
+                maxLength: 64
+              - type: integer
+                minimum: 0
+          maxItems: 16
+          description: "Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`:
+            run to `max_tokens`. A stop token is kept in `tokens`."
+        seed:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+          description: Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).
+        request_key:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: "Makes the POST idempotent: a resend with the same key and body returns the op it created (200); the same
+            key with another body is `409 request_key_conflict`."
+        deadline_s:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          default: 900
+          description: A sample still queued this long after its POST fails `deadline_exceeded`, unrun and unbilled (a crashed
+            client's turns don't run).
+      required:
+        - prompts
+        - max_tokens
+        - request_key
+      additionalProperties: false
     TrainerReadyRequest:
       type: object
       properties:
@@ -6863,9 +7326,22 @@ components:
         close:
           type: boolean
           description: "Every op submitted before close has run: save the final state and complete the attempt."
+        samples:
+          type: integer
+          minimum: 0
+          description: "Runnable sample-lane ops queued (their snapshot is live, their deadline not passed): claim them with
+            `samples/claim` between train ops. The long-poll answers early when there are any."
+        snapshots:
+          type: array
+          items:
+            type: integer
+            minimum: 1
+          description: "The trainer's pending and live snapshots: drop any other from memory."
       required:
         - op
         - close
+        - samples
+        - snapshots
     TrainerWorkerOp:
       type: object
       properties:
@@ -6971,6 +7447,10 @@ components:
           type: boolean
           default: false
           description: "It failed after it may have changed the trainer's state: the trainer fails."
+        compute_ms:
+          type: integer
+          minimum: 0
+          default: 0
       required:
         - worker_id
         - attempt
@@ -7058,6 +7538,98 @@ components:
         - worker_id
         - attempt
         - checkpoint_id
+    TrainerSampleClaimResponse:
+      type: object
+      properties:
+        ops:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrainerWorkerSampleOp"
+          description: The oldest runnable sample op and the queued ones it batches with (the same snapshot and generation config,
+            none seeded), oldest first, now running for this attempt.
+      required:
+        - ops
+    TrainerWorkerSampleOp:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+        snapshot_seq:
+          type: integer
+          minimum: 1
+        request:
+          anyOf:
+            - type: object
+              additionalProperties: {}
+            - type: "null"
+        request_url:
+          anyOf:
+            - type: string
+            - type: "null"
+      required:
+        - id
+        - snapshot_seq
+        - request
+        - request_url
+    TrainerSampleClaimRequest:
+      type: object
+      properties:
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        attempt:
+          type: integer
+          minimum: 1
+        max_tokens:
+          type: integer
+          minimum: 1
+          description: The batch's budget in worst-case tokens (rows × (prompt + max_tokens)); the first op is taken whatever its
+            size.
+        gather_ms:
+          type: integer
+          minimum: 0
+          maximum: 500
+          default: 50
+          description: Wait up to this long for more ops of the same snapshot and generation config while the budget isn't full.
+      required:
+        - worker_id
+        - attempt
+        - max_tokens
+    TrainerSampleResultRequest:
+      type: object
+      properties:
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        attempt:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+          enum:
+            - done
+            - failed
+            - requeue
+        result:
+          type: object
+          additionalProperties: {}
+        error:
+          $ref: "#/components/schemas/TrainerOpError"
+        tokens:
+          type: integer
+          minimum: 0
+          default: 0
+        compute_ms:
+          type: integer
+          minimum: 0
+          default: 0
+      required:
+        - worker_id
+        - attempt
+        - status
   parameters:
     IdempotencyKey:
       schema:
@@ -13446,6 +14018,87 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/snapshot:
+    post:
+      operationId: trainerSnapshot
+      summary: Freeze the adapter as a snapshot to sample from while training goes on
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SnapshotRequest"
+      responses:
+        "200":
+          description: "A resend: the op this seq created."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "202":
+          description: "Queued: the op (its future)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
   /v1/trainers/{id}/ops:
     get:
       operationId: listTrainerOps
@@ -13605,6 +14258,326 @@ paths:
       responses:
         "200":
           description: The op.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/ops/wait:
+    post:
+      operationId: waitTrainerOps
+      summary: "Long-poll many ops (either lane): the finished ones among ids, as soon as there is one"
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WaitTrainerOpsRequest"
+      responses:
+        "200":
+          description: The finished ops among ids (none after wait_s).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TrainerOp"
+                required:
+                  - data
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/snapshots:
+    get:
+      operationId: listTrainerSnapshots
+      summary: List a trainer's pending and live snapshots
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      responses:
+        "200":
+          description: Snapshots, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Snapshot"
+                required:
+                  - data
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/snapshots/{seq}:
+    delete:
+      operationId: releaseTrainerSnapshot
+      summary: "Release a snapshot (idempotent): its queued samples fail snapshot_released"
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: integer
+            minimum: 1
+            maximum: 2147483647
+          required: true
+          name: seq
+          in: path
+      responses:
+        "200":
+          description: The snapshot, released.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Snapshot"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/snapshots/{seq}/sample:
+    post:
+      operationId: sampleTrainerSnapshot
+      summary: Sample from a snapshot on the sample lane (no seq; runs between train ops)
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: integer
+            minimum: 1
+            maximum: 2147483647
+          required: true
+          name: seq
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SnapshotSampleRequest"
+      responses:
+        "200":
+          description: "A resend: the op this request_key created."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "202":
+          description: "Queued: the op (its future)."
           content:
             application/json:
               schema:
@@ -13992,6 +14965,165 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/TrainerParkResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainer-jobs/{id}/samples/claim:
+    post:
+      operationId: claimTrainerSamples
+      summary: Take a batch of runnable sample-lane ops (one snapshot, one generation config)
+      tags:
+        - TrainerJobs
+      x-internal: true
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainerSampleClaimRequest"
+      responses:
+        "200":
+          description: The batch (maybe none).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerSampleClaimResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainer-jobs/{id}/samples/{op_id}/result:
+    post:
+      operationId: postTrainerSampleResult
+      summary: Post a sample-lane op's result, or requeue it
+      tags:
+        - TrainerJobs
+      x-internal: true
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: op_id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainerSampleResultRequest"
+      responses:
+        "200":
+          description: "Stored (false: it already was, or this attempt doesn't run it)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOpResultResponse"
         "400":
           description: Malformed request.
           content:

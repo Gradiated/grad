@@ -450,7 +450,7 @@ async fn a_failed_op_after_later_ones_finished_is_a_trainer_op_error() {
     let Error::TrainerOp(op) = &err else {
         panic!("{err:?}")
     };
-    assert_eq!(op.seq, 1);
+    assert_eq!(op.seq, Some(1));
     assert_eq!(
         op.error.as_ref().unwrap().additional_properties["checkpoint_id"],
         "ckpt_0123456789abcdef01234567"

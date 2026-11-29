@@ -56,6 +56,9 @@ import type {
   ScoreDatasetRequest,
   Secret,
   SetSecretRequest,
+  Snapshot,
+  SnapshotRequest,
+  SnapshotSampleRequest,
   Source,
   SyncSourceRequest,
   TrainableModel,
@@ -67,6 +70,7 @@ import type {
   UploadTicket,
   UsageRecord,
   UsageSummary,
+  WaitTrainerOpsRequest,
 } from "./models.js";
 
 /** Which wire keys are renamed to camelCase, per schema (user-keyed maps are left verbatim). */
@@ -89,13 +93,13 @@ export const CODEC: CodecTable = {
   "CreateArtifactImportRequest": { o: [["source", "source", "ArtifactImportSource"], ["baseModel", "base_model", 0]] },
   "CreateImportRequest": { o: [["source", "source", "ImportSource"]] },
   "CreateSourceRequest": { o: [["sampleRate", "sample_rate", 0], ["maxRecordsPerSync", "max_records_per_sync", 0], ["maxRecordsPerDay", "max_records_per_day", 0], ["versionInterval", "version_interval", 0]] },
-  "CreateTrainerRequest": { o: [["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["maxCostUsd", "max_cost_usd", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["autosaveEvery", "autosave_every", 0]] },
+  "CreateTrainerRequest": { o: [["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["maxCostUsd", "max_cost_usd", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["autosaveEvery", "autosave_every", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0]] },
   "CreateUploadRequest": { o: [["sizeBytes", "size_bytes", 0]] },
   "CreatedApiKey": { o: [["key", "key", "ApiKey"]] },
   "Dataset": { o: [["workspaceId", "workspace_id", 0], ["recordCount", "record_count", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "DatasetRecord": { o: [["sessionId", "session_id", 0], ["groupId", "group_id", 0], ["messages", "messages", { a: "ChatMessage" }], ["input", "input", "TrajectoryInput"], ["output", "output", "TrajectoryOutput"], ["prompt", "prompt", { u: { a: { a: "ChatMessage" } } }], ["completion", "completion", { u: { a: { a: "ChatMessage" } } }], ["chosen", "chosen", { u: { a: { a: "ChatMessage" } } }], ["rejected", "rejected", { u: { a: { a: "ChatMessage" } } }], ["expectedOutput", "expected_output", 0]] },
   "DatasetRecordsPage": { o: [["data", "data", { a: "DatasetRecord" }], ["nextCursor", "next_cursor", 0]] },
-  "Datum": { u: { o: { o: [["messages", "messages", { a: "ChatMessage" }], ["trainOn", "train_on", 0]] } } },
+  "Datum": { u: { o: { o: [["samplingLogprobs", "sampling_logprobs", 0], ["messages", "messages", { a: "ChatMessage" }], ["trainOn", "train_on", 0]] } } },
   "DecisionHeadReport": { o: [["macroF1", "macro_f1", 0], ["perOption", "per_option", 0], ["confusionMatrix", "confusion_matrix", 0]] },
   "EvalModelSummary": { o: [["ciLow", "ci_low", 0], ["ciHigh", "ci_high", 0], ["passAtK", "pass_at_k", 0], ["vsBaseline", "vs_baseline", { o: [["ciLow", "ci_low", 0], ["ciHigh", "ci_high", 0]] }], ["tokensPerTask", "tokens_per_task", 0], ["costPer1kTasksUsd", "cost_per_1k_tasks_usd", 0]] },
   "EvalOutput": { o: [["evalId", "eval_id", 0], ["taskId", "task_id", 0], ["sampleIndex", "sample_index", 0], ["input", "input", { a: "ChatMessage" }], ["expectedOutput", "expected_output", 0], ["record", "record", "DatasetRecord"], ["usage", "usage", { o: [["promptTokens", "prompt_tokens", 0], ["completionTokens", "completion_tokens", 0]] }]] },
@@ -104,7 +108,7 @@ export const CODEC: CodecTable = {
   "EvalTaskOutcome": { o: [["taskId", "task_id", 0], ["sampleScores", "sample_scores", 0], ["judgeModel", "judge_model", 0], ["record", "record", "DatasetRecord"]] },
   "ExportResult": { o: [["artifact", "artifact", "Artifact"]] },
   "FilterDatasetRequest": { o: [["createdAfter", "created_after", 0], ["createdBefore", "created_before", 0]] },
-  "ForwardBackwardRequest": { o: [["data", "data", { a: "Datum" }]] },
+  "ForwardBackwardRequest": { o: [["data", "data", { a: "Datum" }], ["loss", "loss", "TrainerLoss"]] },
   "ForwardBackwardResult": { o: [["lossSum", "loss_sum", 0], ["weightSum", "weight_sum", 0], ["metrics", "metrics", "TrainerLossMetrics"]] },
   "ForwardRequest": { o: [["data", "data", { a: "Datum" }]] },
   "ForwardResult": { o: [["lossSum", "loss_sum", 0], ["weightSum", "weight_sum", 0], ["metrics", "metrics", "TrainerLossMetrics"]] },
@@ -128,6 +132,7 @@ export const CODEC: CodecTable = {
   "PlanRunResponse": { o: [["resolvedConfig", "resolved_config", "ResolvedRunConfig"], ["datasetVersion", "dataset_version", 0], ["usableRecords", "usable_records", 0], ["totalRecords", "total_records", 0], ["estimatedSteps", "estimated_steps", 0], ["estimatedTokens", "estimated_tokens", 0], ["estimatedCostUsd", "estimated_cost_usd", 0], ["estimatedDurationS", "estimated_duration_s", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["trainedTokenFraction", "trained_token_fraction", 0], ["labeling", "labeling", { o: [["estimatedModelCalls", "estimated_model_calls", 0], ["estimatedJudgeCalls", "estimated_judge_calls", 0], ["estimatedCostUsd", "estimated_cost_usd", 0]] }], ["teacher", "teacher", { o: [["pricePerMillionTokens", "price_per_million_tokens", 0], ["estimatedTokens", "estimated_tokens", 0], ["estimatedCostUsd", "estimated_cost_usd", 0]] }], ["costBreakdown", "cost_breakdown", "PlanCostBreakdown"]] },
   "PostEvalScoresRequest": { o: [["scores", "scores", { a: { o: [["outputId", "output_id", 0]] } }]] },
   "PostEvalScoresResponse": { o: [["pendingLocalScores", "pending_local_scores", 0]] },
+  "PpoLoss": { o: [["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0]] },
   "PushDatasetRequest": { o: [["records", "records", { a: "DatasetRecord" }]] },
   "RecipeSpec": { o: [["adapter", "adapter", "AdapterSpec"], ["lrScale", "lr_scale", 0], ["batchSize", "batch_size", 0], ["trainOn", "train_on", 0], ["preserveThinking", "preserve_thinking", 0], ["checkpointTtlDays", "checkpoint_ttl_days", 0], ["maxQualityDrop", "max_quality_drop", 0], ["contextText", "context_text", 0], ["numTokens", "num_tokens", 0], ["rollout", "rollout", "RolloutSpec"], ["optimizer", "optimizer", "OptimizerSpec"], ["evalEvery", "eval_every", 0], ["loss", "loss", "LossSpec"], ["maxNewTokens", "max_new_tokens", 0], ["slotToken", "slot_token", 0], ["loggers", "loggers", { a: "LoggerSpec" }]] },
   "RenderDatasetRequest": { o: [["trainOn", "train_on", 0], ["preserveThinking", "preserve_thinking", 0]] },
@@ -142,21 +147,26 @@ export const CODEC: CodecTable = {
   "RunEvent": { d: ["type", { "phase": "PhaseEvent", "metric": "MetricEvent", "checkpoint": "CheckpointEvent", "attempt": "AttemptEvent", "warning": "WarningEvent", "log": "LogEvent", "completed": "CompletedEvent" }] },
   "RunEventsPage": { o: [["runId", "run_id", 0], ["data", "data", { a: "RunEvent" }], ["nextCursor", "next_cursor", 0], ["tailCursor", "tail_cursor", 0]] },
   "RunInterruption": { o: [["resumeStep", "resume_step", 0]] },
-  "SamplePrompt": { u: { o: { o: [["messages", "messages", { a: "ChatMessage" }]] } } },
+  "SampleContinuation": { o: [["messages", "messages", { a: "ChatMessage" }], ["preserveThinking", "preserve_thinking", 0]] },
+  "SamplePrompt": { u: { o: { o: [["messages", "messages", { a: "ChatMessage" }], ["continue", "continue", "SampleContinuation"]] } } },
   "SampleRequest": { o: [["prompts", "prompts", { a: "SamplePrompt" }], ["numSamples", "num_samples", 0], ["maxTokens", "max_tokens", 0], ["topP", "top_p", 0]] },
   "SampleResult": { o: [["results", "results", { a: { o: [["promptTokens", "prompt_tokens", 0], ["samples", "samples", { a: "TrainerSample" }]] } }]] },
+  "SampledAssistantMessage": { o: [["reasoningContent", "reasoning_content", 0], ["toolCalls", "tool_calls", 0]] },
   "Secret": { o: [["workspaceId", "workspace_id", 0], ["allowedHosts", "allowed_hosts", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "SetSecretRequest": { o: [["allowedHosts", "allowed_hosts", 0]] },
+  "Snapshot": { o: [["trainerId", "trainer_id", 0], ["createdAt", "created_at", 0], ["lastSampleAt", "last_sample_at", 0], ["releasedAt", "released_at", 0]] },
+  "SnapshotSampleRequest": { o: [["prompts", "prompts", { a: "SamplePrompt" }], ["numSamples", "num_samples", 0], ["maxTokens", "max_tokens", 0], ["topP", "top_p", 0], ["requestKey", "request_key", 0], ["deadlineS", "deadline_s", 0]] },
   "Source": { o: [["workspaceId", "workspace_id", 0], ["sampleRate", "sample_rate", 0], ["maxRecordsPerSync", "max_records_per_sync", 0], ["maxRecordsPerDay", "max_records_per_day", 0], ["recordsToday", "records_today", 0], ["versionInterval", "version_interval", 0], ["pendingRecords", "pending_records", 0], ["nextSyncAt", "next_sync_at", 0], ["pausedReason", "paused_reason", 0], ["lastError", "last_error", 0], ["lastErrorAt", "last_error_at", 0], ["consecutiveFailures", "consecutive_failures", 0], ["pendingFull", "pending_full", 0], ["lastSyncedAt", "last_synced_at", 0], ["lastSync", "last_sync", "SourceSync"], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "SourceSync": { o: [["importId", "import_id", 0], ["datasetVersion", "dataset_version", 0], ["createdAt", "created_at", 0], ["finishedAt", "finished_at", 0]] },
   "SplitSpec": { o: [["evalFraction", "eval_fraction", 0]] },
   "TrainableModel": { o: [["hfRepo", "hf_repo", 0], ["defaultFor", "default_for", 0], ["pricePerMillionTokensUsd", "price_per_million_tokens_usd", 0], ["maxContextTokens", "max_context_tokens", 0], ["templateRevision", "template_revision", 0], ["calibratedLrs", "calibrated_lrs", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0]] },
-  "Trainer": { o: [["nextSeq", "next_seq", 0], ["pendingOps", "pending_ops", 0], ["usage", "usage", "TrainerUsage"], ["maxCostUsd", "max_cost_usd", 0], ["reservedCostUsd", "reserved_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["maxSeqLen", "max_seq_len", 0], ["templateRevision", "template_revision", 0], ["stopTokenIds", "stop_token_ids", 0], ["queueMessage", "queue_message", 0], ["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["lastCheckpoint", "last_checkpoint", 0], ["createdAt", "created_at", 0], ["closedAt", "closed_at", 0]] },
-  "TrainerLossMetrics": { o: [["trainedTokens", "trained_tokens", 0], ["tokenAccuracy", "token_accuracy", 0]] },
-  "TrainerOp": { o: [["trainerId", "trainer_id", 0], ["result", "result", "TrainerOpResult"], ["resultUrl", "result_url", 0], ["usage", "usage", "TrainerUsage"], ["createdAt", "created_at", 0], ["startedAt", "started_at", 0], ["finishedAt", "finished_at", 0]] },
-  "TrainerOpResult": { d: ["type", { "forward_backward": "ForwardBackwardResult", "forward": "ForwardResult", "optim_step": "OptimStepResult", "sample": "SampleResult", "save_state": 0, "export": "ExportResult", "render": 0 }] },
+  "Trainer": { o: [["nextSeq", "next_seq", 0], ["pendingOps", "pending_ops", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["sampleQueue", "sample_queue", 0], ["utilization", "utilization", { o: [["trainS", "train_s", 0], ["sampleS", "sample_s", 0], ["readyS", "ready_s", 0]] }], ["usage", "usage", "TrainerUsage"], ["maxCostUsd", "max_cost_usd", 0], ["reservedCostUsd", "reserved_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["maxSeqLen", "max_seq_len", 0], ["templateRevision", "template_revision", 0], ["stopTokenIds", "stop_token_ids", 0], ["queueMessage", "queue_message", 0], ["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["lastCheckpoint", "last_checkpoint", 0], ["createdAt", "created_at", 0], ["closedAt", "closed_at", 0]] },
+  "TrainerLoss": { d: ["type", { "cross_entropy": 0, "linear": 0, "importance_sampling": 0, "ppo": "PpoLoss" }] },
+  "TrainerLossMetrics": { o: [["trainedTokens", "trained_tokens", 0], ["tokenAccuracy", "token_accuracy", 0], ["klSampleTrain", "kl_sample_train", 0], ["klSampleTrainV2", "kl_sample_train_v2", 0], ["sampleTrainMaxDiff", "sample_train_max_diff", 0], ["ratioMean", "ratio_mean", 0], ["ratioMax", "ratio_max", 0], ["clipFraction", "clip_fraction", 0]] },
+  "TrainerOp": { o: [["trainerId", "trainer_id", 0], ["snapshotSeq", "snapshot_seq", 0], ["requestKey", "request_key", 0], ["result", "result", "TrainerOpResult"], ["resultUrl", "result_url", 0], ["usage", "usage", "TrainerUsage"], ["computeMs", "compute_ms", 0], ["createdAt", "created_at", 0], ["startedAt", "started_at", 0], ["finishedAt", "finished_at", 0]] },
+  "TrainerOpResult": { d: ["type", { "forward_backward": "ForwardBackwardResult", "forward": "ForwardResult", "optim_step": "OptimStepResult", "sample": "SampleResult", "save_state": 0, "export": "ExportResult", "render": 0, "snapshot": 0 }] },
   "TrainerRenderRequest": { o: [["data", "data", { a: { o: [["messages", "messages", { a: "ChatMessage" }], ["trainOn", "train_on", 0]] } }]] },
-  "TrainerSample": { o: [["finishReason", "finish_reason", 0]] },
+  "TrainerSample": { o: [["finishReason", "finish_reason", 0], ["message", "message", "SampledAssistantMessage"]] },
   "TrainerUsage": { o: [["costUsd", "cost_usd", 0]] },
   "TrajectoryInput": { o: [["messages", "messages", { a: "ChatMessage" }]] },
   "TrajectoryOutput": { o: [["turns", "turns", { a: "ChatMessage" }]] },
@@ -167,6 +177,7 @@ export const CODEC: CodecTable = {
   "UsageRecord": { o: [["refId", "ref_id", 0], ["refName", "ref_name", 0], ["runId", "run_id", 0], ["tokensFrom", "tokens_from", 0], ["tokensThrough", "tokens_through", 0], ["costUsd", "cost_usd", 0], ["priceVersion", "price_version", 0], ["billedBy", "billed_by", 0], ["idempotencyKey", "idempotency_key", 0], ["createdAt", "created_at", 0]] },
   "UsageRefTotal": { o: [["costUsd", "cost_usd", 0]] },
   "UsageSummary": { o: [["costUsd", "cost_usd", 0], ["byKind", "by_kind", { a: "UsageKindTotal" }], ["topRuns", "top_runs", { a: "UsageRefTotal" }], ["topEvals", "top_evals", { a: "UsageRefTotal" }], ["groupBy", "group_by", 0], ["groups", "groups", { a: "UsageGroup" }]] },
+  "WaitTrainerOpsRequest": { o: [["waitS", "wait_s", 0]] },
   "WarningEvent": { o: [["runId", "run_id", 0]] },
 };
 
@@ -398,6 +409,10 @@ export type ListTrainerOpsResponse = {
   nextCursor: string | null;
 };
 
+export type ListTrainerSnapshotsResponse = {
+  data: Array<Snapshot>;
+};
+
 export interface ListTrainersParams {
   /** Page size (default 50). Values above 200 are clamped to 200. */
   limit?: number | undefined;
@@ -430,6 +445,10 @@ export type ListUsageResponse = {
   data: Array<UsageRecord>;
   /** Pass back as `cursor` for the next page; null on the last page (every list endpoint). */
   nextCursor: string | null;
+};
+
+export type WaitTrainerOpsResponse = {
+  data: Array<TrainerOp>;
 };
 
 /** Largest `limit` accepted by `listApiKeys` (the server clamps larger values). */
@@ -951,6 +970,16 @@ export class ApiClient {
   }
 
   /**
+   * List a trainer's pending and live snapshots
+   *
+   * `GET /v1/trainers/{id}/snapshots`
+   */
+  async listTrainerSnapshots(id: string, options?: RequestOptions): Promise<ListTrainerSnapshotsResponse> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/trainers/${encodePathParam(id, "id")}/snapshots` }, options);
+    return convertKeys(CODEC, { o: [["data", "data", { a: "Snapshot" }]] }, data, "decode") as ListTrainerSnapshotsResponse;
+  }
+
+  /**
    * List trainers (newest first)
    *
    * `GET /v1/trainers`
@@ -1021,6 +1050,16 @@ export class ApiClient {
   }
 
   /**
+   * Release a snapshot (idempotent): its queued samples fail snapshot_released
+   *
+   * `DELETE /v1/trainers/{id}/snapshots/{seq}`
+   */
+  async releaseTrainerSnapshot(id: string, seq: number | string, options?: RequestOptions): Promise<Snapshot> {
+    const data = await this.transport.json({ method: "DELETE", path: `/v1/trainers/${encodePathParam(id, "id")}/snapshots/${encodePathParam(seq, "seq")}` }, options);
+    return convertKeys(CODEC, "Snapshot", data, "decode") as Snapshot;
+  }
+
+  /**
    * Preview chat-template rendering and loss masks (estimated token counts)
    *
    * `POST /v1/datasets/{name}/render`
@@ -1048,6 +1087,16 @@ export class ApiClient {
   async revokeApiKey(id: string, options?: RequestOptions): Promise<ApiKey> {
     const data = await this.transport.json({ method: "DELETE", path: `/v1/keys/${encodePathParam(id, "id")}` }, options);
     return convertKeys(CODEC, "ApiKey", data, "decode") as ApiKey;
+  }
+
+  /**
+   * Sample from a snapshot on the sample lane (no seq; runs between train ops)
+   *
+   * `POST /v1/trainers/{id}/snapshots/{seq}/sample`
+   */
+  async sampleTrainerSnapshot(id: string, seq: number | string, body: SnapshotSampleRequest, options?: RequestOptions): Promise<TrainerOp> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/snapshots/${encodePathParam(seq, "seq")}/sample`, json: convertKeys(CODEC, "SnapshotSampleRequest", body, "encode"), idempotent: true }, options);
+    return convertKeys(CODEC, "TrainerOp", data, "decode") as TrainerOp;
   }
 
   /**
@@ -1151,6 +1200,16 @@ export class ApiClient {
   }
 
   /**
+   * Freeze the adapter as a snapshot to sample from while training goes on
+   *
+   * `POST /v1/trainers/{id}/snapshot`
+   */
+  async trainerSnapshot(id: string, body: SnapshotRequest, options?: RequestOptions): Promise<TrainerOp> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/snapshot`, json: body, idempotent: true }, options);
+    return convertKeys(CODEC, "TrainerOp", data, "decode") as TrainerOp;
+  }
+
+  /**
    * Change a source's filters, sampling, record caps or schedule (from its next sync)
    *
    * `PATCH /v1/sources/{id}`
@@ -1158,5 +1217,15 @@ export class ApiClient {
   async updateSource(id: string, body: UpdateSourceRequest, options?: RequestOptions): Promise<Source> {
     const data = await this.transport.json({ method: "PATCH", path: `/v1/sources/${encodePathParam(id, "id")}`, json: convertKeys(CODEC, "UpdateSourceRequest", body, "encode") }, options);
     return convertKeys(CODEC, "Source", data, "decode") as Source;
+  }
+
+  /**
+   * Long-poll many ops (either lane): the finished ones among ids, as soon as there is one
+   *
+   * `POST /v1/trainers/{id}/ops/wait`
+   */
+  async waitTrainerOps(id: string, body: WaitTrainerOpsRequest, options?: RequestOptions): Promise<WaitTrainerOpsResponse> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/ops/wait`, json: convertKeys(CODEC, "WaitTrainerOpsRequest", body, "encode"), idempotent: true }, options);
+    return convertKeys(CODEC, { o: [["data", "data", { a: "TrainerOp" }]] }, data, "decode") as WaitTrainerOpsResponse;
   }
 }

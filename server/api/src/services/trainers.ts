@@ -6,14 +6,25 @@ import { addDays } from "../clock.js";
 import type {
   CreateTrainerRequest,
   Datum,
+  Snapshot,
   Trainer,
   TrainerJob,
   TrainerOp,
   TrainerStatus,
 } from "../contracts.js";
-import { tensorLength, type TRAINER_OP_TYPES } from "../contracts/trainers.js";
+import {
+  tensorLength,
+  type PER_TOKEN_FIELDS,
+  type TRAINER_OP_TYPES,
+} from "../contracts/trainers.js";
 import type { AppDependencies } from "../deps.js";
-import { conflict, forbidden, invalid, notFound } from "../errors.js";
+import {
+  conflict,
+  forbidden,
+  invalid,
+  notFound,
+  unavailable,
+} from "../errors.js";
 import { ObjectExistsError } from "../storage/types.js";
 import { createOnce, type Created } from "../idempotency.js";
 import { TRAINER_MAX_SEQ_LEN } from "../planner.js";
@@ -94,6 +105,15 @@ const chatTokenBound = (d: { messages: unknown[]; tools?: unknown }): number =>
   64 * d.messages.length +
   1024;
 
+/** The per-token fields each loss reads (a token datum without one is refused). */
+const LOSS_READS: Record<string, readonly (typeof PER_TOKEN_FIELDS)[number][]> =
+  {
+    cross_entropy: ["weights"],
+    linear: ["coefficients"],
+    importance_sampling: ["weights", "sampling_logprobs", "advantages"],
+    ppo: ["weights", "sampling_logprobs", "advantages"],
+  };
+
 const isTokens = (d: Datum): d is Extract<Datum, { tokens: unknown }> =>
   "tokens" in d;
 
@@ -139,6 +159,13 @@ export const statusOf = (
   }
 };
 
+/** Phase 2 routes whose implementation lands right after the wire contract. */
+const notYet = () =>
+  unavailable(
+    "not_implemented",
+    "This trainer route is in the wire contract but not served by this build yet.",
+  );
+
 const isOpen = (t: TrainerRecord): boolean =>
   t.status !== "completed" && t.status !== "failed";
 
@@ -183,6 +210,27 @@ export interface TrainerService {
       wait: number;
     },
   ): Promise<Page<TrainerOp>>;
+  /** The finished ops among `ids` (either lane), waiting up to `waitS` for the first. */
+  waitOps(
+    workspaceId: string,
+    id: string,
+    ids: string[],
+    waitS: number,
+  ): Promise<TrainerOp[]>;
+  listSnapshots(workspaceId: string, id: string): Promise<Snapshot[]>;
+  releaseSnapshot(
+    workspaceId: string,
+    id: string,
+    seq: number,
+  ): Promise<Snapshot>;
+  /** Enqueues a sample-lane op on snapshot `seq`; idempotent on `body.request_key`. */
+  submitSample(
+    workspaceId: string,
+    id: string,
+    seq: number,
+    body: { request_key: string; deadline_s: number } & Record<string, unknown>,
+    raw: string,
+  ): Promise<{ op: TrainerOp; created: boolean }>;
 
   // Worker protocol.
   ready(
@@ -216,6 +264,8 @@ export interface TrainerService {
       request_url: string | null;
     } | null;
     close: boolean;
+    samples: number;
+    snapshots: number[];
   }>;
   opResult(
     principal: AuthPrincipal,
@@ -232,6 +282,37 @@ export interface TrainerService {
       checkpoint_id?: string | undefined;
       upload_id?: string | undefined;
       manifest?: Record<string, unknown> | undefined;
+    },
+  ): Promise<{ accepted: boolean }>;
+  claimSamples(
+    principal: AuthPrincipal,
+    id: string,
+    body: {
+      worker_id: string;
+      attempt: number;
+      max_tokens: number;
+      gather_ms: number;
+    },
+  ): Promise<{
+    ops: {
+      id: string;
+      snapshot_seq: number;
+      request: Record<string, unknown> | null;
+      request_url: string | null;
+    }[];
+  }>;
+  sampleResult(
+    principal: AuthPrincipal,
+    id: string,
+    opId: string,
+    body: {
+      worker_id: string;
+      attempt: number;
+      status: "done" | "failed" | "requeue";
+      result?: Record<string, unknown> | undefined;
+      error?: TrainerOpError | undefined;
+      tokens: number;
+      compute_ms: number;
     },
   ): Promise<{ accepted: boolean }>;
   saveState(
@@ -326,6 +407,11 @@ export const createTrainerService = (
     step: t.step,
     next_seq: t.next_seq + 1,
     pending_ops: t.pending_ops,
+    closing: t.close_seq !== null && isOpen(t),
+    max_snapshots: 4,
+    snapshot_ttl_s: 600,
+    sample_queue: { queued: 0, running: 0 },
+    utilization: { train_s: 0, sample_s: 0, ready_s: 0 },
     usage: { tokens: t.tokens, cost_usd: t.cost_usd },
     max_cost_usd: t.max_cost_usd,
     reserved_cost_usd: costForTokens(
@@ -384,6 +470,9 @@ export const createTrainerService = (
     id: op.id,
     trainer_id: op.trainer_id,
     seq: op.seq,
+    lane: "train",
+    snapshot_seq: null,
+    request_key: null,
     type: op.type as OpType,
     status: op.status,
     ...(op.result
@@ -396,6 +485,7 @@ export const createTrainerService = (
       : null,
     error: op.error,
     usage: { tokens: op.tokens, cost_usd: op.cost_usd },
+    compute_ms: null,
     created_at: op.created_at,
     started_at: op.started_at,
     finished_at: op.finished_at,
@@ -473,12 +563,13 @@ export const createTrainerService = (
       const data = body.data as Datum[];
       const loss = body.loss as { type: string } | undefined;
       let total = 0;
+      const reads = loss ? LOSS_READS[loss.type] : undefined;
       data.forEach((d, i) => {
         if (!isTokens(d)) {
-          if (loss?.type === "linear") {
+          if (loss && loss.type !== "cross_entropy") {
             throw invalid(
               "invalid_datum",
-              `data[${i}] is a chat; the linear loss reads per-token coefficients, so send tokens.`,
+              `data[${i}] is a chat; the ${loss.type} loss reads per-token ${(reads ?? []).join(", ")}, so send tokens.`,
             );
           }
           total += chatTokenBound(d);
@@ -486,16 +577,11 @@ export const createTrainerService = (
         }
         const n = tensorLength(d.tokens);
         if (n > t.max_seq_len) throw tooLong(`data[${i}]`, n);
-        if (loss?.type === "cross_entropy" && d.weights === undefined) {
+        const missing = (reads ?? []).filter((k) => d[k] === undefined);
+        if (loss && missing.length > 0) {
           throw invalid(
             "invalid_datum",
-            `data[${i}] has no weights: cross_entropy trains the tokens they mark.`,
-          );
-        }
-        if (loss?.type === "linear" && d.coefficients === undefined) {
-          throw invalid(
-            "invalid_datum",
-            `data[${i}] has no coefficients: the linear loss reads them.`,
+            `data[${i}] has no ${missing.join(" or ")}: the ${loss.type} loss reads ${(reads ?? []).join(", ")}.`,
           );
         }
         total += n;
@@ -1012,6 +1098,13 @@ export const createTrainerService = (
       };
     },
 
+    waitOps: () => Promise.reject(notYet()),
+    listSnapshots: () => Promise.reject(notYet()),
+    releaseSnapshot: () => Promise.reject(notYet()),
+    submitSample: () => Promise.reject(notYet()),
+    claimSamples: () => Promise.reject(notYet()),
+    sampleResult: () => Promise.reject(notYet()),
+
     ready: async (principal, id, body) => {
       const job = leased(principal, id, await store.jobs.getById(id), body);
       const t0 = await loadById(id);
@@ -1053,7 +1146,14 @@ export const createTrainerService = (
 
         return null;
       });
-      if (!answer?.op) return { op: null, close: answer?.close ?? false };
+      if (!answer?.op) {
+        return {
+          op: null,
+          close: answer?.close ?? false,
+          samples: 0,
+          snapshots: [],
+        };
+      }
       const op = answer.op;
 
       return {
@@ -1067,6 +1167,8 @@ export const createTrainerService = (
             : null,
         },
         close: false,
+        samples: 0,
+        snapshots: [],
       };
     },
 

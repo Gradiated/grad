@@ -517,6 +517,10 @@ type CreateTrainerRequest struct {
 	Name         *string `json:"name,omitempty"`
 	// AutosaveEvery Save the state every N optimizer steps (between ops), so a lost worker costs at most N steps.
 	AutosaveEvery *int `json:"autosave_every,omitempty"`
+	// MaxSnapshots Snapshots (frozen copies of the adapter to sample from) it may hold at once, pending or live; one more is `409 too_many_snapshots`. Each is an adapter-sized copy in GPU memory (about 350 MB at 8B rank 32).
+	MaxSnapshots *int `json:"max_snapshots,omitempty"`
+	// SnapshotTTLS A snapshot with no sample queued or running for this long is released (a crashed client's snapshots don't hold the slots).
+	SnapshotTTLS *int `json:"snapshot_ttl_s,omitempty"`
 }
 
 // CreateUploadRequest is generated from the OpenAPI schema.
@@ -639,13 +643,15 @@ type DatasetRecordsPage struct {
 
 // Datum is a union of object shapes; set the fields of exactly one variant.
 type Datum struct {
-	Tokens       *Tensor          `json:"tokens,omitempty"`
-	Weights      *Tensor          `json:"weights,omitempty"`
-	Coefficients *Tensor          `json:"coefficients,omitempty"`
-	Messages     []ChatMessage    `json:"messages,omitempty"`
-	Tools        []map[string]any `json:"tools,omitempty"`
-	TrainOn      *DatumTrainOn    `json:"train_on,omitempty"`
-	Thinking     *DatumThinking   `json:"thinking,omitempty"`
+	Tokens           *Tensor          `json:"tokens,omitempty"`
+	Weights          *Tensor          `json:"weights,omitempty"`
+	Coefficients     *Tensor          `json:"coefficients,omitempty"`
+	SamplingLogprobs *Tensor          `json:"sampling_logprobs,omitempty"`
+	Advantages       *Tensor          `json:"advantages,omitempty"`
+	Messages         []ChatMessage    `json:"messages,omitempty"`
+	Tools            []map[string]any `json:"tools,omitempty"`
+	TrainOn          *DatumTrainOn    `json:"train_on,omitempty"`
+	Thinking         *DatumThinking   `json:"thinking,omitempty"`
 }
 
 // DatumThinking is an enumeration of allowed values.
@@ -1161,6 +1167,8 @@ type ForwardBackwardRequest struct {
 	Seq  int         `json:"seq"`
 	Data []Datum     `json:"data"`
 	Loss TrainerLoss `json:"loss"`
+	// Temperature Divides the (soft-capped) logits before the log-softmax: the log-probs are those of the distribution sampled at this temperature. The RL losses need the sampling temperature here.
+	Temperature *float64 `json:"temperature,omitempty"`
 }
 
 // ForwardBackwardResult is generated from the OpenAPI schema.
@@ -1188,19 +1196,11 @@ type ForwardRequest struct {
 	// Seq This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`.
 	Seq  int     `json:"seq"`
 	Data []Datum `json:"data"`
-	// Weights current: the trained adapter; base: the base model (the LoRA disabled in place); initial: the adapter the trainer started from (a from_artifact's; a fresh LoRA's is the base). Reference log-probs without a second model.
-	Weights *ForwardRequestWeights `json:"weights,omitempty"`
+	// Weights current: the trained adapter; base: the base model (the LoRA disabled in place); initial: the adapter the trainer started from (a from_artifact's; a fresh LoRA's is the base); `snapshot:<seq>`: a live snapshot's frozen weights (exact PPO ratios against the weights that sampled). Reference log-probs without a second model.
+	Weights *string `json:"weights,omitempty"`
+	// Temperature Divides the (soft-capped) logits before the log-softmax: the log-probs are those of the distribution sampled at this temperature. The RL losses need the sampling temperature here.
+	Temperature *float64 `json:"temperature,omitempty"`
 }
-
-// ForwardRequestWeights current: the trained adapter; base: the base model (the LoRA disabled in place); initial: the adapter the trainer started from (a from_artifact's; a fresh LoRA's is the base). Reference log-probs without a second model.
-type ForwardRequestWeights string
-
-// Values of ForwardRequestWeights.
-const (
-	ForwardRequestWeightsCurrent ForwardRequestWeights = "current"
-	ForwardRequestWeightsBase    ForwardRequestWeights = "base"
-	ForwardRequestWeightsInitial ForwardRequestWeights = "initial"
-)
 
 // ForwardResult `logprobs`: per datum, float32 length T, the log-prob of `tokens[i]` given `tokens[:i]` (`[0]` is 0). The loss fields and metrics are cross_entropy over the weights when every datum has them, else null.
 type ForwardResult struct {
@@ -1383,6 +1383,21 @@ const (
 	ImportableArtifactFormatRouterBundle       ImportableArtifactFormat = "router_bundle"
 	ImportableArtifactFormatDecisionBundle     ImportableArtifactFormat = "decision_bundle"
 	ImportableArtifactFormatRewardBundle       ImportableArtifactFormat = "reward_bundle"
+)
+
+// ImportanceSamplingLoss `scale * sum(w * -(r * A))` with `r = exp(logprob - sampling_logprob)`: the off-policy policy gradient. Reads token datums' `weights`, `sampling_logprobs` and `advantages`; send `temperature` equal to the sampling temperature.
+type ImportanceSamplingLoss struct {
+	Type ImportanceSamplingLossType `json:"type"`
+	// Scale Default `1 / sum(weights)` of this call.
+	Scale *float64 `json:"scale,omitempty"`
+}
+
+// ImportanceSamplingLossType is an enumeration of allowed values.
+type ImportanceSamplingLossType string
+
+// Values of ImportanceSamplingLossType.
+const (
+	ImportanceSamplingLossTypeImportanceSampling ImportanceSamplingLossType = "importance_sampling"
 )
 
 // InterruptionReason Why an attempt ended without a result: lease_lost (the worker was lost: it stopped heartbeating after a crash, kill or network failure), compute_reclaimed (the GPU was reclaimed; the worker saved a checkpoint when it had time and handed the run back), worker_error (the worker hit an unexpected error and handed the run back), oom (CUDA out of memory).
@@ -1649,6 +1664,11 @@ type ListTrainerOpsResponse struct {
 	Data []TrainerOp `json:"data"`
 	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
 	NextCursor *string `json:"next_cursor"`
+}
+
+// ListTrainerSnapshotsResponse is generated from the OpenAPI schema.
+type ListTrainerSnapshotsResponse struct {
+	Data []Snapshot `json:"data"`
 }
 
 // ListTrainersParams holds the query and header parameters of ListTrainers.
@@ -2087,6 +2107,23 @@ type PostEvalScoresResponse struct {
 	Status             EvalStatus `json:"status"`
 	PendingLocalScores int        `json:"pending_local_scores"`
 }
+
+// PpoLoss `scale * sum(w * -min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A))` with `r = exp(logprob - sampling_logprob)`: PPO's clipped surrogate. Reads `weights`, `sampling_logprobs` and `advantages`.
+type PpoLoss struct {
+	Type PpoLossType `json:"type"`
+	// Scale Default `1 / sum(weights)` of this call.
+	Scale    *float64 `json:"scale,omitempty"`
+	ClipLow  *float64 `json:"clip_low,omitempty"`
+	ClipHigh *float64 `json:"clip_high,omitempty"`
+}
+
+// PpoLossType is an enumeration of allowed values.
+type PpoLossType string
+
+// Values of PpoLossType.
+const (
+	PpoLossTypePpo PpoLossType = "ppo"
+)
 
 // PromoteCheckpointRequest is generated from the OpenAPI schema.
 type PromoteCheckpointRequest struct {
@@ -2780,12 +2817,33 @@ const (
 	RunStatusStoppedBalance RunStatus = "stopped_balance"
 )
 
+// SampleContinuation The next turn of a multi-turn rollout: `tokens` is the trajectory so far (prompt and sampled tokens, ending with the last sampled turn's end-of-turn token), `messages` the whole conversation ending with the environment's new messages. The worker renders the conversation with the pinned template; when it starts with `decode(tokens)` the prompt is `tokens` plus the rendered rest (sampled tokens are never re-tokenized), else the template rewrote history and the prompt is a fresh render (`reset: true`). `max_tokens` is clamped to what fits `max_seq_len`; no room at all is `finish_reason: context_full` with no tokens.
+type SampleContinuation struct {
+	Tokens   Tensor                      `json:"tokens"`
+	Messages []ChatMessage               `json:"messages"`
+	Tools    []map[string]any            `json:"tools,omitempty"`
+	Thinking *SampleContinuationThinking `json:"thinking,omitempty"`
+	// PreserveThinking Keep earlier turns' reasoning in the render, so a new user turn doesn't rewrite history (no reset) on templates that drop it.
+	PreserveThinking *bool `json:"preserve_thinking,omitempty"`
+}
+
+// SampleContinuationThinking is an enumeration of allowed values.
+type SampleContinuationThinking string
+
+// Values of SampleContinuationThinking.
+const (
+	SampleContinuationThinkingAuto SampleContinuationThinking = "auto"
+	SampleContinuationThinkingOn   SampleContinuationThinking = "on"
+	SampleContinuationThinkingOff  SampleContinuationThinking = "off"
+)
+
 // SamplePrompt is a union of object shapes; set the fields of exactly one variant.
 type SamplePrompt struct {
 	Tokens   *Tensor               `json:"tokens,omitempty"`
 	Messages []ChatMessage         `json:"messages,omitempty"`
 	Tools    []map[string]any      `json:"tools,omitempty"`
 	Thinking *SamplePromptThinking `json:"thinking,omitempty"`
+	Continue *SampleContinuation   `json:"continue,omitempty"`
 }
 
 // SamplePromptThinking is an enumeration of allowed values.
@@ -2809,10 +2867,11 @@ type SampleRequest struct {
 	TopP        *float64       `json:"top_p,omitempty"`
 	// Stop Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`.
 	Stop []any `json:"stop,omitempty"`
-	Seed *int  `json:"seed,omitempty"`
+	// Seed Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).
+	Seed *int `json:"seed,omitempty"`
 }
 
-// SampleResult Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.
+// SampleResult Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.
 type SampleResult struct {
 	Type    SampleResultType          `json:"type"`
 	Results []SampleResultResultsItem `json:"results"`
@@ -2820,8 +2879,10 @@ type SampleResult struct {
 
 // SampleResultResultsItem is generated from the OpenAPI schema.
 type SampleResultResultsItem struct {
-	PromptTokens Tensor          `json:"prompt_tokens"`
-	Samples      []TrainerSample `json:"samples"`
+	PromptTokens Tensor `json:"prompt_tokens"`
+	// Reset A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta (the trajectory starts a new segment). False for other prompts.
+	Reset   bool            `json:"reset"`
+	Samples []TrainerSample `json:"samples"`
 }
 
 // SampleResultType is an enumeration of allowed values.
@@ -2830,6 +2891,43 @@ type SampleResultType string
 // Values of SampleResultType.
 const (
 	SampleResultTypeSample SampleResultType = "sample"
+)
+
+// SampledAssistantMessage The sample parsed with the base's template (reasoning and OpenAI-style tool calls, `arguments` a JSON string), from its tokens decoded with special tokens kept. Unparseable markup stays in `content` and `parsed` is false.
+type SampledAssistantMessage struct {
+	Role             SampledAssistantMessageRole            `json:"role"`
+	Content          string                                 `json:"content"`
+	ReasoningContent *string                                `json:"reasoning_content,omitempty"`
+	ToolCalls        []SampledAssistantMessageToolCallsItem `json:"tool_calls,omitempty"`
+}
+
+// SampledAssistantMessageRole is an enumeration of allowed values.
+type SampledAssistantMessageRole string
+
+// Values of SampledAssistantMessageRole.
+const (
+	SampledAssistantMessageRoleAssistant SampledAssistantMessageRole = "assistant"
+)
+
+// SampledAssistantMessageToolCallsItem is generated from the OpenAPI schema.
+type SampledAssistantMessageToolCallsItem struct {
+	ID       string                                       `json:"id"`
+	Type     SampledAssistantMessageToolCallsItemType     `json:"type"`
+	Function SampledAssistantMessageToolCallsItemFunction `json:"function"`
+}
+
+// SampledAssistantMessageToolCallsItemFunction is generated from the OpenAPI schema.
+type SampledAssistantMessageToolCallsItemFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// SampledAssistantMessageToolCallsItemType is an enumeration of allowed values.
+type SampledAssistantMessageToolCallsItemType string
+
+// Values of SampledAssistantMessageToolCallsItemType.
+const (
+	SampledAssistantMessageToolCallsItemTypeFunction SampledAssistantMessageToolCallsItemType = "function"
 )
 
 // SaveStateRequest is generated from the OpenAPI schema.
@@ -2889,6 +2987,72 @@ type SetSecretRequest struct {
 	// AllowedHosts Hosts (`host[:port]`, or URLs) this secret may be sent to: a source's host, huggingface.co for HF imports, a logger's host. Default: the public hosts of the supported providers (cloud.langfuse.com, us.cloud.langfuse.com, api.smith.langchain.com, eu.api.smith.langchain.com, api.braintrust.dev, us.posthog.com, eu.posthog.com, app.phoenix.arize.com, huggingface.co, api.wandb.ai). A secret for a self-hosted tool must name its host. Replacing a secret replaces its hosts.
 	AllowedHosts []string `json:"allowed_hosts,omitempty"`
 }
+
+// Snapshot is generated from the OpenAPI schema.
+type Snapshot struct {
+	TrainerID string `json:"trainer_id"`
+	// Seq The snapshot op's seq: its id within the trainer.
+	Seq int `json:"seq"`
+	// Step The optimizer step it froze (null while pending).
+	Step         *int           `json:"step"`
+	Status       SnapshotStatus `json:"status"`
+	CreatedAt    string         `json:"created_at"`
+	LastSampleAt *string        `json:"last_sample_at"`
+	ReleasedAt   *string        `json:"released_at"`
+}
+
+// SnapshotRequest Freeze the adapter as it is after the ops before this one: a snapshot to sample from (`/snapshots/{seq}/sample`) while training goes on.
+type SnapshotRequest struct {
+	// Seq This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`.
+	Seq int `json:"seq"`
+}
+
+// SnapshotResult is generated from the OpenAPI schema.
+type SnapshotResult struct {
+	Type     SnapshotResultType     `json:"type"`
+	Snapshot SnapshotResultSnapshot `json:"snapshot"`
+}
+
+// SnapshotResultSnapshot is generated from the OpenAPI schema.
+type SnapshotResultSnapshot struct {
+	Seq  int `json:"seq"`
+	Step int `json:"step"`
+}
+
+// SnapshotResultType is an enumeration of allowed values.
+type SnapshotResultType string
+
+// Values of SnapshotResultType.
+const (
+	SnapshotResultTypeSnapshot SnapshotResultType = "snapshot"
+)
+
+// SnapshotSampleRequest is generated from the OpenAPI schema.
+type SnapshotSampleRequest struct {
+	Prompts     []SamplePrompt `json:"prompts"`
+	NumSamples  *int           `json:"num_samples,omitempty"`
+	MaxTokens   int            `json:"max_tokens"`
+	Temperature *float64       `json:"temperature,omitempty"`
+	TopP        *float64       `json:"top_p,omitempty"`
+	// Stop Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`.
+	Stop []any `json:"stop,omitempty"`
+	// Seed Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).
+	Seed *int `json:"seed,omitempty"`
+	// RequestKey Makes the POST idempotent: a resend with the same key and body returns the op it created (200); the same key with another body is `409 request_key_conflict`.
+	RequestKey string `json:"request_key"`
+	// DeadlineS A sample still queued this long after its POST fails `deadline_exceeded`, unrun and unbilled (a crashed client's turns don't run).
+	DeadlineS *int `json:"deadline_s,omitempty"`
+}
+
+// SnapshotStatus pending: its op has not run yet (samples queue and run once it has); live: frozen weights on the worker; released: gone (its queued samples failed `snapshot_released`).
+type SnapshotStatus string
+
+// Values of SnapshotStatus.
+const (
+	SnapshotStatusPending  SnapshotStatus = "pending"
+	SnapshotStatusLive     SnapshotStatus = "live"
+	SnapshotStatusReleased SnapshotStatus = "released"
+)
 
 // Source An observability provider synced into one dataset. A source feeds exactly one dataset; a dataset can have several sources. Deleting the dataset deletes its sources; removing a source keeps the dataset.
 type Source struct {
@@ -3089,10 +3253,18 @@ type Trainer struct {
 	Step int `json:"step"`
 	// NextSeq The `seq` the next op must carry.
 	NextSeq int `json:"next_seq"`
-	// PendingOps Ops submitted and not finished yet.
-	PendingOps int          `json:"pending_ops"`
-	Usage      TrainerUsage `json:"usage"`
-	MaxCostUSD float64      `json:"max_cost_usd"`
+	// PendingOps Train-lane ops (the seq-ordered ones) submitted and not finished yet.
+	PendingOps int `json:"pending_ops"`
+	// Closing `close` was called: the ops already submitted run (or failed, with abort), then it closes. It takes no new op.
+	Closing      bool `json:"closing"`
+	MaxSnapshots int  `json:"max_snapshots"`
+	SnapshotTTLS int  `json:"snapshot_ttl_s"`
+	// SampleQueue Sample-lane ops (snapshot samples) waiting and running. At most 1024 together (`429 sample_queue_full`).
+	SampleQueue TrainerSampleQueue `json:"sample_queue"`
+	// Utilization Cumulative worker compute time per lane (`train_s`: train-lane ops, `sample_s`: sample-lane batches) and wall time spent loaded (`ready_s`). The GPU's busy fraction over an interval is the change in `train_s + sample_s` over the change in `ready_s`.
+	Utilization TrainerUtilization `json:"utilization"`
+	Usage       TrainerUsage       `json:"usage"`
+	MaxCostUSD  float64            `json:"max_cost_usd"`
 	// ReservedCostUSD The worst-case cost of the pending ops. An op is refused (`budget_exceeded`) when spent + reserved + its worst case would pass `max_cost_usd`.
 	ReservedCostUSD       float64 `json:"reserved_cost_usd"`
 	PricePerMillionTokens float64 `json:"price_per_million_tokens"`
@@ -3157,15 +3329,28 @@ type TrainerExportRequest struct {
 type TrainerLoss struct {
 	Type TrainerLossType `json:"type"`
 	// Scale Multiplies `sum(weights * -logprobs)`. Default `1 / sum(weights)` of this call (the mean over trained tokens, SFTRecipe's per_token). Splitting one batch across calls: pass `1 / sum(weights)` of the whole batch.
-	Scale *float64 `json:"scale,omitempty"`
+	Scale    *float64 `json:"scale,omitempty"`
+	ClipLow  *float64 `json:"clip_low,omitempty"`
+	ClipHigh *float64 `json:"clip_high,omitempty"`
 }
 
-// TrainerLossMetrics is generated from the OpenAPI schema.
+// TrainerLossMetrics Over the tokens the loss reads. The RL fields come with `importance_sampling` and `ppo`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.
 type TrainerLossMetrics struct {
 	Tokens int `json:"tokens"`
 	// TrainedTokens Tokens the loss reads (nonzero weight or coefficient).
 	TrainedTokens int     `json:"trained_tokens"`
 	TokenAccuracy float64 `json:"token_accuracy"`
+	Truncated     *int    `json:"truncated,omitempty"`
+	// KLSampleTrain RL losses: mean(sampling_logprob - logprob) over the trained tokens (k1; it can cancel to about 0).
+	KLSampleTrain *float64 `json:"kl_sample_train,omitempty"`
+	// KLSampleTrainV2 RL losses: 0.5 * mean((sampling_logprob - logprob)^2).
+	KLSampleTrainV2 *float64 `json:"kl_sample_train_v2,omitempty"`
+	// SampleTrainMaxDiff RL losses: max |sampling_logprob - logprob|.
+	SampleTrainMaxDiff *float64 `json:"sample_train_max_diff,omitempty"`
+	RatioMean          *float64 `json:"ratio_mean,omitempty"`
+	RatioMax           *float64 `json:"ratio_max,omitempty"`
+	// ClipFraction ppo: the share of trained tokens whose ratio was clipped (their gradient is 0).
+	ClipFraction *float64 `json:"clip_fraction,omitempty"`
 }
 
 // TrainerLossType is an enumeration of allowed values.
@@ -3173,27 +3358,37 @@ type TrainerLossType string
 
 // Values of TrainerLossType.
 const (
-	TrainerLossTypeCrossEntropy TrainerLossType = "cross_entropy"
-	TrainerLossTypeLinear       TrainerLossType = "linear"
+	TrainerLossTypeCrossEntropy       TrainerLossType = "cross_entropy"
+	TrainerLossTypeLinear             TrainerLossType = "linear"
+	TrainerLossTypeImportanceSampling TrainerLossType = "importance_sampling"
+	TrainerLossTypePpo                TrainerLossType = "ppo"
 )
 
 // TrainerOp is generated from the OpenAPI schema.
 type TrainerOp struct {
 	// ID `op_` and 24 hex.
-	ID        string           `json:"id"`
-	TrainerID string           `json:"trainer_id"`
-	Seq       int              `json:"seq"`
-	Type      TrainerOpType    `json:"type"`
-	Status    TrainerOpStatus  `json:"status"`
-	Result    *TrainerOpResult `json:"result,omitempty"`
+	ID        string `json:"id"`
+	TrainerID string `json:"trainer_id"`
+	// Seq Its place in the train lane; null on the sample lane.
+	Seq  *int          `json:"seq"`
+	Lane TrainerOpLane `json:"lane"`
+	// SnapshotSeq A snapshot sample: the snapshot it samples from.
+	SnapshotSeq *int `json:"snapshot_seq"`
+	// RequestKey A snapshot sample's idempotency key.
+	RequestKey *string          `json:"request_key"`
+	Type       TrainerOpType    `json:"type"`
+	Status     TrainerOpStatus  `json:"status"`
+	Result     *TrainerOpResult `json:"result,omitempty"`
 	// ResultURL A result over 256 KiB (forward log-probs, samples): a presigned GET of its JSON, valid 15 minutes. Results are kept 24 hours.
 	ResultURL *string `json:"result_url"`
-	// Error Why it failed: `invalid_datum`, `trainer_lost` (the worker died; ops after its last saved state are gone), `trainer_closed`, `op_failed`, `result_expired`.
-	Error      *TrainerOpError `json:"error"`
-	Usage      TrainerUsage    `json:"usage"`
-	CreatedAt  string          `json:"created_at"`
-	StartedAt  *string         `json:"started_at"`
-	FinishedAt *string         `json:"finished_at"`
+	// Error Why it failed: `invalid_datum`, `invalid_continuation`, `trainer_lost` (the worker died; ops after its last saved state are gone), `trainer_closed`, `op_failed`, `result_expired`, `snapshot_released`, `deadline_exceeded`, `result_too_large`.
+	Error *TrainerOpError `json:"error"`
+	Usage TrainerUsage    `json:"usage"`
+	// ComputeMs Worker compute time (a sample-lane op: its batch's, shared by the ops batched together). `started_at` is when the worker took the op, which may be before it ran (prefetch).
+	ComputeMs  *int    `json:"compute_ms"`
+	CreatedAt  string  `json:"created_at"`
+	StartedAt  *string `json:"started_at"`
+	FinishedAt *string `json:"finished_at"`
 }
 
 // TrainerOpError `trainer_lost` also carries `checkpoint_id`, `step` and `last_applied_seq`: what to resume from and how many ops that loses.
@@ -3231,6 +3426,15 @@ func (m *TrainerOpError) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// TrainerOpLane train: the seq-ordered ops; sample: samples from a snapshot, which take no seq and run between train ops.
+type TrainerOpLane string
+
+// Values of TrainerOpLane.
+const (
+	TrainerOpLaneTrain  TrainerOpLane = "train"
+	TrainerOpLaneSample TrainerOpLane = "sample"
+)
+
 // TrainerOpResult is a union of object shapes; set the fields of exactly one variant.
 type TrainerOpResult struct {
 	Type TrainerOpResultType `json:"type"`
@@ -3250,6 +3454,7 @@ type TrainerOpResult struct {
 	Checkpoint *TrainerOpResultCheckpoint   `json:"checkpoint,omitempty"`
 	Artifact   *Artifact                    `json:"artifact,omitempty"`
 	Data       []RenderedDatum              `json:"data,omitempty"`
+	Snapshot   *TrainerOpResultSnapshot     `json:"snapshot,omitempty"`
 }
 
 // TrainerOpResultCheckpoint is generated from the OpenAPI schema.
@@ -3260,8 +3465,16 @@ type TrainerOpResultCheckpoint struct {
 
 // TrainerOpResultResultsItem is generated from the OpenAPI schema.
 type TrainerOpResultResultsItem struct {
-	PromptTokens Tensor          `json:"prompt_tokens"`
-	Samples      []TrainerSample `json:"samples"`
+	PromptTokens Tensor `json:"prompt_tokens"`
+	// Reset A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta (the trajectory starts a new segment). False for other prompts.
+	Reset   bool            `json:"reset"`
+	Samples []TrainerSample `json:"samples"`
+}
+
+// TrainerOpResultSnapshot is generated from the OpenAPI schema.
+type TrainerOpResultSnapshot struct {
+	Seq  int `json:"seq"`
+	Step int `json:"step"`
 }
 
 // TrainerOpResultType is an enumeration of allowed values.
@@ -3276,6 +3489,7 @@ const (
 	TrainerOpResultTypeSaveState       TrainerOpResultType = "save_state"
 	TrainerOpResultTypeExport          TrainerOpResultType = "export"
 	TrainerOpResultTypeRender          TrainerOpResultType = "render"
+	TrainerOpResultTypeSnapshot        TrainerOpResultType = "snapshot"
 )
 
 // TrainerOpStatus is an enumeration of allowed values.
@@ -3301,6 +3515,7 @@ const (
 	TrainerOpTypeSaveState       TrainerOpType = "save_state"
 	TrainerOpTypeExport          TrainerOpType = "export"
 	TrainerOpTypeRender          TrainerOpType = "render"
+	TrainerOpTypeSnapshot        TrainerOpType = "snapshot"
 )
 
 // TrainerRenderRequest is generated from the OpenAPI schema.
@@ -3340,20 +3555,31 @@ const (
 
 // TrainerSample `tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): each token's log-prob in the distribution it was sampled from (the logits over `temperature`, renormalised over the `top_p` nucleus; at `temperature` 0, the plain log-probs), so importance ratios are exact. At temperature 1 and top_p 1 it is what `forward` scores, close but not bit-equal.
 type TrainerSample struct {
-	Tokens       Tensor                    `json:"tokens"`
-	Logprobs     Tensor                    `json:"logprobs"`
-	Text         string                    `json:"text"`
+	Tokens   Tensor `json:"tokens"`
+	Logprobs Tensor `json:"logprobs"`
+	Text     string `json:"text"`
+	// FinishReason stop: a stop token or string; length: `max_tokens` (or, on a `continue`, the room left in `max_seq_len`); context_full: a `continue` with no room left, no tokens.
 	FinishReason TrainerSampleFinishReason `json:"finish_reason"`
+	Message      SampledAssistantMessage   `json:"message"`
+	// Parsed The reply parsed cleanly (no malformed tool call). False: `message.content` holds the raw text, which an environment gets as text.
+	Parsed bool `json:"parsed"`
 }
 
-// TrainerSampleFinishReason is an enumeration of allowed values.
+// TrainerSampleFinishReason stop: a stop token or string; length: `max_tokens` (or, on a `continue`, the room left in `max_seq_len`); context_full: a `continue` with no room left, no tokens.
 type TrainerSampleFinishReason string
 
 // Values of TrainerSampleFinishReason.
 const (
-	TrainerSampleFinishReasonStop   TrainerSampleFinishReason = "stop"
-	TrainerSampleFinishReasonLength TrainerSampleFinishReason = "length"
+	TrainerSampleFinishReasonStop        TrainerSampleFinishReason = "stop"
+	TrainerSampleFinishReasonLength      TrainerSampleFinishReason = "length"
+	TrainerSampleFinishReasonContextFull TrainerSampleFinishReason = "context_full"
 )
+
+// TrainerSampleQueue Sample-lane ops (snapshot samples) waiting and running. At most 1024 together (`429 sample_queue_full`).
+type TrainerSampleQueue struct {
+	Queued  int `json:"queued"`
+	Running int `json:"running"`
+}
 
 // TrainerStatus queued (waiting for a GPU), loading (a worker is loading the base and adapter), ready (running ops), parked (idle: its state is saved and no GPU is held; the next op resumes it), closed, failed (see `error`).
 type TrainerStatus string
@@ -3378,6 +3604,13 @@ type TrainerTokenizer struct {
 type TrainerUsage struct {
 	Tokens  int     `json:"tokens"`
 	CostUSD float64 `json:"cost_usd"`
+}
+
+// TrainerUtilization Cumulative worker compute time per lane (`train_s`: train-lane ops, `sample_s`: sample-lane batches) and wall time spent loaded (`ready_s`). The GPU's busy fraction over an interval is the change in `train_s + sample_s` over the change in `ready_s`.
+type TrainerUtilization struct {
+	TrainS  float64 `json:"train_s"`
+	SampleS float64 `json:"sample_s"`
+	ReadyS  float64 `json:"ready_s"`
 }
 
 // TrajectoryInput is generated from the OpenAPI schema.
@@ -3601,6 +3834,17 @@ type UsageSummary struct {
 	GroupBy  *UsageGroupBy   `json:"group_by"`
 	// Groups With group_by: one entry per group with usage, oldest first for time groups and costliest first otherwise.
 	Groups []UsageGroup `json:"groups"`
+}
+
+// WaitTrainerOpsRequest Long-poll many ops of either lane: answers with the finished ones among `ids` as soon as there is one (or none after `wait_s`).
+type WaitTrainerOpsRequest struct {
+	IDs   []string `json:"ids"`
+	WaitS *float64 `json:"wait_s,omitempty"`
+}
+
+// WaitTrainerOpsResponse is generated from the OpenAPI schema.
+type WaitTrainerOpsResponse struct {
+	Data []TrainerOp `json:"data"`
 }
 
 // WarningEvent is generated from the OpenAPI schema.

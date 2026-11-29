@@ -474,6 +474,8 @@ export class Trainer {
         return api.trainerExport(id, body as unknown as Parameters<typeof api.trainerExport>[1]);
       case "render":
         return api.trainerRender(id, body as unknown as Parameters<typeof api.trainerRender>[1]);
+      case "snapshot":
+        return api.trainerSnapshot(id, body as unknown as Parameters<typeof api.trainerSnapshot>[1]);
     }
   }
 
@@ -532,9 +534,9 @@ export class Trainer {
           }
           const page = await this.#core.api.listTrainerOps(this.id, { afterSeq: lowest - 1, wait: LONG_POLL_S, limit: 200 });
           for (const op of page.data) {
-            const entry = this.#outstanding.get(op.seq);
+            const entry = this.#outstanding.get(op.seq ?? 0);
             if (!entry || !FINISHED.has(op.status)) continue;
-            this.#outstanding.delete(op.seq);
+            this.#outstanding.delete(op.seq ?? 0);
             await this.#settle(entry, op);
           }
           // A long-poll that answered empty at once (a proxy or an old server ignoring wait) must not spin.
@@ -582,9 +584,9 @@ export class Trainer {
     if (!FINISHED.has(op.status)) return true;
     const page = await this.#core.api.listTrainerOps(this.id, { afterSeq: lowest - 1, limit: 200 });
     for (const done of [...page.data, op]) {
-      const pending = this.#outstanding.get(done.seq);
+      const pending = this.#outstanding.get(done.seq ?? 0);
       if (!pending || !FINISHED.has(done.status)) continue;
-      this.#outstanding.delete(done.seq);
+      this.#outstanding.delete(done.seq ?? 0);
       await this.#settle(pending, done);
     }
     return true;

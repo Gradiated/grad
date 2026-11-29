@@ -19,8 +19,15 @@ import {
   ParkResponseSchema,
   RenderRequestSchema,
   SampleRequestSchema,
+  SampleClaimRequestSchema,
+  SampleClaimResponseSchema,
+  SampleResultRequestSchema,
   SaveStateRequestSchema,
   SearchQuerySchema,
+  SnapshotRequestSchema,
+  SnapshotSampleRequestSchema,
+  SnapshotSchema,
+  WaitOpsRequestSchema,
   TrainerCheckpointRequestSchema,
   TrainerCheckpointResponseSchema,
   TrainerOpSchema,
@@ -78,6 +85,11 @@ const OPS = [
     RenderRequestSchema,
     "Render chats with the base's chat template: the exact tokens and weights a messages datum trains",
   ],
+  [
+    "snapshot",
+    SnapshotRequestSchema,
+    "Freeze the adapter as a snapshot to sample from while training goes on",
+  ],
 ] as const;
 
 const camel = (s: string): string =>
@@ -86,6 +98,11 @@ const camel = (s: string): string =>
 const OpParamSchema = z.object({
   id: z.string().min(1).max(200),
   op_id: z.string().min(1).max(200),
+});
+
+const SnapshotParamSchema = z.object({
+  id: z.string().min(1).max(200),
+  seq: z.coerce.number().int().min(1).max(MAX_TRAINER_SEQ),
 });
 
 export const registerTrainerRoutes = (
@@ -301,6 +318,131 @@ export const registerTrainerRoutes = (
     },
   );
 
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/v1/trainers/{id}/ops/wait",
+      operationId: "waitTrainerOps",
+      summary:
+        "Long-poll many ops (either lane): the finished ones among ids, as soon as there is one",
+      tags,
+      request: { params: IdParamSchema, ...jsonBody(WaitOpsRequestSchema) },
+      responses: {
+        200: jsonResponse(
+          z.object({ data: z.array(TrainerOpSchema) }),
+          "The finished ops among ids (none after wait_s).",
+        ),
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const body = c.req.valid("json");
+
+      return c.json(
+        {
+          data: await services.trainers.waitOps(
+            workspaceOf(c, "runs:read"),
+            c.req.valid("param").id,
+            body.ids,
+            body.wait_s,
+          ),
+        },
+        200,
+      );
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/v1/trainers/{id}/snapshots",
+      operationId: "listTrainerSnapshots",
+      summary: "List a trainer's pending and live snapshots",
+      tags,
+      request: { params: IdParamSchema },
+      responses: {
+        200: jsonResponse(
+          z.object({ data: z.array(SnapshotSchema) }),
+          "Snapshots, oldest first.",
+        ),
+        ...defaultErrors,
+      },
+    }),
+    async (c) =>
+      c.json(
+        {
+          data: await services.trainers.listSnapshots(
+            workspaceOf(c, "runs:read"),
+            c.req.valid("param").id,
+          ),
+        },
+        200,
+      ),
+  );
+
+  app.openapi(
+    createRoute({
+      method: "delete",
+      path: "/v1/trainers/{id}/snapshots/{seq}",
+      operationId: "releaseTrainerSnapshot",
+      summary:
+        "Release a snapshot (idempotent): its queued samples fail snapshot_released",
+      tags,
+      request: { params: SnapshotParamSchema },
+      responses: {
+        200: jsonResponse(SnapshotSchema, "The snapshot, released."),
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const { id, seq } = c.req.valid("param");
+
+      return c.json(
+        await services.trainers.releaseSnapshot(
+          workspaceOf(c, "runs:write"),
+          id,
+          seq,
+        ),
+        200,
+      );
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/v1/trainers/{id}/snapshots/{seq}/sample",
+      operationId: "sampleTrainerSnapshot",
+      summary:
+        "Sample from a snapshot on the sample lane (no seq; runs between train ops)",
+      tags,
+      request: {
+        params: SnapshotParamSchema,
+        ...jsonBody(SnapshotSampleRequestSchema),
+      },
+      responses: {
+        200: jsonResponse(
+          TrainerOpSchema,
+          "A resend: the op this request_key created.",
+        ),
+        202: jsonResponse(TrainerOpSchema, "Queued: the op (its future)."),
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const { id, seq } = c.req.valid("param");
+      const { op, created } = await services.trainers.submitSample(
+        workspaceOf(c, "runs:write"),
+        id,
+        seq,
+        c.req.valid("json"),
+        await c.req.text(),
+      );
+
+      return c.json(op, created ? 202 : 200);
+    },
+  );
+
   // -- worker protocol (trainer:worker, checked for /v1/trainer-jobs/*) -------
 
   const worker = (path: string, operationId: string, summary: string) => ({
@@ -460,6 +602,71 @@ export const registerTrainerRoutes = (
         await services.trainers.park(
           principal,
           trainerJob(c.req.valid("param").id),
+          c.req.valid("json"),
+        ),
+        200,
+      );
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      ...worker(
+        "samples/claim",
+        "claimTrainerSamples",
+        "Take a batch of runnable sample-lane ops (one snapshot, one generation config)",
+      ),
+      request: {
+        params: IdParamSchema,
+        ...jsonBody(SampleClaimRequestSchema),
+      },
+      responses: {
+        200: jsonResponse(SampleClaimResponseSchema, "The batch (maybe none)."),
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const principal = requireScope(c, "trainer:worker");
+
+      return c.json(
+        await services.trainers.claimSamples(
+          principal,
+          trainerJob(c.req.valid("param").id),
+          c.req.valid("json"),
+        ),
+        200,
+      );
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      ...worker(
+        "samples/{op_id}/result",
+        "postTrainerSampleResult",
+        "Post a sample-lane op's result, or requeue it",
+      ),
+      request: {
+        params: OpParamSchema,
+        ...jsonBody(SampleResultRequestSchema),
+      },
+      responses: {
+        200: jsonResponse(
+          OpResultResponseSchema,
+          "Stored (false: it already was, or this attempt doesn't run it).",
+        ),
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const principal = requireScope(c, "trainer:worker");
+      const { id, op_id } = c.req.valid("param");
+
+      return c.json(
+        await services.trainers.sampleResult(
+          principal,
+          trainerJob(id),
+          op_id,
           c.req.valid("json"),
         ),
         200,

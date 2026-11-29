@@ -303,6 +303,10 @@ export interface CreateTrainerRequest {
   name?: string | undefined;
   /** Save the state every N optimizer steps (between ops), so a lost worker costs at most N steps. */
   autosaveEvery?: number | undefined;
+  /** Snapshots (frozen copies of the adapter to sample from) it may hold at once, pending or live; one more is `409 too_many_snapshots`. Each is an adapter-sized copy in GPU memory (about 350 MB at 8B rank 32). */
+  maxSnapshots?: number | undefined;
+  /** A snapshot with no sample queued or running for this long is released (a crashed client's snapshots don't hold the slots). */
+  snapshotTtlS?: number | undefined;
 }
 
 export interface CreateUploadRequest {
@@ -382,6 +386,8 @@ export type Datum = {
   tokens: Tensor;
   weights?: Tensor | undefined;
   coefficients?: Tensor | undefined;
+  samplingLogprobs?: Tensor | undefined;
+  advantages?: Tensor | undefined;
 } | {
   messages: Array<ChatMessage>;
   tools?: Array<Record<string, unknown>> | undefined;
@@ -652,6 +658,8 @@ export interface ForwardBackwardRequest {
   seq: number;
   data: Array<Datum>;
   loss: TrainerLoss;
+  /** Divides the (soft-capped) logits before the log-softmax: the log-probs are those of the distribution sampled at this temperature. The RL losses need the sampling temperature here. */
+  temperature?: number | undefined;
 }
 
 export interface ForwardBackwardResult {
@@ -669,8 +677,10 @@ export interface ForwardRequest {
   /** This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`. */
   seq: number;
   data: Array<Datum>;
-  /** current: the trained adapter; base: the base model (the LoRA disabled in place); initial: the adapter the trainer started from (a from_artifact's; a fresh LoRA's is the base). Reference log-probs without a second model. */
-  weights?: "current" | "base" | "initial" | undefined;
+  /** current: the trained adapter; base: the base model (the LoRA disabled in place); initial: the adapter the trainer started from (a from_artifact's; a fresh LoRA's is the base); `snapshot:<seq>`: a live snapshot's frozen weights (exact PPO ratios against the weights that sampled). Reference log-probs without a second model. */
+  weights?: string | undefined;
+  /** Divides the (soft-capped) logits before the log-softmax: the log-probs are those of the distribution sampled at this temperature. The RL losses need the sampling temperature here. */
+  temperature?: number | undefined;
 }
 
 /** `logprobs`: per datum, float32 length T, the log-prob of `tokens[i]` given `tokens[:i]` (`[0]` is 0). The loss fields and metrics are cross_entropy over the weights when every datum has them, else null. */
@@ -757,6 +767,13 @@ export const ImportStatusValues = ["queued", "running", "completed", "failed"] a
 export type ImportableArtifactFormat = "peft_lora" | "merged_safetensors" | "cartridge" | "encoder_safetensors" | "router_bundle" | "decision_bundle" | "reward_bundle";
 
 export const ImportableArtifactFormatValues = ["peft_lora", "merged_safetensors", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle"] as const;
+
+/** `scale * sum(w * -(r * A))` with `r = exp(logprob - sampling_logprob)`: the off-policy policy gradient. Reads token datums' `weights`, `sampling_logprobs` and `advantages`; send `temperature` equal to the sampling temperature. */
+export interface ImportanceSamplingLoss {
+  type: "importance_sampling";
+  /** Default `1 / sum(weights)` of this call. */
+  scale?: number | undefined;
+}
 
 /** Why an attempt ended without a result: lease_lost (the worker was lost: it stopped heartbeating after a crash, kill or network failure), compute_reclaimed (the GPU was reclaimed; the worker saved a checkpoint when it had time and handed the run back), worker_error (the worker hit an unexpected error and handed the run back), oom (CUDA out of memory). */
 export type InterruptionReason = "lease_lost" | "compute_reclaimed" | "worker_error" | "oom";
@@ -1017,6 +1034,15 @@ export interface PostEvalScoresResponse {
   accepted: number;
   status: EvalStatus;
   pendingLocalScores: number;
+}
+
+/** `scale * sum(w * -min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A))` with `r = exp(logprob - sampling_logprob)`: PPO's clipped surrogate. Reads `weights`, `sampling_logprobs` and `advantages`. */
+export interface PpoLoss {
+  type: "ppo";
+  /** Default `1 / sum(weights)` of this call. */
+  scale?: number | undefined;
+  clipLow?: number | undefined;
+  clipHigh?: number | undefined;
 }
 
 export interface PromoteCheckpointRequest {
@@ -1357,13 +1383,25 @@ export type RunStatus = "queued" | "running" | "completed" | "failed" | "cancell
 
 export const RunStatusValues = ["queued", "running", "completed", "failed", "cancelled", "stopped_budget", "stopped_balance"] as const;
 
-/** Prompt tokens, or a chat rendered with the generation header (the result's `prompt_tokens` are what to train on). */
+/** The next turn of a multi-turn rollout: `tokens` is the trajectory so far (prompt and sampled tokens, ending with the last sampled turn's end-of-turn token), `messages` the whole conversation ending with the environment's new messages. The worker renders the conversation with the pinned template; when it starts with `decode(tokens)` the prompt is `tokens` plus the rendered rest (sampled tokens are never re-tokenized), else the template rewrote history and the prompt is a fresh render (`reset: true`). `max_tokens` is clamped to what fits `max_seq_len`; no room at all is `finish_reason: context_full` with no tokens. */
+export interface SampleContinuation {
+  tokens: Tensor;
+  messages: Array<ChatMessage>;
+  tools?: Array<Record<string, unknown>> | undefined;
+  thinking?: "auto" | "on" | "off" | undefined;
+  /** Keep earlier turns' reasoning in the render, so a new user turn doesn't rewrite history (no reset) on templates that drop it. */
+  preserveThinking?: boolean | undefined;
+}
+
+/** Prompt tokens, a chat rendered with the generation header, or the `continue` of a multi-turn rollout (the result's `prompt_tokens` are what to train on). */
 export type SamplePrompt = {
   tokens: Tensor;
 } | {
   messages: Array<ChatMessage>;
   tools?: Array<Record<string, unknown>> | undefined;
   thinking?: "auto" | "on" | "off" | undefined;
+} | {
+  continue: SampleContinuation;
 };
 
 export interface SampleRequest {
@@ -1376,16 +1414,34 @@ export interface SampleRequest {
   topP?: number | undefined;
   /** Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`. */
   stop?: Array<string | number> | undefined;
+  /** Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others). */
   seed?: number | undefined;
 }
 
-/** Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages. */
+/** Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages. */
 export interface SampleResult {
   type: "sample";
   results: Array<{
     promptTokens: Tensor;
+    /** A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta (the trajectory starts a new segment). False for other prompts. */
+    reset: boolean;
     samples: Array<TrainerSample>;
   }>;
+}
+
+/** The sample parsed with the base's template (reasoning and OpenAI-style tool calls, `arguments` a JSON string), from its tokens decoded with special tokens kept. Unparseable markup stays in `content` and `parsed` is false. */
+export interface SampledAssistantMessage {
+  role: "assistant";
+  content: string;
+  reasoningContent?: string | undefined;
+  toolCalls?: Array<{
+    id: string;
+    type: "function";
+    function: {
+      name: string;
+      arguments: string;
+    };
+  }> | undefined;
 }
 
 export interface SaveStateRequest {
@@ -1430,6 +1486,53 @@ export interface SetSecretRequest {
   /** Hosts (`host[:port]`, or URLs) this secret may be sent to: a source's host, huggingface.co for HF imports, a logger's host. Default: the public hosts of the supported providers (cloud.langfuse.com, us.cloud.langfuse.com, api.smith.langchain.com, eu.api.smith.langchain.com, api.braintrust.dev, us.posthog.com, eu.posthog.com, app.phoenix.arize.com, huggingface.co, api.wandb.ai). A secret for a self-hosted tool must name its host. Replacing a secret replaces its hosts. */
   allowedHosts?: Array<string> | undefined;
 }
+
+export interface Snapshot {
+  trainerId: string;
+  /** The snapshot op's seq: its id within the trainer. */
+  seq: number;
+  /** The optimizer step it froze (null while pending). */
+  step: number | null;
+  status: SnapshotStatus;
+  createdAt: string;
+  lastSampleAt: string | null;
+  releasedAt: string | null;
+}
+
+/** Freeze the adapter as it is after the ops before this one: a snapshot to sample from (`/snapshots/{seq}/sample`) while training goes on. */
+export interface SnapshotRequest {
+  /** This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`. */
+  seq: number;
+}
+
+export interface SnapshotResult {
+  type: "snapshot";
+  snapshot: {
+    seq: number;
+    step: number;
+  };
+}
+
+export interface SnapshotSampleRequest {
+  prompts: Array<SamplePrompt>;
+  numSamples?: number | undefined;
+  maxTokens: number;
+  temperature?: number | undefined;
+  topP?: number | undefined;
+  /** Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`. */
+  stop?: Array<string | number> | undefined;
+  /** Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others). */
+  seed?: number | undefined;
+  /** Makes the POST idempotent: a resend with the same key and body returns the op it created (200); the same key with another body is `409 request_key_conflict`. */
+  requestKey: string;
+  /** A sample still queued this long after its POST fails `deadline_exceeded`, unrun and unbilled (a crashed client's turns don't run). */
+  deadlineS?: number | undefined;
+}
+
+/** pending: its op has not run yet (samples queue and run once it has); live: frozen weights on the worker; released: gone (its queued samples failed `snapshot_released`). */
+export type SnapshotStatus = "pending" | "live" | "released";
+
+export const SnapshotStatusValues = ["pending", "live", "released"] as const;
 
 /** An observability provider synced into one dataset. A source feeds exactly one dataset; a dataset can have several sources. Deleting the dataset deletes its sources; removing a source keeps the dataset. */
 export interface Source {
@@ -1553,8 +1656,23 @@ export interface Trainer {
   step: number;
   /** The `seq` the next op must carry. */
   nextSeq: number;
-  /** Ops submitted and not finished yet. */
+  /** Train-lane ops (the seq-ordered ones) submitted and not finished yet. */
   pendingOps: number;
+  /** `close` was called: the ops already submitted run (or failed, with abort), then it closes. It takes no new op. */
+  closing: boolean;
+  maxSnapshots: number;
+  snapshotTtlS: number;
+  /** Sample-lane ops (snapshot samples) waiting and running. At most 1024 together (`429 sample_queue_full`). */
+  sampleQueue: {
+    queued: number;
+    running: number;
+  };
+  /** Cumulative worker compute time per lane (`train_s`: train-lane ops, `sample_s`: sample-lane batches) and wall time spent loaded (`ready_s`). The GPU's busy fraction over an interval is the change in `train_s + sample_s` over the change in `ready_s`. */
+  utilization: {
+    trainS: number;
+    sampleS: number;
+    readyS: number;
+  };
   usage: TrainerUsage;
   maxCostUsd: number;
   /** The worst-case cost of the pending ops. An op is refused (`budget_exceeded`) when spent + reserved + its worst case would pass `max_cost_usd`. */
@@ -1597,28 +1715,48 @@ export interface TrainerExportRequest {
 }
 
 /** A weighted sum over tokens, additive over datums: `scale * sum(w * term)`. */
-export type TrainerLoss = CrossEntropyLoss | LinearLoss;
+export type TrainerLoss = CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss;
 
+/** Over the tokens the loss reads. The RL fields come with `importance_sampling` and `ppo`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness. */
 export interface TrainerLossMetrics {
   tokens: number;
   /** Tokens the loss reads (nonzero weight or coefficient). */
   trainedTokens: number;
   tokenAccuracy: number;
+  truncated?: number | undefined;
+  /** RL losses: mean(sampling_logprob - logprob) over the trained tokens (k1; it can cancel to about 0). */
+  klSampleTrain?: number | undefined;
+  /** RL losses: 0.5 * mean((sampling_logprob - logprob)^2). */
+  klSampleTrainV2?: number | undefined;
+  /** RL losses: max |sampling_logprob - logprob|. */
+  sampleTrainMaxDiff?: number | undefined;
+  ratioMean?: number | undefined;
+  ratioMax?: number | undefined;
+  /** ppo: the share of trained tokens whose ratio was clipped (their gradient is 0). */
+  clipFraction?: number | undefined;
 }
 
 export interface TrainerOp {
   /** `op_` and 24 hex. */
   id: string;
   trainerId: string;
-  seq: number;
+  /** Its place in the train lane; null on the sample lane. */
+  seq: number | null;
+  lane: TrainerOpLane;
+  /** A snapshot sample: the snapshot it samples from. */
+  snapshotSeq: number | null;
+  /** A snapshot sample's idempotency key. */
+  requestKey: string | null;
   type: TrainerOpType;
   status: TrainerOpStatus;
   result?: TrainerOpResult | undefined;
   /** A result over 256 KiB (forward log-probs, samples): a presigned GET of its JSON, valid 15 minutes. Results are kept 24 hours. */
   resultUrl: string | null;
-  /** Why it failed: `invalid_datum`, `trainer_lost` (the worker died; ops after its last saved state are gone), `trainer_closed`, `op_failed`, `result_expired`. */
+  /** Why it failed: `invalid_datum`, `invalid_continuation`, `trainer_lost` (the worker died; ops after its last saved state are gone), `trainer_closed`, `op_failed`, `result_expired`, `snapshot_released`, `deadline_exceeded`, `result_too_large`. */
   error: TrainerOpError | null;
   usage: TrainerUsage;
+  /** Worker compute time (a sample-lane op: its batch's, shared by the ops batched together). `started_at` is when the worker took the op, which may be before it ran (prefetch). */
+  computeMs: number | null;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -1631,16 +1769,21 @@ export interface TrainerOpError {
   [key: string]: unknown;
 }
 
+/** train: the seq-ordered ops; sample: samples from a snapshot, which take no seq and run between train ops. */
+export type TrainerOpLane = "train" | "sample";
+
+export const TrainerOpLaneValues = ["train", "sample"] as const;
+
 /** An op's result once it is done (by `type`); absent while it is pending, and when it is large (then `result_url`). */
-export type TrainerOpResult = ForwardBackwardResult | ForwardResult | OptimStepResult | SampleResult | SaveStateResult | ExportResult | RenderResult;
+export type TrainerOpResult = ForwardBackwardResult | ForwardResult | OptimStepResult | SampleResult | SaveStateResult | ExportResult | RenderResult | SnapshotResult;
 
 export type TrainerOpStatus = "queued" | "running" | "done" | "failed";
 
 export const TrainerOpStatusValues = ["queued", "running", "done", "failed"] as const;
 
-export type TrainerOpType = "forward_backward" | "forward" | "optim_step" | "sample" | "save_state" | "export" | "render";
+export type TrainerOpType = "forward_backward" | "forward" | "optim_step" | "sample" | "save_state" | "export" | "render" | "snapshot";
 
-export const TrainerOpTypeValues = ["forward_backward", "forward", "optim_step", "sample", "save_state", "export", "render"] as const;
+export const TrainerOpTypeValues = ["forward_backward", "forward", "optim_step", "sample", "save_state", "export", "render", "snapshot"] as const;
 
 export interface TrainerRenderRequest {
   /** This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`. */
@@ -1659,7 +1802,11 @@ export interface TrainerSample {
   tokens: Tensor;
   logprobs: Tensor;
   text: string;
-  finishReason: "stop" | "length";
+  /** stop: a stop token or string; length: `max_tokens` (or, on a `continue`, the room left in `max_seq_len`); context_full: a `continue` with no room left, no tokens. */
+  finishReason: "stop" | "length" | "context_full";
+  message: SampledAssistantMessage;
+  /** The reply parsed cleanly (no malformed tool call). False: `message.content` holds the raw text, which an environment gets as text. */
+  parsed: boolean;
 }
 
 /** queued (waiting for a GPU), loading (a worker is loading the base and adapter), ready (running ops), parked (idle: its state is saved and no GPU is held; the next op resumes it), closed, failed (see `error`). */
@@ -1792,6 +1939,12 @@ export interface UsageSummary {
   groupBy: UsageGroupBy | null;
   /** With group_by: one entry per group with usage, oldest first for time groups and costliest first otherwise. */
   groups: Array<UsageGroup>;
+}
+
+/** Long-poll many ops of either lane: answers with the finished ones among `ids` as soon as there is one (or none after `wait_s`). */
+export interface WaitTrainerOpsRequest {
+  ids: Array<string>;
+  waitS?: number | undefined;
 }
 
 export interface WarningEvent {

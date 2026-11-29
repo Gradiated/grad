@@ -243,7 +243,7 @@ fn op_rows(ops: &[TrainerOp]) -> Vec<Vec<String>> {
     ops.iter()
         .map(|op| {
             vec![
-                op.seq.to_string(),
+                op.seq.map_or_else(|| "-".to_string(), |s| s.to_string()),
                 op.r#type.as_str().to_string(),
                 op.status.as_str().to_string(),
                 op_outcome(op),

@@ -2171,7 +2171,7 @@ string_enum! {
     }
 }
 
-/// Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.
+/// Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SampleResult {
@@ -2184,6 +2184,8 @@ pub struct SampleResult {
 #[serde(default)]
 pub struct SampleResultResultsItem {
     pub prompt_tokens: Tensor,
+    /// A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta (the trajectory starts a new segment). False for other prompts.
+    pub reset: bool,
     pub samples: Vec<TrainerSample>,
 }
 
@@ -2191,6 +2193,49 @@ string_enum! {
     /// Allowed values of `SampleResultType`.
     SampleResultType {
         Sample => "sample",
+    }
+}
+
+/// The sample parsed with the base's template (reasoning and OpenAI-style tool calls, `arguments` a JSON string), from its tokens decoded with special tokens kept. Unparseable markup stays in `content` and `parsed` is false.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SampledAssistantMessage {
+    pub role: SampledAssistantMessageRole,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<SampledAssistantMessageToolCallsItem>>,
+}
+
+string_enum! {
+    /// Allowed values of `SampledAssistantMessageRole`.
+    SampledAssistantMessageRole {
+        Assistant => "assistant",
+    }
+}
+
+/// Generated from the OpenAPI schema `SampledAssistantMessageToolCallsItem`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SampledAssistantMessageToolCallsItem {
+    pub id: String,
+    pub r#type: SampledAssistantMessageToolCallsItemType,
+    pub function: SampledAssistantMessageToolCallsItemFunction,
+}
+
+/// Generated from the OpenAPI schema `SampledAssistantMessageToolCallsItemFunction`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SampledAssistantMessageToolCallsItemFunction {
+    pub name: String,
+    pub arguments: String,
+}
+
+string_enum! {
+    /// Allowed values of `SampledAssistantMessageToolCallsItemType`.
+    SampledAssistantMessageToolCallsItemType {
+        Function => "function",
     }
 }
 
@@ -2230,6 +2275,29 @@ pub struct ScoreDatasetRequest {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<i64>,
+}
+
+/// Generated from the OpenAPI schema `SnapshotResult`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnapshotResult {
+    pub r#type: SnapshotResultType,
+    pub snapshot: SnapshotResultSnapshot,
+}
+
+/// Generated from the OpenAPI schema `SnapshotResultSnapshot`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnapshotResultSnapshot {
+    pub seq: i64,
+    pub step: i64,
+}
+
+string_enum! {
+    /// Allowed values of `SnapshotResultType`.
+    SnapshotResultType {
+        Snapshot => "snapshot",
+    }
 }
 
 /// Generated from the OpenAPI schema `SplitSpec`.
@@ -2325,8 +2393,16 @@ pub struct Trainer {
     pub step: i64,
     /// The `seq` the next op must carry.
     pub next_seq: i64,
-    /// Ops submitted and not finished yet.
+    /// Train-lane ops (the seq-ordered ones) submitted and not finished yet.
     pub pending_ops: i64,
+    /// `close` was called: the ops already submitted run (or failed, with abort), then it closes. It takes no new op.
+    pub closing: bool,
+    pub max_snapshots: i64,
+    pub snapshot_ttl_s: i64,
+    /// Sample-lane ops (snapshot samples) waiting and running. At most 1024 together (`429 sample_queue_full`).
+    pub sample_queue: TrainerSampleQueue,
+    /// Cumulative worker compute time per lane (`train_s`: train-lane ops, `sample_s`: sample-lane batches) and wall time spent loaded (`ready_s`). The GPU's busy fraction over an interval is the change in `train_s + sample_s` over the change in `ready_s`.
+    pub utilization: TrainerUtilization,
     pub usage: TrainerUsage,
     pub max_cost_usd: f64,
     /// The worst-case cost of the pending ops. An op is refused (`budget_exceeded`) when spent + reserved + its worst case would pass `max_cost_usd`.
@@ -2367,7 +2443,7 @@ string_enum! {
     }
 }
 
-/// Generated from the OpenAPI schema `TrainerLossMetrics`.
+/// Over the tokens the loss reads. The RL fields come with `importance_sampling` and `ppo`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrainerLossMetrics {
@@ -2375,6 +2451,24 @@ pub struct TrainerLossMetrics {
     /// Tokens the loss reads (nonzero weight or coefficient).
     pub trained_tokens: i64,
     pub token_accuracy: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<i64>,
+    /// RL losses: mean(sampling_logprob - logprob) over the trained tokens (k1; it can cancel to about 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kl_sample_train: Option<f64>,
+    /// RL losses: 0.5 * mean((sampling_logprob - logprob)^2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kl_sample_train_v2: Option<f64>,
+    /// RL losses: max |sampling_logprob - logprob|.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_train_max_diff: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ratio_mean: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ratio_max: Option<f64>,
+    /// ppo: the share of trained tokens whose ratio was clipped (their gradient is 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_fraction: Option<f64>,
 }
 
 /// Generated from the OpenAPI schema `TrainerOp`.
@@ -2384,16 +2478,24 @@ pub struct TrainerOp {
     /// `op_` and 24 hex.
     pub id: String,
     pub trainer_id: String,
-    pub seq: i64,
+    /// Its place in the train lane; null on the sample lane.
+    pub seq: Option<i64>,
+    pub lane: TrainerOpLane,
+    /// A snapshot sample: the snapshot it samples from.
+    pub snapshot_seq: Option<i64>,
+    /// A snapshot sample's idempotency key.
+    pub request_key: Option<String>,
     pub r#type: TrainerOpType,
     pub status: TrainerOpStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<TrainerOpResult>,
     /// A result over 256 KiB (forward log-probs, samples): a presigned GET of its JSON, valid 15 minutes. Results are kept 24 hours.
     pub result_url: Option<String>,
-    /// Why it failed: `invalid_datum`, `trainer_lost` (the worker died; ops after its last saved state are gone), `trainer_closed`, `op_failed`, `result_expired`.
+    /// Why it failed: `invalid_datum`, `invalid_continuation`, `trainer_lost` (the worker died; ops after its last saved state are gone), `trainer_closed`, `op_failed`, `result_expired`, `snapshot_released`, `deadline_exceeded`, `result_too_large`.
     pub error: Option<TrainerOpError>,
     pub usage: TrainerUsage,
+    /// Worker compute time (a sample-lane op: its batch's, shared by the ops batched together). `started_at` is when the worker took the op, which may be before it ran (prefetch).
+    pub compute_ms: Option<i64>,
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -2408,6 +2510,14 @@ pub struct TrainerOpError {
     /// Members not declared in the schema (round-tripped verbatim).
     #[serde(flatten)]
     pub additional_properties: BTreeMap<String, Value>,
+}
+
+string_enum! {
+    /// train: the seq-ordered ops; sample: samples from a snapshot, which take no seq and run between train ops.
+    TrainerOpLane {
+        Train => "train",
+        Sample => "sample",
+    }
 }
 
 /// A union of object shapes: set the fields of exactly one variant.
@@ -2443,6 +2553,8 @@ pub struct TrainerOpResult {
     pub artifact: Option<Artifact>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Vec<RenderedDatum>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<TrainerOpResultSnapshot>,
 }
 
 /// Generated from the OpenAPI schema `TrainerOpResultCheckpoint`.
@@ -2458,7 +2570,17 @@ pub struct TrainerOpResultCheckpoint {
 #[serde(default)]
 pub struct TrainerOpResultResultsItem {
     pub prompt_tokens: Tensor,
+    /// A `continue` whose template rewrote history: `prompt_tokens` are a fresh render, not `tokens` plus a delta (the trajectory starts a new segment). False for other prompts.
+    pub reset: bool,
     pub samples: Vec<TrainerSample>,
+}
+
+/// Generated from the OpenAPI schema `TrainerOpResultSnapshot`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerOpResultSnapshot {
+    pub seq: i64,
+    pub step: i64,
 }
 
 string_enum! {
@@ -2471,6 +2593,7 @@ string_enum! {
         SaveState => "save_state",
         Export => "export",
         Render => "render",
+        Snapshot => "snapshot",
     }
 }
 
@@ -2494,6 +2617,7 @@ string_enum! {
         SaveState => "save_state",
         Export => "export",
         Render => "render",
+        Snapshot => "snapshot",
     }
 }
 
@@ -2504,15 +2628,28 @@ pub struct TrainerSample {
     pub tokens: Tensor,
     pub logprobs: Tensor,
     pub text: String,
+    /// stop: a stop token or string; length: `max_tokens` (or, on a `continue`, the room left in `max_seq_len`); context_full: a `continue` with no room left, no tokens.
     pub finish_reason: TrainerSampleFinishReason,
+    pub message: SampledAssistantMessage,
+    /// The reply parsed cleanly (no malformed tool call). False: `message.content` holds the raw text, which an environment gets as text.
+    pub parsed: bool,
 }
 
 string_enum! {
-    /// Allowed values of `TrainerSampleFinishReason`.
+    /// stop: a stop token or string; length: `max_tokens` (or, on a `continue`, the room left in `max_seq_len`); context_full: a `continue` with no room left, no tokens.
     TrainerSampleFinishReason {
         Stop => "stop",
         Length => "length",
+        ContextFull => "context_full",
     }
+}
+
+/// Sample-lane ops (snapshot samples) waiting and running. At most 1024 together (`429 sample_queue_full`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerSampleQueue {
+    pub queued: i64,
+    pub running: i64,
 }
 
 string_enum! {
@@ -2541,6 +2678,15 @@ pub struct TrainerTokenizer {
 pub struct TrainerUsage {
     pub tokens: i64,
     pub cost_usd: f64,
+}
+
+/// Cumulative worker compute time per lane (`train_s`: train-lane ops, `sample_s`: sample-lane batches) and wall time spent loaded (`ready_s`). The GPU's busy fraction over an interval is the change in `train_s + sample_s` over the change in `ready_s`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerUtilization {
+    pub train_s: f64,
+    pub sample_s: f64,
+    pub ready_s: f64,
 }
 
 /// Generated from the OpenAPI schema `TrajectoryInput`.

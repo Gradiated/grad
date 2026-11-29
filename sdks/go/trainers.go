@@ -288,8 +288,12 @@ func newTrainerOpError(op *TrainerOp) *TrainerOpError {
 	if op.Error != nil {
 		code, msg, details = op.Error.Code, op.Error.Message, op.Error.AdditionalProperties
 	}
+	where := "sample lane"
+	if op.Seq != nil {
+		where = fmt.Sprintf("seq %d", *op.Seq)
+	}
 	return &TrainerOpError{
-		GradError: &GradError{Code: code, Message: fmt.Sprintf("grad: trainer op %s (%s, seq %d) failed: %s: %s", op.ID, op.Type, op.Seq, code, msg)},
+		GradError: &GradError{Code: code, Message: fmt.Sprintf("grad: trainer op %s (%s, %s) failed: %s: %s", op.ID, op.Type, where, code, msg)},
 		Op:        op, Details: details,
 	}
 }
@@ -432,7 +436,7 @@ func (t *Trainer) Forward(ctx context.Context, data []Datum, weights string) *Op
 	}
 	return submit(ctx, t, "forward", func(seq int) (any, error) {
 		w, err := wireData(data)
-		return &generated.ForwardRequest{Seq: seq, Data: w, Weights: ptr(generated.ForwardRequestWeights(weights))}, err
+		return &generated.ForwardRequest{Seq: seq, Data: w, Weights: ptr(weights)}, err
 	}, func(raw json.RawMessage) (ForwardResult, error) {
 		r, err := decodeAs[generated.ForwardResult](raw)
 		if err != nil {
@@ -865,7 +869,10 @@ func (t *Trainer) pollOnce(ctx context.Context, lowest int) error {
 		if !finished(op) {
 			continue
 		}
-		if f := t.take(op.Seq); f != nil {
+		if op.Seq == nil {
+			continue
+		}
+		if f := t.take(*op.Seq); f != nil {
 			t.settle(f, op)
 		}
 	}
@@ -921,7 +928,10 @@ func (t *Trainer) pollAwaited(ctx context.Context, lowest int) (bool, error) {
 	}
 	for _, done := range append(page.Data, *op) {
 		if finished(&done) {
-			if s := t.take(done.Seq); s != nil {
+			if done.Seq == nil {
+				continue
+			}
+			if s := t.take(*done.Seq); s != nil {
 				t.settle(s, &done)
 			}
 		}
