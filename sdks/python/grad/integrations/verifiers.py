@@ -371,16 +371,20 @@ class VerifiersEnvironment(Environment[_VerifiersHandle]):
 
         return Observation(done=False, messages=new_messages)
 
+    def _match_func_scores(self, coerced: Mapping[str, float]) -> dict[str, float]:
+        matched: dict[str, float] = {}
+        for item_name, raw_name, _, _ in self._vf_funcs:
+            if item_name in coerced:
+                matched[item_name] = coerced[item_name]
+            elif raw_name in coerced:
+                matched[item_name] = coerced[raw_name]
+        return matched
+
     def _align_scores(self, scores: Mapping[str, Any]) -> dict[str, float]:
         """Map a verifier score dict onto the synthesized ``grad.Rubric`` item names."""
         coerced = {str(k): _coerce_score(v) for k, v in scores.items()}
         if self._vf_funcs:
-            matched: dict[str, float] = {}
-            for item_name, raw_name, _, _ in self._vf_funcs:
-                if item_name in coerced:
-                    matched[item_name] = coerced[item_name]
-                elif raw_name in coerced:
-                    matched[item_name] = coerced[raw_name]
+            matched = self._match_func_scores(coerced)
             if matched:
                 return matched
             if "reward" in coerced:
@@ -423,8 +427,9 @@ class VerifiersEnvironment(Environment[_VerifiersHandle]):
             if isinstance(result, Mapping):
                 return self._align_scores(result)
             metrics = getattr(result, "metrics", None)
-            if self._vf_funcs and isinstance(metrics, Mapping):
-                matched = self._align_scores(metrics)
+            if self._vf_funcs and isinstance(metrics, Mapping) and metrics:
+                coerced = {str(k): _coerce_score(v) for k, v in metrics.items()}
+                matched = self._match_func_scores(coerced)
                 if matched:
                     return matched
             reward = getattr(result, "reward", None)

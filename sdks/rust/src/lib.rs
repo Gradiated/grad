@@ -31,8 +31,8 @@ pub use sse::{SseEvent, SseParser};
 pub use trainer::{
     decode_float32, decode_int32, float32_tensor, int32_tensor, AdamW, Datum, ForwardOutput, Loss,
     OpFuture, OpOptions, OpOutput, Prompt, Rendered, Sample, SampleFuture, SampleGroup,
-    SampleOptions, SaveStateOptions, Snapshot, SnapshotInfo, SnapshotOutput,
-    SnapshotSampleOptions, TrainerOptions, TrainerSession,
+    SampleOptions, SaveStateOptions, Snapshot, SnapshotInfo, SnapshotOutput, SnapshotSampleOptions,
+    TrainerOptions, TrainerSession,
 };
 pub use usage::{UsageBound, UsageQuery, UsageSummaryQuery};
 pub use util::sha256_hex;

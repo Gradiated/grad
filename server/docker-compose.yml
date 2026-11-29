@@ -218,10 +218,14 @@ services:
       GRAD_WORKER_ID: "local-gpu-trainer"
       GRAD_POLL_INTERVAL_S: "1.0"
       GRAD_WORKER_METRICS_PORT: "9465"
+      # Persist vLLM/FlashInfer compile caches alongside HF weights on grad-hf-cache.
+      VLLM_CACHE_ROOT: "/home/grad/.cache/huggingface/vllm"
+      FLASHINFER_WORKSPACE_DIR: "/home/grad/.cache/huggingface/flashinfer"
       # Sources on this machine (a local Langfuse): --host http://host.docker.internal:PORT,
       # with these CIDRs exported before `grad local up` (e.g. 172.16.0.0/12).
       GRAD_SOURCES_EGRESS_ALLOW: "${GRAD_SOURCES_EGRESS_ALLOW:-}"
-    mem_limit: ${GRAD_TRAINER_MEMORY:-8g}
+    mem_limit: ${GRAD_TRAINER_GPU_MEMORY:-64g}
+    shm_size: ${GRAD_TRAINER_SHM_SIZE:-2g}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     # On SIGTERM the worker releases its attempt (billed, requeued, resumed from the latest checkpoint).

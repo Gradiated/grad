@@ -818,6 +818,32 @@ class VerifiersIntegrationTests(unittest.TestCase):
             g2 = env_scalar.rollout_groups(CalcPolicy(), tasks=[Task(prompt="What is 1 * 1?", expected_output="1")], group_size=1)
             self.assertAlmostEqual(g2[0][0].reward or 0.0, 0.6, places=4)
 
+            # RolloutScore object with empty metrics={} or unrelated auxiliary metrics must fall through to .reward
+            class RolloutScoreObj:
+                def __init__(self, reward: float, metrics: dict[str, float]) -> None:
+                    self.reward = reward
+                    self.metrics = metrics
+
+            class EmptyMetricsRubric:
+                funcs = [m1, m2]
+
+                def score_rollout(self, **kwargs: Any) -> RolloutScoreObj:
+                    return RolloutScoreObj(reward=0.85, metrics={})
+
+            class AuxMetricsRubric:
+                funcs = [m1, m2]
+
+                def score_rollout(self, **kwargs: Any) -> RolloutScoreObj:
+                    return RolloutScoreObj(reward=0.9, metrics={"num_turns": 4.0})
+
+            env_empty = from_verifiers(type("E1", (), {"rubric": EmptyMetricsRubric()})())
+            g3 = env_empty.rollout_groups(CalcPolicy(), tasks=[Task(prompt="What is 1 * 1?", expected_output="1")], group_size=1)
+            self.assertAlmostEqual(g3[0][0].reward or 0.0, 0.85, places=4)
+
+            env_aux = from_verifiers(type("E2", (), {"rubric": AuxMetricsRubric()})())
+            g4 = env_aux.rollout_groups(CalcPolicy(), tasks=[Task(prompt="What is 1 * 1?", expected_output="1")], group_size=1)
+            self.assertAlmostEqual(g4[0][0].reward or 0.0, 0.9, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

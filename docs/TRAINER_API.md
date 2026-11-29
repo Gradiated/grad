@@ -252,4 +252,4 @@ The planned SDK pages (`custom-loops.mdx`, `advanced-objectives.mdx`, `environme
 
 ## Later
 
-- **Phase 3:** `GRPORecipe` as a managed loop over `Session` in the worker, `grad env serve`, a fast colocated sampler, and multiplexing if idle measurements justify it.
+- **Phase 3:** `GRPORecipe` as a managed loop over `Session` in the worker, `grad env serve`, and multiplexing if idle measurements justify it.

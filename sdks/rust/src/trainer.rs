@@ -704,11 +704,7 @@ impl OpOutput for Vec<SampleGroup> {
             .map(|g| {
                 Ok(SampleGroup {
                     prompt_tokens: decode_int32(&g.prompt_tokens)?,
-                    prompt_logprobs: g
-                        .prompt_logprobs
-                        .as_ref()
-                        .map(decode_float32)
-                        .transpose()?,
+                    prompt_logprobs: g.prompt_logprobs.as_ref().map(decode_float32).transpose()?,
                     reset: g.reset,
                     samples: g
                         .samples
@@ -933,6 +929,11 @@ impl<'c> TrainerSession<'c> {
 
     /// One AdamW step on the pending gradients.
     pub async fn optim_step(&self, o: AdamW) -> Result<OpFuture<'_, OptimStepResult>> {
+        if o.auto_lr && o.lr > 0.0 {
+            return Err(Error::InvalidInput(
+                "AdamW cannot set both auto_lr=true and a positive lr".into(),
+            ));
+        }
         let mut m = Map::new();
         m.insert(
             "lr".into(),

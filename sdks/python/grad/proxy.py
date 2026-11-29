@@ -574,6 +574,7 @@ class _BranchHead:
     current_segment: TokenSegment
     last_messages: list[dict[str, Any]]
     last_tools: list[dict[str, Any]] | None
+    continuable: bool = True
 
 
 @dataclass
@@ -1204,24 +1205,11 @@ class SnapshotProxy:
                     if head.last_tools == tools and _messages_extend(head.last_messages, messages):
                         matched = head
                         break
-            prompt: dict[str, Any]
-            if matched is not None:
-                cont: dict[str, Any] = {
-                    "tokens": list(matched.current_segment.tokens),
-                    "messages": messages,
-                    "preserve_thinking": preserve_thinking,
-                }
-                if tools:
-                    cont["tools"] = tools
-                if thinking is not None:
-                    cont["thinking"] = thinking
-                prompt = {"continue": cont}
-            else:
-                prompt = {"messages": messages}
-                if tools:
-                    prompt["tools"] = tools
-                if thinking is not None:
-                    prompt["thinking"] = thinking
+            fresh_prompt: dict[str, Any] = {"messages": messages}
+            if tools:
+                fresh_prompt["tools"] = tools
+            if thinking is not None:
+                fresh_prompt["thinking"] = thinking
 
             sample_kwargs: dict[str, Any] = {
                 "max_tokens": max_tokens,
@@ -1233,8 +1221,32 @@ class SnapshotProxy:
             }
             if top_k is not None:
                 sample_kwargs["top_k"] = top_k
-            fut = self._snapshot.sample(prompt, **sample_kwargs)
-            out = fut.result(timeout=SAMPLE_DEADLINE_S + LONG_POLL_S)
+
+            force_reset = False
+            if matched is not None and matched.continuable:
+                cont: dict[str, Any] = {
+                    "tokens": list(matched.current_segment.tokens),
+                    "messages": messages,
+                    "preserve_thinking": preserve_thinking,
+                }
+                if tools:
+                    cont["tools"] = tools
+                if thinking is not None:
+                    cont["thinking"] = thinking
+                try:
+                    fut = self._snapshot.sample({"continue": cont}, **sample_kwargs)
+                    out = fut.result(timeout=SAMPLE_DEADLINE_S + LONG_POLL_S)
+                except TrainerOpError as exc:
+                    if exc.code != "invalid_continuation":
+                        raise
+                    force_reset = True
+                    fut = self._snapshot.sample(fresh_prompt, **sample_kwargs)
+                    out = fut.result(timeout=SAMPLE_DEADLINE_S + LONG_POLL_S)
+            else:
+                if matched is not None:
+                    force_reset = True
+                fut = self._snapshot.sample(fresh_prompt, **sample_kwargs)
+                out = fut.result(timeout=SAMPLE_DEADLINE_S + LONG_POLL_S)
             if not out.results or not out.results[0].samples:
                 raise GradError("Snapshot sample returned no results.", code="invalid_result")
             res = out.results[0]
@@ -1243,7 +1255,8 @@ class SnapshotProxy:
             op_usage = (fut.op or {}).get("usage") or {}
             per_sample_cost = float(op_usage.get("cost_usd") or 0.0) / max(1, len(samples))
 
-            if matched is not None and not res.reset:
+            did_reset = bool(res.reset) or force_reset
+            if matched is not None and not did_reset:
                 n_prev = len(matched.current_segment.tokens)
                 if prompt_tokens[:n_prev] != matched.current_segment.tokens:
                     raise GradError(
@@ -1291,7 +1304,7 @@ class SnapshotProxy:
                     traj.usage["cost_usd"] = float(traj.usage.get("cost_usd", 0.0)) + per_sample_cost
 
                     turn_idx = traj.turns
-                    if seg is None or res.reset:
+                    if seg is None or did_reset:
                         if seg is not None:
                             traj.metrics["resets"] = traj.metrics.get("resets", 0.0) + 1.0
                         seg = TokenSegment()
@@ -1301,6 +1314,10 @@ class SnapshotProxy:
                         seg.add(prompt_tokens[len(seg.tokens) :])
                     seg.add(sampled_tokens, turn_idx, sampled_logprobs)
 
+                    if top_p != 1.0 and float(traj.sampling.get("top_p", 1.0)) == 1.0:
+                        traj.sampling["top_p"] = top_p
+                    if top_k is not None:
+                        traj.sampling.setdefault("top_k", top_k)
                     traj.messages = copy.deepcopy(messages) + [copy.deepcopy(assistant_msg)]
                     traj.turns = turn_idx + 1
                     raw_reason = str(smp.finish_reason or "stop")
@@ -1312,6 +1329,7 @@ class SnapshotProxy:
                             current_segment=seg,
                             last_messages=copy.deepcopy(traj.messages),
                             last_tools=copy.deepcopy(tools),
+                            continuable=(raw_reason == "stop" and bool(sampled_tokens)),
                         )
                     )
                 state.heads = new_heads

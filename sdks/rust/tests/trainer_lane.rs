@@ -415,7 +415,10 @@ async fn snapshot_sample_sends_top_k_top_logprobs_and_prompt_logprobs() {
     o.sample.top_k = Some(40);
     o.sample.top_logprobs = Some(2);
     o.sample.prompt_logprobs = true;
-    let fut = snap.sample(&[Prompt::Tokens(vec![5, 6])], &o).await.unwrap();
+    let fut = snap
+        .sample(&[Prompt::Tokens(vec![5, 6])], &o)
+        .await
+        .unwrap();
     let _ = fut.result().await.unwrap();
     let st = state.lock().unwrap();
     let body = &st.samples[0].1;
@@ -430,11 +433,7 @@ async fn create_checkpoint_ttl_and_save_state_with_metadata() {
     let c = client(&srv.url);
     let mut opts = TrainerOptions::new(5.0);
     opts.checkpoint_ttl_s = Some(3600);
-    let t = c
-        .trainers()
-        .create("test/tiny-qwen3", &opts)
-        .await
-        .unwrap();
+    let t = c.trainers().create("test/tiny-qwen3", &opts).await.unwrap();
     let create_req = srv.last("POST", "/v1/trainers").unwrap();
     let create_body: serde_json::Value = serde_json::from_slice(&create_req.body).unwrap();
     assert_eq!(create_body["checkpoint_ttl_s"], json!(3600));
@@ -448,9 +447,16 @@ async fn create_checkpoint_ttl_and_save_state_with_metadata() {
             metadata: Some(meta),
         })
         .await;
-    let save_req = srv.last("POST", &format!("/v1/trainers/{TID}/save_state")).unwrap();
+    let save_req = srv
+        .last("POST", &format!("/v1/trainers/{TID}/save_state"))
+        .unwrap();
     let save_body: serde_json::Value = serde_json::from_slice(&save_req.body).unwrap();
     assert_eq!(save_body["name"], json!("best"));
     assert_eq!(save_body["ttl_s"], json!(600));
     assert_eq!(save_body["metadata"], json!({"score": 0.95}));
+
+    let mut bad_opt = grad::AdamW::auto(Some("rl"));
+    bad_opt.lr = 1e-4;
+    let err = t.optim_step(bad_opt).await.err().expect("expected error");
+    assert!(matches!(err, grad::Error::InvalidInput(_)), "got {err:?}");
 }

@@ -91,13 +91,13 @@ export const createArtifactRepository = (
                    $11::jsonb, $12::timestamptz, $13::timestamptz)
            ON CONFLICT (trainer_id, trainer_seq) WHERE kind = 'checkpoint' AND trainer_id IS NOT NULL
            DO UPDATE SET
-             attempt = CASE WHEN grad_artifacts.expired_at IS NOT NULL THEN EXCLUDED.attempt ELSE grad_artifacts.attempt END,
-             storage_key = CASE WHEN grad_artifacts.expired_at IS NOT NULL THEN EXCLUDED.storage_key ELSE grad_artifacts.storage_key END,
-             sha256 = CASE WHEN grad_artifacts.expired_at IS NOT NULL THEN EXCLUDED.sha256 ELSE grad_artifacts.sha256 END,
-             size_bytes = CASE WHEN grad_artifacts.expired_at IS NOT NULL THEN EXCLUDED.size_bytes ELSE grad_artifacts.size_bytes END,
-             manifest = CASE WHEN grad_artifacts.expired_at IS NOT NULL THEN EXCLUDED.manifest ELSE grad_artifacts.manifest END,
+             attempt = CASE WHEN grad_artifacts.expired_at IS NOT NULL OR (grad_artifacts.expires_at IS NOT NULL AND grad_artifacts.expires_at <= $13::timestamptz) THEN EXCLUDED.attempt ELSE grad_artifacts.attempt END,
+             storage_key = CASE WHEN grad_artifacts.expired_at IS NOT NULL OR (grad_artifacts.expires_at IS NOT NULL AND grad_artifacts.expires_at <= $13::timestamptz) THEN EXCLUDED.storage_key ELSE grad_artifacts.storage_key END,
+             sha256 = CASE WHEN grad_artifacts.expired_at IS NOT NULL OR (grad_artifacts.expires_at IS NOT NULL AND grad_artifacts.expires_at <= $13::timestamptz) THEN EXCLUDED.sha256 ELSE grad_artifacts.sha256 END,
+             size_bytes = CASE WHEN grad_artifacts.expired_at IS NOT NULL OR (grad_artifacts.expires_at IS NOT NULL AND grad_artifacts.expires_at <= $13::timestamptz) THEN EXCLUDED.size_bytes ELSE grad_artifacts.size_bytes END,
+             manifest = CASE WHEN grad_artifacts.expired_at IS NOT NULL OR (grad_artifacts.expires_at IS NOT NULL AND grad_artifacts.expires_at <= $13::timestamptz) THEN EXCLUDED.manifest ELSE grad_artifacts.manifest END,
              expires_at = CASE
-               WHEN grad_artifacts.expired_at IS NOT NULL THEN EXCLUDED.expires_at
+               WHEN grad_artifacts.expired_at IS NOT NULL OR (grad_artifacts.expires_at IS NOT NULL AND grad_artifacts.expires_at <= $13::timestamptz) THEN EXCLUDED.expires_at
                WHEN grad_artifacts.expires_at IS NULL OR EXCLUDED.expires_at IS NULL THEN NULL
                ELSE GREATEST(grad_artifacts.expires_at, EXCLUDED.expires_at)
              END,

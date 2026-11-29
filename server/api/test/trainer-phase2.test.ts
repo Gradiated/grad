@@ -1470,6 +1470,46 @@ describe("trainer phase 2", () => {
     expect(res3.status).toBe(202);
   });
 
+  it("replaces storage_key when re-saving a clock-expired same-seq checkpoint before tombstone", async () => {
+    await c.create({
+      model: "test/tiny-qwen3",
+      checkpoint_ttl_s: 300,
+    });
+    const job = await c.claim();
+
+    const ckptAuto = await c.saveState(job, 1, "autosave", 1);
+    const rowAuto = await t.deps.store.artifacts.getCheckpoint(
+      "ws_a",
+      ckptAuto,
+    );
+    expect(rowAuto?.expires_at).not.toBeNull();
+
+    // Advance past the 300s TTL while keeping the worker's lease alive via heartbeats.
+    for (let i = 0; i < 3; i++) {
+      t.clock.advanceSeconds(120);
+      const hb = await c.worker.call(`/v1/trainer-jobs/${job.id}/heartbeat`, {
+        ...c.worker.ref(job),
+        step: 1,
+        tokens_processed: 0,
+      });
+      expect(hb.status).toBe(200);
+    }
+
+    // Simulate a crash right after S3 delete before finalizeExpiredCheckpoints sets expired_at.
+    await t.deps.storage.delete(rowAuto!.storage_key);
+    expect(await t.deps.storage.head(rowAuto!.storage_key)).toBeNull();
+
+    const ckptClose = await c.saveState(job, 1, "close", 1);
+    const rowClose = await t.deps.store.artifacts.getCheckpoint(
+      "ws_a",
+      ckptClose,
+    );
+    expect(rowClose?.expires_at).toBeNull();
+    expect(rowClose?.expired_at).toBeNull();
+    expect(rowClose?.storage_key).not.toBe(rowAuto!.storage_key);
+    expect(await t.deps.storage.head(rowClose!.storage_key)).not.toBeNull();
+  });
+
   it("calibrates sft/rl/dpo for every builtin trainable causal LM without leaking rl into TrainableModel.recipes", async () => {
     const models = t.deps.catalog.list();
     for (const m of models) {

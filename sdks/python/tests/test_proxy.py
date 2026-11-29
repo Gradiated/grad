@@ -1230,6 +1230,92 @@ class ProxyErrorsAndWiringTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(snap.released)
 
+    def test_non_continuable_turn_and_invalid_continuation_fallback_to_fresh_segment(self) -> None:
+        # 1) Turn 1 ends with finish_reason="length" -> turn 2 skips continue, starts a fresh segment, and records reset
+        snap_len = FakeProxySnapshot()
+        snap_len.replies.append(
+            SampleResult(
+                results=[
+                    SampledPrompt(
+                        prompt_tokens=[100, 101, 102],
+                        reset=False,
+                        samples=[
+                            Sample(
+                                tokens=[10, 11],
+                                logprobs=[-0.2, -0.3],
+                                text="cut-short",
+                                finish_reason="length",
+                                message={"role": "assistant", "content": "cut-short"},
+                                parsed=True,
+                            )
+                        ],
+                    )
+                ]
+            )
+        )
+        with SnapshotProxy(snap_len) as proxy:  # type: ignore[arg-type]
+            r1 = httpx.post(
+                f"{proxy.openai_url}/chat/completions",
+                headers={"X-Grad-Session": "len-s"},
+                json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4},
+            )
+            self.assertEqual(r1.status_code, 200)
+            m1 = r1.json()["choices"][0]["message"]
+            r2 = httpx.post(
+                f"{proxy.openai_url}/chat/completions",
+                headers={"X-Grad-Session": "len-s"},
+                json={
+                    "messages": [{"role": "user", "content": "hi"}, m1, {"role": "user", "content": "continue"}],
+                    "max_tokens": 4,
+                    "top_k": 25,
+                },
+            )
+            self.assertEqual(r2.status_code, 200)
+            trajs = proxy.trajectories("len-s")
+            self.assertEqual(len(trajs), 1)
+            self.assertEqual(trajs[0].turns, 2)
+            self.assertEqual(len(trajs[0].segments), 2)
+            self.assertEqual(trajs[0].metrics.get("resets"), 1.0)
+            # Continuation turn top_k must propagate onto traj.sampling so with_advantages catches it
+            self.assertEqual(trajs[0].sampling.get("top_k"), 25)
+            # Turn 2 skipped continue because turn 1 ended with finish_reason="length"
+            self.assertNotIn("continue", snap_len.calls[1]["prompts"])
+
+        # 2) Turn 1 ends with finish_reason="stop" (e.g. custom stop string) and trainer rejects continue
+        # with TrainerOpError(code="invalid_continuation") -> proxy falls back cleanly to fresh messages
+        snap_ic = FakeProxySnapshot()
+        orig_ic = snap_ic.sample
+
+        def sample_reject_continue(prompts: Any, **kwargs: Any) -> Any:
+            if isinstance(prompts, dict) and "continue" in prompts:
+                bad_fut = mock.Mock()
+                bad_fut.result.side_effect = TrainerOpError(
+                    {"type": "sample", "trainer_id": "trn_proxytest", "error": {"code": "invalid_continuation", "message": "not end-of-turn"}}
+                )
+                return bad_fut
+            return orig_ic(prompts, **kwargs)
+
+        snap_ic.sample = sample_reject_continue  # type: ignore[method-assign]
+        with SnapshotProxy(snap_ic) as proxy:  # type: ignore[arg-type]
+            r1 = httpx.post(
+                f"{proxy.openai_url}/chat/completions",
+                headers={"X-Grad-Session": "ic-s"},
+                json={"messages": [{"role": "user", "content": "hi"}], "stop": ["END"]},
+            )
+            self.assertEqual(r1.status_code, 200)
+            m1 = r1.json()["choices"][0]["message"]
+            r2 = httpx.post(
+                f"{proxy.openai_url}/chat/completions",
+                headers={"X-Grad-Session": "ic-s"},
+                json={"messages": [{"role": "user", "content": "hi"}, m1, {"role": "user", "content": "next"}]},
+            )
+            self.assertEqual(r2.status_code, 200)
+            trajs = proxy.trajectories("ic-s")
+            self.assertEqual(len(trajs), 1)
+            self.assertEqual(trajs[0].turns, 2)
+            self.assertEqual(len(trajs[0].segments), 2)
+            self.assertEqual(trajs[0].metrics.get("resets"), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
