@@ -52,6 +52,7 @@ from .specs import AdamWSpec, AdapterSpec, losses
 
 if TYPE_CHECKING:
     from .client import Grad
+    from .proxy import SnapshotProxy
 
 __all__ = [
     "CustomLossOutput",
@@ -760,6 +761,35 @@ class Snapshot:
             usage={"prompt_tokens": len(prompt_tokens), "completion_tokens": len(tokens), "cost_usd": float(usage.get("cost_usd") or 0.0)},
         )
 
+    @classmethod
+    def _from_info(cls, trainer: Trainer, info: SnapshotInfo) -> Snapshot:
+        """Attach to an existing live or pending snapshot on ``trainer``."""
+        fut: Future[SnapshotInfo] = Future(trainer, int(info.seq), "snapshot", lambda x: x)
+        fut._resolve(info)
+        return cls(trainer, fut)
+
+    def proxy(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        thinking: Any = "auto",
+        preserve_thinking: bool = False,
+        default_max_tokens: int = 1024,
+    ) -> SnapshotProxy:
+        """Start a local OpenAI + Anthropic-compatible capturing proxy backed by this snapshot."""
+        from .proxy import SnapshotProxy
+
+        return SnapshotProxy(
+            self,
+            host=host,
+            port=port,
+            thinking=thinking,
+            preserve_thinking=preserve_thinking,
+            default_max_tokens=default_max_tokens,
+            own_snapshot=False,
+        )
+
     def release(self) -> SnapshotInfo | None:
         """Release it (idempotent): its queued samples fail ``snapshot_released``."""
         if self._released:
@@ -1011,6 +1041,41 @@ class Trainer(APIObject):
         """The trainer's pending and live snapshots."""
         data = self._need_client().wire.list_trainer_snapshots(self.id).get("data") or []
         return [SnapshotInfo.from_api(d, self._client) for d in data]
+
+    def proxy(
+        self,
+        *,
+        snapshot: Snapshot | None = None,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        thinking: Any = "auto",
+        preserve_thinking: bool = False,
+        default_max_tokens: int = 1024,
+    ) -> SnapshotProxy:
+        """Start a local OpenAI + Anthropic-compatible capturing proxy.
+
+        When ``snapshot`` is omitted, takes a fresh snapshot of the current weights and releases it
+        when the proxy closes.
+        """
+        from .proxy import SnapshotProxy
+
+        own = snapshot is None
+        snap = self.snapshot() if snapshot is None else snapshot
+        try:
+            return SnapshotProxy(
+                snap,
+                host=host,
+                port=port,
+                thinking=thinking,
+                preserve_thinking=preserve_thinking,
+                default_max_tokens=default_max_tokens,
+                own_snapshot=own,
+            )
+        except BaseException:
+            if own:
+                with contextlib.suppress(GradError):
+                    snap.release()
+            raise
 
     def _staleness(self, batch: Any) -> builtins.list[int]:
         """Optimizer steps submitted between each datum's snapshot op and now (exact: ops run in seq order)."""

@@ -19,7 +19,8 @@ import json
 import math
 import os
 import sys
-from collections.abc import Sequence
+import threading
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -308,14 +309,95 @@ def _exit_code_for_error(exc: GradError) -> int:
     return EXIT_ERROR
 
 
+def proxy_parser() -> argparse.ArgumentParser:
+    p = _Parser(prog="python -m grad.cli proxy", description="Run a local OpenAI + Anthropic proxy backed by a live grad trainer snapshot.")
+    p.add_argument("--trainer", required=True, help="Trainer id (trn_...)")
+    p.add_argument("--snapshot", type=int, help="Existing snapshot seq (default: take a new snapshot and release it on exit)")
+    p.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p.add_argument("--port", type=int, default=0, help="Bind port (default: 0 for an ephemeral port)")
+    p.add_argument("--thinking", choices=("auto", "on", "off"), default="auto", help="Default thinking mode (default: auto)")
+    p.add_argument("--preserve-thinking", action="store_true", help="Preserve prior-turn thinking on continue prompts")
+    p.add_argument("--default-max-tokens", type=int, default=1024, help="Fallback max_tokens when omitted by a client (default: 1024)")
+    p.add_argument("--json", action="store_true", help="Print startup metadata as one JSON object")
+    return p
+
+
+def _wait_forever() -> None:
+    threading.Event().wait()
+
+
+def proxy_cmd(argv: Sequence[str], *, wait: Callable[[], None] | None = None) -> int:
+    from .client import Grad
+    from .trainers import Snapshot
+
+    args = proxy_parser().parse_args(argv)
+    if args.port < 0 or args.port > 65535:
+        raise UsageError(f"--port must be between 0 and 65535, got {args.port}.")
+    if args.default_max_tokens < 1:
+        raise UsageError(f"--default-max-tokens must be at least 1, got {args.default_max_tokens}.")
+    if args.snapshot is not None and args.snapshot < 1:
+        raise UsageError(f"--snapshot must be at least 1, got {args.snapshot}.")
+
+    client = Grad()
+    trainer = client.trainers.get(args.trainer)
+    snap: Snapshot | None = None
+    if args.snapshot is not None:
+        infos = trainer.snapshots()
+        match = next((s for s in infos if int(s.seq) == args.snapshot), None)
+        if match is None:
+            raise UsageError(f"Snapshot {args.snapshot} not found on trainer {trainer.id}.")
+        snap = Snapshot._from_info(trainer, match)
+
+    with trainer.proxy(
+        snapshot=snap,
+        host=args.host,
+        port=args.port,
+        thinking=args.thinking,
+        preserve_thinking=args.preserve_thinking,
+        default_max_tokens=args.default_max_tokens,
+    ) as proxy:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "trainer_id": trainer.id,
+                        "snapshot_seq": proxy.snapshot.seq,
+                        "base_url": proxy.base_url,
+                        "openai_url": proxy.openai_url,
+                        "anthropic_url": proxy.anthropic_url,
+                    }
+                ),
+                flush=True,
+            )
+        else:
+            print(f"grad proxy listening for {proxy.snapshot.label}", flush=True)
+            print(f"  OPENAI_BASE_URL={proxy.openai_url}", flush=True)
+            print(f"  ANTHROPIC_BASE_URL={proxy.anthropic_url}", flush=True)
+            print("Press Ctrl-C to stop.", file=sys.stderr, flush=True)
+        try:
+            if wait is not None:
+                wait()
+            else:
+                _wait_forever()
+        except KeyboardInterrupt:
+            pass
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] != "env-eval":
-        print("usage: python -m grad.cli env-eval --env MODULE:ATTR --models A,B --inference-url URL ...", file=sys.stderr)
+    if not argv or argv[0] not in ("env-eval", "proxy"):
+        print(
+            "usage: python -m grad.cli {env-eval|proxy} ...\n"
+            "  env-eval --env MODULE:ATTR --models A,B --inference-url URL ...\n"
+            "  proxy --trainer TRN_ID [--snapshot SEQ] [--port 0]",
+            file=sys.stderr,
+        )
         return EXIT_USAGE
+    cmd = argv[0]
     json_mode = "--json" in argv
     try:
-        return env_eval(argv[1:])
+        return env_eval(argv[1:]) if cmd == "env-eval" else proxy_cmd(argv[1:])
     except UsageError as exc:
         if json_mode:
             print(json.dumps({"ok": False, "error": {"code": "usage_error", "message": str(exc), "exit_code": EXIT_USAGE}}), file=sys.stderr)
@@ -330,7 +412,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
         return rc
     except KeyboardInterrupt:
-        print("interrupted: re-run with the same --idempotency-key to resume", file=sys.stderr)
+        if cmd == "env-eval":
+            print("interrupted: re-run with the same --idempotency-key to resume", file=sys.stderr)
         return 130
 
 
