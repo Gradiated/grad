@@ -14,6 +14,7 @@ import type {
 import { tensorLength, type TRAINER_OP_TYPES } from "../contracts/trainers.js";
 import type { AppDependencies } from "../deps.js";
 import { conflict, forbidden, invalid, notFound } from "../errors.js";
+import { ObjectExistsError } from "../storage/types.js";
 import { createOnce, type Created } from "../idempotency.js";
 import { TRAINER_MAX_SEQ_LEN } from "../planner.js";
 import { log } from "../telemetry/log.js";
@@ -85,6 +86,22 @@ const isTokens = (d: Datum): d is Extract<Datum, { tokens: unknown }> =>
 
 const sha256 = (text: string): string =>
   createHash("sha256").update(text).digest("hex");
+
+/**
+ * Writes a payload object at a key its content names; one already there is
+ * the same bytes (a resend, a retried result), so it is left as it is.
+ */
+const putOnce = async (
+  storage: AppDependencies["storage"],
+  key: string,
+  text: string,
+): Promise<void> => {
+  try {
+    await storage.put(key, Buffer.from(text, "utf8"));
+  } catch (error) {
+    if (!(error instanceof ObjectExistsError)) throw error;
+  }
+};
 
 const payloadKey = (
   t: Pick<TrainerRecord, "workspace_id" | "id">,
@@ -821,14 +838,18 @@ export const createTrainerService = (
       const big = Buffer.byteLength(raw, "utf8") > INLINE_PAYLOAD_BYTES;
       const requestKey = big ? payloadKey(t0, `${seq}-${hash}-in`) : null;
       if (requestKey) {
-        await storage.put(
-          requestKey,
-          Buffer.from(JSON.stringify(request), "utf8"),
-        );
+        await putOnce(storage, requestKey, JSON.stringify(request));
       }
 
+      // A resend after the op finished wrote its request again: only a row
+      // naming the object keeps it.
+      const dropUnreferenced = async () => {
+        if (!requestKey) return;
+        const kept = await store.trainers.getOpBySeq(t0.id, seq);
+        if (kept?.request_key !== requestKey) await deleteQuietly([requestKey]);
+      };
       try {
-        return await store.transaction(async () => {
+        const out = await store.transaction(async () => {
           const t = await lock(t0.id);
           const existing = await store.trainers.getOpBySeq(t.id, seq);
           if (existing) {
@@ -887,12 +908,11 @@ export const createTrainerService = (
 
           return { op: await publicOp(op), created: true };
         });
+        if (!out.created) await dropUnreferenced();
+
+        return out;
       } catch (error) {
-        if (requestKey) {
-          const kept = await store.trainers.getOpBySeq(t0.id, seq);
-          if (kept?.request_key !== requestKey)
-            await deleteQuietly([requestKey]);
-        }
+        await dropUnreferenced();
         throw error;
       }
     },
@@ -1062,10 +1082,9 @@ export const createTrainerService = (
       const resultText = result ? JSON.stringify(result) : "";
       const resultKey =
         Buffer.byteLength(resultText, "utf8") > INLINE_PAYLOAD_BYTES
-          ? payloadKey(t0, `${seq}-out`)
+          ? payloadKey(t0, `${seq}-${sha256(resultText)}-out`)
           : null;
-      if (resultKey)
-        await storage.put(resultKey, Buffer.from(resultText, "utf8"));
+      if (resultKey) await putOnce(storage, resultKey, resultText);
 
       const finished = await store.transaction(async () => {
         const t = await lock(id);

@@ -511,6 +511,10 @@ describe("trainers", () => {
     const big = Array.from({ length: 64 }, () => datum(2000)); // ~1 MiB of base64
     const res = await submit(trainer.id, "forward", { seq: 1, data: big });
     expect(res.status, JSON.stringify(res.body).slice(0, 300)).toBe(202);
+    // A resend of a large op (its request already in storage) is the same op.
+    const again = await submit(trainer.id, "forward", { seq: 1, data: big });
+    expect(again.status, JSON.stringify(again.body).slice(0, 300)).toBe(200);
+    expect(again.body.id).toBe(res.body.id);
     const row = await t.deps.store.trainers.getOpBySeq(trainer.id, 1);
     expect(row?.request).toBeNull();
     expect(row?.request_key).toMatch(
