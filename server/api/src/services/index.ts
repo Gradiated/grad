@@ -100,7 +100,7 @@ export const createServices = (deps: AppDependencies): Services => {
     workspaceLabel: deps.settings.metrics?.workspaceLabel === true,
     maxRunning: deps.settings.queue.maxRunning,
   });
-  const workspaces = createWorkspaceLifecycle(deps, { runs, evals });
+  const workspaces = createWorkspaceLifecycle(deps, { runs, evals, trainers });
   const maintenance = createMaintenance(deps, {
     trainers,
     workspaces,

@@ -8,6 +8,7 @@ import type {
 } from "../store/types.js";
 import type { EvalService } from "./evals/service.js";
 import type { RunLifecycle } from "./runs.js";
+import type { TrainerService } from "./trainers.js";
 
 /**
  * Workspace lifecycle, driven by Gradiated Cloud's hooks (the internal
@@ -20,7 +21,7 @@ import type { RunLifecycle } from "./runs.js";
  *   cancelled; sources pause.
  * - active: jobs are accepted again; the sources the suspension paused resume
  *   (stopped runs stay stopped until resumed).
- * - deleted: like suspended, but runs are cancelled, and after
+ * - deleted: like suspended, but runs are cancelled and trainers closed, and after
  *   GRAD_WORKSPACE_PURGE_DELAY_SECONDS the maintenance tick purges the
  *   workspace in bounded passes: sources, secrets, jobs (runs, evals,
  *   imports), datasets, every artifact no holder pins, and the workspace's
@@ -55,7 +56,11 @@ const activeRecord = (workspaceId: string): WorkspaceStateRecord => ({
 
 export const createWorkspaceLifecycle = (
   deps: AppDependencies,
-  services: { runs: RunLifecycle; evals: EvalService },
+  services: {
+    runs: RunLifecycle;
+    evals: EvalService;
+    trainers: Pick<TrainerService, "close">;
+  },
 ): WorkspaceLifecycle => {
   const { store, storage, clock } = deps;
 
@@ -65,9 +70,16 @@ export const createWorkspaceLifecycle = (
     for (const job of await store.workspaces.openJobs(workspaceId, [
       "train",
       "eval",
+      "trainer",
     ])) {
       try {
-        if (job.kind === "eval") {
+        if (job.kind === "trainer") {
+          // Deleted: closed, its queued ops failed. Suspended: it parks at
+          // its worker's next heartbeat, and no worker loads it meanwhile
+          // (billing refuses the workspace).
+          if (cancelRuns)
+            await services.trainers.close(workspaceId, job.id, true);
+        } else if (job.kind === "eval") {
           await services.evals.cancel(workspaceId, job.id);
         } else if (cancelRuns) {
           await services.runs.cancel(workspaceId, job.id);
