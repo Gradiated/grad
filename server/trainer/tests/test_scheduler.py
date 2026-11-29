@@ -142,6 +142,7 @@ class WorkerSchedulerTests(TorchCase):
         runs chat rendering on the grad-op-fetch prefetch thread."""
         ensure_tiny_models()
         events: list[str] = []
+        claim_budgets: list[int] = []
         render_threads: list[str] = []
         sample_results: dict[str, dict[str, Any]] = {}
         train_results: dict[int, dict[str, Any]] = {}
@@ -199,6 +200,7 @@ class WorkerSchedulerTests(TorchCase):
                 close = op is None and samples == 0
                 return {"op": op, "close": close, "samples": samples, "snapshots": live_snaps}
             if suffix == "samples/claim":
+                claim_budgets.append(int(payload["max_tokens"]))
                 batch = sample_batches.pop(0) if sample_batches else []
                 if batch:
                     events.append(f"sample_batch:{len(batch)}")
@@ -234,6 +236,8 @@ class WorkerSchedulerTests(TorchCase):
         self.assertIn("sample_batch:3", events)
         self.assertIn("sample_batch:1", events)
         self.assertLess(events.index("sample_batch:3"), events.index("train:3"))
+        # Claim budget scales for server chatTokenBound byte-vs-token overestimation.
+        self.assertTrue(claim_budgets and all(b >= 4 * 4 * 512 for b in claim_budgets), claim_budgets)
 
         # Chat rendering happened on the prefetch thread, never the main thread.
         self.assertTrue(render_threads)

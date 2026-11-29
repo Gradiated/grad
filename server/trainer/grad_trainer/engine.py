@@ -131,8 +131,9 @@ class LoraEngine:
         self.max_len = max_len
         self.micro_batch_tokens = micro_batch_tokens
         # Rows x (prompt + max_tokens) per generate call, which sizes the KV cache: at 8B
-        # (147 KB a token) the default 64K tokens is 9.6 GB.
-        self.sample_batch_tokens = 4 * micro_batch_tokens
+        # (147 KB a token) 64K tokens is 9.6 GB, and 128K tokens peaks at ~34 GB on an 80 GB GPU.
+        kv_scale = 8 if (device.type == "cuda" and torch.cuda.get_device_properties(device).total_memory >= 60 * 2**30) else 4
+        self.sample_batch_tokens = kv_scale * micro_batch_tokens
         self.template_revision = template_revision
         self.varlen = tc.uses_varlen(self.lm)
         self.pad_id = int(tokenizer.pad_token_id)

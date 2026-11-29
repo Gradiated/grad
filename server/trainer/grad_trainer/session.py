@@ -685,7 +685,9 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
             return worker._post(
                 state,
                 "samples/claim",
-                {"max_tokens": int(engine.sample_batch_tokens), "gather_ms": 50},
+                # Server reserves chat/continue ops with a UTF-8 byte bound (~4x real tokens),
+                # while engine.sample() chunks strictly by exact tokenized prompt + max_tokens.
+                {"max_tokens": int(engine.sample_batch_tokens) * 4, "gather_ms": 50},
                 attempts=3,
             )
 

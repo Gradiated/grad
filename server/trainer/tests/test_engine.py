@@ -647,6 +647,41 @@ class SampleEdgeTests(TorchCase):
                 scored = eng.forward([Datum(tokens=np.array(prompt + s["tokens"]))])[0][0][len(prompt) :]
                 np.testing.assert_allclose(scored, s["logprobs"], atol=1e-5)
 
+    def test_sample_batch_tokens_scales_on_large_cuda_gpu(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import torch
+
+        from grad_trainer.engine import LoraEngine
+
+        eng = LoraEngine.load(QWEN_ID, ADAPTER, device=torch.device("cpu"), seed=7, micro_batch_tokens=2048)
+        self.assertEqual(eng.sample_batch_tokens, 4 * 2048)
+        with mock.patch("torch.cuda.get_device_properties", return_value=SimpleNamespace(total_memory=80 * 2**30)):
+            big = LoraEngine(
+                resolved=eng.resolved,
+                tokenizer=eng.tokenizer,
+                model=eng.model,
+                lora=eng.lora,
+                device=torch.device("cuda", 0),
+                max_len=eng.max_len,
+                micro_batch_tokens=2048,
+                template_revision=eng.template_revision,
+            )
+            self.assertEqual(big.sample_batch_tokens, 8 * 2048)
+        with mock.patch("torch.cuda.get_device_properties", return_value=SimpleNamespace(total_memory=24 * 2**30)):
+            small = LoraEngine(
+                resolved=eng.resolved,
+                tokenizer=eng.tokenizer,
+                model=eng.model,
+                lora=eng.lora,
+                device=torch.device("cuda", 0),
+                max_len=eng.max_len,
+                micro_batch_tokens=2048,
+                template_revision=eng.template_revision,
+            )
+            self.assertEqual(small.sample_batch_tokens, 4 * 2048)
+
 
 class FailedOpTests(TorchCase):
     def test_an_unexpected_error_in_an_atomic_op_fails_the_op_and_keeps_the_trainer(self) -> None:
