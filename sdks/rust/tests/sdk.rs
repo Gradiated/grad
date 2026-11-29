@@ -1667,3 +1667,95 @@ fn plan_readout_matches_the_other_sdks() {
         assert!(text.contains(want), "readout lacks {:?}:\n{}", want, text);
     }
 }
+
+#[tokio::test]
+async fn trainers_list_get_ops_and_close() {
+    let trainer = json!({
+        "id": "trn_1", "name": "rl-math", "model": "test/tiny-qwen3",
+        "adapter": {"kind": "lora", "rank": 32, "alpha": 32}, "status": "ready", "step": 12,
+        "next_seq": 6, "pending_ops": 1, "usage": {"tokens": 4096, "cost_usd": 0.43},
+        "max_cost_usd": 20, "reserved_cost_usd": 0, "last_checkpoint": "ckpt_1",
+        "created_at": "2026-11-29T10:00:00Z", "closed_at": null
+    });
+    let t2 = trainer.clone();
+    let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/trainers") => {
+            Reply::json(200, json!({"data": [t2.clone()], "next_cursor": null}))
+        }
+        ("GET", "/v1/trainers/trn_1") => Reply::json(200, t2.clone()),
+        ("GET", "/v1/trainers/trn_1/ops") => Reply::json(
+            200,
+            json!({"data": [
+                {"id": "op_2", "trainer_id": "trn_1", "seq": 2, "type": "optim_step", "status": "done",
+                 "result": {"type": "optim_step", "step": 12, "grad_norm": 0.81, "skipped": false},
+                 "usage": {"tokens": 0, "cost_usd": 0}},
+                {"id": "op_1", "trainer_id": "trn_1", "seq": 1, "type": "forward_backward", "status": "failed",
+                 "error": {"code": "trainer_lost", "message": "worker lost", "checkpoint_id": "ckpt_1"},
+                 "usage": {"tokens": 4096, "cost_usd": 0.43}}
+            ], "next_cursor": "c2"}),
+        ),
+        ("POST", "/v1/trainers/trn_1/close") => {
+            let mut closed = t2.clone();
+            closed["status"] = json!("closed");
+            Reply::json(200, closed)
+        }
+        _ => Reply::problem(404, "nf", "nf"),
+    });
+    let c = client(&srv.url);
+    let page = c
+        .trainers()
+        .list(
+            Some("rl"),
+            &ListParams {
+                limit: Some(5),
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.data[0].adapter.rank, 32);
+    assert_eq!(page.data[0].usage.cost_usd, 0.43);
+    assert_eq!(
+        srv.last("GET", "/v1/trainers").unwrap().query(),
+        "q=rl&limit=5"
+    );
+    assert_eq!(c.trainers().list_all(None).await.unwrap().len(), 1);
+    assert_eq!(
+        c.trainers().get("trn_1").await.unwrap().status,
+        TrainerStatus::Ready
+    );
+
+    let ops = c
+        .trainers()
+        .ops("trn_1", &ListParams::default())
+        .await
+        .unwrap();
+    assert_eq!(ops.next_cursor.as_deref(), Some("c2"));
+    assert_eq!(ops.data[0].result.as_ref().unwrap().grad_norm, Some(0.81));
+    let err = ops.data[1].error.as_ref().unwrap();
+    assert_eq!(
+        (
+            err.code.as_str(),
+            &err.additional_properties["checkpoint_id"]
+        ),
+        ("trainer_lost", &json!("ckpt_1"))
+    );
+
+    assert_eq!(
+        c.trainers().close("trn_1", true).await.unwrap().status,
+        TrainerStatus::Closed
+    );
+    assert_eq!(
+        srv.last("POST", "/v1/trainers/trn_1/close").unwrap().json(),
+        json!({"abort": true})
+    );
+    c.trainers().close("trn_1", false).await.unwrap();
+    assert_eq!(
+        srv.last("POST", "/v1/trainers/trn_1/close").unwrap().json(),
+        json!({})
+    );
+    assert!(matches!(
+        c.trainers().get("").await,
+        Err(Error::InvalidInput(_))
+    ));
+}

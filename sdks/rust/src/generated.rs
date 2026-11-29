@@ -977,6 +977,21 @@ pub struct EvalTaskOutcome {
     pub record: DatasetRecord,
 }
 
+/// Generated from the OpenAPI schema `ExportResult`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportResult {
+    pub r#type: ExportResultType,
+    pub artifact: Artifact,
+}
+
+string_enum! {
+    /// Allowed values of `ExportResultType`.
+    ExportResultType {
+        Export => "export",
+    }
+}
+
 /// Generated from the OpenAPI schema `FilterDatasetRequest`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1002,6 +1017,46 @@ pub struct FilterDatasetRequest {
     /// Name of the view. Default: `<dataset>-f-<hash of source, version and filter>`, so the same filter returns the same view.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+/// Generated from the OpenAPI schema `ForwardBackwardResult`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForwardBackwardResult {
+    pub r#type: ForwardBackwardResultType,
+    /// `scale * loss_sum`.
+    pub loss: f64,
+    /// `sum(w * term)` before scale.
+    pub loss_sum: f64,
+    /// `sum(w)`: the weights (or coefficients) the loss read.
+    pub weight_sum: f64,
+    pub metrics: TrainerLossMetrics,
+}
+
+string_enum! {
+    /// Allowed values of `ForwardBackwardResultType`.
+    ForwardBackwardResultType {
+        ForwardBackward => "forward_backward",
+    }
+}
+
+/// `logprobs`: per datum, float32 length T, the log-prob of `tokens[i]` given `tokens[:i]` (`[0]` is 0). The loss fields and metrics are cross_entropy over the weights when every datum has them, else null.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForwardResult {
+    pub r#type: ForwardResultType,
+    pub logprobs: Vec<Tensor>,
+    pub loss: Option<f64>,
+    pub loss_sum: Option<f64>,
+    pub weight_sum: Option<f64>,
+    pub metrics: Option<TrainerLossMetrics>,
+}
+
+string_enum! {
+    /// Allowed values of `ForwardResultType`.
+    ForwardResultType {
+        Forward => "forward",
+    }
 }
 
 /// Generated from the OpenAPI schema `HfColumnMapping`.
@@ -1276,6 +1331,24 @@ pub struct MetricsPage {
     pub next_cursor: Option<String>,
     /// Cursor after the newest point returned so far; pass it back as `cursor` to poll for points written later (tailing a running run).
     pub tail_cursor: String,
+}
+
+/// Generated from the OpenAPI schema `OptimStepResult`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OptimStepResult {
+    pub r#type: OptimStepResultType,
+    pub step: i64,
+    pub grad_norm: Option<f64>,
+    /// No gradients were pending: nothing changed.
+    pub skipped: bool,
+}
+
+string_enum! {
+    /// Allowed values of `OptimStepResultType`.
+    OptimStepResultType {
+        OptimStep => "optim_step",
+    }
 }
 
 /// Generated from the OpenAPI schema `OptimizerSpec`.
@@ -1731,6 +1804,30 @@ string_enum! {
     }
 }
 
+/// Generated from the OpenAPI schema `RenderResult`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RenderResult {
+    pub r#type: RenderResultType,
+    pub data: Vec<RenderedDatum>,
+}
+
+string_enum! {
+    /// Allowed values of `RenderResultType`.
+    RenderResultType {
+        Render => "render",
+    }
+}
+
+/// Generated from the OpenAPI schema `RenderedDatum`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RenderedDatum {
+    pub tokens: Tensor,
+    pub weights: Tensor,
+    pub truncated: bool,
+}
+
 /// Generated from the OpenAPI schema `ResolvedRunConfig`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -2074,6 +2171,52 @@ string_enum! {
     }
 }
 
+/// Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SampleResult {
+    pub r#type: SampleResultType,
+    pub results: Vec<SampleResultResultsItem>,
+}
+
+/// Generated from the OpenAPI schema `SampleResultResultsItem`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SampleResultResultsItem {
+    pub prompt_tokens: Tensor,
+    pub samples: Vec<TrainerSample>,
+}
+
+string_enum! {
+    /// Allowed values of `SampleResultType`.
+    SampleResultType {
+        Sample => "sample",
+    }
+}
+
+/// Generated from the OpenAPI schema `SaveStateResult`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SaveStateResult {
+    pub r#type: SaveStateResultType,
+    pub checkpoint: SaveStateResultCheckpoint,
+}
+
+/// Generated from the OpenAPI schema `SaveStateResultCheckpoint`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SaveStateResultCheckpoint {
+    pub id: String,
+    pub step: i64,
+}
+
+string_enum! {
+    /// Allowed values of `SaveStateResultType`.
+    SaveStateResultType {
+        SaveState => "save_state",
+    }
+}
+
 /// Generated from the OpenAPI schema `ScoreDatasetRequest`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -2115,6 +2258,22 @@ string_enum! {
     }
 }
 
+/// A 1-D array: `dtype` (int32 or float32, little-endian) and its bytes in standard base64. The SDKs take and return numpy/torch arrays (Python) or typed arrays.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tensor {
+    pub dtype: TensorDtype,
+    pub b64: String,
+}
+
+string_enum! {
+    /// Allowed values of `TensorDtype`.
+    TensorDtype {
+        Int32 => "int32",
+        Float32 => "float32",
+    }
+}
+
 /// Generated from the OpenAPI schema `TrainableModel`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -2149,6 +2308,239 @@ string_enum! {
         Llm => "llm",
         Encoder => "encoder",
     }
+}
+
+/// Generated from the OpenAPI schema `Trainer`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Trainer {
+    /// `trn_` and 24 hex.
+    pub id: String,
+    pub name: String,
+    /// The base model.
+    pub model: String,
+    pub adapter: TrainerAdapter,
+    pub status: TrainerStatus,
+    /// Optimizer steps taken.
+    pub step: i64,
+    /// The `seq` the next op must carry.
+    pub next_seq: i64,
+    /// Ops submitted and not finished yet.
+    pub pending_ops: i64,
+    pub usage: TrainerUsage,
+    pub max_cost_usd: f64,
+    /// The worst-case cost of the pending ops. An op is refused (`budget_exceeded`) when spent + reserved + its worst case would pass `max_cost_usd`.
+    pub reserved_cost_usd: f64,
+    pub price_per_million_tokens: f64,
+    pub idle_timeout_s: i64,
+    /// The longest datum (and sample prompt + max_tokens) it takes.
+    pub max_seq_len: i64,
+    /// The base's tokenizer (Hugging Face repo and revision) for raw-token clients; null until a worker has loaded the trainer once.
+    pub tokenizer: Option<TrainerTokenizer>,
+    pub template_revision: Option<String>,
+    /// Where `sample` stops by default (end of turn, end of text).
+    pub stop_token_ids: Option<Vec<i64>>,
+    /// While queued: why it waits (GPU capacity, the workspace's limit).
+    pub queue_message: Option<String>,
+    pub from_artifact: Option<String>,
+    pub from_checkpoint: Option<String>,
+    /// The latest saved state (a save_state, an autosave, a park or the close): what `from_checkpoint` resumes after a failure.
+    pub last_checkpoint: Option<String>,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub closed_at: Option<String>,
+}
+
+/// Generated from the OpenAPI schema `TrainerAdapter`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerAdapter {
+    pub kind: TrainerAdapterKind,
+    pub rank: i64,
+    pub alpha: i64,
+}
+
+string_enum! {
+    /// Allowed values of `TrainerAdapterKind`.
+    TrainerAdapterKind {
+        Lora => "lora",
+    }
+}
+
+/// Generated from the OpenAPI schema `TrainerLossMetrics`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerLossMetrics {
+    pub tokens: i64,
+    /// Tokens the loss reads (nonzero weight or coefficient).
+    pub trained_tokens: i64,
+    pub token_accuracy: f64,
+}
+
+/// Generated from the OpenAPI schema `TrainerOp`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerOp {
+    /// `op_` and 24 hex.
+    pub id: String,
+    pub trainer_id: String,
+    pub seq: i64,
+    pub r#type: TrainerOpType,
+    pub status: TrainerOpStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<TrainerOpResult>,
+    /// A result over 256 KiB (forward log-probs, samples): a presigned GET of its JSON, valid 15 minutes. Results are kept 24 hours.
+    pub result_url: Option<String>,
+    /// Why it failed: `invalid_datum`, `trainer_lost` (the worker died; ops after its last saved state are gone), `trainer_closed`, `op_failed`, `result_expired`.
+    pub error: Option<TrainerOpError>,
+    pub usage: TrainerUsage,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+/// `trainer_lost` also carries `checkpoint_id`, `step` and `last_applied_seq`: what to resume from and how many ops that loses.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerOpError {
+    pub code: String,
+    pub message: String,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
+}
+
+/// A union of object shapes: set the fields of exactly one variant.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerOpResult {
+    pub r#type: TrainerOpResultType,
+    /// `scale * loss_sum`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss: Option<f64>,
+    /// `sum(w * term)` before scale.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss_sum: Option<f64>,
+    /// `sum(w)`: the weights (or coefficients) the loss read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight_sum: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<TrainerLossMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<Vec<Tensor>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grad_norm: Option<f64>,
+    /// No gradients were pending: nothing changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub results: Option<Vec<TrainerOpResultResultsItem>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<TrainerOpResultCheckpoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<Artifact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Vec<RenderedDatum>>,
+}
+
+/// Generated from the OpenAPI schema `TrainerOpResultCheckpoint`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerOpResultCheckpoint {
+    pub id: String,
+    pub step: i64,
+}
+
+/// Generated from the OpenAPI schema `TrainerOpResultResultsItem`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerOpResultResultsItem {
+    pub prompt_tokens: Tensor,
+    pub samples: Vec<TrainerSample>,
+}
+
+string_enum! {
+    /// Allowed values of `TrainerOpResultType`.
+    TrainerOpResultType {
+        ForwardBackward => "forward_backward",
+        Forward => "forward",
+        OptimStep => "optim_step",
+        Sample => "sample",
+        SaveState => "save_state",
+        Export => "export",
+        Render => "render",
+    }
+}
+
+string_enum! {
+    /// Allowed values of `TrainerOpStatus`.
+    TrainerOpStatus {
+        Queued => "queued",
+        Running => "running",
+        Done => "done",
+        Failed => "failed",
+    }
+}
+
+string_enum! {
+    /// Allowed values of `TrainerOpType`.
+    TrainerOpType {
+        ForwardBackward => "forward_backward",
+        Forward => "forward",
+        OptimStep => "optim_step",
+        Sample => "sample",
+        SaveState => "save_state",
+        Export => "export",
+        Render => "render",
+    }
+}
+
+/// `tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): the model's log-prob of each from the raw logits (temperature 1, before top-p), close to what `forward` scores but not bit-equal.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerSample {
+    pub tokens: Tensor,
+    pub logprobs: Tensor,
+    pub text: String,
+    pub finish_reason: TrainerSampleFinishReason,
+}
+
+string_enum! {
+    /// Allowed values of `TrainerSampleFinishReason`.
+    TrainerSampleFinishReason {
+        Stop => "stop",
+        Length => "length",
+    }
+}
+
+string_enum! {
+    /// queued (waiting for a GPU), loading (a worker is loading the base and adapter), ready (running ops), parked (idle: its state is saved and no GPU is held; the next op resumes it), closed, failed (see `error`).
+    TrainerStatus {
+        Queued => "queued",
+        Loading => "loading",
+        Ready => "ready",
+        Parked => "parked",
+        Closed => "closed",
+        Failed => "failed",
+    }
+}
+
+/// Generated from the OpenAPI schema `TrainerTokenizer`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerTokenizer {
+    pub repo: Option<String>,
+    pub revision: Option<String>,
+}
+
+/// Generated from the OpenAPI schema `TrainerUsage`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerUsage {
+    pub tokens: i64,
+    pub cost_usd: f64,
 }
 
 /// Generated from the OpenAPI schema `TrajectoryInput`.

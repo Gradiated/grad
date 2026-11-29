@@ -137,6 +137,7 @@ resource!(Evals);
 resource!(Secrets);
 resource!(UsageLedger);
 resource!(Sources);
+resource!(Trainers);
 
 async fn get<T: DeserializeOwned>(c: &Client, req: Req) -> Result<T> {
     c.t().json(req).await
@@ -1929,5 +1930,60 @@ impl Evals<'_> {
             }
             poll.sleep().await;
         }
+    }
+}
+
+/// Trainers: LoRAs a client drives op by op (docs/TRAINER_API.md). These are
+/// the read and close calls; a trainer's ops are sent with seqs in order.
+impl Trainers<'_> {
+    pub async fn get(&self, id: &str) -> Result<Trainer> {
+        check_path_param("trainer id", id)?;
+        get(self.c, Req::get(format!("/v1/trainers/{}", seg(id)))).await
+    }
+
+    /// Trainers whose name contains `search` (any case) or whose id is exactly it,
+    /// newest first (one page).
+    pub async fn list(&self, search: Option<&str>, p: &ListParams) -> Result<Page<Trainer>> {
+        get(
+            self.c,
+            Req::get("/v1/trainers")
+                .opt_param("q", search)
+                .query(p.query()),
+        )
+        .await
+    }
+
+    /// Every trainer `search` matches, newest first (all pages, bounded).
+    pub async fn list_all(&self, search: Option<&str>) -> Result<Vec<Trainer>> {
+        let q = search
+            .map(|s| vec![("q".to_string(), s.to_string())])
+            .unwrap_or_default();
+        collect_all(self.c, "/v1/trainers", LIST_TRAINERS_LIMIT_MAX, q).await
+    }
+
+    /// A trainer's ops, newest first (one page).
+    pub async fn ops(&self, id: &str, p: &ListParams) -> Result<Page<TrainerOp>> {
+        check_path_param("trainer id", id)?;
+        get(
+            self.c,
+            Req::get(format!("/v1/trainers/{}/ops", seg(id))).query(p.query()),
+        )
+        .await
+    }
+
+    /// Close (idempotent): run the ops already submitted, or fail them with
+    /// `abort`, save the final state as a checkpoint and release the GPU.
+    pub async fn close(&self, id: &str, abort: bool) -> Result<Trainer> {
+        check_path_param("trainer id", id)?;
+        let b = if abort {
+            json!({ "abort": true })
+        } else {
+            json!({})
+        };
+        get(
+            self.c,
+            Req::post(format!("/v1/trainers/{}/close", seg(id))).json(b),
+        )
+        .await
     }
 }

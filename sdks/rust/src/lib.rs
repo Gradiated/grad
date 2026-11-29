@@ -326,6 +326,10 @@ impl Client {
     pub fn sources(&self) -> Sources<'_> {
         Sources { c: self }
     }
+    /// Trainers: LoRAs a client drives op by op.
+    pub fn trainers(&self) -> Trainers<'_> {
+        Trainers { c: self }
+    }
 }
 
 pub(crate) fn enc(e: serde_json::Error) -> Error {

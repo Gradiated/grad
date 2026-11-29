@@ -61,6 +61,12 @@ while let Some(ev) = events.next().await {
 # Ok(()) }
 ```
 
+## Trainers
+
+`client.trainers()` reads and closes [trainers](../../docs/TRAINER_API.md) (LoRAs a client drives op by op):
+`list(search, &page)`, `list_all(search)`, `get(id)`, `ops(id, &page)` (newest first) and `close(id, abort)`.
+`grad trainers list|show|close` is built on them.
+
 ## Configuration, retries and errors
 
 The same precedence as every SDK and the CLI: builder arguments, the selected profile
