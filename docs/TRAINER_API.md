@@ -4,7 +4,7 @@ A **trainer** is a LoRA on one GPU worker that a client drives op by op: send ba
 
 Nothing new is needed to run it: a trainer is a job of kind `trainer` on the one Postgres queue, served by the GPU workers that serve train jobs, and its checkpoints and artifacts are the same registries runs use. Self-hosted parity holds (Postgres and S3 only).
 
-Status: phase 1 (`cross_entropy` and `linear` losses, `forward`, `optim_step`, `sample`, `save_state`, `export`, `render`) and, in progress, phase 2: the RL losses (`importance_sampling`, `ppo`) with `temperature`, snapshots and the sample lane, `continue` prompts, client-side environments and agent evals. Phase 3 adds `GRPORecipe` on the same primitives. See [Later](#later).
+Status: phase 1 (`cross_entropy` and `linear` losses, `forward`, `optim_step`, `sample`, `save_state`, `export`, `render`) and phase 2 (`importance_sampling` and `ppo` RL losses with `temperature`, snapshots and the sample lane, `ops/wait`, `continue` prompts with per-family assistant parsing, client-side environments and agent evals — see [docs/ENVIRONMENTS.md](ENVIRONMENTS.md)). Phase 3 adds `GRPORecipe` on the same primitives. See [Later](#later).
 
 ## Quick look
 
@@ -28,11 +28,11 @@ Public routes need `runs:write` (writes) or `runs:read` (reads): a trainer is an
 
 | Route | What it does |
 | --- | --- |
-| `POST /v1/trainers` | Create. Exactly one of `model` (a trainable causal-LM catalog id), `from_artifact` (a `peft_lora` artifact: its weights, a fresh optimizer) or `from_checkpoint` (a trainer's saved state: weights, AdamW state, pending gradients, step). Also `adapter` (`{kind: "lora", rank: 32, alpha: 32}`; refused with `from_artifact` or `from_checkpoint`), `max_cost_usd` (required, a hard cap), `idle_timeout_s` (300; 30 to 900), `autosave_every` (1 to 1,000,000; save the state every N optimizer steps), `name`, `Idempotency-Key`. Answers `202` with the trainer, `queued`. |
+| `POST /v1/trainers` | Create. Exactly one of `model` (a trainable causal-LM catalog id), `from_artifact` (a `peft_lora` artifact: its weights, a fresh optimizer) or `from_checkpoint` (a trainer's saved state: weights, AdamW state, pending gradients, step). Also `adapter` (`{kind: "lora", rank: 32, alpha: 32}`; refused with `from_artifact` or `from_checkpoint`), `max_cost_usd` (required, a hard cap), `idle_timeout_s` (300; 30 to 900), `autosave_every` (1 to 1,000,000; save the state every N optimizer steps), `max_snapshots` (4; 1 to 8), `snapshot_ttl_s` (600; 30 to 86400), `name`, `Idempotency-Key`. Answers `202` with the trainer, `queued`. |
 | `GET /v1/trainers`, `GET /v1/trainers/{id}` | List (newest first, `?q=`) and get. |
-| `POST /v1/trainers/{id}/close` | Idempotent. Runs the ops already submitted, saves the final state as a checkpoint and releases the GPU (a queued or parked trainer with no pending ops closes at once without a new save, so one that never loaded has no checkpoint). `{"abort": true}` fails the ops the worker has not taken yet (`trainer_closed`) instead; the ones it took (the op it runs and the one it prefetched) finish and report normally, since the final state includes them. |
+| `POST /v1/trainers/{id}/close` | Idempotent. Runs the ops already submitted (both train and sample lanes), saves the final state as a checkpoint and releases the GPU (a queued or parked trainer with no pending ops closes at once without a new save, so one that never loaded has no checkpoint). `{"abort": true}` fails the ops the worker has not taken yet (`trainer_closed`) instead; the ones it took (the op it runs and the one it prefetched) finish and report normally, since the final state includes them. |
 
-`Trainer`: `id` (`trn_…`), `name`, `model`, `adapter`, `status` (`queued | loading | ready | parked | closed | failed`), `step` (optimizer steps), `next_seq` (the seq the next op must carry), `pending_ops`, `usage {tokens, cost_usd}`, `max_cost_usd`, `reserved_cost_usd` (the pending ops' worst case), `price_per_million_tokens`, `idle_timeout_s`, `max_seq_len`, `tokenizer {repo, revision}`, `template_revision` and `stop_token_ids` (once a worker has loaded it), `queue_message` (while queued), `from_artifact`, `from_checkpoint`, `last_checkpoint` (the latest saved state), `error`, `created_at`, `closed_at`.
+`Trainer`: `id` (`trn_…`), `name`, `model`, `adapter`, `status` (`queued | loading | ready | parked | closed | failed`), `closing` (bool), `step` (optimizer steps), `next_seq` (the seq the next train-lane op must carry), `pending_ops` (train lane), `sample_queue {queued, running}`, `max_snapshots`, `snapshot_ttl_s`, `utilization {train_s, sample_s, ready_s}` (cumulative compute per lane vs ready wall time; busy fraction over a window is `Δ(train_s + sample_s) / Δready_s`), `usage {tokens, cost_usd}`, `max_cost_usd`, `reserved_cost_usd` (the pending ops' worst case), `price_per_million_tokens`, `idle_timeout_s`, `max_seq_len`, `tokenizer {repo, revision}`, `template_revision` and `stop_token_ids` (once a worker has loaded it), `queue_message` (while queued), `from_artifact`, `from_checkpoint`, `last_checkpoint` (the latest saved state), `error`, `created_at`, `closed_at`.
 
 ### Ops
 
@@ -47,13 +47,34 @@ Each op POST returns an **Op** at once (the client's future) and the ops of a tr
 | `save_state` | `name?` | `{checkpoint: {id, step}}` |
 | `export` | `name?` (default: the trainer's) | `{artifact}`: a `peft_lora` release |
 | `render` | `data: MessagesDatum[]` | `{data: [{tokens, weights, truncated}]}`: exactly what a messages datum trains |
+| `snapshot` | *(none)* | `{snapshot: {seq, step}}`: freezes a copy of the adapter at this `seq` for sample-lane rollouts and `forward(weights="snapshot:<seq>")` |
 
-`Op`: `id` (`op_…`), `trainer_id`, `seq`, `type`, `status` (`queued | running | done | failed`), `result` (once done), `result_url` (a result over 256 KiB: a presigned GET of its JSON, valid 15 min). Per-token results (`forward`, `sample`, `render`) and every result object are kept 24 h, then the op keeps its status and usage with error `result_expired`; the other results (losses, steps, checkpoint and artifact ids) stay with their ops, `error {code, message}`, `usage {tokens, cost_usd}`, `created_at`, `started_at`, `finished_at`.
+`Op`: `id` (`op_…`), `trainer_id`, `lane` (`train | sample`), `seq` (nullable: integer on the train lane, `null` on the sample lane), `snapshot_seq` (integer on sample-lane ops, else `null`), `request_key` (sample-lane idempotency key, else `null`), `type`, `status` (`queued | running | done | failed`), `result` (once done; list endpoints inline results ≤ 16 KiB), `result_url` (a result over 256 KiB: a presigned GET of its JSON, valid 15 min). Per-token results (`forward`, `sample`, `render`) and every result object are kept 24 h, then the op keeps its status and usage with error `result_expired`; the other results (losses, steps, snapshot, checkpoint and artifact ids) stay with their ops, `error {code, message}`, `usage {tokens, cost_usd}`, `compute_ms` (worker GPU time in milliseconds), `created_at`, `started_at`, `finished_at`.
 
 - `GET /v1/trainers/{id}/ops/{op_id}?wait=<≤30>` long-polls one op.
-- `GET /v1/trainers/{id}/ops?after_seq=N&wait=30` returns the finished ops after `N` in order, waiting for the first: one long-poll resolves every outstanding future that has finished. Without `after_seq` it lists all ops, newest first.
+- `GET /v1/trainers/{id}/ops?after_seq=N&wait=30` returns the finished train-lane ops after `N` in order, waiting for the first: one long-poll resolves every outstanding train future that has finished. Without `after_seq` it lists all ops, newest first.
+- `POST /v1/trainers/{id}/ops/wait` (`{ids[≤1024], wait_s ≤ 30}`) returns `{data: [finished ops among ids]}` as soon as at least one is done or failed. The SDKs use it to resolve concurrent sample-lane ops from one poller.
 - **Futures in async code.** Python: `await fut` waits without blocking the event loop and `fut.future()` is the op as a `concurrent.futures.Future`; one background long-poll per trainer serves all of them. TypeScript: an `OpFuture` is a `PromiseLike` (`await fut`, `Promise.all`).
-- The SDKs wait on the oldest outstanding future with that list long-poll. To read a later one they long-poll that op, then list once without waiting (ops finish in seq order), so reading the last of N queued ops is two requests, not N.
+- The SDKs wait on the oldest outstanding train future with the list long-poll, and on sample-lane futures with `ops/wait`.
+
+### Snapshots and the sample lane
+
+Rollouts sample from an immutable **snapshot** of the adapter so concurrent multi-turn rollouts can interleave with training ops and coalesce into larger GPU decode batches:
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `POST /v1/trainers/{id}/snapshot` | `seq` | `202 Op` (`lane: "train"`, `type: "snapshot"`). Result `{snapshot: {seq, step}}`. |
+| `GET /v1/trainers/{id}/snapshots` | | `{data: [Snapshot]}` |
+| `DELETE /v1/trainers/{id}/snapshots/{seq}` | | `200 Snapshot`. Idempotent; fails any queued samples on that snapshot (`snapshot_released`). |
+| `POST /v1/trainers/{id}/snapshots/{seq}/sample` | `sample` body without `seq`, plus `request_key` (≤128 chars) and `deadline_s` (default 900, ≤3600) | `202 Op` (`lane: "sample"`, `seq: null`). Resending the same `request_key` with the same body answers `200` with the existing op; a different body is `409 request_key_conflict`. |
+
+`Snapshot`: `trainer_id`, `seq`, `step` (`null` while `pending`), `status` (`pending | live | released`), `created_at`, `last_sample_at`, `released_at`.
+
+- **Pipeline without waiting.** A snapshot is usable the instant its `snapshot` op is enqueued (`pending`): sample-lane ops submitted against it wait in the queue until the worker applies the `snapshot` op, then run.
+- **No silent eviction.** At most `max_snapshots` (1–8, default 4) snapshots may be `pending` or `live`; creating another returns `409 too_many_snapshots`. Release snapshots explicitly (Python `with trainer.snapshot() as snap:`, TS `try { ... } finally { await snap.release(); }`) or let `snapshot_ttl_s` (default 600 s with no sample) release idle snapshots automatically.
+- **Queue cap and deadlines.** At most 1,024 queued plus running sample-lane ops per trainer (`429 sample_queue_full`, `Retry-After: 1`). A queued sample past its `deadline_s` is failed `deadline_exceeded` without running or billing, releasing its budget reservation; expired queued samples never unpark a parked trainer.
+- **Safety rules.** Sample-lane work runs under `torch.random.fork_rng`, so sampling never disturbs the train lane's RNG. Weight swaps happen only between ops (never mid-op), leaving accumulated gradients untouched. With `max_snapshots >= 2`, a client can overlap rollouts from snapshot `s_k` while training batch `k`; the off-policy staleness is `trainer.step - snapshot.step` (corrected by `importance_sampling` and `ppo`).
+- **Drain and park.** A parked or drained trainer saves live snapshots in its state bundle (`trainer_state/snapshots/<seq>.safetensors`) and restores them on the next worker, requeuing any running sample batch. Idle parking waits until both train and sample lanes are empty.
 
 **Seq.** Every op POST carries a client-assigned `seq`: the trainer's `next_seq`, then one more per op. A resend of the same seq with the same body returns the op it created (`200`, so retries are safe); any other seq is `409 seq_conflict` (its detail names the expected seq). That one field gives idempotency, submission order with concurrent senders, and safety for a custom loss's `forward` → `forward_backward` pair: an op from another sender in between makes the second POST fail instead of computing gradients on other weights. The SDKs assign seqs and send one POST at a time per trainer (POSTs return at once, so pipelining still works). After a POST whose outcome they don't know (a dropped connection, a `KeyboardInterrupt`) or a `seq_conflict`, the next op re-reads `next_seq` first. Two senders that POST the same body at the same seq get the same op: the server can't tell them apart.
 
@@ -79,6 +100,31 @@ A rollout's next turn is a `continue` prompt: `tokens` is the trajectory so far 
 - **No room left.** A `continue` clamps `max_tokens` to what fits `max_seq_len` (`finish_reason: length` at the clamp); with no room at all its samples are `context_full` with no tokens. Token prompts answer `422 datum_too_long` when they don't fit; oversized chat prompts fail with op error `invalid_datum`. The budget reserves the trajectory plus the conversation's bound plus `max_tokens`.
 - **Parsing.** Every sample has `message`, the reply parsed with the template from its tokens decoded with the special tokens kept (Gemma 4's tool-call and channel markers are special tokens): `content`, `reasoning_content`, and OpenAI-style `tool_calls` with JSON-string `arguments` (Qwen3's JSON calls keep the sampled argument text; Qwen3.5+'s XML parameters are typed with the tools' JSON schema, as vLLM's parser does; Gemma 4's argument syntax is parsed). A malformed call is `parsed: false` with the raw reply as `content`: give it to the environment as text and train on it (it is the policy's mistake). A clean reply's canonical text re-renders to itself, so appending `message` to `messages` extends the trajectory.
 
+Because token alignment and assistant parsing live on the worker, TypeScript, Go, and Rust clients can run exact multi-turn loops without a local chat renderer:
+
+```ts
+// Multi-turn rollout on a frozen snapshot in TypeScript (same wire primitives in Go and Rust)
+const snap = trainer.snapshot();
+try {
+  const messages: Array<Record<string, unknown>> = [{ role: "user", content: "What is 12 * 7?" }];
+  let tokens: number[] | null = null;
+  for (let turn = 0; turn < 4; turn++) {
+    const prompt = tokens === null
+      ? { messages, tools }
+      : { continue: { tokens: int32Tensor(tokens), messages, tools } };
+    const out = await snap.sample({ prompts: [prompt], maxTokens: 256, temperature: 1.0 });
+    const row = out.results[0]!;
+    const sample = row.samples[0]!;
+    tokens = [...decodeInt32(row.prompt_tokens), ...decodeInt32(sample.tokens)];
+    messages.push(sample.message);
+    if (sample.finish_reason !== "stop" || !sample.message.tool_calls?.length) break;
+    messages.push(...runMyTools(sample.message.tool_calls)); // { role: "tool", tool_call_id, content }
+  }
+} finally {
+  await snap.release();
+}
+```
+
 ### Losses
 
 A loss is a weighted sum over tokens, additive over datums: `loss = scale · Σ w·term`.
@@ -99,7 +145,7 @@ A datum whose weights (or coefficients) are all 0, such as an RL group whose adv
 
 ### Weights for `forward`
 
-`current` (the trained adapter), `base` (the LoRA disabled in place) or `initial` (the adapter the trainer started from: a `from_artifact`'s, swapped in place under `no_grad`; a fresh LoRA's is the base). Reference log-probs need no second model on the GPU; for an SFT→RL stage, `initial` is the SFT adapter, which is the right reference, where `base` would be the raw base model.
+`current` (the trained adapter), `base` (the LoRA disabled in place), `initial` (the adapter the trainer started from: a `from_artifact`'s, swapped in place under `no_grad`; a fresh LoRA's is the base), or `snapshot:<seq>` (a live snapshot's frozen adapter, e.g. for `grad.recompute_logprobs` to recompute exact PPO denominators with the trainer's own forward kernel). Reference log-probs need no second model on the GPU; for an SFT→RL stage, `initial` is the SFT adapter, which is the right reference, where `base` would be the raw base model.
 
 ## Lifecycle
 
@@ -167,31 +213,30 @@ Open for Josh: sampled tokens and `forward` tokens bill at the train rate for no
 
 Under `trainer:worker` (`/v1/trainer-jobs/*`, internal): `claim` (kind `trainer`: `trainer` spec, `resume` (the state to resume), `base` (the starting artifact)), `ready` (tokenizer, template, stop ids), `ops/next {after_seq, wait_s}` (takes op `after_seq + 1` and returns `{op, close, samples, snapshots}`; the worker prefetches and pre-renders chats/prompts off the GPU critical path via `TokenizerRenderer`, drops snapshots absent from `snapshots`, and alternates at most one train op and one sample batch per iteration), `samples/claim {max_tokens, gather_ms}` (just-in-time FIFO sample batch grouped by snapshot and generation config; seeded ops run alone), `samples/{op_id}/result` (with `compute_ms` split across batch ops so `utilization.sample_s` matches GPU time), `ops/{seq}/result` (stored once per seq with `compute_ms`, `409 op_out_of_order` out of order, `requeue` on drain; HTTP 413 falls back to `result_too_large` on that single op), `states` (registers a saved state including live snapshots under `trainer_state/snapshots/<seq>/`), `park {checkpoint_id, draining}`, `uploads` and `complete`.
 
-Three layers, each with one job: `LoraEngine` (`engine.py`) is the numerics (forward, forward_backward with a loss strategy from `losses.py`, optim_step, sample, snapshots, save/load state) and knows nothing of ops or the wire; `TokenizerRenderer` + `Session` (`session.py`) handle GPU-free chat/prompt/continuation rendering, `Session.run`, and `Session.sample_batch` without HTTP; `serve()` is the worker's dual-lane driver (strict alternation, prefetch rendering, park, drain). Phase 3's in-process `GRPORecipe` driver calls `LoraEngine`, `Session.sample_batch`, and the loss objects directly.
+Three layers, each with one job: `LoraEngine` (`engine.py`) is the numerics (forward, forward_backward with a loss strategy from `losses.py` and its `Loss.stats` hook, optim_step, sample, snapshots, save/load state) and knows nothing of ops or the wire; `TokenizerRenderer` + `Session` (`session.py`) handle GPU-free chat/prompt/continuation rendering, `Session.run`, and `Session.sample_batch` without HTTP; `serve()` is the worker's dual-lane driver (strict alternation, prefetch rendering, park, drain). Phase 3's in-process `GRPORecipe` driver calls `LoraEngine`, `Session.sample_batch`, and the loss objects directly.
 
 ## Departures from the planned SDK shape and the design
 
-The planned SDK pages (`custom-loops.mdx`, `advanced-objectives.mdx` on the website) and the design (`trainer-api-design.md`, with its adopted review) differ from what ships here:
+The planned SDK pages (`custom-loops.mdx`, `advanced-objectives.mdx`, `environments.mdx`, `evaluations.mdx` on the website) and the design (`trainer-api-design.md`, with its adopted reviews) differ from what ships here:
 
-- **`seq` on every op** (design review): not in the planned pages. The SDKs assign it.
+- **`seq` on every train op** (design review): not in the planned pages. The SDKs assign it.
 - **`weights`, not `loss_mask`**, and `Datum`, not `Record` with `token_ids`: honest for float weights and Tinker's name. `Record(messages=...)` still works as a datum in the Python SDK.
 - **Losses are weighted sums with `scale`** (design review): the planned pages left normalization open.
 - **`linear` reads `Datum.coefficients`**, not coefficients on the loss object (design review): one place validates per-token arrays.
-- **`forward(weights=current|base|initial)`**, not `trainer.evaluate(...)` and not `adapter: true|false`: the planned `evaluate` name is phase-2 sugar over `forward`, and `initial` is the right reference after a stage transition.
-- **`sample` on the trainer** in op order, not `trainer.snapshot().sample()`: `snapshot()` (frozen weights for off-policy sampling) is phase 2.
+- **`forward(weights=current|base|initial|snapshot:<seq>)`**, not `trainer.evaluate(...)` and not `adapter: true|false`: `initial` is the right reference after a stage transition, and `snapshot:<seq>` recomputes exact off-policy denominators.
+- **Snapshots are explicit (`trainer.snapshot()`) and never silently evicted**: `max_snapshots` (default 4) returns `409 too_many_snapshots` when full; release explicitly or via `snapshot_ttl_s`. `trainer.sample()` remains for op-ordered sampling.
 - **Parking after 300 s idle**, not "closes after 30 minutes of inactivity": a parked trainer costs nothing and resumes on the next op; it closes 7 days after its last op.
 - **`grad_norm` is on the `optim_step` result**, not `fb.result().metrics["grad_norm"]` (it doesn't exist until the step).
 - **Status names** are `queued | loading | ready | parked | closed | failed`, not `completed | failed | interrupted`.
 - **`adapter`, not `lora`**, on create: the recipes' word and shape (`{kind, rank, alpha}`); no `target_modules` (recipes have none either).
 - **`render` is a trainer op** (`POST /v1/trainers/{id}/render`), not the dataset render endpoint: that one estimates tokens in TypeScript; only the worker has the tokenizer.
-- **Not in phase 1:** environments, `snapshot()`, `TensorRef`, `MediaRef`, `heads`, `param_groups`, `WeightAnchor`, `artifacts.merge`, `lr="auto"`, `fit_batch`, the RL losses and the `sampling_logprobs`/`advantages` datum fields (they come with phase 2's losses, without a change to datums).
+- **Not shipped yet:** `TensorRef`, `MediaRef`, `heads`, `param_groups`, `WeightAnchor`, `artifacts.merge`, `lr="auto"`, `fit_batch`, `with_advantages(kl=...)`, `GRPORecipe`, and hosted environment sandboxes / `grad env serve`.
 - **AdamW defaults are the recipes'** (`eps 1e-8`, clip 1.0, betas 0.9/0.95), not Tinker's (`eps 1e-12`, no clip), so a hand loop and SFTRecipe agree.
 - **`autosave_every` runs synchronously** between ops (it pauses the op loop for the snapshot write and upload), not on the recipes' background snapshot writer: simpler, and a hard loss is rare.
 - **Recipe kind of an export is `sft`** (it is a LoRA that continues like an SFT adapter, as uploads and imports record), with `provenance: {source: "trainer", trainer_id}`.
-- **CustomLoss is Python only** (it needs torch): TypeScript, Go and Rust have the same `Trainer` otherwise.
-- **`sample` ignores the base's `generation_config.json`**: the request is the whole sampling setup (temperature, top_p, top_k off, stops), so a checkpoint's repetition penalty, min_p or n-gram ban never skews the distribution away from the logprobs it reports. **Its `logprobs` are the sampling distribution's** (the logits over `temperature`, renormalised over the `top_p` nucleus), not the model's temperature-1 log-probs as the design had it: an importance ratio needs the probability the token was actually drawn with (phase 2 design review). At temperature 1 and top_p 1 they are what `forward` scores. A seed reproduces the same request (the same prompts in the same order); prompts are batched longest first.
+- **Python-only client runtimes:** `CustomLoss` (needs torch) and the client-side `Environment` / `ToolsEnvironment` rollout runner, `with_advantages`, and env-eval runner are Python-only because user environment, tool, and scorer code runs in-process. TypeScript, Go, and Rust have full wire parity for RL losses, datum fields, `temperature`, `Snapshot` + `ops/wait`, `continue` prompts, and env-eval / gate endpoints.
+- **`sample` ignores the base's `generation_config.json`**: the request is the whole sampling setup (temperature, top_p, top_k off, stops), so a checkpoint's repetition penalty, min_p or n-gram ban never skews the distribution away from the logprobs it reports. **Its `logprobs` are the sampling distribution's** (the soft-capped logits divided by `temperature`, renormalised over the `top_p` nucleus), a recorded departure from phase 1's raw log-probs at `temperature ≠ 1` so importance ratios match the behaviour policy exactly. A seed reproduces the same request (the same prompts in the same order); prompts are batched longest first.
 
 ## Later
 
-- **Phase 2:** `importance_sampling` and `ppo` losses (with `kl_sample_train` and `sample_train_max_diff` diagnostics; `temperature` on `forward`/`forward_backward`, top_p = 1 for them), the `sampling_logprobs` and `advantages` datum fields, `trainer.snapshot()`, client-side `Environment` rollouts and agent evals. How they fit the engine without changing its interfaces: the RL losses are two more `Loss` classes (`prepare` reads the new datum fields into arrays, `terms` sums the clipped or importance-weighted terms); the two diagnostics are generic, computed by the engine for any loss whose arrays carry `sampling_logprobs` (like `token_accuracy`), so the `Loss` protocol needs no metrics hook; `temperature` is an engine argument applied to the logits in `chunked_cross_entropy`; `snapshot()` is a named frozen copy of the adapter swapped in under `no_grad` exactly like `weights="initial"`, for `forward` and `sample`.
-- **Phase 3:** `GRPORecipe` as a managed loop over `Session` in the worker, `grad env serve`, a fast colocated sampler, multiplexing if idle measurements justify it.
+- **Phase 3:** `GRPORecipe` as a managed loop over `Session` in the worker, `grad env serve`, a fast colocated sampler, KL penalty through `with_advantages(kl=...)`, and multiplexing if idle measurements justify it.

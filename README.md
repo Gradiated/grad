@@ -193,7 +193,7 @@ SFT and DPO also train the Qwen3.5 (0.8B, 2B, 4B, 9B), Qwen3.8-27B, Qwen3.6-35B-
 
 The `gradiated/linden-1` weights are not public. Self-hosted, train a decision model on `qwen/qwen3-0.6b` or `qwen/qwen3-1.7b` (`DecisionModelRecipe(model="qwen/qwen3-1.7b")`) or supply the weights through `GRAD_MODEL_PATHS` ([trainer README](server/trainer/README.md)).
 
-For your own training loop there are **trainers**: a LoRA on one GPU that you drive op by op (`forward_backward` with `cross_entropy`, `linear` or your own torch loss, `forward`, `optim_step`, `sample`, `save_state`, `export`). Every call returns a future and runs in order on the server; an idle trainer parks (its state saved, no GPU held, nothing billed) and resumes on the next call. Trainers and recipes share one engine, so a hand-written cross-entropy loop and `SFTRecipe` give the same losses. See [docs/TRAINER_API.md](docs/TRAINER_API.md).
+For your own training loop there are **trainers**: a LoRA on one GPU that you drive op by op (`forward_backward` with `cross_entropy`, `linear`, `importance_sampling`, `ppo` or your own torch loss, `forward`, `optim_step`, `sample`, `snapshot`, `save_state`, `export`). Every call returns a future and runs in order on the server; snapshots freeze the adapter for batched multi-turn sampling on the sample lane; an idle trainer parks (its state saved, no GPU held, nothing billed) and resumes on the next call. Trainers and recipes share one engine, so a hand-written cross-entropy loop and `SFTRecipe` give the same losses. Pair a trainer with a client-side `Environment` or `environments.Tools` (`env.rollout_groups` → `grad.with_advantages` → `losses.PPO`) to run RL loops with your own tools on your machine. See [docs/TRAINER_API.md](docs/TRAINER_API.md) and [docs/ENVIRONMENTS.md](docs/ENVIRONMENTS.md).
 
 ```python
 with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
@@ -229,7 +229,9 @@ ev = client.evals.create(
 print(ev.summary_table())
 ```
 
-`grad eval --models ... --dataset ... --rubric rubric.yaml --wait` does the same from the CLI, and `ev.failures().to_dataset("sql-hard")` turns misses into your next training set. See [Evaluations](https://gradiated.com/docs/training/evaluations/).
+`grad eval --models ... --dataset ... --rubric rubric.yaml --wait` does the same from the CLI, and `ev.failures().to_dataset("sql-hard")` turns misses into your next training set.
+
+For multi-turn tool-using agents, run **agent evals** (`mode: "env"`) with your Python `Environment` or `environments.Tools` on your own machine or in CI: rollouts run in your process, trajectories and local scores post to `grad-server`, optional `Judge` items score the trajectories server-side, and regression gates (`Gate(max_drop=0.02)` / `--max-drop`) exit `8` on a statistically significant drop against `--baseline` or `--baseline-eval` (and `9` when failed rollouts exceed `--max-error-rate`). See [docs/ENVIRONMENTS.md](docs/ENVIRONMENTS.md), [`examples/workflows/agent-eval.yml`](examples/workflows/agent-eval.yml), and [Evaluations](https://gradiated.com/docs/training/evaluations/).
 
 ## Artifacts
 
@@ -375,7 +377,7 @@ v0 ships the eight recipes above. Next, in rough order:
 - [ ] `GRPORecipe` for multi-turn agents, with environments served from your machine by `grad env serve`
 - [ ] Chained runs (`run.then(...)`, e.g. SFT then DPO) and an async Python client
 - [x] Interactive `Trainer` API: `forward_backward()`, `optim_step()`, `sample()`, custom losses ([docs/TRAINER_API.md](docs/TRAINER_API.md))
-- [ ] RL on trainers: `importance_sampling` and `ppo` losses, `trainer.snapshot()`, client-side environments and agent evals
+- [x] RL on trainers: `importance_sampling` and `ppo` losses, `trainer.snapshot()`, client-side environments and agent evals ([docs/ENVIRONMENTS.md](docs/ENVIRONMENTS.md))
 - [ ] Canary and shadow deploys with automatic rollback on a quality drop
 - [ ] Managed sandboxes for untrusted environments and Python scorers
 - [ ] Multimodal records and larger MoE base models

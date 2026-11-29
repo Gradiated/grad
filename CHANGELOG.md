@@ -49,12 +49,27 @@ Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Mig
   The reward is `grad.combine(rubric, scores)`, the server's `combineScores` exactly. **Removed:**
   `StepOutcome` and `Trajectory.append_env_tokens` (0.1 stubs); `StatefulScorer` now serialises as a local code
   item.
-- **Python trainer phase 2 client:** `losses.ImportanceSampling()`, `losses.PPO(clip_low, clip_high)`, `Datum`
-  `sampling_logprobs`/`advantages`, `temperature=` on `forward`/`forward_backward`, `forward(weights=snapshot)`,
-  `trainer.snapshot()` (a context manager; `snap.sample(...)` on the sample lane with `request_key` and
-  `deadline_s`), `trainer.snapshots()`, `{"continue": {...}}` prompts, and `Sample.message`/`parsed`,
-  `SampledPrompt.reset`. Outstanding snapshot samples resolve through `ops/wait`. `forward_backward(batch)`
-  reports `staleness_mean`/`staleness_max` (optimizer steps between each rollout's snapshot and the call).
+- **Trainer phase 2 across all four SDKs (Python, TypeScript, Go, Rust):** `losses.ImportanceSampling`,
+  `losses.PPO(clip_low, clip_high)`, `Datum` `sampling_logprobs`/`advantages`, `temperature` on
+  `forward`/`forward_backward`, `forward(weights="snapshot:<seq>")`, `trainer.snapshot()` (`Snapshot` with
+  `sample` on the sample lane using `request_key` and `deadline_s`, and `release`), `trainer.snapshots()`,
+  `{"continue": {...}}` prompts, `Sample.message`/`parsed`, `SampledPrompt.reset`, and `ops/wait` folded into
+  each SDK's poller. Python `forward_backward(batch)` also reports `staleness_mean`/`staleness_max` (optimizer
+  steps between each rollout's snapshot and the call).
+- **Agent evals (`mode: "env"`) and regression gates:** run multi-turn `Environment` / `ToolsEnvironment`
+  evals on your own machine or CI (`client.evals.create(env=..., models=[policies.OpenAI(...), trainer, snap],
+  gate=grad.Gate(max_drop=0.02))`, `client.evals.resume(...)`, and `grad eval --env module:attr`). Rollouts and
+  local scorers/validators run in your process, trajectories and scores post in batches
+  (`POST /v1/evals/{id}/outputs` + `/complete`), optional `Judge` items run on the eval worker over the posted
+  trajectories, and `grad` aggregates with the same confidence intervals, pass@k and paired bootstrap. Gates
+  (`rule="significant"` default with `max_drop=0.0`, or `"delta"`, against `baseline` or `baseline_eval`) work
+  on both agent and single-turn evals: `grad eval` exits `8` on regression (`eval_regressed`) and `9` when
+  rollout errors exceed `--max-error-rate` (`eval_error_rate`), writes `$GITHUB_STEP_SUMMARY`, and resumes
+  automatically on re-run via `Idempotency-Key=$GITHUB_RUN_ID`. See [docs/ENVIRONMENTS.md](docs/ENVIRONMENTS.md)
+  and [`examples/workflows/agent-eval.yml`](examples/workflows/agent-eval.yml).
+- **Departure (`sample` logprobs at sampling temperature):** `sample` now returns log-probs under the sampling
+  distribution (`log_softmax(softcap(logits) / temperature)` renormalised over `top_p`), matching `forward(...,
+  temperature=...)` at `top_p=1` for exact importance ratios, rather than raw `temperature=1` log-probs.
 - **Multi-turn rollouts on trainers:** a `continue` sample prompt (`{continue: {tokens, messages, ...}}`) extends a
   trajectory with exactly the tokens a deployment would render after it (text-equality rule; `reset` when the
   template rewrote history), clamps `max_tokens` to the room left (`finish_reason: context_full` with none), and
