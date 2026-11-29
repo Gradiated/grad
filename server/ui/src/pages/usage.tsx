@@ -9,6 +9,7 @@ import { Link, setQuery, useLocation } from "../lib/router.js";
 
 export const KIND_LABEL: Record<UsageKind, string> = {
   training: "Training",
+  trainer: "Trainers",
   eval: "Evals",
   scoring: "Dataset scoring",
   labeling: "Labeling",
@@ -51,7 +52,7 @@ const GROUPS: { value: UsageGroupBy; label: string }[] = [
 
 const isGroup = (v: string | null): v is UsageGroupBy => GROUPS.some((g) => g.value === v);
 
-const refHref = (kind: UsageKind, id: string): string => `/${kind === "training" ? "runs" : "evals"}/${encodeURIComponent(id)}`;
+const refHref = (kind: UsageKind, id: string): string => `/${kind === "training" ? "runs" : kind === "trainer" ? "trainers" : "evals"}/${encodeURIComponent(id)}`;
 
 const RefLink = ({ kind, id, name }: { kind: UsageKind; id: string; name: string | null }) => (
   <Link className="link" href={refHref(kind, id)}>
