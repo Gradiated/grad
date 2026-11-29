@@ -230,6 +230,15 @@ export interface CheckpointEvent {
   format: ArtifactFormat | null;
 }
 
+/** `scale * sum(w * -(stop_grad(clip(r, 1 - clip_low, 1 + clip_high)) * A * logprob))` with `r = exp(logprob - sampling_logprob)`: clipped importance-sampling policy optimization. Reads `weights`, `sampling_logprobs` and `advantages`. Prefer `ppo` for async/stale rollouts. */
+export interface CispoLoss {
+  type: "cispo";
+  /** Default `1 / sum(weights)` of this call. */
+  scale?: number | undefined;
+  clipLow?: number | undefined;
+  clipHigh?: number | undefined;
+}
+
 export interface ClientEvalOutputInput {
   model: string;
   taskIndex: number;
@@ -439,6 +448,14 @@ export interface DecisionHeadReport {
     matrix: Array<Array<number>>;
   } | undefined;
   [key: string]: unknown;
+}
+
+/** `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`. */
+export interface DroLoss {
+  type: "dro";
+  /** Default `1 / sum(weights)` of this call. */
+  scale?: number | undefined;
+  beta?: number | undefined;
 }
 
 export interface EvalBaselineRef {
@@ -1799,9 +1816,9 @@ export interface TrainerExportRequest {
 }
 
 /** A weighted sum over tokens, additive over datums: `scale * sum(w * term)`. */
-export type TrainerLoss = CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss;
+export type TrainerLoss = CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss;
 
-/** Over the tokens the loss reads. The RL fields come with `importance_sampling` and `ppo`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness. */
+/** Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo` and `dro`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness. */
 export interface TrainerLossMetrics {
   tokens: number;
   /** Tokens the loss reads (nonzero weight or coefficient). */
@@ -1816,7 +1833,7 @@ export interface TrainerLossMetrics {
   sampleTrainMaxDiff?: number | undefined;
   ratioMean?: number | undefined;
   ratioMax?: number | undefined;
-  /** ppo: the share of trained tokens whose ratio was clipped (their gradient is 0). */
+  /** ppo and cispo: the share of trained tokens whose ratio was clipped. */
   clipFraction?: number | undefined;
 }
 

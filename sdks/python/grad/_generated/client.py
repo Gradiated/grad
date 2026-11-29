@@ -208,6 +208,16 @@ CheckpointEvent = TypedDict(
     },
 )
 
+CispoLoss = TypedDict(
+    "CispoLoss",
+    {
+        "type": "Literal['cispo']",
+        "scale": "NotRequired[float]",
+        "clip_low": "NotRequired[float]",
+        "clip_high": "NotRequired[float]",
+    },
+)
+
 ClaimJobRequest = TypedDict(
     "ClaimJobRequest",
     {
@@ -471,6 +481,15 @@ DecisionHeadReport = TypedDict(
         "macro_f1": "NotRequired[float | None]",
         "per_option": "NotRequired[dict[str, dict[str, Any]]]",
         "confusion_matrix": "NotRequired[dict[str, Any]]",
+    },
+)
+
+DroLoss = TypedDict(
+    "DroLoss",
+    {
+        "type": "Literal['dro']",
+        "scale": "NotRequired[float]",
+        "beta": "NotRequired[float]",
     },
 )
 
@@ -1872,7 +1891,7 @@ TrainerListEvalOutputsResponse = TypedDict(
     },
 )
 
-TrainerLoss: TypeAlias = "CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss"
+TrainerLoss: TypeAlias = "CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss"
 
 TrainerLossMetrics = TypedDict(
     "TrainerLossMetrics",
@@ -2393,6 +2412,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "Checkpoint": frozenset({"attempt", "best", "created_at", "eval_score", "expires_at", "final", "format", "id", "metadata", "run_id", "sha256", "size_bytes", "step", "trainer_id", "workspace_id"}),
     "CheckpointEvalResult": frozenset({"checkpoint_id", "cost_usd", "dataset", "dataset_version", "error", "eval_id", "name", "score", "status", "step"}),
     "CheckpointEvent": frozenset({"attempt", "checkpoint_id", "eval_score", "format", "run_id", "seq", "step", "timestamp", "type"}),
+    "CispoLoss": frozenset({"clip_high", "clip_low", "scale", "type"}),
     "ClaimJobRequest": frozenset({"device", "gpu", "kinds", "lease_seconds", "recipes", "worker_id"}),
     "ClaimJobResponse": frozenset({"job", "protocol"}),
     "ClientEvalOutputInput": frozenset({"error", "expected_output", "input", "model", "output", "record", "sample_index", "scores", "task_id", "task_index", "trajectory", "usage"}),
@@ -2414,6 +2434,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "DatasetRecord": frozenset({"chosen", "completion", "expected_output", "group_id", "id", "input", "messages", "metadata", "metrics", "negatives", "output", "positive", "prompt", "query", "questions", "rejected", "role", "schema", "scores", "session_id", "source", "state", "timestamp", "tools"}),
     "DatasetRecordsPage": frozenset({"data", "dataset", "next_cursor", "total", "version"}),
     "DecisionHeadReport": frozenset({"accuracy", "brier", "confusion_matrix", "ece", "examples", "macro_f1", "mae", "per_option", "temperature", "type"}),
+    "DroLoss": frozenset({"beta", "scale", "type"}),
     "EvalBaselineRef": frozenset({"id", "model"}),
     "EvalEnvConfig": frozenset({"fingerprint", "max_turns", "name"}),
     "EvalGateInput": frozenset({"max_drop", "rule"}),

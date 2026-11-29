@@ -335,6 +335,19 @@ pub enum Loss {
         clip_low: Option<f64>,
         clip_high: Option<f64>,
     },
+    /// RL: clipped importance-sampling policy optimization (`None` clips: the server's 0.2).
+    /// Prefer `Ppo` for async/stale rollouts.
+    Cispo {
+        scale: Option<f64>,
+        clip_low: Option<f64>,
+        clip_high: Option<f64>,
+    },
+    /// RL: direct reward optimization with quadratic log-prob regularization strictly masked
+    /// by weights (`None` beta: the server's 0.05).
+    Dro {
+        scale: Option<f64>,
+        beta: Option<f64>,
+    },
 }
 
 impl Default for Loss {
@@ -345,22 +358,31 @@ impl Default for Loss {
 
 impl Loss {
     fn wire(&self) -> Value {
-        let (kind, scale, clips) = match self {
-            Loss::CrossEntropy { scale } => ("cross_entropy", scale, (&None, &None)),
-            Loss::Linear { scale } => ("linear", scale, (&None, &None)),
-            Loss::ImportanceSampling { scale } => ("importance_sampling", scale, (&None, &None)),
+        let mut m = Map::new();
+        let (kind, scale, clip_low, clip_high, beta) = match self {
+            Loss::CrossEntropy { scale } => ("cross_entropy", scale, &None, &None, &None),
+            Loss::Linear { scale } => ("linear", scale, &None, &None, &None),
+            Loss::ImportanceSampling { scale } => {
+                ("importance_sampling", scale, &None, &None, &None)
+            }
             Loss::Ppo {
                 scale,
                 clip_low,
                 clip_high,
-            } => ("ppo", scale, (clip_low, clip_high)),
+            } => ("ppo", scale, clip_low, clip_high, &None),
+            Loss::Cispo {
+                scale,
+                clip_low,
+                clip_high,
+            } => ("cispo", scale, clip_low, clip_high, &None),
+            Loss::Dro { scale, beta } => ("dro", scale, &None, &None, beta),
         };
-        let mut m = Map::new();
         m.insert("type".into(), json!(kind));
         for (key, value) in [
             ("scale", scale),
-            ("clip_low", clips.0),
-            ("clip_high", clips.1),
+            ("clip_low", clip_low),
+            ("clip_high", clip_high),
+            ("beta", beta),
         ] {
             if let Some(v) = value {
                 m.insert(key.into(), json!(v));
@@ -370,7 +392,13 @@ impl Loss {
     }
 
     fn is_rl(&self) -> bool {
-        matches!(self, Loss::ImportanceSampling { .. } | Loss::Ppo { .. })
+        matches!(
+            self,
+            Loss::ImportanceSampling { .. }
+                | Loss::Ppo { .. }
+                | Loss::Cispo { .. }
+                | Loss::Dro { .. }
+        )
     }
 }
 

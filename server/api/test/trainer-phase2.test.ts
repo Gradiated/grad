@@ -39,6 +39,8 @@ describe("trainer phase 2", () => {
     for (const loss of [
       { type: "importance_sampling" },
       { type: "ppo", clip_low: 0.2, clip_high: 0.28 },
+      { type: "cispo", clip_low: 0.15, clip_high: 0.25 },
+      { type: "dro", beta: 0.1 },
     ]) {
       for (const field of ["weights", "sampling_logprobs", "advantages"]) {
         const { [field as keyof ReturnType<typeof rl>]: _, ...rest } = rl(4);
@@ -64,12 +66,19 @@ describe("trainer phase 2", () => {
       loss: { type: "ppo" },
     });
     expect(length.status).toBe(422);
-    const clip = await c.submit(trainer.id, "forward_backward", {
-      seq: 1,
-      data: [rl(4)],
-      loss: { type: "ppo", clip_high: 1.5 },
-    });
-    expect(clip.status).toBe(422);
+    for (const badLoss of [
+      { type: "ppo", clip_high: 1.5 },
+      { type: "cispo", clip_low: -0.1 },
+      { type: "dro", beta: 0 },
+      { type: "dro", beta: 11 },
+    ]) {
+      const bad = await c.submit(trainer.id, "forward_backward", {
+        seq: 1,
+        data: [rl(4)],
+        loss: badLoss,
+      });
+      expect(bad.status).toBe(422);
+    }
 
     const ok = await c.submit(trainer.id, "forward_backward", {
       seq: 1,
@@ -78,8 +87,22 @@ describe("trainer phase 2", () => {
       temperature: 0.7,
     });
     expect(ok.status, JSON.stringify(ok.body)).toBe(202);
-    const forward = await c.submit(trainer.id, "forward", {
+    const okCispo = await c.submit(trainer.id, "forward_backward", {
       seq: 2,
+      data: [rl(4)],
+      loss: { type: "cispo", clip_low: 0.1, clip_high: 0.25 },
+      temperature: 0.7,
+    });
+    expect(okCispo.status, JSON.stringify(okCispo.body)).toBe(202);
+    const okDro = await c.submit(trainer.id, "forward_backward", {
+      seq: 3,
+      data: [rl(4)],
+      loss: { type: "dro", beta: 0.05 },
+      temperature: 0.7,
+    });
+    expect(okDro.status, JSON.stringify(okDro.body)).toBe(202);
+    const forward = await c.submit(trainer.id, "forward", {
+      seq: 4,
       data: [rl(4)],
       weights: "initial",
       temperature: 0.7,
@@ -87,7 +110,7 @@ describe("trainer phase 2", () => {
     expect(forward.status, JSON.stringify(forward.body)).toBe(202);
     for (const bad of [{ temperature: 0 }, { weights: "snapshot:0" }]) {
       const res = await c.submit(trainer.id, "forward", {
-        seq: 3,
+        seq: 5,
         data: [rl(4)],
         ...bad,
       });

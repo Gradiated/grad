@@ -112,6 +112,8 @@ const LOSS_READS: Record<string, readonly (typeof PER_TOKEN_FIELDS)[number][]> =
     linear: ["coefficients"],
     importance_sampling: ["weights", "sampling_logprobs", "advantages"],
     ppo: ["weights", "sampling_logprobs", "advantages"],
+    cispo: ["weights", "sampling_logprobs", "advantages"],
+    dro: ["weights", "sampling_logprobs", "advantages"],
   };
 
 type Wire = Record<string, unknown>;

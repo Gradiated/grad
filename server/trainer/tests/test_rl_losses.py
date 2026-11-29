@@ -216,7 +216,7 @@ class PolicyGradientTests(TorchCase):
         import numpy as np
 
         from grad_trainer.errors import RecipeDataError
-        from grad_trainer.losses import PPO, CrossEntropy, Datum, ImportanceSampling, Linear
+        from grad_trainer.losses import CISPO, DRO, PPO, CrossEntropy, Datum, ImportanceSampling, Linear
 
         eng = engine()
         d = rl_datums(eng)[0]
@@ -231,9 +231,144 @@ class PolicyGradientTests(TorchCase):
             self.assertEqual((out["loss"], out["trained_tokens"], out["weight_sum"]), (0.0, 0.0, 0.0))
             self.assertTrue(all(p.grad is None for p in eng.params.values()))
         for bad in (float("nan"), float("inf"), float("-inf")):
-            for cls in (Linear, CrossEntropy, ImportanceSampling, PPO):
+            for cls in (Linear, CrossEntropy, ImportanceSampling, PPO, CISPO, DRO):
                 with self.assertRaisesRegex(RecipeDataError, "scale"):
                     cls(scale=bad)
+
+    def test_cispo_matches_exact_clamped_stop_grad_reference(self) -> None:
+        """CISPO computes -(clamp(r, 1-clip_low, 1+clip_high).detach() * A * logprob) weighted by w,
+        so its gradient wrt logprob is exact -w * sg_r * A (even outside the clip band!) and
+        clip_fraction is the fraction of trained tokens with r outside [1-clip_low, 1+clip_high]."""
+        import numpy as np
+
+        from grad_trainer.losses import CISPO, Datum, Linear
+
+        a, b = engine(), engine()
+        base = rl_datums(a, advantages=(1.0, -1.0, 1.0, -1.0))
+        ratios = (0.5, 0.9, 1.1, 1.5)
+        low, high = 0.2, 0.28
+        datums, coefficients, reference, clipped, trained = [], [], 0.0, 0, 0
+        for d, r in zip(base, ratios):
+            mask = d.weights != 0
+            # d.sampling_logprobs is the current engine logprob on masked tokens
+            lp = d.sampling_logprobs
+            slp = np.where(mask, lp - math.log(r), 0).astype(np.float32)
+            datums.append(Datum(tokens=d.tokens, weights=d.weights, sampling_logprobs=slp, advantages=d.advantages))
+            sg_r = min(max(r, 1.0 - low), 1.0 + high)
+            coefficients.append((-d.weights * sg_r * d.advantages).astype(np.float32))
+            reference += float((d.weights * -(sg_r * d.advantages * lp)).sum())
+            if r < 1.0 - low or r > 1.0 + high:
+                clipped += int(mask.sum())
+            trained += int(mask.sum())
+        out = a.forward_backward(datums, CISPO(clip_low=low, clip_high=high))
+        total = sum(float(d.weights.sum()) for d in datums)
+        b.forward_backward([Datum(tokens=d.tokens, coefficients=c) for d, c in zip(datums, coefficients)], Linear(scale=1 / total))
+        assert_same_grads(self, a, b, rtol=1e-4, atol=1e-6)
+        self.assertAlmostEqual(out["loss_sum"], reference, delta=1e-4 * max(1.0, abs(reference)))
+        self.assertAlmostEqual(out["clip_fraction"], clipped / trained, places=6)
+        self.assertAlmostEqual(out["ratio_max"], 1.5, places=4)
+
+    def test_dro_matches_autograd_reference_and_strictly_masks_zero_weights(self) -> None:
+        """DRO computes w * (-r * A + 0.5 * beta * (lp - slp)^2) with zero-weight tokens contributing
+        exact 0 to both loss and gradient, even when (lp - slp) is huge on masked-out tokens."""
+        import numpy as np
+        import torch
+
+        from grad_trainer.losses import DRO, Datum, Linear
+
+        # Direct tensor check: observation token (w=0) with huge logprob divergence must contribute 0
+        lp = torch.tensor([-1.0, -2.0, -0.5], dtype=torch.float64, requires_grad=True)
+        slp = torch.tensor([-100.0, -2.3, -0.1], dtype=torch.float64)
+        adv = torch.tensor([5.0, 1.5, -2.0], dtype=torch.float64)
+        w = torch.tensor([0.0, 1.0, 0.5], dtype=torch.float64)
+        beta = 0.2
+        dro = DRO(beta=beta)
+        val = dro.terms(lp, {"w": w, "slp": slp, "adv": adv})
+        val.backward()
+        self.assertEqual(float(lp.grad[0]), 0.0)
+        for i in (1, 2):
+            diff = float((lp[i] - slp[i]).detach())
+            r = math.exp(diff)
+            want_g = float(w[i]) * (-r * float(adv[i]) + beta * diff)
+            self.assertAlmostEqual(float(lp.grad[i]), want_g, places=6)
+
+        # End-to-end engine check vs Linear reference
+        a, b = engine(), engine()
+        base = rl_datums(a, advantages=(1.0, -0.5, 2.0, -1.5), delta=0.15)
+        # Put extreme slp on unmasked (w == 0) positions too: must be ignored
+        datums = []
+        coefficients = []
+        for d in base:
+            slp_noisy = np.where(d.weights != 0, d.sampling_logprobs, 0.0).astype(np.float32)
+            slp_noisy[1:] = np.where(d.weights[1:] != 0, d.sampling_logprobs[1:], -50.0)
+            datums.append(Datum(tokens=d.tokens, weights=d.weights, sampling_logprobs=slp_noisy, advantages=d.advantages))
+            # lp - slp = -delta on trained tokens
+            diff = -0.15
+            r = math.exp(diff)
+            coefficients.append((d.weights * (-r * d.advantages + beta * diff)).astype(np.float32))
+        out = a.forward_backward(datums, DRO(beta=beta))
+        total = sum(float(d.weights.sum()) for d in datums)
+        b.forward_backward([Datum(tokens=d.tokens, coefficients=c) for d, c in zip(datums, coefficients)], Linear(scale=1 / total))
+        assert_same_grads(self, a, b, rtol=1e-4, atol=1e-6)
+        self.assertNotIn("clip_fraction", out)
+        self.assertIn("kl_sample_train_v2", out)
+
+    def test_cispo_and_dro_overflow_zero_weights_and_validation(self) -> None:
+        import json
+        import numpy as np
+        import torch
+
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.losses import CISPO, DRO, Datum
+
+        for loss in (CISPO(clip_low=0.2, clip_high=0.2), DRO(beta=0.05)):
+            lp = torch.tensor([-1.0, -1.0, -1.0], dtype=torch.float32, requires_grad=True)
+            slp = torch.tensor([-121.0, -1.0, -121.0], dtype=torch.float32)
+            adv = torch.tensor([1.0, 1.0, 0.0], dtype=torch.float32)
+            w = torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32)
+            val = loss.terms(lp, {"w": w, "slp": slp, "adv": adv})
+            self.assertTrue(torch.isfinite(val))
+            val.backward()
+            self.assertTrue(torch.isfinite(lp.grad).all(), (loss.name, lp.grad))
+            self.assertEqual(float(lp.grad[0]), 0.0)  # w == 0
+
+            eng = engine()
+            base = rl_datums(eng, advantages=(1.0, 0.0), delta=-120.0)
+            out = eng.forward_backward(base, loss)
+            json.dumps(out, allow_nan=False)
+            self.assertTrue(all(torch.isfinite(p.grad).all() for p in eng.params.values()))
+
+            # All-zero weights -> 0 trained tokens, no grad
+            d = base[0]
+            zero = Datum(
+                tokens=d.tokens,
+                weights=np.zeros_like(d.weights),
+                sampling_logprobs=np.zeros_like(d.sampling_logprobs),
+                advantages=np.zeros_like(d.advantages),
+            )
+            eng2 = engine()
+            zout = eng2.forward_backward([zero], loss)
+            self.assertEqual((zout["loss"], zout["trained_tokens"]), (0.0, 0.0))
+            self.assertTrue(all(p.grad is None for p in eng2.params.values()))
+
+        # Batch splitting additivity
+        for factory in (lambda s: CISPO(scale=s), lambda s: DRO(beta=0.1, scale=s)):
+            a, b = engine(), engine()
+            datums = rl_datums(a, delta=0.05)
+            scale = 1 / sum(float(d.weights.sum()) for d in datums)
+            whole = a.forward_backward(datums, factory(scale))
+            first = b.forward_backward(datums[:1], factory(scale))
+            second = b.forward_backward(datums[1:], factory(scale))
+            assert_same_grads(self, a, b)
+            self.assertAlmostEqual(whole["loss"], first["loss"] + second["loss"], places=6)
+
+        with self.assertRaisesRegex(RecipeDataError, "cispo"):
+            CISPO(clip_low=-0.1)
+        with self.assertRaisesRegex(RecipeDataError, "cispo"):
+            CISPO(clip_high=1.5)
+        for bad_beta in (0.0, -0.5, 10.1, float("nan")):
+            with self.assertRaisesRegex(RecipeDataError, "dro"):
+                DRO(beta=bad_beta)
 
 
 class TemperatureTests(TorchCase):
@@ -334,4 +469,11 @@ class WireTests(TorchCase):
         out = session.run("forward_backward", {"data": wire, "loss": {"type": "importance_sampling"}})
         self.assertIn("ratio_mean", out.result["metrics"])
         self.assertTrue(any(float((p.grad - before[n]).abs().max()) > 0 for n, p in eng.params.items()))
+        cispo_out = session.run("forward_backward", {"data": wire, "loss": {"type": "cispo", "clip_low": 0.1, "clip_high": 0.25}})
+        for key in ("kl_sample_train", "kl_sample_train_v2", "sample_train_max_diff", "ratio_mean", "ratio_max", "clip_fraction"):
+            self.assertIn(key, cispo_out.result["metrics"])
+        dro_out = session.run("forward_backward", {"data": wire, "loss": {"type": "dro", "beta": 0.1}})
+        for key in ("kl_sample_train", "kl_sample_train_v2", "sample_train_max_diff", "ratio_mean", "ratio_max"):
+            self.assertIn(key, dro_out.result["metrics"])
+        self.assertNotIn("clip_fraction", dro_out.result["metrics"])
 

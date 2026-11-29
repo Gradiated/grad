@@ -307,8 +307,15 @@ def _prompt(item: Any) -> dict[str, Any]:
 
 
 #: The losses a trainer runs, and the settings each takes besides ``scale``.
-_TRAINER_LOSSES: dict[str, tuple[str, ...]] = {"cross_entropy": (), "linear": (), "importance_sampling": (), "ppo": ("clip_low", "clip_high")}
-RL_LOSSES = frozenset({"importance_sampling", "ppo"})
+_TRAINER_LOSSES: dict[str, tuple[str, ...]] = {
+    "cross_entropy": (),
+    "linear": (),
+    "importance_sampling": (),
+    "ppo": ("clip_low", "clip_high"),
+    "cispo": ("clip_low", "clip_high"),
+    "dro": ("beta",),
+}
+RL_LOSSES = frozenset({"importance_sampling", "ppo", "cispo", "dro"})
 
 
 def _loss(loss: Any) -> dict[str, Any]:
@@ -318,7 +325,8 @@ def _loss(loss: Any) -> dict[str, Any]:
         raise NotAvailableInV0Error(
             f"loss {kind!r} on a trainer",
             "trainers take losses.CrossEntropy(scale=), losses.Linear(scale=), losses.ImportanceSampling(scale=), "
-            "losses.PPO(clip_low=, clip_high=, scale=) or a losses.CustomLoss subclass.",
+            "losses.PPO(clip_low=, clip_high=, scale=), losses.CISPO(clip_low=, clip_high=, scale=), "
+            "losses.DRO(beta=, scale=) or a losses.CustomLoss subclass.",
         )
     out: dict[str, Any] = {"type": kind}
     for name in ("scale", *_TRAINER_LOSSES[kind]):

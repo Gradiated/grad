@@ -406,6 +406,23 @@ const (
 	CheckpointEventTypeCheckpoint CheckpointEventType = "checkpoint"
 )
 
+// CispoLoss `scale * sum(w * -(stop_grad(clip(r, 1 - clip_low, 1 + clip_high)) * A * logprob))` with `r = exp(logprob - sampling_logprob)`: clipped importance-sampling policy optimization. Reads `weights`, `sampling_logprobs` and `advantages`. Prefer `ppo` for async/stale rollouts.
+type CispoLoss struct {
+	Type CispoLossType `json:"type"`
+	// Scale Default `1 / sum(weights)` of this call.
+	Scale    *float64 `json:"scale,omitempty"`
+	ClipLow  *float64 `json:"clip_low,omitempty"`
+	ClipHigh *float64 `json:"clip_high,omitempty"`
+}
+
+// CispoLossType is an enumeration of allowed values.
+type CispoLossType string
+
+// Values of CispoLossType.
+const (
+	CispoLossTypeCispo CispoLossType = "cispo"
+)
+
 // ClientEvalOutputInput is generated from the OpenAPI schema.
 type ClientEvalOutputInput struct {
 	Model          string                      `json:"model"`
@@ -774,6 +791,22 @@ const (
 	DecisionHeadReportTypeChoice DecisionHeadReportType = "choice"
 	DecisionHeadReportTypeNoul   DecisionHeadReportType = "noul"
 	DecisionHeadReportTypeScore  DecisionHeadReportType = "score"
+)
+
+// DroLoss `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`.
+type DroLoss struct {
+	Type DroLossType `json:"type"`
+	// Scale Default `1 / sum(weights)` of this call.
+	Scale *float64 `json:"scale,omitempty"`
+	Beta  *float64 `json:"beta,omitempty"`
+}
+
+// DroLossType is an enumeration of allowed values.
+type DroLossType string
+
+// Values of DroLossType.
+const (
+	DroLossTypeDro DroLossType = "dro"
 )
 
 // EvalBaselineRef is generated from the OpenAPI schema.
@@ -3450,9 +3483,10 @@ type TrainerLoss struct {
 	Scale    *float64 `json:"scale,omitempty"`
 	ClipLow  *float64 `json:"clip_low,omitempty"`
 	ClipHigh *float64 `json:"clip_high,omitempty"`
+	Beta     *float64 `json:"beta,omitempty"`
 }
 
-// TrainerLossMetrics Over the tokens the loss reads. The RL fields come with `importance_sampling` and `ppo`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.
+// TrainerLossMetrics Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo` and `dro`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.
 type TrainerLossMetrics struct {
 	Tokens int `json:"tokens"`
 	// TrainedTokens Tokens the loss reads (nonzero weight or coefficient).
@@ -3467,7 +3501,7 @@ type TrainerLossMetrics struct {
 	SampleTrainMaxDiff *float64 `json:"sample_train_max_diff,omitempty"`
 	RatioMean          *float64 `json:"ratio_mean,omitempty"`
 	RatioMax           *float64 `json:"ratio_max,omitempty"`
-	// ClipFraction ppo: the share of trained tokens whose ratio was clipped (their gradient is 0).
+	// ClipFraction ppo and cispo: the share of trained tokens whose ratio was clipped.
 	ClipFraction *float64 `json:"clip_fraction,omitempty"`
 }
 
@@ -3480,6 +3514,8 @@ const (
 	TrainerLossTypeLinear             TrainerLossType = "linear"
 	TrainerLossTypeImportanceSampling TrainerLossType = "importance_sampling"
 	TrainerLossTypePpo                TrainerLossType = "ppo"
+	TrainerLossTypeCispo              TrainerLossType = "cispo"
+	TrainerLossTypeDro                TrainerLossType = "dro"
 )
 
 // TrainerOp is generated from the OpenAPI schema.

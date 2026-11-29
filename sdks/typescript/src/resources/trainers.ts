@@ -199,25 +199,40 @@ export type LossInput =
   | ReturnType<typeof losses.linear>
   | ReturnType<typeof losses.importanceSampling>
   | ReturnType<typeof losses.ppo>
+  | ReturnType<typeof losses.cispo>
+  | ReturnType<typeof losses.dro>
   | TrainerLoss;
 
-const RL_LOSSES = new Set(["importance_sampling", "ppo"]);
+const RL_LOSSES = new Set(["importance_sampling", "ppo", "cispo", "dro"]);
 
 const toLoss = (loss: LossInput): TrainerLoss => {
   if ("type" in loss) return loss;
-  const { kind, scale, clipLow, clipHigh, ...rest } = loss as { kind: string; scale?: number; clipLow?: number; clipHigh?: number; reduction?: string };
+  const { kind, scale, clipLow, clipHigh, beta, ...rest } = loss as {
+    kind: string;
+    scale?: number;
+    clipLow?: number;
+    clipHigh?: number;
+    beta?: number;
+    reduction?: string;
+  };
   if (rest.reduction !== undefined) {
     throw new GradUsageError("A trainer loss takes `scale`, not `reduction` (a recipe option): pass scale = 1 / the batch's weight sum to average.", "invalid_loss");
   }
   if (!["cross_entropy", "linear", ...RL_LOSSES].includes(kind)) {
-    throw new GradUsageError(`A trainer's loss is losses.crossEntropy(), linear(), importanceSampling() or ppo(), not ${kind}.`, "invalid_loss");
+    throw new GradUsageError(`A trainer's loss is losses.crossEntropy(), linear(), importanceSampling(), ppo(), cispo() or dro(), not ${kind}.`, "invalid_loss");
   }
-  if (kind !== "ppo" && (clipLow !== undefined || clipHigh !== undefined)) throw new GradUsageError(`clipLow and clipHigh are ppo's, not ${kind}'s.`, "invalid_loss");
+  if (kind !== "ppo" && kind !== "cispo" && (clipLow !== undefined || clipHigh !== undefined)) {
+    throw new GradUsageError(`clipLow and clipHigh are ppo/cispo's, not ${kind}'s.`, "invalid_loss");
+  }
+  if (kind !== "dro" && beta !== undefined) {
+    throw new GradUsageError(`beta is dro's, not ${kind}'s.`, "invalid_loss");
+  }
   return {
     type: kind,
     ...(scale !== undefined ? { scale } : {}),
     ...(clipLow !== undefined ? { clipLow } : {}),
     ...(clipHigh !== undefined ? { clipHigh } : {}),
+    ...(beta !== undefined ? { beta } : {}),
   } as TrainerLoss;
 };
 

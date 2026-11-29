@@ -197,7 +197,7 @@ func wireData(data []Datum) ([]generated.Datum, error) {
 
 // ---------------------------------------------------------------- losses and options
 
-// Loss is a forward_backward loss: CrossEntropy, Linear, ImportanceSampling or PPO.
+// Loss is a forward_backward loss: CrossEntropy, Linear, ImportanceSampling, PPO, CISPO or DRO.
 type Loss interface{ trainerLoss() generated.TrainerLoss }
 
 // ImportanceSampling (RL) is Scale * sum(w * -ratio * advantage), ratio = exp(logprob -
@@ -210,12 +210,34 @@ type PPO struct {
 	Scale             float64
 }
 
+// CISPO (RL) is clipped importance-sampling policy optimization over the same fields;
+// nil clips are the server's 0.2. Prefer PPO for async/stale rollouts.
+type CISPO struct {
+	ClipLow, ClipHigh *float64
+	Scale             float64
+}
+
+// DRO (RL) is direct reward optimization with quadratic log-prob regularization
+// strictly masked by Weights; nil Beta is the server's 0.05.
+type DRO struct {
+	Beta  *float64
+	Scale float64
+}
+
 func (l ImportanceSampling) trainerLoss() generated.TrainerLoss {
 	return generated.TrainerLoss{Type: "importance_sampling", Scale: optFloat(l.Scale)}
 }
 
 func (l PPO) trainerLoss() generated.TrainerLoss {
 	return generated.TrainerLoss{Type: "ppo", Scale: optFloat(l.Scale), ClipLow: l.ClipLow, ClipHigh: l.ClipHigh}
+}
+
+func (l CISPO) trainerLoss() generated.TrainerLoss {
+	return generated.TrainerLoss{Type: "cispo", Scale: optFloat(l.Scale), ClipLow: l.ClipLow, ClipHigh: l.ClipHigh}
+}
+
+func (l DRO) trainerLoss() generated.TrainerLoss {
+	return generated.TrainerLoss{Type: "dro", Scale: optFloat(l.Scale), Beta: l.Beta}
 }
 
 // OpOptions are ForwardBackward's and Forward's optional settings.
@@ -497,7 +519,7 @@ func (t *Trainer) ForwardBackward(ctx context.Context, data []Datum, loss Loss, 
 	return submit(ctx, t, "forward_backward", func(seq int) (any, error) {
 		w, err := wireData(data)
 		l := loss.trainerLoss()
-		rl := l.Type == "importance_sampling" || l.Type == "ppo"
+		rl := l.Type == "importance_sampling" || l.Type == "ppo" || l.Type == "cispo" || l.Type == "dro"
 		return &generated.ForwardBackwardRequest{Seq: seq, Data: w, Loss: l, Temperature: temperature(opts, rl)}, err
 	}, decodeAs[ForwardBackwardResult])
 }

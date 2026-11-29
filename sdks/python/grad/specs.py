@@ -189,9 +189,23 @@ class losses:
         return LossSpec(kind="grpo", clip_low=clip_low, clip_high=clip_high, mask_ratio=mask_ratio)
 
     @staticmethod
-    def CISPO(clip_high: float = 0.28) -> LossSpec:
-        """Clipped importance-sampling policy optimization (GRPORecipe, Wave 2)."""
-        return LossSpec(kind="cispo", clip_high=clip_high)
+    def CISPO(clip_low: float = 0.2, clip_high: float = 0.2, *, scale: float | None = None) -> LossSpec:
+        """Trainers only (RL): clipped importance-sampling policy optimization
+        ``scale * sum(w * -(stop_grad(clip(ratio, 1 - clip_low, 1 + clip_high)) * A * logprob))``.
+        Prefer :meth:`PPO` for async/stale rollouts."""
+        for name, value in (("clip_low", clip_low), ("clip_high", clip_high)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError(f"CISPO {name} must be in [0, 1], got {value!r}.")
+        return LossSpec(kind="cispo", clip_low=float(clip_low), clip_high=float(clip_high), scale=_scale(scale))
+
+    @staticmethod
+    def DRO(beta: float = 0.05, *, scale: float | None = None) -> LossSpec:
+        """Trainers only (RL): direct reward optimization
+        ``scale * sum(w * (-ratio * A + 0.5 * beta * (logprob - sampling_logprob)^2))``,
+        strictly masked by ``w``."""
+        if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not math.isfinite(beta) or not 0 < beta <= 10:
+            raise ValueError(f"DRO beta must be in (0, 10], got {beta!r}.")
+        return LossSpec(kind="dro", beta=float(beta), scale=_scale(scale))
 
     @staticmethod
     def BCEWithLogits(head: str | None = None) -> LossSpec:

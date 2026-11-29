@@ -706,6 +706,8 @@ func TestTrainerRLLossesDatumFieldsAndTemperature(t *testing.T) {
 		tr.ForwardBackward(ctx, []grad.Datum{d}, grad.ImportanceSampling{Scale: 0.5}, grad.OpOptions{Temperature: 0.7}),
 		tr.Forward(ctx, []grad.Datum{d}, "snapshot:3", grad.OpOptions{Temperature: 0.7}),
 		tr.ForwardBackward(ctx, []grad.Datum{d}, nil),
+		tr.ForwardBackward(ctx, []grad.Datum{d}, grad.CISPO{ClipLow: grad.Float(0.15), ClipHigh: grad.Float(0.25)}),
+		tr.ForwardBackward(ctx, []grad.Datum{d}, grad.DRO{Beta: grad.Float(0.1)}, grad.OpOptions{Temperature: 0.8}),
 	}
 	if err := tr.Close(ctx, false); err != nil {
 		t.Fatal(err)
@@ -719,8 +721,16 @@ func TestTrainerRLLossesDatumFieldsAndTemperature(t *testing.T) {
 			bodies = append(bodies, b)
 		}
 	}
-	if len(bodies) != 4 {
+	if len(bodies) != 6 {
 		t.Fatalf("bodies = %d", len(bodies))
+	}
+	cispo := bodies[4]["loss"].(map[string]any)
+	if cispo["type"] != "cispo" || cispo["clip_low"] != 0.15 || cispo["clip_high"] != 0.25 || bodies[4]["temperature"] != 1.0 {
+		t.Fatalf("cispo body = %v", bodies[4])
+	}
+	dro := bodies[5]["loss"].(map[string]any)
+	if dro["type"] != "dro" || dro["beta"] != 0.1 || bodies[5]["temperature"] != 0.8 {
+		t.Fatalf("dro body = %v", bodies[5])
 	}
 	loss := bodies[0]["loss"].(map[string]any)
 	if loss["type"] != "ppo" || loss["clip_low"] != 0.2 || loss["clip_high"] != 0.28 || bodies[0]["temperature"] != 1.0 {

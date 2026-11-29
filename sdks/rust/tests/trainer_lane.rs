@@ -205,13 +205,48 @@ async fn rl_losses_datum_fields_and_temperature_on_the_wire() {
         .await
         .unwrap();
     assert_eq!(fwd.logprobs[0], vec![0.0, -0.5, -0.25]);
-    t.forward_backward(&[d], Loss::default())
+    t.forward_backward(std::slice::from_ref(&d), Loss::default())
         .await
         .unwrap()
         .result()
         .await
         .unwrap();
+    t.forward_backward(
+        std::slice::from_ref(&d),
+        Loss::Cispo {
+            scale: None,
+            clip_low: Some(0.15),
+            clip_high: Some(0.25),
+        },
+    )
+    .await
+    .unwrap()
+    .result()
+    .await
+    .unwrap();
+    t.forward_backward_with(
+        &[d],
+        Loss::Dro {
+            scale: None,
+            beta: Some(0.1),
+        },
+        OpOptions {
+            temperature: Some(0.8),
+        },
+    )
+    .await
+    .unwrap()
+    .result()
+    .await
+    .unwrap();
     let fbs = posted(&srv, "/forward_backward");
+    assert_eq!(
+        fbs[3]["loss"],
+        json!({"type": "cispo", "clip_low": 0.15, "clip_high": 0.25})
+    );
+    assert_eq!(fbs[3]["temperature"], json!(1.0));
+    assert_eq!(fbs[4]["loss"], json!({"type": "dro", "beta": 0.1}));
+    assert_eq!(fbs[4]["temperature"], json!(0.8));
     assert_eq!(
         fbs[0]["loss"],
         json!({"type": "ppo", "clip_low": 0.2, "clip_high": 0.28})

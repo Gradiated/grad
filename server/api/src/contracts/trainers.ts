@@ -391,6 +391,31 @@ export const LossSchema = z
         description:
           "`scale * sum(w * -min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A))` with `r = exp(logprob - sampling_logprob)`: PPO's clipped surrogate. Reads `weights`, `sampling_logprobs` and `advantages`.",
       }),
+    z
+      .strictObject({
+        type: z.literal("cispo"),
+        scale: ScaleSchema.openapi({
+          description: "Default `1 / sum(weights)` of this call.",
+        }),
+        clip_low: z.number().min(0).max(1).default(0.2),
+        clip_high: z.number().min(0).max(1).default(0.2),
+      })
+      .openapi("CispoLoss", {
+        description:
+          "`scale * sum(w * -(stop_grad(clip(r, 1 - clip_low, 1 + clip_high)) * A * logprob))` with `r = exp(logprob - sampling_logprob)`: clipped importance-sampling policy optimization. Reads `weights`, `sampling_logprobs` and `advantages`. Prefer `ppo` for async/stale rollouts.",
+      }),
+    z
+      .strictObject({
+        type: z.literal("dro"),
+        scale: ScaleSchema.openapi({
+          description: "Default `1 / sum(weights)` of this call.",
+        }),
+        beta: z.number().gt(0).max(10).default(0.05),
+      })
+      .openapi("DroLoss", {
+        description:
+          "`scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`.",
+      }),
   ])
   .openapi("TrainerLoss", {
     description:
@@ -650,12 +675,12 @@ const LossMetricsSchema = z
     ratio_max: z.number().min(0).optional(),
     clip_fraction: z.number().min(0).max(1).optional().openapi({
       description:
-        "ppo: the share of trained tokens whose ratio was clipped (their gradient is 0).",
+        "ppo and cispo: the share of trained tokens whose ratio was clipped.",
     }),
   })
   .openapi("TrainerLossMetrics", {
     description:
-      "Over the tokens the loss reads. The RL fields come with `importance_sampling` and `ppo`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.",
+      "Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo` and `dro`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.",
   });
 
 export const AssistantMessageSchema = z

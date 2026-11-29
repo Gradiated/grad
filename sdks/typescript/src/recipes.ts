@@ -50,6 +50,10 @@ export const losses = {
   importanceSampling: (options: { scale?: number } = {}) => ({ kind: "importance_sampling" as const, ...options }),
   /** A trainer RL loss: PPO's clipped surrogate (clips 0.2 / 0.2 by default) over the same datum fields as `importanceSampling`. */
   ppo: (options: { clipLow?: number; clipHigh?: number; scale?: number } = {}) => ({ kind: "ppo" as const, ...options }),
+  /** A trainer RL loss: clipped importance-sampling policy optimization (clips 0.2 / 0.2 by default). Prefer `ppo` for async/stale rollouts. */
+  cispo: (options: { clipLow?: number; clipHigh?: number; scale?: number } = {}) => ({ kind: "cispo" as const, ...options }),
+  /** A trainer RL loss: direct reward optimization with quadratic log-prob penalty (`beta` default 0.05), strictly masked by `weights`. */
+  dro: (options: { beta?: number; scale?: number } = {}) => ({ kind: "dro" as const, ...options }),
   dpo: (options: { beta?: number } = {}) => ({ kind: "dpo" as const, ...options }),
   infoNCE: (options: { temp?: number } = {}) => ({ kind: "infonce" as const, ...options }),
   topKKLDistill: (options: { topK?: number } = {}): LossSpec => ({ kind: "top_k_kl_distill", ...options }),

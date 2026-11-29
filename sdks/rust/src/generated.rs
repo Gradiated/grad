@@ -2558,7 +2558,7 @@ string_enum! {
     }
 }
 
-/// Over the tokens the loss reads. The RL fields come with `importance_sampling` and `ppo`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.
+/// Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo` and `dro`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrainerLossMetrics {
@@ -2581,7 +2581,7 @@ pub struct TrainerLossMetrics {
     pub ratio_mean: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ratio_max: Option<f64>,
-    /// ppo: the share of trained tokens whose ratio was clipped (their gradient is 0).
+    /// ppo and cispo: the share of trained tokens whose ratio was clipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip_fraction: Option<f64>,
 }

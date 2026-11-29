@@ -392,6 +392,8 @@ class Phase2(unittest.TestCase):
         trainer.forward_backward([d], loss=losses.ImportanceSampling(scale=0.5), temperature=0.7)
         trainer.forward([d], weights="snapshot:3", temperature=0.7)
         trainer.forward_backward([d], loss=losses.CrossEntropy())
+        trainer.forward_backward([d], loss=losses.CISPO(clip_low=0.15, clip_high=0.25))
+        trainer.forward_backward([d], loss=losses.DRO(beta=0.1), temperature=0.8)
         bodies = [s.json for s in op_posts(sender)]
         self.assertEqual(bodies[0]["data"][0], {"tokens": i32([5, 6, 7]), "weights": f32([0, 1, 1]), "sampling_logprobs": f32([0, -0.5, -0.25]), "advantages": f32([0, 1, 1])})
         self.assertEqual(bodies[0]["loss"], {"type": "ppo", "clip_low": 0.2, "clip_high": 0.28})
@@ -399,8 +401,16 @@ class Phase2(unittest.TestCase):
         self.assertEqual((bodies[1]["loss"], bodies[1]["temperature"]), ({"type": "importance_sampling", "scale": 0.5}, 0.7))
         self.assertEqual((bodies[2]["weights"], bodies[2]["temperature"]), ("snapshot:3", 0.7))
         self.assertNotIn("temperature", bodies[3])
+        self.assertEqual((bodies[4]["loss"], bodies[4]["temperature"]), ({"type": "cispo", "clip_low": 0.15, "clip_high": 0.25}, 1.0))
+        self.assertEqual((bodies[5]["loss"], bodies[5]["temperature"]), ({"type": "dro", "beta": 0.1}, 0.8))
         with self.assertRaises(ValueError):
             losses.PPO(clip_low=1.5)
+        with self.assertRaises(ValueError):
+            losses.CISPO(clip_high=1.5)
+        with self.assertRaises(ValueError):
+            losses.DRO(beta=0.0)
+        with self.assertRaises(ValueError):
+            losses.DRO(beta=11.0)
         with self.assertRaisesRegex(ValueError, "clip_low"):
             trainer.forward_backward([d], loss=losses.CrossEntropy(scale=None).__class__(kind="importance_sampling", clip_low=0.1))
 

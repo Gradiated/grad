@@ -462,6 +462,8 @@ describe("Trainer phase 2", () => {
       trainer.forwardBackward([d], losses.importanceSampling({ scale: 0.5 }), { temperature: 0.7 }),
       trainer.forward([d], { weights: "snapshot:3", temperature: 0.7 }),
       trainer.forwardBackward([d]),
+      trainer.forwardBackward([d], losses.cispo({ clipLow: 0.15, clipHigh: 0.25 })),
+      trainer.forwardBackward([d], losses.dro({ beta: 0.1 }), { temperature: 0.8 }),
     ];
     await Promise.all(futures);
     const bodies = server.calls.filter((c) => c.method === "POST" && /\/(forward|forward_backward)$/.test(c.url.pathname)).map((c) => JSON.parse(c.body ?? "{}") as Record<string, unknown>);
@@ -470,7 +472,10 @@ describe("Trainer phase 2", () => {
     expect(bodies[1]).toMatchObject({ loss: { type: "importance_sampling", scale: 0.5 }, temperature: 0.7 });
     expect(bodies[2]).toMatchObject({ weights: "snapshot:3", temperature: 0.7 });
     expect(bodies[3]).not.toHaveProperty("temperature");
-    await expect(trainer.forwardBackward([d], { kind: "linear", clipLow: 0.1 } as never)).rejects.toThrow(/clipLow and clipHigh are ppo's/);
+    expect(bodies[4]).toMatchObject({ loss: { type: "cispo", clip_low: 0.15, clip_high: 0.25 }, temperature: 1 });
+    expect(bodies[5]).toMatchObject({ loss: { type: "dro", beta: 0.1 }, temperature: 0.8 });
+    await expect(trainer.forwardBackward([d], { kind: "linear", clipLow: 0.1 } as never)).rejects.toThrow(/clipLow and clipHigh are ppo\/cispo's/);
+    await expect(trainer.forwardBackward([d], { kind: "ppo", beta: 0.1 } as never)).rejects.toThrow(/beta is dro's/);
   });
 
   it("snapshot samples go to the sample lane and resolve through ops/wait", async () => {

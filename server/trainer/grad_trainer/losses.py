@@ -217,6 +217,56 @@ class PPO(_PolicyGradient):
         return {**self._base_stats(lp, values, r), "clip_fraction": ("mean", clipped.sum())}
 
 
+class CISPO(_PolicyGradient):
+    """``scale * sum(w * -(stop_grad(clip(r, 1 - clip_low, 1 + clip_high)) * A * logprob))``:
+    clipped importance-sampling policy optimization. Unlike PPO, clipped tokens still receive a
+    clamped policy gradient; ``clip_fraction`` is the share of trained tokens whose ratio fell
+    outside ``[1 - clip_low, 1 + clip_high]``."""
+
+    name = "cispo"
+
+    def __init__(self, clip_low: float = 0.2, clip_high: float = 0.2, scale: float | None = None) -> None:
+        super().__init__(scale)
+        if not (math.isfinite(clip_low) and math.isfinite(clip_high) and 0 <= clip_low <= 1 and 0 <= clip_high <= 1):
+            raise RecipeDataError("cispo clip_low and clip_high must be finite numbers between 0 and 1.")
+        self.clip_low = float(clip_low)
+        self.clip_high = float(clip_high)
+
+    def _is_clipped(self, r: Any) -> Any:
+        return (r < 1.0 - self.clip_low) | (r > 1.0 + self.clip_high)
+
+    def terms(self, logprobs: Any, values: dict[str, Any]) -> Any:
+        import torch
+
+        r = self.ratio(logprobs, values)
+        sg_r = torch.clamp(r, 1.0 - self.clip_low, 1.0 + self.clip_high).detach()
+        return (values["w"] * -(sg_r * values["adv"] * logprobs)).sum()
+
+    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
+        lp = logprobs.detach()
+        r = self.ratio(lp, values)
+        clipped = self._is_clipped(r).double()
+        return {**self._base_stats(lp, values, r), "clip_fraction": ("mean", clipped.sum())}
+
+
+class DRO(_PolicyGradient):
+    """``scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))``: direct reward
+    optimization with quadratic log-prob regularization strictly masked by ``w``."""
+
+    name = "dro"
+
+    def __init__(self, beta: float = 0.05, scale: float | None = None) -> None:
+        super().__init__(scale)
+        if not (math.isfinite(beta) and 0 < beta <= 10):
+            raise RecipeDataError("dro beta must be a finite number in (0, 10].")
+        self.beta = float(beta)
+
+    def terms(self, logprobs: Any, values: dict[str, Any]) -> Any:
+        r = self.ratio(logprobs, values)
+        diff = logprobs - values["slp"]
+        return (values["w"] * (-(r * values["adv"]) + 0.5 * self.beta * diff * diff)).sum()
+
+
 def from_wire(loss: dict[str, Any]) -> Loss:
     """The engine loss for a ``forward_backward`` request's ``loss`` (grad-server validated it)."""
     kind = loss.get("type")
@@ -230,4 +280,10 @@ def from_wire(loss: dict[str, Any]) -> Loss:
         return ImportanceSampling(explicit)
     if kind == "ppo":
         return PPO(explicit, float(loss.get("clip_low", 0.2)), float(loss.get("clip_high", 0.2)))
-    raise RecipeDataError(f"Unknown loss type {kind!r}; supported: cross_entropy, linear, importance_sampling, ppo.")
+    if kind == "cispo":
+        return CISPO(clip_low=float(loss.get("clip_low", 0.2)), clip_high=float(loss.get("clip_high", 0.2)), scale=explicit)
+    if kind == "dro":
+        return DRO(beta=float(loss.get("beta", 0.05)), scale=explicit)
+    raise RecipeDataError(
+        f"Unknown loss type {kind!r}; supported: cross_entropy, linear, importance_sampling, ppo, cispo, dro."
+    )
