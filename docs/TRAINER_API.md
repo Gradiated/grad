@@ -154,7 +154,7 @@ A datum whose weights (or coefficients) are all 0, such as an RL group whose adv
 
 ### Weights for `forward`
 
-`current` (the trained adapter), `base` (the LoRA disabled in place), `initial` (the adapter the trainer started from: a `from_artifact`'s, swapped in place under `no_grad`; a fresh LoRA's is the base), or `snapshot:<seq>` (a live snapshot's frozen adapter, e.g. for `grad.recompute_logprobs` to recompute exact PPO denominators with the trainer's own forward kernel). Reference log-probs need no second model on the GPU; for an SFT→RL stage, `initial` is the SFT adapter, which is the right reference, where `base` would be the raw base model.
+`current` (the trained adapter), `base` (the LoRA disabled in place), `initial` (the adapter the trainer started from: a `from_artifact`'s, swapped in place under `no_grad`; a fresh LoRA's is the base), or `snapshot:<seq>` (a live snapshot's frozen adapter, e.g. for `grad.recompute_logprobs` to recompute exact PPO denominators with the trainer's own forward kernel). Reference log-probs need no second model on the GPU: in Python, `grad.with_advantages(groups, ..., kl=grad.KL(trainer, coef=0.05, weights="initial"))` calls `forward` once on the same trainer to add a zero-centered KL penalty to action-token advantages and record `kl_policy_ref` / `kl_policy_ref_v2` in `batch.metrics`. For an SFT→RL stage, `initial` is the SFT adapter, which is the right reference, where `base` would be the raw base model.
 
 ## Lifecycle
 
@@ -239,7 +239,7 @@ The planned SDK pages (`custom-loops.mdx`, `advanced-objectives.mdx`, `environme
 - **Status names** are `queued | loading | ready | parked | closed | failed`, not `completed | failed | interrupted`.
 - **`adapter`, not `lora`**, on create: the recipes' word and shape (`{kind, rank, alpha}`); no `target_modules` (recipes have none either).
 - **`render` is a trainer op** (`POST /v1/trainers/{id}/render`), not the dataset render endpoint: that one estimates tokens in TypeScript; only the worker has the tokenizer.
-- **Not shipped yet:** `TensorRef`, `MediaRef`, `heads`, `param_groups`, `WeightAnchor`, `artifacts.merge`, `lr="auto"`, `fit_batch`, `with_advantages(kl=...)`, `GRPORecipe`, and hosted environment sandboxes / `grad env serve`.
+- **Not shipped yet:** `TensorRef`, `MediaRef`, `heads`, `param_groups`, `WeightAnchor`, `artifacts.merge`, `lr="auto"`, `fit_batch`, `GRPORecipe`, and hosted environment sandboxes / `grad env serve`.
 - **AdamW defaults are the recipes'** (`eps 1e-8`, clip 1.0, betas 0.9/0.95), not Tinker's (`eps 1e-12`, no clip), so a hand loop and SFTRecipe agree.
 - **`autosave_every` runs synchronously** between ops (it pauses the op loop for the snapshot write and upload), not on the recipes' background snapshot writer: simpler, and a hard loss is rare.
 - **Recipe kind of an export is `sft`** (it is a LoRA that continues like an SFT adapter, as uploads and imports record), with `provenance: {source: "trainer", trainer_id}`.
@@ -248,4 +248,4 @@ The planned SDK pages (`custom-loops.mdx`, `advanced-objectives.mdx`, `environme
 
 ## Later
 
-- **Phase 3:** `GRPORecipe` as a managed loop over `Session` in the worker, `grad env serve`, a fast colocated sampler, KL penalty through `with_advantages(kl=...)`, and multiplexing if idle measurements justify it.
+- **Phase 3:** `GRPORecipe` as a managed loop over `Session` in the worker, `grad env serve`, a fast colocated sampler, and multiplexing if idle measurements justify it.

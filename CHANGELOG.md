@@ -45,7 +45,12 @@ Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Mig
   abandoned hung calls count against `max_concurrency` (`EnvironmentHung` when they hold every slot). A
   `Trajectory` carries its exact token `segments` (`TokenSegment`) and runtime fields that `to_record()` drops;
   `Datum.from_trajectory`, `grad.with_advantages(groups, advantages.GroupStd(min_std=) | GroupMean() | RLOO(),
-  skip_zero_var=1e-6)` -> `Batch` (with its sampling temperature), `grad.recompute_logprobs`, `grad.mean_reward`.
+  skip_zero_var=1e-6, kl=grad.KL(trainer, coef=, weights="base", discount=0.0))` -> `Batch` (with its sampling
+  temperature and, when `kl=` is passed, zero-centered KL-to-reference advantage shaping via one
+  `trainer.forward(..., weights=..., temperature=...)` call plus `kl_policy_ref`/`kl_policy_ref_v2` in
+  `batch.metrics`), `grad.recompute_logprobs`, `grad.mean_reward`. `grad.GroupScorer(fn, name=None, weight=1.0)`
+  (sync or `async def`, `(trajectories,)` or `(task, trajectories)`) scores a task's non-error rollout group
+  together inside `Rubric([...])` across `rollout_groups`, `iter_rollout_groups`, and `evals.create(env=...)`.
   The reward is `grad.combine(rubric, scores)`, the server's `combineScores` exactly. **Removed:**
   `StepOutcome` and `Trajectory.append_env_tokens` (0.1 stubs); `StatefulScorer` now serialises as a local code
   item.
