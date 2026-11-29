@@ -4,6 +4,7 @@ import { IsoTimestampSchema, nullable, PageQuerySchema } from "./common.js";
 
 export const USAGE_KINDS = [
   "training",
+  "trainer",
   "eval",
   "scoring",
   "labeling",
@@ -12,7 +13,7 @@ export const USAGE_KINDS = [
 
 export const UsageKindSchema = z.enum(USAGE_KINDS).openapi("UsageKind", {
   description:
-    "What the tokens paid for: `training` (a run's attempts), `eval` (evals, including a run's checkpoint evals), `scoring` (dataset.score), `labeling` (a router run's labeling eval) or `teacher` (an off-policy distill run's teacher answers).",
+    "What the tokens paid for: `training` (a run's attempts), `trainer` (a trainer's ops), `eval` (evals, including a run's checkpoint evals), `scoring` (dataset.score), `labeling` (a router run's labeling eval) or `teacher` (an off-policy distill run's teacher answers).",
 });
 
 export type UsageKind = z.infer<typeof UsageKindSchema>;

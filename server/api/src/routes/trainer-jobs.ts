@@ -59,8 +59,8 @@ const requireKind = (
 const UPLOADERS: Readonly<
   Record<z.infer<typeof WorkerUploadRequestSchema>["kind"], JobKind[]>
 > = {
-  checkpoint: ["train"],
-  artifact: ["train", "import"],
+  checkpoint: ["train", "trainer"],
+  artifact: ["train", "import", "trainer"],
   records: ["import"],
 };
 
@@ -234,7 +234,9 @@ export const registerTrainerJobRoutes = (
       const ticket =
         kind === "import"
           ? await services.imports.createUpload(principal, id, input)
-          : await services.runs.createUpload(principal, id, input);
+          : kind === "trainer"
+            ? await services.trainers.createUpload(principal, id, input)
+            : await services.runs.createUpload(principal, id, input);
 
       return c.json(ticket, 201);
     },
@@ -387,6 +389,23 @@ export const registerTrainerJobRoutes = (
         );
       }
 
+      if (kind === "trainer") {
+        const trainer = await services.trainers.complete(principal, id, input);
+
+        return c.json(
+          {
+            job_id: id,
+            kind: "trainer" as const,
+            status: trainer.status,
+            run: null,
+            artifact: null,
+            import: null,
+            trainer,
+          },
+          200,
+        );
+      }
+
       const { run, artifact } = await services.runs.complete(
         principal,
         id,
@@ -433,7 +452,8 @@ export const registerTrainerJobRoutes = (
       const principal = requireScope(c, "trainer:worker");
       const { id } = c.req.valid("param");
       const kind = kindOf(id);
-      if (kind === "import") throw notFound("trainer_job", id);
+      if (kind === "import" || kind === "trainer")
+        throw notFound("trainer_job", id);
       const { attempt } = c.req.valid("query");
       const stream =
         kind === "eval"

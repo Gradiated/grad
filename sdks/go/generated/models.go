@@ -198,24 +198,27 @@ type ArtifactPin struct {
 
 // ArtifactProvenance is generated from the OpenAPI schema.
 type ArtifactProvenance struct {
-	// Source run: trained by a grad run; upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
+	// Source run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
 	Source ArtifactProvenanceSource `json:"source"`
 	// RunID source=run: the run that trained it.
 	RunID *string `json:"run_id"`
+	// TrainerID source=trainer: the trainer that exported it.
+	TrainerID *string `json:"trainer_id"`
 	// Uploader source=upload: the API key (principal) that uploaded it.
 	Uploader *string `json:"uploader"`
 	// URI source=import: `hf://owner/name@<40-hex commit>`, the pinned revision it was imported from.
 	URI *string `json:"uri"`
 }
 
-// ArtifactProvenanceSource run: trained by a grad run; upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
+// ArtifactProvenanceSource run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
 type ArtifactProvenanceSource string
 
 // Values of ArtifactProvenanceSource.
 const (
-	ArtifactProvenanceSourceRun    ArtifactProvenanceSource = "run"
-	ArtifactProvenanceSourceUpload ArtifactProvenanceSource = "upload"
-	ArtifactProvenanceSourceImport ArtifactProvenanceSource = "import"
+	ArtifactProvenanceSourceRun     ArtifactProvenanceSource = "run"
+	ArtifactProvenanceSourceTrainer ArtifactProvenanceSource = "trainer"
+	ArtifactProvenanceSourceUpload  ArtifactProvenanceSource = "upload"
+	ArtifactProvenanceSourceImport  ArtifactProvenanceSource = "import"
 )
 
 // AttemptEvent is generated from the OpenAPI schema.
@@ -329,8 +332,10 @@ type Checkpoint struct {
 	// ID Checkpoint id (`ckpt_` and 24 hex characters).
 	ID          string `json:"id"`
 	WorkspaceID string `json:"workspace_id"`
-	// RunID The run that saved it.
-	RunID string `json:"run_id"`
+	// RunID The run that saved it (null for a trainer's).
+	RunID *string `json:"run_id"`
+	// TrainerID The trainer that saved it (a save_state, autosave, park or close); null for a run's.
+	TrainerID *string `json:"trainer_id"`
 	// Attempt The attempt that saved it.
 	Attempt int `json:"attempt"`
 	// Step Optimizer step it was saved at.
@@ -400,6 +405,12 @@ type CheckpointEventType string
 const (
 	CheckpointEventTypeCheckpoint CheckpointEventType = "checkpoint"
 )
+
+// CloseTrainerRequest is generated from the OpenAPI schema.
+type CloseTrainerRequest struct {
+	// Abort Fail the ops not finished yet (`trainer_closed`) instead of running them first.
+	Abort *bool `json:"abort,omitempty"`
+}
 
 // CompletedEvent is generated from the OpenAPI schema.
 type CompletedEvent struct {
@@ -490,6 +501,24 @@ type CreateSourceRequest struct {
 	VersionInterval *int `json:"version_interval,omitempty"`
 }
 
+// CreateTrainerRequest is generated from the OpenAPI schema.
+type CreateTrainerRequest struct {
+	// Model A trainable causal-LM catalog id (`qwen/qwen3-8b`).
+	Model *string `json:"model,omitempty"`
+	// FromArtifact Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage transition.
+	FromArtifact *string `json:"from_artifact,omitempty"`
+	// FromCheckpoint Resume a trainer's `save_state` checkpoint: its weights, optimizer, gradients and step.
+	FromCheckpoint *string         `json:"from_checkpoint,omitempty"`
+	Adapter        *TrainerAdapter `json:"adapter,omitempty"`
+	// MaxCostUSD Hard cap on what the trainer may spend. An op that could pass it is refused (`budget_exceeded`) before it runs.
+	MaxCostUSD float64 `json:"max_cost_usd"`
+	// IdleTimeoutS Seconds without an op after which the trainer parks: it saves its state and gives the GPU back (nothing is billed while parked). The next op resumes it.
+	IdleTimeoutS *int    `json:"idle_timeout_s,omitempty"`
+	Name         *string `json:"name,omitempty"`
+	// AutosaveEvery Save the state every N optimizer steps (in the background), so a lost worker costs at most N steps.
+	AutosaveEvery *int `json:"autosave_every,omitempty"`
+}
+
 // CreateUploadRequest is generated from the OpenAPI schema.
 type CreateUploadRequest struct {
 	// Purpose dataset_import (needs datasets:write) or artifact_import (artifacts:write).
@@ -514,6 +543,21 @@ type CreatedAPIKey struct {
 	// Secret The full key (`grad_` and 48 hex characters). Shown only in this response.
 	Secret string `json:"secret"`
 }
+
+// CrossEntropyLoss is generated from the OpenAPI schema.
+type CrossEntropyLoss struct {
+	Type CrossEntropyLossType `json:"type"`
+	// Scale Multiplies `sum(weights * -logprobs)`. Default `1 / sum(weights)` of this call (the mean over trained tokens, SFTRecipe's per_token). Splitting one batch across calls: pass `1 / sum(weights)` of the whole batch.
+	Scale *float64 `json:"scale,omitempty"`
+}
+
+// CrossEntropyLossType is an enumeration of allowed values.
+type CrossEntropyLossType string
+
+// Values of CrossEntropyLossType.
+const (
+	CrossEntropyLossTypeCrossEntropy CrossEntropyLossType = "cross_entropy"
+)
 
 // Dataset is generated from the OpenAPI schema.
 type Dataset struct {
@@ -592,6 +636,36 @@ type DatasetRecordsPage struct {
 	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
 	NextCursor *string `json:"next_cursor"`
 }
+
+// Datum is a union of object shapes; set the fields of exactly one variant.
+type Datum struct {
+	Tokens       *Tensor          `json:"tokens,omitempty"`
+	Weights      *Tensor          `json:"weights,omitempty"`
+	Coefficients *Tensor          `json:"coefficients,omitempty"`
+	Messages     []ChatMessage    `json:"messages,omitempty"`
+	Tools        []map[string]any `json:"tools,omitempty"`
+	TrainOn      *DatumTrainOn    `json:"train_on,omitempty"`
+	Thinking     *DatumThinking   `json:"thinking,omitempty"`
+}
+
+// DatumThinking is an enumeration of allowed values.
+type DatumThinking string
+
+// Values of DatumThinking.
+const (
+	DatumThinkingAuto DatumThinking = "auto"
+	DatumThinkingOn   DatumThinking = "on"
+	DatumThinkingOff  DatumThinking = "off"
+)
+
+// DatumTrainOn is an enumeration of allowed values.
+type DatumTrainOn string
+
+// Values of DatumTrainOn.
+const (
+	DatumTrainOnLast         DatumTrainOn = "last"
+	DatumTrainOnAllAssistant DatumTrainOn = "all_assistant"
+)
 
 // DecisionHeadReport is generated from the OpenAPI schema.
 type DecisionHeadReport struct {
@@ -1049,6 +1123,20 @@ type EvalTaskOutcome struct {
 	Record       DatasetRecord `json:"record"`
 }
 
+// ExportResult is generated from the OpenAPI schema.
+type ExportResult struct {
+	Type     ExportResultType `json:"type"`
+	Artifact Artifact         `json:"artifact"`
+}
+
+// ExportResultType is an enumeration of allowed values.
+type ExportResultType string
+
+// Values of ExportResultType.
+const (
+	ExportResultTypeExport ExportResultType = "export"
+)
+
 // FilterDatasetRequest is generated from the OpenAPI schema.
 type FilterDatasetRequest struct {
 	// Scores Conditions on stored scores, `{name: "<op><number>"}` with op one of >=, <=, >, <, ==, != (a bare number means ==). A record without the score does not match.
@@ -1067,10 +1155,81 @@ type FilterDatasetRequest struct {
 	Name *string `json:"name,omitempty"`
 }
 
+// ForwardBackwardRequest is generated from the OpenAPI schema.
+type ForwardBackwardRequest struct {
+	// Seq This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`.
+	Seq  int         `json:"seq"`
+	Data []Datum     `json:"data"`
+	Loss TrainerLoss `json:"loss"`
+}
+
+// ForwardBackwardResult is generated from the OpenAPI schema.
+type ForwardBackwardResult struct {
+	Type ForwardBackwardResultType `json:"type"`
+	// Loss `scale * loss_sum`.
+	Loss float64 `json:"loss"`
+	// LossSum `sum(w * term)` before scale.
+	LossSum float64 `json:"loss_sum"`
+	// WeightSum `sum(w)`: the weights (or coefficients) the loss read.
+	WeightSum float64            `json:"weight_sum"`
+	Metrics   TrainerLossMetrics `json:"metrics"`
+}
+
+// ForwardBackwardResultType is an enumeration of allowed values.
+type ForwardBackwardResultType string
+
+// Values of ForwardBackwardResultType.
+const (
+	ForwardBackwardResultTypeForwardBackward ForwardBackwardResultType = "forward_backward"
+)
+
+// ForwardRequest is generated from the OpenAPI schema.
+type ForwardRequest struct {
+	// Seq This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`.
+	Seq  int     `json:"seq"`
+	Data []Datum `json:"data"`
+	// Weights current: the trained adapter; base: the base model (the LoRA disabled in place); initial: the adapter the trainer started from (a from_artifact's; a fresh LoRA's is the base). Reference log-probs without a second model.
+	Weights *ForwardRequestWeights `json:"weights,omitempty"`
+}
+
+// ForwardRequestWeights current: the trained adapter; base: the base model (the LoRA disabled in place); initial: the adapter the trainer started from (a from_artifact's; a fresh LoRA's is the base). Reference log-probs without a second model.
+type ForwardRequestWeights string
+
+// Values of ForwardRequestWeights.
+const (
+	ForwardRequestWeightsCurrent ForwardRequestWeights = "current"
+	ForwardRequestWeightsBase    ForwardRequestWeights = "base"
+	ForwardRequestWeightsInitial ForwardRequestWeights = "initial"
+)
+
+// ForwardResult `logprobs`: per datum, float32 length T, the log-prob of `tokens[i]` given `tokens[:i]` (`[0]` is 0). The loss fields and metrics are cross_entropy over the weights when every datum has them, else null.
+type ForwardResult struct {
+	Type      ForwardResultType   `json:"type"`
+	Logprobs  []Tensor            `json:"logprobs"`
+	Loss      *float64            `json:"loss"`
+	LossSum   *float64            `json:"loss_sum"`
+	WeightSum *float64            `json:"weight_sum"`
+	Metrics   *TrainerLossMetrics `json:"metrics"`
+}
+
+// ForwardResultType is an enumeration of allowed values.
+type ForwardResultType string
+
+// Values of ForwardResultType.
+const (
+	ForwardResultTypeForward ForwardResultType = "forward"
+)
+
 // GPUInfo is generated from the OpenAPI schema.
 type GPUInfo struct {
 	Name     string  `json:"name"`
 	MemoryGb float64 `json:"memory_gb"`
+}
+
+// GetTrainerOpParams holds the query and header parameters of GetTrainerOp.
+type GetTrainerOpParams struct {
+	// Wait Seconds to wait for the op to finish (long-poll, at most 30); it answers as soon as it is done or failed.
+	Wait *float64
 }
 
 // GetUsageSummaryParams holds the query and header parameters of GetUsageSummary.
@@ -1235,6 +1394,21 @@ const (
 	InterruptionReasonComputeReclaimed InterruptionReason = "compute_reclaimed"
 	InterruptionReasonWorkerError      InterruptionReason = "worker_error"
 	InterruptionReasonOom              InterruptionReason = "oom"
+)
+
+// LinearLoss `scale * sum(coefficients * logprobs)` over token datums' `coefficients`: exact for any loss of the tokens' log-probs (not of entropy or other vocabulary-wide outputs).
+type LinearLoss struct {
+	Type LinearLossType `json:"type"`
+	// Scale Multiplies `sum(coefficients * logprobs)` (default 1).
+	Scale *float64 `json:"scale,omitempty"`
+}
+
+// LinearLossType is an enumeration of allowed values.
+type LinearLossType string
+
+// Values of LinearLossType.
+const (
+	LinearLossTypeLinear LinearLossType = "linear"
 )
 
 // ListAPIKeysParams holds the query and header parameters of ListAPIKeys.
@@ -1459,6 +1633,40 @@ type ListSourcesResponse struct {
 	NextCursor *string `json:"next_cursor"`
 }
 
+// ListTrainerOpsParams holds the query and header parameters of ListTrainerOps.
+type ListTrainerOpsParams struct {
+	// Limit Page size (default 50). Values above 200 are clamped to 200.
+	Limit  *int
+	Cursor *string
+	// AfterSeq Only finished ops after this seq, ascending; with `wait`, answers once the first is done (one long-poll resolves every future).
+	AfterSeq *int
+	// Wait Seconds to wait for the op to finish (long-poll, at most 30); it answers as soon as it is done or failed.
+	Wait *float64
+}
+
+// ListTrainerOpsResponse is generated from the OpenAPI schema.
+type ListTrainerOpsResponse struct {
+	Data []TrainerOp `json:"data"`
+	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+	NextCursor *string `json:"next_cursor"`
+}
+
+// ListTrainersParams holds the query and header parameters of ListTrainers.
+type ListTrainersParams struct {
+	// Limit Page size (default 50). Values above 200 are clamped to 200.
+	Limit  *int
+	Cursor *string
+	// Q Only items whose name contains this text (any case), or whose id is exactly this.
+	Q *string
+}
+
+// ListTrainersResponse is generated from the OpenAPI schema.
+type ListTrainersResponse struct {
+	Data []Trainer `json:"data"`
+	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+	NextCursor *string `json:"next_cursor"`
+}
+
 // ListUsageParams holds the query and header parameters of ListUsage.
 type ListUsageParams struct {
 	// Limit Page size (default 50). Values above 200 are clamped to 200.
@@ -1480,6 +1688,7 @@ type ListUsageParamsKind string
 // Values of ListUsageParamsKind.
 const (
 	ListUsageParamsKindTraining ListUsageParamsKind = "training"
+	ListUsageParamsKindTrainer  ListUsageParamsKind = "trainer"
 	ListUsageParamsKindEval     ListUsageParamsKind = "eval"
 	ListUsageParamsKindScoring  ListUsageParamsKind = "scoring"
 	ListUsageParamsKindLabeling ListUsageParamsKind = "labeling"
@@ -1652,6 +1861,36 @@ type MetricsPage struct {
 	// TailCursor Cursor after the newest point returned so far; pass it back as `cursor` to poll for points written later (tailing a running run).
 	TailCursor string `json:"tail_cursor"`
 }
+
+// OptimStepRequest One AdamW step from the gradients accumulated since the last; every field applies to this step (the defaults are the recipes'). With no gradients pending it is skipped.
+type OptimStepRequest struct {
+	// Seq This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`.
+	Seq         int      `json:"seq"`
+	LR          float64  `json:"lr"`
+	Beta1       *float64 `json:"beta1,omitempty"`
+	Beta2       *float64 `json:"beta2,omitempty"`
+	Eps         *float64 `json:"eps,omitempty"`
+	WeightDecay *float64 `json:"weight_decay,omitempty"`
+	// GradClipNorm Clip the gradient's global norm to this (0: no clipping).
+	GradClipNorm *float64 `json:"grad_clip_norm,omitempty"`
+}
+
+// OptimStepResult is generated from the OpenAPI schema.
+type OptimStepResult struct {
+	Type     OptimStepResultType `json:"type"`
+	Step     int                 `json:"step"`
+	GradNorm *float64            `json:"grad_norm"`
+	// Skipped No gradients were pending: nothing changed.
+	Skipped bool `json:"skipped"`
+}
+
+// OptimStepResultType is an enumeration of allowed values.
+type OptimStepResultType string
+
+// Values of OptimStepResultType.
+const (
+	OptimStepResultTypeOptimStep OptimStepResultType = "optim_step"
+)
 
 // OptimizerSpec is generated from the OpenAPI schema.
 type OptimizerSpec struct {
@@ -2048,6 +2287,27 @@ type RenderDatasetResponseTokenCounts string
 const (
 	RenderDatasetResponseTokenCountsEstimated RenderDatasetResponseTokenCounts = "estimated"
 )
+
+// RenderResult is generated from the OpenAPI schema.
+type RenderResult struct {
+	Type RenderResultType `json:"type"`
+	Data []RenderedDatum  `json:"data"`
+}
+
+// RenderResultType is an enumeration of allowed values.
+type RenderResultType string
+
+// Values of RenderResultType.
+const (
+	RenderResultTypeRender RenderResultType = "render"
+)
+
+// RenderedDatum is generated from the OpenAPI schema.
+type RenderedDatum struct {
+	Tokens    Tensor `json:"tokens"`
+	Weights   Tensor `json:"weights"`
+	Truncated bool   `json:"truncated"`
+}
 
 // ResolvedRunConfig is generated from the OpenAPI schema.
 type ResolvedRunConfig struct {
@@ -2520,6 +2780,85 @@ const (
 	RunStatusStoppedBalance RunStatus = "stopped_balance"
 )
 
+// SamplePrompt is a union of object shapes; set the fields of exactly one variant.
+type SamplePrompt struct {
+	Tokens   *Tensor               `json:"tokens,omitempty"`
+	Messages []ChatMessage         `json:"messages,omitempty"`
+	Tools    []map[string]any      `json:"tools,omitempty"`
+	Thinking *SamplePromptThinking `json:"thinking,omitempty"`
+}
+
+// SamplePromptThinking is an enumeration of allowed values.
+type SamplePromptThinking string
+
+// Values of SamplePromptThinking.
+const (
+	SamplePromptThinkingAuto SamplePromptThinking = "auto"
+	SamplePromptThinkingOn   SamplePromptThinking = "on"
+	SamplePromptThinkingOff  SamplePromptThinking = "off"
+)
+
+// SampleRequest is generated from the OpenAPI schema.
+type SampleRequest struct {
+	// Seq This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`.
+	Seq         int            `json:"seq"`
+	Prompts     []SamplePrompt `json:"prompts"`
+	NumSamples  *int           `json:"num_samples,omitempty"`
+	MaxTokens   int            `json:"max_tokens"`
+	Temperature *float64       `json:"temperature,omitempty"`
+	TopP        *float64       `json:"top_p,omitempty"`
+	// Stop Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`.
+	Stop []any `json:"stop,omitempty"`
+	Seed *int  `json:"seed,omitempty"`
+}
+
+// SampleResult Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.
+type SampleResult struct {
+	Type    SampleResultType          `json:"type"`
+	Results []SampleResultResultsItem `json:"results"`
+}
+
+// SampleResultResultsItem is generated from the OpenAPI schema.
+type SampleResultResultsItem struct {
+	PromptTokens Tensor          `json:"prompt_tokens"`
+	Samples      []TrainerSample `json:"samples"`
+}
+
+// SampleResultType is an enumeration of allowed values.
+type SampleResultType string
+
+// Values of SampleResultType.
+const (
+	SampleResultTypeSample SampleResultType = "sample"
+)
+
+// SaveStateRequest is generated from the OpenAPI schema.
+type SaveStateRequest struct {
+	// Seq This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`.
+	Seq  int     `json:"seq"`
+	Name *string `json:"name,omitempty"`
+}
+
+// SaveStateResult is generated from the OpenAPI schema.
+type SaveStateResult struct {
+	Type       SaveStateResultType       `json:"type"`
+	Checkpoint SaveStateResultCheckpoint `json:"checkpoint"`
+}
+
+// SaveStateResultCheckpoint is generated from the OpenAPI schema.
+type SaveStateResultCheckpoint struct {
+	ID   string `json:"id"`
+	Step int    `json:"step"`
+}
+
+// SaveStateResultType is an enumeration of allowed values.
+type SaveStateResultType string
+
+// Values of SaveStateResultType.
+const (
+	SaveStateResultTypeSaveState SaveStateResultType = "save_state"
+)
+
 // ScoreDatasetRequest is generated from the OpenAPI schema.
 type ScoreDatasetRequest struct {
 	Rubric []EvalRubricItem `json:"rubric"`
@@ -2686,6 +3025,21 @@ type SyncSourceRequest struct {
 	Full *bool `json:"full,omitempty"`
 }
 
+// Tensor A 1-D array: `dtype` (int32 or float32, little-endian) and its bytes in standard base64. The SDKs take and return numpy/torch arrays (Python) or typed arrays.
+type Tensor struct {
+	Dtype TensorDtype `json:"dtype"`
+	B64   string      `json:"b64"`
+}
+
+// TensorDtype is an enumeration of allowed values.
+type TensorDtype string
+
+// Values of TensorDtype.
+const (
+	TensorDtypeInt32   TensorDtype = "int32"
+	TensorDtypeFloat32 TensorDtype = "float32"
+)
+
 // TrainableModel is generated from the OpenAPI schema.
 type TrainableModel struct {
 	ID                       string                       `json:"id"`
@@ -2721,6 +3075,310 @@ const (
 	TrainableModelFamilyLlm     TrainableModelFamily = "llm"
 	TrainableModelFamilyEncoder TrainableModelFamily = "encoder"
 )
+
+// Trainer is generated from the OpenAPI schema.
+type Trainer struct {
+	// ID `trn_` and 24 hex.
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Model The base model.
+	Model   string             `json:"model"`
+	Adapter TrainerAdapterType `json:"adapter"`
+	Status  TrainerStatus      `json:"status"`
+	// Step Optimizer steps taken.
+	Step int `json:"step"`
+	// NextSeq The `seq` the next op must carry.
+	NextSeq int `json:"next_seq"`
+	// PendingOps Ops submitted and not finished yet.
+	PendingOps int          `json:"pending_ops"`
+	Usage      TrainerUsage `json:"usage"`
+	MaxCostUSD float64      `json:"max_cost_usd"`
+	// ReservedCostUSD The worst-case cost of the pending ops. An op is refused (`budget_exceeded`) when spent + reserved + its worst case would pass `max_cost_usd`.
+	ReservedCostUSD       float64 `json:"reserved_cost_usd"`
+	PricePerMillionTokens float64 `json:"price_per_million_tokens"`
+	IdleTimeoutS          int     `json:"idle_timeout_s"`
+	// MaxSeqLen The longest datum (and sample prompt + max_tokens) it takes.
+	MaxSeqLen int `json:"max_seq_len"`
+	// Tokenizer The base's tokenizer (Hugging Face repo and revision) for raw-token clients; null until a worker has loaded the trainer once.
+	Tokenizer        *TrainerTokenizer `json:"tokenizer"`
+	TemplateRevision *string           `json:"template_revision"`
+	// StopTokenIDs Where `sample` stops by default (end of turn, end of text).
+	StopTokenIDs []int `json:"stop_token_ids"`
+	// QueueMessage While queued: why it waits (GPU capacity, the workspace's limit).
+	QueueMessage   *string `json:"queue_message"`
+	FromArtifact   *string `json:"from_artifact"`
+	FromCheckpoint *string `json:"from_checkpoint"`
+	// LastCheckpoint The latest saved state (a save_state, an autosave, a park or the close): what `from_checkpoint` resumes after a failure.
+	LastCheckpoint *string `json:"last_checkpoint"`
+	Error          *string `json:"error"`
+	CreatedAt      string  `json:"created_at"`
+	ClosedAt       *string `json:"closed_at"`
+}
+
+// TrainerAdapter The LoRA a trainer trains (on every linear layer of the language model, like recipes). A trainer from an artifact or checkpoint keeps that adapter's settings.
+type TrainerAdapter struct {
+	Kind  *TrainerAdapterKind `json:"kind,omitempty"`
+	Rank  *int                `json:"rank,omitempty"`
+	Alpha *int                `json:"alpha,omitempty"`
+}
+
+// TrainerAdapterKind is an enumeration of allowed values.
+type TrainerAdapterKind string
+
+// Values of TrainerAdapterKind.
+const (
+	TrainerAdapterKindLora TrainerAdapterKind = "lora"
+)
+
+// TrainerAdapterType is generated from the OpenAPI schema.
+type TrainerAdapterType struct {
+	Kind  TrainerAdapterTypeKind `json:"kind"`
+	Rank  int                    `json:"rank"`
+	Alpha int                    `json:"alpha"`
+}
+
+// TrainerAdapterTypeKind is an enumeration of allowed values.
+type TrainerAdapterTypeKind string
+
+// Values of TrainerAdapterTypeKind.
+const (
+	TrainerAdapterTypeKindLora TrainerAdapterTypeKind = "lora"
+)
+
+// TrainerExportRequest is generated from the OpenAPI schema.
+type TrainerExportRequest struct {
+	// Seq This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`.
+	Seq int `json:"seq"`
+	// Name The artifact's name (default: the trainer's).
+	Name *string `json:"name,omitempty"`
+}
+
+// TrainerLoss is a union of object shapes; set the fields of exactly one variant.
+type TrainerLoss struct {
+	Type TrainerLossType `json:"type"`
+	// Scale Multiplies `sum(weights * -logprobs)`. Default `1 / sum(weights)` of this call (the mean over trained tokens, SFTRecipe's per_token). Splitting one batch across calls: pass `1 / sum(weights)` of the whole batch.
+	Scale *float64 `json:"scale,omitempty"`
+}
+
+// TrainerLossMetrics is generated from the OpenAPI schema.
+type TrainerLossMetrics struct {
+	Tokens int `json:"tokens"`
+	// TrainedTokens Tokens the loss reads (nonzero weight or coefficient).
+	TrainedTokens int     `json:"trained_tokens"`
+	TokenAccuracy float64 `json:"token_accuracy"`
+}
+
+// TrainerLossType is an enumeration of allowed values.
+type TrainerLossType string
+
+// Values of TrainerLossType.
+const (
+	TrainerLossTypeCrossEntropy TrainerLossType = "cross_entropy"
+	TrainerLossTypeLinear       TrainerLossType = "linear"
+)
+
+// TrainerOp is generated from the OpenAPI schema.
+type TrainerOp struct {
+	// ID `op_` and 24 hex.
+	ID        string           `json:"id"`
+	TrainerID string           `json:"trainer_id"`
+	Seq       int              `json:"seq"`
+	Type      TrainerOpType    `json:"type"`
+	Status    TrainerOpStatus  `json:"status"`
+	Result    *TrainerOpResult `json:"result,omitempty"`
+	// ResultURL A result over 256 KiB (forward log-probs, samples): a presigned GET of its JSON, valid 15 minutes. Results are kept 24 hours.
+	ResultURL *string `json:"result_url"`
+	// Error Why it failed: `invalid_datum`, `trainer_lost` (the worker died; ops after its last saved state are gone), `trainer_closed`, `op_failed`, `result_expired`.
+	Error      *TrainerOpError `json:"error"`
+	Usage      TrainerUsage    `json:"usage"`
+	CreatedAt  string          `json:"created_at"`
+	StartedAt  *string         `json:"started_at"`
+	FinishedAt *string         `json:"finished_at"`
+}
+
+// TrainerOpError `trainer_lost` also carries `checkpoint_id`, `step` and `last_applied_seq`: what to resume from and how many ops that loses.
+type TrainerOpError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownTrainerOpErrorFields = map[string]bool{
+	"code":    true,
+	"message": true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m TrainerOpError) MarshalJSON() ([]byte, error) {
+	type plain TrainerOpError
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *TrainerOpError) UnmarshalJSON(data []byte) error {
+	type plain TrainerOpError
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownTrainerOpErrorFields)
+	if err != nil {
+		return err
+	}
+	*m = TrainerOpError(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// TrainerOpResult is a union of object shapes; set the fields of exactly one variant.
+type TrainerOpResult struct {
+	Type TrainerOpResultType `json:"type"`
+	// Loss `scale * loss_sum`.
+	Loss *float64 `json:"loss,omitempty"`
+	// LossSum `sum(w * term)` before scale.
+	LossSum *float64 `json:"loss_sum,omitempty"`
+	// WeightSum `sum(w)`: the weights (or coefficients) the loss read.
+	WeightSum *float64            `json:"weight_sum,omitempty"`
+	Metrics   *TrainerLossMetrics `json:"metrics,omitempty"`
+	Logprobs  []Tensor            `json:"logprobs,omitempty"`
+	Step      *int                `json:"step,omitempty"`
+	GradNorm  *float64            `json:"grad_norm,omitempty"`
+	// Skipped No gradients were pending: nothing changed.
+	Skipped    *bool                        `json:"skipped,omitempty"`
+	Results    []TrainerOpResultResultsItem `json:"results,omitempty"`
+	Checkpoint *TrainerOpResultCheckpoint   `json:"checkpoint,omitempty"`
+	Artifact   *Artifact                    `json:"artifact,omitempty"`
+	Data       []RenderedDatum              `json:"data,omitempty"`
+}
+
+// TrainerOpResultCheckpoint is generated from the OpenAPI schema.
+type TrainerOpResultCheckpoint struct {
+	ID   string `json:"id"`
+	Step int    `json:"step"`
+}
+
+// TrainerOpResultResultsItem is generated from the OpenAPI schema.
+type TrainerOpResultResultsItem struct {
+	PromptTokens Tensor          `json:"prompt_tokens"`
+	Samples      []TrainerSample `json:"samples"`
+}
+
+// TrainerOpResultType is an enumeration of allowed values.
+type TrainerOpResultType string
+
+// Values of TrainerOpResultType.
+const (
+	TrainerOpResultTypeForwardBackward TrainerOpResultType = "forward_backward"
+	TrainerOpResultTypeForward         TrainerOpResultType = "forward"
+	TrainerOpResultTypeOptimStep       TrainerOpResultType = "optim_step"
+	TrainerOpResultTypeSample          TrainerOpResultType = "sample"
+	TrainerOpResultTypeSaveState       TrainerOpResultType = "save_state"
+	TrainerOpResultTypeExport          TrainerOpResultType = "export"
+	TrainerOpResultTypeRender          TrainerOpResultType = "render"
+)
+
+// TrainerOpStatus is an enumeration of allowed values.
+type TrainerOpStatus string
+
+// Values of TrainerOpStatus.
+const (
+	TrainerOpStatusQueued  TrainerOpStatus = "queued"
+	TrainerOpStatusRunning TrainerOpStatus = "running"
+	TrainerOpStatusDone    TrainerOpStatus = "done"
+	TrainerOpStatusFailed  TrainerOpStatus = "failed"
+)
+
+// TrainerOpType is an enumeration of allowed values.
+type TrainerOpType string
+
+// Values of TrainerOpType.
+const (
+	TrainerOpTypeForwardBackward TrainerOpType = "forward_backward"
+	TrainerOpTypeForward         TrainerOpType = "forward"
+	TrainerOpTypeOptimStep       TrainerOpType = "optim_step"
+	TrainerOpTypeSample          TrainerOpType = "sample"
+	TrainerOpTypeSaveState       TrainerOpType = "save_state"
+	TrainerOpTypeExport          TrainerOpType = "export"
+	TrainerOpTypeRender          TrainerOpType = "render"
+)
+
+// TrainerRenderRequest is generated from the OpenAPI schema.
+type TrainerRenderRequest struct {
+	// Seq This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`.
+	Seq  int                            `json:"seq"`
+	Data []TrainerRenderRequestDataItem `json:"data"`
+}
+
+// TrainerRenderRequestDataItem A chat the trainer renders with the base's pinned template into tokens, weight 1 on the trained assistant tokens and 0 elsewhere (`render` shows the result).
+type TrainerRenderRequestDataItem struct {
+	Messages []ChatMessage    `json:"messages"`
+	Tools    []map[string]any `json:"tools,omitempty"`
+	// TrainOn Which assistant turns get weight 1 (the rest of the chat is context), as in recipes.
+	TrainOn  *TrainerRenderRequestDataItemTrainOn  `json:"train_on,omitempty"`
+	Thinking *TrainerRenderRequestDataItemThinking `json:"thinking,omitempty"`
+}
+
+// TrainerRenderRequestDataItemThinking is an enumeration of allowed values.
+type TrainerRenderRequestDataItemThinking string
+
+// Values of TrainerRenderRequestDataItemThinking.
+const (
+	TrainerRenderRequestDataItemThinkingAuto TrainerRenderRequestDataItemThinking = "auto"
+	TrainerRenderRequestDataItemThinkingOn   TrainerRenderRequestDataItemThinking = "on"
+	TrainerRenderRequestDataItemThinkingOff  TrainerRenderRequestDataItemThinking = "off"
+)
+
+// TrainerRenderRequestDataItemTrainOn Which assistant turns get weight 1 (the rest of the chat is context), as in recipes.
+type TrainerRenderRequestDataItemTrainOn string
+
+// Values of TrainerRenderRequestDataItemTrainOn.
+const (
+	TrainerRenderRequestDataItemTrainOnLast         TrainerRenderRequestDataItemTrainOn = "last"
+	TrainerRenderRequestDataItemTrainOnAllAssistant TrainerRenderRequestDataItemTrainOn = "all_assistant"
+)
+
+// TrainerSample `tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): the model's log-prob of each from the raw logits (temperature 1, before top-p), close to what `forward` scores but not bit-equal.
+type TrainerSample struct {
+	Tokens       Tensor                    `json:"tokens"`
+	Logprobs     Tensor                    `json:"logprobs"`
+	Text         string                    `json:"text"`
+	FinishReason TrainerSampleFinishReason `json:"finish_reason"`
+}
+
+// TrainerSampleFinishReason is an enumeration of allowed values.
+type TrainerSampleFinishReason string
+
+// Values of TrainerSampleFinishReason.
+const (
+	TrainerSampleFinishReasonStop   TrainerSampleFinishReason = "stop"
+	TrainerSampleFinishReasonLength TrainerSampleFinishReason = "length"
+)
+
+// TrainerStatus queued (waiting for a GPU), loading (a worker is loading the base and adapter), ready (running ops), parked (idle: its state is saved and no GPU is held; the next op resumes it), closed, failed (see `error`).
+type TrainerStatus string
+
+// Values of TrainerStatus.
+const (
+	TrainerStatusQueued  TrainerStatus = "queued"
+	TrainerStatusLoading TrainerStatus = "loading"
+	TrainerStatusReady   TrainerStatus = "ready"
+	TrainerStatusParked  TrainerStatus = "parked"
+	TrainerStatusClosed  TrainerStatus = "closed"
+	TrainerStatusFailed  TrainerStatus = "failed"
+)
+
+// TrainerTokenizer is generated from the OpenAPI schema.
+type TrainerTokenizer struct {
+	Repo     *string `json:"repo"`
+	Revision *string `json:"revision"`
+}
+
+// TrainerUsage is generated from the OpenAPI schema.
+type TrainerUsage struct {
+	Tokens  int     `json:"tokens"`
+	CostUSD float64 `json:"cost_usd"`
+}
 
 // TrajectoryInput is generated from the OpenAPI schema.
 type TrajectoryInput struct {
@@ -2855,12 +3513,13 @@ const (
 	UsageGroupByKind   UsageGroupBy = "kind"
 )
 
-// UsageKind What the tokens paid for: `training` (a run's attempts), `eval` (evals, including a run's checkpoint evals), `scoring` (dataset.score), `labeling` (a router run's labeling eval) or `teacher` (an off-policy distill run's teacher answers).
+// UsageKind What the tokens paid for: `training` (a run's attempts), `trainer` (a trainer's ops), `eval` (evals, including a run's checkpoint evals), `scoring` (dataset.score), `labeling` (a router run's labeling eval) or `teacher` (an off-policy distill run's teacher answers).
 type UsageKind string
 
 // Values of UsageKind.
 const (
 	UsageKindTraining UsageKind = "training"
+	UsageKindTrainer  UsageKind = "trainer"
 	UsageKindEval     UsageKind = "eval"
 	UsageKindScoring  UsageKind = "scoring"
 	UsageKindLabeling UsageKind = "labeling"

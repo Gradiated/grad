@@ -88,6 +88,7 @@ describe("artifact registry: layout, provenance, uploads, imports, pins", () => 
     expect(artifact.provenance).toEqual({
       source: "run",
       run_id: artifact.run_id,
+      trainer_id: null,
       uploader: null,
       uri: null,
     });
@@ -493,6 +494,7 @@ describe("artifact registry: layout, provenance, uploads, imports, pins", () => 
     expect(done.body.artifact.provenance).toEqual({
       source: "import",
       run_id: null,
+      trainer_id: null,
       uploader: null,
       uri: `hf://acme/Support-LoRA@${commit}`,
     });

@@ -156,6 +156,11 @@ export const EnvironmentSchema = z.object({
     .int()
     .min(1)
     .default(DEFAULT_SETTINGS.queue.maxRunning.eval),
+  GRAD_MAX_RUNNING_PER_WORKSPACE_TRAINER: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .default(DEFAULT_SETTINGS.queue.maxRunning.trainer),
   /** Queued jobs per workspace (runs, imports, evals); past it creates answer 429 queue_limit. */
   GRAD_MAX_QUEUED_PER_WORKSPACE: z.coerce
     .number()

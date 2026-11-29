@@ -17,11 +17,13 @@ import type {
   ArtifactDownloadUrl,
   ArtifactImport,
   Checkpoint,
+  CloseTrainerRequest,
   CreateApiKeyRequest,
   CreateArtifactImportRequest,
   CreateDatasetRequest,
   CreateImportRequest,
   CreateSourceRequest,
+  CreateTrainerRequest,
   CreateUploadRequest,
   CreatedApiKey,
   Dataset,
@@ -30,8 +32,11 @@ import type {
   EvalRun,
   EvalTaskOutcome,
   FilterDatasetRequest,
+  ForwardBackwardRequest,
+  ForwardRequest,
   ImportJob,
   MetricsPage,
+  OptimStepRequest,
   PlanEvalRequest,
   PlanEvalResponse,
   PlanRunRequest,
@@ -46,12 +51,18 @@ import type {
   Run,
   RunCounts,
   RunEventsPage,
+  SampleRequest,
+  SaveStateRequest,
   ScoreDatasetRequest,
   Secret,
   SetSecretRequest,
   Source,
   SyncSourceRequest,
   TrainableModel,
+  Trainer,
+  TrainerExportRequest,
+  TrainerOp,
+  TrainerRenderRequest,
   UpdateSourceRequest,
   UploadTicket,
   UsageRecord,
@@ -67,29 +78,36 @@ export const CODEC: CodecTable = {
   "ArtifactImport": { o: [["workspaceId", "workspace_id", 0], ["baseModel", "base_model", 0], ["source", "source", { o: [["uploadId", "upload_id", 0]] }], ["artifactId", "artifact_id", 0], ["errorCode", "error_code", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "ArtifactImportSource": { u: { o: { o: [["uploadId", "upload_id", 0]] } } },
   "ArtifactPin": { o: [["artifactId", "artifact_id", 0], ["createdAt", "created_at", 0]] },
-  "ArtifactProvenance": { o: [["runId", "run_id", 0]] },
+  "ArtifactProvenance": { o: [["runId", "run_id", 0], ["trainerId", "trainer_id", 0]] },
   "AttemptEvent": { o: [["runId", "run_id", 0], ["resumeStep", "resume_step", 0], ["maxAttempts", "max_attempts", 0]] },
   "BaseArtifact": { o: [["recipeKind", "recipe_kind", 0]] },
   "ChatMessage": { o: [["toolCalls", "tool_calls", 0], ["toolCallId", "tool_call_id", 0]] },
-  "Checkpoint": { o: [["workspaceId", "workspace_id", 0], ["runId", "run_id", 0], ["evalScore", "eval_score", 0], ["sizeBytes", "size_bytes", 0], ["expiresAt", "expires_at", 0], ["createdAt", "created_at", 0]] },
+  "Checkpoint": { o: [["workspaceId", "workspace_id", 0], ["runId", "run_id", 0], ["trainerId", "trainer_id", 0], ["evalScore", "eval_score", 0], ["sizeBytes", "size_bytes", 0], ["expiresAt", "expires_at", 0], ["createdAt", "created_at", 0]] },
   "CheckpointEvalResult": { o: [["checkpointId", "checkpoint_id", 0], ["evalId", "eval_id", 0], ["datasetVersion", "dataset_version", 0], ["costUsd", "cost_usd", 0]] },
   "CheckpointEvent": { o: [["runId", "run_id", 0], ["checkpointId", "checkpoint_id", 0], ["evalScore", "eval_score", 0]] },
   "CompletedEvent": { o: [["runId", "run_id", 0], ["run", "run", "Run"]] },
   "CreateArtifactImportRequest": { o: [["source", "source", "ArtifactImportSource"], ["baseModel", "base_model", 0]] },
   "CreateImportRequest": { o: [["source", "source", "ImportSource"]] },
   "CreateSourceRequest": { o: [["sampleRate", "sample_rate", 0], ["maxRecordsPerSync", "max_records_per_sync", 0], ["maxRecordsPerDay", "max_records_per_day", 0], ["versionInterval", "version_interval", 0]] },
+  "CreateTrainerRequest": { o: [["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["maxCostUsd", "max_cost_usd", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["autosaveEvery", "autosave_every", 0]] },
   "CreateUploadRequest": { o: [["sizeBytes", "size_bytes", 0]] },
   "CreatedApiKey": { o: [["key", "key", "ApiKey"]] },
   "Dataset": { o: [["workspaceId", "workspace_id", 0], ["recordCount", "record_count", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "DatasetRecord": { o: [["sessionId", "session_id", 0], ["groupId", "group_id", 0], ["messages", "messages", { a: "ChatMessage" }], ["input", "input", "TrajectoryInput"], ["output", "output", "TrajectoryOutput"], ["prompt", "prompt", { u: { a: { a: "ChatMessage" } } }], ["completion", "completion", { u: { a: { a: "ChatMessage" } } }], ["chosen", "chosen", { u: { a: { a: "ChatMessage" } } }], ["rejected", "rejected", { u: { a: { a: "ChatMessage" } } }], ["expectedOutput", "expected_output", 0]] },
   "DatasetRecordsPage": { o: [["data", "data", { a: "DatasetRecord" }], ["nextCursor", "next_cursor", 0]] },
+  "Datum": { u: { o: { o: [["messages", "messages", { a: "ChatMessage" }], ["trainOn", "train_on", 0]] } } },
   "DecisionHeadReport": { o: [["macroF1", "macro_f1", 0], ["perOption", "per_option", 0], ["confusionMatrix", "confusion_matrix", 0]] },
   "EvalModelSummary": { o: [["ciLow", "ci_low", 0], ["ciHigh", "ci_high", 0], ["passAtK", "pass_at_k", 0], ["vsBaseline", "vs_baseline", { o: [["ciLow", "ci_low", 0], ["ciHigh", "ci_high", 0]] }], ["tokensPerTask", "tokens_per_task", 0], ["costPer1kTasksUsd", "cost_per_1k_tasks_usd", 0]] },
   "EvalOutput": { o: [["evalId", "eval_id", 0], ["taskId", "task_id", 0], ["sampleIndex", "sample_index", 0], ["input", "input", { a: "ChatMessage" }], ["expectedOutput", "expected_output", 0], ["record", "record", "DatasetRecord"], ["usage", "usage", { o: [["promptTokens", "prompt_tokens", 0], ["completionTokens", "completion_tokens", 0]] }]] },
   "EvalReport": { o: [["metricName", "metric_name", 0], ["metricMode", "metric_mode", 0], ["selectedStep", "selected_step", 0], ["bestStep", "best_step", 0], ["finalStep", "final_step", 0], ["trainRecords", "train_records", 0], ["evalRecords", "eval_records", 0], ["evalLoss", "eval_loss", 0], ["evalTokenAccuracy", "eval_token_accuracy", 0], ["trainedTokenFraction", "trained_token_fraction", 0], ["trainExamples", "train_examples", 0], ["evalExamples", "eval_examples", 0], ["selectionExamples", "selection_examples", 0], ["preferenceAccuracy", "preference_accuracy", 0], ["rewardMargin", "reward_margin", 0], ["trainPairs", "train_pairs", 0], ["evalPairs", "eval_pairs", 0], ["droppedRecords", "dropped_records", 0], ["trainPoints", "train_points", 0], ["evalPoints", "eval_points", 0], ["pointwiseBrier", "pointwise_brier", 0], ["evalKl", "eval_kl", 0], ["baseKl", "base_kl", 0], ["noContextKl", "no_context_kl", 0], ["klReduction", "kl_reduction", 0], ["numTokens", "num_tokens", 0], ["fallbackModel", "fallback_model", 0], ["fallbackQuality", "fallback_quality", 0], ["routesAnyTraffic", "routes_any_traffic", 0], ["paretoSummary", "pareto_summary", "RouterParetoSummary"], ["heads", "heads", { m: "DecisionHeadReport" }], ["recallAt1", "recall_at_1", 0], ["recallAt5", "recall_at_5", 0], ["recallAt10", "recall_at_10", 0], ["corpusSize", "corpus_size", 0], ["baseline", "baseline", "RetrievalMetrics"]] },
   "EvalRun": { o: [["workspaceId", "workspace_id", 0], ["taskSource", "task_source", 0], ["maxTokens", "max_tokens", 0], ["passThreshold", "pass_threshold", 0], ["judgeModels", "judge_models", 0], ["localScorers", "local_scorers", 0], ["progress", "progress", { o: [["totalOutputs", "total_outputs", 0], ["pendingLocalScores", "pending_local_scores", 0]] }], ["summary", "summary", { a: "EvalModelSummary" }], ["totalCostUsd", "total_cost_usd", 0], ["scoredDatasetVersion", "scored_dataset_version", 0], ["waitingReason", "waiting_reason", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["completedAt", "completed_at", 0]] },
   "EvalTaskOutcome": { o: [["taskId", "task_id", 0], ["sampleScores", "sample_scores", 0], ["judgeModel", "judge_model", 0], ["record", "record", "DatasetRecord"]] },
+  "ExportResult": { o: [["artifact", "artifact", "Artifact"]] },
   "FilterDatasetRequest": { o: [["createdAfter", "created_after", 0], ["createdBefore", "created_before", 0]] },
+  "ForwardBackwardRequest": { o: [["data", "data", { a: "Datum" }]] },
+  "ForwardBackwardResult": { o: [["lossSum", "loss_sum", 0], ["weightSum", "weight_sum", 0], ["metrics", "metrics", "TrainerLossMetrics"]] },
+  "ForwardRequest": { o: [["data", "data", { a: "Datum" }]] },
+  "ForwardResult": { o: [["lossSum", "loss_sum", 0], ["weightSum", "weight_sum", 0], ["metrics", "metrics", "TrainerLossMetrics"]] },
   "GpuInfo": { o: [["memoryGb", "memory_gb", 0]] },
   "ImportJob": { o: [["workspaceId", "workspace_id", 0], ["importedCount", "imported_count", 0], ["droppedCount", "dropped_count", 0], ["detectedScores", "detected_scores", 0], ["dropReasons", "drop_reasons", 0], ["datasetVersion", "dataset_version", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "ImportSource": { u: { o: { o: [["uploadId", "upload_id", 0]] } } },
@@ -99,6 +117,8 @@ export const CODEC: CodecTable = {
   "MetricEvent": { o: [["runId", "run_id", 0], ["metric", "metric", "MetricPoint"]] },
   "MetricPoint": { o: [["evalLoss", "eval_loss", 0], ["evalMetrics", "eval_metrics", 0], ["gradNorm", "grad_norm", 0], ["tokensPerSec", "tokens_per_sec", 0], ["costUsd", "cost_usd", 0]] },
   "MetricsPage": { o: [["runId", "run_id", 0], ["data", "data", { a: "MetricPoint" }], ["nextCursor", "next_cursor", 0], ["tailCursor", "tail_cursor", 0]] },
+  "OptimStepRequest": { o: [["weightDecay", "weight_decay", 0], ["gradClipNorm", "grad_clip_norm", 0]] },
+  "OptimStepResult": { o: [["gradNorm", "grad_norm", 0]] },
   "OptimizerSpec": { o: [["weightDecay", "weight_decay", 0], ["gradClip", "grad_clip", 0]] },
   "PhaseEvent": { o: [["runId", "run_id", 0], ["workersOnline", "workers_online", 0], ["queuePosition", "queue_position", 0], ["gpu", "gpu", "GpuInfo"]] },
   "PlanCostBreakdown": { o: [["trainUsd", "train_usd", 0], ["teacherUsd", "teacher_usd", 0], ["evalUsd", "eval_usd", 0]] },
@@ -122,12 +142,22 @@ export const CODEC: CodecTable = {
   "RunEvent": { d: ["type", { "phase": "PhaseEvent", "metric": "MetricEvent", "checkpoint": "CheckpointEvent", "attempt": "AttemptEvent", "warning": "WarningEvent", "log": "LogEvent", "completed": "CompletedEvent" }] },
   "RunEventsPage": { o: [["runId", "run_id", 0], ["data", "data", { a: "RunEvent" }], ["nextCursor", "next_cursor", 0], ["tailCursor", "tail_cursor", 0]] },
   "RunInterruption": { o: [["resumeStep", "resume_step", 0]] },
+  "SamplePrompt": { u: { o: { o: [["messages", "messages", { a: "ChatMessage" }]] } } },
+  "SampleRequest": { o: [["prompts", "prompts", { a: "SamplePrompt" }], ["numSamples", "num_samples", 0], ["maxTokens", "max_tokens", 0], ["topP", "top_p", 0]] },
+  "SampleResult": { o: [["results", "results", { a: { o: [["promptTokens", "prompt_tokens", 0], ["samples", "samples", { a: "TrainerSample" }]] } }]] },
   "Secret": { o: [["workspaceId", "workspace_id", 0], ["allowedHosts", "allowed_hosts", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "SetSecretRequest": { o: [["allowedHosts", "allowed_hosts", 0]] },
   "Source": { o: [["workspaceId", "workspace_id", 0], ["sampleRate", "sample_rate", 0], ["maxRecordsPerSync", "max_records_per_sync", 0], ["maxRecordsPerDay", "max_records_per_day", 0], ["recordsToday", "records_today", 0], ["versionInterval", "version_interval", 0], ["pendingRecords", "pending_records", 0], ["nextSyncAt", "next_sync_at", 0], ["pausedReason", "paused_reason", 0], ["lastError", "last_error", 0], ["lastErrorAt", "last_error_at", 0], ["consecutiveFailures", "consecutive_failures", 0], ["pendingFull", "pending_full", 0], ["lastSyncedAt", "last_synced_at", 0], ["lastSync", "last_sync", "SourceSync"], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "SourceSync": { o: [["importId", "import_id", 0], ["datasetVersion", "dataset_version", 0], ["createdAt", "created_at", 0], ["finishedAt", "finished_at", 0]] },
   "SplitSpec": { o: [["evalFraction", "eval_fraction", 0]] },
   "TrainableModel": { o: [["hfRepo", "hf_repo", 0], ["defaultFor", "default_for", 0], ["pricePerMillionTokensUsd", "price_per_million_tokens_usd", 0], ["maxContextTokens", "max_context_tokens", 0], ["templateRevision", "template_revision", 0], ["calibratedLrs", "calibrated_lrs", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0]] },
+  "Trainer": { o: [["nextSeq", "next_seq", 0], ["pendingOps", "pending_ops", 0], ["usage", "usage", "TrainerUsage"], ["maxCostUsd", "max_cost_usd", 0], ["reservedCostUsd", "reserved_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["maxSeqLen", "max_seq_len", 0], ["templateRevision", "template_revision", 0], ["stopTokenIds", "stop_token_ids", 0], ["queueMessage", "queue_message", 0], ["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["lastCheckpoint", "last_checkpoint", 0], ["createdAt", "created_at", 0], ["closedAt", "closed_at", 0]] },
+  "TrainerLossMetrics": { o: [["trainedTokens", "trained_tokens", 0], ["tokenAccuracy", "token_accuracy", 0]] },
+  "TrainerOp": { o: [["trainerId", "trainer_id", 0], ["result", "result", "TrainerOpResult"], ["resultUrl", "result_url", 0], ["usage", "usage", "TrainerUsage"], ["createdAt", "created_at", 0], ["startedAt", "started_at", 0], ["finishedAt", "finished_at", 0]] },
+  "TrainerOpResult": { d: ["type", { "forward_backward": "ForwardBackwardResult", "forward": "ForwardResult", "optim_step": "OptimStepResult", "sample": "SampleResult", "save_state": 0, "export": "ExportResult", "render": 0 }] },
+  "TrainerRenderRequest": { o: [["data", "data", { a: { o: [["messages", "messages", { a: "ChatMessage" }], ["trainOn", "train_on", 0]] } }]] },
+  "TrainerSample": { o: [["finishReason", "finish_reason", 0]] },
+  "TrainerUsage": { o: [["costUsd", "cost_usd", 0]] },
   "TrajectoryInput": { o: [["messages", "messages", { a: "ChatMessage" }]] },
   "TrajectoryOutput": { o: [["turns", "turns", { a: "ChatMessage" }]] },
   "UpdateSourceRequest": { o: [["sampleRate", "sample_rate", 0], ["maxRecordsPerSync", "max_records_per_sync", 0], ["maxRecordsPerDay", "max_records_per_day", 0], ["versionInterval", "version_interval", 0]] },
@@ -143,6 +173,11 @@ export const CODEC: CodecTable = {
 export interface CountRunsParams {
   /** Only items whose name contains this text (any case), or whose id is exactly this. */
   q?: string | undefined;
+}
+
+export interface GetTrainerOpParams {
+  /** Seconds to wait for the op to finish (long-poll, at most 30); it answers as soon as it is done or failed. */
+  wait?: number | undefined;
 }
 
 export interface GetUsageSummaryParams {
@@ -347,6 +382,36 @@ export type ListSourcesResponse = {
   nextCursor: string | null;
 };
 
+export interface ListTrainerOpsParams {
+  /** Page size (default 50). Values above 200 are clamped to 200. */
+  limit?: number | undefined;
+  cursor?: string | undefined;
+  /** Only finished ops after this seq, ascending; with `wait`, answers once the first is done (one long-poll resolves every future). */
+  afterSeq?: number | undefined;
+  /** Seconds to wait for the op to finish (long-poll, at most 30); it answers as soon as it is done or failed. */
+  wait?: number | undefined;
+}
+
+export type ListTrainerOpsResponse = {
+  data: Array<TrainerOp>;
+  /** Pass back as `cursor` for the next page; null on the last page (every list endpoint). */
+  nextCursor: string | null;
+};
+
+export interface ListTrainersParams {
+  /** Page size (default 50). Values above 200 are clamped to 200. */
+  limit?: number | undefined;
+  cursor?: string | undefined;
+  /** Only items whose name contains this text (any case), or whose id is exactly this. */
+  q?: string | undefined;
+}
+
+export type ListTrainersResponse = {
+  data: Array<Trainer>;
+  /** Pass back as `cursor` for the next page; null on the last page (every list endpoint). */
+  nextCursor: string | null;
+};
+
 export interface ListUsageParams {
   /** Page size (default 50). Values above 200 are clamped to 200. */
   limit?: number | undefined;
@@ -358,7 +423,7 @@ export interface ListUsageParams {
   /** Only usage billed for this run: its training and the evals it started (labeling, teacher answers, checkpoint evals). */
   runId?: string | undefined;
   evalId?: string | undefined;
-  kind?: "training" | "eval" | "scoring" | "labeling" | "teacher" | undefined;
+  kind?: "training" | "trainer" | "eval" | "scoring" | "labeling" | "teacher" | undefined;
 }
 
 export type ListUsageResponse = {
@@ -399,6 +464,10 @@ export const LIST_RUNS_LIMIT_MAX = 200;
 export const LIST_SECRETS_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listSources` (the server clamps larger values). */
 export const LIST_SOURCES_LIMIT_MAX = 200;
+/** Largest `limit` accepted by `listTrainerOps` (the server clamps larger values). */
+export const LIST_TRAINER_OPS_LIMIT_MAX = 200;
+/** Largest `limit` accepted by `listTrainers` (the server clamps larger values). */
+export const LIST_TRAINERS_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listUsage` (the server clamps larger values). */
 export const LIST_USAGE_LIMIT_MAX = 200;
 
@@ -424,6 +493,16 @@ export class ApiClient {
   async cancelRun(id: string, options?: RequestOptions): Promise<Run> {
     const data = await this.transport.json({ method: "POST", path: `/v1/runs/${encodePathParam(id, "id")}/cancel`, idempotent: true }, options);
     return convertKeys(CODEC, "Run", data, "decode") as Run;
+  }
+
+  /**
+   * Close a trainer: run the ops already submitted (or fail them with abort), save the final state, release the GPU
+   *
+   * `POST /v1/trainers/{id}/close`
+   */
+  async closeTrainer(id: string, body?: CloseTrainerRequest, options?: RequestOptions): Promise<Trainer> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/close`, json: body, idempotent: true }, options);
+    return convertKeys(CODEC, "Trainer", data, "decode") as Trainer;
   }
 
   /**
@@ -504,6 +583,16 @@ export class ApiClient {
   async createRun(body: PlanRunRequest, options?: RequestOptions): Promise<Run> {
     const data = await this.transport.json({ method: "POST", path: `/v1/runs`, json: convertKeys(CODEC, "PlanRunRequest", body, "encode"), idempotent: true }, options);
     return convertKeys(CODEC, "Run", data, "decode") as Run;
+  }
+
+  /**
+   * Start a trainer: a LoRA on one GPU that you drive op by op
+   *
+   * `POST /v1/trainers`
+   */
+  async createTrainer(body: CreateTrainerRequest, options?: RequestOptions): Promise<Trainer> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/trainers`, json: convertKeys(CODEC, "CreateTrainerRequest", body, "encode"), idempotent: true }, options);
+    return convertKeys(CODEC, "Trainer", data, "decode") as Trainer;
   }
 
   /**
@@ -650,6 +739,26 @@ export class ApiClient {
   async getSource(id: string, options?: RequestOptions): Promise<Source> {
     const data = await this.transport.json({ method: "GET", path: `/v1/sources/${encodePathParam(id, "id")}` }, options);
     return convertKeys(CODEC, "Source", data, "decode") as Source;
+  }
+
+  /**
+   * Get a trainer
+   *
+   * `GET /v1/trainers/{id}`
+   */
+  async getTrainer(id: string, options?: RequestOptions): Promise<Trainer> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/trainers/${encodePathParam(id, "id")}` }, options);
+    return convertKeys(CODEC, "Trainer", data, "decode") as Trainer;
+  }
+
+  /**
+   * Get an op; with wait, long-poll until it finishes
+   *
+   * `GET /v1/trainers/{id}/ops/{op_id}`
+   */
+  async getTrainerOp(id: string, opId: string, params?: GetTrainerOpParams, options?: RequestOptions): Promise<TrainerOp> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/trainers/${encodePathParam(id, "id")}/ops/${encodePathParam(opId, "op_id")}`, query: [["wait", params?.wait]] }, options);
+    return convertKeys(CODEC, "TrainerOp", data, "decode") as TrainerOp;
   }
 
   /**
@@ -830,6 +939,26 @@ export class ApiClient {
   }
 
   /**
+   * List a trainer's ops (newest first), or with after_seq the finished ones after it, in order, waiting for the first
+   *
+   * `GET /v1/trainers/{id}/ops`
+   */
+  async listTrainerOps(id: string, params?: ListTrainerOpsParams, options?: RequestOptions): Promise<ListTrainerOpsResponse> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/trainers/${encodePathParam(id, "id")}/ops`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["after_seq", params?.afterSeq], ["wait", params?.wait]] }, options);
+    return convertKeys(CODEC, { o: [["data", "data", { a: "TrainerOp" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListTrainerOpsResponse;
+  }
+
+  /**
+   * List trainers (newest first)
+   *
+   * `GET /v1/trainers`
+   */
+  async listTrainers(params?: ListTrainersParams, options?: RequestOptions): Promise<ListTrainersResponse> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/trainers`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["q", params?.q]] }, options);
+    return convertKeys(CODEC, { o: [["data", "data", { a: "Trainer" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListTrainersResponse;
+  }
+
+  /**
    * List billed usage, newest first (filter by period, run, eval or kind): one record per billed increment of a run or eval attempt
    *
    * `GET /v1/usage`
@@ -947,6 +1076,76 @@ export class ApiClient {
   async syncSource(id: string, body?: SyncSourceRequest, options?: RequestOptions): Promise<ImportJob> {
     const data = await this.transport.json({ method: "POST", path: `/v1/sources/${encodePathParam(id, "id")}/sync`, json: body, idempotent: true }, options);
     return convertKeys(CODEC, "ImportJob", data, "decode") as ImportJob;
+  }
+
+  /**
+   * Release the current adapter as a peft_lora artifact
+   *
+   * `POST /v1/trainers/{id}/export`
+   */
+  async trainerExport(id: string, body: TrainerExportRequest, options?: RequestOptions): Promise<TrainerOp> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/export`, json: body, idempotent: true }, options);
+    return convertKeys(CODEC, "TrainerOp", data, "decode") as TrainerOp;
+  }
+
+  /**
+   * Per-token log-probs of a batch (current, base or initial weights); no gradient
+   *
+   * `POST /v1/trainers/{id}/forward`
+   */
+  async trainerForward(id: string, body: ForwardRequest, options?: RequestOptions): Promise<TrainerOp> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/forward`, json: convertKeys(CODEC, "ForwardRequest", body, "encode"), idempotent: true }, options);
+    return convertKeys(CODEC, "TrainerOp", data, "decode") as TrainerOp;
+  }
+
+  /**
+   * Add the gradient of a loss over a batch (gradients accumulate until optim_step)
+   *
+   * `POST /v1/trainers/{id}/forward_backward`
+   */
+  async trainerForwardBackward(id: string, body: ForwardBackwardRequest, options?: RequestOptions): Promise<TrainerOp> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/forward_backward`, json: convertKeys(CODEC, "ForwardBackwardRequest", body, "encode"), idempotent: true }, options);
+    return convertKeys(CODEC, "TrainerOp", data, "decode") as TrainerOp;
+  }
+
+  /**
+   * One AdamW step from the accumulated gradients
+   *
+   * `POST /v1/trainers/{id}/optim_step`
+   */
+  async trainerOptimStep(id: string, body: OptimStepRequest, options?: RequestOptions): Promise<TrainerOp> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/optim_step`, json: convertKeys(CODEC, "OptimStepRequest", body, "encode"), idempotent: true }, options);
+    return convertKeys(CODEC, "TrainerOp", data, "decode") as TrainerOp;
+  }
+
+  /**
+   * Render chats with the base's chat template: the exact tokens and weights a messages datum trains
+   *
+   * `POST /v1/trainers/{id}/render`
+   */
+  async trainerRender(id: string, body: TrainerRenderRequest, options?: RequestOptions): Promise<TrainerOp> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/render`, json: convertKeys(CODEC, "TrainerRenderRequest", body, "encode"), idempotent: true }, options);
+    return convertKeys(CODEC, "TrainerOp", data, "decode") as TrainerOp;
+  }
+
+  /**
+   * Sample from the current weights, in op order
+   *
+   * `POST /v1/trainers/{id}/sample`
+   */
+  async trainerSample(id: string, body: SampleRequest, options?: RequestOptions): Promise<TrainerOp> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/sample`, json: convertKeys(CODEC, "SampleRequest", body, "encode"), idempotent: true }, options);
+    return convertKeys(CODEC, "TrainerOp", data, "decode") as TrainerOp;
+  }
+
+  /**
+   * Save the weights, optimizer, pending gradients and step as a checkpoint
+   *
+   * `POST /v1/trainers/{id}/save_state`
+   */
+  async trainerSaveState(id: string, body: SaveStateRequest, options?: RequestOptions): Promise<TrainerOp> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/save_state`, json: body, idempotent: true }, options);
+    return convertKeys(CODEC, "TrainerOp", data, "decode") as TrainerOp;
   }
 
   /**

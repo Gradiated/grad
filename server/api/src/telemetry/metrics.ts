@@ -42,7 +42,7 @@ export const LABELS = [
 type LabelName = (typeof LABELS)[number];
 
 /** Metric `kind` label: the job kind, with source syncs split from imports. */
-export type MetricJobKind = "train" | "import" | "sync" | "eval";
+export type MetricJobKind = "train" | "import" | "sync" | "eval" | "trainer";
 
 export const registry = new Registry();
 
@@ -498,7 +498,7 @@ export const PREEMPTION_LIMIT_MARK = "its GPU was reclaimed";
 
 /** A job's `kind` label: imports a source started are `sync`. */
 export const metricKind = (job: {
-  kind: "train" | "import" | "eval";
+  kind: "train" | "import" | "eval" | "trainer";
   origin?: "api" | "source";
 }): MetricJobKind =>
   job.kind === "import" && job.origin === "source" ? "sync" : job.kind;

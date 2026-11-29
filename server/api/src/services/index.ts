@@ -19,6 +19,11 @@ import { createImportService, type ImportService } from "./imports.js";
 import { createJobQueue, type JobQueue } from "./jobs.js";
 import { createMaintenance, type Maintenance } from "./maintenance.js";
 import { createRunLifecycle, type RunLifecycle } from "./runs.js";
+import {
+  createTrainerSignals,
+  type TrainerSignals,
+} from "./trainer-signals.js";
+import { createTrainerService, type TrainerService } from "./trainers.js";
 import { createSecretService, type SecretService } from "./secrets.js";
 import { createSourceService, type SourceService } from "./sources.js";
 import { createUploadService, type UploadService } from "./uploads.js";
@@ -36,6 +41,9 @@ export interface Services {
   checkpoints: CheckpointService;
   artifactImports: ArtifactImportService;
   runs: RunLifecycle;
+  trainers: TrainerService;
+  /** The replica's trainer long-poll wake-ups (one LISTEN). */
+  trainerSignals: TrainerSignals;
   usage: UsageService;
   evals: EvalService;
   queue: JobQueue;
@@ -77,10 +85,16 @@ export const createServices = (deps: AppDependencies): Services => {
     checkpoints,
     secrets,
   });
+  const trainerSignals = createTrainerSignals(deps.store);
+  const trainers = createTrainerService(deps, {
+    uploads,
+    signals: trainerSignals,
+  });
   const queue = createJobQueue(deps, {
     train: runs.handler,
     import: imports.handler,
     eval: evals.handler,
+    trainer: trainers.handler,
   });
   const telemetry = createTelemetrySampler(deps.store, {
     workspaceLabel: deps.settings.metrics?.workspaceLabel === true,
@@ -88,6 +102,7 @@ export const createServices = (deps: AppDependencies): Services => {
   });
   const workspaces = createWorkspaceLifecycle(deps, { runs, evals });
   const maintenance = createMaintenance(deps, {
+    trainers,
     workspaces,
     telemetry,
     queue,
@@ -108,6 +123,8 @@ export const createServices = (deps: AppDependencies): Services => {
     checkpoints,
     artifactImports,
     runs,
+    trainers,
+    trainerSignals,
     usage,
     evals,
     queue,

@@ -178,7 +178,8 @@ export const toEvalDomain = (r: Row): EvalDomain => ({
 export const toCheckpoint = (r: Row): CheckpointRecord => ({
   id: s(r.id),
   workspace_id: s(r.workspace_id),
-  run_id: s(r.run_id),
+  run_id: sn(r.run_id),
+  trainer_id: sn(r.trainer_id),
   attempt: n(r.attempt),
   step: n(r.step),
   eval_score: nn(r.eval_score),
@@ -203,11 +204,14 @@ const provenanceOf = (
 ): ArtifactProvenance => {
   const p = (manifest.provenance ?? {}) as Record<string, unknown>;
   const source =
-    p.source === "upload" || p.source === "import" ? p.source : "run";
+    p.source === "upload" || p.source === "import" || p.source === "trainer"
+      ? p.source
+      : "run";
 
   return {
     source,
     run_id: source === "run" ? (sn(p.run_id) ?? runId) : null,
+    trainer_id: source === "trainer" ? sn(p.trainer_id) : null,
     uploader: source === "upload" ? sn(p.uploader) : null,
     uri: source === "import" ? sn(p.uri) : null,
   };

@@ -92,7 +92,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   jobEventRetentionDays: 90,
   orphanBlobDays: 7,
   metrics: { enabled: true },
-  queue: { maxRunning: { train: 8, import: 8, eval: 8 }, maxQueued: 500 },
+  queue: {
+    maxRunning: { train: 8, import: 8, eval: 8, trainer: 8 },
+    maxQueued: 500,
+  },
 };
 
 /** Settings to override (the queue caps one by one). */

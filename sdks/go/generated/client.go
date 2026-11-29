@@ -55,6 +55,12 @@ const ListSecretsLimitMax = 200
 // ListSourcesLimitMax is the largest limit accepted by ListSources (the server clamps larger values).
 const ListSourcesLimitMax = 200
 
+// ListTrainerOpsLimitMax is the largest limit accepted by ListTrainerOps (the server clamps larger values).
+const ListTrainerOpsLimitMax = 200
+
+// ListTrainersLimitMax is the largest limit accepted by ListTrainers (the server clamps larger values).
+const ListTrainersLimitMax = 200
+
 // ListUsageLimitMax is the largest limit accepted by ListUsage (the server clamps larger values).
 const ListUsageLimitMax = 200
 
@@ -92,6 +98,22 @@ func (c *Client) CancelRun(ctx context.Context, id string, opts ...RequestOption
 	}
 	spec := RequestSpec{Method: "POST", Path: "/v1/runs/" + p0 + "/cancel", Idempotent: true}
 	var out Run
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CloseTrainer calls POST /v1/trainers/{id}/close.
+//
+// Close a trainer: run the ops already submitted (or fail them with abort), save the final state, release the GPU.
+func (c *Client) CloseTrainer(ctx context.Context, id string, body *CloseTrainerRequest, opts ...RequestOption) (*Trainer, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/close", Body: body, Idempotent: true}
+	var out Trainer
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}
@@ -223,6 +245,21 @@ func (c *Client) CreateRun(ctx context.Context, body *PlanRunRequest, opts ...Re
 	}
 	spec := RequestSpec{Method: "POST", Path: "/v1/runs", Body: body, Idempotent: true}
 	var out Run
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CreateTrainer calls POST /v1/trainers.
+//
+// Start a trainer: a LoRA on one GPU that you drive op by op.
+func (c *Client) CreateTrainer(ctx context.Context, body *CreateTrainerRequest, opts ...RequestOption) (*Trainer, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "CreateTrainer: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers", Body: body, Idempotent: true}
+	var out Trainer
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}
@@ -449,6 +486,48 @@ func (c *Client) GetSource(ctx context.Context, id string, opts ...RequestOption
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/sources/" + p0}
 	var out Source
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetTrainer calls GET /v1/trainers/{id}.
+//
+// Get a trainer.
+func (c *Client) GetTrainer(ctx context.Context, id string, opts ...RequestOption) (*Trainer, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/trainers/" + p0}
+	var out Trainer
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetTrainerOp calls GET /v1/trainers/{id}/ops/{op_id}.
+//
+// Get an op; with wait, long-poll until it finishes.
+func (c *Client) GetTrainerOp(ctx context.Context, id string, opID string, params *GetTrainerOpParams, opts ...RequestOption) (*TrainerOp, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	p1, err := EscapePathParam("op_id", opID)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if params != nil {
+		if params.Wait != nil {
+			q.Add("wait", FormatScalar(*params.Wait))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/trainers/" + p0 + "/ops/" + p1, Query: q}
+	var out TrainerOp
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}
@@ -907,6 +986,61 @@ func (c *Client) ListSources(ctx context.Context, params *ListSourcesParams, opt
 	return &out, nil
 }
 
+// ListTrainerOps calls GET /v1/trainers/{id}/ops.
+//
+// List a trainer's ops (newest first), or with after_seq the finished ones after it, in order, waiting for the first.
+func (c *Client) ListTrainerOps(ctx context.Context, id string, params *ListTrainerOpsParams, opts ...RequestOption) (*ListTrainerOpsResponse, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if params != nil {
+		if params.Limit != nil {
+			q.Add("limit", FormatScalar(*params.Limit))
+		}
+		if params.Cursor != nil {
+			q.Add("cursor", FormatScalar(*params.Cursor))
+		}
+		if params.AfterSeq != nil {
+			q.Add("after_seq", FormatScalar(*params.AfterSeq))
+		}
+		if params.Wait != nil {
+			q.Add("wait", FormatScalar(*params.Wait))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/trainers/" + p0 + "/ops", Query: q}
+	var out ListTrainerOpsResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListTrainers calls GET /v1/trainers.
+//
+// List trainers (newest first).
+func (c *Client) ListTrainers(ctx context.Context, params *ListTrainersParams, opts ...RequestOption) (*ListTrainersResponse, error) {
+	q := url.Values{}
+	if params != nil {
+		if params.Limit != nil {
+			q.Add("limit", FormatScalar(*params.Limit))
+		}
+		if params.Cursor != nil {
+			q.Add("cursor", FormatScalar(*params.Cursor))
+		}
+		if params.Q != nil {
+			q.Add("q", FormatScalar(*params.Q))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/trainers", Query: q}
+	var out ListTrainersResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ListUsage calls GET /v1/usage.
 //
 // List billed usage, newest first (filter by period, run, eval or kind): one record per billed increment of a run or eval attempt.
@@ -1122,6 +1256,139 @@ func (c *Client) SyncSource(ctx context.Context, id string, body *SyncSourceRequ
 	}
 	spec := RequestSpec{Method: "POST", Path: "/v1/sources/" + p0 + "/sync", Body: body, Idempotent: true}
 	var out ImportJob
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TrainerExport calls POST /v1/trainers/{id}/export.
+//
+// Release the current adapter as a peft_lora artifact.
+func (c *Client) TrainerExport(ctx context.Context, id string, body *TrainerExportRequest, opts ...RequestOption) (*TrainerOp, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "TrainerExport: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/export", Body: body, Idempotent: true}
+	var out TrainerOp
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TrainerForward calls POST /v1/trainers/{id}/forward.
+//
+// Per-token log-probs of a batch (current, base or initial weights); no gradient.
+func (c *Client) TrainerForward(ctx context.Context, id string, body *ForwardRequest, opts ...RequestOption) (*TrainerOp, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "TrainerForward: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/forward", Body: body, Idempotent: true}
+	var out TrainerOp
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TrainerForwardBackward calls POST /v1/trainers/{id}/forward_backward.
+//
+// Add the gradient of a loss over a batch (gradients accumulate until optim_step).
+func (c *Client) TrainerForwardBackward(ctx context.Context, id string, body *ForwardBackwardRequest, opts ...RequestOption) (*TrainerOp, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "TrainerForwardBackward: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/forward_backward", Body: body, Idempotent: true}
+	var out TrainerOp
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TrainerOptimStep calls POST /v1/trainers/{id}/optim_step.
+//
+// One AdamW step from the accumulated gradients.
+func (c *Client) TrainerOptimStep(ctx context.Context, id string, body *OptimStepRequest, opts ...RequestOption) (*TrainerOp, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "TrainerOptimStep: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/optim_step", Body: body, Idempotent: true}
+	var out TrainerOp
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TrainerRender calls POST /v1/trainers/{id}/render.
+//
+// Render chats with the base's chat template: the exact tokens and weights a messages datum trains.
+func (c *Client) TrainerRender(ctx context.Context, id string, body *TrainerRenderRequest, opts ...RequestOption) (*TrainerOp, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "TrainerRender: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/render", Body: body, Idempotent: true}
+	var out TrainerOp
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TrainerSample calls POST /v1/trainers/{id}/sample.
+//
+// Sample from the current weights, in op order.
+func (c *Client) TrainerSample(ctx context.Context, id string, body *SampleRequest, opts ...RequestOption) (*TrainerOp, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "TrainerSample: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/sample", Body: body, Idempotent: true}
+	var out TrainerOp
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TrainerSaveState calls POST /v1/trainers/{id}/save_state.
+//
+// Save the weights, optimizer, pending gradients and step as a checkpoint.
+func (c *Client) TrainerSaveState(ctx context.Context, id string, body *SaveStateRequest, opts ...RequestOption) (*TrainerOp, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "TrainerSaveState: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/save_state", Body: body, Idempotent: true}
+	var out TrainerOp
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

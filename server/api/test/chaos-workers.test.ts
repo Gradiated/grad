@@ -100,7 +100,7 @@ describe("queue under load (store)", () => {
       now: clock.now(),
       kinds: ["train"],
       gpuMemoryGb,
-      maxRunning: { train: 8, import: 8, eval: 8 },
+      maxRunning: { train: 8, import: 8, eval: 8, trainer: 8 },
     });
   };
 

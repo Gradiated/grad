@@ -1,0 +1,1289 @@
+import { createHash } from "node:crypto";
+
+import type { AuthPrincipal } from "../adapters.js";
+import { costForTokens, nanoUsd, trainSku } from "../catalog.js";
+import { addDays } from "../clock.js";
+import type {
+  CreateTrainerRequest,
+  Datum,
+  Trainer,
+  TrainerJob,
+  TrainerOp,
+  TrainerStatus,
+} from "../contracts.js";
+import { tensorLength, type TRAINER_OP_TYPES } from "../contracts/trainers.js";
+import type { AppDependencies } from "../deps.js";
+import { conflict, forbidden, invalid, notFound } from "../errors.js";
+import { createOnce, type Created } from "../idempotency.js";
+import { TRAINER_MAX_SEQ_LEN } from "../planner.js";
+import { log } from "../telemetry/log.js";
+import type {
+  IdempotencyInput,
+  JobRow,
+  Page,
+  TrainerOpError,
+  TrainerOpRecord,
+  TrainerRecord,
+} from "../store/types.js";
+import { holdBlob, toPublicArtifact } from "./artifacts.js";
+import {
+  closedBy,
+  fenceOf,
+  holdsLease,
+  leased,
+  leaseLost,
+  loadForWorker,
+  queueView,
+  RELEASE,
+  type JobKindHandler,
+} from "./jobs.js";
+import type { TrainerSignals } from "./trainer-signals.js";
+import {
+  artifactKey,
+  jobBlobKey,
+  uploadIncomplete,
+  type UploadService,
+} from "./uploads.js";
+import { amountNanoUsd } from "./usage.js";
+
+/**
+ * Trainers (docs/TRAINER_API.md): a LoRA a client drives op by op on one GPU
+ * worker. A trainer is a `trainer` job on the one queue; its ops are rows run
+ * in seq order. Every change to a trainer (an op's enqueue and budget
+ * reservation, its result, parking, close) takes the trainer row's lock.
+ */
+
+type OpType = (typeof TRAINER_OP_TYPES)[number];
+
+/** Requests and results over this are objects in storage, never rows. */
+export const INLINE_PAYLOAD_BYTES = 256 * 1024;
+/** Large results are kept this long after their op finished. */
+const RESULT_TTL_HOURS = 24;
+/** A parked trainer closes this long after its last op. */
+const PARKED_DAYS = 7;
+/** Saved states expire like run checkpoints (checkpoint_ttl_days' default). */
+const CHECKPOINT_TTL_DAYS = 30;
+const URL_SECONDS = 900;
+
+const utf8 = (value: unknown): number =>
+  Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
+
+/**
+ * An upper bound on a chat's tokens before the trainer tokenizes it: a token
+ * is at least one byte of rendered text, and the template adds under 64 bytes
+ * a message (1 KiB for the system and tools header). It errs high (bytes,
+ * not tokens), so a budget check never lets an op pass the cap.
+ */
+const chatTokenBound = (d: { messages: unknown[]; tools?: unknown }): number =>
+  utf8(d.messages) +
+  (d.tools === undefined ? 0 : utf8(d.tools)) +
+  64 * d.messages.length +
+  1024;
+
+const isTokens = (d: Datum): d is Extract<Datum, { tokens: unknown }> =>
+  "tokens" in d;
+
+const sha256 = (text: string): string =>
+  createHash("sha256").update(text).digest("hex");
+
+const payloadKey = (
+  t: Pick<TrainerRecord, "workspace_id" | "id">,
+  name: string,
+): string =>
+  `ws/${encodeURIComponent(t.workspace_id)}/trainers/${t.id}/ops/${name}.json`;
+
+export const statusOf = (
+  t: Pick<TrainerRecord, "status" | "attempt" | "ready_attempt">,
+): TrainerStatus => {
+  switch (t.status) {
+    case "running":
+      return t.ready_attempt === t.attempt ? "ready" : "loading";
+    case "parked":
+      return "parked";
+    case "completed":
+      return "closed";
+    case "failed":
+      return "failed";
+    default:
+      return "queued";
+  }
+};
+
+const isOpen = (t: TrainerRecord): boolean =>
+  t.status !== "completed" && t.status !== "failed";
+
+export interface TrainerService {
+  handler: JobKindHandler;
+  create(
+    workspaceId: string,
+    body: CreateTrainerRequest,
+    idempotency: IdempotencyInput | undefined,
+  ): Promise<Created<Trainer>>;
+  get(workspaceId: string, id: string): Promise<Trainer>;
+  list(
+    workspaceId: string,
+    query: {
+      limit: number;
+      cursor?: string | undefined;
+      q?: string | undefined;
+    },
+  ): Promise<Page<Trainer>>;
+  close(workspaceId: string, id: string, abort: boolean): Promise<Trainer>;
+  /** Enqueues op `body.seq`; `raw` is the request body as sent (its hash makes a resend idempotent). */
+  submit(
+    workspaceId: string,
+    id: string,
+    type: OpType,
+    body: { seq: number } & Record<string, unknown>,
+    raw: string,
+  ): Promise<{ op: TrainerOp; created: boolean }>;
+  getOp(
+    workspaceId: string,
+    id: string,
+    opId: string,
+    waitS: number,
+  ): Promise<TrainerOp>;
+  listOps(
+    workspaceId: string,
+    id: string,
+    query: {
+      limit: number;
+      cursor?: string | undefined;
+      after_seq?: number | undefined;
+      wait: number;
+    },
+  ): Promise<Page<TrainerOp>>;
+
+  // Worker protocol.
+  ready(
+    principal: AuthPrincipal,
+    id: string,
+    body: {
+      worker_id: string;
+      attempt: number;
+      tokenizer_repo: string | null;
+      tokenizer_revision: string | null;
+      template_revision: string;
+      stop_token_ids: number[];
+      max_seq_len?: number | undefined;
+    },
+  ): Promise<void>;
+  nextOp(
+    principal: AuthPrincipal,
+    id: string,
+    body: {
+      worker_id: string;
+      attempt: number;
+      after_seq: number;
+      wait_s: number;
+    },
+  ): Promise<{
+    op: {
+      id: string;
+      seq: number;
+      type: OpType;
+      request: Record<string, unknown> | null;
+      request_url: string | null;
+    } | null;
+    close: boolean;
+  }>;
+  opResult(
+    principal: AuthPrincipal,
+    id: string,
+    seq: number,
+    body: {
+      worker_id: string;
+      attempt: number;
+      status: "done" | "failed" | "requeue";
+      result?: Record<string, unknown> | undefined;
+      error?: TrainerOpError | undefined;
+      tokens: number;
+      step: number;
+      checkpoint_id?: string | undefined;
+      upload_id?: string | undefined;
+      manifest?: Record<string, unknown> | undefined;
+    },
+  ): Promise<{ accepted: boolean }>;
+  saveState(
+    principal: AuthPrincipal,
+    id: string,
+    body: {
+      worker_id: string;
+      attempt: number;
+      seq: number;
+      step: number;
+      upload_id: string;
+      reason: "save_state" | "autosave" | "park" | "close";
+      name?: string | undefined;
+    },
+  ): Promise<{ checkpoint_id: string; step: number }>;
+  park(
+    principal: AuthPrincipal,
+    id: string,
+    body: {
+      worker_id: string;
+      attempt: number;
+      checkpoint_id: string;
+      draining: boolean;
+    },
+  ): Promise<{ parked: boolean }>;
+  complete(
+    principal: AuthPrincipal,
+    id: string,
+    body: {
+      worker_id: string;
+      attempt: number;
+      status: string;
+      error?: string | undefined;
+    },
+  ): Promise<Trainer>;
+  createUpload(
+    principal: AuthPrincipal,
+    id: string,
+    body: {
+      worker_id: string;
+      attempt: number;
+      kind: string;
+      sha256: string;
+      size_bytes: number;
+    },
+  ): ReturnType<UploadService["ticket"]>;
+
+  // Maintenance.
+  /** Closes parked trainers PARKED_DAYS past their last op; returns how many. */
+  closeIdle(now: Date): Promise<number>;
+  /** Deletes large results RESULT_TTL_HOURS old; returns how many. */
+  expireResults(now: Date): Promise<number>;
+}
+
+export const createTrainerService = (
+  deps: AppDependencies,
+  { uploads, signals }: { uploads: UploadService; signals: TrainerSignals },
+): TrainerService => {
+  const { store, storage, clock, catalog, settings } = deps;
+
+  const load = async (workspaceId: string, id: string) => {
+    const t = await store.trainers.get(workspaceId, id);
+    if (!t) throw notFound("trainer", id);
+
+    return t;
+  };
+
+  const loadById = async (id: string) => {
+    const t = await store.trainers.getById(id);
+    if (!t) throw notFound("trainer", id);
+
+    return t;
+  };
+
+  /** The trainer locked for a write, in the caller's transaction. */
+  const lock = async (id: string) => {
+    const t = await store.trainers.lock(id);
+    if (!t) throw notFound("trainer", id);
+
+    return t;
+  };
+
+  const toPublic = (
+    t: TrainerRecord,
+    queueMessage: string | null,
+  ): Trainer => ({
+    id: t.id,
+    name: t.name,
+    model: t.model,
+    adapter: t.adapter,
+    status: statusOf(t),
+    step: t.step,
+    next_seq: t.next_seq + 1,
+    pending_ops: t.pending_ops,
+    usage: { tokens: t.tokens, cost_usd: t.cost_usd },
+    max_cost_usd: t.max_cost_usd,
+    reserved_cost_usd: costForTokens(
+      t.reserved_tokens,
+      t.price_per_million_tokens,
+    ),
+    price_per_million_tokens: t.price_per_million_tokens,
+    idle_timeout_s: t.idle_timeout_s,
+    max_seq_len: t.max_seq_len,
+    tokenizer: t.info
+      ? { repo: t.info.tokenizer_repo, revision: t.info.tokenizer_revision }
+      : null,
+    template_revision: t.info?.template_revision ?? null,
+    stop_token_ids: t.info?.stop_token_ids ?? null,
+    queue_message: queueMessage,
+    from_artifact: t.from_artifact_id,
+    from_checkpoint: t.from_checkpoint_id,
+    last_checkpoint: t.state_checkpoint_id,
+    error: t.error,
+    created_at: t.created_at,
+    closed_at: t.closed_at,
+  });
+
+  /** Public trainers, with the queue's view for the queued ones. */
+  const publicAll = async (
+    rows: readonly TrainerRecord[],
+  ): Promise<Trainer[]> => {
+    const queued = rows.filter((t) => t.status === "queued");
+    const snapshot = queued.length
+      ? await store.jobs.queueSnapshot(
+          "trainer",
+          queued.map((t) => t.id),
+          clock.now(),
+        )
+      : null;
+
+    return rows.map((t) =>
+      toPublic(
+        t,
+        snapshot && t.status === "queued"
+          ? (queueView(
+              t,
+              snapshot,
+              settings.queue.maxRunning.trainer,
+              "trainer",
+            ).queue_message ?? "Waiting for a GPU worker")
+          : null,
+      ),
+    );
+  };
+
+  const publicOne = async (t: TrainerRecord): Promise<Trainer> =>
+    (await publicAll([t]))[0] as Trainer;
+
+  const publicOp = async (op: TrainerOpRecord): Promise<TrainerOp> => ({
+    id: op.id,
+    trainer_id: op.trainer_id,
+    seq: op.seq,
+    type: op.type as OpType,
+    status: op.status,
+    ...(op.result
+      ? { result: op.result as NonNullable<TrainerOp["result"]> }
+      : {}),
+    result_url: op.result_key
+      ? await storage.presignDownload(op.result_key, URL_SECONDS, {
+          forClient: true,
+        })
+      : null,
+    error: op.error,
+    usage: { tokens: op.tokens, cost_usd: op.cost_usd },
+    created_at: op.created_at,
+    started_at: op.started_at,
+    finished_at: op.finished_at,
+  });
+
+  const deleteQuietly = async (keys: readonly (string | null)[]) => {
+    for (const key of keys) {
+      if (!key) continue;
+      await storage.delete(key).catch((error: unknown) => {
+        // The workspace purge (ws/<ws>/) and the TTL sweep catch what this misses.
+        log("warn", "trainer payload not deleted", { key, error });
+      });
+    }
+  };
+
+  /**
+   * What a lost trainer still has: its last saved state, the step it is at
+   * and the last op it applied (the ops after it are lost).
+   */
+  const lostError = async (t: TrainerRecord): Promise<TrainerOpError> => {
+    const ckpt = t.state_checkpoint_id
+      ? await store.artifacts.getCheckpoint(
+          t.workspace_id,
+          t.state_checkpoint_id,
+        )
+      : null;
+
+    return {
+      code: "trainer_lost",
+      message: ckpt
+        ? `The trainer's worker was lost. Its last saved state is checkpoint '${ckpt.id}' (step ${ckpt.step}); resume with from_checkpoint (the ops after it are gone).`
+        : "The trainer's worker was lost before it saved any state; create a new trainer.",
+      checkpoint_id: ckpt?.id ?? null,
+      step: ckpt?.step ?? 0,
+      last_applied_seq: ckpt ? Number(ckpt.metadata.seq ?? 0) : 0,
+    };
+  };
+
+  /** Fails the trainer and its pending ops (in the caller's transaction). */
+  const fail = async (
+    t: TrainerRecord,
+    message: string,
+    opError: TrainerOpError,
+    fence = fenceOf(t, ["running", "queued", "parked"]),
+  ): Promise<void> => {
+    const now = clock.now().toISOString();
+    const updated = await store.trainers.update(
+      t.id,
+      {
+        ...RELEASE,
+        status: "failed",
+        error: message,
+        finished_at: now,
+        closed_at: now,
+      },
+      fence,
+    );
+    if (!updated) throw leaseLost(t.id);
+    const keys = await store.trainers.failPending(t.id, opError);
+    await deleteQuietly(keys);
+  };
+
+  /** The worst-case tokens of an op (its budget reservation), after checking its shape. */
+  const worstTokens = (
+    t: TrainerRecord,
+    type: OpType,
+    body: Record<string, unknown>,
+  ): number => {
+    const tooLong = (where: string, n: number) =>
+      invalid(
+        "datum_too_long",
+        `${where} has ${n} tokens; this trainer takes at most ${t.max_seq_len} (max_seq_len).`,
+      );
+    if (type === "forward_backward" || type === "forward") {
+      const data = body.data as Datum[];
+      const loss = body.loss as { type: string } | undefined;
+      let total = 0;
+      data.forEach((d, i) => {
+        if (!isTokens(d)) {
+          if (loss?.type === "linear") {
+            throw invalid(
+              "invalid_datum",
+              `data[${i}] is a chat; the linear loss reads per-token coefficients, so send tokens.`,
+            );
+          }
+          total += chatTokenBound(d);
+          return;
+        }
+        const n = tensorLength(d.tokens);
+        if (n > t.max_seq_len) throw tooLong(`data[${i}]`, n);
+        if (loss?.type === "cross_entropy" && d.weights === undefined) {
+          throw invalid(
+            "invalid_datum",
+            `data[${i}] has no weights: cross_entropy trains the tokens they mark.`,
+          );
+        }
+        if (loss?.type === "linear" && d.coefficients === undefined) {
+          throw invalid(
+            "invalid_datum",
+            `data[${i}] has no coefficients: the linear loss reads them.`,
+          );
+        }
+        total += n;
+      });
+
+      return total;
+    }
+    if (type === "sample") {
+      const prompts = body.prompts as Array<Record<string, unknown>>;
+      const samples = body.num_samples as number;
+      const maxTokens = body.max_tokens as number;
+      let total = 0;
+      prompts.forEach((p, i) => {
+        const n =
+          "tokens" in p
+            ? tensorLength(p.tokens as { dtype: "int32"; b64: string })
+            : chatTokenBound(p as { messages: unknown[] });
+        if ("tokens" in p && n + maxTokens > t.max_seq_len) {
+          throw tooLong(
+            `prompts[${i}] with max_tokens ${maxTokens}`,
+            n + maxTokens,
+          );
+        }
+        total += samples * (n + maxTokens);
+      });
+
+      return total;
+    }
+
+    return 0;
+  };
+
+  const handler: JobKindHandler = {
+    onClaim: async (job, _renewed) => {
+      const t = await loadById(job.id);
+      if (!_renewed) {
+        await store.trainers.update(t.id, { parked_at: null }, fenceOf(job));
+      }
+      const state = t.state_checkpoint_id
+        ? await store.artifacts.getCheckpoint(
+            t.workspace_id,
+            t.state_checkpoint_id,
+          )
+        : null;
+      const base = t.from_artifact_id
+        ? await store.artifacts.get(t.workspace_id, t.from_artifact_id)
+        : null;
+      if ((t.state_checkpoint_id && !state) || (t.from_artifact_id && !base)) {
+        await store.transaction(() =>
+          fail(
+            t,
+            t.state_checkpoint_id && !state
+              ? `The trainer's saved state '${t.state_checkpoint_id}' expired or was deleted; it can't resume.`
+              : `The starting artifact '${t.from_artifact_id}' was deleted.`,
+            { code: "trainer_lost", message: "The trainer can't resume." },
+            fenceOf(job),
+          ),
+        );
+        return null;
+      }
+
+      const ownState = state !== null && state.trainer_id === t.id;
+      const job_: TrainerJob = {
+        id: t.id,
+        kind: "trainer",
+        attempt: job.attempt,
+        lease_seconds: job.lease_seconds,
+        lease_expires_at: job.lease_expires_at as string,
+        run: null,
+        import: null,
+        artifact_import: null,
+        eval: null,
+        price_per_million_tokens: t.price_per_million_tokens,
+        max_cost_usd: Math.max(0, t.max_cost_usd - t.cost_usd),
+        dataset: null,
+        resume: state
+          ? {
+              checkpoint_id: state.id,
+              step: state.step,
+              download_url: await uploads.downloadUrl(state.storage_key),
+            }
+          : null,
+        base:
+          base && !ownState
+            ? {
+                artifact_id: base.id,
+                sha256: base.sha256,
+                download_url: await uploads.downloadUrl(base.storage_key),
+              }
+            : null,
+        trainer: {
+          id: t.id,
+          workspace_id: t.workspace_id,
+          name: t.name,
+          model: t.model,
+          adapter: t.adapter,
+          idle_timeout_s: t.idle_timeout_s,
+          max_seq_len: t.max_seq_len,
+          // A state of another trainer (from_checkpoint) applied that trainer's ops.
+          applied_seq: ownState ? t.applied_seq : state ? null : 0,
+          autosave_every: t.autosave_every,
+        },
+      };
+
+      return job_;
+    },
+
+    stopReason: async (job) =>
+      (await deps.billing.canContinue?.(job.workspace_id)) === false
+        ? "insufficient_balance"
+        : null,
+
+    onLeaseLost: async (job: JobRow, fence) => {
+      const t = await loadById(job.id);
+      // Fail loud: the GPU state since the last save is gone, and replaying
+      // ops (or dropping optimizer steps) would train something else.
+      await fail(
+        t,
+        `The trainer's worker was lost (lease expired)${
+          t.state_checkpoint_id
+            ? `; resume from checkpoint '${t.state_checkpoint_id}' with from_checkpoint`
+            : ""
+        }.`,
+        await lostError(t),
+        fence,
+      );
+    },
+  };
+
+  /** The release a trainer's export creates, from the uploaded bundle. */
+  const exportArtifact = async (
+    t: TrainerRecord,
+    seq: number,
+    name: string,
+    uploadId: string,
+    manifest: Record<string, unknown>,
+  ) => {
+    const blob = await uploads.commit(uploadId, (sha) =>
+      artifactKey(t.workspace_id, sha),
+    );
+    if (!(await holdBlob(deps, blob.key))) throw uploadIncomplete(blob.sha256);
+
+    return store.artifacts.createRelease({
+      workspaceId: t.workspace_id,
+      name,
+      runId: null,
+      sourceId: null,
+      baseModel: t.model,
+      // A LoRA continues like an SFT adapter (as uploads and imports record).
+      recipeKind: "sft",
+      format: "peft_lora",
+      storageKey: blob.key,
+      sha256: blob.sha256,
+      sizeBytes: blob.sizeBytes,
+      manifest: {
+        ...manifest,
+        schema: "grad.artifact/1",
+        format: "peft_lora",
+        provenance: { source: "trainer", trainer_id: t.id },
+        trainer_id: t.id,
+        trainer_seq: seq,
+      },
+      evalReport: null,
+    });
+  };
+
+  return {
+    handler,
+
+    create: (workspaceId, body, idempotency) =>
+      createOnce(
+        idempotency,
+        (key) => store.jobs.findIdempotent(workspaceId, key),
+        async (id) => publicOne(await load(workspaceId, id)),
+        async () => {
+          let model = body.model;
+          let adapter = {
+            kind: "lora" as const,
+            rank: body.adapter?.rank ?? 32,
+            alpha: body.adapter?.alpha ?? 32,
+          };
+          let fromArtifact: string | null = null;
+          let state: string | null = null;
+          let step = 0;
+          if (body.from_artifact) {
+            const artifact = await store.artifacts.get(
+              workspaceId,
+              body.from_artifact,
+            );
+            if (!artifact) throw notFound("artifact", body.from_artifact);
+            if (artifact.format !== "peft_lora") {
+              throw invalid(
+                "artifact_not_trainable",
+                `Artifact '${artifact.id}' is ${artifact.format}; a trainer continues a peft_lora adapter.`,
+              );
+            }
+            const a = (artifact.manifest.adapter ?? {}) as Record<
+              string,
+              unknown
+            >;
+            model = artifact.base_model;
+            adapter = {
+              kind: "lora",
+              rank: Number(a.rank ?? adapter.rank),
+              alpha: Number(a.alpha ?? adapter.alpha),
+            };
+            fromArtifact = artifact.id;
+          }
+          if (body.from_checkpoint) {
+            const ckpt = await store.artifacts.getCheckpoint(
+              workspaceId,
+              body.from_checkpoint,
+            );
+            const now = clock.now().getTime();
+            if (
+              !ckpt ||
+              (ckpt.expires_at && Date.parse(ckpt.expires_at) <= now)
+            ) {
+              throw notFound("checkpoint", body.from_checkpoint);
+            }
+            if (!ckpt.trainer_id) {
+              throw invalid(
+                "checkpoint_not_resumable",
+                `Checkpoint '${ckpt.id}' is a run's; a trainer resumes a trainer's saved state (start a stage from an artifact with from_artifact).`,
+              );
+            }
+            const m = ckpt.metadata;
+            model = String(m.model);
+            adapter = m.adapter as typeof adapter;
+            state = ckpt.id;
+            step = ckpt.step;
+          }
+          const entry = model ? catalog.find(model) : undefined;
+          const price = model ? catalog.priceFor(model) : undefined;
+          if (
+            !model ||
+            !entry ||
+            !entry.recipes.includes("sft") ||
+            price === undefined
+          ) {
+            throw invalid(
+              "unknown_model",
+              `'${model}' is not a trainable causal LM here; GET /v1/base-models lists them.`,
+            );
+          }
+          // Cloud: the workspace must have balance for what the trainer may spend.
+          const check = await deps.billing.checkCanStartRun(
+            workspaceId,
+            body.max_cost_usd,
+          );
+          if (!check.allowed) {
+            throw forbidden(
+              "billing_denied",
+              check.reason ?? "Insufficient balance to start this trainer.",
+            );
+          }
+
+          const created = await store.trainers.create({
+            workspaceId,
+            maxAttempts: settings.maxAttempts,
+            maxQueued: settings.queue.maxQueued,
+            idempotency,
+            name: body.name ?? `${model.split("/").at(-1)}-trainer`,
+            model,
+            adapter,
+            maxCostUsd: body.max_cost_usd,
+            idleTimeoutS: body.idle_timeout_s,
+            autosaveEvery: body.autosave_every ?? null,
+            maxSeqLen: Math.min(entry.max_context_tokens, TRAINER_MAX_SEQ_LEN),
+            pricePerMillionTokens: price,
+            priceVersion: catalog.priceVersion,
+            fromArtifactId: fromArtifact,
+            fromCheckpointId: body.from_checkpoint ?? null,
+            stateCheckpointId: state,
+            step,
+            minGpuMemoryGb: entry.min_gpu_memory_gb,
+          });
+
+          return publicOne(created);
+        },
+      ),
+
+    get: async (workspaceId, id) => publicOne(await load(workspaceId, id)),
+
+    list: async (workspaceId, { limit, cursor, q }) => {
+      const page = await store.trainers.list(
+        workspaceId,
+        { limit, cursor },
+        { q },
+      );
+
+      return {
+        data: await publicAll(page.data),
+        next_cursor: page.next_cursor,
+      };
+    },
+
+    close: async (workspaceId, id, abort) => {
+      const t0 = await load(workspaceId, id);
+      const keys: string[] = [];
+      await store.transaction(async () => {
+        const t = await lock(t0.id);
+        if (!isOpen(t)) return;
+        if (abort) {
+          keys.push(
+            ...(await store.trainers.failPending(t.id, {
+              code: "trainer_closed",
+              message: "The trainer was closed with abort before this op ran.",
+            })),
+          );
+        }
+        const pending = abort ? 0 : t.pending_ops;
+        const now = clock.now().toISOString();
+        // No worker holds it: it closes now (its last saved state stays).
+        if (t.status !== "running" && pending === 0) {
+          await store.trainers.update(
+            t.id,
+            {
+              status: "completed",
+              close_seq: t.next_seq,
+              closed_at: now,
+              finished_at: now,
+            },
+            fenceOf(t, ["queued", "parked"]),
+          );
+          return;
+        }
+        await store.trainers.update(t.id, {
+          close_seq: t.close_seq ?? t.next_seq,
+        });
+      });
+      await deleteQuietly(keys);
+
+      return publicOne(await loadById(t0.id));
+    },
+
+    submit: async (workspaceId, id, type, body, raw) => {
+      const t0 = await load(workspaceId, id);
+      const hash = sha256(raw);
+      const maxTokens = worstTokens(t0, type, body);
+      if (
+        maxTokens > 0 &&
+        (await deps.billing.canContinue?.(workspaceId)) === false
+      ) {
+        throw forbidden(
+          "billing_denied",
+          "Insufficient balance: top up to run token ops.",
+        );
+      }
+      const { seq, ...request } = body;
+      // A large request goes to storage first, at a key its hash names: a
+      // resend reuses the object, and a refused one is deleted below.
+      const big = Buffer.byteLength(raw, "utf8") > INLINE_PAYLOAD_BYTES;
+      const requestKey = big ? payloadKey(t0, `${seq}-${hash}-in`) : null;
+      if (requestKey) {
+        await storage.put(
+          requestKey,
+          Buffer.from(JSON.stringify(request), "utf8"),
+        );
+      }
+
+      try {
+        return await store.transaction(async () => {
+          const t = await lock(t0.id);
+          const existing = await store.trainers.getOpBySeq(t.id, seq);
+          if (existing) {
+            if (existing.request_hash === hash && existing.type === type) {
+              return { op: await publicOp(existing), created: false };
+            }
+            throw conflict(
+              "seq_conflict",
+              `Op seq ${seq} already exists with a different body; the next op must carry seq ${t.next_seq + 1}.`,
+            );
+          }
+          if (!isOpen(t) || t.close_seq !== null) {
+            throw conflict(
+              t.status === "failed" ? "trainer_failed" : "trainer_closed",
+              t.status === "failed"
+                ? `Trainer '${t.id}' failed: ${t.error ?? "see its error"}.`
+                : `Trainer '${t.id}' is ${t.status === "completed" ? "closed" : "closing"}; it takes no more ops.`,
+            );
+          }
+          if (seq !== t.next_seq + 1) {
+            throw conflict(
+              "seq_conflict",
+              `Op seq ${seq} is out of order: the next op must carry seq ${t.next_seq + 1}.`,
+            );
+          }
+          if (maxTokens > 0) {
+            const reserved = costForTokens(
+              t.reserved_tokens,
+              t.price_per_million_tokens,
+            );
+            const worst = costForTokens(maxTokens, t.price_per_million_tokens);
+            if (t.cost_usd + reserved + worst > t.max_cost_usd) {
+              throw conflict(
+                "budget_exceeded",
+                `This op could cost $${worst.toFixed(4)} (${maxTokens} tokens at most); the trainer has spent $${t.cost_usd.toFixed(4)} and reserved $${reserved.toFixed(4)} of its $${t.max_cost_usd} cap. save_state, export and close still work.`,
+              );
+            }
+          }
+          const op = await store.trainers.insertOp({
+            trainerId: t.id,
+            seq,
+            type,
+            request: requestKey ? null : request,
+            requestKey,
+            requestHash: hash,
+            maxTokens,
+          });
+          // A parked trainer resumes: its job is claimable again.
+          if (t.status === "parked") {
+            await store.trainers.update(
+              t.id,
+              { status: "queued" },
+              fenceOf(t, ["parked"]),
+            );
+          }
+
+          return { op: await publicOp(op), created: true };
+        });
+      } catch (error) {
+        if (requestKey) {
+          const kept = await store.trainers.getOpBySeq(t0.id, seq);
+          if (kept?.request_key !== requestKey)
+            await deleteQuietly([requestKey]);
+        }
+        throw error;
+      }
+    },
+
+    getOp: async (workspaceId, id, opId, waitS) => {
+      const t = await load(workspaceId, id);
+      const read = async () => {
+        const op = await store.trainers.getOp(t.id, opId);
+        if (!op) throw notFound("trainer_op", opId);
+
+        return op;
+      };
+      const op =
+        (await signals.waitFor(t.id, waitS * 1000, async () => {
+          const op = await read();
+          return op.status === "done" || op.status === "failed" ? op : null;
+        })) ?? (await read());
+
+      return publicOp(op);
+    },
+
+    listOps: async (workspaceId, id, { limit, cursor, after_seq, wait }) => {
+      const t = await load(workspaceId, id);
+      if (after_seq === undefined) {
+        const page = await store.trainers.listOps(t.id, { limit, cursor });
+
+        return {
+          data: await Promise.all(page.data.map(publicOp)),
+          next_cursor: page.next_cursor,
+        };
+      }
+      // One long-poll resolves every future that finished: ops after
+      // after_seq, in order, once the first of them is done.
+      const finished =
+        (await signals.waitFor(t.id, wait * 1000, async () => {
+          const rows = await store.trainers.listFinishedAfter(
+            t.id,
+            after_seq,
+            limit,
+          );
+          return rows.length > 0 ? rows : null;
+        })) ?? [];
+
+      return {
+        data: await Promise.all(finished.map(publicOp)),
+        next_cursor: null,
+      };
+    },
+
+    ready: async (principal, id, body) => {
+      const job = leased(principal, id, await store.jobs.getById(id), body);
+      const t0 = await loadById(id);
+      await store.trainers.update(
+        id,
+        {
+          ready_attempt: body.attempt,
+          ...(body.max_seq_len !== undefined
+            ? { max_seq_len: Math.min(body.max_seq_len, t0.max_seq_len) }
+            : {}),
+          info: {
+            tokenizer_repo: body.tokenizer_repo,
+            tokenizer_revision: body.tokenizer_revision,
+            template_revision: body.template_revision,
+            stop_token_ids: body.stop_token_ids,
+          },
+        },
+        fenceOf(job),
+      );
+    },
+
+    nextOp: async (principal, id, body) => {
+      leased(principal, id, await store.jobs.getById(id), body);
+      const seq = body.after_seq + 1;
+      const answer = await signals.waitFor(id, body.wait_s * 1000, async () => {
+        const t = await loadById(id);
+        if (!holdsLease(principal, t, body.worker_id, body.attempt))
+          throw leaseLost(id);
+        const op = await store.trainers.startOp(id, seq, body.attempt);
+        if (op) return { op, close: false };
+        if (t.close_seq !== null && body.after_seq >= t.close_seq) {
+          return { op: null, close: true };
+        }
+
+        return null;
+      });
+      if (!answer?.op) return { op: null, close: answer?.close ?? false };
+      const op = answer.op;
+
+      return {
+        op: {
+          id: op.id,
+          seq: op.seq,
+          type: op.type as OpType,
+          request: op.request,
+          request_url: op.request_key
+            ? await uploads.downloadUrl(op.request_key, URL_SECONDS)
+            : null,
+        },
+        close: false,
+      };
+    },
+
+    opResult: async (principal, id, seq, body) => {
+      leased(principal, id, await store.jobs.getById(id), body);
+      const t0 = await loadById(id);
+      const op = await store.trainers.getOpBySeq(id, seq);
+      if (!op) throw notFound("trainer_op", `${id}#${seq}`);
+      if (op.status === "done" || op.status === "failed")
+        return { accepted: false };
+      if (body.status === "requeue") {
+        return {
+          accepted: await store.trainers.requeueOp(id, seq, body.attempt),
+        };
+      }
+
+      let result: Record<string, unknown> | null =
+        body.status === "done"
+          ? { ...(body.result ?? {}), type: op.type }
+          : null;
+      if (result && op.type === "save_state") {
+        const ckpt = body.checkpoint_id
+          ? await store.artifacts.getCheckpoint(
+              t0.workspace_id,
+              body.checkpoint_id,
+            )
+          : null;
+        if (!ckpt || ckpt.trainer_id !== id) {
+          throw invalid(
+            "invalid_result",
+            "A save_state result names the checkpoint it registered.",
+          );
+        }
+        result = {
+          type: "save_state",
+          checkpoint: { id: ckpt.id, step: ckpt.step },
+        };
+      }
+      if (result && op.type === "export") {
+        if (!body.upload_id) {
+          throw invalid(
+            "invalid_result",
+            "An export result references its uploaded bundle (upload_id).",
+          );
+        }
+        const name = String(
+          (op.request?.name as string | undefined) ?? t0.name,
+        );
+        const artifact = await exportArtifact(
+          t0,
+          seq,
+          name,
+          body.upload_id,
+          body.manifest ?? {},
+        );
+        result = { type: "export", artifact: toPublicArtifact(artifact) };
+      }
+      // The worker counts real tokens; the reservation bounds what it may bill.
+      const tokens = Math.min(body.tokens, op.max_tokens);
+      if (body.tokens > op.max_tokens) {
+        log("warn", "trainer op reported more tokens than it reserved", {
+          trainer_id: id,
+          seq,
+          tokens: body.tokens,
+          reserved: op.max_tokens,
+        });
+      }
+      const resultText = result ? JSON.stringify(result) : "";
+      const resultKey =
+        Buffer.byteLength(resultText, "utf8") > INLINE_PAYLOAD_BYTES
+          ? payloadKey(t0, `${seq}-out`)
+          : null;
+      if (resultKey)
+        await storage.put(resultKey, Buffer.from(resultText, "utf8"));
+
+      const finished = await store.transaction(async () => {
+        const t = await lock(id);
+        const cost = costForTokens(tokens, t.price_per_million_tokens);
+        const done = await store.trainers.finishOp(id, seq, {
+          status: body.status === "done" ? "done" : "failed",
+          result: resultKey ? null : result,
+          resultKey,
+          error:
+            body.status === "failed"
+              ? (body.error ?? { code: "op_failed", message: "The op failed." })
+              : null,
+          tokens,
+          costUsd: cost,
+        });
+        if (!done) return null;
+        const now = clock.now().toISOString();
+        await store.trainers.update(
+          id,
+          {
+            step: body.step,
+            applied_seq: seq,
+            last_op_at: now,
+            ...(tokens > 0
+              ? {
+                  tokens: t.tokens + tokens,
+                  cost_usd: Number((t.cost_usd + cost).toFixed(8)),
+                }
+              : {}),
+          },
+          fenceOf(t),
+        );
+        if (tokens > 0) {
+          await store.usage.record({
+            idempotencyKey: `trainer-usage:${id}:${body.attempt}:${t.tokens + tokens}`,
+            workspaceId: t.workspace_id,
+            kind: "trainer",
+            refId: id,
+            attempt: body.attempt,
+            tokensFrom: t.tokens,
+            tokensThrough: t.tokens + tokens,
+            costUsd: cost,
+            amountNanoUsd: amountNanoUsd(
+              tokens,
+              nanoUsd(t.price_per_million_tokens),
+            ),
+            priceVersion: t.price_version ?? catalog.priceVersion,
+            sku: trainSku(t.model),
+          });
+        }
+
+        return done;
+      });
+      if (!finished && resultKey) await deleteQuietly([resultKey]);
+      if (finished) await deleteQuietly([finished.request_key]);
+
+      return { accepted: finished !== null };
+    },
+
+    saveState: async (principal, id, body) => {
+      const job = leased(principal, id, await store.jobs.getById(id), body);
+      const t = await loadById(id);
+      const blob = await uploads.commit(body.upload_id, (sha) =>
+        jobBlobKey(job, body.attempt, sha),
+      );
+      const { checkpoint } = await store.artifacts.insertTrainerCheckpoint({
+        workspaceId: t.workspace_id,
+        trainerId: id,
+        seq: body.seq,
+        attempt: body.attempt,
+        step: body.step,
+        baseModel: t.model,
+        storageKey: blob.key,
+        sha256: blob.sha256,
+        sizeBytes: blob.sizeBytes,
+        metadata: {
+          reason: body.reason,
+          ...(body.name ? { name: body.name } : {}),
+          model: t.model,
+          adapter: t.adapter,
+          seq: body.seq,
+          format: "peft_lora",
+        },
+        expiresAt: addDays(clock.now(), CHECKPOINT_TTL_DAYS).toISOString(),
+      });
+      await store.trainers.update(
+        id,
+        { state_checkpoint_id: checkpoint.id },
+        fenceOf(job),
+      );
+
+      return { checkpoint_id: checkpoint.id, step: checkpoint.step };
+    },
+
+    park: async (principal, id, body) =>
+      store.transaction(async () => {
+        const t = await lock(id);
+        if (!holdsLease(principal, t, body.worker_id, body.attempt))
+          throw leaseLost(id);
+        // Ops that arrived while the state was being saved: keep the GPU,
+        // unless the worker is going away (then they wait for the next one).
+        if (t.pending_ops > 0 && !body.draining) return { parked: false };
+        const now = clock.now().toISOString();
+        const closing = t.close_seq !== null && t.pending_ops === 0;
+        // An op it had taken (prefetched) but not run waits for the next worker.
+        await store.trainers.requeueRunning(id);
+        await store.trainers.update(
+          id,
+          {
+            ...RELEASE,
+            status: closing
+              ? "completed"
+              : t.pending_ops > 0
+                ? "queued"
+                : "parked",
+            state_checkpoint_id: body.checkpoint_id,
+            ...(closing
+              ? { closed_at: now, finished_at: now }
+              : { parked_at: now }),
+          },
+          fenceOf(t),
+        );
+
+        return { parked: true };
+      }),
+
+    complete: async (principal, id, body) => {
+      await loadForWorker(store, principal, id);
+      const t0 = await loadById(id);
+      if (!holdsLease(principal, t0, body.worker_id, body.attempt)) {
+        if (closedBy(principal, t0, body.attempt) && !isOpen(t0))
+          return publicOne(t0);
+        throw leaseLost(id);
+      }
+      await store.transaction(async () => {
+        const t = await lock(id);
+        const now = clock.now().toISOString();
+        if (body.status === "completed") {
+          if (t.close_seq === null || t.pending_ops > 0) {
+            throw invalid(
+              "unsupported_completion",
+              "A trainer attempt completes only after close, once every op before it ran.",
+            );
+          }
+          await store.trainers.update(
+            id,
+            {
+              ...RELEASE,
+              status: "completed",
+              closed_at: now,
+              finished_at: now,
+            },
+            fenceOf(t),
+          );
+          return;
+        }
+        if (body.status === "failed") {
+          const message = body.error ?? "The trainer failed.";
+          await fail(t, message, { code: "op_failed", message }, fenceOf(t));
+          return;
+        }
+        // An attempt handed back without a result: as loud as a lost lease.
+        await fail(
+          t,
+          `The trainer's worker stopped without saving (${body.error ?? "handed back"}).`,
+          await lostError(t),
+          fenceOf(t),
+        );
+      });
+
+      return publicOne(await loadById(id));
+    },
+
+    createUpload: async (principal, id, body) => {
+      const job = leased(principal, id, await store.jobs.getById(id), body);
+      if (body.kind !== "checkpoint" && body.kind !== "artifact") {
+        throw invalid(
+          "wrong_upload_kind",
+          "Trainers upload checkpoints and artifacts.",
+        );
+      }
+
+      return uploads.ticket(
+        body.kind === "artifact"
+          ? artifactKey(job.workspace_id, body.sha256)
+          : jobBlobKey(job, body.attempt, body.sha256),
+        body.size_bytes,
+      );
+    },
+
+    closeIdle: async (now) => {
+      const cutoff = addDays(now, -PARKED_DAYS);
+      let closed = 0;
+      for (const t of await store.trainers.listParkedBefore(cutoff, 100)) {
+        const ok = await store.trainers.update(
+          t.id,
+          {
+            status: "completed",
+            closed_at: now.toISOString(),
+            finished_at: now.toISOString(),
+            error: `Closed after ${PARKED_DAYS} days without an op; its last state is checkpoint '${t.state_checkpoint_id}'.`,
+          },
+          { status: ["parked"] },
+        );
+        if (ok) closed += 1;
+      }
+
+      return closed;
+    },
+
+    expireResults: async (now) => {
+      const keys = await store.trainers.expireResults(
+        new Date(now.getTime() - RESULT_TTL_HOURS * 3_600_000),
+        500,
+      );
+      await deleteQuietly(keys);
+
+      return keys.length;
+    },
+  };
+};

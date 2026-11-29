@@ -97,7 +97,7 @@
       }
     },
     "provenance": {
-      "description": "Where the artifact came from. Required in final manifests from format_version 2; a version 1 manifest is a run's.",
+      "description": "Where the artifact came from: a run, a trainer's export, an upload or a Hugging Face import. Required in final manifests from format_version 2; a version 1 manifest is a run's.",
       "type": "object",
       "required": [
         "source"
@@ -106,6 +106,7 @@
         "source": {
           "enum": [
             "run",
+            "trainer",
             "upload",
             "import"
           ]
@@ -121,6 +122,10 @@
         "uri": {
           "type": "string",
           "pattern": "^hf://[A-Za-z0-9][\\w.-]*(/[A-Za-z0-9][\\w.-]*)?@[0-9a-f]{40}$"
+        },
+        "trainer_id": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "allOf": [
@@ -135,6 +140,20 @@
           "then": {
             "required": [
               "run_id"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "source": {
+                "const": "trainer"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "trainer_id"
             ]
           }
         },

@@ -16,17 +16,19 @@ import { first, nowIso } from "./shared.js";
 const usageRows = (where: string) => `
   SELECT u.*,
     CASE WHEN u.kind = 'run' THEN 'training'
+         WHEN u.kind = 'trainer' THEN 'trainer'
          WHEN e.mode = 'score' THEN 'scoring'
          WHEN lr.recipe_kind = 'distill' THEN 'teacher'
          WHEN lr.id IS NOT NULL THEN 'labeling'
          ELSE 'eval' END AS usage_kind,
-    COALESCE(r.name, e.name) AS ref_name,
+    COALESCE(r.name, e.name, t.name) AS ref_name,
     COALESCE(r.id, lr.id, e.run_id) AS run_id,
-    COALESCE(r.resolved_config->>'model', em.models) AS model,
+    COALESCE(r.resolved_config->>'model', em.models, t.model) AS model,
     COALESCE(r.recipe_kind, lr.recipe_kind, cr.recipe_kind) AS recipe
   FROM grad_usage u
   LEFT JOIN grad_runs r ON u.kind = 'run' AND r.id = u.ref_id
   LEFT JOIN grad_evals e ON u.kind = 'eval' AND e.id = u.ref_id
+  LEFT JOIN grad_trainers t ON u.kind = 'trainer' AND t.id = u.ref_id
   LEFT JOIN grad_runs cr ON cr.id = e.run_id
   LEFT JOIN LATERAL (
     SELECT x.id, x.recipe_kind FROM grad_runs x
@@ -185,8 +187,8 @@ export const createUsageRepository = (
            (SELECT COALESCE(json_agg(k ORDER BY k.cost_usd DESC, k.kind), '[]'::json) FROM (
               SELECT usage_kind AS kind, ${SUMS} FROM u GROUP BY usage_kind
            ) k) AS by_kind,
-           ${topRefs("usage_kind = 'training'")} AS top_runs,
-           ${topRefs("usage_kind <> 'training'")} AS top_evals,
+           ${topRefs("usage_kind IN ('training', 'trainer')")} AS top_runs,
+           ${topRefs("usage_kind NOT IN ('training', 'trainer')")} AS top_evals,
            ${group} AS groups`,
         [workspaceId, period.from.toISOString(), period.to.toISOString()],
       ),
@@ -248,7 +250,7 @@ export const createUsageRepository = (
           seq: Number(r.seq),
           idempotency_key: String(r.idempotency_key),
           workspace_id: String(r.workspace_id),
-          kind: r.kind === "eval" ? "eval" : "run",
+          kind: r.kind === "eval" || r.kind === "trainer" ? r.kind : "run",
           ref_id: String(r.ref_id),
           attempt: Number(r.attempt),
           tokens: Number(r.tokens),

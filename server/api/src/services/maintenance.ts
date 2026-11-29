@@ -7,6 +7,7 @@ import type { EvalService } from "./evals/service.js";
 import type { JobQueue } from "./jobs.js";
 import type { CheckpointService } from "./checkpoints.js";
 import type { RunLifecycle } from "./runs.js";
+import type { TrainerService } from "./trainers.js";
 import type { SecretService } from "./secrets.js";
 import type { SourceService } from "./sources.js";
 import { deleteUnreferencedBlob } from "./artifacts.js";
@@ -47,6 +48,10 @@ interface MaintenanceReport {
   purgedWorkspaces: number;
   /** 1 when the metric gauges were refreshed. */
   sampledMetrics: number;
+  /** Parked trainers closed 7 days after their last op. */
+  closedTrainers: number;
+  /** Large trainer op results deleted 24 hours after their op. */
+  expiredTrainerResults: number;
 }
 
 export interface Maintenance {
@@ -61,6 +66,7 @@ export const createMaintenance = (
   services: {
     queue: JobQueue;
     runs: RunLifecycle;
+    trainers: TrainerService;
     checkpoints: CheckpointService;
     evals: EvalService;
     uploads: UploadService;
@@ -181,6 +187,12 @@ export const createMaintenance = (
       ),
       settledEvals: await step("settle_evals", () =>
         services.evals.settleAwaitingScores(now),
+      ),
+      closedTrainers: await step("close_idle_trainers", () =>
+        services.trainers.closeIdle(now),
+      ),
+      expiredTrainerResults: await step("gc_trainer_results", () =>
+        services.trainers.expireResults(now),
       ),
       deletedCheckpoints: await step("gc_checkpoints", () =>
         services.checkpoints.collectExpired(now),

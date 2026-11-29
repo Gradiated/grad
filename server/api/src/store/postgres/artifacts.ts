@@ -80,6 +80,47 @@ export const createArtifactRepository = (
 
       return { checkpoint: toCheckpoint(existing ?? {}), created: false };
     }),
+  insertTrainerCheckpoint: (input) =>
+    db.atomic(async () => {
+      const inserted = first(
+        await db.query(
+          `INSERT INTO grad_artifacts
+             (id, workspace_id, kind, trainer_id, trainer_seq, attempt, step, format, base_model,
+              recipe_kind, storage_key, sha256, size_bytes, manifest, expires_at, created_at)
+           VALUES ($1, $2, 'checkpoint', $3, $4, $5, $6, 'peft_lora', $7, 'sft', $8, $9, $10,
+                   $11::jsonb, $12::timestamptz, $13::timestamptz)
+           ON CONFLICT (trainer_id, trainer_seq) WHERE kind = 'checkpoint' AND trainer_id IS NOT NULL
+           DO NOTHING
+           RETURNING *`,
+          [
+            newId("ckpt"),
+            input.workspaceId,
+            input.trainerId,
+            input.seq,
+            input.attempt,
+            input.step,
+            input.baseModel,
+            input.storageKey,
+            input.sha256,
+            input.sizeBytes,
+            JSON.stringify(input.metadata),
+            input.expiresAt,
+            nowIso(clock),
+          ],
+        ),
+      );
+      if (inserted)
+        return { checkpoint: toCheckpoint(inserted), created: true };
+      const existing = first(
+        await db.query(
+          `SELECT * FROM grad_artifacts
+           WHERE kind = 'checkpoint' AND trainer_id = $1 AND trainer_seq = $2`,
+          [input.trainerId, input.seq],
+        ),
+      );
+
+      return { checkpoint: toCheckpoint(existing ?? {}), created: false };
+    }),
   getCheckpoint: async (workspaceId, id) => {
     const row = first(
       await db.query(

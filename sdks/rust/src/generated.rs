@@ -280,10 +280,12 @@ pub struct ArtifactPin {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArtifactProvenance {
-    /// run: trained by a grad run; upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
+    /// run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
     pub source: ArtifactProvenanceSource,
     /// source=run: the run that trained it.
     pub run_id: Option<String>,
+    /// source=trainer: the trainer that exported it.
+    pub trainer_id: Option<String>,
     /// source=upload: the API key (principal) that uploaded it.
     pub uploader: Option<String>,
     /// source=import: `hf://owner/name@<40-hex commit>`, the pinned revision it was imported from.
@@ -291,9 +293,10 @@ pub struct ArtifactProvenance {
 }
 
 string_enum! {
-    /// run: trained by a grad run; upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
+    /// run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
     ArtifactProvenanceSource {
         Run => "run",
+        Trainer => "trainer",
         Upload => "upload",
         Import => "import",
     }
@@ -353,8 +356,10 @@ pub struct Checkpoint {
     /// Checkpoint id (`ckpt_` and 24 hex characters).
     pub id: String,
     pub workspace_id: String,
-    /// The run that saved it.
-    pub run_id: String,
+    /// The run that saved it (null for a trainer's).
+    pub run_id: Option<String>,
+    /// The trainer that saved it (a save_state, autosave, park or close); null for a run's.
+    pub trainer_id: Option<String>,
     /// The attempt that saved it.
     pub attempt: i64,
     /// Optimizer step it was saved at.
@@ -2222,9 +2227,10 @@ string_enum! {
 }
 
 string_enum! {
-    /// What the tokens paid for: `training` (a run's attempts), `eval` (evals, including a run's checkpoint evals), `scoring` (dataset.score), `labeling` (a router run's labeling eval) or `teacher` (an off-policy distill run's teacher answers).
+    /// What the tokens paid for: `training` (a run's attempts), `trainer` (a trainer's ops), `eval` (evals, including a run's checkpoint evals), `scoring` (dataset.score), `labeling` (a router run's labeling eval) or `teacher` (an off-policy distill run's teacher answers).
     UsageKind {
         Training => "training",
+        Trainer => "trainer",
         Eval => "eval",
         Scoring => "scoring",
         Labeling => "labeling",
@@ -2348,5 +2354,9 @@ pub const LIST_RUNS_LIMIT_MAX: u32 = 200;
 pub const LIST_SECRETS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_sources` (the server clamps larger values).
 pub const LIST_SOURCES_LIMIT_MAX: u32 = 200;
+/// Largest `limit` accepted by `list_trainer_ops` (the server clamps larger values).
+pub const LIST_TRAINER_OPS_LIMIT_MAX: u32 = 200;
+/// Largest `limit` accepted by `list_trainers` (the server clamps larger values).
+pub const LIST_TRAINERS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_usage` (the server clamps larger values).
 pub const LIST_USAGE_LIMIT_MAX: u32 = 200;

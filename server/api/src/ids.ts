@@ -11,6 +11,7 @@ const JOB_ID_PREFIX: Readonly<Record<JobKind, string>> = {
   train: "run",
   import: "imp",
   eval: "eval",
+  trainer: "trn",
 };
 
 export const newJobId = (kind: JobKind): string => newId(JOB_ID_PREFIX[kind]);

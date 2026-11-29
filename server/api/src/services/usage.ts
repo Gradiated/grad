@@ -61,6 +61,9 @@ const usageEventOf = (row: ExportableUsage): UsageEvent => ({
   tags: {
     attempt: String(row.attempt),
     ...(row.recipe_kind ? { recipe_kind: row.recipe_kind } : {}),
+    // Only trainer rows carry it: a run's event replayed after an upgrade
+    // must match what billing already took (event_conflict otherwise).
+    ...(row.kind === "trainer" ? { kind: "trainer" } : {}),
   },
 });
 

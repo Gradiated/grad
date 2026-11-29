@@ -126,10 +126,12 @@ export interface ArtifactPin {
 }
 
 export interface ArtifactProvenance {
-  /** run: trained by a grad run; upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`. */
-  source: "run" | "upload" | "import";
+  /** run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`. */
+  source: "run" | "trainer" | "upload" | "import";
   /** source=run: the run that trained it. */
   runId: string | null;
+  /** source=trainer: the trainer that exported it. */
+  trainerId: string | null;
   /** source=upload: the API key (principal) that uploaded it. */
   uploader: string | null;
   /** source=import: `hf://owner/name@<40-hex commit>`, the pinned revision it was imported from. */
@@ -174,8 +176,10 @@ export interface Checkpoint {
   /** Checkpoint id (`ckpt_` and 24 hex characters). */
   id: string;
   workspaceId: string;
-  /** The run that saved it. */
-  runId: string;
+  /** The run that saved it (null for a trainer's). */
+  runId: string | null;
+  /** The trainer that saved it (a save_state, autosave, park or close); null for a run's. */
+  trainerId: string | null;
   /** The attempt that saved it. */
   attempt: number;
   /** Optimizer step it was saved at. */
@@ -224,6 +228,11 @@ export interface CheckpointEvent {
   evalScore: number | null;
   /** Artifact format when this checkpoint is exportable (promotable); null for training state only. */
   format: ArtifactFormat | null;
+}
+
+export interface CloseTrainerRequest {
+  /** Fail the ops not finished yet (`trainer_closed`) instead of running them first. */
+  abort?: boolean | undefined;
 }
 
 export interface CompletedEvent {
@@ -279,6 +288,23 @@ export interface CreateSourceRequest {
   versionInterval?: number | undefined;
 }
 
+export interface CreateTrainerRequest {
+  /** A trainable causal-LM catalog id (`qwen/qwen3-8b`). */
+  model?: string | undefined;
+  /** Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage transition. */
+  fromArtifact?: string | undefined;
+  /** Resume a trainer's `save_state` checkpoint: its weights, optimizer, gradients and step. */
+  fromCheckpoint?: string | undefined;
+  adapter?: TrainerAdapter | undefined;
+  /** Hard cap on what the trainer may spend. An op that could pass it is refused (`budget_exceeded`) before it runs. */
+  maxCostUsd: number;
+  /** Seconds without an op after which the trainer parks: it saves its state and gives the GPU back (nothing is billed while parked). The next op resumes it. */
+  idleTimeoutS?: number | undefined;
+  name?: string | undefined;
+  /** Save the state every N optimizer steps (in the background), so a lost worker costs at most N steps. */
+  autosaveEvery?: number | undefined;
+}
+
 export interface CreateUploadRequest {
   /** dataset_import (needs datasets:write) or artifact_import (artifacts:write). */
   purpose: "dataset_import" | "artifact_import";
@@ -291,6 +317,12 @@ export interface CreatedApiKey {
   key: ApiKey;
   /** The full key (`grad_` and 48 hex characters). Shown only in this response. */
   secret: string;
+}
+
+export interface CrossEntropyLoss {
+  type: "cross_entropy";
+  /** Multiplies `sum(weights * -logprobs)`. Default `1 / sum(weights)` of this call (the mean over trained tokens, SFTRecipe's per_token). Splitting one batch across calls: pass `1 / sum(weights)` of the whole batch. */
+  scale?: number | undefined;
 }
 
 export interface Dataset {
@@ -344,6 +376,19 @@ export interface DatasetRecordsPage {
   /** Pass back as `cursor` for the next page; null on the last page (every list endpoint). */
   nextCursor: string | null;
 }
+
+/** One training sequence: token ids with per-token fields, or a chat the trainer renders. */
+export type Datum = {
+  tokens: Tensor;
+  weights?: Tensor | undefined;
+  coefficients?: Tensor | undefined;
+} | {
+  messages: Array<ChatMessage>;
+  tools?: Array<Record<string, unknown>> | undefined;
+  /** Which assistant turns get weight 1 (the rest of the chat is context), as in recipes. */
+  trainOn?: "last" | "all_assistant" | undefined;
+  thinking?: "auto" | "on" | "off" | undefined;
+};
 
 export interface DecisionHeadReport {
   type: "choice" | "noul" | "score";
@@ -580,6 +625,11 @@ export interface EvalTaskOutcome {
   record: DatasetRecord;
 }
 
+export interface ExportResult {
+  type: "export";
+  artifact: Artifact;
+}
+
 export interface FilterDatasetRequest {
   /** Conditions on stored scores, `{name: "<op><number>"}` with op one of >=, <=, >, <, ==, != (a bare number means ==). A record without the score does not match. */
   scores?: Record<string, string | number> | undefined;
@@ -595,6 +645,42 @@ export interface FilterDatasetRequest {
   version?: number | undefined;
   /** Name of the view. Default: `<dataset>-f-<hash of source, version and filter>`, so the same filter returns the same view. */
   name?: string | undefined;
+}
+
+export interface ForwardBackwardRequest {
+  /** This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`. */
+  seq: number;
+  data: Array<Datum>;
+  loss: TrainerLoss;
+}
+
+export interface ForwardBackwardResult {
+  type: "forward_backward";
+  /** `scale * loss_sum`. */
+  loss: number;
+  /** `sum(w * term)` before scale. */
+  lossSum: number;
+  /** `sum(w)`: the weights (or coefficients) the loss read. */
+  weightSum: number;
+  metrics: TrainerLossMetrics;
+}
+
+export interface ForwardRequest {
+  /** This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`. */
+  seq: number;
+  data: Array<Datum>;
+  /** current: the trained adapter; base: the base model (the LoRA disabled in place); initial: the adapter the trainer started from (a from_artifact's; a fresh LoRA's is the base). Reference log-probs without a second model. */
+  weights?: "current" | "base" | "initial" | undefined;
+}
+
+/** `logprobs`: per datum, float32 length T, the log-prob of `tokens[i]` given `tokens[:i]` (`[0]` is 0). The loss fields and metrics are cross_entropy over the weights when every datum has them, else null. */
+export interface ForwardResult {
+  type: "forward";
+  logprobs: Array<Tensor>;
+  loss: number | null;
+  lossSum: number | null;
+  weightSum: number | null;
+  metrics: TrainerLossMetrics | null;
 }
 
 export interface GpuInfo {
@@ -677,6 +763,13 @@ export type InterruptionReason = "lease_lost" | "compute_reclaimed" | "worker_er
 
 export const InterruptionReasonValues = ["lease_lost", "compute_reclaimed", "worker_error", "oom"] as const;
 
+/** `scale * sum(coefficients * logprobs)` over token datums' `coefficients`: exact for any loss of the tokens' log-probs (not of entropy or other vocabulary-wide outputs). */
+export interface LinearLoss {
+  type: "linear";
+  /** Multiplies `sum(coefficients * logprobs)` (default 1). */
+  scale?: number | undefined;
+}
+
 export interface LogEvent {
   type: "log";
   runId: string;
@@ -758,6 +851,27 @@ export interface MetricsPage {
   nextCursor: string | null;
   /** Cursor after the newest point returned so far; pass it back as `cursor` to poll for points written later (tailing a running run). */
   tailCursor: string;
+}
+
+/** One AdamW step from the gradients accumulated since the last; every field applies to this step (the defaults are the recipes'). With no gradients pending it is skipped. */
+export interface OptimStepRequest {
+  /** This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`. */
+  seq: number;
+  lr: number;
+  beta1?: number | undefined;
+  beta2?: number | undefined;
+  eps?: number | undefined;
+  weightDecay?: number | undefined;
+  /** Clip the gradient's global norm to this (0: no clipping). */
+  gradClipNorm?: number | undefined;
+}
+
+export interface OptimStepResult {
+  type: "optim_step";
+  step: number;
+  gradNorm: number | null;
+  /** No gradients were pending: nothing changed. */
+  skipped: boolean;
 }
 
 export interface OptimizerSpec {
@@ -1007,6 +1121,17 @@ export interface RenderDatasetResponse {
   }>;
 }
 
+export interface RenderResult {
+  type: "render";
+  data: Array<RenderedDatum>;
+}
+
+export interface RenderedDatum {
+  tokens: Tensor;
+  weights: Tensor;
+  truncated: boolean;
+}
+
 export interface ResolvedRunConfig {
   /** The version of the rules that resolved the `auto` defaults (`auto@2`); a config keeps resolving the same way. */
   ruleVersion: string;
@@ -1232,6 +1357,51 @@ export type RunStatus = "queued" | "running" | "completed" | "failed" | "cancell
 
 export const RunStatusValues = ["queued", "running", "completed", "failed", "cancelled", "stopped_budget", "stopped_balance"] as const;
 
+/** Prompt tokens, or a chat rendered with the generation header (the result's `prompt_tokens` are what to train on). */
+export type SamplePrompt = {
+  tokens: Tensor;
+} | {
+  messages: Array<ChatMessage>;
+  tools?: Array<Record<string, unknown>> | undefined;
+  thinking?: "auto" | "on" | "off" | undefined;
+};
+
+export interface SampleRequest {
+  /** This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`. */
+  seq: number;
+  prompts: Array<SamplePrompt>;
+  numSamples?: number | undefined;
+  maxTokens: number;
+  temperature?: number | undefined;
+  topP?: number | undefined;
+  /** Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`: run to `max_tokens`. A stop token is kept in `tokens`. */
+  stop?: Array<string | number> | undefined;
+  seed?: number | undefined;
+}
+
+/** Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header) and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages. */
+export interface SampleResult {
+  type: "sample";
+  results: Array<{
+    promptTokens: Tensor;
+    samples: Array<TrainerSample>;
+  }>;
+}
+
+export interface SaveStateRequest {
+  /** This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`. */
+  seq: number;
+  name?: string | undefined;
+}
+
+export interface SaveStateResult {
+  type: "save_state";
+  checkpoint: {
+    id: string;
+    step: number;
+  };
+}
+
 export interface ScoreDatasetRequest {
   rubric: Array<EvalRubricItem>;
   /** Dataset version to score (default: the current version). */
@@ -1346,6 +1516,12 @@ export interface SyncSourceRequest {
   full?: boolean | undefined;
 }
 
+/** A 1-D array: `dtype` (int32 or float32, little-endian) and its bytes in standard base64. The SDKs take and return numpy/torch arrays (Python) or typed arrays. */
+export interface Tensor {
+  dtype: "int32" | "float32";
+  b64: string;
+}
+
 export interface TrainableModel {
   id: string;
   hfRepo: string | null;
@@ -1359,6 +1535,141 @@ export interface TrainableModel {
   calibratedLrs: Record<string, number>;
   /** GPU memory (GB) training this base needs at the recipe defaults, measured on an H100 80 GB. v0 trains on one GPU, and runs.plan refuses (422 model_exceeds_gpu_memory) a run that needs more than 80 GB. Null when unknown. */
   minGpuMemoryGb: number | null;
+}
+
+export interface Trainer {
+  /** `trn_` and 24 hex. */
+  id: string;
+  name: string;
+  /** The base model. */
+  model: string;
+  adapter: {
+    kind: "lora";
+    rank: number;
+    alpha: number;
+  };
+  status: TrainerStatus;
+  /** Optimizer steps taken. */
+  step: number;
+  /** The `seq` the next op must carry. */
+  nextSeq: number;
+  /** Ops submitted and not finished yet. */
+  pendingOps: number;
+  usage: TrainerUsage;
+  maxCostUsd: number;
+  /** The worst-case cost of the pending ops. An op is refused (`budget_exceeded`) when spent + reserved + its worst case would pass `max_cost_usd`. */
+  reservedCostUsd: number;
+  pricePerMillionTokens: number;
+  idleTimeoutS: number;
+  /** The longest datum (and sample prompt + max_tokens) it takes. */
+  maxSeqLen: number;
+  /** The base's tokenizer (Hugging Face repo and revision) for raw-token clients; null until a worker has loaded the trainer once. */
+  tokenizer: {
+    repo: string | null;
+    revision: string | null;
+  } | null;
+  templateRevision: string | null;
+  /** Where `sample` stops by default (end of turn, end of text). */
+  stopTokenIds: Array<number> | null;
+  /** While queued: why it waits (GPU capacity, the workspace's limit). */
+  queueMessage: string | null;
+  fromArtifact: string | null;
+  fromCheckpoint: string | null;
+  /** The latest saved state (a save_state, an autosave, a park or the close): what `from_checkpoint` resumes after a failure. */
+  lastCheckpoint: string | null;
+  error: string | null;
+  createdAt: string;
+  closedAt: string | null;
+}
+
+/** The LoRA a trainer trains (on every linear layer of the language model, like recipes). A trainer from an artifact or checkpoint keeps that adapter's settings. */
+export interface TrainerAdapter {
+  kind?: "lora" | undefined;
+  rank?: number | undefined;
+  alpha?: number | undefined;
+}
+
+export interface TrainerExportRequest {
+  /** This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`. */
+  seq: number;
+  /** The artifact's name (default: the trainer's). */
+  name?: string | undefined;
+}
+
+/** A weighted sum over tokens, additive over datums: `scale * sum(w * term)`. */
+export type TrainerLoss = CrossEntropyLoss | LinearLoss;
+
+export interface TrainerLossMetrics {
+  tokens: number;
+  /** Tokens the loss reads (nonzero weight or coefficient). */
+  trainedTokens: number;
+  tokenAccuracy: number;
+}
+
+export interface TrainerOp {
+  /** `op_` and 24 hex. */
+  id: string;
+  trainerId: string;
+  seq: number;
+  type: TrainerOpType;
+  status: TrainerOpStatus;
+  result?: TrainerOpResult | undefined;
+  /** A result over 256 KiB (forward log-probs, samples): a presigned GET of its JSON, valid 15 minutes. Results are kept 24 hours. */
+  resultUrl: string | null;
+  /** Why it failed: `invalid_datum`, `trainer_lost` (the worker died; ops after its last saved state are gone), `trainer_closed`, `op_failed`, `result_expired`. */
+  error: TrainerOpError | null;
+  usage: TrainerUsage;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+/** `trainer_lost` also carries `checkpoint_id`, `step` and `last_applied_seq`: what to resume from and how many ops that loses. */
+export interface TrainerOpError {
+  code: string;
+  message: string;
+  [key: string]: unknown;
+}
+
+/** An op's result once it is done (by `type`); absent while it is pending, and when it is large (then `result_url`). */
+export type TrainerOpResult = ForwardBackwardResult | ForwardResult | OptimStepResult | SampleResult | SaveStateResult | ExportResult | RenderResult;
+
+export type TrainerOpStatus = "queued" | "running" | "done" | "failed";
+
+export const TrainerOpStatusValues = ["queued", "running", "done", "failed"] as const;
+
+export type TrainerOpType = "forward_backward" | "forward" | "optim_step" | "sample" | "save_state" | "export" | "render";
+
+export const TrainerOpTypeValues = ["forward_backward", "forward", "optim_step", "sample", "save_state", "export", "render"] as const;
+
+export interface TrainerRenderRequest {
+  /** This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`. */
+  seq: number;
+  data: Array<{
+    messages: Array<ChatMessage>;
+    tools?: Array<Record<string, unknown>> | undefined;
+    /** Which assistant turns get weight 1 (the rest of the chat is context), as in recipes. */
+    trainOn?: "last" | "all_assistant" | undefined;
+    thinking?: "auto" | "on" | "off" | undefined;
+  }>;
+}
+
+/** `tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): the model's log-prob of each from the raw logits (temperature 1, before top-p), close to what `forward` scores but not bit-equal. */
+export interface TrainerSample {
+  tokens: Tensor;
+  logprobs: Tensor;
+  text: string;
+  finishReason: "stop" | "length";
+}
+
+/** queued (waiting for a GPU), loading (a worker is loading the base and adapter), ready (running ops), parked (idle: its state is saved and no GPU is held; the next op resumes it), closed, failed (see `error`). */
+export type TrainerStatus = "queued" | "loading" | "ready" | "parked" | "closed" | "failed";
+
+export const TrainerStatusValues = ["queued", "loading", "ready", "parked", "closed", "failed"] as const;
+
+export interface TrainerUsage {
+  tokens: number;
+  costUsd: number;
 }
 
 export interface TrajectoryInput {
@@ -1414,10 +1725,10 @@ export type UsageGroupBy = "day" | "week" | "month" | "model" | "recipe" | "kind
 
 export const UsageGroupByValues = ["day", "week", "month", "model", "recipe", "kind"] as const;
 
-/** What the tokens paid for: `training` (a run's attempts), `eval` (evals, including a run's checkpoint evals), `scoring` (dataset.score), `labeling` (a router run's labeling eval) or `teacher` (an off-policy distill run's teacher answers). */
-export type UsageKind = "training" | "eval" | "scoring" | "labeling" | "teacher";
+/** What the tokens paid for: `training` (a run's attempts), `trainer` (a trainer's ops), `eval` (evals, including a run's checkpoint evals), `scoring` (dataset.score), `labeling` (a router run's labeling eval) or `teacher` (an off-policy distill run's teacher answers). */
+export type UsageKind = "training" | "trainer" | "eval" | "scoring" | "labeling" | "teacher";
 
-export const UsageKindValues = ["training", "eval", "scoring", "labeling", "teacher"] as const;
+export const UsageKindValues = ["training", "trainer", "eval", "scoring", "labeling", "teacher"] as const;
 
 export interface UsageKindTotal {
   kind: UsageKind;

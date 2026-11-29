@@ -854,10 +854,13 @@ export const CheckpointSchema = z
       description: "Checkpoint id (`ckpt_` and 24 hex characters).",
     }),
     workspace_id: z.string().min(1),
-    run_id: z
-      .string()
-      .min(1)
-      .openapi({ description: "The run that saved it." }),
+    run_id: nullable(z.string().min(1)).openapi({
+      description: "The run that saved it (null for a trainer's).",
+    }),
+    trainer_id: nullable(z.string().min(1)).openapi({
+      description:
+        "The trainer that saved it (a save_state, autosave, park or close); null for a run's.",
+    }),
     attempt: z
       .number()
       .int()
@@ -910,12 +913,15 @@ export const PromoteCheckpointRequestSchema = z
 
 export const ArtifactProvenanceSchema = z
   .object({
-    source: z.enum(["run", "upload", "import"]).openapi({
+    source: z.enum(["run", "trainer", "upload", "import"]).openapi({
       description:
-        "run: trained by a grad run; upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.",
+        "run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.",
     }),
     run_id: z.string().nullable().openapi({
       description: "source=run: the run that trained it.",
+    }),
+    trainer_id: z.string().nullable().openapi({
+      description: "source=trainer: the trainer that exported it.",
     }),
     uploader: z.string().nullable().openapi({
       description: "source=upload: the API key (principal) that uploaded it.",

@@ -87,6 +87,8 @@ const main = async () => {
         await services.maintenance.stop();
         // Ends every SSE stream now; clients resume on another replica with Last-Event-ID.
         await services.events.close();
+        // Ends trainer long-polls now; SDKs and workers poll again elsewhere.
+        await services.trainerSignals.close();
       },
       closeResources: async () => {
         await deps.store.close();

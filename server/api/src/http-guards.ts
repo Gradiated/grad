@@ -10,7 +10,10 @@ export const LARGE_BODY_BYTES = 1024 * 1024;
  * heap, so a few concurrent 32 MiB pushes would OOM a 1 GiB API pod for every
  * tenant on it. Bodyless requests and small bodies are never held up.
  */
-export const largeBodyGate = (slots: number): MiddlewareHandler => {
+export const largeBodyGate = (
+  slots: number,
+  skip: (path: string) => boolean = () => false,
+): MiddlewareHandler => {
   let free = slots;
   const waiting: Array<() => void> = [];
   const release = () => {
@@ -24,6 +27,7 @@ export const largeBodyGate = (slots: number): MiddlewareHandler => {
     if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
       return next();
     }
+    if (skip(c.req.path)) return next();
     const length = Number(c.req.header("content-length") ?? NaN);
     // No Content-Length (chunked) is treated as large: it can be.
     if (Number.isFinite(length) && length <= LARGE_BODY_BYTES) return next();

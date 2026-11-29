@@ -10,6 +10,7 @@ import { createDb } from "./db.js";
 import { createEvalRepository } from "./evals.js";
 import { createJobRepository } from "./jobs.js";
 import { createImportJobRepository, createRunRepository } from "./runs.js";
+import { createTrainerRepository } from "./trainers.js";
 import { createSecretRepository, createSourceRepository } from "./sources.js";
 import { createTelemetryRepository } from "./telemetry.js";
 import { createUsageRepository } from "./usage.js";
@@ -98,6 +99,7 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
     jobs: createJobRepository(db, clock),
     imports: createImportJobRepository(db, clock),
     runs: createRunRepository(db, clock),
+    trainers: createTrainerRepository(db, clock),
     artifacts: createArtifactRepository(db, clock),
     evals: createEvalRepository(db, clock),
     usage: createUsageRepository(db, clock),
@@ -145,7 +147,9 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
             await db.query<{ key: string }>(
               `SELECT k.key FROM unnest($1::text[]) AS k(key)
                WHERE NOT EXISTS (SELECT 1 FROM grad_artifacts a WHERE a.storage_key = k.key)
-                 AND NOT EXISTS (SELECT 1 FROM grad_dataset_parts p WHERE p.key = k.key)`,
+                 AND NOT EXISTS (SELECT 1 FROM grad_dataset_parts p WHERE p.key = k.key)
+                 AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o WHERE o.request_key = k.key)
+                 AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o WHERE o.result_key = k.key)`,
               [[...keys]],
             )
           ).map((r) => r.key),

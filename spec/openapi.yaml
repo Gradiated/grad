@@ -3428,9 +3428,17 @@ components:
           type: string
           minLength: 1
         run_id:
-          type: string
-          minLength: 1
-          description: The run that saved it.
+          anyOf:
+            - type: string
+              minLength: 1
+            - type: "null"
+          description: The run that saved it (null for a trainer's).
+        trainer_id:
+          anyOf:
+            - type: string
+              minLength: 1
+            - type: "null"
+          description: The trainer that saved it (a save_state, autosave, park or close); null for a run's.
         attempt:
           type: integer
           minimum: 1
@@ -3480,6 +3488,7 @@ components:
         - id
         - workspace_id
         - run_id
+        - trainer_id
         - attempt
         - step
         - eval_score
@@ -3580,15 +3589,21 @@ components:
           type: string
           enum:
             - run
+            - trainer
             - upload
             - import
-          description: "run: trained by a grad run; upload: files uploaded with `grad artifacts upload`; import: pulled from the
-            Hugging Face Hub with `grad artifacts import`."
+          description: "run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with
+            `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`."
         run_id:
           type:
             - string
             - "null"
           description: "source=run: the run that trained it."
+        trainer_id:
+          type:
+            - string
+            - "null"
+          description: "source=trainer: the trainer that exported it."
         uploader:
           type:
             - string
@@ -3602,6 +3617,7 @@ components:
       required:
         - source
         - run_id
+        - trainer_id
         - uploader
         - uri
     ArtifactPin:
@@ -3919,6 +3935,68 @@ components:
             - sha256
             - download_url
           description: "Continued training: the starting artifact's bundle (a PEFT LoRA adapter) to load before training."
+        trainer:
+          type:
+            - object
+            - "null"
+          properties:
+            id:
+              type: string
+              minLength: 1
+            workspace_id:
+              type: string
+              minLength: 1
+            name:
+              type: string
+              minLength: 1
+            model:
+              type: string
+              minLength: 1
+            adapter:
+              type: object
+              properties:
+                kind:
+                  type: string
+                  enum:
+                    - lora
+                rank:
+                  type: integer
+                alpha:
+                  type: integer
+              required:
+                - kind
+                - rank
+                - alpha
+            idle_timeout_s:
+              type: integer
+              minimum: 1
+            max_seq_len:
+              type: integer
+              minimum: 1
+            applied_seq:
+              anyOf:
+                - type: integer
+                  minimum: 0
+                - type: "null"
+              description: "The last op this trainer applied: its resumed state must have applied exactly this one. Null when the
+                state is another trainer's (from_checkpoint)."
+            autosave_every:
+              anyOf:
+                - type: integer
+                  minimum: 1
+                - type: "null"
+          required:
+            - id
+            - workspace_id
+            - name
+            - model
+            - adapter
+            - idle_timeout_s
+            - max_seq_len
+            - applied_seq
+            - autosave_every
+          description: "Trainer jobs: the trainer to load (`resume` is its saved state, `base` its starting artifact), then serve
+            its ops (`/ops/next`)."
         traceparent:
           type:
             - string
@@ -3945,8 +4023,10 @@ components:
         - train
         - import
         - eval
-      description: train (GPU trainer workers), import (imports and source syncs, on CPU trainer workers), eval (evals and
-        dataset.score(), on `grad-server worker --kinds eval`).
+        - trainer
+      description: "train (GPU trainer workers), import (imports and source syncs, on CPU trainer workers), eval (evals and
+        dataset.score(), on `grad-server worker --kinds eval`), trainer (interactive trainers, on GPU trainer workers: a
+        key that may claim train jobs may claim them)."
     ClaimJobRequest:
       type: object
       properties:
@@ -4042,7 +4122,7 @@ components:
           type: string
           maxLength: 64
           description: "What the worker is doing: starting, loading_model, training, evaluating, checkpointing, uploading,
-            completing, importing, waiting_for_capacity, waiting_for_rate_limit, waiting_for_inference."
+            completing, importing, waiting_for_capacity, waiting_for_rate_limit, waiting_for_inference, waiting."
         tokens_per_second:
           type: number
           minimum: 0
@@ -4534,6 +4614,10 @@ components:
           anyOf:
             - $ref: "#/components/schemas/ArtifactImport"
             - type: "null"
+        trainer:
+          anyOf:
+            - $ref: "#/components/schemas/Trainer"
+            - type: "null"
       required:
         - job_id
         - kind
@@ -4633,6 +4717,179 @@ components:
         - running
         - completed
         - failed
+    Trainer:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+          description: "`trn_` and 24 hex."
+        name:
+          type: string
+          minLength: 1
+        model:
+          type: string
+          minLength: 1
+          description: The base model.
+        adapter:
+          type: object
+          properties:
+            kind:
+              type: string
+              enum:
+                - lora
+            rank:
+              type: integer
+              minimum: 1
+            alpha:
+              type: integer
+              minimum: 1
+          required:
+            - kind
+            - rank
+            - alpha
+        status:
+          $ref: "#/components/schemas/TrainerStatus"
+        step:
+          type: integer
+          minimum: 0
+          description: Optimizer steps taken.
+        next_seq:
+          type: integer
+          minimum: 1
+          description: The `seq` the next op must carry.
+        pending_ops:
+          type: integer
+          minimum: 0
+          description: Ops submitted and not finished yet.
+        usage:
+          $ref: "#/components/schemas/TrainerUsage"
+        max_cost_usd:
+          type: number
+          exclusiveMinimum: 0
+        reserved_cost_usd:
+          type: number
+          minimum: 0
+          description: The worst-case cost of the pending ops. An op is refused (`budget_exceeded`) when spent + reserved + its
+            worst case would pass `max_cost_usd`.
+        price_per_million_tokens:
+          type: number
+          minimum: 0
+        idle_timeout_s:
+          type: integer
+          minimum: 1
+        max_seq_len:
+          type: integer
+          minimum: 1
+          description: The longest datum (and sample prompt + max_tokens) it takes.
+        tokenizer:
+          anyOf:
+            - type: object
+              properties:
+                repo:
+                  anyOf:
+                    - type: string
+                    - type: "null"
+                revision:
+                  anyOf:
+                    - type: string
+                    - type: "null"
+              required:
+                - repo
+                - revision
+            - type: "null"
+          description: The base's tokenizer (Hugging Face repo and revision) for raw-token clients; null until a worker has loaded
+            the trainer once.
+        template_revision:
+          anyOf:
+            - type: string
+            - type: "null"
+        stop_token_ids:
+          anyOf:
+            - type: array
+              items:
+                type: integer
+            - type: "null"
+          description: Where `sample` stops by default (end of turn, end of text).
+        queue_message:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: "While queued: why it waits (GPU capacity, the workspace's limit)."
+        from_artifact:
+          anyOf:
+            - type: string
+            - type: "null"
+        from_checkpoint:
+          anyOf:
+            - type: string
+            - type: "null"
+        last_checkpoint:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: "The latest saved state (a save_state, an autosave, a park or the close): what `from_checkpoint` resumes
+            after a failure."
+        error:
+          anyOf:
+            - type: string
+            - type: "null"
+        created_at:
+          type: string
+          format: date-time
+        closed_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+      required:
+        - id
+        - name
+        - model
+        - adapter
+        - status
+        - step
+        - next_seq
+        - pending_ops
+        - usage
+        - max_cost_usd
+        - reserved_cost_usd
+        - price_per_million_tokens
+        - idle_timeout_s
+        - max_seq_len
+        - tokenizer
+        - template_revision
+        - stop_token_ids
+        - queue_message
+        - from_artifact
+        - from_checkpoint
+        - last_checkpoint
+        - error
+        - created_at
+        - closed_at
+    TrainerStatus:
+      type: string
+      enum:
+        - queued
+        - loading
+        - ready
+        - parked
+        - closed
+        - failed
+      description: "queued (waiting for a GPU), loading (a worker is loading the base and adapter), ready (running ops),
+        parked (idle: its state is saved and no GPU is held; the next op resumes it), closed, failed (see `error`)."
+    TrainerUsage:
+      type: object
+      properties:
+        tokens:
+          type: integer
+          minimum: 0
+        cost_usd:
+          type: number
+          minimum: 0
+      required:
+        - tokens
+        - cost_usd
     CompleteTrainerJobRequest:
       type: object
       properties:
@@ -4938,13 +5195,14 @@ components:
       type: string
       enum:
         - training
+        - trainer
         - eval
         - scoring
         - labeling
         - teacher
-      description: "What the tokens paid for: `training` (a run's attempts), `eval` (evals, including a run's checkpoint
-        evals), `scoring` (dataset.score), `labeling` (a router run's labeling eval) or `teacher` (an off-policy distill
-        run's teacher answers)."
+      description: "What the tokens paid for: `training` (a run's attempts), `trainer` (a trainer's ops), `eval` (evals,
+        including a run's checkpoint evals), `scoring` (dataset.score), `labeling` (a router run's labeling eval) or
+        `teacher` (an off-policy distill run's teacher answers)."
     UsageSummary:
       type: object
       properties:
@@ -5795,6 +6053,1001 @@ components:
       required:
         - worker_id
         - attempt
+    CreateTrainerRequest:
+      type: object
+      properties:
+        model:
+          type: string
+          minLength: 1
+          maxLength: 160
+          description: A trainable causal-LM catalog id (`qwen/qwen3-8b`).
+        from_artifact:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: "Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage
+            transition."
+        from_checkpoint:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: "Resume a trainer's `save_state` checkpoint: its weights, optimizer, gradients and step."
+        adapter:
+          $ref: "#/components/schemas/TrainerAdapter"
+        max_cost_usd:
+          type: number
+          exclusiveMinimum: 0
+          description: Hard cap on what the trainer may spend. An op that could pass it is refused (`budget_exceeded`) before it
+            runs.
+        idle_timeout_s:
+          type: integer
+          minimum: 30
+          maximum: 900
+          default: 300
+          description: "Seconds without an op after which the trainer parks: it saves its state and gives the GPU back (nothing is
+            billed while parked). The next op resumes it."
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        autosave_every:
+          type: integer
+          minimum: 1
+          description: Save the state every N optimizer steps (in the background), so a lost worker costs at most N steps.
+      required:
+        - max_cost_usd
+      additionalProperties: false
+    TrainerAdapter:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum:
+            - lora
+          default: lora
+        rank:
+          type: integer
+          minimum: 1
+          maximum: 256
+          default: 32
+        alpha:
+          type: integer
+          minimum: 1
+          maximum: 512
+          default: 32
+      additionalProperties: false
+      description: The LoRA a trainer trains (on every linear layer of the language model, like recipes). A trainer from an
+        artifact or checkpoint keeps that adapter's settings.
+    CloseTrainerRequest:
+      type: object
+      properties:
+        abort:
+          type: boolean
+          default: false
+          description: Fail the ops not finished yet (`trainer_closed`) instead of running them first.
+      additionalProperties: false
+    TrainerOp:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+          description: "`op_` and 24 hex."
+        trainer_id:
+          type: string
+          minLength: 1
+        seq:
+          type: integer
+          minimum: 1
+        type:
+          $ref: "#/components/schemas/TrainerOpType"
+        status:
+          $ref: "#/components/schemas/TrainerOpStatus"
+        result:
+          $ref: "#/components/schemas/TrainerOpResult"
+        result_url:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: "A result over 256 KiB (forward log-probs, samples): a presigned GET of its JSON, valid 15 minutes. Results
+            are kept 24 hours."
+        error:
+          anyOf:
+            - $ref: "#/components/schemas/TrainerOpError"
+            - type: "null"
+          description: "Why it failed: `invalid_datum`, `trainer_lost` (the worker died; ops after its last saved state are gone),
+            `trainer_closed`, `op_failed`, `result_expired`."
+        usage:
+          $ref: "#/components/schemas/TrainerUsage"
+        created_at:
+          type: string
+          format: date-time
+        started_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        finished_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+      required:
+        - id
+        - trainer_id
+        - seq
+        - type
+        - status
+        - result_url
+        - error
+        - usage
+        - created_at
+        - started_at
+        - finished_at
+    TrainerOpType:
+      type: string
+      enum:
+        - forward_backward
+        - forward
+        - optim_step
+        - sample
+        - save_state
+        - export
+        - render
+    TrainerOpStatus:
+      type: string
+      enum:
+        - queued
+        - running
+        - done
+        - failed
+    TrainerOpResult:
+      oneOf:
+        - $ref: "#/components/schemas/ForwardBackwardResult"
+        - $ref: "#/components/schemas/ForwardResult"
+        - $ref: "#/components/schemas/OptimStepResult"
+        - $ref: "#/components/schemas/SampleResult"
+        - $ref: "#/components/schemas/SaveStateResult"
+        - $ref: "#/components/schemas/ExportResult"
+        - $ref: "#/components/schemas/RenderResult"
+      discriminator:
+        propertyName: type
+        mapping:
+          forward_backward: "#/components/schemas/ForwardBackwardResult"
+          forward: "#/components/schemas/ForwardResult"
+          optim_step: "#/components/schemas/OptimStepResult"
+          sample: "#/components/schemas/SampleResult"
+          save_state: "#/components/schemas/SaveStateResult"
+          export: "#/components/schemas/ExportResult"
+          render: "#/components/schemas/RenderResult"
+      description: An op's result once it is done (by `type`); absent while it is pending, and when it is large (then `result_url`).
+    ForwardBackwardResult:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - forward_backward
+        loss:
+          type: number
+          description: "`scale * loss_sum`."
+        loss_sum:
+          type: number
+          description: "`sum(w * term)` before scale."
+        weight_sum:
+          type: number
+          description: "`sum(w)`: the weights (or coefficients) the loss read."
+        metrics:
+          $ref: "#/components/schemas/TrainerLossMetrics"
+      required:
+        - type
+        - loss
+        - loss_sum
+        - weight_sum
+        - metrics
+    TrainerLossMetrics:
+      type: object
+      properties:
+        tokens:
+          type: integer
+          minimum: 0
+        trained_tokens:
+          type: integer
+          minimum: 0
+          description: Tokens the loss reads (nonzero weight or coefficient).
+        token_accuracy:
+          type: number
+          minimum: 0
+          maximum: 1
+      required:
+        - tokens
+        - trained_tokens
+        - token_accuracy
+    ForwardResult:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - forward
+        logprobs:
+          type: array
+          items:
+            $ref: "#/components/schemas/Tensor"
+        loss:
+          anyOf:
+            - type: number
+            - type: "null"
+        loss_sum:
+          anyOf:
+            - type: number
+            - type: "null"
+        weight_sum:
+          anyOf:
+            - type: number
+            - type: "null"
+        metrics:
+          anyOf:
+            - $ref: "#/components/schemas/TrainerLossMetrics"
+            - type: "null"
+      required:
+        - type
+        - logprobs
+        - loss
+        - loss_sum
+        - weight_sum
+        - metrics
+      description: "`logprobs`: per datum, float32 length T, the log-prob of `tokens[i]` given `tokens[:i]` (`[0]` is 0). The
+        loss fields and metrics are cross_entropy over the weights when every datum has them, else null."
+    Tensor:
+      type: object
+      properties:
+        dtype:
+          type: string
+          enum:
+            - int32
+            - float32
+        b64:
+          type: string
+          pattern: ^[A-Za-z0-9+/]*={0,2}$
+      required:
+        - dtype
+        - b64
+      additionalProperties: false
+      description: "A 1-D array: `dtype` (int32 or float32, little-endian) and its bytes in standard base64. The SDKs take and
+        return numpy/torch arrays (Python) or typed arrays."
+    OptimStepResult:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - optim_step
+        step:
+          type: integer
+          minimum: 0
+        grad_norm:
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+        skipped:
+          type: boolean
+          description: "No gradients were pending: nothing changed."
+      required:
+        - type
+        - step
+        - grad_norm
+        - skipped
+    SampleResult:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - sample
+        results:
+          type: array
+          items:
+            type: object
+            properties:
+              prompt_tokens:
+                $ref: "#/components/schemas/Tensor"
+              samples:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TrainerSample"
+            required:
+              - prompt_tokens
+              - samples
+      required:
+        - type
+        - results
+      description: "Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header) and its samples.
+        Train on `prompt_tokens + tokens`, never on re-rendered messages."
+    TrainerSample:
+      type: object
+      properties:
+        tokens:
+          $ref: "#/components/schemas/Tensor"
+        logprobs:
+          $ref: "#/components/schemas/Tensor"
+        text:
+          type: string
+        finish_reason:
+          type: string
+          enum:
+            - stop
+            - length
+      required:
+        - tokens
+        - logprobs
+        - text
+        - finish_reason
+      description: "`tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): the
+        model's log-prob of each from the raw logits (temperature 1, before top-p), close to what `forward` scores but
+        not bit-equal."
+    SaveStateResult:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - save_state
+        checkpoint:
+          type: object
+          properties:
+            id:
+              type: string
+              minLength: 1
+            step:
+              type: integer
+              minimum: 0
+          required:
+            - id
+            - step
+      required:
+        - type
+        - checkpoint
+    ExportResult:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - export
+        artifact:
+          $ref: "#/components/schemas/Artifact"
+      required:
+        - type
+        - artifact
+    RenderResult:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - render
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/RenderedDatum"
+      required:
+        - type
+        - data
+    RenderedDatum:
+      type: object
+      properties:
+        tokens:
+          $ref: "#/components/schemas/Tensor"
+        weights:
+          $ref: "#/components/schemas/Tensor"
+        truncated:
+          type: boolean
+      required:
+        - tokens
+        - weights
+        - truncated
+    TrainerOpError:
+      type: object
+      properties:
+        code:
+          type: string
+          minLength: 1
+        message:
+          type: string
+          minLength: 1
+      required:
+        - code
+        - message
+      additionalProperties: {}
+      description: "`trainer_lost` also carries `checkpoint_id`, `step` and `last_applied_seq`: what to resume from and how
+        many ops that loses."
+    ForwardBackwardRequest:
+      type: object
+      properties:
+        seq:
+          type: integer
+          minimum: 1
+          description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
+            same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Datum"
+          maxItems: 4096
+        loss:
+          $ref: "#/components/schemas/TrainerLoss"
+      required:
+        - seq
+        - data
+        - loss
+      additionalProperties: false
+    Datum:
+      anyOf:
+        - type: object
+          properties:
+            tokens:
+              $ref: "#/components/schemas/Tensor"
+            weights:
+              $ref: "#/components/schemas/Tensor"
+            coefficients:
+              $ref: "#/components/schemas/Tensor"
+          required:
+            - tokens
+          additionalProperties: false
+          description: "Token ids (`tokens`, int32, length T) and per-token float32 fields of the same length, index i meaning
+            token i: `weights` (how much predicting `tokens[i]` from `tokens[:i]` counts in cross_entropy) and
+            `coefficients` (the linear loss's d(loss)/d(logprob), what a client-side custom loss sends). Index 0 of each
+            must be 0: nothing predicts the first token."
+        - type: object
+          properties:
+            messages:
+              type: array
+              items:
+                $ref: "#/components/schemas/ChatMessage"
+              minItems: 1
+            tools:
+              type: array
+              items:
+                type: object
+                additionalProperties: {}
+            train_on:
+              type: string
+              enum:
+                - last
+                - all_assistant
+              default: last
+              description: Which assistant turns get weight 1 (the rest of the chat is context), as in recipes.
+            thinking:
+              type: string
+              enum:
+                - auto
+                - on
+                - off
+              default: auto
+          required:
+            - messages
+          additionalProperties: false
+          description: A chat the trainer renders with the base's pinned template into tokens, weight 1 on the trained assistant
+            tokens and 0 elsewhere (`render` shows the result).
+      description: "One training sequence: token ids with per-token fields, or a chat the trainer renders."
+    TrainerLoss:
+      oneOf:
+        - $ref: "#/components/schemas/CrossEntropyLoss"
+        - $ref: "#/components/schemas/LinearLoss"
+      discriminator:
+        propertyName: type
+        mapping:
+          cross_entropy: "#/components/schemas/CrossEntropyLoss"
+          linear: "#/components/schemas/LinearLoss"
+      description: "A weighted sum over tokens, additive over datums: `scale * sum(w * term)`."
+    CrossEntropyLoss:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - cross_entropy
+        scale:
+          type: number
+          exclusiveMinimum: 0
+          description: "Multiplies `sum(weights * -logprobs)`. Default `1 / sum(weights)` of this call (the mean over trained
+            tokens, SFTRecipe's per_token). Splitting one batch across calls: pass `1 / sum(weights)` of the whole
+            batch."
+      required:
+        - type
+      additionalProperties: false
+    LinearLoss:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - linear
+        scale:
+          type: number
+          exclusiveMinimum: 0
+          description: Multiplies `sum(coefficients * logprobs)` (default 1).
+      required:
+        - type
+      additionalProperties: false
+      description: "`scale * sum(coefficients * logprobs)` over token datums' `coefficients`: exact for any loss of the
+        tokens' log-probs (not of entropy or other vocabulary-wide outputs)."
+    ForwardRequest:
+      type: object
+      properties:
+        seq:
+          type: integer
+          minimum: 1
+          description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
+            same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Datum"
+          maxItems: 4096
+        weights:
+          type: string
+          enum:
+            - current
+            - base
+            - initial
+          default: current
+          description: "current: the trained adapter; base: the base model (the LoRA disabled in place); initial: the adapter the
+            trainer started from (a from_artifact's; a fresh LoRA's is the base). Reference log-probs without a second
+            model."
+      required:
+        - seq
+        - data
+      additionalProperties: false
+    OptimStepRequest:
+      type: object
+      properties:
+        seq:
+          type: integer
+          minimum: 1
+          description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
+            same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
+        lr:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 1
+        beta1:
+          type: number
+          minimum: 0
+          exclusiveMaximum: 1
+          default: 0.9
+        beta2:
+          type: number
+          minimum: 0
+          exclusiveMaximum: 1
+          default: 0.95
+        eps:
+          type: number
+          exclusiveMinimum: 0
+          default: 1e-8
+        weight_decay:
+          type: number
+          minimum: 0
+          default: 0
+        grad_clip_norm:
+          type: number
+          minimum: 0
+          default: 1
+          description: "Clip the gradient's global norm to this (0: no clipping)."
+      required:
+        - seq
+        - lr
+      additionalProperties: false
+      description: One AdamW step from the gradients accumulated since the last; every field applies to this step (the
+        defaults are the recipes'). With no gradients pending it is skipped.
+    SampleRequest:
+      type: object
+      properties:
+        seq:
+          type: integer
+          minimum: 1
+          description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
+            same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
+        prompts:
+          type: array
+          items:
+            $ref: "#/components/schemas/SamplePrompt"
+          minItems: 1
+          maxItems: 1024
+        num_samples:
+          type: integer
+          minimum: 1
+          maximum: 64
+          default: 1
+        max_tokens:
+          type: integer
+          minimum: 1
+          maximum: 8192
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+          default: 1
+        top_p:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 1
+          default: 1
+        stop:
+          type: array
+          items:
+            anyOf:
+              - type: string
+                minLength: 1
+                maxLength: 64
+              - type: integer
+                minimum: 0
+          maxItems: 16
+          description: "Stop strings and token ids; they replace the base's stop tokens (the trainer's `stop_token_ids`). `[]`:
+            run to `max_tokens`. A stop token is kept in `tokens`."
+        seed:
+          type: integer
+          minimum: 0
+      required:
+        - seq
+        - prompts
+        - max_tokens
+      additionalProperties: false
+    SamplePrompt:
+      anyOf:
+        - type: object
+          properties:
+            tokens:
+              $ref: "#/components/schemas/Tensor"
+          required:
+            - tokens
+          additionalProperties: false
+        - type: object
+          properties:
+            messages:
+              type: array
+              items:
+                $ref: "#/components/schemas/ChatMessage"
+              minItems: 1
+            tools:
+              type: array
+              items:
+                type: object
+                additionalProperties: {}
+            thinking:
+              type: string
+              enum:
+                - auto
+                - on
+                - off
+              default: auto
+          required:
+            - messages
+          additionalProperties: false
+      description: Prompt tokens, or a chat rendered with the generation header (the result's `prompt_tokens` are what to train on).
+    SaveStateRequest:
+      type: object
+      properties:
+        seq:
+          type: integer
+          minimum: 1
+          description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
+            same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+      required:
+        - seq
+      additionalProperties: false
+    TrainerExportRequest:
+      type: object
+      properties:
+        seq:
+          type: integer
+          minimum: 1
+          description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
+            same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: "The artifact's name (default: the trainer's)."
+      required:
+        - seq
+      additionalProperties: false
+    TrainerRenderRequest:
+      type: object
+      properties:
+        seq:
+          type: integer
+          minimum: 1
+          description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
+            same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
+        data:
+          type: array
+          items:
+            type: object
+            properties:
+              messages:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ChatMessage"
+                minItems: 1
+              tools:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: {}
+              train_on:
+                type: string
+                enum:
+                  - last
+                  - all_assistant
+                default: last
+                description: Which assistant turns get weight 1 (the rest of the chat is context), as in recipes.
+              thinking:
+                type: string
+                enum:
+                  - auto
+                  - on
+                  - off
+                default: auto
+            required:
+              - messages
+            additionalProperties: false
+            description: A chat the trainer renders with the base's pinned template into tokens, weight 1 on the trained assistant
+              tokens and 0 elsewhere (`render` shows the result).
+          minItems: 1
+          maxItems: 256
+      required:
+        - seq
+        - data
+      additionalProperties: false
+    TrainerReadyRequest:
+      type: object
+      properties:
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        attempt:
+          type: integer
+          minimum: 1
+        tokenizer_repo:
+          anyOf:
+            - type: string
+            - type: "null"
+        tokenizer_revision:
+          anyOf:
+            - type: string
+            - type: "null"
+        template_revision:
+          type: string
+          minLength: 1
+        stop_token_ids:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+          maxItems: 64
+        max_seq_len:
+          type: integer
+          minimum: 1
+          description: "The longest sequence the loaded model takes (at most the trainer's): later ops are checked against it."
+      required:
+        - worker_id
+        - attempt
+        - tokenizer_repo
+        - tokenizer_revision
+        - template_revision
+        - stop_token_ids
+    TrainerNextOpResponse:
+      type: object
+      properties:
+        op:
+          anyOf:
+            - $ref: "#/components/schemas/TrainerWorkerOp"
+            - type: "null"
+        close:
+          type: boolean
+          description: "Every op submitted before close has run: save the final state and complete the attempt."
+      required:
+        - op
+        - close
+    TrainerWorkerOp:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+        seq:
+          type: integer
+          minimum: 1
+        type:
+          $ref: "#/components/schemas/TrainerOpType"
+        request:
+          anyOf:
+            - type: object
+              additionalProperties: {}
+            - type: "null"
+        request_url:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: "A large request: a presigned GET of its JSON body."
+      required:
+        - id
+        - seq
+        - type
+        - request
+        - request_url
+    TrainerNextOpRequest:
+      type: object
+      properties:
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        attempt:
+          type: integer
+          minimum: 1
+        after_seq:
+          type: integer
+          minimum: 0
+          description: "The last op this worker has taken: the answer is op after_seq + 1 (taken now, prefetched while the
+            previous op runs)."
+        wait_s:
+          type: number
+          minimum: 0
+          maximum: 30
+          default: 20
+      required:
+        - worker_id
+        - attempt
+        - after_seq
+    TrainerOpResultResponse:
+      type: object
+      properties:
+        accepted:
+          type: boolean
+      required:
+        - accepted
+    TrainerOpResultRequest:
+      type: object
+      properties:
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        attempt:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+          enum:
+            - done
+            - failed
+            - requeue
+          description: "requeue: the worker is draining and stopped the op before it changed anything; it runs again on the next
+            attempt."
+        result:
+          type: object
+          additionalProperties: {}
+        error:
+          $ref: "#/components/schemas/TrainerOpError"
+        tokens:
+          type: integer
+          minimum: 0
+          default: 0
+        step:
+          type: integer
+          minimum: 0
+        checkpoint_id:
+          type: string
+          minLength: 1
+          description: "save_state: the checkpoint registered for it."
+        upload_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+          description: "export: the uploaded artifact bundle."
+        manifest:
+          type: object
+          additionalProperties: {}
+        fatal:
+          type: boolean
+          default: false
+          description: "It failed after it may have changed the trainer's state: the trainer fails."
+      required:
+        - worker_id
+        - attempt
+        - status
+        - step
+    TrainerCheckpointResponse:
+      type: object
+      properties:
+        checkpoint_id:
+          type: string
+          minLength: 1
+        step:
+          type: integer
+          minimum: 0
+      required:
+        - checkpoint_id
+        - step
+    TrainerCheckpointRequest:
+      type: object
+      properties:
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        attempt:
+          type: integer
+          minimum: 1
+        seq:
+          type: integer
+          minimum: 0
+          description: The last op the saved state applied (one checkpoint per seq).
+        step:
+          type: integer
+          minimum: 0
+        upload_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        reason:
+          type: string
+          enum:
+            - save_state
+            - autosave
+            - park
+            - close
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+      required:
+        - worker_id
+        - attempt
+        - seq
+        - step
+        - upload_id
+        - reason
+    TrainerParkResponse:
+      type: object
+      properties:
+        parked:
+          type: boolean
+          description: "true: the trainer is released (parked, or queued for another worker when draining with ops pending);
+            false: ops arrived while the state was saved, keep the GPU and run them."
+      required:
+        - parked
+    TrainerParkRequest:
+      type: object
+      properties:
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        attempt:
+          type: integer
+          minimum: 1
+        checkpoint_id:
+          type: string
+          minLength: 1
+        draining:
+          type: boolean
+          default: false
+          description: "The worker is going away (SIGTERM, a spot notice): release the trainer even with ops queued, which then
+            wait for the next worker."
+      required:
+        - worker_id
+        - attempt
+        - checkpoint_id
   parameters:
     IdempotencyKey:
       schema:
@@ -9465,6 +10718,7 @@ paths:
             type: string
             enum:
               - training
+              - trainer
               - eval
               - scoring
               - labeling
@@ -11294,6 +12548,1476 @@ paths:
                 $ref: "#/components/schemas/Problem"
         "501":
           description: Capability not configured on this server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers:
+    post:
+      operationId: createTrainer
+      summary: "Start a trainer: a LoRA on one GPU that you drive op by op"
+      tags: &a8
+        - Trainers
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTrainerRequest"
+      responses:
+        "202":
+          description: The trainer, queued for a GPU.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Trainer"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    get:
+      operationId: listTrainers
+      summary: List trainers (newest first)
+      tags: *a8
+      parameters:
+        - schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+            description: Page size (default 50). Values above 200 are clamped to 200.
+          required: false
+          description: Page size (default 50). Values above 200 are clamped to 200.
+          name: limit
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 512
+          required: false
+          name: cursor
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+            description: Only items whose name contains this text (any case), or whose id is exactly this.
+          required: false
+          description: Only items whose name contains this text (any case), or whose id is exactly this.
+          name: q
+          in: query
+      responses:
+        "200":
+          description: Trainers.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Trainer"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+                    description: Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+                required:
+                  - data
+                  - next_cursor
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}:
+    get:
+      operationId: getTrainer
+      summary: Get a trainer
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      responses:
+        "200":
+          description: The trainer.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Trainer"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/close:
+    post:
+      operationId: closeTrainer
+      summary: "Close a trainer: run the ops already submitted (or fail them with abort), save the final state, release the GPU"
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CloseTrainerRequest"
+      responses:
+        "200":
+          description: The trainer (closing or closed).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Trainer"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/forward_backward:
+    post:
+      operationId: trainerForwardBackward
+      summary: Add the gradient of a loss over a batch (gradients accumulate until optim_step)
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ForwardBackwardRequest"
+      responses:
+        "200":
+          description: "A resend: the op this seq created."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "202":
+          description: "Queued: the op (its future)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/forward:
+    post:
+      operationId: trainerForward
+      summary: Per-token log-probs of a batch (current, base or initial weights); no gradient
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ForwardRequest"
+      responses:
+        "200":
+          description: "A resend: the op this seq created."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "202":
+          description: "Queued: the op (its future)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/optim_step:
+    post:
+      operationId: trainerOptimStep
+      summary: One AdamW step from the accumulated gradients
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OptimStepRequest"
+      responses:
+        "200":
+          description: "A resend: the op this seq created."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "202":
+          description: "Queued: the op (its future)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/sample:
+    post:
+      operationId: trainerSample
+      summary: Sample from the current weights, in op order
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SampleRequest"
+      responses:
+        "200":
+          description: "A resend: the op this seq created."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "202":
+          description: "Queued: the op (its future)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/save_state:
+    post:
+      operationId: trainerSaveState
+      summary: Save the weights, optimizer, pending gradients and step as a checkpoint
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveStateRequest"
+      responses:
+        "200":
+          description: "A resend: the op this seq created."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "202":
+          description: "Queued: the op (its future)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/export:
+    post:
+      operationId: trainerExport
+      summary: Release the current adapter as a peft_lora artifact
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainerExportRequest"
+      responses:
+        "200":
+          description: "A resend: the op this seq created."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "202":
+          description: "Queued: the op (its future)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/render:
+    post:
+      operationId: trainerRender
+      summary: "Render chats with the base's chat template: the exact tokens and weights a messages datum trains"
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainerRenderRequest"
+      responses:
+        "200":
+          description: "A resend: the op this seq created."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "202":
+          description: "Queued: the op (its future)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/ops:
+    get:
+      operationId: listTrainerOps
+      summary: List a trainer's ops (newest first), or with after_seq the finished ones after it, in order, waiting for the
+        first
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+            description: Page size (default 50). Values above 200 are clamped to 200.
+          required: false
+          description: Page size (default 50). Values above 200 are clamped to 200.
+          name: limit
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 512
+          required: false
+          name: cursor
+          in: query
+        - schema:
+            type:
+              - integer
+              - "null"
+            minimum: 0
+            description: Only finished ops after this seq, ascending; with `wait`, answers once the first is done (one long-poll
+              resolves every future).
+          required: false
+          description: Only finished ops after this seq, ascending; with `wait`, answers once the first is done (one long-poll
+            resolves every future).
+          name: after_seq
+          in: query
+        - schema:
+            type:
+              - number
+              - "null"
+            minimum: 0
+            maximum: 30
+            default: 0
+            description: Seconds to wait for the op to finish (long-poll, at most 30); it answers as soon as it is done or failed.
+          required: false
+          description: Seconds to wait for the op to finish (long-poll, at most 30); it answers as soon as it is done or failed.
+          name: wait
+          in: query
+      responses:
+        "200":
+          description: Ops.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TrainerOp"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+                    description: Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+                required:
+                  - data
+                  - next_cursor
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/ops/{op_id}:
+    get:
+      operationId: getTrainerOp
+      summary: Get an op; with wait, long-poll until it finishes
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: op_id
+          in: path
+        - schema:
+            type:
+              - number
+              - "null"
+            minimum: 0
+            maximum: 30
+            default: 0
+            description: Seconds to wait for the op to finish (long-poll, at most 30); it answers as soon as it is done or failed.
+          required: false
+          description: Seconds to wait for the op to finish (long-poll, at most 30); it answers as soon as it is done or failed.
+          name: wait
+          in: query
+      responses:
+        "200":
+          description: The op.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOp"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainer-jobs/{id}/ready:
+    post:
+      operationId: readyTrainerJob
+      summary: "The trainer is loaded: report its tokenizer and stop tokens"
+      tags:
+        - TrainerJobs
+      x-internal: true
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainerReadyRequest"
+      responses:
+        "204":
+          description: Ready.
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainer-jobs/{id}/ops/next:
+    post:
+      operationId: nextTrainerOp
+      summary: Take the trainer's next op (long-poll)
+      tags:
+        - TrainerJobs
+      x-internal: true
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainerNextOpRequest"
+      responses:
+        "200":
+          description: The op, or none yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerNextOpResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainer-jobs/{id}/ops/{seq}/result:
+    post:
+      operationId: postTrainerOpResult
+      summary: Post an op's result (stored once per seq), or requeue it
+      tags:
+        - TrainerJobs
+      x-internal: true
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: integer
+            minimum: 1
+          required: true
+          name: seq
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainerOpResultRequest"
+      responses:
+        "200":
+          description: "Stored (false: it already was)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOpResultResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainer-jobs/{id}/states:
+    post:
+      operationId: saveTrainerState
+      summary: Register an uploaded saved state (one per seq)
+      tags:
+        - TrainerJobs
+      x-internal: true
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainerCheckpointRequest"
+      responses:
+        "200":
+          description: The checkpoint.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerCheckpointResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainer-jobs/{id}/park:
+    post:
+      operationId: parkTrainerJob
+      summary: Park the idle trainer from its saved state, unless ops arrived meanwhile
+      tags:
+        - TrainerJobs
+      x-internal: true
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainerParkRequest"
+      responses:
+        "200":
+          description: Parked, or keep serving.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerParkResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
           content:
             application/problem+json:
               schema:

@@ -19,6 +19,7 @@ import { createSftRun, FakeWorker, sftRecords } from "./fixtures/worker.js";
 const config = { model: "test/tiny" } as unknown as ResolvedRunConfig;
 const caps = (n: number): QueueLimits["maxRunning"] => ({
   train: n,
+  trainer: n,
   import: n,
   eval: n,
 });

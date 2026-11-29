@@ -168,6 +168,7 @@ export const buildDependencies = async (
           train: env.GRAD_MAX_RUNNING_PER_WORKSPACE_TRAIN,
           import: env.GRAD_MAX_RUNNING_PER_WORKSPACE_IMPORT,
           eval: env.GRAD_MAX_RUNNING_PER_WORKSPACE_EVAL,
+          trainer: env.GRAD_MAX_RUNNING_PER_WORKSPACE_TRAINER,
         },
         maxQueued: env.GRAD_MAX_QUEUED_PER_WORKSPACE,
       },

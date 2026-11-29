@@ -279,13 +279,18 @@ const assertQueueRoom = async (
 };
 
 /** No cap: a claim without maxRunning (store tests, tools). */
-const UNCAPPED: QueueCaps = { train: 1e9, import: 1e9, eval: 1e9 };
+const UNCAPPED: QueueCaps = {
+  train: 1e9,
+  import: 1e9,
+  eval: 1e9,
+  trainer: 1e9,
+};
 
 /** A worker may run train job `j` (alias): its recipe and GPU memory fit. */
 const fitsWorker = (j: string, recipes: string, gpuMemory: string): string =>
   `(${recipes}::text[] IS NULL OR ${j}.kind <> 'train'
      OR EXISTS (SELECT 1 FROM grad_runs r WHERE r.id = ${j}.id AND r.recipe_kind = ANY(${recipes}::text[])))
-   AND (${gpuMemory}::float8 IS NULL OR ${j}.kind <> 'train' OR ${j}.min_gpu_memory_gb IS NULL
+   AND (${gpuMemory}::float8 IS NULL OR ${j}.kind NOT IN ('train', 'trainer') OR ${j}.min_gpu_memory_gb IS NULL
      OR ${j}.min_gpu_memory_gb <= ${gpuMemory}::float8)`;
 
 /** A worker counts as online this long after its last claim poll (or while it holds a lease). */
@@ -352,7 +357,8 @@ const pickJob = `WITH RECURSIVE running AS (
     SELECT h.id FROM heads h
     LEFT JOIN running r ON r.workspace_id = h.workspace_id AND r.kind = h.kind
     WHERE coalesce(r.n, 0) < coalesce(($4::jsonb ->> h.kind)::int, 1000000000)
-    ORDER BY ($3::float8 IS NOT NULL
+    ORDER BY h.kind = 'trainer' DESC,
+             ($3::float8 IS NOT NULL
               AND coalesce(h.min_gpu_memory_gb > (SELECT gb FROM smallest), false)) DESC,
              coalesce(r.n, 0), h.created_at, h.id COLLATE "C"
     LIMIT 1

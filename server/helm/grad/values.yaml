@@ -230,7 +230,7 @@ models:
   #  persistentVolumeClaim: {claimName: grad-models}  # ReadWriteMany across nodes
 
 # Workers pull jobs from the API and claim only their `kinds`. GPU `train`
-# workers never receive workspace secrets; imports and source syncs (which carry
+# (and `trainer`) workers never receive workspace secrets; imports and source syncs (which carry
 # provider keys and HF tokens) run on the CPU `import` workers, which also run
 # `eval` jobs in a grad-server container beside the trainer.
 workerDefaults:
@@ -264,7 +264,8 @@ workers:
   auth: kubernetes
   train:
     enabled: true
-    kinds: [train]
+    # trainer: interactive trainers (docs/TRAINER_API.md) on the same GPUs.
+    kinds: [train, trainer]
     # Run under trainingPriorityClass, so your own workloads preempt training.
     lowPriority: true
     replicaCount: 1

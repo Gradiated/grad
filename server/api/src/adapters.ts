@@ -205,11 +205,16 @@ export const claimableKinds = <K extends string>(
   principal: AuthPrincipal,
   requested: readonly K[],
 ): K[] =>
-  requested.filter(
-    (kind) =>
-      principal.workerKinds === undefined ||
-      (principal.workerKinds as readonly string[]).includes(kind),
-  );
+  requested.filter((kind) => {
+    const kinds = principal.workerKinds as readonly string[] | undefined;
+    // Trainers run on the GPU pools that run train jobs, with the same trust
+    // (no workspace secrets): a key for train jobs may claim them too.
+    return (
+      kinds === undefined ||
+      kinds.includes(kind) ||
+      (kind === "trainer" && kinds.includes("train"))
+    );
+  });
 
 export const createLocalApiKeyAuth = (options: {
   adminKeyHash?: string | undefined;

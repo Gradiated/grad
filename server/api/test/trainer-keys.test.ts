@@ -64,7 +64,7 @@ describe("kind-scoped trainer keys (TRAINER_KEYS_JSON)", () => {
       lookup: { findActiveByHash: async () => null },
     });
     expect((await platform.authenticate("grad_platform"))?.workerKinds).toEqual(
-      ["train", "import", "eval"],
+      ["train", "import", "eval", "trainer"],
     );
     const gpu = await platform.authenticate(GPU);
     expect(gpu).toMatchObject({

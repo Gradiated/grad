@@ -2,7 +2,13 @@ import { JOB_KINDS } from "../contracts.js";
 import type { QueueCaps, Store, TelemetrySnapshot } from "../store/types.js";
 import { metrics, type MetricJobKind } from "./metrics.js";
 
-const KINDS: readonly MetricJobKind[] = ["train", "import", "sync", "eval"];
+const KINDS: readonly MetricJobKind[] = [
+  "train",
+  "import",
+  "sync",
+  "eval",
+  "trainer",
+];
 const STATES = [
   "queued",
   "blocked",
@@ -13,9 +19,11 @@ const STATES = [
 
 /** Worker `kinds` (claim vocabulary) -> metric kinds: imports include syncs. */
 const METRIC_KINDS: Record<string, readonly MetricJobKind[]> = {
-  train: ["train"],
+  // The GPU pools serve trainers too: a queued trainer scales them up.
+  train: ["train", "trainer"],
   import: ["import", "sync"],
   eval: ["eval"],
+  trainer: ["trainer"],
 };
 
 interface QueueDepth {

@@ -235,7 +235,7 @@ export interface DatasetRepository {
 // --- Jobs (the one queue) -----------------------------------------------------
 
 export type { JobKind };
-export type JobStatus = RunStatus | EvalStatus | ImportStatus;
+export type JobStatus = RunStatus | EvalStatus | ImportStatus | "parked";
 
 /** The queue columns every job has. */
 export interface JobFields<S extends string = JobStatus> {
@@ -703,6 +703,23 @@ export interface ArtifactRepository {
     metadata: Record<string, unknown>;
     expiresAt: string | null;
   }): Promise<{ checkpoint: CheckpointRecord; created: boolean }>;
+  /**
+   * A trainer's saved state (peft_lora files plus trainer_state/), one per
+   * (trainer, last op seq it applied): a repeat returns the first.
+   */
+  insertTrainerCheckpoint(input: {
+    workspaceId: string;
+    trainerId: string;
+    seq: number;
+    attempt: number;
+    step: number;
+    baseModel: string;
+    storageKey: string;
+    sha256: string;
+    sizeBytes: number;
+    metadata: Record<string, unknown>;
+    expiresAt: string;
+  }): Promise<{ checkpoint: CheckpointRecord; created: boolean }>;
   getCheckpoint(
     workspaceId: string,
     id: string,
@@ -1002,7 +1019,7 @@ export interface EvalRepository {
 /** A ledger row as stored: it bills a run attempt or an eval attempt. */
 export interface LedgerRow {
   id: string;
-  kind: "run" | "eval";
+  kind: "run" | "eval" | "trainer";
   ref_id: string;
   attempt: number;
   tokens_from: number;
@@ -1298,6 +1315,179 @@ export interface Repositories {
   sources: SourceRepository;
   workerTokens: WorkerTokenRepository;
   workspaces: WorkspaceRepository;
+  trainers: TrainerRepository;
+}
+
+// --- Trainers ------------------------------------------------------------------
+
+/** What the worker reports once the trainer is loaded (raw-token clients need it). */
+export interface TrainerInfo {
+  tokenizer_repo: string | null;
+  tokenizer_revision: string | null;
+  template_revision: string;
+  stop_token_ids: number[];
+}
+
+export interface TrainerRecord extends JobFields {
+  name: string;
+  model: string;
+  adapter: { kind: "lora"; rank: number; alpha: number };
+  step: number;
+  tokens: number;
+  cost_usd: number;
+  max_cost_usd: number;
+  idle_timeout_s: number;
+  autosave_every: number | null;
+  max_seq_len: number;
+  price_per_million_tokens: number;
+  price_version: string | null;
+  from_artifact_id: string | null;
+  from_checkpoint_id: string | null;
+  state_checkpoint_id: string | null;
+  info: TrainerInfo | null;
+  ready_attempt: number;
+  /** Ops created so far (the next op's seq is next_seq + 1). */
+  next_seq: number;
+  /** The highest seq that finished done (what a saved state has applied). */
+  applied_seq: number;
+  close_seq: number | null;
+  last_op_at: string | null;
+  parked_at: string | null;
+  closed_at: string | null;
+  /** Queued and running ops, and the worst-case tokens they reserve. */
+  pending_ops: number;
+  reserved_tokens: number;
+}
+
+export interface TrainerOpError {
+  code: string;
+  message: string;
+  [key: string]: unknown;
+}
+
+export interface TrainerOpRecord {
+  trainer_id: string;
+  seq: number;
+  id: string;
+  type: string;
+  status: "queued" | "running" | "done" | "failed";
+  /** Inline when small; else in storage at request_key (until the op finishes). */
+  request: Record<string, unknown> | null;
+  request_key: string | null;
+  result: Record<string, unknown> | null;
+  result_key: string | null;
+  error: TrainerOpError | null;
+  max_tokens: number;
+  tokens: number;
+  cost_usd: number;
+  attempt: number | null;
+  request_hash: string;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export type TrainerPatch = JobPatch &
+  Partial<
+    Pick<
+      TrainerRecord,
+      | "step"
+      | "tokens"
+      | "cost_usd"
+      | "state_checkpoint_id"
+      | "info"
+      | "max_seq_len"
+      | "ready_attempt"
+      | "applied_seq"
+      | "close_seq"
+      | "last_op_at"
+      | "parked_at"
+      | "closed_at"
+    >
+  >;
+
+export interface TrainerRepository {
+  create(
+    input: JobCreate & {
+      name: string;
+      model: string;
+      adapter: TrainerRecord["adapter"];
+      maxCostUsd: number;
+      idleTimeoutS: number;
+      autosaveEvery: number | null;
+      maxSeqLen: number;
+      pricePerMillionTokens: number;
+      priceVersion: string | null;
+      fromArtifactId: string | null;
+      fromCheckpointId: string | null;
+      stateCheckpointId: string | null;
+      step: number;
+      minGpuMemoryGb: number | null;
+    },
+  ): Promise<TrainerRecord>;
+  get(workspaceId: string, id: string): Promise<TrainerRecord | null>;
+  getById(id: string): Promise<TrainerRecord | null>;
+  /** The row, locked FOR UPDATE until the caller's transaction ends: every state change takes it. */
+  lock(id: string): Promise<TrainerRecord | null>;
+  list(
+    workspaceId: string,
+    page: PageRequest,
+    filter?: ListFilter,
+  ): Promise<Page<TrainerRecord>>;
+  update(
+    id: string,
+    patch: TrainerPatch,
+    expect?: JobExpectation,
+  ): Promise<TrainerRecord | null>;
+  /** Appends op `seq` (= next_seq + 1); call with the trainer locked. */
+  insertOp(input: {
+    trainerId: string;
+    seq: number;
+    type: string;
+    request: Record<string, unknown> | null;
+    requestKey: string | null;
+    requestHash: string;
+    maxTokens: number;
+  }): Promise<TrainerOpRecord>;
+  getOp(trainerId: string, opId: string): Promise<TrainerOpRecord | null>;
+  getOpBySeq(trainerId: string, seq: number): Promise<TrainerOpRecord | null>;
+  /** Newest first. */
+  listOps(trainerId: string, page: PageRequest): Promise<Page<TrainerOpRecord>>;
+  /** Finished ops after `afterSeq`, in seq order (at most `limit`). */
+  listFinishedAfter(
+    trainerId: string,
+    afterSeq: number,
+    limit: number,
+  ): Promise<TrainerOpRecord[]>;
+  /** Marks op `seq` running for `attempt` if it is queued (or already running for it). */
+  startOp(
+    trainerId: string,
+    seq: number,
+    attempt: number,
+  ): Promise<TrainerOpRecord | null>;
+  /** Every running op back to queued (the worker released the trainer; none of them ran). */
+  requeueRunning(trainerId: string): Promise<number>;
+  /** A running op back to queued (a draining worker aborted it; it changed nothing). */
+  requeueOp(trainerId: string, seq: number, attempt: number): Promise<boolean>;
+  /** Finishes a queued or running op; null when it already finished. */
+  finishOp(
+    trainerId: string,
+    seq: number,
+    patch: {
+      status: "done" | "failed";
+      result: Record<string, unknown> | null;
+      resultKey: string | null;
+      error: TrainerOpError | null;
+      tokens: number;
+      costUsd: number;
+    },
+  ): Promise<TrainerOpRecord | null>;
+  /** Fails every queued and running op; returns their request objects' keys. */
+  failPending(trainerId: string, error: TrainerOpError): Promise<string[]>;
+  /** Parked trainers whose last op is older than `cutoff` (oldest first). */
+  listParkedBefore(cutoff: Date, limit: number): Promise<TrainerRecord[]>;
+  /** Clears the result objects of ops finished before `cutoff`; returns their keys. */
+  expireResults(cutoff: Date, limit: number): Promise<string[]>;
 }
 
 // --- Workspace lifecycle (Cloud) ---------------------------------------------------

@@ -712,7 +712,8 @@
             "enum": [
               "train",
               "import",
-              "eval"
+              "eval",
+              "trainer"
             ]
           }
         },

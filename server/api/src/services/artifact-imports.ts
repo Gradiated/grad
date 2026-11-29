@@ -173,6 +173,7 @@ export const createArtifactImportService = (
                 provenance: {
                   source: "import",
                   run_id: null,
+                  trainer_id: null,
                   uploader: null,
                   uri: null,
                 },
@@ -209,6 +210,7 @@ export const createArtifactImportService = (
               provenance: {
                 source: "upload",
                 run_id: null,
+                trainer_id: null,
                 uploader: principal.actor,
                 uri: null,
               },

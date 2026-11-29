@@ -1,6 +1,7 @@
 import { z } from "@hono/zod-openapi";
 
 import { ArtifactImportSchema } from "./artifacts.js";
+import { TrainerJobSpecSchema, TrainerSchema } from "./trainers.js";
 import { IsoTimestampSchema, nullable, Sha256HexSchema } from "./common.js";
 import { EvalReportSchema } from "./eval-report.js";
 import {
@@ -29,11 +30,11 @@ import {
 
 export const TRAINER_PROTOCOL_VERSION = "grad.trainer-protocol/1";
 
-export const JOB_KINDS = ["train", "import", "eval"] as const;
+export const JOB_KINDS = ["train", "import", "eval", "trainer"] as const;
 
 export const JobKindSchema = z.enum(JOB_KINDS).openapi("JobKind", {
   description:
-    "train (GPU trainer workers), import (imports and source syncs, on CPU trainer workers), eval (evals and dataset.score(), on `grad-server worker --kinds eval`).",
+    "train (GPU trainer workers), import (imports and source syncs, on CPU trainer workers), eval (evals and dataset.score(), on `grad-server worker --kinds eval`), trainer (interactive trainers, on GPU trainer workers: a key that may claim train jobs may claim them).",
 });
 export type JobKind = z.infer<typeof JobKindSchema>;
 
@@ -179,6 +180,10 @@ export const TrainerJobSchema = z
         description:
           "Continued training: the starting artifact's bundle (a PEFT LoRA adapter) to load before training.",
       }),
+    trainer: TrainerJobSpecSchema.nullable().optional().openapi({
+      description:
+        "Trainer jobs: the trainer to load (`resume` is its saved state, `base` its starting artifact), then serve its ops (`/ops/next`).",
+    }),
     traceparent: z.string().nullable().optional().openapi({
       description:
         "W3C traceparent of the request that created the job (server tracing on): send it as the `traceparent` header on this job's requests so they join that trace.",
@@ -208,6 +213,7 @@ export const WORKER_STAT_PHASES = [
   "waiting_for_capacity",
   "waiting_for_rate_limit",
   "waiting_for_inference",
+  "waiting",
 ] as const;
 
 export const WorkerStatsSchema = z
@@ -523,6 +529,7 @@ export const CompleteJobResponseSchema = z
     import: nullable(ImportJobSchema),
     eval: nullable(EvalRunSchema).optional(),
     artifact_import: nullable(ArtifactImportSchema).optional(),
+    trainer: nullable(TrainerSchema).optional(),
   })
   .openapi("CompleteTrainerJobResponse");
 

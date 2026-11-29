@@ -89,6 +89,7 @@ describe("data model: one queue, artifacts, staged parts, sweeps", () => {
     expect(release?.provenance).toEqual({
       source: "run",
       run_id: run.id,
+      trainer_id: null,
       uploader: null,
       uri: null,
     });

@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from .._transport import Transport
 
-__all__ = ["GeneratedApiClient", "GradApiError", "LIST_API_KEYS_LIMIT_MAX", "LIST_ARTIFACTS_LIMIT_MAX", "LIST_DATASETS_LIMIT_MAX", "LIST_DATASET_RECORDS_LIMIT_MAX", "LIST_EVALS_LIMIT_MAX", "LIST_EVAL_FAILURES_LIMIT_MAX", "LIST_EVAL_OUTPUTS_LIMIT_MAX", "LIST_EVAL_RESULTS_LIMIT_MAX", "LIST_IMPORTS_LIMIT_MAX", "LIST_RUNS_LIMIT_MAX", "LIST_RUN_CHECKPOINTS_LIMIT_MAX", "LIST_RUN_EVENTS_LIMIT_MAX", "LIST_RUN_METRICS_LIMIT_MAX", "LIST_RUN_METRICS_MAX_POINTS_MAX", "LIST_SECRETS_LIMIT_MAX", "LIST_SOURCES_LIMIT_MAX", "LIST_USAGE_LIMIT_MAX", "OPERATIONS", "SCHEMA_ENUMS", "SCHEMA_FIELDS"]
+__all__ = ["GeneratedApiClient", "GradApiError", "LIST_API_KEYS_LIMIT_MAX", "LIST_ARTIFACTS_LIMIT_MAX", "LIST_DATASETS_LIMIT_MAX", "LIST_DATASET_RECORDS_LIMIT_MAX", "LIST_EVALS_LIMIT_MAX", "LIST_EVAL_FAILURES_LIMIT_MAX", "LIST_EVAL_OUTPUTS_LIMIT_MAX", "LIST_EVAL_RESULTS_LIMIT_MAX", "LIST_IMPORTS_LIMIT_MAX", "LIST_RUNS_LIMIT_MAX", "LIST_RUN_CHECKPOINTS_LIMIT_MAX", "LIST_RUN_EVENTS_LIMIT_MAX", "LIST_RUN_METRICS_LIMIT_MAX", "LIST_RUN_METRICS_MAX_POINTS_MAX", "LIST_SECRETS_LIMIT_MAX", "LIST_SOURCES_LIMIT_MAX", "LIST_TRAINERS_LIMIT_MAX", "LIST_TRAINER_OPS_LIMIT_MAX", "LIST_USAGE_LIMIT_MAX", "OPERATIONS", "SCHEMA_ENUMS", "SCHEMA_FIELDS"]
 
 AdapterSpec: TypeAlias = "dict[str, Any]"
 
@@ -109,8 +109,9 @@ ArtifactPin = TypedDict(
 ArtifactProvenance = TypedDict(
     "ArtifactProvenance",
     {
-        "source": "Literal['run', 'upload', 'import']",
+        "source": "Literal['run', 'trainer', 'upload', 'import']",
         "run_id": "str | None",
+        "trainer_id": "str | None",
         "uploader": "str | None",
         "uri": "str | None",
     },
@@ -160,7 +161,8 @@ Checkpoint = TypedDict(
     {
         "id": "str",
         "workspace_id": "str",
-        "run_id": "str",
+        "run_id": "str | None",
+        "trainer_id": "str | None",
         "attempt": "int",
         "step": "int",
         "eval_score": "float | None",
@@ -226,6 +228,13 @@ ClaimJobResponse = TypedDict(
     },
 )
 
+CloseTrainerRequest = TypedDict(
+    "CloseTrainerRequest",
+    {
+        "abort": "NotRequired[bool]",
+    },
+)
+
 CompleteTrainerJobRequest = TypedDict(
     "CompleteTrainerJobRequest",
     {
@@ -256,6 +265,7 @@ CompleteTrainerJobResponse = TypedDict(
         "import": "ImportJob | None",
         "eval": "NotRequired[EvalRun | None]",
         "artifact_import": "NotRequired[ArtifactImport | None]",
+        "trainer": "NotRequired[Trainer | None]",
     },
 )
 
@@ -318,6 +328,20 @@ CreateSourceRequest = TypedDict(
     },
 )
 
+CreateTrainerRequest = TypedDict(
+    "CreateTrainerRequest",
+    {
+        "model": "NotRequired[str]",
+        "from_artifact": "NotRequired[str]",
+        "from_checkpoint": "NotRequired[str]",
+        "adapter": "NotRequired[TrainerAdapter]",
+        "max_cost_usd": "float",
+        "idle_timeout_s": "NotRequired[int]",
+        "name": "NotRequired[str]",
+        "autosave_every": "NotRequired[int]",
+    },
+)
+
 CreateUploadRequest = TypedDict(
     "CreateUploadRequest",
     {
@@ -333,6 +357,14 @@ CreatedApiKey = TypedDict(
     {
         "key": "ApiKey",
         "secret": "str",
+    },
+)
+
+CrossEntropyLoss = TypedDict(
+    "CrossEntropyLoss",
+    {
+        "type": "Literal['cross_entropy']",
+        "scale": "NotRequired[float]",
     },
 )
 
@@ -401,6 +433,8 @@ DatasetRecordsPage = TypedDict(
         "next_cursor": "str | None",
     },
 )
+
+Datum: TypeAlias = "dict[str, Any]"
 
 DecisionHeadReport = TypedDict(
     "DecisionHeadReport",
@@ -564,7 +598,56 @@ EvalTaskOutcome = TypedDict(
     },
 )
 
+ExportResult = TypedDict(
+    "ExportResult",
+    {
+        "type": "Literal['export']",
+        "artifact": "Artifact",
+    },
+)
+
 FilterDatasetRequest: TypeAlias = "DatasetFilter"
+
+ForwardBackwardRequest = TypedDict(
+    "ForwardBackwardRequest",
+    {
+        "seq": "int",
+        "data": "list[Datum]",
+        "loss": "TrainerLoss",
+    },
+)
+
+ForwardBackwardResult = TypedDict(
+    "ForwardBackwardResult",
+    {
+        "type": "Literal['forward_backward']",
+        "loss": "float",
+        "loss_sum": "float",
+        "weight_sum": "float",
+        "metrics": "TrainerLossMetrics",
+    },
+)
+
+ForwardRequest = TypedDict(
+    "ForwardRequest",
+    {
+        "seq": "int",
+        "data": "list[Datum]",
+        "weights": "NotRequired[Literal['current', 'base', 'initial']]",
+    },
+)
+
+ForwardResult = TypedDict(
+    "ForwardResult",
+    {
+        "type": "Literal['forward']",
+        "logprobs": "list[Tensor]",
+        "loss": "float | None",
+        "loss_sum": "float | None",
+        "weight_sum": "float | None",
+        "metrics": "TrainerLossMetrics | None",
+    },
+)
 
 GpuInfo = TypedDict(
     "GpuInfo",
@@ -619,7 +702,15 @@ ImportableArtifactFormat: TypeAlias = "Literal['peft_lora', 'merged_safetensors'
 
 InterruptionReason: TypeAlias = "Literal['lease_lost', 'compute_reclaimed', 'worker_error', 'oom']"
 
-JobKind: TypeAlias = "Literal['train', 'import', 'eval']"
+JobKind: TypeAlias = "Literal['train', 'import', 'eval', 'trainer']"
+
+LinearLoss = TypedDict(
+    "LinearLoss",
+    {
+        "type": "Literal['linear']",
+        "scale": "NotRequired[float]",
+    },
+)
 
 LogEvent = TypedDict(
     "LogEvent",
@@ -693,6 +784,29 @@ MetricsPage = TypedDict(
         "data": "list[MetricPoint]",
         "next_cursor": "str | None",
         "tail_cursor": "str",
+    },
+)
+
+OptimStepRequest = TypedDict(
+    "OptimStepRequest",
+    {
+        "seq": "int",
+        "lr": "float",
+        "beta1": "NotRequired[float]",
+        "beta2": "NotRequired[float]",
+        "eps": "NotRequired[float]",
+        "weight_decay": "NotRequired[float]",
+        "grad_clip_norm": "NotRequired[float]",
+    },
+)
+
+OptimStepResult = TypedDict(
+    "OptimStepResult",
+    {
+        "type": "Literal['optim_step']",
+        "step": "int",
+        "grad_norm": "float | None",
+        "skipped": "bool",
     },
 )
 
@@ -986,6 +1100,23 @@ RenderDatasetResponse = TypedDict(
     },
 )
 
+RenderResult = TypedDict(
+    "RenderResult",
+    {
+        "type": "Literal['render']",
+        "data": "list[RenderedDatum]",
+    },
+)
+
+RenderedDatum = TypedDict(
+    "RenderedDatum",
+    {
+        "tokens": "Tensor",
+        "weights": "Tensor",
+        "truncated": "bool",
+    },
+)
+
 ReportTrainerEventRequest: TypeAlias = "dict[str, Any]"
 
 ReportTrainerProgressRequest = TypedDict(
@@ -1153,6 +1284,46 @@ RunPhase: TypeAlias = "Literal['queued', 'waiting_for_compute', 'starting', 'loa
 
 RunStatus: TypeAlias = "Literal['queued', 'running', 'completed', 'failed', 'cancelled', 'stopped_budget', 'stopped_balance']"
 
+SamplePrompt: TypeAlias = "dict[str, Any]"
+
+SampleRequest = TypedDict(
+    "SampleRequest",
+    {
+        "seq": "int",
+        "prompts": "list[SamplePrompt]",
+        "num_samples": "NotRequired[int]",
+        "max_tokens": "int",
+        "temperature": "NotRequired[float]",
+        "top_p": "NotRequired[float]",
+        "stop": "NotRequired[list[str | int]]",
+        "seed": "NotRequired[int]",
+    },
+)
+
+SampleResult = TypedDict(
+    "SampleResult",
+    {
+        "type": "Literal['sample']",
+        "results": "list[dict[str, Any]]",
+    },
+)
+
+SaveStateRequest = TypedDict(
+    "SaveStateRequest",
+    {
+        "seq": "int",
+        "name": "NotRequired[str]",
+    },
+)
+
+SaveStateResult = TypedDict(
+    "SaveStateResult",
+    {
+        "type": "Literal['save_state']",
+        "checkpoint": "dict[str, Any]",
+    },
+)
+
 ScoreDatasetRequest = TypedDict(
     "ScoreDatasetRequest",
     {
@@ -1269,6 +1440,14 @@ SyncSourceRequest = TypedDict(
     },
 )
 
+Tensor = TypedDict(
+    "Tensor",
+    {
+        "dtype": "Literal['int32', 'float32']",
+        "b64": "str",
+    },
+)
+
 TrainableModel = TypedDict(
     "TrainableModel",
     {
@@ -1283,6 +1462,66 @@ TrainableModel = TypedDict(
         "template_revision": "str",
         "calibrated_lrs": "dict[str, float]",
         "min_gpu_memory_gb": "float | None",
+    },
+)
+
+Trainer = TypedDict(
+    "Trainer",
+    {
+        "id": "str",
+        "name": "str",
+        "model": "str",
+        "adapter": "dict[str, Any]",
+        "status": "TrainerStatus",
+        "step": "int",
+        "next_seq": "int",
+        "pending_ops": "int",
+        "usage": "TrainerUsage",
+        "max_cost_usd": "float",
+        "reserved_cost_usd": "float",
+        "price_per_million_tokens": "float",
+        "idle_timeout_s": "int",
+        "max_seq_len": "int",
+        "tokenizer": "dict[str, Any] | None",
+        "template_revision": "str | None",
+        "stop_token_ids": "list[int] | None",
+        "queue_message": "str | None",
+        "from_artifact": "str | None",
+        "from_checkpoint": "str | None",
+        "last_checkpoint": "str | None",
+        "error": "str | None",
+        "created_at": "str",
+        "closed_at": "str | None",
+    },
+)
+
+TrainerAdapter = TypedDict(
+    "TrainerAdapter",
+    {
+        "kind": "NotRequired[Literal['lora']]",
+        "rank": "NotRequired[int]",
+        "alpha": "NotRequired[int]",
+    },
+)
+
+TrainerCheckpointRequest = TypedDict(
+    "TrainerCheckpointRequest",
+    {
+        "worker_id": "str",
+        "attempt": "int",
+        "seq": "int",
+        "step": "int",
+        "upload_id": "str",
+        "reason": "Literal['save_state', 'autosave', 'park', 'close']",
+        "name": "NotRequired[str]",
+    },
+)
+
+TrainerCheckpointResponse = TypedDict(
+    "TrainerCheckpointResponse",
+    {
+        "checkpoint_id": "str",
+        "step": "int",
     },
 )
 
@@ -1330,6 +1569,14 @@ TrainerEvalOutput = TypedDict(
     },
 )
 
+TrainerExportRequest = TypedDict(
+    "TrainerExportRequest",
+    {
+        "seq": "int",
+        "name": "NotRequired[str]",
+    },
+)
+
 TrainerHeartbeatRequest = TypedDict(
     "TrainerHeartbeatRequest",
     {
@@ -1368,9 +1615,145 @@ TrainerJob = TypedDict(
         "loggers": "NotRequired[list[dict[str, Any]]]",
         "eval": "dict[str, Any] | None",
         "base": "dict[str, Any] | None",
+        "trainer": "NotRequired[dict[str, Any] | None]",
         "traceparent": "NotRequired[str | None]",
     },
 )
+
+TrainerLoss: TypeAlias = "CrossEntropyLoss | LinearLoss"
+
+TrainerLossMetrics = TypedDict(
+    "TrainerLossMetrics",
+    {
+        "tokens": "int",
+        "trained_tokens": "int",
+        "token_accuracy": "float",
+    },
+)
+
+TrainerNextOpRequest = TypedDict(
+    "TrainerNextOpRequest",
+    {
+        "worker_id": "str",
+        "attempt": "int",
+        "after_seq": "int",
+        "wait_s": "NotRequired[float]",
+    },
+)
+
+TrainerNextOpResponse = TypedDict(
+    "TrainerNextOpResponse",
+    {
+        "op": "TrainerWorkerOp | None",
+        "close": "bool",
+    },
+)
+
+TrainerOp = TypedDict(
+    "TrainerOp",
+    {
+        "id": "str",
+        "trainer_id": "str",
+        "seq": "int",
+        "type": "TrainerOpType",
+        "status": "TrainerOpStatus",
+        "result": "NotRequired[TrainerOpResult]",
+        "result_url": "str | None",
+        "error": "TrainerOpError | None",
+        "usage": "TrainerUsage",
+        "created_at": "str",
+        "started_at": "str | None",
+        "finished_at": "str | None",
+    },
+)
+
+TrainerOpError = TypedDict(
+    "TrainerOpError",
+    {
+        "code": "str",
+        "message": "str",
+    },
+)
+
+TrainerOpResult: TypeAlias = "ForwardBackwardResult | ForwardResult | OptimStepResult | SampleResult | SaveStateResult | ExportResult | RenderResult"
+
+TrainerOpResultRequest = TypedDict(
+    "TrainerOpResultRequest",
+    {
+        "worker_id": "str",
+        "attempt": "int",
+        "status": "Literal['done', 'failed', 'requeue']",
+        "result": "NotRequired[dict[str, Any]]",
+        "error": "NotRequired[TrainerOpError]",
+        "tokens": "NotRequired[int]",
+        "step": "int",
+        "checkpoint_id": "NotRequired[str]",
+        "upload_id": "NotRequired[str]",
+        "manifest": "NotRequired[dict[str, Any]]",
+        "fatal": "NotRequired[bool]",
+    },
+)
+
+TrainerOpResultResponse = TypedDict(
+    "TrainerOpResultResponse",
+    {
+        "accepted": "bool",
+    },
+)
+
+TrainerOpStatus: TypeAlias = "Literal['queued', 'running', 'done', 'failed']"
+
+TrainerOpType: TypeAlias = "Literal['forward_backward', 'forward', 'optim_step', 'sample', 'save_state', 'export', 'render']"
+
+TrainerParkRequest = TypedDict(
+    "TrainerParkRequest",
+    {
+        "worker_id": "str",
+        "attempt": "int",
+        "checkpoint_id": "str",
+        "draining": "NotRequired[bool]",
+    },
+)
+
+TrainerParkResponse = TypedDict(
+    "TrainerParkResponse",
+    {
+        "parked": "bool",
+    },
+)
+
+TrainerReadyRequest = TypedDict(
+    "TrainerReadyRequest",
+    {
+        "worker_id": "str",
+        "attempt": "int",
+        "tokenizer_repo": "str | None",
+        "tokenizer_revision": "str | None",
+        "template_revision": "str",
+        "stop_token_ids": "list[int]",
+        "max_seq_len": "NotRequired[int]",
+    },
+)
+
+TrainerRenderRequest = TypedDict(
+    "TrainerRenderRequest",
+    {
+        "seq": "int",
+        "data": "list[dict[str, Any]]",
+    },
+)
+
+TrainerSample = TypedDict(
+    "TrainerSample",
+    {
+        "tokens": "Tensor",
+        "logprobs": "Tensor",
+        "text": "str",
+        "finish_reason": "Literal['stop', 'length']",
+    },
+)
+
+TrainerStatus: TypeAlias = "Literal['queued', 'loading', 'ready', 'parked', 'closed', 'failed']"
 
 TrainerUploadRequest = TypedDict(
     "TrainerUploadRequest",
@@ -1380,6 +1763,25 @@ TrainerUploadRequest = TypedDict(
         "kind": "Literal['checkpoint', 'artifact', 'records']",
         "sha256": "str",
         "size_bytes": "int",
+    },
+)
+
+TrainerUsage = TypedDict(
+    "TrainerUsage",
+    {
+        "tokens": "int",
+        "cost_usd": "float",
+    },
+)
+
+TrainerWorkerOp = TypedDict(
+    "TrainerWorkerOp",
+    {
+        "id": "str",
+        "seq": "int",
+        "type": "TrainerOpType",
+        "request": "dict[str, Any] | None",
+        "request_url": "str | None",
     },
 )
 
@@ -1447,7 +1849,7 @@ UsageGroup = TypedDict(
 
 UsageGroupBy: TypeAlias = "Literal['day', 'week', 'month', 'model', 'recipe', 'kind']"
 
-UsageKind: TypeAlias = "Literal['training', 'eval', 'scoring', 'labeling', 'teacher']"
+UsageKind: TypeAlias = "Literal['training', 'trainer', 'eval', 'scoring', 'labeling', 'teacher']"
 
 UsageKindTotal = TypedDict(
     "UsageKindTotal",
@@ -1623,6 +2025,22 @@ ListSourcesResponse = TypedDict(
     },
 )
 
+ListTrainerOpsResponse = TypedDict(
+    "ListTrainerOpsResponse",
+    {
+        "data": "list[TrainerOp]",
+        "next_cursor": "str | None",
+    },
+)
+
+ListTrainersResponse = TypedDict(
+    "ListTrainersResponse",
+    {
+        "data": "list[Trainer]",
+        "next_cursor": "str | None",
+    },
+)
+
 ListUsageResponse = TypedDict(
     "ListUsageResponse",
     {
@@ -1637,25 +2055,28 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ArtifactDownloadUrl": frozenset({"expires_at", "filename", "sha256", "size_bytes", "url"}),
     "ArtifactImport": frozenset({"artifact_id", "attempt", "base_model", "created_at", "error", "error_code", "format", "id", "name", "source", "status", "updated_at", "workspace_id"}),
     "ArtifactPin": frozenset({"artifact_id", "created_at", "holder", "reason"}),
-    "ArtifactProvenance": frozenset({"run_id", "source", "uploader", "uri"}),
+    "ArtifactProvenance": frozenset({"run_id", "source", "trainer_id", "uploader", "uri"}),
     "AttemptEvent": frozenset({"attempt", "event", "max_attempts", "message", "reason", "resume_step", "run_id", "seq", "step", "timestamp", "type"}),
     "BaseArtifact": frozenset({"format", "id", "recipe_kind", "sha256"}),
     "ChatMessage": frozenset({"content", "name", "role", "tool_call_id", "tool_calls", "train"}),
-    "Checkpoint": frozenset({"attempt", "best", "created_at", "eval_score", "expires_at", "final", "format", "id", "metadata", "run_id", "sha256", "size_bytes", "step", "workspace_id"}),
+    "Checkpoint": frozenset({"attempt", "best", "created_at", "eval_score", "expires_at", "final", "format", "id", "metadata", "run_id", "sha256", "size_bytes", "step", "trainer_id", "workspace_id"}),
     "CheckpointEvalResult": frozenset({"checkpoint_id", "cost_usd", "dataset", "dataset_version", "error", "eval_id", "name", "score", "status", "step"}),
     "CheckpointEvent": frozenset({"attempt", "checkpoint_id", "eval_score", "format", "run_id", "seq", "step", "timestamp", "type"}),
     "ClaimJobRequest": frozenset({"device", "gpu", "kinds", "lease_seconds", "recipes", "worker_id"}),
     "ClaimJobResponse": frozenset({"job", "protocol"}),
+    "CloseTrainerRequest": frozenset({"abort"}),
     "CompleteTrainerJobRequest": frozenset({"attempt", "error", "error_code", "eval_report", "format", "import_summary", "manifest", "reason", "status", "stop_reason", "tokens_processed", "upload_id", "worker_id"}),
-    "CompleteTrainerJobResponse": frozenset({"artifact", "artifact_import", "eval", "import", "job_id", "kind", "run", "status"}),
+    "CompleteTrainerJobResponse": frozenset({"artifact", "artifact_import", "eval", "import", "job_id", "kind", "run", "status", "trainer"}),
     "CompletedEvent": frozenset({"attempt", "run", "run_id", "seq", "status", "timestamp", "type"}),
     "CreateApiKeyRequest": frozenset({"name", "scopes"}),
     "CreateArtifactImportRequest": frozenset({"base_model", "format", "name", "source"}),
     "CreateDatasetRequest": frozenset({"metadata", "name"}),
     "CreateImportRequest": frozenset({"connector", "source"}),
     "CreateSourceRequest": frozenset({"max_records_per_day", "max_records_per_sync", "provider", "sample_rate", "schedule", "version_interval"}),
+    "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "model", "name"}),
     "CreateUploadRequest": frozenset({"filename", "purpose", "sha256", "size_bytes"}),
     "CreatedApiKey": frozenset({"key", "secret"}),
+    "CrossEntropyLoss": frozenset({"scale", "type"}),
     "Dataset": frozenset({"created_at", "id", "metadata", "name", "record_count", "updated_at", "version", "workspace_id"}),
     "DatasetFilter": frozenset({"created_after", "created_before", "ids", "metadata", "scores"}),
     "DatasetRecord": frozenset({"chosen", "completion", "expected_output", "group_id", "id", "input", "messages", "metadata", "metrics", "negatives", "output", "positive", "prompt", "query", "questions", "rejected", "role", "schema", "scores", "session_id", "source", "state", "timestamp", "tools"}),
@@ -1667,14 +2088,22 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "EvalRubricItem": frozenset({"flags", "kind", "model", "name", "pattern", "prompt", "runtime", "validator", "weight"}),
     "EvalRun": frozenset({"baseline", "completed_at", "created_at", "error", "id", "judge_models", "local_scorers", "max_tokens", "mode", "models", "name", "pass_threshold", "progress", "rubric", "samples", "scored_dataset_version", "status", "summary", "task_source", "temperature", "total_cost_usd", "updated_at", "waiting_reason", "workspace_id"}),
     "EvalTaskOutcome": frozenset({"judge_model", "model", "passed", "record", "sample_scores", "score", "task_id"}),
+    "ExportResult": frozenset({"artifact", "type"}),
+    "ForwardBackwardRequest": frozenset({"data", "loss", "seq"}),
+    "ForwardBackwardResult": frozenset({"loss", "loss_sum", "metrics", "type", "weight_sum"}),
+    "ForwardRequest": frozenset({"data", "seq", "weights"}),
+    "ForwardResult": frozenset({"logprobs", "loss", "loss_sum", "metrics", "type", "weight_sum"}),
     "GpuInfo": frozenset({"memory_gb", "name"}),
     "HfColumnMapping": frozenset({"answer", "chosen", "completion", "messages", "positive", "prompt", "query", "rejected"}),
     "ImportJob": frozenset({"attempt", "connector", "created_at", "dataset", "dataset_version", "detected_scores", "drop_reasons", "dropped_count", "error", "id", "imported_count", "source", "status", "updated_at", "workspace_id"}),
+    "LinearLoss": frozenset({"scale", "type"}),
     "LogEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
     "MetricEvent": frozenset({"attempt", "metric", "run_id", "seq", "step", "timestamp", "type"}),
     "MetricPoint": frozenset({"attempt", "cost_usd", "eval_loss", "eval_metrics", "grad_norm", "loss", "lr", "seq", "step", "timestamp", "tokens", "tokens_per_sec"}),
     "MetricPointInput": frozenset({"cost_usd", "eval_loss", "eval_metrics", "grad_norm", "loss", "lr", "step", "timestamp", "tokens", "tokens_per_sec"}),
     "MetricsPage": frozenset({"data", "next_cursor", "run_id", "status", "tail_cursor"}),
+    "OptimStepRequest": frozenset({"beta1", "beta2", "eps", "grad_clip_norm", "lr", "seq", "weight_decay"}),
+    "OptimStepResult": frozenset({"grad_norm", "skipped", "step", "type"}),
     "OptimizerSpec": frozenset({"betas", "grad_clip", "kind", "weight_decay"}),
     "PhaseEvent": frozenset({"attempt", "autoscaling", "gpu", "message", "phase", "queue_position", "run_id", "seq", "step", "timestamp", "type", "workers_online"}),
     "PinArtifactRequest": frozenset({"holder", "reason"}),
@@ -1698,6 +2127,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RegisterTrainerCheckpointRequest": frozenset({"attempt", "eval_score", "format", "metadata", "step", "upload_id", "worker_id"}),
     "RenderDatasetRequest": frozenset({"limit", "model", "preserve_thinking", "thinking", "train_on"}),
     "RenderDatasetResponse": frozenset({"dataset", "examples", "model", "template_revision", "token_counts"}),
+    "RenderResult": frozenset({"data", "type"}),
+    "RenderedDatum": frozenset({"tokens", "truncated", "weights"}),
     "ReportTrainerProgressRequest": frozenset({"attempt", "metric", "worker_id"}),
     "ReportTrainerProgressResponse": frozenset({"cost_usd", "should_stop", "status", "stop_reason"}),
     "ResolvedRunConfig": frozenset({"adapter", "base_artifact", "batch_size", "checkpoint_evals", "checkpoint_every_steps", "checkpoint_ttl_days", "dataset", "dataset_version", "epochs", "eval_every_steps", "label_eval_id", "loggers", "lr", "lr_source", "model", "name", "optimizer", "preserve_thinking", "recipe_kind", "recipe_params", "reduction", "rule_version", "schedule", "select", "split", "template_revision", "thinking", "train_on", "warmup"}),
@@ -1708,6 +2139,10 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RunCounts": frozenset({"by_status", "total"}),
     "RunEventsPage": frozenset({"data", "next_cursor", "run_id", "status", "tail_cursor"}),
     "RunInterruption": frozenset({"at", "attempt", "message", "reason", "resume_step", "step"}),
+    "SampleRequest": frozenset({"max_tokens", "num_samples", "prompts", "seed", "seq", "stop", "temperature", "top_p"}),
+    "SampleResult": frozenset({"results", "type"}),
+    "SaveStateRequest": frozenset({"name", "seq"}),
+    "SaveStateResult": frozenset({"checkpoint", "type"}),
     "ScoreDatasetRequest": frozenset({"limit", "name", "rubric", "version"}),
     "Secret": frozenset({"allowed_hosts", "created_at", "name", "updated_at", "workspace_id"}),
     "SetSecretRequest": frozenset({"allowed_hosts", "name", "value"}),
@@ -1718,14 +2153,34 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "SourceSync": frozenset({"created_at", "dataset_version", "error", "finished_at", "full", "import_id", "status"}),
     "SplitSpec": frozenset({"eval_fraction", "seed", "strategy"}),
     "SyncSourceRequest": frozenset({"full"}),
+    "Tensor": frozenset({"b64", "dtype"}),
     "TrainableModel": frozenset({"adapters", "calibrated_lrs", "default_for", "family", "hf_repo", "id", "max_context_tokens", "min_gpu_memory_gb", "price_per_million_tokens_usd", "recipes", "template_revision"}),
+    "Trainer": frozenset({"adapter", "closed_at", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "max_cost_usd", "max_seq_len", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "usage"}),
+    "TrainerAdapter": frozenset({"alpha", "kind", "rank"}),
+    "TrainerCheckpointRequest": frozenset({"attempt", "name", "reason", "seq", "step", "upload_id", "worker_id"}),
+    "TrainerCheckpointResponse": frozenset({"checkpoint_id", "step"}),
     "TrainerEvalCallCounts": frozenset({"judge_error", "judge_errors", "judge_ok", "model_error", "model_errors", "model_ok"}),
     "TrainerEvalErrorCounts": frozenset({"capacity_unavailable", "malformed", "rate_limited", "rejected", "server_error", "timeout", "unreachable"}),
     "TrainerEvalOutput": frozenset({"completion_tokens", "error", "expected_output", "input", "judge_tokens", "model", "output", "prompt_tokens", "record", "sample_index", "scores", "task_id", "task_index"}),
+    "TrainerExportRequest": frozenset({"name", "seq"}),
     "TrainerHeartbeatRequest": frozenset({"attempt", "lease_seconds", "stats", "worker_id"}),
     "TrainerHeartbeatResponse": frozenset({"lease_expires_at", "should_stop", "status", "stop_reason"}),
-    "TrainerJob": frozenset({"artifact_import", "attempt", "base", "dataset", "eval", "id", "import", "kind", "lease_expires_at", "lease_seconds", "loggers", "max_cost_usd", "price_per_million_tokens", "resume", "run", "traceparent"}),
+    "TrainerJob": frozenset({"artifact_import", "attempt", "base", "dataset", "eval", "id", "import", "kind", "lease_expires_at", "lease_seconds", "loggers", "max_cost_usd", "price_per_million_tokens", "resume", "run", "traceparent", "trainer"}),
+    "TrainerLossMetrics": frozenset({"token_accuracy", "tokens", "trained_tokens"}),
+    "TrainerNextOpRequest": frozenset({"after_seq", "attempt", "wait_s", "worker_id"}),
+    "TrainerNextOpResponse": frozenset({"close", "op"}),
+    "TrainerOp": frozenset({"created_at", "error", "finished_at", "id", "result", "result_url", "seq", "started_at", "status", "trainer_id", "type", "usage"}),
+    "TrainerOpError": frozenset({"code", "message"}),
+    "TrainerOpResultRequest": frozenset({"attempt", "checkpoint_id", "error", "fatal", "manifest", "result", "status", "step", "tokens", "upload_id", "worker_id"}),
+    "TrainerOpResultResponse": frozenset({"accepted"}),
+    "TrainerParkRequest": frozenset({"attempt", "checkpoint_id", "draining", "worker_id"}),
+    "TrainerParkResponse": frozenset({"parked"}),
+    "TrainerReadyRequest": frozenset({"attempt", "max_seq_len", "stop_token_ids", "template_revision", "tokenizer_repo", "tokenizer_revision", "worker_id"}),
+    "TrainerRenderRequest": frozenset({"data", "seq"}),
+    "TrainerSample": frozenset({"finish_reason", "logprobs", "text", "tokens"}),
     "TrainerUploadRequest": frozenset({"attempt", "kind", "sha256", "size_bytes", "worker_id"}),
+    "TrainerUsage": frozenset({"cost_usd", "tokens"}),
+    "TrainerWorkerOp": frozenset({"id", "request", "request_url", "seq", "type"}),
     "TrainerWorkerStats": frozenset({"gpu_memory_used_bytes", "gpu_utilization", "phase", "tokens_per_second"}),
     "TrajectoryInput": frozenset({"features", "media", "messages", "payload", "tools"}),
     "TrajectoryOutput": frozenset({"payload", "turns"}),
@@ -1749,18 +2204,22 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "ImportStatus": ("queued", "running", "completed", "failed",),
     "ImportableArtifactFormat": ("peft_lora", "merged_safetensors", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle",),
     "InterruptionReason": ("lease_lost", "compute_reclaimed", "worker_error", "oom",),
-    "JobKind": ("train", "import", "eval",),
+    "JobKind": ("train", "import", "eval", "trainer",),
     "RecipeKind": ("sft", "dpo", "router", "decision", "cartridge", "embedding", "distill", "reward", "grpo",),
     "RunPhase": ("queued", "waiting_for_compute", "starting", "loading_model", "training", "evaluating", "checkpointing", "uploading", "completing", "stopping",),
     "RunStatus": ("queued", "running", "completed", "failed", "cancelled", "stopped_budget", "stopped_balance",),
+    "TrainerOpStatus": ("queued", "running", "done", "failed",),
+    "TrainerOpType": ("forward_backward", "forward", "optim_step", "sample", "save_state", "export", "render",),
+    "TrainerStatus": ("queued", "loading", "ready", "parked", "closed", "failed",),
     "UsageGroupBy": ("day", "week", "month", "model", "recipe", "kind",),
-    "UsageKind": ("training", "eval", "scoring", "labeling", "teacher",),
+    "UsageKind": ("training", "trainer", "eval", "scoring", "labeling", "teacher",),
 }
 """Allowed values of every enum schema."""
 
 OPERATIONS: dict[str, tuple[str, str]] = {
     "cancel_eval": ("POST", "/v1/evals/{id}/cancel"),
     "cancel_run": ("POST", "/v1/runs/{id}/cancel"),
+    "close_trainer": ("POST", "/v1/trainers/{id}/close"),
     "count_runs": ("GET", "/v1/runs/counts"),
     "create_api_key": ("POST", "/v1/keys"),
     "create_artifact_import": ("POST", "/v1/artifact-imports"),
@@ -1769,6 +2228,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "create_dataset_source": ("POST", "/v1/datasets/{name}/sources"),
     "create_eval": ("POST", "/v1/evals"),
     "create_run": ("POST", "/v1/runs"),
+    "create_trainer": ("POST", "/v1/trainers"),
     "create_upload": ("POST", "/v1/uploads"),
     "delete_artifact": ("DELETE", "/v1/artifacts/{id}"),
     "delete_secret": ("DELETE", "/v1/secrets/{name}"),
@@ -1784,6 +2244,8 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "get_run": ("GET", "/v1/runs/{id}"),
     "get_secret": ("GET", "/v1/secrets/{name}"),
     "get_source": ("GET", "/v1/sources/{id}"),
+    "get_trainer": ("GET", "/v1/trainers/{id}"),
+    "get_trainer_op": ("GET", "/v1/trainers/{id}/ops/{op_id}"),
     "get_usage_summary": ("GET", "/v1/usage/summary"),
     "list_api_keys": ("GET", "/v1/keys"),
     "list_artifacts": ("GET", "/v1/artifacts"),
@@ -1801,6 +2263,8 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "list_runs": ("GET", "/v1/runs"),
     "list_secrets": ("GET", "/v1/secrets"),
     "list_sources": ("GET", "/v1/sources"),
+    "list_trainer_ops": ("GET", "/v1/trainers/{id}/ops"),
+    "list_trainers": ("GET", "/v1/trainers"),
     "list_usage": ("GET", "/v1/usage"),
     "plan_eval": ("POST", "/v1/evals/plan"),
     "plan_run": ("POST", "/v1/runs/plan"),
@@ -1813,6 +2277,13 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "score_dataset": ("POST", "/v1/datasets/{name}/score"),
     "set_secret": ("POST", "/v1/secrets"),
     "sync_source": ("POST", "/v1/sources/{id}/sync"),
+    "trainer_export": ("POST", "/v1/trainers/{id}/export"),
+    "trainer_forward": ("POST", "/v1/trainers/{id}/forward"),
+    "trainer_forward_backward": ("POST", "/v1/trainers/{id}/forward_backward"),
+    "trainer_optim_step": ("POST", "/v1/trainers/{id}/optim_step"),
+    "trainer_render": ("POST", "/v1/trainers/{id}/render"),
+    "trainer_sample": ("POST", "/v1/trainers/{id}/sample"),
+    "trainer_save_state": ("POST", "/v1/trainers/{id}/save_state"),
     "update_source": ("PATCH", "/v1/sources/{id}"),
 }
 """Public operationId (snake_case) -> (HTTP method, path template)."""
@@ -1834,6 +2305,8 @@ LIST_RUN_METRICS_MAX_POINTS_MAX = 5000
 LIST_RUNS_LIMIT_MAX = 200
 LIST_SECRETS_LIMIT_MAX = 200
 LIST_SOURCES_LIMIT_MAX = 200
+LIST_TRAINER_OPS_LIMIT_MAX = 200
+LIST_TRAINERS_LIMIT_MAX = 200
 LIST_USAGE_LIMIT_MAX = 200
 
 
@@ -1850,6 +2323,10 @@ class GeneratedApiClient:
     def cancel_run(self, id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> Run:
         """Cancel a training run (a running attempt is stopped and billed)."""
         return cast("Run", self._t.request("POST", f"/v1/runs/{quote_path_param(id, 'id')}/cancel", headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def close_trainer(self, id: str, body: CloseTrainerRequest | Mapping[str, Any] | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> Trainer:
+        """Close a trainer: run the ops already submitted (or fail them with abort), save the final state, release the GPU."""
+        return cast("Trainer", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/close", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def count_runs(self, *, q: str | None = None, timeout: float | None = None) -> RunCounts:
         """Count the workspace's runs per status."""
@@ -1882,6 +2359,10 @@ class GeneratedApiClient:
     def create_run(self, body: PlanRunRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Run:
         """Create and enqueue a training run (pins the dataset version)."""
         return cast("Run", self._t.request("POST", "/v1/runs", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def create_trainer(self, body: CreateTrainerRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Trainer:
+        """Start a trainer: a LoRA on one GPU that you drive op by op."""
+        return cast("Trainer", self._t.request("POST", "/v1/trainers", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def create_upload(self, body: CreateUploadRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> UploadTicket:
         """Get an upload URL for a file to import (PUT the bytes, then create a dataset or artifact import)."""
@@ -1942,6 +2423,14 @@ class GeneratedApiClient:
     def get_source(self, id: str, *, timeout: float | None = None) -> Source:
         """Get a source and its latest sync."""
         return cast("Source", self._t.request("GET", f"/v1/sources/{quote_path_param(id, 'id')}", timeout=timeout))
+
+    def get_trainer(self, id: str, *, timeout: float | None = None) -> Trainer:
+        """Get a trainer."""
+        return cast("Trainer", self._t.request("GET", f"/v1/trainers/{quote_path_param(id, 'id')}", timeout=timeout))
+
+    def get_trainer_op(self, id: str, op_id: str, *, wait: float | None = None, timeout: float | None = None) -> TrainerOp:
+        """Get an op; with wait, long-poll until it finishes."""
+        return cast("TrainerOp", self._t.request("GET", f"/v1/trainers/{quote_path_param(id, 'id')}/ops/{quote_path_param(op_id, 'op_id')}", query={"wait": wait}, timeout=timeout))
 
     def get_usage_summary(self, *, from_: str | None = None, to: str | None = None, group_by: Literal['day', 'week', 'month', 'model', 'recipe', 'kind'] | None = None, timeout: float | None = None) -> UsageSummary:
         """Total cost and tokens over a period (default: this UTC month), by kind, the top runs and evals, and optional groups."""
@@ -2016,7 +2505,15 @@ class GeneratedApiClient:
         """List sources (newest first), optionally for one dataset."""
         return cast("ListSourcesResponse", self._t.request("GET", "/v1/sources", query={"limit": limit, "cursor": cursor, "dataset": dataset}, timeout=timeout))
 
-    def list_usage(self, *, limit: int | None = None, cursor: str | None = None, from_: str | None = None, to: str | None = None, run_id: str | None = None, eval_id: str | None = None, kind: Literal['training', 'eval', 'scoring', 'labeling', 'teacher'] | None = None, timeout: float | None = None) -> ListUsageResponse:
+    def list_trainer_ops(self, id: str, *, limit: int | None = None, cursor: str | None = None, after_seq: int | None = None, wait: float | None = None, timeout: float | None = None) -> ListTrainerOpsResponse:
+        """List a trainer's ops (newest first), or with after_seq the finished ones after it, in order, waiting for the first."""
+        return cast("ListTrainerOpsResponse", self._t.request("GET", f"/v1/trainers/{quote_path_param(id, 'id')}/ops", query={"limit": limit, "cursor": cursor, "after_seq": after_seq, "wait": wait}, timeout=timeout))
+
+    def list_trainers(self, *, limit: int | None = None, cursor: str | None = None, q: str | None = None, timeout: float | None = None) -> ListTrainersResponse:
+        """List trainers (newest first)."""
+        return cast("ListTrainersResponse", self._t.request("GET", "/v1/trainers", query={"limit": limit, "cursor": cursor, "q": q}, timeout=timeout))
+
+    def list_usage(self, *, limit: int | None = None, cursor: str | None = None, from_: str | None = None, to: str | None = None, run_id: str | None = None, eval_id: str | None = None, kind: Literal['training', 'trainer', 'eval', 'scoring', 'labeling', 'teacher'] | None = None, timeout: float | None = None) -> ListUsageResponse:
         """List billed usage, newest first (filter by period, run, eval or kind): one record per billed increment of a run or eval attempt."""
         return cast("ListUsageResponse", self._t.request("GET", "/v1/usage", query={"limit": limit, "cursor": cursor, "from": from_, "to": to, "run_id": run_id, "eval_id": eval_id, "kind": kind}, timeout=timeout))
 
@@ -2063,6 +2560,34 @@ class GeneratedApiClient:
     def sync_source(self, id: str, body: SyncSourceRequest | Mapping[str, Any] | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> ImportJob:
         """Sync now: queue an import of new traces and scores (returns the running one if a sync is in progress)."""
         return cast("ImportJob", self._t.request("POST", f"/v1/sources/{quote_path_param(id, 'id')}/sync", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def trainer_export(self, id: str, body: TrainerExportRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
+        """Release the current adapter as a peft_lora artifact."""
+        return cast("TrainerOp", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/export", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def trainer_forward(self, id: str, body: ForwardRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
+        """Per-token log-probs of a batch (current, base or initial weights); no gradient."""
+        return cast("TrainerOp", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/forward", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def trainer_forward_backward(self, id: str, body: ForwardBackwardRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
+        """Add the gradient of a loss over a batch (gradients accumulate until optim_step)."""
+        return cast("TrainerOp", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/forward_backward", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def trainer_optim_step(self, id: str, body: OptimStepRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
+        """One AdamW step from the accumulated gradients."""
+        return cast("TrainerOp", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/optim_step", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def trainer_render(self, id: str, body: TrainerRenderRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
+        """Render chats with the base's chat template: the exact tokens and weights a messages datum trains."""
+        return cast("TrainerOp", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/render", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def trainer_sample(self, id: str, body: SampleRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
+        """Sample from the current weights, in op order."""
+        return cast("TrainerOp", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/sample", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def trainer_save_state(self, id: str, body: SaveStateRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
+        """Save the weights, optimizer, pending gradients and step as a checkpoint."""
+        return cast("TrainerOp", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/save_state", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def update_source(self, id: str, body: UpdateSourceRequest | Mapping[str, Any], *, timeout: float | None = None) -> Source:
         """Change a source's filters, sampling, record caps or schedule (from its next sync)."""

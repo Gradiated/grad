@@ -23,6 +23,7 @@ import { registerRunRoutes } from "./routes/runs.js";
 import { registerSecretRoutes } from "./routes/secrets.js";
 import { registerSourceRoutes } from "./routes/sources.js";
 import { registerTrainerJobRoutes } from "./routes/trainer-jobs.js";
+import { registerTrainerRoutes } from "./routes/trainers.js";
 import { registerUsageRoutes } from "./routes/usage.js";
 import { createServices, type Services } from "./services/index.js";
 import { registerMetricsEndpoints } from "./telemetry/endpoint.js";
@@ -39,6 +40,15 @@ export const API_VERSION = "0.2.0-alpha.9";
 const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 /** SDKs push records in 8-16 MiB batches; bigger files go through upload tickets. */
 export const MAX_JSON_BODY_BYTES = 32 * 1024 * 1024;
+/** A trainer op's body (an RL batch of 32 x 8K tokens is about 6 MiB). */
+export const MAX_TRAINER_BODY_BYTES = 16 * 1024 * 1024;
+/** Large trainer op bodies handled at once per replica. */
+const TRAINER_BODY_SLOTS = 4;
+
+/** Trainer op requests and worker results: binary tensors, their own gate. */
+const isTrainerPayload = (path: string): boolean =>
+  path.startsWith("/v1/trainers/") ||
+  /^\/v1\/trainer-jobs\/[^/]+\/ops\//.test(path);
 /** Large bodies handled at once per replica (src/http-guards.ts). */
 const LARGE_BODY_SLOTS = 2;
 
@@ -165,6 +175,21 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
   }
 
   app.use(
+    "/v1/trainers/*",
+    bodyLimit({
+      maxSize: MAX_TRAINER_BODY_BYTES,
+      onError: (c) =>
+        problemResponse(
+          c,
+          413,
+          "payload_too_large",
+          "Request payload too large",
+          `Trainer op bodies are limited to ${MAX_TRAINER_BODY_BYTES / (1024 * 1024)} MiB; split the batch across several forward_backward calls (pass the whole batch's loss scale to each).`,
+        ),
+    }),
+  );
+
+  app.use(
     "/v1/*",
     bodyLimit({
       maxSize: MAX_JSON_BODY_BYTES,
@@ -255,7 +280,14 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
     }
   });
 
-  app.use("/v1/*", largeBodyGate(LARGE_BODY_SLOTS));
+  // Trainer ops carry binary tensors (base64 strings, about twice their size
+  // in heap once parsed, not ten times): they wait on a gate of their own,
+  // so RL batches don't queue behind dataset pushes or each other as much.
+  app.use("/v1/*", largeBodyGate(LARGE_BODY_SLOTS, isTrainerPayload));
+  app.use(
+    "/v1/*",
+    largeBodyGate(TRAINER_BODY_SLOTS, (path) => !isTrainerPayload(path)),
+  );
 
   // Worker routes check the platform scope before body validation so tenants
   // learn nothing about the protocol from validation errors.
@@ -276,6 +308,7 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
   registerEvalRoutes(app, services);
   registerSecretRoutes(app, services);
   registerSourceRoutes(app, services);
+  registerTrainerRoutes(app, services);
 
   app.doc31("/openapi.json", {
     openapi: "3.1.0",

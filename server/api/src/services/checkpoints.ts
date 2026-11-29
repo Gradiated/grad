@@ -162,6 +162,12 @@ export const createCheckpointService = (
         );
       }
 
+      if (checkpoint.run_id === null) {
+        throw conflict(
+          "checkpoint_not_exportable",
+          `Checkpoint '${checkpointId}' is a trainer's saved state; release its weights with the trainer's export (or create a trainer from_checkpoint and export it).`,
+        );
+      }
       const run = await loadRun(workspaceId, checkpoint.run_id);
       const releaseName = name ?? run.name;
       // Checkpoints are never servable: the release gets its own copy under
