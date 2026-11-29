@@ -1195,8 +1195,12 @@ class Trainer(APIObject):
         if op.get("status") in _FINISHED:
             self._settle(fut, op)
         else:
+            op_id = str(op["id"])
             with self._state_lock:
-                self._lane[str(op["id"])] = fut
+                existing = self._lane.get(op_id)
+                if existing is not None:
+                    return existing
+                self._lane[op_id] = fut
         return fut
 
     def _start_pump(self) -> None:

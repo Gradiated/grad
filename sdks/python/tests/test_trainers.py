@@ -8,6 +8,7 @@ import concurrent.futures
 import importlib.util
 import json
 import struct
+import threading
 import unittest
 from typing import Any
 from unittest import mock
@@ -91,6 +92,7 @@ class FakeTrainerServer:
         self.lane_faults: list[Any] = []
         self.released: list[int] = []
         self.waits: list[list[str]] = []
+        self._lock = threading.Lock()
 
     def finish(self, seq: int, *, result: Any = None, error: dict[str, Any] | None = None, result_url: str | None = None) -> None:
         op = self.ops[seq]
@@ -164,6 +166,10 @@ class FakeTrainerServer:
         return {"type": "sample", "results": [{"prompt_tokens": i32(prompt_tokens), "reset": False, "samples": [{"tokens": i32([7, 8]), "logprobs": f32([-0.5, -0.25]), "text": "x", "finish_reason": "stop", "message": msg, "parsed": True}]}]}
 
     def __call__(self, sent: Sent) -> Reply | BaseException:
+        with self._lock:
+            return self._handle(sent)
+
+    def _handle(self, sent: Sent) -> Reply | BaseException:
         path = sent.path
         if sent.url.startswith("https://storage.test/"):
             return json_reply(self.storage[sent.url])
@@ -1025,20 +1031,18 @@ class ResultAndPollResilience(unittest.TestCase):
         self.assertEqual(out.checkpoint.id, "ckpt_1")
 
     def test_concurrent_lane_submissions_and_polls_are_thread_safe(self) -> None:
-        import threading
-
         trainer, server, _ = setup()
         server.auto = False
         snap = trainer.snapshot()
         server.finish(1)
+        server.auto = True
         errors: list[BaseException] = []
 
         def worker() -> None:
             try:
                 for _ in range(15):
                     fut = snap.sample([[1, 2]], max_tokens=2)
-                    server.auto = True
-                    out = fut.result()
+                    out = fut.result(timeout=5.0)
                     self.assertEqual(len(out.results), 1)
             except BaseException as exc:
                 errors.append(exc)
@@ -1047,8 +1051,17 @@ class ResultAndPollResilience(unittest.TestCase):
         for t in threads:
             t.start()
         for t in threads:
-            t.join()
+            t.join(timeout=10.0)
+            self.assertFalse(t.is_alive())
         self.assertEqual(errors, [])
+
+        # Duplicate request_key returning an already-tracked lane op must reuse its Future instead of orphaning the first.
+        server.auto = False
+        f1 = snap.sample([[1, 2]], max_tokens=2, request_key="dup-key")
+        f2 = snap.sample([[1, 2]], max_tokens=2, request_key="dup-key")
+        self.assertIs(f1, f2)
+        server.auto = True
+        self.assertEqual(len(f1.result(timeout=5.0).results), 1)
 
     def test_trainer_phase2_fields_and_empty_batch_custom_loss(self) -> None:
         trainer, _, sender = setup()
