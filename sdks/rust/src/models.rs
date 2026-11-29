@@ -9,6 +9,45 @@ pub use crate::generated::*;
 /// One locally computed score for `POST /v1/evals/{id}/scores`.
 pub type LocalScore = PostEvalScoresRequestScoresItem;
 
+/// Token/cost usage reported on one client-posted env-eval output.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientEvalOutputUsage {
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
+/// One client-posted rollout output for `POST /v1/evals/{id}/outputs`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientEvalOutputInput {
+    pub model: String,
+    pub task_index: i64,
+    pub task_id: String,
+    pub sample_index: i64,
+    pub record: serde_json::Map<String, Value>,
+    pub input: Vec<serde_json::Map<String, Value>>,
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_output: Option<Value>,
+    pub scores: std::collections::BTreeMap<String, f64>,
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trajectory: Option<EvalTrajectory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ClientEvalOutputUsage>,
+}
+
+/// Response from `POST /v1/evals/{id}/outputs`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PostEvalOutputsResponse {
+    pub accepted: i64,
+    pub generated: i64,
+}
+
 impl RunStatus {
     /// `completed`, `failed`, `cancelled`, `stopped_budget` or `stopped_balance`.
     pub fn is_terminal(&self) -> bool {

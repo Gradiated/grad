@@ -1,11 +1,16 @@
 import type {
+  ClientEvalOutputInput,
   DatasetRecord,
+  EvalBaselineRef,
+  EvalEnvConfig,
+  EvalGateInput,
   EvalOutput,
   EvalRun,
   EvalStatus,
   EvalTaskOutcome,
   PlanEvalRequest,
   PlanEvalResponse,
+  PostEvalOutputsResponse,
   PostEvalScoresRequest,
   PostEvalScoresResponse,
 } from "../generated/models.js";
@@ -13,6 +18,8 @@ import { LIST_EVAL_OUTPUTS_LIMIT_MAX } from "../generated/client.js";
 
 /** Scores per `POST /v1/evals/{id}/scores` (the server takes up to 10,000). */
 const SCORES_PER_REQUEST = 1000;
+/** Outputs per `POST /v1/evals/{id}/outputs` (the server takes up to 256). */
+const OUTPUTS_PER_REQUEST = 256;
 import { APIUserAbortError, type RequestOptions } from "../transport.js";
 import type { Core } from "../core.js";
 import { EvalFailedError, GradUsageError } from "../errors.js";
@@ -29,6 +36,9 @@ export interface EvalParams {
   name?: string;
   models: ArtifactRef[];
   baseline?: ArtifactRef;
+  baselineEval?: EvalBaselineRef;
+  gate?: EvalGateInput;
+  env?: EvalEnvConfig;
   dataset: DatasetRef;
   datasetVersion?: number;
   /** Server-side checks, judges, and local functions (scored by `wait()` in this process). */
@@ -54,6 +64,9 @@ const buildEvalBody = (params: EvalParams): { body: PlanEvalRequest; local: Map<
       models: params.models.map(artifactRef),
       ...(params.name !== undefined ? { name: params.name } : {}),
       ...(params.baseline !== undefined ? { baseline: artifactRef(params.baseline) } : {}),
+      ...(params.baselineEval !== undefined ? { baselineEval: params.baselineEval } : {}),
+      ...(params.gate !== undefined ? { gate: params.gate } : {}),
+      ...(params.env !== undefined ? { env: params.env } : {}),
       dataset: datasetName(params.dataset),
       ...(params.datasetVersion !== undefined ? { datasetVersion: params.datasetVersion } : {}),
       ...(rubric ? { rubric: rubric.wire } : {}),
@@ -204,6 +217,17 @@ export class Eval {
     return this;
   }
 
+  /** Posts client-side rollout outputs for an `env`-mode eval, 256 per request. */
+  async postOutputs(outputs: readonly ClientEvalOutputInput[], options?: RequestOptions): Promise<PostEvalOutputsResponse> {
+    return new EvalsResource(this.#core).postOutputs(this.id, outputs, options);
+  }
+
+  /** Finalizes an `env`-mode eval once all expected outputs are posted (or queues it for judging). */
+  async complete(options?: RequestOptions): Promise<this> {
+    Object.assign(this, await this.#core.api.completeEval(this.id, {}, options));
+    return this;
+  }
+
   /** Failing tasks (score below `threshold`, default the eval's pass threshold). */
   async failures(options: { model?: string; threshold?: number } & RequestOptions = {}): Promise<EvalFailures> {
     return new EvalsResource(this.#core).failures(this.id, options);
@@ -329,6 +353,26 @@ export class EvalsResource {
     return { ...result, accepted };
   }
 
+  /**
+   * Posts client-side rollout outputs for an `env`-mode eval, 256 per request. Returns the
+   * last response with `accepted` summed over every request.
+   */
+  async postOutputs(id: string, outputs: readonly ClientEvalOutputInput[], options?: RequestOptions): Promise<PostEvalOutputsResponse> {
+    let result: PostEvalOutputsResponse | undefined;
+    let accepted = 0;
+    for (let start = 0; start < outputs.length; start += OUTPUTS_PER_REQUEST) {
+      result = await this.core.api.postEvalOutputs(id, { outputs: outputs.slice(start, start + OUTPUTS_PER_REQUEST) }, options);
+      accepted += result.accepted;
+    }
+    if (!result) throw new GradUsageError("postOutputs needs at least one output.", "invalid_request");
+    return { ...result, accepted };
+  }
+
+  /** Finalizes an `env`-mode eval once all expected outputs are posted (or queues it for judging). */
+  async complete(id: string, options?: RequestOptions): Promise<Eval> {
+    return new Eval(this.core, await this.core.api.completeEval(id, {}, options));
+  }
+
   async failures(id: string, options: { model?: string; threshold?: number } & RequestOptions = {}): Promise<EvalFailures> {
     const { model, threshold, ...request } = options;
     const fetchPage = (cursor: string | undefined) =>
@@ -353,12 +397,17 @@ export class EvalsResource {
     }, request.signal);
   }
 
-  outputs(id: string, options: { model?: string; limit?: number } & RequestOptions = {}): Paginator<EvalOutput> {
-    const { model, limit, ...request } = options;
+  outputs(id: string, options: { model?: string; fields?: "key"; limit?: number } & RequestOptions = {}): Paginator<EvalOutput> {
+    const { model, fields, limit, ...request } = options;
     return new Paginator(async (cursor) => {
       const page = await this.core.api.listEvalOutputs(
         id,
-        { ...(model !== undefined ? { model } : {}), ...(limit !== undefined ? { limit } : {}), ...(cursor ? { cursor } : {}) },
+        {
+          ...(model !== undefined ? { model } : {}),
+          ...(fields !== undefined ? { fields } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          ...(cursor ? { cursor } : {}),
+        },
         request,
       );
       return { data: page.data, nextCursor: page.nextCursor };

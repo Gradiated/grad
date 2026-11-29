@@ -30,6 +30,24 @@ type (
 	EvalScore = generated.PostEvalScoresRequestScoresItem
 	// PostEvalScoresResponse is what posting scores returns: Accepted, the eval's Status and PendingLocalScores.
 	PostEvalScoresResponse = generated.PostEvalScoresResponse
+	// EvalEnvConfig configures a client-driven agent eval (mode "env").
+	EvalEnvConfig = generated.EvalEnvConfig
+	// EvalBaselineRef pairs per-task scores against a stored completed eval's model.
+	EvalBaselineRef = generated.EvalBaselineRef
+	// EvalGateInput configures a regression gate against the baseline or baseline_eval.
+	EvalGateInput = generated.EvalGateInput
+	// EvalGateResult is the evaluated gate outcome on a finished eval.
+	EvalGateResult = generated.EvalGateResult
+	// EvalGateRule is "significant" (default) or "delta".
+	EvalGateRule = generated.EvalGateRule
+	// EvalTrajectory is the full multi-turn trajectory attached to a client eval output.
+	EvalTrajectory = generated.EvalTrajectory
+	// ClientEvalOutputInput is one client-posted rollout output for an env-mode eval.
+	ClientEvalOutputInput = generated.ClientEvalOutputInput
+	// ClientEvalOutputInputUsage reports token/cost usage for a client eval output.
+	ClientEvalOutputInputUsage = generated.ClientEvalOutputInputUsage
+	// PostEvalOutputsResponse is what posting client eval outputs returns: Accepted and Generated.
+	PostEvalOutputsResponse = generated.PostEvalOutputsResponse
 )
 
 // Float returns a pointer to v, for optional numeric fields where 0 is meaningful.
@@ -191,9 +209,12 @@ func NumericMatch(field string) ScorerFunc {
 
 // EvalParams describes an evaluation.
 type EvalParams struct {
-	Name     string
-	Models   []string
-	Baseline string
+	Name         string
+	Models       []string
+	Baseline     string
+	BaselineEval *EvalBaselineRef
+	Gate         *EvalGateInput
+	Env          *EvalEnvConfig
 	// Dataset supplies the tasks (required): a *Dataset or DatasetName("name").
 	Dataset        DatasetRef
 	DatasetVersion int
@@ -216,7 +237,8 @@ func (p EvalParams) wire() (*generated.PlanEvalRequest, map[string]ScorerFunc, e
 	if err != nil {
 		return nil, nil, err
 	}
-	req := &generated.PlanEvalRequest{Dataset: p.Dataset.datasetName(), Name: optString(p.Name), Models: p.Models, Baseline: optString(p.Baseline), DatasetVersion: optInt(p.DatasetVersion),
+	req := &generated.PlanEvalRequest{Dataset: p.Dataset.datasetName(), Name: optString(p.Name), Models: p.Models, Baseline: optString(p.Baseline),
+		BaselineEval: p.BaselineEval, Gate: p.Gate, Env: p.Env, DatasetVersion: optInt(p.DatasetVersion),
 		Rubric: items, Samples: optInt(p.Samples), Temperature: p.Temperature, MaxTokens: optInt(p.MaxTokens), Limit: optInt(p.Limit),
 		PassThreshold: p.PassThreshold}
 	return req, local, nil
@@ -361,6 +383,77 @@ func (s *EvalsService) PostScores(ctx context.Context, id string, scores []EvalS
 	}
 	last.Accepted = accepted
 	return last, nil
+}
+
+// outputsPerRequest is how many client outputs PostOutputs sends per request (server limit: 256).
+const outputsPerRequest = 256
+
+// PostOutputs posts client-side rollout outputs for an env-mode eval, 256 per request.
+// It returns the last response with Accepted summed over every request.
+func (s *EvalsService) PostOutputs(ctx context.Context, id string, outputs []ClientEvalOutputInput) (*PostEvalOutputsResponse, error) {
+	if len(outputs) == 0 {
+		return nil, newError("invalid_request", "PostOutputs needs at least one output")
+	}
+	api, err := s.c.api()
+	if err != nil {
+		return nil, err
+	}
+	var last *PostEvalOutputsResponse
+	accepted := 0
+	for start := 0; start < len(outputs); start += outputsPerRequest {
+		chunk := outputs[start:min(start+outputsPerRequest, len(outputs))]
+		last, err = api.PostEvalOutputs(ctx, id, &generated.PostEvalOutputsRequest{Outputs: chunk})
+		if err != nil {
+			return nil, err
+		}
+		accepted += last.Accepted
+	}
+	last.Accepted = accepted
+	return last, nil
+}
+
+// Complete finalizes an env-mode eval once all expected outputs are posted (or queues it for judging).
+func (s *EvalsService) Complete(ctx context.Context, id string) (*Eval, error) {
+	api, err := s.c.api()
+	if err != nil {
+		return nil, err
+	}
+	e, err := api.CompleteEval(ctx, id, &generated.CompleteEvalRequest{})
+	if err != nil {
+		return nil, err
+	}
+	return s.c.eval(e, nil), nil
+}
+
+// OutputKeys iterates over lightweight output keys (fields=key) for resuming an env-mode eval.
+func (s *EvalsService) OutputKeys(ctx context.Context, id, model string) iter.Seq2[EvalOutput, error] {
+	return paginate(ctx, func(ctx context.Context, cursor *string) ([]EvalOutput, *string, error) {
+		api, err := s.c.api()
+		if err != nil {
+			return nil, nil, err
+		}
+		fields := generated.ListEvalOutputsParamsFieldsKey
+		page, err := api.ListEvalOutputs(ctx, id, &generated.ListEvalOutputsParams{Cursor: cursor, Model: optString(model), Fields: &fields})
+		if err != nil {
+			return nil, nil, err
+		}
+		return page.Data, page.NextCursor, nil
+	})
+}
+
+// PostOutputs posts client-side rollout outputs for this eval; see EvalsService.PostOutputs.
+func (e *Eval) PostOutputs(ctx context.Context, outputs []ClientEvalOutputInput) (*PostEvalOutputsResponse, error) {
+	return e.c.Evals.PostOutputs(ctx, e.ID, outputs)
+}
+
+// Complete finalizes this env-mode eval and updates e in place; see EvalsService.Complete.
+func (e *Eval) Complete(ctx context.Context) error {
+	done, err := e.c.Evals.Complete(ctx, e.ID)
+	if err != nil {
+		return err
+	}
+	e.EvalRun = done.EvalRun
+	return nil
 }
 
 // Wait fetches an eval and waits for it (pass WithRubric for its local scorers).

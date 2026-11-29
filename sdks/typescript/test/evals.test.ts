@@ -245,4 +245,70 @@ describe("evals", () => {
     await grad.evals.plan({ models: ["m"], dataset: "d", rubric: [{ name: "ok", kind: "validator", validator: "json" }] });
     expect(server.lastBody<{ rubric: unknown }>("POST", "/v1/evals/plan").rubric).toEqual([{ name: "ok", kind: "validator", validator: "json" }]);
   });
+
+  it("supports env-mode eval wire: env/baselineEval/gate, chunked postOutputs, fields=key and complete", async () => {
+    const awaitingOutputs = { ...awaiting, mode: "env", status: "awaiting_outputs" };
+    const gatedDone = {
+      ...completed,
+      mode: "env",
+      gate: { max_drop: 0.02, rule: "significant", passed: true, regressed: [], paired_tasks: 40, min_detectable_drop: 0.015 },
+    };
+    const server = new FakeServer()
+      .on("POST", "/v1/evals", json(awaitingOutputs, 202))
+      .on("GET", `${EVAL}/outputs`, json({ data: [{ id: "out_0", eval_id: awaiting.id, task_index: 0, task_id: "t0", model: "cand@1", sample_index: 0 }], next_cursor: null }))
+      .on("POST", `${EVAL}/outputs`, (call) => {
+        const n = (JSON.parse(call.body ?? "{}") as { outputs: unknown[] }).outputs.length;
+        return json({ accepted: n, generated: n });
+      })
+      .on("POST", `${EVAL}/complete`, json(gatedDone));
+    const { grad } = makeGrad(server);
+
+    const ev = await grad.evals.create({
+      models: ["cand@1"],
+      dataset: "calc-holdout",
+      env: { name: "calc_env:env", maxTurns: 4, fingerprint: "sha256:abc" },
+      baselineEval: { id: "ev_base", model: "base@0" },
+      gate: { maxDrop: 0.02, rule: "significant" },
+      rubric: [{ name: "correct", kind: "code", runtime: "local" }],
+    });
+    expect(ev.status).toBe("awaiting_outputs");
+    expect(server.lastBody("POST", "/v1/evals")).toMatchObject({
+      env: { name: "calc_env:env", max_turns: 4, fingerprint: "sha256:abc" },
+      baseline_eval: { id: "ev_base", model: "base@0" },
+      gate: { max_drop: 0.02, rule: "significant" },
+    });
+
+    const keys = await grad.evals.outputs(ev.id, { fields: "key" }).all();
+    expect(keys).toHaveLength(1);
+    expect(server.callsTo("GET", `${EVAL}/outputs`)[0]?.url.searchParams.get("fields")).toBe("key");
+
+    const batch = Array.from({ length: 300 }, (_, i) => ({
+      model: "cand@1",
+      taskIndex: i,
+      taskId: `t_${i}`,
+      sampleIndex: 0,
+      record: { prompt: `q${i}` },
+      input: [{ role: "user", content: `q${i}` }],
+      output: "42",
+      scores: { correct: 1 },
+      error: null,
+      trajectory: { messages: [{ role: "user", content: `q${i}` }], turns: 1, finishReason: "done" },
+      usage: { promptTokens: 5, completionTokens: 2 },
+    }));
+    const posted = await ev.postOutputs(batch);
+    expect(posted.accepted).toBe(300);
+    expect(server.callsTo("POST", `${EVAL}/outputs`).map((c) => (JSON.parse(c.body ?? "{}") as { outputs: unknown[] }).outputs.length)).toEqual([256, 44]);
+    await expect(ev.postOutputs([])).rejects.toBeInstanceOf(GradUsageError);
+
+    const finished = await ev.complete();
+    expect(finished.status).toBe("completed");
+    expect(finished.gate).toEqual({
+      maxDrop: 0.02,
+      rule: "significant",
+      passed: true,
+      regressed: [],
+      pairedTasks: 40,
+      minDetectableDrop: 0.015,
+    });
+  });
 });

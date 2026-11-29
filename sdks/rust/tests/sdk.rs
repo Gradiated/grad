@@ -1759,3 +1759,126 @@ async fn trainers_list_get_ops_and_close() {
         Err(Error::InvalidInput(_))
     ));
 }
+
+#[tokio::test]
+async fn env_eval_wire_outputs_keys_complete_and_gate() {
+    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("POST", "/v1/evals") => Reply::json(
+            202,
+            json!({
+                "id": "ev_env1",
+                "name": "calc-agent",
+                "mode": "env",
+                "status": "awaiting_outputs",
+                "models": ["cand@1"],
+                "samples": 1,
+                "pass_threshold": 0.5,
+                "total_cost_usd": 0.0,
+                "summary": [],
+                "progress": {"generated": 0, "total_outputs": 300, "pending_local_scores": 0},
+                "env": {"name": "calc_env:env", "max_turns": 4, "fingerprint": "sha256:abc"},
+                "baseline_eval": {"id": "ev_base", "model": "base@0"},
+                "created_at": "2026-11-29T00:00:00Z"
+            }),
+        ),
+        ("GET", "/v1/evals/ev_env1/outputs") => Reply::json(
+            200,
+            json!({
+                "data": [{"id": "out_0", "eval_id": "ev_env1", "task_index": 0, "task_id": "t0", "model": "cand@1", "sample_index": 0}],
+                "next_cursor": null
+            }),
+        ),
+        ("POST", "/v1/evals/ev_env1/outputs") => {
+            let n = r.json()["outputs"].as_array().unwrap().len();
+            Reply::json(200, json!({"accepted": n, "generated": n}))
+        }
+        ("POST", "/v1/evals/ev_env1/complete") => Reply::json(
+            200,
+            json!({
+                "id": "ev_env1",
+                "name": "calc-agent",
+                "mode": "env",
+                "status": "completed",
+                "models": ["cand@1"],
+                "samples": 1,
+                "pass_threshold": 0.5,
+                "total_cost_usd": 0.0,
+                "summary": [],
+                "progress": {"generated": 300, "total_outputs": 300, "pending_local_scores": 0},
+                "gate": {"max_drop": 0.02, "rule": "significant", "passed": true, "regressed": [], "paired_tasks": 40, "min_detectable_drop": 0.015},
+                "created_at": "2026-11-29T00:00:00Z"
+            }),
+        ),
+        _ => Reply::problem(404, "nf", &format!("{} {}", r.method, r.path())),
+    });
+    let c = client(&srv.url);
+    let req = PlanEvalRequest {
+        models: vec!["cand@1".into()],
+        dataset: "calc-holdout".into(),
+        env: Some(EvalEnvConfig {
+            name: "calc_env:env".into(),
+            max_turns: 4,
+            fingerprint: Some("sha256:abc".into()),
+        }),
+        baseline_eval: Some(EvalBaselineRef {
+            id: "ev_base".into(),
+            model: "base@0".into(),
+        }),
+        gate: Some(EvalGateInput {
+            max_drop: Some(0.02),
+            rule: Some(EvalGateRule::Significant),
+        }),
+        ..Default::default()
+    };
+    let ev = c
+        .evals()
+        .create(&req, &CreateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(ev.status, EvalStatus::AwaitingOutputs);
+    assert_eq!(ev.mode, EvalMode::Env);
+
+    let keys = c
+        .evals()
+        .output_keys("ev_env1", None, &ListParams::default())
+        .await
+        .unwrap();
+    assert_eq!(keys.data.len(), 1);
+    assert_eq!(keys.data[0].task_index, 0);
+    assert_eq!(
+        srv.last("GET", "/v1/evals/ev_env1/outputs")
+            .unwrap()
+            .query(),
+        "fields=key"
+    );
+
+    let batch: Vec<ClientEvalOutputInput> = (0..300)
+        .map(|i| ClientEvalOutputInput {
+            model: "cand@1".into(),
+            task_index: i,
+            task_id: format!("t_{i}"),
+            sample_index: 0,
+            output: Some("42".into()),
+            ..Default::default()
+        })
+        .collect();
+    let res = c.evals().post_outputs("ev_env1", &batch).await.unwrap();
+    assert_eq!(res.accepted, 300);
+    let sizes: Vec<usize> = srv
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path() == "/v1/evals/ev_env1/outputs")
+        .map(|r| r.json()["outputs"].as_array().unwrap().len())
+        .collect();
+    assert_eq!(sizes, vec![256, 44]);
+    assert!(matches!(
+        c.evals().post_outputs("ev_env1", &[]).await,
+        Err(Error::InvalidInput(_))
+    ));
+
+    let finished = c.evals().complete("ev_env1").await.unwrap();
+    assert_eq!(finished.status, EvalStatus::Completed);
+    let gate = finished.gate.unwrap();
+    assert_eq!(gate.passed, Some(true));
+    assert_eq!(gate.paired_tasks, Some(40));
+}

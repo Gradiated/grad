@@ -371,3 +371,87 @@ func TestEvalPostScoresChunksAndSumsAccepted(t *testing.T) {
 		t.Fatal("PostScores with no scores should fail")
 	}
 }
+
+func TestEvalEnvModeWireOutputsKeysCompleteAndGate(t *testing.T) {
+	ctx := context.Background()
+	awaiting := wireMap(t, "eval-awaiting-scores.json")
+	awaiting["mode"] = "env"
+	awaiting["status"] = "awaiting_outputs"
+	done := wireMap(t, "eval-completed.json")
+	done["mode"] = "env"
+	done["gate"] = map[string]any{
+		"max_drop": 0.02, "rule": "significant", "passed": true,
+		"regressed": []string{}, "paired_tasks": 40, "min_detectable_drop": 0.015,
+	}
+	f := newFake(t, map[string]route{
+		"POST /v1/evals": jsonValue(202, awaiting),
+		"GET /v1/evals/" + awaiting["id"].(string) + "/outputs": jsonValue(200, map[string]any{
+			"data":        []map[string]any{{"id": "out_0", "eval_id": awaiting["id"], "task_index": 0, "task_id": "t0", "model": "cand@1", "sample_index": 0}},
+			"next_cursor": nil,
+		}),
+		"POST /v1/evals/" + awaiting["id"].(string) + "/outputs": func(w http.ResponseWriter, r *http.Request, body []byte) {
+			var req struct {
+				Outputs []any `json:"outputs"`
+			}
+			_ = json.Unmarshal(body, &req)
+			jsonValue(200, map[string]any{"accepted": len(req.Outputs), "generated": len(req.Outputs)})(w, r, body)
+		},
+		"POST /v1/evals/" + awaiting["id"].(string) + "/complete": jsonValue(200, done),
+	})
+	c, _ := f.client()
+	fp := "sha256:abc"
+	rule := grad.EvalGateRule("significant")
+	ev, err := c.Evals.Create(ctx, grad.EvalParams{
+		Models:       []string{"cand@1"},
+		Dataset:      grad.DatasetName("calc-holdout"),
+		Env:          &grad.EvalEnvConfig{Name: "calc_env:env", MaxTurns: 4, Fingerprint: &fp},
+		BaselineEval: &grad.EvalBaselineRef{ID: "ev_base", Model: "base@0"},
+		Gate:         &grad.EvalGateInput{MaxDrop: grad.Float(0.02), Rule: &rule},
+	}).Result()
+	if err != nil || ev.Status != "awaiting_outputs" {
+		t.Fatalf("Create = %+v, %v", ev, err)
+	}
+	createBody := f.last("POST", "/v1/evals").JSON(t)
+	if createBody["env"].(map[string]any)["name"] != "calc_env:env" ||
+		createBody["baseline_eval"].(map[string]any)["id"] != "ev_base" ||
+		createBody["gate"].(map[string]any)["max_drop"] != 0.02 {
+		t.Fatalf("create body = %v", createBody)
+	}
+
+	keys, err := grad.Collect(c.Evals.OutputKeys(ctx, ev.ID, ""))
+	if err != nil || len(keys) != 1 || keys[0].TaskIndex != 0 {
+		t.Fatalf("OutputKeys = %+v, %v", keys, err)
+	}
+	if !strings.Contains(f.last("GET", "/v1/evals/"+ev.ID+"/outputs").Query, "fields=key") {
+		t.Fatalf("expected fields=key query")
+	}
+
+	outputs := make([]grad.ClientEvalOutputInput, 300)
+	for i := range outputs {
+		outText := "42"
+		outputs[i] = grad.ClientEvalOutputInput{
+			Model: "cand@1", TaskIndex: i, TaskID: fmt.Sprintf("t_%d", i), SampleIndex: 0,
+			Record: map[string]any{"prompt": "q"}, Input: []map[string]any{{"role": "user", "content": "q"}},
+			Output: &outText, Scores: map[string]float64{"correct": 1},
+		}
+	}
+	res, err := ev.PostOutputs(ctx, outputs)
+	if err != nil || res.Accepted != 300 {
+		t.Fatalf("PostOutputs = %+v, %v", res, err)
+	}
+	var sizes []int
+	for _, r := range f.requests() {
+		if r.Method == "POST" && strings.HasSuffix(r.Path, "/outputs") {
+			sizes = append(sizes, len(r.JSON(t)["outputs"].([]any)))
+		}
+	}
+	if !reflect.DeepEqual(sizes, []int{256, 44}) {
+		t.Fatalf("chunks %v", sizes)
+	}
+	if _, err := ev.PostOutputs(ctx, nil); err == nil {
+		t.Fatal("PostOutputs with no outputs should fail")
+	}
+	if err := ev.Complete(ctx); err != nil || ev.Status != "completed" || ev.Gate == nil || ev.Gate.Passed == nil || !*ev.Gate.Passed {
+		t.Fatalf("Complete = %+v, %v", ev, err)
+	}
+}

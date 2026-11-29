@@ -1833,6 +1833,60 @@ impl Evals<'_> {
         .await
     }
 
+    /// Lightweight output keys (`fields=key`) for resuming an `env`-mode eval.
+    pub async fn output_keys(
+        &self,
+        id: &str,
+        model: Option<&str>,
+        p: &ListParams,
+    ) -> Result<Page<EvalOutput>> {
+        check_path_param("eval id", id)?;
+        get(
+            self.c,
+            Req::get(format!("/v1/evals/{}/outputs", seg(id)))
+                .query(p.query())
+                .param("fields", "key")
+                .opt_param("model", model.map(str::to_string)),
+        )
+        .await
+    }
+
+    /// Post client-side rollout outputs for an `env`-mode eval, 256 per request.
+    /// Returns the last response with `accepted` summed over every request.
+    pub async fn post_outputs(
+        &self,
+        id: &str,
+        outputs: &[ClientEvalOutputInput],
+    ) -> Result<PostEvalOutputsResponse> {
+        check_path_param("eval id", id)?;
+        let mut last: Option<PostEvalOutputsResponse> = None;
+        let mut accepted = 0;
+        for chunk in outputs.chunks(256) {
+            let res: PostEvalOutputsResponse = get(
+                self.c,
+                Req::post(format!("/v1/evals/{}/outputs", seg(id)))
+                    .json(json!({ "outputs": chunk })),
+            )
+            .await?;
+            accepted += res.accepted;
+            last = Some(res);
+        }
+        let mut last = last
+            .ok_or_else(|| Error::InvalidInput("post_outputs needs at least one output".into()))?;
+        last.accepted = accepted;
+        Ok(last)
+    }
+
+    /// Finalize an `env`-mode eval once all expected outputs are posted (or queue it for judging).
+    pub async fn complete(&self, id: &str) -> Result<EvalRun> {
+        check_path_param("eval id", id)?;
+        get(
+            self.c,
+            Req::post(format!("/v1/evals/{}/complete", seg(id))).json(json!({})),
+        )
+        .await
+    }
+
     /// Every task outcome of an eval, optionally one model's (all pages, bounded).
     pub async fn results_all(&self, id: &str, model: Option<&str>) -> Result<Vec<EvalTaskOutcome>> {
         check_path_param("eval id", id)?;
