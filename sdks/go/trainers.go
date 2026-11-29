@@ -617,12 +617,9 @@ func decodeSample(raw json.RawMessage) (SampleResult, error) {
 // holds MaxSnapshots (4) at most, and the server releases one unused for SnapshotTTLS.
 func (t *Trainer) Snapshot(ctx context.Context) *Snapshot {
 	snap := &Snapshot{trainer: t, posted: make(chan struct{})}
-	snap.op = submit(ctx, t, "snapshot", func(seq int) (any, error) {
+	snap.op = submitWith(ctx, t, "snapshot", func(seq int) (any, error) {
 		return &generated.SnapshotRequest{Seq: seq}, nil
-	}, decodeAs[generated.SnapshotResult])
-	t.mu.Lock()
-	t.queue = append(t.queue, func() { close(snap.posted) }) // runs right after the snapshot's POST
-	t.mu.Unlock()
+	}, decodeAs[generated.SnapshotResult], func() { close(snap.posted) })
 	return snap
 }
 
@@ -894,9 +891,19 @@ func decodeAs[T any](raw json.RawMessage) (T, error) {
 
 // submit queues one op: its body is built (with its seq) when its turn comes.
 func submit[T any](ctx context.Context, t *Trainer, typ string, body func(seq int) (any, error), decode func(json.RawMessage) (T, error)) *OpFuture[T] {
+	return submitWith(ctx, t, typ, body, decode, nil)
+}
+
+// submitWith queues one op and runs after (when non-nil) immediately after its POST attempt finishes.
+func submitWith[T any](ctx context.Context, t *Trainer, typ string, body func(seq int) (any, error), decode func(json.RawMessage) (T, error), after func()) *OpFuture[T] {
 	f := &OpFuture[T]{done: make(chan struct{}), decode: decode}
 	t.mu.Lock()
-	t.queue = append(t.queue, func() { t.post(ctx, typ, body, f) })
+	t.queue = append(t.queue, func() {
+		if after != nil {
+			defer after()
+		}
+		t.post(ctx, typ, body, f)
+	})
 	if !t.sending {
 		t.sending = true
 		go t.send()
@@ -1142,16 +1149,19 @@ func (t *Trainer) poll() {
 // waitOps is one ops/wait over every outstanding op of both lanes: it answers as soon as one finished.
 func (t *Trainer) waitOps(ctx context.Context) error {
 	t.mu.Lock()
-	ids := make([]string, 0, len(t.lane)+len(t.outstanding))
-	for id := range t.lane {
-		ids = append(ids, id)
-	}
+	ids := make([]string, 0, len(t.outstanding)+len(t.lane))
 	for _, f := range t.outstanding {
 		if op := f.Op(); op != nil {
 			ids = append(ids, op.ID)
 		}
 	}
+	for id := range t.lane {
+		ids = append(ids, id)
+	}
 	t.mu.Unlock()
+	if len(ids) == 0 {
+		return nil
+	}
 	if len(ids) > waitIDsMax {
 		ids = ids[:waitIDsMax]
 	}

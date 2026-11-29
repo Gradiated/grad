@@ -237,20 +237,27 @@ export class Eval {
     return new EvalsResource(this.#core).results(this.id, options);
   }
 
+  outputs(options: { model?: string; fields?: "key"; limit?: number } & RequestOptions = {}): Paginator<EvalOutput> {
+    return new EvalsResource(this.#core).outputs(this.id, options);
+  }
+
   /** A plain-text table: model, overall, 95% CI, pass@k, delta vs baseline, tasks, errors, cost. */
   summaryTable(): string {
     const ks = [...new Set(this.summary.flatMap((s) => Object.keys(s.passAtK)))].sort();
-    const header = ["model", "overall", "95% CI", ...ks, ...(this.baseline ? [`vs ${this.baseline}`] : []), "tasks", "errors", "$/1k tasks"];
+    const baselineLabel = this.baseline ?? this.baselineEval?.model ?? (this.summary.some((s) => s.vsBaseline) ? "baseline" : null);
+    const header = ["model", "overall", "95% CI", ...ks, ...(baselineLabel ? [`vs ${baselineLabel}`] : []), "tasks", "errors", "$/1k tasks"];
     const rows = this.summary.map((s) => [
       s.model,
       pct(s.overall),
       `${pct(s.ciLow)}-${pct(s.ciHigh)}`,
       ...ks.map((k) => (s.passAtK[k] === undefined ? "-" : pct(s.passAtK[k] as number))),
-      ...(this.baseline
+      ...(baselineLabel
         ? [
-            s.model === this.baseline || !s.vsBaseline
+            this.baseline && s.model === this.baseline
               ? "baseline"
-              : `${s.vsBaseline.delta >= 0 ? "+" : ""}${pct(s.vsBaseline.delta)} (${pct(s.vsBaseline.ciLow)}..${pct(s.vsBaseline.ciHigh)})`,
+              : !s.vsBaseline
+                ? "-"
+                : `${s.vsBaseline.delta >= 0 ? "+" : ""}${pct(s.vsBaseline.delta)} (${pct(s.vsBaseline.ciLow)}..${pct(s.vsBaseline.ciHigh)})`,
           ]
         : []),
       String(s.tasks),

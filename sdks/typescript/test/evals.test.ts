@@ -278,7 +278,7 @@ describe("evals", () => {
       gate: { max_drop: 0.02, rule: "significant" },
     });
 
-    const keys = await grad.evals.outputs(ev.id, { fields: "key" }).all();
+    const keys = await ev.outputs({ fields: "key" }).all();
     expect(keys).toHaveLength(1);
     expect(server.callsTo("GET", `${EVAL}/outputs`)[0]?.url.searchParams.get("fields")).toBe("key");
 
@@ -310,5 +310,34 @@ describe("evals", () => {
       pairedTasks: 40,
       minDetectableDrop: 0.015,
     });
+  });
+
+  it("summaryTable shows vs baseline column for baselineEval evals", async () => {
+    const server = new FakeServer().on(
+      "GET",
+      EVAL,
+      json({
+        ...completed,
+        baseline: null,
+        baseline_eval: { id: "ev_base", model: "base@0" },
+        summary: [
+          {
+            model: "cand@1",
+            overall: 0.85,
+            ci_low: 0.8,
+            ci_high: 0.9,
+            pass_at_k: {},
+            tasks: 50,
+            errors: 0,
+            cost_per_1k_tasks_usd: 0.2,
+            vs_baseline: { delta: 0.05, ci_low: 0.01, ci_high: 0.09 },
+          },
+        ],
+      }),
+    );
+    const ev = await makeGrad(server).grad.evals.get(awaiting.id);
+    const table = ev.summaryTable();
+    expect(table).toContain("vs base@0");
+    expect(table).toContain("+5.0%");
   });
 });

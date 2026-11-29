@@ -433,7 +433,7 @@ func (s *EvalsService) OutputKeys(ctx context.Context, id, model string) iter.Se
 			return nil, nil, err
 		}
 		fields := generated.ListEvalOutputsParamsFieldsKey
-		page, err := api.ListEvalOutputs(ctx, id, &generated.ListEvalOutputsParams{Cursor: cursor, Model: optString(model), Fields: &fields})
+		page, err := api.ListEvalOutputs(ctx, id, &generated.ListEvalOutputsParams{Cursor: cursor, Model: optString(model), Fields: &fields, Limit: ptr(generated.ListEvalOutputsLimitMax)})
 		if err != nil {
 			return nil, nil, err
 		}

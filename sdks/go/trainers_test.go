@@ -824,3 +824,32 @@ func TestTrainerRefusedSnapshotFailsItsSamples(t *testing.T) {
 		t.Fatal("a sample without MaxTokens was sent")
 	}
 }
+
+func TestTrainerSnapshotReadyNoDeadlockUnderRapidCreation(t *testing.T) {
+	ft := newFakeTrainer(t)
+	ft.addLane()
+	tr := createTrainer(t, ft.client(t))
+	for i := 0; i < 50; i++ {
+		canceled, cancelNow := context.WithCancel(context.Background())
+		cancelNow()
+		snap := tr.Snapshot(canceled)
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		_, err := snap.Ready(waitCtx)
+		waitCancel()
+		if err == nil || !strings.Contains(err.Error(), "not sent") {
+			t.Fatalf("cancelled iteration %d: Ready err = %v (want 'not sent', not deadlock timeout)", i, err)
+		}
+	}
+	for i := 0; i < 50; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		snap := tr.Snapshot(ctx)
+		seq, err := snap.Ready(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("iteration %d: Ready failed: %v", i, err)
+		}
+		if seq <= 0 {
+			t.Fatalf("iteration %d: seq = %d", i, seq)
+		}
+	}
+}

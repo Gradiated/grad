@@ -4626,10 +4626,9 @@ fn eval_plan_rejects_env_and_baseline_eval_name_paginates() {
         ("GET", "/v1/evals") if r.query().contains("cursor=p2") => {
             Reply::json(200, json!({"data": [base_eval], "next_cursor": null}))
         }
-        ("GET", "/v1/evals") => Reply::json(
-            200,
-            json!({"data": [other_eval], "next_cursor": "p2"}),
-        ),
+        ("GET", "/v1/evals") => {
+            Reply::json(200, json!({"data": [other_eval], "next_cursor": "p2"}))
+        }
         ("GET", "/v1/evals/ev_base_p2") => Reply::json(200, base_eval.clone()),
         ("POST", "/v1/evals/plan") => Reply::json(
             200,

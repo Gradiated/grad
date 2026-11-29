@@ -399,16 +399,24 @@ export class Trainer {
 
   /** Per-token log-probs (`logprobs[i]` predicts `tokens[i]`) under the current, base or initial weights or a live snapshot; nothing is trained. */
   forward(data: readonly DatumInput[], options: { weights?: "current" | "base" | "initial" | `snapshot:${number}` | Snapshot; temperature?: number } = {}): OpFuture<ForwardOutput> {
-    const weights = options.weights instanceof Snapshot ? undefined : (options.weights ?? "current");
     const snapshot = options.weights instanceof Snapshot ? options.weights : undefined;
-    return this.#submit("forward", () => {
-      const w = snapshot ? `snapshot:${snapshot.seq ?? 0}` : weights;
-      if (snapshot && snapshot.seq === undefined) throw new GradUsageError("This snapshot's POST has not been answered yet: await snapshot.ready() first.", "snapshot_not_found");
-      return { data: encodeData(data), weights: w, ...(options.temperature !== undefined ? { temperature: options.temperature } : {}) };
-    }, (r) => {
-      const { logprobs, ...rest } = strip(r as ForwardResultData);
-      return { ...rest, logprobs: logprobs.map(floats) };
-    });
+    const weights = snapshot ? undefined : (options.weights ?? "current");
+    return this.#submit(
+      "forward",
+      () => {
+        const encoded = encodeData(data);
+        const temperature = options.temperature !== undefined ? { temperature: options.temperature } : {};
+        if (!snapshot) return { data: encoded, weights, ...temperature };
+        return async () => {
+          const seq = await snapshot.ready();
+          return { data: encoded, weights: `snapshot:${seq}`, ...temperature };
+        };
+      },
+      (r) => {
+        const { logprobs, ...rest } = strip(r as ForwardResultData);
+        return { ...rest, logprobs: logprobs.map(floats) };
+      },
+    );
   }
 
   /** One AdamW step on the pending gradients (`optim.adamW({ lr })`; betas 0.9/0.95, eps 1e-8, gradClip 1 by default). */
@@ -517,9 +525,13 @@ export class Trainer {
     return this;
   }
 
-  #submit<T>(type: TrainerOpType, body: () => Record<string, unknown>, decode: (result: unknown) => T | Promise<T>): OpFuture<T> {
+  #submit<T>(
+    type: TrainerOpType,
+    body: () => Record<string, unknown> | (() => Promise<Record<string, unknown>>),
+    decode: (result: unknown) => T | Promise<T>,
+  ): OpFuture<T> {
     const future = new OpFuture<T>(type);
-    let payload: Record<string, unknown>;
+    let payload: Record<string, unknown> | (() => Promise<Record<string, unknown>>);
     try {
       payload = body();
     } catch (error) {
@@ -532,7 +544,18 @@ export class Trainer {
   }
 
   /** Sends one op POST (the transport retries it with the same seq and body). Never throws. */
-  async #post(type: TrainerOpType, payload: Record<string, unknown>, entry: Entry): Promise<void> {
+  async #post(
+    type: TrainerOpType,
+    payloadOrFn: Record<string, unknown> | (() => Promise<Record<string, unknown>>),
+    entry: Entry,
+  ): Promise<void> {
+    let payload: Record<string, unknown>;
+    try {
+      payload = typeof payloadOrFn === "function" ? await payloadOrFn() : payloadOrFn;
+    } catch (error) {
+      entry.future._settle({ error });
+      return;
+    }
     if (this.#resync) {
       try {
         this.#nextSeq = (await this.#core.api.getTrainer(this.id)).nextSeq;
@@ -697,8 +720,10 @@ export class Trainer {
    * it starts and rollouts keep sending new samples.
    */
   async #waitOps(): Promise<void> {
-    const ids = [...this.#lane.keys()];
+    const ids: string[] = [];
     for (const entry of this.#outstanding.values()) if (entry.future.op?.id) ids.push(entry.future.op.id);
+    for (const id of this.#lane.keys()) ids.push(id);
+    if (ids.length === 0) return;
     const page = await this.#core.api.waitTrainerOps(this.id, { ids: ids.slice(0, WAIT_IDS_MAX), waitS: LANE_POLL_S });
     for (const op of page.data) {
       if (!FINISHED.has(op.status)) continue;

@@ -509,8 +509,24 @@ describe("Trainer phase 2", () => {
     server.on("POST", `${T}/snapshot`, () => problem(409, "too_many_snapshots", "full"));
     const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
     const snap = trainer.snapshot();
+    const fwd = trainer.forward([{ tokens: [5, 6, 7], weights: [0, 1, 1] }], { weights: snap });
     await expect(snap.ready()).rejects.toBeInstanceOf(ConflictError);
     await expect(snap.sample([[1]], { maxTokens: 1 })).rejects.toBeInstanceOf(ConflictError);
+    await expect(fwd).rejects.toBeInstanceOf(ConflictError);
     expect(await snap.release()).toBeUndefined();
+  });
+
+  it("pipelines forward({ weights: snap }) without awaiting snap.ready() first", async () => {
+    const { server, fake, grad } = setup();
+    lane(server, fake);
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const snap = trainer.snapshot();
+    expect(snap.seq).toBeUndefined();
+    const fwd = trainer.forward([{ tokens: [5, 6, 7], weights: [0, 1, 1] }], { weights: snap, temperature: 0.7 });
+    const out = await fwd;
+    expect(out.logprobs).toHaveLength(1);
+    const body = server.lastBody<{ weights: string; temperature: number }>("POST", `${T}/forward`);
+    expect(body.weights).toBe("snapshot:1");
+    expect(body.temperature).toBe(0.7);
   });
 });

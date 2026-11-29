@@ -1032,13 +1032,17 @@ impl<'c> TrainerSession<'c> {
     async fn wait_ops(&self) -> Result<()> {
         let ids: Vec<String> = {
             let ops = self.ops.lock().unwrap();
-            ops.lane
-                .iter()
+            ops.outstanding
+                .values()
+                .flatten()
                 .cloned()
-                .chain(ops.outstanding.values().flatten().cloned())
+                .chain(ops.lane.iter().cloned())
                 .take(WAIT_IDS_MAX)
                 .collect()
         };
+        if ids.is_empty() {
+            return Ok(());
+        }
         #[derive(serde::Deserialize)]
         struct Waited {
             data: Vec<TrainerOp>,

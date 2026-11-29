@@ -147,16 +147,13 @@ async fn resolve_baseline_eval(c: &grad_sdk::Client, raw: &str) -> CliResult<Eva
             search: Some(wanted.to_string()),
         };
         let all = c.evals().list_all(&filter).await?;
-        let found = all
-            .into_iter()
-            .find(|e| e.name == wanted)
-            .ok_or_else(|| {
-                CliError::new(
-                    crate::output::EXIT_NOT_FOUND,
-                    "baseline_not_found",
-                    format!("No completed eval named '{wanted}' to use as --baseline-eval"),
-                )
-            })?;
+        let found = all.into_iter().find(|e| e.name == wanted).ok_or_else(|| {
+            CliError::new(
+                crate::output::EXIT_NOT_FOUND,
+                "baseline_not_found",
+                format!("No completed eval named '{wanted}' to use as --baseline-eval"),
+            )
+        })?;
         found.id
     } else {
         id_part.to_string()
@@ -284,9 +281,7 @@ fn print_summary(out: &Out, ev: &EvalRun) {
 }
 
 fn escape_md_inline(text: &str) -> String {
-    text.replace('\r', " ")
-        .replace('\n', " ")
-        .replace('`', "'")
+    text.replace('\r', " ").replace('\n', " ").replace('`', "'")
 }
 
 fn escape_md_cell(text: &str) -> String {
@@ -709,7 +704,10 @@ mod tests {
         }))
         .unwrap();
         let md = format_step_summary(&ev, &gate);
-        assert!(md.starts_with("### Eval `eval'name inject` (ev_1)\n"), "{md}");
+        assert!(
+            md.starts_with("### Eval `eval'name inject` (ev_1)\n"),
+            "{md}"
+        );
         assert!(!md.contains("a|b"), "{md}");
         assert!(md.contains(r"| a\|b c'd |"), "{md}");
     }
