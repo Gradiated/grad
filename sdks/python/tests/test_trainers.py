@@ -1017,15 +1017,25 @@ class ResultAndPollResilience(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "too_many_snapshots")
 
     def test_cancelled_await_can_be_awaited_again_and_poll_failure_preserves_op_error(self) -> None:
-        trainer, server, _ = setup()
+        trainer, server, sender = setup()
         server.auto = False
         fut = trainer.save_state()
+        release = threading.Event()
+        base = sender.handler
+
+        def gated(sent: Sent) -> Reply | BaseException:
+            if sent.method == "GET" and sent.path.endswith("/ops"):
+                release.wait(1.0)
+            return base(sent)
+
+        sender.handler = gated
 
         async def cancel_then_await() -> Any:
             with self.assertRaises(asyncio.TimeoutError):
                 await asyncio.wait_for(fut, timeout=0.02)
             server.finish(1)
-            return await fut
+            release.set()
+            return await asyncio.wait_for(fut, timeout=2.0)
 
         out = asyncio.run(cancel_then_await())
         self.assertEqual(out.checkpoint.id, "ckpt_1")

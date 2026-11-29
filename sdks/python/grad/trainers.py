@@ -1214,26 +1214,34 @@ class Trainer(APIObject):
         retried by the transport) fails the bridged futures after ``MAX_POLL_FAILURES`` in a row."""
         clock = self._need_client()._transport.clock
         failures = 0
-        while True:
+        try:
+            while True:
+                with self._bridge_lock:
+                    self._bridged = [f for f in self._bridged if not f._done and f._bridge is not None and not f._bridge.cancelled()]
+                    if not self._bridged:
+                        self._pump = None
+                        return
+                    target = min(self._bridged, key=lambda f: (f.seq is not None, f.seq or 0))
+                try:
+                    self._poll(LONG_POLL_S, target)
+                    failures = 0
+                except GradError as exc:
+                    failures += 1
+                    if not _transient(exc) or failures >= MAX_POLL_FAILURES:
+                        with self._bridge_lock:
+                            for fut in self._bridged:
+                                if not fut._done:
+                                    fut._publish(error=exc)  # the op itself may still finish; result() / future() keeps polling
+                            self._bridged, self._pump = [], None
+                        return
+                    clock.sleep(min(10.0, 0.5 * 2 ** (failures - 1)))
+        except BaseException as exc:
             with self._bridge_lock:
-                self._bridged = [f for f in self._bridged if not f._done and f._bridge is not None and not f._bridge.cancelled()]
-                if not self._bridged:
-                    self._pump = None
-                    return
-                target = min(self._bridged, key=lambda f: (f.seq is not None, f.seq or 0))
-            try:
-                self._poll(LONG_POLL_S, target)
-                failures = 0
-            except GradError as exc:
-                failures += 1
-                if not _transient(exc) or failures >= MAX_POLL_FAILURES:
-                    with self._bridge_lock:
-                        for fut in self._bridged:
-                            if not fut._done:
-                                fut._publish(error=exc)  # the op itself may still finish; result() / future() keeps polling
-                        self._bridged, self._pump = [], None
-                    return
-                clock.sleep(min(10.0, 0.5 * 2 ** (failures - 1)))
+                for fut in self._bridged:
+                    if not fut._done:
+                        fut._publish(error=exc)
+                self._bridged, self._pump = [], None
+            raise
 
     def _wait(self, fut: Future[Any], timeout: float | None) -> None:
         clock = self._need_client()._transport.clock
