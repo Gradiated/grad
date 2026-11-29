@@ -24,6 +24,8 @@ describe("benchmark answer checks", () => {
     expect(finalNumberMatches("from 3-5", "5")).toBe(true);
     expect(finalNumberMatches("it is -7", "-7")).toBe(true);
     expect(finalNumberMatches("#### 1,234,567.5", "1234567.5")).toBe(true);
+    expect(finalNumberMatches("The probability is .5", "0.5")).toBe(true);
+    expect(finalNumberMatches("#### -.25", "-0.25")).toBe(true);
   });
 
   it("finds the chosen letter", () => {
@@ -44,6 +46,10 @@ describe("benchmark answer checks", () => {
     expect(choiceMatches("Answer: I think B", "I")).toBe(false);
     expect(choiceMatches("Answer: I", "I")).toBe(true);
     expect(choiceMatches("ANSWER: **D**", "D")).toBe(true);
+    expect(choiceMatches("**Answer:** B", "B")).toBe(true);
+    expect(choiceMatches("**Answer**: C", "C")).toBe(true);
+    expect(choiceMatches("(b)", "B")).toBe(true);
+    expect(choiceMatches("b", "B")).toBe(true);
   });
 
   it("pins every benchmark to a full commit", () => {

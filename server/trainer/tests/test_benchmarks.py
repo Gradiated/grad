@@ -111,13 +111,55 @@ class TransformTests(unittest.TestCase):
             self.assertIn(f"{rec['expected_output']}. Nauru", rec["messages"][0]["content"])
 
     def test_transforms_match_server_benchmarks_list(self) -> None:
-        self.assertGreaterEqual(len(benchmarks.TRANSFORMS), 10)
+        import re
+        from pathlib import Path
+
+        ts_path = Path(__file__).resolve().parents[2] / "api" / "src" / "benchmarks.ts"
+        src = ts_path.read_text(encoding="utf-8")
+        block = src.split("export const BENCHMARKS = {", 1)[1].split("} as const", 1)[0]
+        server_names = set(re.findall(r"^  ([a-z0-9_]+): \{$", block, flags=re.MULTILINE))
+        self.assertEqual(set(benchmarks.TRANSFORMS), server_names)
+        self.assertEqual(len(server_names), 11)
 
     def test_unknown_benchmark_and_changed_columns_fail_clearly(self) -> None:
         with self.assertRaisesRegex(SourceUnavailableError, "Unknown benchmark 'ifeval'"):
             benchmarks.to_record("ifeval", {}, 0)
         with self.assertRaisesRegex(SourceUnavailableError, "expected columns"):
             benchmarks.to_record("mmlu", {"question": "q"}, 3)
+        # Negative and out-of-range indices must fail rather than wrap around LETTERS[-1]
+        for bad_idx in (-1, 4):
+            with self.assertRaises(SourceUnavailableError):
+                benchmarks.to_record("mmlu", {**MMLU_ROW, "answer": bad_idx}, 0)
+            with self.assertRaises(SourceUnavailableError):
+                benchmarks.to_record("hellaswag", {**HELLASWAG_ROW, "label": str(bad_idx)}, 0)
+        # Empty / invalid answerKey or mismatched choices/labels must fail
+        for bad_row in (
+            {**ARC_ROW, "answerKey": ""},
+            {**ARC_ROW, "answerKey": "Z"},
+            {**ARC_ROW, "choices": {"text": ["x"], "label": ["A", "B"]}},
+            {**MMLU_PRO_ROW, "answer": ""},
+            {**MMLU_PRO_ROW, "answer": "Z"},
+            {**GSM8K_ROW, "answer": "   "},
+            {**TRUTHFULQA_ROW, "mc1_targets": {"choices": ["a", "b"], "labels": [1, 1]}},
+            {**MMLU_ROW, "choices": []},
+        ):
+            name = (
+                "gsm8k"
+                if "answer" in bad_row and "question" in bad_row and "choices" not in bad_row and "options" not in bad_row
+                else "mmlu_pro"
+                if "options" in bad_row
+                else "truthfulqa_mc1"
+                if "mc1_targets" in bad_row
+                else "mmlu"
+                if isinstance(bad_row.get("choices"), list)
+                else "arc_challenge"
+            )
+            with self.assertRaises(SourceUnavailableError, msg=(name, bad_row)):
+                benchmarks.to_record(name, bad_row, 0)
+        # Case-insensitive & whitespace-trimmed labels normalize cleanly to uppercase letters
+        padded = {**ARC_ROW, "choices": {"text": ["x", "y"], "label": [" A ", " B "]}, "answerKey": " b "}
+        self.assertEqual(benchmarks.to_record("arc_challenge", padded, 0)["expected_output"], "B")
+        self.assertEqual(benchmarks.to_record("mmlu_pro", {**MMLU_PRO_ROW, "answer": " b "}, 0)["expected_output"], "B")
 
 
 class BenchmarkImportTests(TempDirCase):

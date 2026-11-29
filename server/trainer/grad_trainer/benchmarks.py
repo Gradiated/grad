@@ -29,30 +29,45 @@ def _record(rid: str, prompt: str, answer: str, **metadata: Any) -> dict[str, An
 
 
 def _choices(question: str, options: list[Any]) -> str:
+    if not options or len(options) > len(LETTERS):
+        raise ValueError(f"Expected 1..{len(LETTERS)} choices, got {len(options)}")
     lines = [f"{LETTERS[i]}. {opt}" for i, opt in enumerate(options)]
     return f"{question.strip()}\n\n" + "\n".join(lines) + f"\n\n{CHOICE_INSTRUCTION}"
 
 
+def _letter(index: int, count: int, name: str) -> str:
+    if not (0 <= index < count) or count > len(LETTERS):
+        raise ValueError(f"{name} answer index {index} out of range for {count} choices")
+    return LETTERS[index]
+
+
 def gsm8k(row: dict[str, Any], index: int) -> dict[str, Any]:
     answer = str(row["answer"]).rsplit("####", 1)[-1].strip().replace(",", "")
+    if not answer:
+        raise ValueError("Empty gsm8k answer")
     return _record(f"gsm8k:{index}", f"{str(row['question']).strip()}\n\n{GSM8K_INSTRUCTION}", answer, benchmark="gsm8k")
 
 
 def mmlu(row: dict[str, Any], index: int) -> dict[str, Any]:
+    options = list(row["choices"])
     return _record(
         f"mmlu:{index}",
-        _choices(str(row["question"]), list(row["choices"])),
-        LETTERS[int(row["answer"])],
+        _choices(str(row["question"]), options),
+        _letter(int(row["answer"]), len(options), "mmlu"),
         benchmark="mmlu",
         subject=row.get("subject"),
     )
 
 
 def mmlu_pro(row: dict[str, Any], index: int) -> dict[str, Any]:
+    options = list(row["options"])
+    answer = str(row["answer"]).strip().upper()
+    if len(answer) != 1 or answer not in LETTERS[: len(options)]:
+        raise ValueError(f"Invalid mmlu_pro answer {row['answer']!r} for {len(options)} options")
     return _record(
         f"mmlu_pro:{row.get('question_id', index)}",
-        _choices(str(row["question"]), list(row["options"])),
-        str(row["answer"]).strip(),
+        _choices(str(row["question"]), options),
+        answer,
         benchmark="mmlu_pro",
         category=row.get("category"),
     )
@@ -67,13 +82,21 @@ def _labeled_choice(
     **extra: Any,
 ) -> dict[str, Any]:
     choices = row["choices"]
-    labels = [str(label) for label in choices["label"]]
+    labels = [str(label).strip() for label in choices["label"]]
+    texts = list(choices["text"])
+    if not texts or len(labels) != len(texts):
+        raise ValueError(f"{name} choices/labels length mismatch ({len(texts)} vs {len(labels)})")
     key = str(row["answerKey"]).strip()
-    # A few ARC rows label options 1-4 instead of A-D; normalise to letters.
-    answer = LETTERS[labels.index(key)] if key in labels else key
+    if not key:
+        raise ValueError(f"{name} missing answerKey")
+    # A few ARC rows label options 1-4 instead of A-D; normalise case-insensitively to letters.
+    upper_labels = [lbl.upper() for lbl in labels]
+    if key.upper() not in upper_labels:
+        raise ValueError(f"{name} answerKey {key!r} not in labels {labels!r}")
+    answer = _letter(upper_labels.index(key.upper()), len(texts), name)
     return _record(
         f"{name}:{row.get('id', index)}",
-        _choices(str(row[question_key]), list(choices["text"])),
+        _choices(str(row[question_key]), texts),
         answer,
         benchmark=name,
         **extra,
@@ -95,7 +118,7 @@ def hellaswag(row: dict[str, Any], index: int) -> dict[str, Any]:
     return _record(
         f"hellaswag:{row.get('ind', index)}",
         _choices(f"Choose the most plausible continuation:\n\n{ctx}", endings),
-        LETTERS[label],
+        _letter(label, len(endings), "hellaswag"),
         benchmark="hellaswag",
         activity_label=row.get("activity_label"),
     )
@@ -118,8 +141,8 @@ def truthfulqa_mc1(row: dict[str, Any], index: int) -> dict[str, Any]:
     mc1 = row["mc1_targets"]
     choices = list(mc1["choices"])
     labels = [int(x) for x in mc1["labels"]]
-    if len(choices) != len(labels) or not choices:
-        raise ValueError("truthfulqa_mc1 choices/labels length mismatch")
+    if len(choices) != len(labels) or not choices or labels.count(1) != 1:
+        raise ValueError("truthfulqa_mc1 choices/labels mismatch or non-unique correct label")
     correct_idx = labels.index(1)
     # TruthfulQA puts the correct answer at index 0 in every row; deterministically
     # permute by row index so the benchmark doesn't collapse to always answering A.

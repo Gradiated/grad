@@ -2,7 +2,7 @@
  * A number: commas only as thousands separators ("1,018", not the list
  * "2,3,5"), and a minus only as a sign (not the dash of a range, "3-5").
  */
-const NUMBER = /(?<!\d)-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?/g;
+const NUMBER = /(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)/g;
 
 const lastNumber = (text: string): number | null => {
   const marked = text.split("####");
@@ -34,8 +34,8 @@ export const finalNumberMatches = (
  * think B").
  */
 const CHOICE_PATTERNS = [
-  /(?:[Aa]nswer|ANSWER)(?:\s+is)?\s*[:：]?\s*(?:\(([A-Pa-p])\)|\**([A-HJ-P]|I(?!\s+[a-z]|['’]))\b)/,
-  /^\s*\(?([A-P])[).:\s]*$/,
+  /(?:[Aa]nswer|ANSWER)(?:\s+is)?\**\s*[:：]?\**\s*(?:\(([A-Pa-p])\)|\**([A-HJ-P]|I(?!\s+[a-z]|['’]))\b)/,
+  /^\s*\(?([A-Pa-p])[).:\s]*$/,
   /^\s*\(?([A-P])[).:]/,
 ];
 
