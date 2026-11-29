@@ -419,6 +419,34 @@ class _EnvEvalRun:
             if not cursor:
                 return cells
 
+    def _load_existing_group_trajectories(
+        self,
+        eval_id: str,
+        partial_groups: set[tuple[str, int]],
+    ) -> dict[tuple[str, int], dict[int, Trajectory]]:
+        """Reconstruct already-posted trajectories for partially completed ``(model, task_index)``
+        groups on resume so :class:`GroupScorer` always scores the full ``samples`` group."""
+        from ._models import CursorTrail
+
+        out: dict[tuple[str, int], dict[int, Trajectory]] = {}
+        models_needed = sorted({m for m, _ in partial_groups})
+        for model in models_needed:
+            trail = CursorTrail(f"evals.outputs({eval_id}, model={model})")
+            cursor: str | None = None
+            while True:
+                page = self.client.wire.list_eval_outputs(eval_id, model=model, limit=LIST_EVAL_OUTPUTS_LIMIT_MAX, cursor=cursor)
+                items = page.get("data") or []
+                for row in items:
+                    t_idx = int(row["task_index"])
+                    if (model, t_idx) not in partial_groups:
+                        continue
+                    s_idx = int(row["sample_index"])
+                    out.setdefault((model, t_idx), {})[s_idx] = _trajectory_from_output(row, self.client)
+                cursor = trail.follow(page.get("next_cursor"), items)
+                if not cursor:
+                    break
+        return out
+
     def run(self, ev: Eval, *, on_progress: Any = None) -> int:
         """Run every cell the eval has no output for, post the outputs, then ``complete``.
         Returns how many rollouts ran."""
@@ -445,6 +473,18 @@ class _EnvEvalRun:
         rubric = self.env.rubric
         has_group_scorers = rubric is not None and bool(rubric.group_scorers)
         if total > 0:
+            existing_partial: dict[tuple[str, int], dict[int, Trajectory]] = {}
+            if has_group_scorers and done:
+                partial_keys: set[tuple[str, int]] = set()
+                for k, items in enumerate(work_by_policy):
+                    missing_by_task: dict[int, int] = {}
+                    for t_idx, _, _ in items:
+                        missing_by_task[t_idx] = missing_by_task.get(t_idx, 0) + 1
+                    for t_idx, missing_count in missing_by_task.items():
+                        if missing_count < samples:
+                            partial_keys.add((labels[k], t_idx))
+                if partial_keys:
+                    existing_partial = self._load_existing_group_trajectories(ev.id, partial_keys)
             rollouts = run_rollouts(
                 self.env,
                 policies,
@@ -481,19 +521,22 @@ class _EnvEvalRun:
                         want = expected[(k, t_idx)]
                         if len(bucket) == len(want):
                             pending.pop((k, t_idx))
-                            group = [bucket[s] for s in want]
+                            prior = existing_partial.get((labels[k], t_idx), {})
+                            combined_map: dict[int, Trajectory] = {**prior, **bucket}
+                            full_group = [combined_map[s] for s in sorted(combined_map)]
                             task, record = tasks[t_idx]
                             assert rubric is not None
                             rubric.score_group(
-                                group,
+                                full_group,
                                 task=task,
                                 record=record,
                                 where=f"eval {ev.id} model {labels[k]} task {task.id or t_idx}",
                             )
-                            if buffer and len(buffer) + len(group) > OUTPUTS_PER_REQUEST:
+                            new_items = [bucket[s] for s in want]
+                            if buffer and len(buffer) + len(new_items) > OUTPUTS_PER_REQUEST:
                                 self.post(ev.id, buffer)
                                 buffer, last = [], time.monotonic()
-                            for item in group:
+                            for item in new_items:
                                 buffer.append(_output(labels[k], task, record, item))
                             if len(buffer) >= OUTPUTS_PER_REQUEST or time.monotonic() - last > FLUSH_S:
                                 self.post(ev.id, buffer)
@@ -531,6 +574,41 @@ def _limit(ev: Eval) -> int | None:
             return total // per_task
     value = ev.raw.get("limit")
     return int(value) if isinstance(value, int) else None
+
+
+def _trajectory_from_output(row: Mapping[str, Any], client: Grad) -> Trajectory:
+    """Reconstruct a :class:`Trajectory` from a stored eval output row (for partial-group resume)."""
+    traj_raw = row.get("trajectory")
+    if traj_raw is None and row.get("trajectory_url"):
+        traj_raw = client._transport.request("GET", str(row["trajectory_url"]), auth=False)
+    traj_obj = traj_raw if isinstance(traj_raw, Mapping) else {}
+    raw_msgs = traj_obj.get("messages")
+    if isinstance(raw_msgs, list):
+        messages = [dict(m) for m in raw_msgs if isinstance(m, Mapping)]
+    else:
+        messages = [dict(m) for m in (row.get("input") or []) if isinstance(m, Mapping)]
+        if row.get("output") is not None:
+            messages.append({"role": "assistant", "content": str(row["output"])})
+    raw_error = row.get("error") or traj_obj.get("error")
+    finish_reason = str(traj_obj.get("finish_reason") or ("error" if raw_error else "done"))
+    if raw_error and finish_reason not in ("error", "timeout"):
+        finish_reason = "timeout" if str(raw_error).startswith("timeout:") else "error"
+    record = row.get("record")
+    meta = dict(record.get("metadata") or {}) if isinstance(record, Mapping) and isinstance(record.get("metadata"), Mapping) else {}
+    return Trajectory(
+        messages=messages,
+        scores={str(k): float(v) for k, v in (row.get("scores") or {}).items()},
+        metadata=meta,
+        expected_output=row.get("expected_output"),
+        finish_reason=finish_reason,
+        error=str(raw_error) if raw_error else None,
+        policy=dict(traj_obj["policy"]) if isinstance(traj_obj.get("policy"), Mapping) else {},
+        usage=dict(row.get("usage") or {}),
+        turns=int(traj_obj.get("turns") or 0),
+        task_id=str(row["task_id"]) if row.get("task_id") is not None else None,
+        task_index=int(row["task_index"]) if row.get("task_index") is not None else None,
+        sample_index=int(row["sample_index"]) if row.get("sample_index") is not None else None,
+    )
 
 
 def _output(label: str, task: Task, record: dict[str, Any], traj: Trajectory) -> dict[str, Any]:

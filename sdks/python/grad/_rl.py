@@ -150,6 +150,8 @@ def with_advantages(
                 )
             if float(t.sampling.get("top_p", 1.0)) != 1.0:
                 raise ValueError(f"Rollout {t.rollout_id} was sampled with top_p={t.sampling.get('top_p')}: RL needs top_p=1 (the nucleus changes the distribution).")
+            if t.sampling.get("top_k") is not None:
+                raise ValueError(f"Rollout {t.rollout_id} was sampled with top_k={t.sampling.get('top_k')}: RL needs top_k unset (truncation changes the distribution).")
             temp = float(t.sampling.get("temperature", 1.0))
             if not math.isfinite(temp) or not 0.0 < temp <= 2.0:
                 raise ValueError(

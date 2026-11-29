@@ -463,6 +463,15 @@ class KL:
             from .trainers import Snapshot
 
             if isinstance(weights, Snapshot):
+                same_trainer = weights.trainer is self.trainer or (
+                    getattr(weights.trainer, "id", None) is not None
+                    and getattr(weights.trainer, "id", None) == getattr(self.trainer, "id", None)
+                )
+                if not same_trainer:
+                    raise ValueError(
+                        f"KL weights snapshot belongs to trainer {getattr(weights.trainer, 'id', weights.trainer)!r}, "
+                        f"not {getattr(self.trainer, 'id', self.trainer)!r}."
+                    )
                 weights = f"snapshot:{weights.seq}"
             else:
                 raise TypeError(

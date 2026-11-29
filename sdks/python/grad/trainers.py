@@ -1036,6 +1036,10 @@ class Trainer(APIObject):
         (``"snapshot:<seq>"``, or pass the :class:`Snapshot`); no gradient. ``temperature``
         scores the tokens as sampled at that temperature."""
         if isinstance(weights, Snapshot):
+            if weights.trainer is not self and weights.trainer.id != self.id:
+                raise ValueError(
+                    f"Snapshot {weights.seq} belongs to trainer {weights.trainer.id!r}, not {self.id!r}."
+                )
             weights = f"snapshot:{weights.seq}"
         body: dict[str, Any] = {"data": [_datum(d) for d in _items(data)], "weights": weights}
         if temperature is not None:

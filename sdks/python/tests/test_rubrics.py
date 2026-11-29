@@ -233,6 +233,55 @@ class ScorerTests(unittest.TestCase):
         with self.assertRaises(grad.NotAvailableInV0Error):
             grad.RouterRecipe(models=["a", "b"], rubric=rubric)
 
+    def test_group_scorer_signatures_partial_callable_varargs_and_kwonly(self) -> None:
+        import functools
+
+        group = [answer("a"), answer("b")]
+        task_obj = Task(id="t1", prompt="q", expected_output="b")
+
+        # functools.partial: 1-arg, 2-arg, and automatic name inference from wrapped func.
+        def weighted_len(trajs: list[Trajectory], factor: float = 1.0) -> list[float]:
+            return [factor * len(t.text) for t in trajs]
+
+        def task_match_offset(task: Any, trajs: list[Trajectory], bonus: float = 0.0) -> list[float]:
+            return [(1.0 + bonus) if t.text == task["expected_output"] else bonus for t in trajs]
+
+        gs_p1 = GroupScorer(functools.partial(weighted_len, factor=0.5))
+        self.assertEqual(gs_p1.name, "weighted_len")
+        self.assertEqual(gs_p1.score(group), [0.5, 0.5])
+
+        gs_p2 = GroupScorer(functools.partial(task_match_offset, bonus=0.25))
+        self.assertEqual(gs_p2.name, "task_match_offset")
+        self.assertEqual(gs_p2.score(group, task=task_obj), [0.25, 1.25])
+
+        # Callable class instances (1-arg and 2-arg)
+        class OneArgCallable:
+            def __call__(self, trajs: list[Trajectory]) -> list[float]:
+                return [float(i) for i in range(len(trajs))]
+
+        class TwoArgCallable:
+            def __call__(self, task: Any, trajs: list[Trajectory]) -> list[float]:
+                return [1.0 if t.text == task.expected_output else 0.0 for t in trajs]
+
+        self.assertEqual(GroupScorer(OneArgCallable(), name="one_cls").score(group), [0.0, 1.0])
+        self.assertEqual(GroupScorer(TwoArgCallable(), name="two_cls").score(group, task=task_obj), [0.0, 1.0])
+
+        # *args callable
+        self.assertEqual(GroupScorer(lambda *args: [0.5] * len(args[0]), name="varargs").score(group), [0.5, 0.5])
+
+        # 2-arg with default trajectories parameter still passes (task, trajectories)
+        def with_default_trajs(task: Any, trajectories: Sequence[Trajectory] = ()) -> list[float]:
+            return [1.0 if t.text == task["expected_output"] else 0.0 for t in trajectories]
+
+        self.assertEqual(GroupScorer(with_default_trajs).score(group, task=task_obj), [0.0, 1.0])
+
+        # Required keyword-only argument must fail fast at construction time!
+        def needs_kw(trajs: list[Trajectory], *, threshold: float) -> list[float]:
+            return [threshold for _ in trajs]
+
+        with self.assertRaisesRegex(ValueError, "keyword-only"):
+            GroupScorer(needs_kw)
+
 
 class ValidatorTests(unittest.TestCase):
     def test_server_validators_match_the_contract(self) -> None:

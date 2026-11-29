@@ -753,6 +753,29 @@ class Advantages(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "length mismatch"):
             grad.with_advantages([[t0, t1]], advantages.GroupMean(), kl=KL(bad_len, coef=0.1))
 
+    def test_kl_snapshot_trainer_mismatch_and_top_k_refused(self) -> None:
+        from grad import KL
+        from grad.trainers import Future, Snapshot, SnapshotInfo, Trainer
+
+        t_a = Trainer(id="trn_a", name="a", model="qwen/qwen3-8b")
+        t_b = Trainer(id="trn_b", name="b", model="qwen/qwen3-8b")
+        fut_b: Future[SnapshotInfo] = Future(t_b, 3, "snapshot", lambda x: x)
+        snap_b = Snapshot(t_b, fut_b)
+
+        with self.assertRaisesRegex(ValueError, "trn_b"):
+            KL(t_a, coef=0.1, weights=snap_b)
+
+        d = grad.Datum(tokens=[1, 2, 3], weights=[0.0, 1.0, 1.0])
+        with self.assertRaisesRegex(ValueError, "trn_b"):
+            t_a.forward([d], weights=snap_b)
+
+        # with_advantages refuses rollouts sampled with top_k set
+        seg = grad.TokenSegment([1, 2, 3], [0.0, 1.0, 1.0], [0.0, -0.5, -0.5], [-1, 0, 0])
+        t_topk0 = Trajectory(segments=[seg], reward=1.0, finish_reason="done", sampling={"temperature": 1.0, "top_p": 1.0, "top_k": 40})
+        t_topk1 = Trajectory(segments=[seg], reward=0.0, finish_reason="done", sampling={"temperature": 1.0, "top_p": 1.0, "top_k": 40})
+        with self.assertRaisesRegex(ValueError, "top_k"):
+            grad.with_advantages([[t_topk0, t_topk1]])
+
     def test_group_scorer_in_rollout_groups_and_failures(self) -> None:
         # 1. Weighted combination of per-trajectory Scorer + sync & async GroupScorer (1-arg and 2-arg).
         seen_tasks: list[tuple[str | None, int]] = []

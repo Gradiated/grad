@@ -24,6 +24,7 @@ reward of a rollout and the score an eval aggregates.
 from __future__ import annotations
 
 import decimal
+import functools
 import importlib.metadata
 import inspect
 import math
@@ -300,11 +301,29 @@ def _task_mapping(task: Any, record: Mapping[str, Any] | None = None) -> AttrDic
     return AttrDict(out)
 
 
+def _infer_callable_name(fn: Callable[..., Any]) -> str:
+    cur: Any = fn
+    while isinstance(cur, functools.partial):
+        cur = cur.func
+    name = getattr(cur, "__name__", "")
+    return name if isinstance(name, str) else ""
+
+
 def _takes_task(fn: Callable[..., Any], name: str) -> bool:
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return False
+    req_kw = [
+        p.name
+        for p in sig.parameters.values()
+        if p.kind is inspect.Parameter.KEYWORD_ONLY and p.default is inspect.Parameter.empty
+    ]
+    if req_kw:
+        raise ValueError(
+            f"GroupScorer '{name}' fn has required keyword-only argument(s) {', '.join(req_kw)}; "
+            "bind them with functools.partial or give them defaults."
+        )
     pos = [
         p
         for p in sig.parameters.values()
@@ -318,7 +337,11 @@ def _takes_task(fn: Callable[..., Any], name: str) -> bool:
         )
     if not pos and not has_varargs:
         raise ValueError(f"GroupScorer '{name}' fn takes no positional arguments; expected fn(trajectories) or fn(task, trajectories).")
-    return len(required) == 2
+    if len(required) == 2:
+        return True
+    if len(pos) >= 2 and pos[0].name == "task" and pos[1].name in ("trajectories", "trajs", "group"):
+        return True
+    return False
 
 
 class GroupScorer:
@@ -346,8 +369,8 @@ class GroupScorer:
         if not callable(fn):
             raise TypeError(f"GroupScorer fn must be callable, got {type(fn).__name__}.")
         if name is None:
-            inferred = getattr(fn, "__name__", "")
-            if not isinstance(inferred, str) or not _NAME_RE.match(inferred):
+            inferred = _infer_callable_name(fn)
+            if not _NAME_RE.match(inferred):
                 raise ValueError(f"GroupScorer could not infer a valid name from {fn!r}; pass name=... explicitly.")
             name = inferred
         self.name = _check_name(name, "GroupScorer")

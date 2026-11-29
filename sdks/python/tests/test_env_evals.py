@@ -178,10 +178,17 @@ class FakeEnvEvalServer:
             return json_reply(self._eval_view(ev))
         if req.method == "GET" and p.endswith("/outputs"):
             ev_id = p.split("/")[3]
-            items = [
-                {"model": m, "task_index": t, "sample_index": s}
-                for (m, t, s) in sorted(self.outputs.get(ev_id, {}))
-            ]
+            fields = (req.query.get("fields") or [None])[0]
+            model_filter = (req.query.get("model") or [None])[0]
+            stored = self.outputs.get(ev_id, {})
+            items = []
+            for (m, t, s) in sorted(stored):
+                if model_filter and m != model_filter:
+                    continue
+                if fields == "key":
+                    items.append({"model": m, "task_index": t, "sample_index": s})
+                else:
+                    items.append(dict(stored[(m, t, s)]))
             return json_reply({"data": items, "next_cursor": None})
         if req.method == "POST" and p.endswith("/outputs"):
             ev_id = p.split("/")[3]
@@ -439,6 +446,60 @@ class EnvEvalClient(unittest.TestCase):
         with self.assertRaisesRegex(grad.ScorerError, "bad_grp"):
             ev_e.wait()
         self.assertEqual(len(torn), 2)
+
+    def test_group_scorer_resume_reconstructs_partially_posted_group(self) -> None:
+        records = [{"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output} for t in TASKS[:1]]
+        server = FakeEnvEvalServer(datasets={"calc": records})
+        client, _ = wire_env_eval_client(server)
+
+        seen_groups: list[list[tuple[int | None, str]]] = []
+
+        def consensus(trajs: list[Trajectory]) -> list[float]:
+            seen_groups.append([(t.sample_index, t.text) for t in trajs])
+            texts = [t.text for t in trajs]
+            return [texts.count(t.text) / len(trajs) for t in trajs]
+
+        rubric = Rubric([Scorer("correct", fn=correct, weight=1.0), grad.GroupScorer(consensus, weight=1.0)])
+        env = environments.Tools([calculator], rubric=rubric, max_turns=4)
+        p = CalcPolicy()
+        p.label = "m1"
+
+        # Create the eval, then simulate a crash that left sample 0 of 3 already posted on the server.
+        ev = client.evals.create(env=env, dataset="calc", models=[p], samples=3, seed=1, idempotency_key="grp-resume-1")
+        server.outputs[ev.id][("m1", 0, 0)] = {
+            "model": "m1",
+            "task_index": 0,
+            "task_id": records[0]["id"],
+            "sample_index": 0,
+            "record": records[0],
+            "input": [{"role": "user", "content": records[0]["prompt"]}],
+            "output": "prior-answer",
+            "expected_output": records[0]["expected_output"],
+            "scores": {"correct": 0.0, "consensus": 0.3333},
+            "error": None,
+            "trajectory": {
+                "messages": [
+                    {"role": "user", "content": records[0]["prompt"]},
+                    {"role": "assistant", "content": "prior-answer"},
+                ],
+                "turns": 1,
+                "finish_reason": "done",
+                "error": None,
+            },
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost_usd": 0.0},
+        }
+
+        resumed = client.evals.create(env=env, dataset="calc", models=[p], samples=3, seed=1, idempotency_key="grp-resume-1").wait()
+        self.assertEqual(resumed.status, "completed")
+        # GroupScorer must have seen ALL 3 samples (including reconstructed sample 0!) in order [0, 1, 2].
+        self.assertEqual(len(seen_groups), 1)
+        self.assertEqual([idx for idx, _ in seen_groups[0]], [0, 1, 2])
+        self.assertEqual(seen_groups[0][0][1], "prior-answer")
+        # Only the 2 missing cells (samples 1 and 2) were posted, with consensus computed over all 3 (2/3 each).
+        posted_indices = sorted(o["sample_index"] for b in server.post_batches for o in b)
+        self.assertEqual(posted_indices, [1, 2])
+        self.assertAlmostEqual(server.outputs[ev.id][("m1", 0, 1)]["scores"]["consensus"], 2.0 / 3.0, places=4)
+        self.assertAlmostEqual(server.outputs[ev.id][("m1", 0, 2)]["scores"]["consensus"], 2.0 / 3.0, places=4)
 
     def test_baseline_eval_with_at_in_model_label_and_name_lookup(self) -> None:
         records = [{"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output} for t in TASKS[:1]]
