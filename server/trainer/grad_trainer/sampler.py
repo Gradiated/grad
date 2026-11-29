@@ -960,10 +960,31 @@ class VLLMSampler:
         rng = tc.rng_state() if any_unseeded else None
         try:
             wire_items: list[dict[str, Any]] = []
+            seed_counts: dict[int, int] = {}
+            used_seeds: set[int] = set()
             for item in active_items:
                 seed = item.seed
                 if seed is None:
                     seed = int(torch.randint(0, 2**31, (1,)).item())
+                    while seed in used_seeds:
+                        seed = (seed + 1_000_003) % (2**31)
+                else:
+                    # vLLM creates an independent per-request RNG from SamplingParams.seed.
+                    # When multiple items share one seed (e.g. Session.sample_batch coalescing
+                    # unseeded rollouts under one lane-private seed, or a multi-prompt seeded
+                    # sample call), derive a distinct deterministic seed per item so duplicate
+                    # prompts draw independent completions (matching HFSampler's single-stream
+                    # batch RNG) while keeping repeated seeded calls reproducible.
+                    occ = seed_counts.get(seed, 0)
+                    seed_counts[seed] = occ + 1
+                    if occ > 0 or seed in used_seeds:
+                        step = max(occ, 1)
+                        cand = (seed + step * 1_000_003) % (2**31)
+                        while cand in used_seeds:
+                            step += 1
+                            cand = (seed + step * 1_000_003) % (2**31)
+                        seed = cand
+                used_seeds.add(seed)
                 wire_items.append(
                     {
                         "prompt_tokens": list(item.prompt_tokens),
@@ -996,6 +1017,10 @@ class VLLMSampler:
                     f"vLLM worker returned {len(raw_groups)} prompt groups for {len(active_items)} items."
                 )
             for pos, (orig_idx, item, group) in enumerate(zip(active_indices, active_items, raw_groups)):
+                if len(group) != item.num_samples:
+                    raise RuntimeError(
+                        f"vLLM worker returned {len(group)} samples for prompt {orig_idx} (expected {item.num_samples})."
+                    )
                 plp_list: list[float] | None = None
                 if item.prompt_logprobs:
                     if raw_prompt_lps is None or pos >= len(raw_prompt_lps) or raw_prompt_lps[pos] is None:

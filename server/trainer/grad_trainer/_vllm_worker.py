@@ -131,6 +131,17 @@ def _extract_prompt_logprobs(prompt_tokens: Sequence[int], raw_prompt_logprobs: 
     return out
 
 
+def _final_only_output_kind() -> Any:
+    """Return ``RequestOutputKind.FINAL_ONLY`` when vLLM exposes it (required in vLLM V1 so
+    ``n > 1`` aggregates all ``n`` child outputs into the finished ``RequestOutput``)."""
+    try:
+        from vllm.sampling_params import RequestOutputKind
+
+        return RequestOutputKind.FINAL_ONLY
+    except Exception:
+        return None
+
+
 def _build_sampling_params(item: dict[str, Any], sampling_params_cls: Any) -> Any:
     stop_strings = [s for s in (item.get("stop_strings") or []) if s]
     stop_ids = [int(i) for i in (item.get("stop_ids") or [])]
@@ -159,6 +170,10 @@ def _build_sampling_params(item: dict[str, Any], sampling_params_cls: Any) -> An
         "detokenize": bool(stop_strings),
         "seed": item.get("seed"),
     }
+    accepted = _accepted_kwargs(sampling_params_cls)
+    final_only = _final_only_output_kind()
+    if final_only is not None and (accepted is None or "output_kind" in accepted):
+        base_kwargs["output_kind"] = final_only
     if want_prompt_logprobs:
         base_kwargs["prompt_logprobs"] = 1
     if top_logprobs > 0:
@@ -180,6 +195,9 @@ def _accepted_kwargs(cls: Any) -> set[str] | None:
     fields = getattr(cls, "__dataclass_fields__", None)
     if fields:
         return set(fields)
+    struct_fields = getattr(cls, "__struct_fields__", None)
+    if struct_fields:
+        return set(struct_fields)
     sig = inspect.signature(cls)
     if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
         return None
@@ -313,6 +331,10 @@ def _run_sample(
                     want_n = int(item["num_samples"])
                     if float(item["temperature"]) == 0.0 and len(group) == 1 and want_n > 1:
                         group = [dict(group[0]) for _ in range(want_n)]
+                    if len(group) != want_n:
+                        raise RuntimeError(
+                            f"vLLM returned {len(group)} completions for request with num_samples={want_n}."
+                        )
                     finished[idx] = group
     except BaseException:
         if pending:

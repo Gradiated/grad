@@ -623,6 +623,25 @@ class VLLMSamplerFakeWorkerTests(TorchCase):
         self.assertIsNone(sample_cmds[3]["lora"])  # weights="base"
         self.assertIsNone(sample_cmds[4]["lora"])  # weights="initial" on fresh LoRA
 
+    def test_shared_batch_seed_derives_distinct_deterministic_item_seeds(self) -> None:
+        from grad_trainer.sampler import SampleItem
+
+        eng = engine()
+        _, log_file = self._attach_fake_vllm(eng)
+        prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+        items = [SampleItem(prompt, 1, 3, 1.0, 1.0, [], [], 77) for _ in range(4)]
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_file)}):
+            eng.sample_many(items, weights="base")
+            eng.sample_many(items, weights="base")
+            eng.sample_many([SampleItem(prompt, 1, 3, 1.0, 1.0, [], [], 77)], weights="base")
+        sample_cmds = [e["msg"] for e in _read_events(log_file) if e["event"] == "cmd" and e["msg"]["cmd"] == "sample"]
+        seeds1 = [it["seed"] for it in sample_cmds[0]["items"]]
+        seeds2 = [it["seed"] for it in sample_cmds[1]["items"]]
+        self.assertEqual(len(set(seeds1)), 4)
+        self.assertEqual(seeds1[0], 77)
+        self.assertEqual(seeds1, seeds2)
+        self.assertEqual([it["seed"] for it in sample_cmds[2]["items"]], [77])
+
     def test_vllm_sampler_forwards_top_k_top_logprobs_and_prompt_logprobs(self) -> None:
         import numpy as np
 
@@ -1545,6 +1564,81 @@ class VLLMWorkerUnitTests(unittest.TestCase):
                 w._create_vllm_engine(
                     {"model": "/m", "max_lora_rank": 64, "max_model_len": 1024, "gpu_memory_utilization": 0.4}
                 )
+
+    def test_output_kind_final_only_and_incomplete_group_error(self) -> None:
+        from grad_trainer import _vllm_worker as w
+
+        class StructLikeSP:
+            __struct_fields__ = ("n", "max_tokens", "temperature", "top_p", "output_kind", "logprobs")
+
+            def __init__(self, **kw: Any) -> None:
+                self.kw = kw
+
+        class FakeKind:
+            FINAL_ONLY = "FINAL_ONLY"
+
+        sp_mod = types.ModuleType("vllm.sampling_params")
+        sp_mod.RequestOutputKind = FakeKind  # type: ignore[attr-defined]
+        item = {
+            "prompt_tokens": [1, 2],
+            "num_samples": 4,
+            "max_tokens": 8,
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "stop_ids": [],
+            "stop_strings": [],
+            "seed": 9,
+        }
+        with mock.patch.dict(sys.modules, {"vllm.sampling_params": sp_mod}):
+            sp = w._build_sampling_params(item, StructLikeSP)
+        self.assertEqual(sp.kw["output_kind"], "FINAL_ONLY")
+        self.assertIn("output_kind", w._accepted_kwargs(StructLikeSP) or set())
+
+        # Non-greedy request returning fewer than num_samples raises instead of silently dropping completions
+        class ShortEngine:
+            def __init__(self) -> None:
+                self.reqs: dict[str, Any] = {}
+
+            def add_request(self, rid: str, prompt: Any, params: Any, lora_request: Any = None) -> None:
+                self.reqs[rid] = params
+
+            def has_unfinished_requests(self) -> bool:
+                return bool(self.reqs)
+
+            def abort_request(self, rid: str) -> None:
+                self.reqs.pop(rid, None)
+
+            def step(self) -> list[Any]:
+                rid = next(iter(self.reqs))
+                self.reqs.pop(rid)
+                return [
+                    SimpleNamespace(
+                        request_id=rid,
+                        finished=True,
+                        outputs=[
+                            SimpleNamespace(index=0, token_ids=[5], logprobs=[{5: -0.1}], finish_reason="stop")
+                        ],
+                    )
+                ]
+
+        class FakePrompt:
+            def __init__(self, prompt_token_ids: list[int]) -> None:
+                self.prompt_token_ids = prompt_token_ids
+
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "num_samples=4"):
+                w._run_sample(
+                    child,
+                    ShortEngine(),
+                    StructLikeSP,
+                    FakePrompt,
+                    object,
+                    {"cmd": "sample", "req_seq": 1, "items": [item], "lora": None},
+                )
+        finally:
+            parent.close()
+            child.close()
 
 
 if __name__ == "__main__":  # pragma: no cover
