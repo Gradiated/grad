@@ -1752,7 +1752,7 @@ async fn trainers_list_get_ops_and_close() {
     c.trainers().close("trn_1", false).await.unwrap();
     assert_eq!(
         srv.last("POST", "/v1/trainers/trn_1/close").unwrap().json(),
-        json!({})
+        json!({"abort": false})
     );
     assert!(matches!(
         c.trainers().get("").await,

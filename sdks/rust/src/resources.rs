@@ -1933,8 +1933,8 @@ impl Evals<'_> {
     }
 }
 
-/// Trainers: LoRAs a client drives op by op (docs/TRAINER_API.md). These are
-/// the read and close calls; a trainer's ops are sent with seqs in order.
+/// Trainers: LoRAs a client drives op by op (docs/TRAINER_API.md). These are the read
+/// and close calls; `create`, `resume` and `session` (crate::trainer) drive one.
 impl Trainers<'_> {
     pub async fn get(&self, id: &str) -> Result<Trainer> {
         check_path_param("trainer id", id)?;
@@ -1975,14 +1975,9 @@ impl Trainers<'_> {
     /// `abort`, save the final state as a checkpoint and release the GPU.
     pub async fn close(&self, id: &str, abort: bool) -> Result<Trainer> {
         check_path_param("trainer id", id)?;
-        let b = if abort {
-            json!({ "abort": true })
-        } else {
-            json!({})
-        };
         get(
             self.c,
-            Req::post(format!("/v1/trainers/{}/close", seg(id))).json(b),
+            Req::post(format!("/v1/trainers/{}/close", seg(id))).json(json!({ "abort": abort })),
         )
         .await
     }

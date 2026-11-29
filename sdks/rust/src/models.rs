@@ -270,6 +270,14 @@ impl ChatMessage {
             ..Default::default()
         }
     }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        ChatMessage {
+            role: ChatMessageRole::Assistant,
+            content: Some(Value::String(content.into())),
+            ..Default::default()
+        }
+    }
 }
 
 /// A workspace secret: its name and metadata, never its value. Pass it (or a

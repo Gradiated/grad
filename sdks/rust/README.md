@@ -61,11 +61,43 @@ while let Some(ev) = events.next().await {
 # Ok(()) }
 ```
 
-## Trainers
+## Trainers (custom training loops)
 
-`client.trainers()` reads and closes [trainers](../../docs/TRAINER_API.md) (LoRAs a client drives op by op):
-`list(search, &page)`, `list_all(search)`, `get(id)`, `ops(id, &page)` (newest first) and `close(id, abort)`.
-`grad trainers list|show|close` is built on them.
+A [trainer](../../docs/TRAINER_API.md) is a LoRA on one GPU worker that you drive op by op.
+`client.trainers().create(model, &opts)` (a catalog id, or `name@version` of a `peft_lora`
+artifact), `resume(checkpoint, &opts)` and `session(id)` return a `TrainerSession`; each op
+method sends its POST (one at a time per session, in `seq` order; retries reuse the seq, so an
+op never runs twice) and returns an `OpFuture` once the server queued it. Queue the next op
+before awaiting a result: one long-poll brings every finished op of the session.
+
+```rust,no_run
+use grad::{AdamW, ChatMessage, Datum, Loss, Prompt, SampleOptions, TrainerOptions};
+# async fn f(client: &grad::Client) -> grad::Result<()> {
+let mut s = client.trainers().create("qwen/qwen3-8b", &TrainerOptions::new(20.0)).await?;
+let chat = Datum::chat(vec![ChatMessage::user("Hi"), ChatMessage::assistant("Hello!")]);
+let fb = s.forward_backward(&[chat], Loss::default()).await?; // cross-entropy, queued
+s.optim_step(AdamW::new(5e-4)).await?;                        // queued right behind it
+println!("loss {}", fb.result().await?.loss);
+
+let groups = s.sample(&[Prompt::chat(vec![ChatMessage::user("Hi")])], &SampleOptions::new(64)).await?;
+let g = groups.result().await?.remove(0); // prompt_tokens: Vec<i32>; samples[i].tokens, .logprobs
+s.forward_backward(&[Datum::from_sample(&g.prompt_tokens, &g.samples[0])], Loss::default()).await?;
+
+let saved = s.save_state(None).await?.result().await?; // resume(&saved.checkpoint.id, ...)
+let exported = s.export(Some("my-lora")).await?.result().await?;
+s.close(false).await?; // runs the ops already sent, saves the final state, frees the GPU
+# let _ = (saved, exported); Ok(()) }
+```
+
+Token datums are `Datum::tokens(vec).weights(w)` for `Loss::CrossEntropy { scale }` or
+`.coefficients(c)` for `Loss::Linear { scale }`. Unlike the Python, TypeScript and Go SDKs,
+where every op method returns its future at once and a refused POST surfaces at `result()`,
+the op methods here are `async`: a refused POST (`budget_exceeded`, `datum_too_long`) is the
+method's own `Err`, without using up the seq, and a failed op is `Error::TrainerOp` from
+`result()` (`code()`: `trainer_lost`, `invalid_datum`, ...). The session type is
+`TrainerSession` because `Trainer` is the wire model (`get`, `list`, `list_all`, `ops` and
+`close(id, abort)` return it; `grad trainers list|show|close` is built on them).
+`CustomLoss` (a loss written in PyTorch) is Python only: it needs torch on the client.
 
 ## Configuration, retries and errors
 

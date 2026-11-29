@@ -13,7 +13,7 @@ use std::time::Duration;
 
 #[cfg(test)]
 use crate::models::RunStatus;
-use crate::models::{ArtifactImport, EvalRun, ImportJob, Run};
+use crate::models::{ArtifactImport, EvalRun, ImportJob, Run, TrainerOp};
 
 /// The detail of Gradiated Cloud's bare 404 (code `cloud_training_unavailable`) while Cloud
 /// doesn't route grad's `/v1` API yet.
@@ -159,6 +159,10 @@ pub enum Error {
     /// (`status()` 422) when the files break the format spec or don't fit the
     /// base model, and the message names the file.
     ArtifactImportFailed(Box<ArtifactImport>),
+    /// A trainer op finished `failed`: `code()` is its error's code (`trainer_lost`,
+    /// `invalid_datum`, `op_failed`, `trainer_closed`, `result_expired`, ...); the op's
+    /// `error.additional_properties` hold the rest (`checkpoint_id`, `step`, ...).
+    TrainerOp(Box<TrainerOp>),
     /// `wait` gave up before the resource reached a terminal state.
     WaitTimeout {
         what: String,
@@ -233,6 +237,11 @@ impl Error {
                 .error_code
                 .clone()
                 .unwrap_or_else(|| "artifact_import_failed".into()),
+            Error::TrainerOp(op) => op
+                .error
+                .as_ref()
+                .map(|e| e.code.clone())
+                .unwrap_or_else(|| "op_failed".into()),
             Error::WaitTimeout { .. } => "wait_timeout".into(),
             Error::PaginationLoop { .. } => "pagination_loop".into(),
             Error::PaginationLimit { .. } => "pagination_limit".into(),
@@ -336,6 +345,10 @@ impl fmt::Display for Error {
                 what, expected, actual
             ),
             Error::UnsafeArchive(msg) => write!(f, "refusing to extract artifact bundle: {}", msg),
+            Error::TrainerOp(op) => {
+                let (code, msg) = op.error.as_ref().map(|e| (e.code.as_str(), e.message.as_str())).unwrap_or(("op_failed", "the op failed"));
+                write!(f, "trainer op {} ({}, seq {}) failed: {}: {}", op.id, op.r#type.as_str(), op.seq, code, msg)
+            }
             Error::RunFailed(run) => {
                 write!(
                     f,
