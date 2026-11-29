@@ -121,7 +121,7 @@ describe.skipIf(skip !== undefined)("live: self-hosted with the reference worker
     expect(createHash("sha256").update(bytes).digest("hex")).toBe(run.artifact.sha256);
     expect(result.sizeBytes).toBe(bytes.byteLength);
 
-    expect(run.artifact.provenance).toEqual({ source: "run", runId: run.id, uploader: null, uri: null });
+    expect(run.artifact.provenance).toEqual({ source: "run", runId: run.id, trainerId: null, uploader: null, uri: null });
 
     const latest = await grad.artifacts.get("support-sft@latest");
     expect(latest.id).toBe(run.artifact.id);
