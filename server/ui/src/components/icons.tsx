@@ -13,6 +13,13 @@ export const IconRuns = () => (
     <path d="M10.5 4H14v3.5" />
   </Svg>
 );
+/** A loop: a trainer runs ops a client sends, round and round. */
+export const IconTrainers = () => (
+  <Svg>
+    <path d="M13 6.5A5 5 0 0 0 3.6 5.2M3 9.5a5 5 0 0 0 9.4 1.3" />
+    <path d="M3.25 2.75v2.75H6M12.75 13.25V10.5H10" />
+  </Svg>
+);
 export const IconDatasets = () => (
   <Svg>
     <ellipse cx="8" cy="3.75" rx="5.25" ry="1.75" />

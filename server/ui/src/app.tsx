@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
-import { IconArtifacts, IconDatasets, IconEvals, IconHealth, IconLogout, IconMoon, IconRuns, IconSun, IconUsage, Wordmark } from "./components/icons.js";
+import { IconArtifacts, IconDatasets, IconEvals, IconHealth, IconLogout, IconMoon, IconRuns, IconSun, IconTrainers, IconUsage, Wordmark } from "./components/icons.js";
 import { Empty, ToastProvider } from "./components/ui.js";
 import { ApiContext, APIError, createApi, errorMessage, isUnauthorized, type Api } from "./lib/api.js";
 import { maskKey, sessionKeyStore, takeFragmentKey, type KeyStore } from "./lib/auth.js";
@@ -14,6 +14,7 @@ import { HealthPage } from "./pages/health.js";
 import { LoginPage } from "./pages/login.js";
 import { RunDetailPage } from "./pages/run-detail.js";
 import { RunsPage } from "./pages/runs.js";
+import { TrainerDetailPage, TrainersPage } from "./pages/trainers.js";
 import { UsagePage } from "./pages/usage.js";
 
 type Session = { state: "checking" } | { state: "login"; reason?: string; offered?: string } | { state: "ready"; api: Api; key: string | undefined };
@@ -92,6 +93,7 @@ export const App = ({ baseURL = location.origin, store: given, fetch: fetchImpl 
 
 const NAV: { href: string; label: string; icon: ReactNode; prefix: string[] }[] = [
   { href: "/runs", label: "Runs", icon: <IconRuns />, prefix: ["/", "/runs"] },
+  { href: "/trainers", label: "Trainers", icon: <IconTrainers />, prefix: ["/trainers"] },
   { href: "/datasets", label: "Datasets", icon: <IconDatasets />, prefix: ["/datasets"] },
   { href: "/artifacts", label: "Artifacts", icon: <IconArtifacts />, prefix: ["/artifacts"] },
   { href: "/evals", label: "Evals", icon: <IconEvals />, prefix: ["/evals"] },
@@ -183,6 +185,8 @@ export const route = (path: string): { node: ReactNode; title: string } => {
   if (path === "/" || path === "/runs") return { node: <RunsPage />, title: "Runs" };
   if (path === "/runs/compare") return { node: <ComparePage />, title: "Compare runs" };
   if ((m = match("/runs/:id", path))) return { node: <RunDetailPage key={m.id} id={m.id as string} />, title: m.id as string };
+  if (path === "/trainers") return { node: <TrainersPage />, title: "Trainers" };
+  if ((m = match("/trainers/:id", path))) return { node: <TrainerDetailPage key={m.id} id={m.id as string} />, title: m.id as string };
   if (path === "/datasets") return { node: <DatasetsPage />, title: "Datasets" };
   if ((m = match("/datasets/:name", path))) return { node: <DatasetDetailPage key={m.name} name={m.name as string} />, title: m.name as string };
   if (path === "/artifacts") return { node: <ArtifactsPage />, title: "Artifacts" };

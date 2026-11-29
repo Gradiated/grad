@@ -412,6 +412,81 @@ const curveOf = (stream: string): Wire[] => {
   return points;
 };
 
+// ------------------------------------------------------------ trainers
+
+const trainer = (over: Wire): Wire => ({
+  workspace_id: "ws_demo",
+  model: "qwen/qwen3-8b",
+  adapter: { kind: "lora", rank: 32, alpha: 32 },
+  step: 0,
+  next_seq: 1,
+  pending_ops: 0,
+  usage: { tokens: 0, cost_usd: 0 },
+  max_cost_usd: 20,
+  reserved_cost_usd: 0,
+  price_per_million_tokens: 1.2,
+  idle_timeout_s: 300,
+  max_seq_len: 8192,
+  tokenizer: { repo: "Qwen/Qwen3-8B", revision: "b968826d9c46dd6066d109eabc6255188de91218" },
+  template_revision: "qwen3-2026-11",
+  stop_token_ids: [151645, 151643],
+  queue_message: null,
+  from_artifact: null,
+  from_checkpoint: null,
+  last_checkpoint: null,
+  error: null,
+  closed_at: null,
+  ...over,
+});
+
+/** A GRPO-style hand loop: sample, forward_backward, optim_step, a save every 10 steps; the newest op still running. */
+const loopOps = (trainerId: string, steps: number, start: number): Wire[] => {
+  const ops: Wire[] = [];
+  const r = rng(7);
+  let seq = 0;
+  let t = start;
+  const push = (type: string, result: Wire | null, tokens: number, ms: number) => {
+    seq += 1;
+    ops.push({ id: `op_${trainerId.slice(4, 12)}${String(seq).padStart(16, "0")}`, trainer_id: trainerId, seq, type, status: "done", result, result_url: null, error: null, usage: { tokens, cost_usd: (tokens / 1e6) * 1.2 }, created_at: iso(t), started_at: iso(t + 40), finished_at: iso(t + ms) });
+    t += ms + 60;
+  };
+  for (let step = 1; step <= steps; step++) {
+    push("sample", { type: "sample", results: Array.from({ length: 8 }, () => ({ prompt_tokens: { dtype: "int32", b64: "" }, samples: Array.from({ length: 4 }, () => ({})) })) }, 8 * 4 * 900, 9_000 + r() * 3000);
+    const loss = 1.9 * Math.exp(-step / 30) + 0.35 + r() * 0.08;
+    push("forward_backward", { type: "forward_backward", loss, loss_sum: loss * 26_000, weight_sum: 26_000, metrics: { tokens: 32_768, trained_tokens: 26_000, token_accuracy: 0.42 + step / 200 } }, 32_768, 2_400 + r() * 400);
+    push("optim_step", { type: "optim_step", step, grad_norm: 0.4 + r() * 0.6, skipped: false }, 0, 180);
+    if (step % 10 === 0) push("save_state", { type: "save_state", checkpoint: { id: `ckpt_${trainerId.slice(4, 12)}${String(step).padStart(16, "0")}`, step } }, 0, 4_200);
+  }
+  const last = ops[ops.length - 1] as Wire;
+  ops.push({ ...last, id: `op_${trainerId.slice(4, 12)}${String(seq + 1).padStart(16, "0")}`, seq: seq + 1, type: "sample", status: "running", result: null, usage: { tokens: 0, cost_usd: 0 }, finished_at: null });
+  ops.push({ ...last, id: `op_${trainerId.slice(4, 12)}${String(seq + 2).padStart(16, "0")}`, seq: seq + 2, type: "forward_backward", status: "queued", result: null, usage: { tokens: 0, cost_usd: 0 }, started_at: null, finished_at: null });
+  return ops.reverse();
+};
+
+const LIVE_TRAINER_ID = "trn_7c2e4a91b03d5f6e8a1c2b3d";
+const LIVE_OPS = loopOps(LIVE_TRAINER_ID, 42, NOW - 45 * 60_000);
+const tokensOf = (ops: Wire[]) => ops.reduce((n, o) => n + Number((o.usage as { tokens: number }).tokens), 0);
+
+export const TRAINERS = {
+  ready: trainer({
+    id: LIVE_TRAINER_ID,
+    name: "grpo-math-qwen3-8b",
+    status: "ready",
+    step: 42,
+    next_seq: Number(LIVE_OPS[0]?.seq) + 1,
+    pending_ops: 2,
+    usage: { tokens: tokensOf(LIVE_OPS), cost_usd: (tokensOf(LIVE_OPS) / 1e6) * 1.2 },
+    reserved_cost_usd: 0.08,
+    last_checkpoint: "ckpt_7c2e4a910000000000000040",
+    from_artifact: "math-sft@2026-11-28-1",
+    created_at: iso(NOW - 46 * 60_000),
+  }),
+  parked: trainer({ id: "trn_1a9f3c5e7b2d4068a1c3e5f7", name: "dpo-support-custom-loss", model: "qwen/qwen3-4b", adapter: { kind: "lora", rank: 16, alpha: 32 }, status: "parked", step: 180, next_seq: 541, usage: { tokens: 7_100_000, cost_usd: 8.52 }, max_cost_usd: 10, last_checkpoint: "ckpt_1a9f3c5e0000000000000180", created_at: iso(NOW - 5 * 3_600_000) }),
+  queued: trainer({ id: "trn_4d6b8f0a2c4e6a8c0e2a4c6e", name: "sft-sweep-lr-3e-4", status: "queued", pending_ops: 3, next_seq: 4, queue_message: "Waiting for a GPU with 24 GB: 2 trainers and 1 run ahead.", created_at: iso(NOW - 2 * 60_000) }),
+  failed: trainer({ id: "trn_9e1c3a5b7d9f1b3d5f7a9c1e", name: "rl-agent-tools", status: "failed", step: 61, next_seq: 190, usage: { tokens: 3_100_000, cost_usd: 3.72 }, last_checkpoint: "ckpt_9e1c3a5b0000000000000060", error: "The worker was lost (lease expired at seq 187); ops after the last saved state (step 60, seq 181) are gone.", created_at: iso(NOW - 26 * 3_600_000) }),
+  closed: trainer({ id: "trn_2b4d6f8a0c2e4f6a8b0d2f4a", name: "custom-loop-demo", model: "test/tiny-qwen3", status: "closed", step: 20, next_seq: 63, usage: { tokens: 410_000, cost_usd: 0.04 }, max_cost_usd: 1, last_checkpoint: "ckpt_2b4d6f8a0000000000000020", created_at: iso(NOW - 3 * 86_400_000), closed_at: iso(NOW - 3 * 86_400_000 + 900_000) }),
+};
+
 export const workspace = (over: Routes = {}): Routes => {
   const allRuns = Object.values(RUNS);
   const byStatus = Object.fromEntries(["queued", "running", "completed", "failed", "cancelled", "stopped_budget", "stopped_balance"].map((st) => [st, allRuns.filter((r) => r.status === st).length]));
@@ -437,6 +512,15 @@ export const workspace = (over: Routes = {}): Routes => {
       ARTIFACTS.find((a) => url.pathname.endsWith(`/${encodeURIComponent(String(a.id))}`) && (a.pins as unknown[]).length > 0)
         ? problem(409, "artifact_pinned", "Artifact 'sql-lora@2026-11-27-2' is pinned by inference:version:7b1c (acme/sql v3), inference:version:9d2e (acme/sql-eval (eval lane)), so it can't be deleted. Unpublish it there first (that removes the pin).")
         : new Response(null, { status: 204 }),
+    "GET /v1/trainers": listed(Object.values(TRAINERS)),
+    ...Object.fromEntries(Object.values(TRAINERS).map((t) => [`GET /v1/trainers/${t.id}`, t])),
+    [`GET /v1/trainers/${LIVE_TRAINER_ID}/ops`]: (url) => {
+      const limit = Number(url.searchParams.get("limit") ?? 50);
+      const from = Number(url.searchParams.get("cursor") ?? 0);
+      return json({ data: LIVE_OPS.slice(from, from + limit), next_cursor: from + limit < LIVE_OPS.length ? String(from + limit) : null });
+    },
+    "GET /v1/trainers/:id/ops": { data: [], next_cursor: null },
+    "POST /v1/trainers/:id/close": (url) => json({ ...(Object.values(TRAINERS).find((t) => url.pathname.includes(String(t.id))) ?? TRAINERS.ready), status: "closed", pending_ops: 0, closed_at: iso(Date.now()) }),
     "GET /v1/datasets": listed(DATASETS as Wire[]),
     "GET /v1/datasets/:name": (url) => json(DATASETS.find((d) => url.pathname.endsWith(`/${d.name}`)) ?? DATASETS[0]),
     "GET /v1/datasets/:name/records": records as Wire,

@@ -14,6 +14,9 @@ const STATUS_TONE: Record<string, Tone> = {
   queued: "amber",
   stopped_balance: "amber",
   running: "blue",
+  loading: "blue",
+  ready: "blue",
+  done: "green",
   awaiting_scores: "accent",
   completed: "green",
   failed: "red",
@@ -31,7 +34,7 @@ export const Badge = ({ tone = "", live, status, children }: { tone?: Tone; live
 );
 
 export const StatusBadge = ({ status }: { status: string }) => (
-  <Badge tone={STATUS_TONE[status] ?? ""} live={status === "running"} status={status}>
+  <Badge tone={STATUS_TONE[status] ?? ""} live={status === "running" || status === "ready"} status={status}>
     {STATUS_LABEL[status] ?? humanize(status)}
   </Badge>
 );

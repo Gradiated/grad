@@ -949,6 +949,140 @@ describe("artifacts", () => {
   });
 });
 
+describe("trainers", () => {
+  const TRAINER = {
+    id: "trn_0123456789abcdef01234567",
+    workspace_id: "ws_e2e",
+    name: "rl-math",
+    model: "test/tiny-qwen3",
+    adapter: { kind: "lora", rank: 32, alpha: 32 },
+    status: "ready",
+    step: 12,
+    next_seq: 6,
+    pending_ops: 1,
+    usage: { tokens: 48_000, cost_usd: 0.43 },
+    max_cost_usd: 20,
+    reserved_cost_usd: 0.02,
+    price_per_million_tokens: 9,
+    idle_timeout_s: 300,
+    max_seq_len: 8192,
+    tokenizer: { repo: "test/tiny-qwen3", revision: "main" },
+    template_revision: "r1",
+    stop_token_ids: [2],
+    queue_message: null,
+    from_artifact: null,
+    from_checkpoint: null,
+    last_checkpoint: "ckpt_aaaabbbbccccddddeeeeffff",
+    error: null,
+    created_at: new Date(Date.now() - 600_000).toISOString(),
+    closed_at: null,
+  };
+  const FAILED_TRAINER = { ...TRAINER, id: "trn_f", name: "lost-one", status: "failed", pending_ops: 0, error: "The worker was lost at seq 9." };
+  const op = (seq: number, type: string, status: string, extra: Record<string, unknown> = {}) => ({
+    id: `op_${String(seq).padStart(24, "0")}`,
+    trainer_id: TRAINER.id,
+    seq,
+    type,
+    status,
+    result_url: null,
+    error: null,
+    usage: { tokens: type === "forward_backward" ? 4096 : 0, cost_usd: 0 },
+    created_at: "2026-11-29T10:00:00Z",
+    started_at: status === "queued" ? null : "2026-11-29T10:00:01Z",
+    finished_at: status === "done" || status === "failed" ? "2026-11-29T10:00:03Z" : null,
+    ...extra,
+  });
+  const OPS = [
+    op(5, "sample", "queued"),
+    op(4, "forward_backward", "failed", { error: { code: "invalid_datum", message: "weights[0] must be 0" } }),
+    op(3, "optim_step", "done", { result: { type: "optim_step", step: 12, grad_norm: 0.8125, skipped: false } }),
+    op(2, "forward_backward", "done", { result: { type: "forward_backward", loss: 2.3456, loss_sum: 9000, weight_sum: 3840, metrics: { tokens: 4096, trained_tokens: 3840, token_accuracy: 0.31 } } }),
+    op(1, "save_state", "done", { result: { type: "save_state", checkpoint: { id: "ckpt_aaaabbbbccccddddeeeeffff", step: 11 } } }),
+  ];
+  const trainerRoutes = (extra: Record<string, unknown> = {}) =>
+    routes({
+      "GET /v1/trainers": listed([TRAINER, FAILED_TRAINER]),
+      [`GET /v1/trainers/${TRAINER.id}`]: TRAINER,
+      "GET /v1/trainers/trn_f": FAILED_TRAINER,
+      "GET /v1/trainers/:id/ops": { data: OPS, next_cursor: null },
+      ...extra,
+    });
+
+  it("lists trainers with status, model, step, cost and created; the server filters by name", async () => {
+    const { container, server } = await boot(fakeServer(trainerRoutes()), "/runs");
+    await waitFor(() => expect(byText(container, ".nav-item", "Trainers")).toBeTruthy());
+    await click(byText(container, ".nav-item", "Trainers"));
+    await waitFor(() => expect(container.querySelectorAll("tbody tr.clickable").length).toBe(2));
+    expect(document.title).toBe("Trainers · grad");
+    const row = byText(container, "tbody tr", "rl-math")?.textContent ?? "";
+    expect(row).toMatch(/trn_0123456789abcdef01234567.*ready.*1 pending.*test\/tiny-qwen3.*LoRA r32 α32.*12.*\$0\.43.*of \$20\.00.*10m ago/);
+    expect(byText(container, "tbody tr", "lost-one")?.textContent).toContain("failed");
+    await type(container.querySelector("input[type=search]"), "lost");
+    await waitFor(() => expect(container.querySelectorAll("tbody tr.clickable").length).toBe(1));
+    expect(server.calls.some((c) => c.path === "/v1/trainers?limit=50&q=lost")).toBe(true);
+  });
+
+  it("shows an empty state", async () => {
+    const { container } = await boot(fakeServer(trainerRoutes({ "GET /v1/trainers": { data: [], next_cursor: null } })), "/trainers");
+    await waitFor(() => expect(container.textContent).toContain("No trainers yet"));
+  });
+
+  it("opens a trainer: status, step, usage against the cap, last checkpoint and its ops newest first", async () => {
+    const { container } = await boot(fakeServer(trainerRoutes()), "/trainers");
+    await waitFor(() => expect(byText(container, "tbody tr", "rl-math")).toBeTruthy());
+    await click(byText(container, "tbody tr a", "rl-math"));
+    await waitFor(() => expect(container.querySelectorAll(".card tbody tr").length).toBe(5));
+    const text = container.textContent ?? "";
+    for (const want of ["rl-math", "ready", "LoRA r32 α32", "next seq 6", "of $20.00 cap · $0.02 reserved", "ckpt_aaaabbbbccccddddeeeeffff", "$9.00 / M"]) expect(text).toContain(want);
+    const rows = [...container.querySelectorAll(".card tbody tr")].map((r) => r.textContent ?? "");
+    expect(rows.map((r) => r.match(/^\d+/)?.[0])).toEqual(["5", "4", "3", "2", "1"]);
+    expect(rows[0]).toMatch(/sample.*queued.*waiting/);
+    expect(rows[1]).toContain("invalid_datum: weights[0] must be 0");
+    expect(rows[2]).toContain("step 12 · grad_norm 0.8125");
+    expect(rows[3]).toMatch(/loss 2\.346 · 3\.8K trained tokens.*4\.1K.*\(2s\)/);
+    expect(rows[4]).toContain("checkpoint ckpt_aaaabbbbccccddddeeeeffff");
+    expect(byText(container, ".card tbody td", "invalid_datum")?.className).toContain("error-text");
+  });
+
+  it("closes a trainer after confirmation, aborting its pending ops when asked", async () => {
+    const posted: string[] = [];
+    const server = fakeServer(
+      trainerRoutes({
+        "POST /v1/trainers/:id/close": ({ url, body }: { url: URL; body?: string }) => (posted.push(`${url.pathname} ${body}`), json({ ...TRAINER, status: "closed", pending_ops: 0 })),
+      }),
+    );
+    const { container } = await boot(server, `/trainers/${TRAINER.id}`);
+    await waitFor(() => expect(byText(container, ".page-header button", "Close")).toBeTruthy());
+    await click(byText(container, ".page-header button", "Close"));
+    expect(container.querySelector(".dialog")?.textContent).toContain("Runs the ops already submitted");
+    await click(container.querySelector(".dialog input[type=checkbox]"));
+    expect(container.querySelector(".dialog")?.textContent).toContain("Fails the ops not finished yet");
+    await click(byText(container, ".dialog button", "Abort and close"));
+    await waitFor(() => expect(posted).toEqual([`/v1/trainers/${TRAINER.id}/close {"abort":true}`]));
+    await waitFor(() => expect(container.querySelector(".dialog")).toBeNull());
+  });
+
+  it("shows a failed trainer's error and where to resume, without a Close button", async () => {
+    const { container } = await boot(fakeServer(trainerRoutes()), "/trainers/trn_f");
+    await waitFor(() => expect(container.textContent).toContain("The worker was lost at seq 9."));
+    expect(container.textContent).toContain('from_checkpoint="ckpt_aaaabbbbccccddddeeeeffff"');
+    expect(byText(container, ".page-header button", "Close")).toBeUndefined();
+  });
+
+  it("links a trainer's usage rows to the trainer", async () => {
+    const usage = fixture<{ data: Record<string, unknown>[] }>("usage.json");
+    const row = { ...usage.data[0], kind: "trainer", ref_id: TRAINER.id, ref_name: "rl-math" };
+    const { container } = await boot(fakeServer(trainerRoutes({ "GET /v1/usage": { data: [row], next_cursor: null } })), "/usage");
+    await waitFor(() => expect(byText(container, "a", "rl-math")).toBeTruthy());
+    expect(byText(container, "a", "rl-math")?.getAttribute("href")).toBe(`/trainers/${TRAINER.id}`);
+  });
+
+  it("shows the API error for a missing trainer", async () => {
+    const { container } = await boot(fakeServer(trainerRoutes({ "GET /v1/trainers/:id": () => problem(404, "trainer_not_found", "No trainer trn_zzz.") })), "/trainers/trn_zzz");
+    await waitFor(() => expect(container.textContent).toContain("No trainer trn_zzz."));
+  });
+});
+
 describe("followRun", () => {
   it("resumes with Last-Event-ID after a dropped stream and stops at the final event", async () => {
     let calls = 0;

@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 
 import { Console } from "./console.js";
-import { ARTIFACTS, json, never, problem, RUNS, workspace } from "./fake.js";
+import { ARTIFACTS, json, never, problem, RUNS, TRAINERS, workspace } from "./fake.js";
 
 const meta = {
   title: "Pages",
@@ -89,6 +89,12 @@ export const ArtifactNotFound: Story = {
   name: "Artifact / not found",
   args: { path: "/artifacts/missing%401", routes: workspace({ "GET /v1/artifacts/:id": () => problem(404, "artifact_not_found", "Artifact 'missing@1' not found.") }) },
 };
+export const Trainers: Story = { args: { path: "/trainers" } };
+export const TrainersEmpty: Story = { name: "Trainers / empty", args: { path: "/trainers", routes: workspace({ "GET /v1/trainers": { data: [], next_cursor: null } }) } };
+export const TrainerReady: Story = { name: "Trainer / running a loop", args: { path: `/trainers/${idOf(TRAINERS.ready)}` } };
+export const TrainerQueued: Story = { name: "Trainer / queued", args: { path: `/trainers/${idOf(TRAINERS.queued)}` } };
+export const TrainerParked: Story = { name: "Trainer / parked near its cap", args: { path: `/trainers/${idOf(TRAINERS.parked)}` } };
+export const TrainerFailed: Story = { name: "Trainer / failed", args: { path: `/trainers/${idOf(TRAINERS.failed)}` } };
 export const Evals: Story = { args: { path: "/evals" } };
 export const EvalDetail: Story = { name: "Eval / summary and failures", args: { path: "/evals/eval_5a7c9e1b3d2f40688a6c4e20" } };
 export const EvalRunning: Story = { name: "Eval / running", args: { path: "/evals/eval_8c0e2a4b6d1f39577e9b1d3f" } };

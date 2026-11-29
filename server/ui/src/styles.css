@@ -1779,6 +1779,10 @@ details.disclosure:not([open]) > summary.card-header {
   font-variant-numeric: tabular-nums;
 }
 
+.table td.error-text {
+  color: var(--red);
+}
+
 .item-error {
   grid-column: 1 / -1;
   color: var(--red);
