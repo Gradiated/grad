@@ -350,6 +350,151 @@ class ParseTests(unittest.TestCase):
             ({"role": "assistant", "content": "Hi", "reasoning_content": "hm"}, True),
         )
 
+    def test_qwen35_malformed_xml_stray_close_and_schema_coercion_edge_cases(self) -> None:
+        # Stray </tool_call>, missing '>' on function/parameter, empty function name -> parsed=False
+        for bad in (
+            "oops </tool_call><|im_end|>",
+            "<tool_call>\n<function=foo\n</function>\n</tool_call><|im_end|>",
+            "<tool_call>\n<function=calc>\n<parameter=bad\n1\n</parameter>\n<parameter=good>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>",
+            "<tool_call>\n<function=>\n</function>\n</tool_call><|im_end|>",
+        ):
+            with self.subTest(bad=bad):
+                msg, ok = parse_assistant(bad, "qwen3.5@1", TOOLS)
+                self.assertFalse(ok)
+                self.assertNotIn("tool_calls", msg)
+
+        # Qwen3.5@1 renders Python True/False/None via Jinja |string; anyOf schemas (int | None) must coerce too
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "flag": {"type": "boolean"},
+                            "off": {"type": "boolean"},
+                            "opt": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                            "maybe": {"type": ["boolean", "null"]},
+                            "ratio": {"type": "number"},
+                            "items": {"type": "array"},
+                            "meta": {"type": "object"},
+                            "bad_num": {"type": "number"},
+                        },
+                    },
+                },
+            }
+        ]
+        rendered = render_chat(
+            [
+                {"role": "user", "content": "go"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        call(
+                            "f",
+                            {
+                                "flag": True,
+                                "off": False,
+                                "opt": 7,
+                                "maybe": None,
+                                "ratio": 2.5,
+                                "items": [1, "a"],
+                                "meta": {"k": True},
+                                "bad_num": "NaN",
+                            },
+                        )
+                    ],
+                },
+            ],
+            tools=tools,
+            template_revision="qwen3.5@1",
+            thinking="off",
+        ).text
+        asst = rendered.split("<|im_start|>assistant\n")[-1].rstrip("\n")
+        msg, ok = parse_assistant(asst, "qwen3.5@1", tools)
+        self.assertTrue(ok)
+        args = json.loads(msg["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(
+            args,
+            {
+                "flag": True,
+                "off": False,
+                "opt": 7,
+                "maybe": None,
+                "ratio": 2.5,
+                "items": [1, "a"],
+                "meta": {"k": True},
+                "bad_num": "NaN",
+            },
+        )
+        # Multiple tool calls get sequential call_0, call_1 IDs
+        multi = (
+            "<tool_call>\n<function=calc>\n<parameter=expression>\n1+1\n</parameter>\n</function>\n</tool_call>\n"
+            "<tool_call>\n<function=calc>\n<parameter=expression>\n2+2\n</parameter>\n</function>\n</tool_call><|im_end|>"
+        )
+        m_msg, m_ok = parse_assistant(multi, "qwen3.6@1", TOOLS)
+        self.assertTrue(m_ok)
+        self.assertEqual([c["id"] for c in m_msg["tool_calls"]], ["call_0", "call_1"])
+
+    def test_gemma4_and_qwen3_parser_hardening_and_edge_cases(self) -> None:
+        # Deeply nested Gemma4 brackets must return parsed=False, never crash with RecursionError
+        deep = "<|tool_call>call:calc{a:" + "[" * 1500 + "]" * 1500 + "}<tool_call|><|tool_response>"
+        msg, ok = parse_assistant(deep, "gemma4@1")
+        self.assertFalse(ok)
+        self.assertNotIn("tool_calls", msg)
+
+        # Gemma4 rejects NaN/Infinity/"quoted"/empty name
+        for bad in (
+            "<|tool_call>call:calc{a:NaN}<tool_call|><|tool_response>",
+            "<|tool_call>call:calc{a:Infinity}<tool_call|><|tool_response>",
+            '<|tool_call>call:calc{a:"str"}<tool_call|><|tool_response>',
+            "<|tool_call>call:{a:1}<tool_call|><|tool_response>",
+        ):
+            with self.subTest(bad=bad):
+                _, ok = parse_assistant(bad, "gemma4@1")
+                self.assertFalse(ok)
+
+        # Gemma4 quoted key containing a colon parses cleanly
+        colon_key = '<|tool_call>call:calc{obj:{<|"|>a:b<|"|>:1}}<tool_call|><|tool_response>'
+        c_msg, c_ok = parse_assistant(colon_key, "gemma4@1")
+        self.assertTrue(c_ok)
+        self.assertEqual(json.loads(c_msg["tool_calls"][0]["function"]["arguments"]), {"obj": {"a:b": 1}})
+
+        # Qwen3 rejects NaN, non-dict arguments, empty name, stray </tool_call>, and preserves raw arg spacing
+        for bad in (
+            '<tool_call>\n{"name": "calc", "arguments": {"x": NaN}}\n</tool_call><|im_end|>',
+            '<tool_call>\n{"name": "calc", "arguments": 123}\n</tool_call><|im_end|>',
+            '<tool_call>\n{"name": "", "arguments": {}}\n</tool_call><|im_end|>',
+            "stray </tool_call><|im_end|>",
+        ):
+            with self.subTest(bad=bad):
+                _, ok = parse_assistant(bad, "qwen3@3")
+                self.assertFalse(ok)
+        raw_spacing = '<tool_call>\n{"name": "calc", "arguments": {"expression":   "1+1"}}\n</tool_call><|im_end|>'
+        r_msg, r_ok = parse_assistant(raw_spacing, "qwen3@3")
+        self.assertTrue(r_ok)
+        self.assertEqual(r_msg["tool_calls"][0]["function"]["arguments"], '{"expression":   "1+1"}')
+
+        # Empty and EOS-only completions parse cleanly as empty assistant content
+        for rev, eos in (("qwen3@3", "<|im_end|>"), ("qwen3.5@1", "<|im_end|>"), ("gemma4@1", "<turn|>")):
+            self.assertEqual(parse_assistant("", rev), ({"role": "assistant", "content": ""}, True))
+            self.assertEqual(parse_assistant(eos, rev), ({"role": "assistant", "content": ""}, True))
+
+    def test_render_continuation_rejects_out_of_range_token_ids(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.session import failed_op
+
+        tok = tokenizer("qwen3@3")
+        im_end = tok.convert_tokens_to_ids("<|im_end|>")
+        msgs = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"}]
+        for bad_prefix in ([-1], [-1, im_end], [10**9, im_end]):
+            with self.subTest(bad_prefix=bad_prefix):
+                with self.assertRaises(RecipeDataError) as caught:
+                    render_continuation(tok, bad_prefix, msgs, template_revision="qwen3@3")
+                self.assertEqual(failed_op("sample", caught.exception, None)["code"], "invalid_datum")
+
 
 class SessionContinueTests(TorchCase):
     """The continue prompt through ``Session.sample`` on the tiny Qwen3 (with forced turn ends:

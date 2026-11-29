@@ -765,25 +765,61 @@ def _strip_end(text: str, ends: Sequence[str]) -> str:
     return text
 
 
+def _reject_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r}.")
+
+
+def _loads_strict(text: str) -> Any:
+    return json.loads(text, parse_constant=_reject_constant)
+
+
+def _dumps_strict(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def _prop_types(schema: dict[str, Any]) -> Any:
+    kind = schema.get("type")
+    if kind is not None:
+        return kind
+    for comb in ("anyOf", "oneOf"):
+        variants = schema.get(comb)
+        if isinstance(variants, list):
+            collected: list[str] = []
+            for v in variants:
+                if isinstance(v, dict) and v.get("type") is not None:
+                    vt = v["type"]
+                    collected.extend(vt if isinstance(vt, list) else [vt])
+            if collected:
+                return collected
+    return None
+
+
 def _schema_types(tools: Sequence[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
     """``{function: {parameter: json-schema type}}`` from OpenAI-style tool definitions."""
     out: dict[str, dict[str, Any]] = {}
     for tool in tools or []:
         fn = tool.get("function") or tool
         props = ((fn.get("parameters") or {}).get("properties") or {}) if isinstance(fn, dict) else {}
-        out[str(fn.get("name", ""))] = {k: (v or {}).get("type") for k, v in props.items() if isinstance(v, dict)}
+        out[str(fn.get("name", ""))] = {k: _prop_types(v) for k, v in props.items() if isinstance(v, dict)}
     return out
 
 
 def _coerce(value: str, kind: Any) -> Any:
     """An XML parameter's text as its schema type (vLLM's qwen3_coder parser does the same); a
     string, or no schema, stays text."""
-    kinds = kind if isinstance(kind, list) else [kind]
-    if not kind or "string" in kinds:
+    kinds = kind if isinstance(kind, list) else ([kind] if kind else [])
+    if not kinds or "string" in kinds:
         return value
+    if "boolean" in kinds:
+        if value in ("true", "True"):
+            return True
+        if value in ("false", "False"):
+            return False
+    if value in ("null", "None"):
+        return None
     try:
-        return json.loads(value)
-    except json.JSONDecodeError:
+        return _loads_strict(value)
+    except (ValueError, json.JSONDecodeError):
         return value
 
 
@@ -797,6 +833,8 @@ def _parse_qwen3(text: str) -> tuple[dict[str, Any], bool]:
     if "<tool_call>" not in rest and "</tool_call>" not in rest:
         return _message(rest, reasoning), True
     first = rest.find("<tool_call>")
+    if first < 0:
+        return _message(text), False
     content = rest[:first]
     content = content[:-1] if content.endswith("\n") else content
     calls = []
@@ -809,16 +847,21 @@ def _parse_qwen3(text: str) -> tuple[dict[str, Any], bool]:
             return _message(text), False
         body = rest[pos + len("<tool_call>\n") : end]
         try:
-            call = json.loads(body)
-        except json.JSONDecodeError:
+            call = _loads_strict(body)
+        except (ValueError, json.JSONDecodeError):
             return _message(text), False
-        if not isinstance(call, dict) or not isinstance(call.get("name"), str) or "arguments" not in call:
+        if (
+            not isinstance(call, dict)
+            or not isinstance(call.get("name"), str)
+            or not call["name"]
+            or not isinstance(call.get("arguments"), dict)
+        ):
             return _message(text), False
         # The arguments' own text when the call is laid out as the template renders it, so the
         # history re-renders to exactly the sampled text.
-        head = '{"name": ' + json.dumps(call["name"], ensure_ascii=False) + ', "arguments": '
+        head = '{"name": ' + _dumps_strict(call["name"]) + ', "arguments": '
         raw = body[len(head) : -1] if body.startswith(head) and body.endswith("}") else None
-        args = raw if raw is not None and _is_json(raw) else json.dumps(call["arguments"], ensure_ascii=False)
+        args = raw if raw is not None and _is_json(raw) else _dumps_strict(call["arguments"])
         calls.append(_call(len(calls), call["name"], args))
         pos = end + len("\n</tool_call>")
         if rest.startswith("\n<tool_call>", pos):
@@ -830,9 +873,9 @@ def _parse_qwen3(text: str) -> tuple[dict[str, Any], bool]:
 
 def _is_json(text: str) -> bool:
     try:
-        json.loads(text)
+        _loads_strict(text)
         return True
-    except json.JSONDecodeError:
+    except (ValueError, json.JSONDecodeError):
         return False
 
 
@@ -847,59 +890,78 @@ def _parse_qwen35(text: str, tools: Sequence[dict[str, Any]] | None) -> tuple[di
         return _message(rest.strip(), reasoning), True
     types = _schema_types(tools)
     first = rest.find("<tool_call>")
+    if first < 0:
+        return _message(text), False
     content = rest[:first].strip()
     calls = []
     for block in rest[first:].split("<tool_call>")[1:]:
         inner, sep, after = block.partition("</tool_call>")
         if not sep or after.strip() or not inner.startswith("\n<function=") or not inner.endswith("\n</function>\n"):
             return _message(text), False
-        header, _, params = inner[len("\n<function=") :].partition(">\n")
-        name = header
+        header, hdr_sep, params = inner[len("\n<function=") :].partition("\n")
+        if not hdr_sep or not header.endswith(">") or len(header) < 2:
+            return _message(text), False
+        name = header[:-1]
         args: dict[str, Any] = {}
         body = params[: -len("</function>\n")]
         while body:
             if not body.startswith("<parameter="):
                 return _message(text), False
-            key, _, body = body[len("<parameter=") :].partition(">\n")
+            key_hdr, key_sep, body = body[len("<parameter=") :].partition("\n")
+            if not key_sep or not key_hdr.endswith(">") or len(key_hdr) < 2:
+                return _message(text), False
+            key = key_hdr[:-1]
             value, sep, body = body.partition("\n</parameter>\n")
             if not sep:
                 return _message(text), False
             args[key] = _coerce(value, types.get(name, {}).get(key))
-        calls.append(_call(len(calls), name, json.dumps(args, ensure_ascii=False)))
+        calls.append(_call(len(calls), name, _dumps_strict(args)))
     return _message(content, reasoning, calls), True
 
 
 class _GemmaValue:
     """A parser for Gemma 4's tool-call argument syntax (``format_argument``): ``<|"|>`` quoted
-    strings, numbers, true/false/null, ``{key:value,...}`` with bare keys, ``[...]``."""
+    strings, numbers, true/false/null, ``{key:value,...}`` with bare or quoted keys, ``[...]``."""
 
     Q = '<|"|>'
+    MAX_DEPTH = 64
 
     def __init__(self, text: str) -> None:
         self.text = text
         self.pos = 0
+        self.depth = 0
+
+    def _string(self) -> str:
+        t, p = self.text, self.pos
+        end = t.find(self.Q, p + len(self.Q))
+        if end < 0:
+            raise ValueError("unterminated string")
+        self.pos = end + len(self.Q)
+        return t[p + len(self.Q) : end]
 
     def value(self) -> Any:
         t, p = self.text, self.pos
         if t.startswith(self.Q, p):
-            end = t.find(self.Q, p + len(self.Q))
-            if end < 0:
-                raise ValueError("unterminated string")
-            self.pos = end + len(self.Q)
-            return t[p + len(self.Q) : end]
+            return self._string()
         if t.startswith("{", p):
             return self.mapping()
         if t.startswith("[", p):
-            self.pos += 1
-            out = []
-            while not t.startswith("]", self.pos):
-                out.append(self.value())
-                if t.startswith(",", self.pos):
-                    self.pos += 1
-                elif not t.startswith("]", self.pos):
-                    raise ValueError("bad list")
-            self.pos += 1
-            return out
+            if self.depth >= self.MAX_DEPTH:
+                raise ValueError("nesting too deep")
+            self.depth += 1
+            try:
+                self.pos += 1
+                out = []
+                while not t.startswith("]", self.pos):
+                    out.append(self.value())
+                    if t.startswith(",", self.pos):
+                        self.pos += 1
+                    elif not t.startswith("]", self.pos):
+                        raise ValueError("bad list")
+                self.pos += 1
+                return out
+            finally:
+                self.depth -= 1
         end = p
         while end < len(t) and t[end] not in ",}]":
             end += 1
@@ -907,29 +969,42 @@ class _GemmaValue:
         self.pos = end
         if word in ("true", "false", "null"):
             return {"true": True, "false": False, "null": None}[word]
-        return json.loads(word)  # a number; anything else raises
+        num = _loads_strict(word)
+        if not isinstance(num, (int, float)) or isinstance(num, bool):
+            raise ValueError("expected a number")
+        return num
 
     def mapping(self) -> dict[str, Any]:
         t = self.text
         if not t.startswith("{", self.pos):
             raise ValueError("expected {")
-        self.pos += 1
-        out: dict[str, Any] = {}
-        while not t.startswith("}", self.pos):
-            colon = t.find(":", self.pos)
-            if colon < 0:
-                raise ValueError("expected a key")
-            key = t[self.pos : colon]
-            if key.startswith(self.Q) and key.endswith(self.Q):
-                key = key[len(self.Q) : -len(self.Q)]
-            self.pos = colon + 1
-            out[key] = self.value()
-            if t.startswith(",", self.pos):
-                self.pos += 1
-            elif not t.startswith("}", self.pos):
-                raise ValueError("bad mapping")
-        self.pos += 1
-        return out
+        if self.depth >= self.MAX_DEPTH:
+            raise ValueError("nesting too deep")
+        self.depth += 1
+        try:
+            self.pos += 1
+            out: dict[str, Any] = {}
+            while not t.startswith("}", self.pos):
+                if t.startswith(self.Q, self.pos):
+                    key = self._string()
+                    if not t.startswith(":", self.pos):
+                        raise ValueError("expected :")
+                    self.pos += 1
+                else:
+                    colon = t.find(":", self.pos)
+                    if colon < 0:
+                        raise ValueError("expected a key")
+                    key = t[self.pos : colon]
+                    self.pos = colon + 1
+                out[key] = self.value()
+                if t.startswith(",", self.pos):
+                    self.pos += 1
+                elif not t.startswith("}", self.pos):
+                    raise ValueError("bad mapping")
+            self.pos += 1
+            return out
+        finally:
+            self.depth -= 1
 
 
 def _parse_gemma4(text: str) -> tuple[dict[str, Any], bool]:
@@ -950,15 +1025,17 @@ def _parse_gemma4(text: str) -> tuple[dict[str, Any], bool]:
         if not sep or before.strip() or not body.startswith("call:") or "{" not in body:
             return _message(text), False
         name = body[len("call:") : body.index("{")]
+        if not name:
+            return _message(text), False
         try:
             parser = _GemmaValue(body)
             parser.pos = body.index("{")
             args = parser.mapping()
             if parser.pos != len(body):
                 raise ValueError("trailing text")
-        except (ValueError, json.JSONDecodeError):
+        except (ValueError, RecursionError, json.JSONDecodeError):
             return _message(text), False
-        calls.append(_call(len(calls), name, json.dumps(args, ensure_ascii=False)))
+        calls.append(_call(len(calls), name, _dumps_strict(args)))
     if "<tool_call|>" in rest:
         return _message(text), False
     return _message(rest.strip(), reasoning, calls), True
@@ -1007,6 +1084,13 @@ def render_continuation(
     turn is history) and the prompt is the fresh render, ``reset`` True."""
     if not prefix:
         raise InvalidContinuation("continue.tokens is empty.")
+    vocab = len(tokenizer) if hasattr(tokenizer, "__len__") else None
+    if any(int(t) < 0 or (vocab is not None and int(t) >= vocab) for t in prefix):
+        raise RecipeDataError(
+            f"continue.tokens has a token id outside the vocabulary (0..{vocab - 1})."
+            if vocab is not None
+            else "continue.tokens has a negative token id."
+        )
     ends = end_of_turn_texts(template_revision)
     if decode_raw(tokenizer, prefix[-1:]) not in ends:
         raise InvalidContinuation(
