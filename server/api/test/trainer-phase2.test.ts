@@ -995,4 +995,71 @@ describe("trainer phase 2", () => {
       await app.close();
     }
   });
+
+  it("resolves calibrated lr='auto' on optim_step, returns lr on result, and refuses uncalibrated models with 422", async () => {
+    const tr = await c.create({ model: "qwen/qwen3-1.7b" });
+    expect(
+      (tr as unknown as { calibrated_lrs: Record<string, number> })
+        .calibrated_lrs,
+    ).toMatchObject({
+      sft: 7e-4,
+      rl: 4e-5,
+      dpo: 3e-5,
+    });
+
+    // Default objective is "sft"
+    const op1 = await c.submit(tr.id, "optim_step", { seq: 1, lr: "auto" });
+    expect(op1.status).toBe(202);
+    // Explicit objective "rl" + idempotent resend
+    const op2 = await c.submit(tr.id, "optim_step", {
+      seq: 2,
+      lr: "auto",
+      objective: "rl",
+    });
+    expect(op2.status).toBe(202);
+    const resend = await c.submit(tr.id, "optim_step", {
+      seq: 2,
+      lr: "auto",
+      objective: "rl",
+    });
+    expect(resend.status).toBe(200);
+    expect(resend.body.id).toBe(op2.body.id);
+
+    // Worker receives concrete resolved float lr
+    const job = await c.claim();
+    const next1 = await c.next(job, 0);
+    expect(next1.body.op?.request?.lr).toBe(7e-4);
+    await c.result(job, 1, {
+      step: 1,
+      result: { step: 1, grad_norm: 0.4, skipped: false },
+    });
+    const next2 = await c.next(job, 1);
+    expect(next2.body.op?.request?.lr).toBe(4e-5);
+    await c.result(job, 2, {
+      step: 2,
+      result: { step: 2, grad_norm: 0.2, skipped: false, lr: 4e-5 },
+    });
+
+    // OptimStepResult carries numeric lr (both backfilled and worker-echoed)
+    const got1 = await t.json<{ result: { lr: number } }>(
+      `/v1/trainers/${tr.id}/ops/${op1.body.id}`,
+    );
+    expect(got1.body.result.lr).toBe(7e-4);
+    const got2 = await t.json<{ result: { lr: number } }>(
+      `/v1/trainers/${tr.id}/ops/${op2.body.id}`,
+    );
+    expect(got2.body.result.lr).toBe(4e-5);
+
+    // Model without calibrated "rl" LR refuses with 422 uncalibrated_model
+    const trUncal = await c.create({ model: "test/tiny-qwen3-teacher" });
+    const refused = await c.submit(trUncal.id, "optim_step", {
+      seq: 1,
+      lr: "auto",
+      objective: "rl",
+    });
+    expect(refused.status).toBe(422);
+    expect(code(refused)).toBe("uncalibrated_model");
+    expect(JSON.stringify(refused.body)).toContain("test/tiny-qwen3-teacher");
+    expect(JSON.stringify(refused.body)).toContain("rl");
+  });
 });

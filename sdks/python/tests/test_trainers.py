@@ -414,6 +414,22 @@ class Phase2(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "clip_low"):
             trainer.forward_backward([d], loss=losses.CrossEntropy(scale=None).__class__(kind="importance_sampling", clip_low=0.1))
 
+    def test_optim_step_auto_lr_and_uncalibrated_model_error(self) -> None:
+        trainer, server, sender = setup()
+        step_fut = trainer.optim_step(optim.AdamW(lr="auto", objective="rl"))
+        res = step_fut.result()
+        self.assertEqual(res.step, 1)
+        posts = op_posts(sender)
+        self.assertEqual(posts[-1].json["lr"], "auto")
+        self.assertEqual(posts[-1].json["objective"], "rl")
+
+        # Server 422 uncalibrated_model surfaces cleanly at .result()
+        server.post_faults.append(json_reply({"code": "uncalibrated_model", "detail": "Model 'test/x' has no calibrated lr for 'rl'."}, 422))
+        bad = trainer.optim_step(optim.AdamW(lr="auto", objective="rl"))
+        with self.assertRaises(grad.GradAPIError) as ctx:
+            bad.result()
+        self.assertEqual(ctx.exception.code, "uncalibrated_model")
+
     def test_snapshot_sample_uses_the_lane_and_ops_wait(self) -> None:
         trainer, server, sender = setup()
         server.auto = False
@@ -665,10 +681,10 @@ class Bodies(unittest.TestCase):
             trainer.forward_backward([Datum(tokens=[1])], loss=losses.CrossEntropy(reduction="per_token"))
         with self.assertRaises(grad.NotAvailableInV0Error):
             trainer.forward_backward([Datum(tokens=[1])], loss=losses.DPO())
-        with self.assertRaisesRegex(grad.NotAvailableInV0Error, "lr"):
-            trainer.optim_step(optim.AdamW())
         with self.assertRaises(TypeError):
             trainer.optim_step(0.1)
+        with self.assertRaises(ValueError):
+            optim.AdamW(lr="auto", objective="bogus")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             losses.Linear(scale=0)
         with self.assertRaises(ValueError):

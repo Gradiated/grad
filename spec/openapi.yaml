@@ -5110,6 +5110,13 @@ components:
         price_per_million_tokens:
           type: number
           minimum: 0
+        calibrated_lrs:
+          type: object
+          additionalProperties:
+            type: number
+            exclusiveMinimum: 0
+          description: Calibrated learning rates for this trainer's base model by objective (`sft`, `rl`, `dpo`, ...); empty when
+            uncalibrated.
         idle_timeout_s:
           type: integer
           minimum: 1
@@ -5195,6 +5202,7 @@ components:
         - max_cost_usd
         - reserved_cost_usd
         - price_per_million_tokens
+        - calibrated_lrs
         - idle_timeout_s
         - max_seq_len
         - tokenizer
@@ -6883,6 +6891,10 @@ components:
         skipped:
           type: boolean
           description: "No gradients were pending: nothing changed."
+        lr:
+          type: number
+          exclusiveMinimum: 0
+          description: 'The numeric learning rate applied (resolved when `lr: "auto"` was requested).'
       required:
         - type
         - step
@@ -7362,9 +7374,17 @@ components:
           description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
             same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
         lr:
-          type: number
-          exclusiveMinimum: 0
-          maximum: 1
+          anyOf:
+            - type: number
+              exclusiveMinimum: 0
+              maximum: 1
+            - type: string
+              enum:
+                - auto
+          description: Positive learning rate (<= 1), or `"auto"` to resolve from the base model's calibrated learning rate for
+            `objective` (refused with `422 uncalibrated_model` when uncalibrated).
+        objective:
+          $ref: "#/components/schemas/OptimStepObjective"
         beta1:
           type: number
           minimum: 0
@@ -7394,6 +7414,13 @@ components:
       additionalProperties: false
       description: One AdamW step from the gradients accumulated since the last; every field applies to this step (the
         defaults are the recipes'). With no gradients pending it is skipped.
+    OptimStepObjective:
+      type: string
+      enum:
+        - sft
+        - rl
+        - dpo
+      description: 'Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`).'
     SampleRequest:
       type: object
       properties:

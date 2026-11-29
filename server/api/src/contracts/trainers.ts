@@ -199,6 +199,10 @@ export const TrainerSchema = z
         "The worst-case cost of the pending ops. An op is refused (`budget_exceeded`) when spent + reserved + its worst case would pass `max_cost_usd`.",
     }),
     price_per_million_tokens: z.number().min(0),
+    calibrated_lrs: z.record(z.string(), z.number().positive()).openapi({
+      description:
+        "Calibrated learning rates for this trainer's base model by objective (`sft`, `rl`, `dpo`, ...); empty when uncalibrated.",
+    }),
     idle_timeout_s: z.number().int().min(1),
     max_seq_len: z.number().int().min(1).openapi({
       description:
@@ -472,10 +476,23 @@ export const ForwardRequestSchema = z
   })
   .openapi("ForwardRequest");
 
+export const OptimStepObjectiveSchema = z
+  .enum(["sft", "rl", "dpo"])
+  .openapi("OptimStepObjective");
+
 export const OptimStepRequestSchema = z
   .strictObject({
     ...SeqShape,
-    lr: z.number().positive().max(1),
+    lr: z
+      .union([z.number().positive().finite().max(1), z.literal("auto")])
+      .openapi({
+        description:
+          'Positive learning rate (<= 1), or `"auto"` to resolve from the base model\'s calibrated learning rate for `objective` (refused with `422 uncalibrated_model` when uncalibrated).',
+      }),
+    objective: OptimStepObjectiveSchema.optional().openapi({
+      description:
+        'Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`).',
+    }),
     beta1: z.number().min(0).lt(1).default(0.9),
     beta2: z.number().min(0).lt(1).default(0.95),
     eps: z.number().positive().default(1e-8),
@@ -760,6 +777,10 @@ export const TrainerOpResultSchema = z
         grad_norm: nullable(z.number().min(0)),
         skipped: z.boolean().openapi({
           description: "No gradients were pending: nothing changed.",
+        }),
+        lr: z.number().positive().optional().openapi({
+          description:
+            'The numeric learning rate applied (resolved when `lr: "auto"` was requested).',
         }),
       })
       .openapi("OptimStepResult"),

@@ -247,6 +247,16 @@ async fn rl_losses_datum_fields_and_temperature_on_the_wire() {
     assert_eq!(fbs[3]["temperature"], json!(1.0));
     assert_eq!(fbs[4]["loss"], json!({"type": "dro", "beta": 0.1}));
     assert_eq!(fbs[4]["temperature"], json!(0.8));
+
+    t.optim_step(AdamW::auto(Some("rl")))
+        .await
+        .unwrap()
+        .result()
+        .await
+        .unwrap();
+    let opts = posted(&srv, "/optim_step");
+    assert_eq!(opts.last().unwrap()["lr"], json!("auto"));
+    assert_eq!(opts.last().unwrap()["objective"], json!("rl"));
     assert_eq!(
         fbs[0]["loss"],
         json!({"type": "ppo", "clip_low": 0.2, "clip_high": 0.28})

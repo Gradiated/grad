@@ -476,6 +476,11 @@ describe("Trainer phase 2", () => {
     expect(bodies[5]).toMatchObject({ loss: { type: "dro", beta: 0.1 }, temperature: 0.8 });
     await expect(trainer.forwardBackward([d], { kind: "linear", clipLow: 0.1 } as never)).rejects.toThrow(/clipLow and clipHigh are ppo\/cispo's/);
     await expect(trainer.forwardBackward([d], { kind: "ppo", beta: 0.1 } as never)).rejects.toThrow(/beta is dro's/);
+
+    // Calibrated lr: "auto" + objective on optimStep
+    await trainer.optimStep(optim.adamW({ lr: "auto", objective: "rl" })).result();
+    const optBody = server.lastBody("POST", `${T}/optim_step`);
+    expect(optBody).toMatchObject({ lr: "auto", objective: "rl" });
   });
 
   it("snapshot samples go to the sample lane and resolve through ops/wait", async () => {

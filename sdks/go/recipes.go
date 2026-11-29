@@ -118,7 +118,10 @@ func (c Context) apply(spec *RecipeSpec) error {
 // AdamW sets the optimizer. Zero fields take the defaults (betas 0.9/0.95,
 // weight decay 0, grad clip 1; grad.Float(0) disables clipping); LR, when set, is the recipe's learning rate.
 type AdamW struct {
-	LR          float64
+	LR float64
+	// AutoLR requests the base model's calibrated learning rate for Objective ("sft", "rl", or "dpo"; default "sft").
+	AutoLR      bool
+	Objective   string
 	Betas       [2]float64
 	WeightDecay float64
 	GradClip    *float64

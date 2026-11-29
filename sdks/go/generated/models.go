@@ -2019,15 +2019,27 @@ type MetricsPage struct {
 	TailCursor string `json:"tail_cursor"`
 }
 
+// OptimStepObjective Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`).
+type OptimStepObjective string
+
+// Values of OptimStepObjective.
+const (
+	OptimStepObjectiveSft OptimStepObjective = "sft"
+	OptimStepObjectiveRl  OptimStepObjective = "rl"
+	OptimStepObjectiveDpo OptimStepObjective = "dpo"
+)
+
 // OptimStepRequest One AdamW step from the gradients accumulated since the last; every field applies to this step (the defaults are the recipes'). With no gradients pending it is skipped.
 type OptimStepRequest struct {
 	// Seq This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`.
-	Seq         int      `json:"seq"`
-	LR          float64  `json:"lr"`
-	Beta1       *float64 `json:"beta1,omitempty"`
-	Beta2       *float64 `json:"beta2,omitempty"`
-	Eps         *float64 `json:"eps,omitempty"`
-	WeightDecay *float64 `json:"weight_decay,omitempty"`
+	Seq int `json:"seq"`
+	// LR Positive learning rate (<= 1), or `"auto"` to resolve from the base model's calibrated learning rate for `objective` (refused with `422 uncalibrated_model` when uncalibrated).
+	LR          any                 `json:"lr"`
+	Objective   *OptimStepObjective `json:"objective,omitempty"`
+	Beta1       *float64            `json:"beta1,omitempty"`
+	Beta2       *float64            `json:"beta2,omitempty"`
+	Eps         *float64            `json:"eps,omitempty"`
+	WeightDecay *float64            `json:"weight_decay,omitempty"`
 	// GradClipNorm Clip the gradient's global norm to this (0: no clipping).
 	GradClipNorm *float64 `json:"grad_clip_norm,omitempty"`
 }
@@ -2039,6 +2051,8 @@ type OptimStepResult struct {
 	GradNorm *float64            `json:"grad_norm"`
 	// Skipped No gradients were pending: nothing changed.
 	Skipped bool `json:"skipped"`
+	// LR The numeric learning rate applied (resolved when `lr: "auto"` was requested).
+	LR *float64 `json:"lr,omitempty"`
 }
 
 // OptimStepResultType is an enumeration of allowed values.
@@ -3419,7 +3433,9 @@ type Trainer struct {
 	// ReservedCostUSD The worst-case cost of the pending ops. An op is refused (`budget_exceeded`) when spent + reserved + its worst case would pass `max_cost_usd`.
 	ReservedCostUSD       float64 `json:"reserved_cost_usd"`
 	PricePerMillionTokens float64 `json:"price_per_million_tokens"`
-	IdleTimeoutS          int     `json:"idle_timeout_s"`
+	// CalibratedLrs Calibrated learning rates for this trainer's base model by objective (`sft`, `rl`, `dpo`, ...); empty when uncalibrated.
+	CalibratedLrs map[string]float64 `json:"calibrated_lrs"`
+	IdleTimeoutS  int                `json:"idle_timeout_s"`
 	// MaxSeqLen The longest datum (and sample prompt + max_tokens) it takes.
 	MaxSeqLen int `json:"max_seq_len"`
 	// Tokenizer The base's tokenizer (Hugging Face repo and revision) for raw-token clients; null until a worker has loaded the trainer once.
@@ -3603,7 +3619,9 @@ type TrainerOpResult struct {
 	Step      *int                `json:"step,omitempty"`
 	GradNorm  *float64            `json:"grad_norm,omitempty"`
 	// Skipped No gradients were pending: nothing changed.
-	Skipped    *bool                        `json:"skipped,omitempty"`
+	Skipped *bool `json:"skipped,omitempty"`
+	// LR The numeric learning rate applied (resolved when `lr: "auto"` was requested).
+	LR         *float64                     `json:"lr,omitempty"`
 	Results    []TrainerOpResultResultsItem `json:"results,omitzero"`
 	Checkpoint *TrainerOpResultCheckpoint   `json:"checkpoint,omitempty"`
 	Artifact   *Artifact                    `json:"artifact,omitempty"`

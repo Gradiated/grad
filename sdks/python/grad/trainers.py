@@ -346,13 +346,7 @@ def _optim(opt: Any) -> dict[str, Any]:
         return dict(opt)
     if not isinstance(opt, AdamWSpec):
         raise TypeError(f"optim_step takes optim.AdamW(lr=...), got {type(opt).__name__}.")
-    if opt.lr == "auto":
-        raise NotAvailableInV0Error(
-            'optim.AdamW(lr="auto") on a trainer',
-            "a trainer's optim_step needs a number.",
-            alternative="Typical LoRA rates: SFT 5e-4, RL 5e-5, DPO 2e-5.",
-        )
-    return {
+    out: dict[str, Any] = {
         "lr": opt.lr,
         "beta1": opt.betas[0],
         "beta2": opt.betas[1],
@@ -360,6 +354,9 @@ def _optim(opt: Any) -> dict[str, Any]:
         "weight_decay": opt.weight_decay,
         "grad_clip_norm": opt.grad_clip,
     }
+    if opt.objective is not None:
+        out["objective"] = opt.objective
+    return out
 
 
 # ----------------------------------------------------------------------------- results
@@ -405,14 +402,15 @@ class ForwardResult(APIObject):
 
 @dataclass(kw_only=True, repr=False, eq=False)
 class OptimStepResult(APIObject):
-    """``optim_step``: the trainer's ``step`` after it, the clipped-from ``grad_norm`` and
-    ``skipped`` (no gradients were pending)."""
+    """``optim_step``: the trainer's ``step`` after it, the clipped-from ``grad_norm``,
+    ``skipped`` (no gradients were pending) and the applied ``lr``."""
 
     step: int = 0
     grad_norm: float | None = None
     skipped: bool = False
+    lr: float | None = None
 
-    _repr_fields = ("step", "grad_norm", "skipped")
+    _repr_fields = ("step", "grad_norm", "skipped", "lr")
 
 
 @dataclass(kw_only=True, repr=False, eq=False)
@@ -857,6 +855,7 @@ class Trainer(APIObject):
     max_cost_usd: float = 0.0
     reserved_cost_usd: float = 0.0
     price_per_million_tokens: float = 0.0
+    calibrated_lrs: dict[str, float] = field(default_factory=dict)
     idle_timeout_s: int = 0
     max_seq_len: int = 0
     tokenizer: AttrDict | None = None

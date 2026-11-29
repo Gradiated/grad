@@ -275,8 +275,18 @@ func (l Linear) trainerLoss() generated.TrainerLoss {
 }
 
 func (o AdamW) optimStep(seq int) (*generated.OptimStepRequest, error) {
-	if o.LR <= 0 {
-		return nil, newError("invalid_optimizer", "OptimStep needs AdamW{LR: ...} with LR > 0")
+	var lr any
+	var objective *generated.OptimStepObjective
+	if o.AutoLR {
+		lr = "auto"
+	} else {
+		if o.LR <= 0 {
+			return nil, newError("invalid_optimizer", "OptimStep needs AdamW{LR: ...} with LR > 0 or AutoLR: true")
+		}
+		lr = o.LR
+	}
+	if o.Objective != "" {
+		objective = ptr(generated.OptimStepObjective(o.Objective))
 	}
 	betas := o.Betas
 	if betas == [2]float64{} {
@@ -290,7 +300,7 @@ func (o AdamW) optimStep(seq int) (*generated.OptimStepRequest, error) {
 	if o.GradClip != nil {
 		clip = *o.GradClip
 	}
-	return &generated.OptimStepRequest{Seq: seq, LR: o.LR, Beta1: ptr(betas[0]), Beta2: ptr(betas[1]), Eps: ptr(eps),
+	return &generated.OptimStepRequest{Seq: seq, LR: lr, Objective: objective, Beta1: ptr(betas[0]), Beta2: ptr(betas[1]), Eps: ptr(eps),
 		WeightDecay: ptr(o.WeightDecay), GradClipNorm: ptr(clip)}, nil
 }
 

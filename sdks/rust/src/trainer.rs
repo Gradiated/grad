@@ -429,11 +429,15 @@ impl SnapshotSampleOptions {
     }
 }
 
-/// AdamW for `optim_step`: `AdamW::new(lr)` has the recipes' defaults (betas 0.9/0.95,
-/// eps 1e-8, weight decay 0, grad clip norm 1; 0 disables clipping).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// AdamW for `optim_step`: `AdamW::new(lr)` or `AdamW::auto(objective)` has the recipes' defaults
+/// (betas 0.9/0.95, eps 1e-8, weight decay 0, grad clip norm 1; 0 disables clipping).
+#[derive(Debug, Clone, PartialEq)]
 pub struct AdamW {
     pub lr: f64,
+    /// When true, sends `lr: "auto"` to resolve from the base model's calibrated learning rate.
+    pub auto_lr: bool,
+    /// Training objective used to resolve `auto_lr` (`"sft"`, `"rl"`, or `"dpo"`; default `"sft"`).
+    pub objective: Option<String>,
     pub beta1: f64,
     pub beta2: f64,
     pub eps: f64,
@@ -445,6 +449,23 @@ impl AdamW {
     pub fn new(lr: f64) -> Self {
         AdamW {
             lr,
+            auto_lr: false,
+            objective: None,
+            beta1: 0.9,
+            beta2: 0.95,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            grad_clip_norm: 1.0,
+        }
+    }
+
+    /// Resolve the learning rate from the base model's calibrated table for `objective`
+    /// (`Some("rl")`, `Some("sft")`, `Some("dpo")`; `None` defaults to `"sft"`).
+    pub fn auto(objective: Option<&str>) -> Self {
+        AdamW {
+            lr: 0.0,
+            auto_lr: true,
+            objective: objective.map(str::to_string),
             beta1: 0.9,
             beta2: 0.95,
             eps: 1e-8,
@@ -880,8 +901,24 @@ impl<'c> TrainerSession<'c> {
 
     /// One AdamW step on the pending gradients.
     pub async fn optim_step(&self, o: AdamW) -> Result<OpFuture<'_, OptimStepResult>> {
-        let body = json!({ "lr": o.lr, "beta1": o.beta1, "beta2": o.beta2, "eps": o.eps, "weight_decay": o.weight_decay, "grad_clip_norm": o.grad_clip_norm });
-        self.submit("optim_step", body).await
+        let mut m = Map::new();
+        m.insert(
+            "lr".into(),
+            if o.auto_lr {
+                json!("auto")
+            } else {
+                json!(o.lr)
+            },
+        );
+        if let Some(obj) = o.objective {
+            m.insert("objective".into(), json!(obj));
+        }
+        m.insert("beta1".into(), json!(o.beta1));
+        m.insert("beta2".into(), json!(o.beta2));
+        m.insert("eps".into(), json!(o.eps));
+        m.insert("weight_decay".into(), json!(o.weight_decay));
+        m.insert("grad_clip_norm".into(), json!(o.grad_clip_norm));
+        self.submit("optim_step", Value::Object(m)).await
     }
 
     /// Samples from the current weights, in op order (train one with [`Datum::from_sample`]).

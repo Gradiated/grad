@@ -895,11 +895,14 @@ MetricsPage = TypedDict(
     },
 )
 
+OptimStepObjective: TypeAlias = "Literal['sft', 'rl', 'dpo']"
+
 OptimStepRequest = TypedDict(
     "OptimStepRequest",
     {
         "seq": "int",
-        "lr": "float",
+        "lr": "float | Literal['auto']",
+        "objective": "NotRequired[OptimStepObjective]",
         "beta1": "NotRequired[float]",
         "beta2": "NotRequired[float]",
         "eps": "NotRequired[float]",
@@ -915,6 +918,7 @@ OptimStepResult = TypedDict(
         "step": "int",
         "grad_norm": "float | None",
         "skipped": "bool",
+        "lr": "NotRequired[float]",
     },
 )
 
@@ -1705,6 +1709,7 @@ Trainer = TypedDict(
         "max_cost_usd": "float",
         "reserved_cost_usd": "float",
         "price_per_million_tokens": "float",
+        "calibrated_lrs": "dict[str, float]",
         "idle_timeout_s": "int",
         "max_seq_len": "int",
         "tokenizer": "dict[str, Any] | None",
@@ -2461,8 +2466,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "MetricPoint": frozenset({"attempt", "cost_usd", "eval_loss", "eval_metrics", "grad_norm", "loss", "lr", "seq", "step", "timestamp", "tokens", "tokens_per_sec"}),
     "MetricPointInput": frozenset({"cost_usd", "eval_loss", "eval_metrics", "grad_norm", "loss", "lr", "step", "timestamp", "tokens", "tokens_per_sec"}),
     "MetricsPage": frozenset({"data", "next_cursor", "run_id", "status", "tail_cursor"}),
-    "OptimStepRequest": frozenset({"beta1", "beta2", "eps", "grad_clip_norm", "lr", "seq", "weight_decay"}),
-    "OptimStepResult": frozenset({"grad_norm", "skipped", "step", "type"}),
+    "OptimStepRequest": frozenset({"beta1", "beta2", "eps", "grad_clip_norm", "lr", "objective", "seq", "weight_decay"}),
+    "OptimStepResult": frozenset({"grad_norm", "lr", "skipped", "step", "type"}),
     "OptimizerSpec": frozenset({"betas", "grad_clip", "kind", "weight_decay"}),
     "PhaseEvent": frozenset({"attempt", "autoscaling", "gpu", "message", "phase", "queue_position", "run_id", "seq", "step", "timestamp", "type", "workers_online"}),
     "PinArtifactRequest": frozenset({"holder", "reason"}),
@@ -2525,7 +2530,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "SyncSourceRequest": frozenset({"full"}),
     "Tensor": frozenset({"b64", "dtype"}),
     "TrainableModel": frozenset({"adapters", "calibrated_lrs", "default_for", "family", "hf_repo", "id", "max_context_tokens", "min_gpu_memory_gb", "price_per_million_tokens_usd", "recipes", "template_revision"}),
-    "Trainer": frozenset({"adapter", "closed_at", "closing", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "max_cost_usd", "max_seq_len", "max_snapshots", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "usage", "utilization"}),
+    "Trainer": frozenset({"adapter", "calibrated_lrs", "closed_at", "closing", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "max_cost_usd", "max_seq_len", "max_snapshots", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "usage", "utilization"}),
     "TrainerAdapter": frozenset({"alpha", "kind", "rank"}),
     "TrainerCheckpointRequest": frozenset({"attempt", "name", "reason", "seq", "step", "upload_id", "worker_id"}),
     "TrainerCheckpointResponse": frozenset({"checkpoint_id", "step"}),
@@ -2585,6 +2590,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "ImportableArtifactFormat": ("peft_lora", "merged_safetensors", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle",),
     "InterruptionReason": ("lease_lost", "compute_reclaimed", "worker_error", "oom",),
     "JobKind": ("train", "import", "eval", "trainer",),
+    "OptimStepObjective": ("sft", "rl", "dpo",),
     "RecipeKind": ("sft", "dpo", "router", "decision", "cartridge", "embedding", "distill", "reward", "grpo",),
     "RunPhase": ("queued", "waiting_for_compute", "starting", "loading_model", "training", "evaluating", "checkpointing", "uploading", "completing", "stopping",),
     "RunStatus": ("queued", "running", "completed", "failed", "cancelled", "stopped_budget", "stopped_balance",),

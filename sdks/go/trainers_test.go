@@ -751,6 +751,24 @@ func TestTrainerRLLossesDatumFieldsAndTemperature(t *testing.T) {
 	}
 }
 
+func TestTrainerOptimStepAutoLR(t *testing.T) {
+	ft := newFakeTrainer(t)
+	tr := createTrainer(t, ft.client(t))
+	ctx := context.Background()
+	if _, err := tr.OptimStep(ctx, grad.AdamW{AutoLR: true, Objective: "rl"}).Result(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	for _, r := range ft.f.requests() {
+		if r.Method == "POST" && strings.HasSuffix(r.Path, "/optim_step") {
+			_ = json.Unmarshal(r.Body, &body)
+		}
+	}
+	if body["lr"] != "auto" || body["objective"] != "rl" {
+		t.Fatalf("optim_step body = %v", body)
+	}
+}
+
 func TestTrainerSnapshotSamplesOnTheLane(t *testing.T) {
 	ft := newFakeTrainer(t)
 	samples, waits := ft.addLane()

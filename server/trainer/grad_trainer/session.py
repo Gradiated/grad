@@ -464,9 +464,10 @@ class Session:
                 sum(len(d.tokens) for d in datums),
             )
         if op_type == "optim_step":
+            lr = float(request["lr"])
             norm = e.optim_step(
                 AdamW(
-                    lr=float(request["lr"]),
+                    lr=lr,
                     beta1=float(request.get("beta1", 0.9)),
                     beta2=float(request.get("beta2", 0.95)),
                     eps=float(request.get("eps", 1e-8)),
@@ -474,7 +475,7 @@ class Session:
                     grad_clip_norm=float(request.get("grad_clip_norm", 1.0)),
                 )
             )
-            return Outcome({"step": e.step, "grad_norm": norm, "skipped": norm is None}, 0)
+            return Outcome({"step": e.step, "grad_norm": norm, "skipped": norm is None, "lr": lr}, 0)
         if op_type == "sample":
             return self.sample(request, abort=abort, pre_prompts=prepared)
         if op_type == "render":

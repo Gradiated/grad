@@ -239,9 +239,19 @@ const toLoss = (loss: LossInput): TrainerLoss => {
 export type AdamWInput = ReturnType<typeof optim.adamW>;
 
 const toOptimStep = (adam: AdamWInput) => {
-  if (typeof adam.lr !== "number") throw new GradUsageError("optimStep needs optim.adamW({ lr }) with a number lr (lr \"auto\" is for recipes).", "invalid_optimizer");
+  if (typeof adam.lr !== "number" && adam.lr !== "auto") {
+    throw new GradUsageError('optimStep needs optim.adamW({ lr }) with a positive number lr or lr: "auto".', "invalid_optimizer");
+  }
   const [beta1, beta2] = adam.betas ?? [0.9, 0.95];
-  return { lr: adam.lr, beta1, beta2, eps: adam.eps ?? 1e-8, weightDecay: adam.weightDecay ?? 0, gradClipNorm: adam.gradClip ?? 1 };
+  return {
+    lr: adam.lr,
+    ...(adam.objective !== undefined ? { objective: adam.objective } : {}),
+    beta1,
+    beta2,
+    eps: adam.eps ?? 1e-8,
+    weightDecay: adam.weightDecay ?? 0,
+    gradClipNorm: adam.gradClip ?? 1,
+  };
 };
 
 // ---------------------------------------------------------------- results

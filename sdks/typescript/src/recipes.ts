@@ -73,9 +73,9 @@ export const rollouts = {
   }),
 };
 
-/** AdamW settings (`lr` here is the same as the recipe's `lr`; `eps` is a trainer's, 1e-8 by default). */
+/** AdamW settings (`lr` here is the same as the recipe's `lr`; `eps` and `objective` are trainer settings). */
 export const optim = {
-  adamW: (options: { lr?: number; betas?: [number, number]; eps?: number; weightDecay?: number; gradClip?: number } = {}) => ({ kind: "adamw" as const, ...options }),
+  adamW: (options: { lr?: number | "auto"; objective?: "sft" | "rl" | "dpo"; betas?: [number, number]; eps?: number; weightDecay?: number; gradClip?: number } = {}) => ({ kind: "adamw" as const, ...options }),
 };
 
 /** Embedding pooling. */
@@ -193,8 +193,9 @@ const common = (options: CommonRecipeOptions): Partial<RecipeSpec> => {
   if (options.evalEvery === "auto") delete out.evalEvery;
   if (options.evals !== undefined) out.evals = options.evals.map(checkpointEval);
   if (options.optimizer !== undefined) {
-    const { lr, kind, betas, eps, weightDecay, gradClip } = options.optimizer;
+    const { lr, objective, kind, betas, eps, weightDecay, gradClip } = options.optimizer;
     if (eps !== undefined && eps !== 1e-8) throw usage("optim.adamW({ eps }) is a trainer setting; recipes train with eps 1e-8.");
+    if (objective !== undefined) throw usage("optim.adamW({ objective }) is a trainer setting; recipes pick their own objective.");
     if (lr !== undefined) {
       if (options.lr !== undefined && options.lr !== lr) throw usage(`lr ${String(options.lr)} conflicts with optim.adamW({ lr: ${lr} }).`);
       out.lr = lr;

@@ -175,6 +175,8 @@ class Recipe:
                 raise _unsupported(name, "optimizer=", "v0 recipes train with AdamW.")
             if opt.eps != 1e-8:
                 raise _unsupported(name, "optimizer=AdamW(eps=)", "recipes train with eps=1e-8 (eps is a trainer optim_step setting).")
+            if opt.objective is not None:
+                raise _unsupported(name, "optimizer=AdamW(objective=)", "objective is a trainer optim_step setting; recipes pick their own objective.")
             if opt.lr != "auto":
                 if self.lr is not None and self.lr != opt.lr:
                     raise ValueError(f"{name}: lr={self.lr!r} conflicts with optimizer=AdamW(lr={opt.lr!r}).")

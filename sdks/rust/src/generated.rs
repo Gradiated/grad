@@ -1427,6 +1427,9 @@ pub struct OptimStepResult {
     pub grad_norm: Option<f64>,
     /// No gradients were pending: nothing changed.
     pub skipped: bool,
+    /// The numeric learning rate applied (resolved when `lr: "auto"` was requested).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lr: Option<f64>,
 }
 
 string_enum! {
@@ -2523,6 +2526,8 @@ pub struct Trainer {
     /// The worst-case cost of the pending ops. An op is refused (`budget_exceeded`) when spent + reserved + its worst case would pass `max_cost_usd`.
     pub reserved_cost_usd: f64,
     pub price_per_million_tokens: f64,
+    /// Calibrated learning rates for this trainer's base model by objective (`sft`, `rl`, `dpo`, ...); empty when uncalibrated.
+    pub calibrated_lrs: BTreeMap<String, f64>,
     pub idle_timeout_s: i64,
     /// The longest datum (and sample prompt + max_tokens) it takes.
     pub max_seq_len: i64,
@@ -2660,6 +2665,9 @@ pub struct TrainerOpResult {
     /// No gradients were pending: nothing changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<bool>,
+    /// The numeric learning rate applied (resolved when `lr: "auto"` was requested).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lr: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub results: Option<Vec<TrainerOpResultResultsItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]

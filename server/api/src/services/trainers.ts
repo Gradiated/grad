@@ -482,6 +482,7 @@ export const createTrainerService = (
       t.price_per_million_tokens,
     ),
     price_per_million_tokens: t.price_per_million_tokens,
+    calibrated_lrs: { ...(catalog.find(t.model)?.calibrated_lrs ?? {}) },
     idle_timeout_s: t.idle_timeout_s,
     max_seq_len: t.max_seq_len,
     tokenizer: t.info
@@ -1160,6 +1161,18 @@ export const createTrainerService = (
         );
       }
       const { seq, ...request } = body;
+      if (type === "optim_step" && request.lr === "auto") {
+        const objective =
+          typeof request.objective === "string" ? request.objective : "sft";
+        const calibrated = catalog.find(t0.model)?.calibrated_lrs?.[objective];
+        if (calibrated === undefined) {
+          throw invalid(
+            "uncalibrated_model",
+            `Model '${t0.model}' has no calibrated learning rate for objective '${objective}'; pass a numeric lr.`,
+          );
+        }
+        request.lr = calibrated;
+      }
       // A large request is an object at a key its seq and hash name, written
       // before the trainer's lock: a storage stall never holds the lock (and
       // a database connection) that every op, result and close of the
@@ -1711,6 +1724,11 @@ export const createTrainerService = (
         body.status === "done"
           ? { ...(body.result ?? {}), type: op.type }
           : null;
+      if (result && op.type === "optim_step") {
+        if (result.lr === undefined && typeof op.request?.lr === "number") {
+          result.lr = op.request.lr;
+        }
+      }
       if (result && op.type === "save_state") {
         const ckpt = body.checkpoint_id
           ? await store.artifacts.getCheckpoint(

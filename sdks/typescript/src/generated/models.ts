@@ -959,11 +959,18 @@ export interface MetricsPage {
   tailCursor: string;
 }
 
+/** Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`). */
+export type OptimStepObjective = "sft" | "rl" | "dpo";
+
+export const OptimStepObjectiveValues = ["sft", "rl", "dpo"] as const;
+
 /** One AdamW step from the gradients accumulated since the last; every field applies to this step (the defaults are the recipes'). With no gradients pending it is skipped. */
 export interface OptimStepRequest {
   /** This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`. */
   seq: number;
-  lr: number;
+  /** Positive learning rate (<= 1), or `"auto"` to resolve from the base model's calibrated learning rate for `objective` (refused with `422 uncalibrated_model` when uncalibrated). */
+  lr: number | "auto";
+  objective?: OptimStepObjective | undefined;
   beta1?: number | undefined;
   beta2?: number | undefined;
   eps?: number | undefined;
@@ -978,6 +985,8 @@ export interface OptimStepResult {
   gradNorm: number | null;
   /** No gradients were pending: nothing changed. */
   skipped: boolean;
+  /** The numeric learning rate applied (resolved when `lr: "auto"` was requested). */
+  lr?: number | undefined;
 }
 
 export interface OptimizerSpec {
@@ -1779,6 +1788,8 @@ export interface Trainer {
   /** The worst-case cost of the pending ops. An op is refused (`budget_exceeded`) when spent + reserved + its worst case would pass `max_cost_usd`. */
   reservedCostUsd: number;
   pricePerMillionTokens: number;
+  /** Calibrated learning rates for this trainer's base model by objective (`sft`, `rl`, `dpo`, ...); empty when uncalibrated. */
+  calibratedLrs: Record<string, number>;
   idleTimeoutS: number;
   /** The longest datum (and sample prompt + max_tokens) it takes. */
   maxSeqLen: number;
