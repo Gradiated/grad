@@ -220,8 +220,9 @@ export class TrainerOpError extends GradError {
 /**
  * A queued op. `result()` waits for it (and throws its error); `done` says whether it has
  * finished. Every op of a trainer resolves through one long-poll, so many futures cost one request.
+ * It is a `PromiseLike`: `await fut` and `Promise.all([a, b])` work like `result()`.
  */
-export class OpFuture<T> {
+export class OpFuture<T> implements PromiseLike<T> {
   #done = false;
   #op: TrainerOp | undefined;
   readonly #promise: Promise<T>;
@@ -252,6 +253,11 @@ export class OpFuture<T> {
   result(): Promise<T> {
     this._wanted = true;
     return this.#promise;
+  }
+
+  /** `await fut` (and `Promise.all`, `Promise.race`) wait for the result, as `result()` does. */
+  then<A = T, B = never>(onfulfilled?: ((value: T) => A | PromiseLike<A>) | null, onrejected?: ((reason: unknown) => B | PromiseLike<B>) | null): Promise<A | B> {
+    return this.result().then(onfulfilled, onrejected);
   }
 
   /** @internal Someone awaits it: the long-poll waits on this op, not on the next one to finish. */

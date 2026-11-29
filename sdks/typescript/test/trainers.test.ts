@@ -146,6 +146,20 @@ describe("Trainer", () => {
     expect(((await futures[5]?.result()) as { artifact: { name: string } }).artifact.name).toBe("my-lora");
   });
 
+  it("an OpFuture is awaitable: await, Promise.all and a rejected await", async () => {
+    const { grad } = setup();
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const fb = trainer.forwardBackward([{ tokens: [5, 6, 7], weights: [0, 1, 1] }]);
+    const step = trainer.optimStep(optim.adamW({ lr: 1e-4 }));
+    expect(await fb).toMatchObject({ loss: 1.25 });
+    const [a, b] = await Promise.all([fb, step]);
+    expect(a).toBe(await fb.result());
+    expect(b).toMatchObject({ step: 1 });
+    const refused = trainer.forwardBackward([{ tokens: [1.5] }]);
+    await expect(refused).rejects.toThrow(/not an int32/);
+    expect(await refused.then(() => "ok", () => "failed")).toBe("failed");
+  });
+
   it("resolves the futures with the after_seq listing, not one request per op", async () => {
     const { server, fake, grad } = setup();
     const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });

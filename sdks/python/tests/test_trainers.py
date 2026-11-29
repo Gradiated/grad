@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import concurrent.futures
 import importlib.util
 import json
 import struct
@@ -246,6 +248,67 @@ class SeqAndFutures(unittest.TestCase):
         fut = trainer.optim_step(optim.AdamW(lr=1e-4))
         self.assertTrue(fut._done)
         self.assertEqual(fut.result().grad_norm, 0.3)
+
+
+class AsyncBridge(unittest.TestCase):
+    def test_await_and_gather_resolve_through_the_background_poll(self) -> None:
+        trainer, server, _ = setup()
+        server.auto = False
+        fb = trainer.forward_backward([Datum(tokens=[1, 2, 3], weights=[0, 1, 1])])
+        step = trainer.optim_step(optim.AdamW(lr=5e-4))
+        failed = trainer.export()
+        server.finish(1)
+        server.finish(2)
+        server.finish(3, error={"code": "trainer_closed", "message": "aborted"})
+
+        async def main() -> tuple[Any, Any, BaseException | None]:
+            a, b = await asyncio.gather(fb, step)
+            try:
+                await failed
+            except TrainerOpError as exc:
+                return a, b, exc
+            return a, b, None
+
+        a, b, err = asyncio.run(main())
+        self.assertEqual((a.loss, b.step), (1.5, 1))
+        self.assertIsInstance(err, TrainerOpError)
+        self.assertEqual(err.code, "trainer_closed")  # type: ignore[union-attr]
+
+    def test_future_is_a_concurrent_future_and_one_per_op(self) -> None:
+        trainer, server, _ = setup()
+        server.auto = False
+        futs = [trainer.forward_backward([Datum(tokens=[1, 2], weights=[0, 1])]) for _ in range(3)]
+        for seq in (1, 2, 3):
+            server.finish(seq)
+        cfs = [f.future() for f in futs]
+        self.assertIs(futs[0].future(), cfs[0])
+        done = list(concurrent.futures.as_completed(cfs, timeout=10))
+        self.assertEqual(sorted(id(c) for c in done), sorted(id(c) for c in cfs))
+        self.assertEqual([c.result().loss for c in cfs], [1.5, 1.5, 1.5])
+        settled = trainer.save_state()
+        server.finish(4)
+        settled.result()
+        self.assertEqual(settled.future().result(timeout=0).checkpoint.id, "ckpt_1")  # already done: no thread
+
+    def test_polls_that_keep_failing_fail_the_bridged_futures_but_not_the_op(self) -> None:
+        trainer, server, sender = setup()
+        server.auto = False
+        fut = trainer.save_state()
+        real = server.__call__
+        broken = {"on": True}
+
+        def handler(sent: Sent) -> Any:
+            if broken["on"] and sent.method == "GET" and "/ops" in sent.path:
+                return problem(500, "internal", "down")
+            return real(sent)
+
+        sender.handler = handler
+        with mock.patch.object(tr, "MAX_POLL_FAILURES", 2):
+            with self.assertRaises(grad.GradAPIError):
+                fut.future().result(timeout=10)
+        broken["on"] = False
+        server.finish(1)
+        self.assertEqual(fut.result().checkpoint.id, "ckpt_1")
 
 
 class Retries(unittest.TestCase):

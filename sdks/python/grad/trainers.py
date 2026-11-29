@@ -21,8 +21,10 @@ numpy or torch arrays and come back as numpy arrays when numpy is installed, els
 from __future__ import annotations
 
 import array
+import asyncio
 import base64
 import builtins
+import concurrent.futures
 import contextlib
 import importlib
 import numbers
@@ -77,6 +79,8 @@ LONG_POLL_S = 30.0
 CLOSE_POLL_S = 1.0
 #: Ops one long-poll returns at most.
 OPS_PAGE_LIMIT = 200
+#: Failed background polls in a row (each already retried by the transport) before awaited ops fail.
+MAX_POLL_FAILURES = 20
 _FINISHED = ("done", "failed")
 _CLOSED = ("closed", "failed")
 
@@ -435,7 +439,12 @@ class RenderResult(APIObject):
 
 class Future(Generic[T]):
     """An op's pending result. ``result(timeout=None)`` waits for it (and raises the op's
-    error); ``done()`` checks without waiting. ``op`` is the wire op once known."""
+    error); ``done()`` checks without waiting. ``op`` is the wire op once known.
+
+    In asyncio, ``await fut`` waits without blocking the event loop; ``fut.future()`` is the
+    same op as a :class:`concurrent.futures.Future` (``as_completed``, ``asyncio.wrap_future``).
+    Both are served by one background long-poll per trainer, however many ops are awaited.
+    """
 
     def __init__(self, trainer: Trainer, seq: int, op_type: str, decode: Callable[[Any], T]) -> None:
         self.seq = seq
@@ -446,6 +455,7 @@ class Future(Generic[T]):
         self._done = False
         self._value: Any = None
         self._error: BaseException | None = None
+        self._bridge: concurrent.futures.Future[T] | None = None
 
     def __repr__(self) -> str:
         state = "failed" if self._error is not None else "done" if self._done else "pending"
@@ -486,11 +496,44 @@ class Future(Generic[T]):
             return exc
         return None
 
+    def future(self) -> concurrent.futures.Future[T]:
+        """This op as a :class:`concurrent.futures.Future` (the same object on every call). It
+        resolves in the background, so nothing has to call ``result()``."""
+        trainer = self._trainer
+        with trainer._bridge_lock:
+            if self._bridge is None:
+                self._bridge = concurrent.futures.Future()
+                if self._done:
+                    self._publish()
+                else:
+                    trainer._bridged.append(self)
+                    trainer._start_pump()
+            return self._bridge
+
+    def __await__(self) -> Any:
+        return asyncio.wrap_future(self.future()).__await__()
+
+    def _publish(self) -> None:
+        """Copy the outcome to the bridged future (caller holds the trainer's bridge lock)."""
+        cf = self._bridge
+        if cf is None or cf.done() or not cf.set_running_or_notify_cancel():
+            return
+        if self._error is not None:
+            cf.set_exception(self._error)
+        else:
+            cf.set_result(self._value)
+
     def _fail(self, error: BaseException) -> None:
         self._done, self._error = True, error
+        if self._bridge is not None:
+            with self._trainer._bridge_lock:
+                self._publish()
 
     def _resolve(self, value: Any) -> None:
         self._done, self._value = True, value
+        if self._bridge is not None:
+            with self._trainer._bridge_lock:
+                self._publish()
 
 
 # ----------------------------------------------------------------------------- trainer
@@ -546,6 +589,9 @@ class Trainer(APIObject):
         self._poll_lock = threading.Lock()
         self._seq: int | None = self.next_seq
         self._pending: dict[int, Future[Any]] = {}
+        self._bridge_lock = threading.Lock()
+        self._bridged: builtins.list[Future[Any]] = []
+        self._pump: threading.Thread | None = None
 
     # -- lifecycle
 
@@ -756,6 +802,39 @@ class Trainer(APIObject):
                 op = wire.get_trainer_op(self.id, first.op_id, wait=wait, timeout=timeout)
                 if op.get("status") in _FINISHED:
                     self._settle(first, op)
+
+    def _start_pump(self) -> None:
+        """Start the background poller for awaited / ``future()`` ops (caller holds the bridge lock)."""
+        if self._pump is None:
+            self._pump = threading.Thread(target=self._run_pump, name=f"grad-trainer-{self.id}", daemon=True)
+            self._pump.start()
+
+    def _run_pump(self) -> None:
+        """Long-poll until every bridged op has settled. A poll that keeps failing (each already
+        retried by the transport) fails the bridged futures after ``MAX_POLL_FAILURES`` in a row."""
+        clock = self._need_client()._transport.clock
+        failures = 0
+        while True:
+            with self._bridge_lock:
+                self._bridged = [f for f in self._bridged if not f._done]
+                if not self._bridged:
+                    self._pump = None
+                    return
+                target = min(self._bridged, key=lambda f: f.seq)
+            try:
+                self._poll(LONG_POLL_S, target)
+                failures = 0
+            except GradError as exc:
+                failures += 1
+                if failures >= MAX_POLL_FAILURES:
+                    with self._bridge_lock:
+                        for fut in self._bridged:
+                            fut._error = exc
+                            fut._publish()
+                            fut._error = None  # the op itself may still finish; result() keeps polling
+                        self._bridged, self._pump = [], None
+                    return
+                clock.sleep(min(30.0, 0.5 * 2**failures))
 
     def _wait(self, fut: Future[Any], timeout: float | None) -> None:
         clock = self._need_client()._transport.clock

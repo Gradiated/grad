@@ -27,6 +27,10 @@ Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Mig
   it without losing the running op; a lost worker fails it loudly with the checkpoint to resume from.
   `max_cost_usd` is a hard cap checked before every op, and usage flows through the Cloud usage export as
   `kind: trainer`.
+- **Trainer futures compose with async code.** Python: `await fut` waits without blocking the event loop, and
+  `fut.future()` is the op as a `concurrent.futures.Future` (`as_completed`, `asyncio.wrap_future`); one
+  background long-poll per trainer serves every awaited op. TypeScript: an `OpFuture` is a `PromiseLike`, so
+  `await fut` and `Promise.all([a, b])` work without `.result()`.
 - **One engine for recipes and trainers** (`grad_trainer/engine.py`): SFTRecipe's forward, backward and
   optimizer steps moved onto it, and a parity test checks a hand-written loop gives SFTRecipe's losses.
 - **Fixed: batched generation on CUDA attended padding.** A model loaded for packed (varlen) training generated
