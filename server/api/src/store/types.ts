@@ -1469,10 +1469,13 @@ export interface TrainerRepository {
   requeueRunning(trainerId: string): Promise<number>;
   /** A running op back to queued (a draining worker aborted it; it changed nothing). */
   requeueOp(trainerId: string, seq: number, attempt: number): Promise<boolean>;
-  /** Finishes a queued or running op; null when it already finished. */
+  /** True while an op before `seq` is queued or running (a result for `seq` would be out of order). */
+  pendingBefore(trainerId: string, seq: number): Promise<boolean>;
+  /** Finishes op `seq` running for `attempt`; null when it isn't (finished, requeued, never taken). */
   finishOp(
     trainerId: string,
     seq: number,
+    attempt: number,
     patch: {
       status: "done" | "failed";
       result: Record<string, unknown> | null;
@@ -1486,8 +1489,12 @@ export interface TrainerRepository {
   failPending(trainerId: string, error: TrainerOpError): Promise<string[]>;
   /** Parked trainers whose last op is older than `cutoff` (oldest first). */
   listParkedBefore(cutoff: Date, limit: number): Promise<TrainerRecord[]>;
-  /** Clears the result objects of ops finished before `cutoff`; returns their keys. */
-  expireResults(cutoff: Date, limit: number): Promise<string[]>;
+  /**
+   * Clears the results of ops finished before `cutoff` that are objects or
+   * per-token (forward, sample, render: inline ones too); returns one entry
+   * per op cleared, its result object's key or null.
+   */
+  expireResults(cutoff: Date, limit: number): Promise<Array<string | null>>;
 }
 
 // --- Workspace lifecycle (Cloud) ---------------------------------------------------

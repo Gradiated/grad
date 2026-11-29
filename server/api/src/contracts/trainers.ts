@@ -93,9 +93,9 @@ export const CreateTrainerRequestSchema = z
           "Seconds without an op after which the trainer parks: it saves its state and gives the GPU back (nothing is billed while parked). The next op resumes it.",
       }),
     name: z.string().min(1).max(128).optional(),
-    autosave_every: z.number().int().min(1).optional().openapi({
+    autosave_every: z.number().int().min(1).max(1_000_000).optional().openapi({
       description:
-        "Save the state every N optimizer steps (in the background), so a lost worker costs at most N steps.",
+        "Save the state every N optimizer steps (between ops), so a lost worker costs at most N steps.",
     }),
   })
   .superRefine((body, ctx) => {
@@ -318,8 +318,11 @@ export const LossSchema = z
   });
 export type Loss = z.infer<typeof LossSchema>;
 
+/** Seqs are Postgres integers: a bigger one is a 422, never a 500. */
+export const MAX_TRAINER_SEQ = 2_147_483_647;
+
 const SeqShape = {
-  seq: z.number().int().min(1).openapi({
+  seq: z.number().int().min(1).max(MAX_TRAINER_SEQ).openapi({
     description:
       "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`.",
   }),
@@ -617,7 +620,7 @@ export const TrainerReadyRequestSchema = z
 export const NextOpRequestSchema = z
   .object({
     ...AttemptShape,
-    after_seq: z.number().int().min(0).openapi({
+    after_seq: z.number().int().min(0).max(MAX_TRAINER_SEQ).openapi({
       description:
         "The last op this worker has taken: the answer is op after_seq + 1 (taken now, prefetched while the previous op runs).",
     }),

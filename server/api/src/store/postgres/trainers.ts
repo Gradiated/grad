@@ -69,6 +69,16 @@ const toOp = (r: Row): TrainerOpRecord => ({
   finished_at: isoN(r.finished_at),
 });
 
+/**
+ * The results kept only 24 hours (services/trainers.ts RESULT_TTL_HOURS;
+ * migration 0015's index has this predicate): every result object, and the
+ * per-token results of forward, sample and render inline too. A long
+ * session's logprobs would otherwise pile up in Postgres (100k ops of
+ * 200 KiB is 20 GB); losses, steps and ids stay with their ops.
+ */
+const EXPIRING_RESULT = `result_key IS NOT NULL
+  OR (result IS NOT NULL AND type IN ('forward', 'sample', 'render'))`;
+
 const json = (value: unknown): string | null =>
   value === null || value === undefined ? null : JSON.stringify(value);
 
@@ -232,13 +242,22 @@ export const createTrainerRepository = (
         )
       ).length > 0,
 
-    finishOp: async (trainerId, seq, patch) => {
+    pendingBefore: async (trainerId, seq) =>
+      (
+        await db.query(
+          `SELECT 1 FROM grad_trainer_ops
+           WHERE trainer_id = $1 AND seq < $2 AND status IN ('queued', 'running') LIMIT 1`,
+          [trainerId, seq],
+        )
+      ).length > 0,
+
+    finishOp: async (trainerId, seq, attempt, patch) => {
       const row = first(
         await db.query(
           `UPDATE grad_trainer_ops
            SET status = $3, result = $4::json, result_key = $5, error = $6::jsonb, tokens = $7,
                cost_usd = $8, finished_at = $9::timestamptz, request = NULL, request_key = NULL
-           WHERE trainer_id = $1 AND seq = $2 AND status IN ('queued', 'running')
+           WHERE trainer_id = $1 AND seq = $2 AND status = 'running' AND attempt = $10
            RETURNING *, (SELECT request_key FROM grad_trainer_ops p
                          WHERE p.trainer_id = $1 AND p.seq = $2) AS old_request_key`,
           [
@@ -251,6 +270,7 @@ export const createTrainerRepository = (
             patch.tokens,
             patch.costUsd,
             nowIso(clock),
+            attempt,
           ],
         ),
       );
@@ -294,17 +314,17 @@ export const createTrainerRepository = (
         await db.query(
           `WITH old AS (
              SELECT trainer_id, seq, result_key FROM grad_trainer_ops
-             WHERE result_key IS NOT NULL AND finished_at < $1::timestamptz
+             WHERE (${EXPIRING_RESULT}) AND finished_at < $1::timestamptz
              ORDER BY finished_at LIMIT $2 FOR UPDATE SKIP LOCKED
            )
            UPDATE grad_trainer_ops o
-           SET result_key = NULL,
+           SET result_key = NULL, result = NULL,
                error = jsonb_build_object('code', 'result_expired', 'message',
                  'This result was kept 24 hours after the op finished and has been deleted.')
            FROM old WHERE o.trainer_id = old.trainer_id AND o.seq = old.seq
            RETURNING old.result_key`,
           [cutoff.toISOString(), limit],
         )
-      ).map((r) => String(r.result_key)),
+      ).map((r) => sn(r.result_key)),
   };
 };

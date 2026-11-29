@@ -2,6 +2,7 @@ import { createRoute, type OpenAPIHono, z } from "@hono/zod-openapi";
 
 import {
   CloseTrainerRequestSchema,
+  MAX_TRAINER_SEQ,
   CreateTrainerRequestSchema,
   ExportRequestSchema,
   ForwardBackwardRequestSchema,
@@ -243,10 +244,16 @@ export const registerTrainerRoutes = (
       request: {
         params: IdParamSchema,
         query: PageQuerySchema.extend({
-          after_seq: z.coerce.number().int().min(0).optional().openapi({
-            description:
-              "Only finished ops after this seq, ascending; with `wait`, answers once the first is done (one long-poll resolves every future).",
-          }),
+          after_seq: z.coerce
+            .number()
+            .int()
+            .min(0)
+            .max(MAX_TRAINER_SEQ)
+            .optional()
+            .openapi({
+              description:
+                "Only finished ops after this seq, ascending; with `wait`, answers once the first is done (one long-poll resolves every future).",
+            }),
           wait: OpWaitQuerySchema.shape.wait,
         }),
       },
@@ -375,7 +382,7 @@ export const registerTrainerRoutes = (
       request: {
         params: z.object({
           id: z.string().min(1).max(200),
-          seq: z.coerce.number().int().min(1),
+          seq: z.coerce.number().int().min(1).max(MAX_TRAINER_SEQ),
         }),
         ...jsonBody(OpResultRequestSchema),
       },

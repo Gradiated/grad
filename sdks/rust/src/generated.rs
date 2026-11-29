@@ -2748,6 +2748,8 @@ pub const LIST_SECRETS_LIMIT_MAX: u32 = 200;
 pub const LIST_SOURCES_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_trainer_ops` (the server clamps larger values).
 pub const LIST_TRAINER_OPS_LIMIT_MAX: u32 = 200;
+/// Largest `after_seq` accepted by `list_trainer_ops` (the server clamps larger values).
+pub const LIST_TRAINER_OPS_AFTER_SEQ_MAX: u32 = 2147483647;
 /// Largest `limit` accepted by `list_trainers` (the server clamps larger values).
 pub const LIST_TRAINERS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_usage` (the server clamps larger values).

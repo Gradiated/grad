@@ -466,6 +466,8 @@ export const LIST_SECRETS_LIMIT_MAX = 200;
 export const LIST_SOURCES_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listTrainerOps` (the server clamps larger values). */
 export const LIST_TRAINER_OPS_LIMIT_MAX = 200;
+/** Largest `after_seq` accepted by `listTrainerOps` (the server clamps larger values). */
+export const LIST_TRAINER_OPS_AFTER_SEQ_MAX = 2147483647;
 /** Largest `limit` accepted by `listTrainers` (the server clamps larger values). */
 export const LIST_TRAINERS_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listUsage` (the server clamps larger values). */

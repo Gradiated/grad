@@ -48,7 +48,7 @@ Each op POST returns an **Op** at once (the client's future) and the ops of a tr
 | `export` | `name?` (default: the trainer's) | `{artifact}`: a `peft_lora` release |
 | `render` | `data: MessagesDatum[]` | `{data: [{tokens, weights, truncated}]}`: exactly what a messages datum trains |
 
-`Op`: `id` (`op_…`), `trainer_id`, `seq`, `type`, `status` (`queued | running | done | failed`), `result` (once done), `result_url` (a result over 256 KiB: a presigned GET of its JSON, valid 15 min; results are kept 24 h), `error {code, message}`, `usage {tokens, cost_usd}`, `created_at`, `started_at`, `finished_at`.
+`Op`: `id` (`op_…`), `trainer_id`, `seq`, `type`, `status` (`queued | running | done | failed`), `result` (once done), `result_url` (a result over 256 KiB: a presigned GET of its JSON, valid 15 min). Per-token results (`forward`, `sample`, `render`) and every result object are kept 24 h, then the op keeps its status and usage with error `result_expired`; the other results (losses, steps, checkpoint and artifact ids) stay with their ops, `error {code, message}`, `usage {tokens, cost_usd}`, `created_at`, `started_at`, `finished_at`.
 
 - `GET /v1/trainers/{id}/ops/{op_id}?wait=<≤30>` long-polls one op.
 - `GET /v1/trainers/{id}/ops?after_seq=N&wait=30` returns the finished ops after `N` in order, waiting for the first: one long-poll resolves every outstanding future that has finished. Without `after_seq` it lists all ops, newest first.
@@ -94,17 +94,17 @@ queued ──claim──▶ loading ──ready──▶ ready ──idle──�
                                      closed           failed (worker lost, load error)
 ```
 
-- **Placement.** A GPU worker whose kinds include `trainer` (Helm: GPU pools with `kinds: [train, trainer]`; a key that may claim train jobs may claim trainers) claims the job like a run, fits it to its GPU by the catalog's `min_gpu_memory_gb`, loads the base (models cache) and the adapter, reports `ready` and long-polls `POST /v1/trainer-jobs/{id}/ops/next`. Ops wake it through `LISTEN grad_trainers` (one connection per API replica, triggers on op inserts and status changes, a 1 s safety re-check). A trainer waiting to resume claims ahead of new runs.
+- **Placement.** A GPU worker whose kinds include `trainer` (Helm: GPU pools with `kinds: [train, trainer]`; a key that may claim train jobs may claim trainers) claims the job like a run, fits it to its GPU by the catalog's `min_gpu_memory_gb`, loads the base (models cache) and the adapter, reports `ready` and long-polls `POST /v1/trainer-jobs/{id}/ops/next`. Ops wake it through `LISTEN grad_trainers` (one connection per API replica, triggers on op inserts and status changes; a safety re-check every 5 s, every 1 s while the LISTEN connection is down). A trainer waiting to resume claims ahead of new runs.
 - **Parking.** After `idle_timeout_s` with no op, the worker saves the state (adapter, AdamW state, the pending gradients and how many calls they sum, RNG, step and the last op applied) as a checkpoint and asks to park. The server parks it under the trainer row's lock only if no op is pending; otherwise the worker keeps the GPU and runs them. A parked trainer holds no GPU and is never billed; the next op makes it claimable and the next claim resumes the parked state, checking it applied exactly the trainer's last op.
 - **Drain (SIGTERM, a spot notice) loses nothing.** The running op stops between micro-batches or decode steps (gradient accumulation is atomic per op, so it changed nothing), goes back to the queue, and the trainer parks from the last op boundary (`draining`: released even with ops queued, which wait for the next worker). Past the grace (`GRAD_RECLAIM_GRACE_SECONDS`) the attempt is handed back, which fails the trainer like a worker loss.
 - **Worker loss fails loudly.** A lease expiry (kill -9, OOM-kill, host loss) or a hand-back fails the trainer and marks the running and queued ops `trainer_lost`, with `checkpoint_id`, `step` and `last_applied_seq` of the last saved state in the error. It never requeues as another attempt: replaying ops or dropping optimizer steps would train something else. Resume with `from_checkpoint`; `autosave_every` bounds what a loss costs.
-- **Ending.** `close` ends it (its final state stays as a checkpoint). A parked trainer closes 7 days after its last op (maintenance). The cap does not end it (see [Budget](#budget)).
+- **Ending.** `close` ends it (its final state stays as a checkpoint); after `close(abort)` the worker is told to close as soon as no op is left to take. A parked trainer closes 7 days after its last op (maintenance). The cap does not end it (see [Budget](#budget)).
 
 Every state change of a trainer (an op's enqueue and budget reservation, a result, parking, close) takes the trainer row's `FOR UPDATE` lock, so concurrent submitters, a park and a close never race.
 
 ## Budget
 
-`max_cost_usd` is a hard cap. At enqueue, under the row lock, an op that processes tokens reserves its worst case (`spent + reserved + worst ≤ max_cost_usd`, else `409 budget_exceeded` before anything runs); when it finishes the reservation settles to its real tokens. Worst cases: a token datum's T; a chat's UTF-8 bytes plus 64 a message plus 1 KiB (a token is at least one byte of rendered text, so this errs high); `sample` counts `num_samples × (prompt + max_tokens)` a prompt. At the cap, token ops are refused but `optim_step`, `save_state`, `export`, `render` and `close` still work, so nothing trained is lost. On Gradiated Cloud, create checks the balance for `max_cost_usd`, token ops are refused (`403 billing_denied`) while the workspace is out of balance, and a running trainer parks when its heartbeat says so.
+`max_cost_usd` is a hard cap. At enqueue, under the row lock, an op that processes tokens reserves its worst case (`spent + reserved + worst ≤ max_cost_usd`, else `409 budget_exceeded` before anything runs); when it finishes the reservation settles to its real tokens. Worst cases: a token datum's T; a chat's UTF-8 bytes plus 64 a message plus 1 KiB (a token is at least one byte of rendered text, so this errs high); `sample` counts `num_samples × (prompt + max_tokens)` a prompt. At the cap, token ops are refused but `optim_step`, `save_state`, `export`, `render` and `close` still work, so nothing trained is lost. On Gradiated Cloud, create checks the balance for `max_cost_usd`, token ops are refused (`403 billing_denied`) while the workspace is out of balance, and a running trainer parks when its heartbeat says so. No worker loads a trainer the workspace can't pay for: at the claim its queued ops fail `billing_denied` and it parks (the next op, once topped up, resumes it). A deleted workspace's trainers are closed with abort.
 
 ## Billing
 
@@ -115,8 +115,8 @@ Open for Josh: sampled tokens and `forward` tokens bill at the train rate for no
 ## Limits and errors
 
 - A trainer op's body is at most 16 MiB (`413 payload_too_large`: split the batch, passing the whole batch's loss `scale` to each call). Trainer op bodies and worker results wait on their own large-body gate (4 per replica), not the 2-slot one dataset pushes use.
-- A datum (and a sample's prompt plus `max_tokens`) is at most `max_seq_len` tokens: `min(the base's context, 8192)` (`422 datum_too_long`). At most 4096 datums an op, 1024 prompts a sample, 64 samples a prompt.
-- Requests and results over 256 KiB are objects in storage (`ws/<ws>/trainers/<id>/ops/…`), never rows: the row keeps the key, and the worker or client fetches them through presigned URLs. A request object is deleted when its op finishes, a result object 24 h later; the orphaned-blob sweep and the workspace purge catch the rest.
+- A datum (and a sample's prompt plus `max_tokens`) is at most `max_seq_len` tokens: `min(the base's context, 8192)` (`422 datum_too_long`). At most 4096 datums an op, 1024 prompts a sample, 64 samples a prompt, and 1,048,576 generated tokens a sample (`prompts × num_samples × max_tokens`, `422 sample_too_large`: the result must fit what a worker can post back).
+- Requests and results over 256 KiB are objects in storage (`ws/<ws>/trainers/<id>/ops/…`), never rows: the row keeps the key, and the worker or client fetches them through presigned URLs. A request object is written only once its op is accepted and is deleted when the op finishes; a result object 24 h later; the orphaned-blob sweep and the workspace purge catch the rest.
 
 | Code | Status | When |
 | --- | --- | --- |
@@ -130,13 +130,15 @@ Open for Josh: sampled tokens and `forward` tokens bill at the train rate for no
 | `artifact_not_found`, `checkpoint_not_found` | 404 | Create: no such artifact or checkpoint in the workspace. |
 | `payload_too_large` | 413 | An op body over 16 MiB: split the batch. |
 | `validation_error` | 422 | A field out of range: more than 4096 datums, 1024 prompts or 64 samples, `max_tokens` over 8192, `idle_timeout_s` outside 30–900, a per-token array whose length isn't T. |
+| `sample_too_large` | 422 | A sample asks for more than 1,048,576 generated tokens (`prompts × num_samples × max_tokens`). |
+| `billing_denied` | 403 / op error | Cloud: the workspace is out of balance (a queued op fails with it when no worker may load the trainer). |
 | `trainer_lost` | op error | The worker was lost; resume from the checkpoint in the error. |
 | `op_failed` | op error | The op failed without changing the state (out of GPU memory: send a smaller batch). |
 | `result_expired` | op error | A large result was deleted 24 h after its op. |
 
 ## Worker protocol
 
-Under `trainer:worker` (`/v1/trainer-jobs/*`, internal): `claim` (kind `trainer`: `trainer` spec, `resume` (the state to resume), `base` (the starting artifact)), `ready` (tokenizer, template, stop ids), `ops/next {after_seq, wait_s}` (takes op `after_seq + 1`; the worker prefetches the next while one runs and posts results from a background thread, in order), `ops/{seq}/result` (stored once per seq; `requeue` puts a drained op back), `states` (registers a saved state, one per `(trainer, seq)`), `park {checkpoint_id, draining}`, `uploads` (checkpoint and artifact bundles) and `complete` (`completed` after close, `failed`, or `abandoned`, which fails the trainer like a lease loss).
+Under `trainer:worker` (`/v1/trainer-jobs/*`, internal): `claim` (kind `trainer`: `trainer` spec, `resume` (the state to resume), `base` (the starting artifact)), `ready` (tokenizer, template, stop ids), `ops/next {after_seq, wait_s}` (takes op `after_seq + 1`; the worker prefetches the next while one runs and posts results from a background thread, in order), `ops/{seq}/result` (stored once per seq, only from the attempt running the op and in seq order: `409 op_out_of_order` for a result ahead of an earlier pending op, `accepted: false` for one already stored or not running for that attempt; `requeue` puts a drained op back; an export's release is created with its result, so a retried post releases it once), `states` (registers a saved state, one per `(trainer, seq)`), `park {checkpoint_id, draining}`, `uploads` (checkpoint and artifact bundles) and `complete` (`completed` after close, `failed`, or `abandoned`, which fails the trainer like a lease loss).
 
 `grad_trainer/session.py` is the loop: `Session.run(op_type, request)` turns one wire op into engine calls with no HTTP (phase 3's in-process `GRPORecipe` driver reuses it), and `serve()` is the worker's driver around it.
 

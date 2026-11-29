@@ -301,7 +301,7 @@ export interface CreateTrainerRequest {
   /** Seconds without an op after which the trainer parks: it saves its state and gives the GPU back (nothing is billed while parked). The next op resumes it. */
   idleTimeoutS?: number | undefined;
   name?: string | undefined;
-  /** Save the state every N optimizer steps (in the background), so a lost worker costs at most N steps. */
+  /** Save the state every N optimizer steps (between ops), so a lost worker costs at most N steps. */
   autosaveEvery?: number | undefined;
 }
 

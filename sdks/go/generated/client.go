@@ -58,6 +58,9 @@ const ListSourcesLimitMax = 200
 // ListTrainerOpsLimitMax is the largest limit accepted by ListTrainerOps (the server clamps larger values).
 const ListTrainerOpsLimitMax = 200
 
+// ListTrainerOpsAfterSeqMax is the largest after_seq accepted by ListTrainerOps (the server clamps larger values).
+const ListTrainerOpsAfterSeqMax = 2147483647
+
 // ListTrainersLimitMax is the largest limit accepted by ListTrainers (the server clamps larger values).
 const ListTrainersLimitMax = 200
 

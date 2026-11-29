@@ -515,7 +515,7 @@ type CreateTrainerRequest struct {
 	// IdleTimeoutS Seconds without an op after which the trainer parks: it saves its state and gives the GPU back (nothing is billed while parked). The next op resumes it.
 	IdleTimeoutS *int    `json:"idle_timeout_s,omitempty"`
 	Name         *string `json:"name,omitempty"`
-	// AutosaveEvery Save the state every N optimizer steps (in the background), so a lost worker costs at most N steps.
+	// AutosaveEvery Save the state every N optimizer steps (between ops), so a lost worker costs at most N steps.
 	AutosaveEvery *int `json:"autosave_every,omitempty"`
 }
 

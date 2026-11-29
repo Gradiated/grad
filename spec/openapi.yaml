@@ -6093,7 +6093,8 @@ components:
         autosave_every:
           type: integer
           minimum: 1
-          description: Save the state every N optimizer steps (in the background), so a lost worker costs at most N steps.
+          maximum: 1000000
+          description: Save the state every N optimizer steps (between ops), so a lost worker costs at most N steps.
       required:
         - max_cost_usd
       additionalProperties: false
@@ -6469,6 +6470,7 @@ components:
         seq:
           type: integer
           minimum: 1
+          maximum: 2147483647
           description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
             same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
         data:
@@ -6580,6 +6582,7 @@ components:
         seq:
           type: integer
           minimum: 1
+          maximum: 2147483647
           description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
             same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
         data:
@@ -6607,6 +6610,7 @@ components:
         seq:
           type: integer
           minimum: 1
+          maximum: 2147483647
           description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
             same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
         lr:
@@ -6648,6 +6652,7 @@ components:
         seq:
           type: integer
           minimum: 1
+          maximum: 2147483647
           description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
             same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
         prompts:
@@ -6733,6 +6738,7 @@ components:
         seq:
           type: integer
           minimum: 1
+          maximum: 2147483647
           description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
             same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
         name:
@@ -6748,6 +6754,7 @@ components:
         seq:
           type: integer
           minimum: 1
+          maximum: 2147483647
           description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
             same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
         name:
@@ -6764,6 +6771,7 @@ components:
         seq:
           type: integer
           minimum: 1
+          maximum: 2147483647
           description: "This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the
             same seq and body returns the op it created; any other seq is 409 `seq_conflict`."
         data:
@@ -6897,6 +6905,7 @@ components:
         after_seq:
           type: integer
           minimum: 0
+          maximum: 2147483647
           description: "The last op this worker has taken: the answer is op after_seq + 1 (taken now, prefetched while the
             previous op runs)."
         wait_s:
@@ -13472,6 +13481,7 @@ paths:
               - integer
               - "null"
             minimum: 0
+            maximum: 2147483647
             description: Only finished ops after this seq, ascending; with `wait`, answers once the first is done (one long-poll
               resolves every future).
           required: false
@@ -13812,6 +13822,7 @@ paths:
         - schema:
             type: integer
             minimum: 1
+            maximum: 2147483647
           required: true
           name: seq
           in: path

@@ -65,6 +65,19 @@ const PARKED_DAYS = 7;
 /** Saved states expire like run checkpoints (checkpoint_ttl_days' default). */
 const CHECKPOINT_TTL_DAYS = 30;
 const URL_SECONDS = 900;
+/**
+ * Generated tokens a sample op may ask for (num_samples × prompts ×
+ * max_tokens). Each comes back as a token id, a logprob and its text, about
+ * 16 bytes of JSON, so this keeps a result well under the 32 MiB a worker can
+ * post; more would fail the op after the GPU did the work.
+ */
+export const MAX_SAMPLE_TOKENS = 1024 * 1024;
+
+const BILLING_DENIED: TrainerOpError = {
+  code: "billing_denied",
+  message:
+    "The workspace is out of balance, so this op did not run; top up and send it again.",
+};
 
 const utf8 = (value: unknown): number =>
   Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
@@ -494,6 +507,13 @@ export const createTrainerService = (
       const prompts = body.prompts as Array<Record<string, unknown>>;
       const samples = body.num_samples as number;
       const maxTokens = body.max_tokens as number;
+      const generated = prompts.length * samples * maxTokens;
+      if (generated > MAX_SAMPLE_TOKENS) {
+        throw invalid(
+          "sample_too_large",
+          `This sample asks for up to ${generated} generated tokens (prompts × num_samples × max_tokens); one sample op takes at most ${MAX_SAMPLE_TOKENS}. Split the prompts across several sample ops.`,
+        );
+      }
       let total = 0;
       prompts.forEach((p, i) => {
         const n =
@@ -516,9 +536,38 @@ export const createTrainerService = (
   };
 
   const handler: JobKindHandler = {
-    onClaim: async (job, _renewed) => {
+    onClaim: async (job, renewed) => {
       const t = await loadById(job.id);
-      if (!_renewed) {
+      if (!renewed) {
+        // Out of balance: its ops fail now and it parks, before a GPU loads
+        // it for nothing (a draining worker's requeue would otherwise bounce
+        // it between workers). Topped up, the next op resumes it.
+        if ((await deps.billing.canContinue?.(t.workspace_id)) === false) {
+          const keys: string[] = [];
+          await store.transaction(async () => {
+            const locked = await lock(t.id);
+            const now = clock.now().toISOString();
+            const closing = locked.close_seq !== null;
+            const released = await store.trainers.update(
+              t.id,
+              {
+                ...RELEASE,
+                status: closing ? "completed" : "parked",
+                ...(closing
+                  ? { closed_at: now, finished_at: now }
+                  : { parked_at: now }),
+              },
+              fenceOf(job),
+            );
+            if (released) {
+              keys.push(
+                ...(await store.trainers.failPending(t.id, BILLING_DENIED)),
+              );
+            }
+          });
+          await deleteQuietly(keys);
+          return null;
+        }
         await store.trainers.update(t.id, { parked_at: null }, fenceOf(job));
       }
       const state = t.state_checkpoint_id
@@ -527,10 +576,16 @@ export const createTrainerService = (
             t.state_checkpoint_id,
           )
         : null;
-      const base = t.from_artifact_id
-        ? await store.artifacts.get(t.workspace_id, t.from_artifact_id)
-        : null;
-      if ((t.state_checkpoint_id && !state) || (t.from_artifact_id && !base)) {
+      // A saved state carries the starting adapter (forward weights="initial"):
+      // the artifact is loaded only by a trainer that has none yet.
+      const base =
+        !state && t.from_artifact_id
+          ? await store.artifacts.get(t.workspace_id, t.from_artifact_id)
+          : null;
+      if (
+        (t.state_checkpoint_id && !state) ||
+        (!state && t.from_artifact_id && !base)
+      ) {
         await store.transaction(() =>
           fail(
             t,
@@ -565,14 +620,13 @@ export const createTrainerService = (
               download_url: await uploads.downloadUrl(state.storage_key),
             }
           : null,
-        base:
-          base && !ownState
-            ? {
-                artifact_id: base.id,
-                sha256: base.sha256,
-                download_url: await uploads.downloadUrl(base.storage_key),
-              }
-            : null,
+        base: base
+          ? {
+              artifact_id: base.id,
+              sha256: base.sha256,
+              download_url: await uploads.downloadUrl(base.storage_key),
+            }
+          : null,
         trainer: {
           id: t.id,
           workspace_id: t.workspace_id,
@@ -613,16 +667,14 @@ export const createTrainerService = (
   };
 
   /** The release a trainer's export creates, from the uploaded bundle. */
+  /** Creates the release in the caller's transaction (the blob lock holds the bundle until it commits). */
   const exportArtifact = async (
     t: TrainerRecord,
     seq: number,
     name: string,
-    uploadId: string,
+    blob: { key: string; sha256: string; sizeBytes: number },
     manifest: Record<string, unknown>,
   ) => {
-    const blob = await uploads.commit(uploadId, (sha) =>
-      artifactKey(t.workspace_id, sha),
-    );
     if (!(await holdBlob(deps, blob.key))) throw uploadIncomplete(blob.sha256);
 
     return store.artifacts.createRelease({
@@ -833,23 +885,12 @@ export const createTrainerService = (
         );
       }
       const { seq, ...request } = body;
-      // A large request goes to storage first, at a key its hash names: a
-      // resend reuses the object, and a refused one is deleted below.
+      // A large request is an object at a key its hash names, written under
+      // the lock once the op is accepted: a refused or resent op writes none.
       const big = Buffer.byteLength(raw, "utf8") > INLINE_PAYLOAD_BYTES;
-      const requestKey = big ? payloadKey(t0, `${seq}-${hash}-in`) : null;
-      if (requestKey) {
-        await putOnce(storage, requestKey, JSON.stringify(request));
-      }
-
-      // A resend after the op finished wrote its request again: only a row
-      // naming the object keeps it.
-      const dropUnreferenced = async () => {
-        if (!requestKey) return;
-        const kept = await store.trainers.getOpBySeq(t0.id, seq);
-        if (kept?.request_key !== requestKey) await deleteQuietly([requestKey]);
-      };
+      let requestKey: string | null = null;
       try {
-        const out = await store.transaction(async () => {
+        return await store.transaction(async () => {
           const t = await lock(t0.id);
           const existing = await store.trainers.getOpBySeq(t.id, seq);
           if (existing) {
@@ -888,6 +929,10 @@ export const createTrainerService = (
               );
             }
           }
+          if (big) {
+            requestKey = payloadKey(t, `${seq}-${hash}-in`);
+            await putOnce(storage, requestKey, JSON.stringify(request));
+          }
           const op = await store.trainers.insertOp({
             trainerId: t.id,
             seq,
@@ -908,11 +953,16 @@ export const createTrainerService = (
 
           return { op: await publicOp(op), created: true };
         });
-        if (!out.created) await dropUnreferenced();
-
-        return out;
       } catch (error) {
-        await dropUnreferenced();
+        // Written, then the insert rolled back: unless a row names it after
+        // all (a commit whose answer was lost), it is an orphan.
+        const key = requestKey as string | null;
+        if (key) {
+          const kept = await store.trainers
+            .getOpBySeq(t0.id, seq)
+            .catch(() => null);
+          if (kept?.request_key !== key) await deleteQuietly([key]);
+        }
         throw error;
       }
     },
@@ -992,7 +1042,12 @@ export const createTrainerService = (
           throw leaseLost(id);
         const op = await store.trainers.startOp(id, seq, body.attempt);
         if (op) return { op, close: false };
-        if (t.close_seq !== null && body.after_seq >= t.close_seq) {
+        // Closing: once it has taken every op before the close, or none is
+        // left to take (close(abort) failed them, the running one too).
+        if (
+          t.close_seq !== null &&
+          (body.after_seq >= t.close_seq || t.pending_ops === 0)
+        ) {
           return { op: null, close: true };
         }
 
@@ -1050,6 +1105,9 @@ export const createTrainerService = (
           checkpoint: { id: ckpt.id, step: ckpt.step },
         };
       }
+      // An export's bundle, checked here; its release is created with the
+      // op's result below, so a result posted twice releases it once.
+      let bundle: Awaited<ReturnType<UploadService["commit"]>> | null = null;
       if (result && op.type === "export") {
         if (!body.upload_id) {
           throw invalid(
@@ -1057,17 +1115,9 @@ export const createTrainerService = (
             "An export result references its uploaded bundle (upload_id).",
           );
         }
-        const name = String(
-          (op.request?.name as string | undefined) ?? t0.name,
+        bundle = await uploads.commit(body.upload_id, (sha) =>
+          artifactKey(t0.workspace_id, sha),
         );
-        const artifact = await exportArtifact(
-          t0,
-          seq,
-          name,
-          body.upload_id,
-          body.manifest ?? {},
-        );
-        result = { type: "export", artifact: toPublicArtifact(artifact) };
       }
       // The worker counts real tokens; the reservation bounds what it may bill.
       const tokens = Math.min(body.tokens, op.max_tokens);
@@ -1088,8 +1138,37 @@ export const createTrainerService = (
 
       const finished = await store.transaction(async () => {
         const t = await lock(id);
+        // Checked again under the lock: a drain or a lost lease since the
+        // read above handed the op on, and a write now would be the new
+        // holder's.
+        if (!holdsLease(principal, t, body.worker_id, body.attempt)) {
+          throw leaseLost(id);
+        }
+        const current = await store.trainers.getOpBySeq(id, seq);
+        if (current?.status !== "running" || current.attempt !== body.attempt) {
+          return null; // finished, requeued, or never taken by this attempt
+        }
+        if (await store.trainers.pendingBefore(id, seq)) {
+          throw conflict(
+            "op_out_of_order",
+            `Op ${seq}'s result came before an earlier op's; post results in seq order.`,
+          );
+        }
+        if (bundle) {
+          const name = String(
+            (op.request?.name as string | undefined) ?? t.name,
+          );
+          const artifact = await exportArtifact(
+            t,
+            seq,
+            name,
+            bundle,
+            body.manifest ?? {},
+          );
+          result = { type: "export", artifact: toPublicArtifact(artifact) };
+        }
         const cost = costForTokens(tokens, t.price_per_million_tokens);
-        const done = await store.trainers.finishOp(id, seq, {
+        const done = await store.trainers.finishOp(id, seq, body.attempt, {
           status: body.status === "done" ? "done" : "failed",
           result: resultKey ? null : result,
           resultKey,
@@ -1221,6 +1300,10 @@ export const createTrainerService = (
       }
       await store.transaction(async () => {
         const t = await lock(id);
+        // Again under the lock: the reaper may have failed it since.
+        if (!holdsLease(principal, t, body.worker_id, body.attempt)) {
+          throw leaseLost(id);
+        }
         const now = clock.now().toISOString();
         if (body.status === "completed") {
           if (t.close_seq === null || t.pending_ops > 0) {
@@ -1285,7 +1368,11 @@ export const createTrainerService = (
             status: "completed",
             closed_at: now.toISOString(),
             finished_at: now.toISOString(),
-            error: `Closed after ${PARKED_DAYS} days without an op; its last state is checkpoint '${t.state_checkpoint_id}'.`,
+            error: `Closed after ${PARKED_DAYS} days without an op${
+              t.state_checkpoint_id
+                ? `; its last state is checkpoint '${t.state_checkpoint_id}'`
+                : ""
+            }.`,
           },
           { status: ["parked"] },
         );
