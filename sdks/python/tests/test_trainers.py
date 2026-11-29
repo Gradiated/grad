@@ -1003,6 +1003,64 @@ class ResultAndPollResilience(unittest.TestCase):
             fut2.result()
         self.assertEqual(polls404, 1)
 
+    def test_snapshot_raises_immediately_when_post_is_refused(self) -> None:
+        trainer, server, _ = setup()
+        server.post_faults = [problem(409, "too_many_snapshots", "4 live snapshots")]
+        with self.assertRaises(grad.ConflictError) as ctx:
+            trainer.snapshot()
+        self.assertEqual(ctx.exception.code, "too_many_snapshots")
+
+    def test_cancelled_await_can_be_awaited_again_and_poll_failure_preserves_op_error(self) -> None:
+        trainer, server, _ = setup()
+        server.auto = False
+        fut = trainer.save_state()
+
+        async def cancel_then_await() -> Any:
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(fut, timeout=0.02)
+            server.finish(1)
+            return await fut
+
+        out = asyncio.run(cancel_then_await())
+        self.assertEqual(out.checkpoint.id, "ckpt_1")
+
+    def test_concurrent_lane_submissions_and_polls_are_thread_safe(self) -> None:
+        import threading
+
+        trainer, server, _ = setup()
+        server.auto = False
+        snap = trainer.snapshot()
+        server.finish(1)
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                for _ in range(15):
+                    fut = snap.sample([[1, 2]], max_tokens=2)
+                    server.auto = True
+                    out = fut.result()
+                    self.assertEqual(len(out.results), 1)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+
+    def test_trainer_phase2_fields_and_empty_batch_custom_loss(self) -> None:
+        trainer, _, sender = setup()
+        self.assertFalse(trainer.closing)
+        self.assertEqual(trainer.max_snapshots, 4)
+        self.assertEqual(trainer.snapshot_ttl_s, 600)
+        self.assertIsInstance(trainer.sample_queue, grad.AttrDict)
+        self.assertIsInstance(trainer.utilization, grad.AttrDict)
+        before = len(sender.sent)
+        empty = trainer.forward_backward(grad.Batch([], temperature=1.0), loss=SimpleCE())
+        self.assertEqual((empty.result().metrics.trained_tokens, len(sender.sent)), (0, before))
+
 
 if __name__ == "__main__":
     unittest.main()

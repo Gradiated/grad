@@ -560,42 +560,47 @@ class Future(Generic[T]):
         return None
 
     def future(self) -> concurrent.futures.Future[T]:
-        """This op as a :class:`concurrent.futures.Future` (the same object on every call). It
-        resolves in the background, so nothing has to call ``result()``."""
+        """This op as a :class:`concurrent.futures.Future` (reused until cancelled or failed by
+        a transient poll error). It resolves in the background, so nothing has to call ``result()``."""
         trainer = self._trainer
         with trainer._bridge_lock:
-            if self._bridge is None:
+            stale = self._bridge is not None and (
+                self._bridge.cancelled() or (self._bridge.done() and not self._done)
+            )
+            if self._bridge is None or stale:
                 self._bridge = concurrent.futures.Future()
                 if self._done:
                     self._publish()
                 else:
-                    trainer._bridged.append(self)
+                    if self not in trainer._bridged:
+                        trainer._bridged.append(self)
                     trainer._start_pump()
             return self._bridge
 
     def __await__(self) -> Any:
         return asyncio.wrap_future(self.future()).__await__()
 
-    def _publish(self) -> None:
+    def _publish(self, *, error: BaseException | None = None) -> None:
         """Copy the outcome to the bridged future (caller holds the trainer's bridge lock)."""
         cf = self._bridge
         if cf is None or cf.done() or not cf.set_running_or_notify_cancel():
             return
-        if self._error is not None:
-            cf.set_exception(self._error)
+        exc = self._error if error is None else error
+        if exc is not None:
+            cf.set_exception(exc)
         else:
             cf.set_result(self._value)
 
     def _fail(self, error: BaseException) -> None:
-        self._done, self._error = True, error
-        if self._bridge is not None:
-            with self._trainer._bridge_lock:
+        with self._trainer._bridge_lock:
+            self._done, self._error = True, error
+            if self._bridge is not None:
                 self._publish()
 
     def _resolve(self, value: Any) -> None:
-        self._done, self._value = True, value
-        if self._bridge is not None:
-            with self._trainer._bridge_lock:
+        with self._trainer._bridge_lock:
+            self._done, self._value = True, value
+            if self._bridge is not None:
                 self._publish()
 
 
@@ -800,6 +805,11 @@ class Trainer(APIObject):
     step: int = 0
     next_seq: int = 1
     pending_ops: int = 0
+    closing: bool = False
+    max_snapshots: int = 4
+    snapshot_ttl_s: int = 600
+    sample_queue: AttrDict = field(default_factory=AttrDict)
+    utilization: AttrDict = field(default_factory=AttrDict)
     max_cost_usd: float = 0.0
     reserved_cost_usd: float = 0.0
     price_per_million_tokens: float = 0.0
@@ -818,11 +828,17 @@ class Trainer(APIObject):
     closed_at: str | None = None
 
     _repr_fields = ("id", "name", "status", "step")
-    _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {"adapter": _attrdict, "tokenizer": _attrdict}
+    _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {
+        "adapter": _attrdict,
+        "tokenizer": _attrdict,
+        "sample_queue": _attrdict,
+        "utilization": _attrdict,
+    }
 
     def __post_init__(self) -> None:
         self._send_lock = threading.RLock()
         self._poll_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._seq: int | None = self.next_seq
         self._pending: dict[int, Future[Any]] = {}
         self._bridge_lock = threading.Lock()
@@ -866,7 +882,9 @@ class Trainer(APIObject):
             return self
         clock = client._transport.clock
         deadline = clock.monotonic() + (DEFAULT_WAIT_TIMEOUT if timeout is None else timeout)
-        for fut in sorted(self._pending.values(), key=lambda f: f.seq or 0, reverse=True):  # the last one settles the rest
+        with self._state_lock:
+            pending = list(self._pending.values())
+        for fut in sorted(pending, key=lambda f: f.seq or 0, reverse=True):  # the last one settles the rest
             with contextlib.suppress(TrainerOpError, GradAPIError):
                 fut.result(max(0.0, deadline - clock.monotonic()))
         while self.status not in _CLOSED:
@@ -895,9 +913,6 @@ class Trainer(APIObject):
         from ._rl import Batch
 
         loss = losses.CrossEntropy() if loss is None else loss
-        if isinstance(loss, losses.CustomLoss):
-            return _custom_forward_backward(self, data, loss)
-        wire_loss = _loss(loss)
         staleness: builtins.list[int] = []
         if isinstance(data, Batch):
             if temperature is not None and temperature != data.temperature:
@@ -908,7 +923,10 @@ class Trainer(APIObject):
                 fut._resolve(ForwardBackwardResult(metrics=AttrDict({"tokens": 0, "trained_tokens": 0})))
                 return fut
             staleness = self._staleness(data)
-        elif wire_loss["type"] in RL_LOSSES and temperature is None:
+        if isinstance(loss, losses.CustomLoss):
+            return _custom_forward_backward(self, data, loss)
+        wire_loss = _loss(loss)
+        if not isinstance(data, Batch) and wire_loss["type"] in RL_LOSSES and temperature is None:
             temperature = 1.0
         body: dict[str, Any] = {"data": [_datum(d) for d in _items(data)], "loss": wire_loss}
         if temperature is not None:
@@ -979,7 +997,7 @@ class Trainer(APIObject):
         another is refused (``too_many_snapshots``) until one is released, and the server
         releases one that has had no sample for ``snapshot_ttl_s`` (600 s)."""
         fut: Future[SnapshotInfo] = self._submit("snapshot", {}, lambda r: SnapshotInfo.from_api(dict((r or {}).get("snapshot") or {}), self._client))
-        if fut.seq is not None and fut.seq < 0:  # the POST was refused
+        if fut._done and fut._error is not None:  # the POST was refused
             fut.result()
         return Snapshot(self, fut)
 
@@ -1047,7 +1065,8 @@ class Trainer(APIObject):
             if op.get("status") in _FINISHED:
                 self._settle(fut, op)
             else:
-                self._pending[seq] = fut
+                with self._state_lock:
+                    self._pending[seq] = fut
             return fut
 
     def _settle(self, fut: Future[Any], op: Mapping[str, Any]) -> None:
@@ -1078,10 +1097,11 @@ class Trainer(APIObject):
                     self.step = max(self.step, int((result or {}).get("step") or 0))
             except GradError as exc:
                 fut._fail(exc)
-        if fut.seq is None:
-            self._lane.pop(str(op.get("id")), None)
-        else:
-            self._pending.pop(fut.seq, None)
+        with self._state_lock:
+            if fut.seq is None:
+                self._lane.pop(str(op.get("id")), None)
+            else:
+                self._pending.pop(fut.seq, None)
 
     def _poll(self, wait: float, target: Future[Any] | None = None) -> None:
         """Resolve every outstanding future whose op finished, waiting up to ``wait`` seconds for
@@ -1091,15 +1111,18 @@ class Trainer(APIObject):
         with self._poll_lock:
             if target is not None and target._done:
                 return  # another thread's poll settled it while this one waited for the lock
-            if self._lane:
+            with self._state_lock:
+                has_lane = bool(self._lane)
+                pending_keys = list(self._pending)
+            if has_lane:
                 self._wait_ops(wait, target)
                 return
-            if not self._pending:
+            if not pending_keys:
                 return
             wire = self._need_client().wire
             timeout = wait + self._need_client()._transport.timeout
-            low = min(self._pending)
-            if target is not None and target.seq is not None and target.seq > low and target.op_id and target.seq in self._pending:
+            low = min(pending_keys)
+            if target is not None and target.seq is not None and target.seq > low and target.op_id and target.seq in pending_keys:
                 op = wire.get_trainer_op(self.id, target.op_id, wait=wait, timeout=timeout)
                 if op.get("status") not in _FINISHED:
                     return
@@ -1108,10 +1131,12 @@ class Trainer(APIObject):
             page = wire.list_trainer_ops(self.id, after_seq=low - 1, wait=wait, limit=OPS_PAGE_LIMIT, timeout=timeout)
             finished = [op for op in page.get("data") or [] if op.get("status") in _FINISHED]
             for op in finished:
-                fut = self._pending.get(int(op["seq"]))
+                with self._state_lock:
+                    fut = self._pending.get(int(op["seq"]))
                 if fut is not None:
                     self._settle(fut, op)
-            first = self._pending.get(low)
+            with self._state_lock:
+                first = self._pending.get(low)
             if finished and first is not None and first.op_id:
                 # Later ops finished first (an abort, a lost worker): wait on the lowest by id,
                 # or the list would answer at once again.
@@ -1124,17 +1149,31 @@ class Trainer(APIObject):
         both lanes (the target first), which answers as soon as one of them finished."""
         wire = self._need_client().wire
         ids: builtins.list[str] = []
+        seen: set[str] = set()
         if target is not None and target.op_id:
             ids.append(target.op_id)
-        ids.extend(i for i in self._lane if i not in ids)
-        ids.extend(f.op_id for _, f in sorted(self._pending.items()) if f.op_id and f.op_id not in ids)
+            seen.add(target.op_id)
+        with self._state_lock:
+            lane_ids = list(self._lane)
+            pending_items = sorted(self._pending.items())
+        for i in lane_ids:
+            if i not in seen:
+                ids.append(i)
+                seen.add(i)
+        for _, f in pending_items:
+            if f.op_id and f.op_id not in seen:
+                ids.append(f.op_id)
+                seen.add(f.op_id)
         ids = ids[:WAIT_IDS_MAX]
+        if not ids:
+            return
         wait = min(wait, LANE_POLL_S)
         page = wire.wait_trainer_ops(self.id, {"ids": ids, "wait_s": wait}, timeout=wait + self._need_client()._transport.timeout)
         for op in page.get("data") or []:
             if op.get("status") not in _FINISHED:
                 continue
-            fut = self._lane.get(str(op.get("id"))) if op.get("seq") is None else self._pending.get(int(op["seq"]))
+            with self._state_lock:
+                fut = self._lane.get(str(op.get("id"))) if op.get("seq") is None else self._pending.get(int(op["seq"]))
             if fut is not None:
                 self._settle(fut, op)
 
@@ -1156,7 +1195,8 @@ class Trainer(APIObject):
         if op.get("status") in _FINISHED:
             self._settle(fut, op)
         else:
-            self._lane[str(op["id"])] = fut
+            with self._state_lock:
+                self._lane[str(op["id"])] = fut
         return fut
 
     def _start_pump(self) -> None:
@@ -1172,7 +1212,7 @@ class Trainer(APIObject):
         failures = 0
         while True:
             with self._bridge_lock:
-                self._bridged = [f for f in self._bridged if not f._done]
+                self._bridged = [f for f in self._bridged if not f._done and f._bridge is not None and not f._bridge.cancelled()]
                 if not self._bridged:
                     self._pump = None
                     return
@@ -1185,9 +1225,8 @@ class Trainer(APIObject):
                 if not _transient(exc) or failures >= MAX_POLL_FAILURES:
                     with self._bridge_lock:
                         for fut in self._bridged:
-                            fut._error = exc
-                            fut._publish()
-                            fut._error = None  # the op itself may still finish; result() keeps polling
+                            if not fut._done:
+                                fut._publish(error=exc)  # the op itself may still finish; result() / future() keeps polling
                         self._bridged, self._pump = [], None
                     return
                 clock.sleep(min(10.0, 0.5 * 2 ** (failures - 1)))

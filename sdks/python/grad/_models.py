@@ -1110,6 +1110,7 @@ class EvalOutput(APIObject):
 
     id: str
     eval_id: str | None = None
+    task_index: int | None = None
     task_id: str | None = None
     model: str | None = None
     sample_index: int = 0
@@ -1119,6 +1120,7 @@ class EvalOutput(APIObject):
     record: dict[str, Any] = field(default_factory=dict)
     scores: dict[str, float] = field(default_factory=dict)
     error: str | None = None
+    trajectory_url: str | None = None
     usage: dict[str, int] = field(default_factory=dict)
 
     _repr_fields = ("id", "model", "task_id", "sample_index")
@@ -1203,6 +1205,8 @@ class Eval(APIObject):
     mode: str = "eval"
     models: list[str] = field(default_factory=list)
     baseline: str | None = None
+    baseline_eval: AttrDict | None = None
+    env: AttrDict | None = None
     task_source: dict[str, Any] = field(default_factory=dict)
     rubric: list[dict[str, Any]] = field(default_factory=list)
     samples: int = 1
@@ -1215,13 +1219,19 @@ class Eval(APIObject):
     summary: list[EvalModelSummary] = field(default_factory=list)
     total_cost_usd: float = 0.0
     scored_dataset_version: int | None = None
+    waiting_reason: str | None = None
+    last_output_at: str | None = None
     error: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
     completed_at: str | None = None
 
     _repr_fields = ("id", "name", "status")
-    _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {"summary": _summaries}
+    _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {
+        "summary": _summaries,
+        "baseline_eval": _attrdict,
+        "env": _attrdict,
+    }
     _local_rubric: Any = None
     _env_run: Any = None
     _gate: Any = None
@@ -1294,9 +1304,9 @@ class Eval(APIObject):
         page: Page[EvalResult] = self._need_client().evals.results(self.id, model=model)
         return page
 
-    def outputs(self, *, model: Any = None) -> Page[EvalOutput]:
-        """Generated outputs with their per-check scores."""
-        page: Page[EvalOutput] = self._need_client().evals.outputs(self.id, model=model)
+    def outputs(self, *, model: Any = None, fields: Any = None) -> Page[EvalOutput]:
+        """Generated outputs with their per-check scores (or ``fields="key"`` for resume keys)."""
+        page: Page[EvalOutput] = self._need_client().evals.outputs(self.id, model=model, fields=fields)
         return page
 
     def cancel(self) -> Eval:

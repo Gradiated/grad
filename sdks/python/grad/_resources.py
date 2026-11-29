@@ -1221,6 +1221,8 @@ class Evals(_Resource):
         rubric: Any = None,
         name: str | None = None,
         baseline: Any = None,
+        baseline_eval: Any = None,
+        gate: Any = None,
         samples: int | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
@@ -1230,6 +1232,14 @@ class Evals(_Resource):
     ) -> EvalPlan:
         """Estimate tasks, model/judge calls and cost ($0)."""
         body, _ = h.eval_body(**_eval_kwargs(locals()))
+        if gate is not None:
+            if baseline is None and baseline_eval is None:
+                raise ValueError("A gate compares against a baseline: pass baseline= (one of the models) or baseline_eval=.")
+            body["gate"] = gate.to_wire()
+        if baseline_eval is not None:
+            from ._env_evals import _baseline_eval
+
+            body["baseline_eval"] = _baseline_eval(self._client, baseline_eval)
         return EvalPlan.from_api(self._wire.plan_eval(body), self._client)
 
     def create(
@@ -1348,10 +1358,21 @@ class Evals(_Resource):
         """Cancel a queued, running or awaiting_scores eval."""
         return Eval.from_api(self._wire.cancel_eval(eval_id), self._client)
 
-    def outputs(self, eval_id: str, *, model: Any = None, missing_scorer: str | None = None, limit: int | None = None) -> Page[EvalOutput]:
-        """Generated outputs (optionally only those still missing ``missing_scorer``)."""
+    def outputs(
+        self,
+        eval_id: str,
+        *,
+        model: Any = None,
+        missing_scorer: str | None = None,
+        fields: typing.Literal["key"] | None = None,
+        limit: int | None = None,
+    ) -> Page[EvalOutput]:
+        """Generated outputs (optionally only those still missing ``missing_scorer``, or ``fields="key"`` for resume keys)."""
         ref = None if model is None else model_ref(model)
-        return self._page(EvalOutput, lambda cursor: self._wire.list_eval_outputs(eval_id, model=ref, missing_scorer=missing_scorer, limit=limit, cursor=cursor))
+        return self._page(
+            EvalOutput,
+            lambda cursor: self._wire.list_eval_outputs(eval_id, model=ref, missing_scorer=missing_scorer, fields=fields, limit=limit, cursor=cursor),
+        )
 
     def results(self, eval_id: str, *, model: Any = None, limit: int | None = None) -> Page[EvalResult]:
         """Per-task, per-model results."""
