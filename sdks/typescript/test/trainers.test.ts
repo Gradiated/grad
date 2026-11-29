@@ -415,3 +415,102 @@ describe("Trainer", () => {
     expect(trainer.status).toBe("closed");
   });
 });
+
+describe("Trainer phase 2", () => {
+  const b64 = (dtype: "int32" | "float32", values: number[]) => (dtype === "int32" ? int32Tensor(values) : float32Tensor(values));
+
+  /** A snapshot (seq 1) and its sample lane on the fake trainer: samples finish when ops/wait sees them. */
+  const lane = (server: FakeServer, fake: FakeTrainer) => {
+    const samples: Array<{ id: string; body: Record<string, unknown>; status: string }> = [];
+    const waits: string[][] = [];
+    server.on("POST", `${T}/snapshot`, (call) => {
+      const seq = (JSON.parse(call.body ?? "{}") as { seq: number }).seq;
+      fake.nextSeq = seq + 1;
+      const op = { id: `op_${String(seq).padStart(24, "0")}`, trainer_id: fx.trainer.id, seq, type: "snapshot", status: "done", result: { type: "snapshot", snapshot: { seq, step: 2 } }, result_url: null, error: null };
+      return json(op, 202);
+    });
+    server.on("POST", `${T}/snapshots/1/sample`, (call) => {
+      const body = JSON.parse(call.body ?? "{}") as Record<string, unknown>;
+      const kept = samples.find((s) => s.body.request_key === body.request_key);
+      const op = kept ?? { id: `op_lane${samples.length}`, body, status: "queued" };
+      if (!kept) samples.push(op);
+      return json({ id: op.id, trainer_id: fx.trainer.id, seq: null, lane: "sample", snapshot_seq: 1, request_key: body.request_key, type: "sample", status: "queued", result_url: null, error: null }, kept ? 200 : 202);
+    });
+    server.on("POST", `${T}/ops/wait`, (call) => {
+      const ids = (JSON.parse(call.body ?? "{}") as { ids: string[] }).ids;
+      waits.push(ids);
+      const done = samples.filter((s) => ids.includes(s.id)).map((s) => {
+        const message = { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "calc", arguments: "{}" } }] };
+        return {
+          id: s.id, trainer_id: fx.trainer.id, seq: null, lane: "sample", snapshot_seq: 1, type: "sample", status: "done", result_url: null, error: null,
+          result: { type: "sample", results: [{ prompt_tokens: b64("int32", [5, 6]), reset: true, samples: [{ tokens: b64("int32", [7]), logprobs: b64("float32", [-0.5]), text: "", finish_reason: "stop", message, parsed: true }] }] },
+        };
+      });
+      return json({ data: done });
+    });
+    server.on("DELETE", `${T}/snapshots/1`, () => json({ trainer_id: fx.trainer.id, seq: 1, step: 2, status: "released", created_at: "t", last_sample_at: null, released_at: "t" }));
+    server.on("GET", `${T}/snapshots`, () => json({ data: [{ trainer_id: fx.trainer.id, seq: 1, step: 2, status: "live", created_at: "t", last_sample_at: null, released_at: null }] }));
+    return { samples, waits };
+  };
+
+  it("sends the RL losses, datum fields and temperature", async () => {
+    const { server, grad } = setup();
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const d = { tokens: [5, 6, 7], weights: [0, 1, 1], samplingLogprobs: [0, -0.5, -0.25], advantages: [0, 1, 1] };
+    const futures = [
+      trainer.forwardBackward([d], losses.ppo({ clipLow: 0.2, clipHigh: 0.28 })),
+      trainer.forwardBackward([d], losses.importanceSampling({ scale: 0.5 }), { temperature: 0.7 }),
+      trainer.forward([d], { weights: "snapshot:3", temperature: 0.7 }),
+      trainer.forwardBackward([d]),
+    ];
+    await Promise.all(futures);
+    const bodies = server.calls.filter((c) => c.method === "POST" && /\/(forward|forward_backward)$/.test(c.url.pathname)).map((c) => JSON.parse(c.body ?? "{}") as Record<string, unknown>);
+    expect(bodies[0]).toMatchObject({ loss: { type: "ppo", clip_low: 0.2, clip_high: 0.28 }, temperature: 1 });
+    expect((bodies[0]?.data as Record<string, unknown>[])[0]).toEqual({ tokens: int32Tensor([5, 6, 7]), weights: float32Tensor([0, 1, 1]), sampling_logprobs: float32Tensor([0, -0.5, -0.25]), advantages: float32Tensor([0, 1, 1]) });
+    expect(bodies[1]).toMatchObject({ loss: { type: "importance_sampling", scale: 0.5 }, temperature: 0.7 });
+    expect(bodies[2]).toMatchObject({ weights: "snapshot:3", temperature: 0.7 });
+    expect(bodies[3]).not.toHaveProperty("temperature");
+    await expect(trainer.forwardBackward([d], { kind: "linear", clipLow: 0.1 } as never)).rejects.toThrow(/clipLow and clipHigh are ppo's/);
+  });
+
+  it("snapshot samples go to the sample lane and resolve through ops/wait", async () => {
+    const { server, fake, grad } = setup();
+    const { samples, waits } = lane(server, fake);
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const snap = trainer.snapshot();
+    expect(snap.seq).toBeUndefined();
+    const first = snap.sample([{ messages: [{ role: "user", content: "q" }] }], { maxTokens: 4, requestKey: "k1", deadlineS: 60 });
+    const second = snap.sample([{ continue: { tokens: [5, 6, 7], messages: [{ role: "user", content: "q" }, { role: "assistant", content: "" }, { role: "tool", content: "4", toolCallId: "c1" }] } }], { maxTokens: 4, temperature: 0.7 });
+    const [a, b] = await Promise.all([first, second]);
+    expect(await snap.ready()).toBe(1);
+    expect(snap.seq).toBe(1);
+    expect(await snap.step()).toBe(2);
+    expect(a.results[0]?.promptTokens).toEqual(new Int32Array([5, 6]));
+    expect(a.results[0]?.reset).toBe(true);
+    expect(a.results[0]?.samples[0]).toMatchObject({ finishReason: "stop", parsed: true, message: { toolCalls: [{ function: { name: "calc" } }] } });
+    expect(b.results[0]?.samples[0]?.logprobs).toEqual(new Float32Array([-0.5]));
+    expect(samples[0]?.body).toEqual({ prompts: [{ messages: [{ role: "user", content: "q" }] }], num_samples: 1, max_tokens: 4, temperature: 1, top_p: 1, request_key: "k1", deadline_s: 60 });
+    const cont = (samples[1]?.body.prompts as { continue: Record<string, unknown> }[])[0]?.continue;
+    expect(cont?.tokens).toEqual(int32Tensor([5, 6, 7]));
+    expect((cont?.messages as Record<string, unknown>[])[2]).toEqual({ role: "tool", content: "4", tool_call_id: "c1" });
+    expect(samples[1]?.body.deadline_s).toBe(900);
+    expect(String(samples[1]?.body.request_key)).toMatch(/^[0-9a-f]{32}$/);
+    expect(waits.length).toBeGreaterThan(0);
+    expect(waits.flat().every((id) => id.startsWith("op_lane"))).toBe(true);
+    expect((await trainer.snapshots())[0]?.status).toBe("live");
+    expect((await snap.release())?.status).toBe("released");
+    expect(await snap.release()).toBeUndefined();
+    await expect(snap.sample([[1]], { maxTokens: 1 })).rejects.toThrow(/released/);
+    expect(server.callsTo("DELETE", `${T}/snapshots/1`).length).toBe(1);
+  });
+
+  it("a refused snapshot fails its samples and release is a no-op", async () => {
+    const { server, grad } = setup();
+    server.on("POST", `${T}/snapshot`, () => problem(409, "too_many_snapshots", "full"));
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const snap = trainer.snapshot();
+    await expect(snap.ready()).rejects.toBeInstanceOf(ConflictError);
+    await expect(snap.sample([[1]], { maxTokens: 1 })).rejects.toBeInstanceOf(ConflictError);
+    expect(await snap.release()).toBeUndefined();
+  });
+});

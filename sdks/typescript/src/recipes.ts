@@ -46,6 +46,10 @@ export const losses = {
   crossEntropy: (options: { reduction?: "per_example" | "per_token"; scale?: number } = {}) => ({ kind: "cross_entropy" as const, ...options }),
   /** A trainer loss: `scale * sum(coefficients * logprob)` over token datums' `coefficients` (scale 1 by default). */
   linear: (options: { scale?: number } = {}) => ({ kind: "linear" as const, ...options }),
+  /** A trainer RL loss: `scale * sum(w * -ratio * advantage)`, `ratio = exp(logprob - samplingLogprob)`; reads `weights`, `samplingLogprobs`, `advantages`. */
+  importanceSampling: (options: { scale?: number } = {}) => ({ kind: "importance_sampling" as const, ...options }),
+  /** A trainer RL loss: PPO's clipped surrogate (clips 0.2 / 0.2 by default) over the same datum fields as `importanceSampling`. */
+  ppo: (options: { clipLow?: number; clipHigh?: number; scale?: number } = {}) => ({ kind: "ppo" as const, ...options }),
   dpo: (options: { beta?: number } = {}) => ({ kind: "dpo" as const, ...options }),
   infoNCE: (options: { temp?: number } = {}) => ({ kind: "infonce" as const, ...options }),
   topKKLDistill: (options: { topK?: number } = {}): LossSpec => ({ kind: "top_k_kl_distill", ...options }),

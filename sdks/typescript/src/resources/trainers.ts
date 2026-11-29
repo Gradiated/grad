@@ -5,6 +5,8 @@ import type {
   ForwardResult as ForwardResultData,
   OptimStepResult,
   SaveStateResult,
+  SampledAssistantMessage,
+  Snapshot as SnapshotData,
   Tensor,
   Trainer as TrainerData,
   TrainerLoss,
@@ -87,11 +89,17 @@ const floats = (t: Tensor): Float32Array => decodeTensor(t) as Float32Array;
 
 // ---------------------------------------------------------------- data
 
-/** Token ids, and per-token `weights` (cross_entropy) or `coefficients` (linear); index 0 of both must be 0. */
+/**
+ * Token ids and per-token arrays: `weights` (cross_entropy; the RL losses' mask), `coefficients`
+ * (linear), and for the RL losses `samplingLogprobs` (each token's log-prob when it was sampled)
+ * and `advantages`. Index 0 of every array must be 0.
+ */
 export interface TokenDatum {
   tokens: TokenArray;
   weights?: FloatArray | undefined;
   coefficients?: FloatArray | undefined;
+  samplingLogprobs?: FloatArray | undefined;
+  advantages?: FloatArray | undefined;
 }
 
 /** A chat, rendered on the worker with the base's pinned chat template. */
@@ -104,8 +112,24 @@ export interface MessagesDatum {
 
 export type DatumInput = TokenDatum | MessagesDatum;
 
-/** A prompt to sample from: token ids, `{ tokens }` or a chat. */
-export type PromptInput = TokenArray | { tokens: TokenArray } | Omit<MessagesDatum, "trainOn">;
+/**
+ * The next turn of a multi-turn rollout: the trajectory's tokens so far (ending with the last
+ * sampled turn), the whole conversation ending with the environment's new `tool` or `user`
+ * messages. The result's `promptTokens` are `tokens` plus the rendered new turns (or a fresh
+ * render with `reset`), so sampled tokens are never re-tokenized.
+ */
+export interface ContinuePrompt {
+  continue: {
+    tokens: TokenArray;
+    messages: readonly ChatMessage[];
+    tools?: readonly Record<string, unknown>[] | undefined;
+    thinking?: "auto" | "on" | "off" | undefined;
+    preserveThinking?: boolean | undefined;
+  };
+}
+
+/** A prompt to sample from: token ids, `{ tokens }`, a chat or a `{ continue }`. */
+export type PromptInput = TokenArray | { tokens: TokenArray } | Omit<MessagesDatum, "trainOn"> | ContinuePrompt;
 
 export const Datum = {
   /**
@@ -145,6 +169,8 @@ const encodeDatum = (d: DatumInput, i: number) => {
     tokens: int32Tensor(d.tokens, `data[${i}].tokens`),
     ...(d.weights !== undefined ? { weights: float32Tensor(d.weights, `data[${i}].weights`) } : {}),
     ...(d.coefficients !== undefined ? { coefficients: float32Tensor(d.coefficients, `data[${i}].coefficients`) } : {}),
+    ...(d.samplingLogprobs !== undefined ? { samplingLogprobs: float32Tensor(d.samplingLogprobs, `data[${i}].samplingLogprobs`) } : {}),
+    ...(d.advantages !== undefined ? { advantages: float32Tensor(d.advantages, `data[${i}].advantages`) } : {}),
   };
 };
 
@@ -156,23 +182,43 @@ const encodeData = (data: readonly DatumInput[]) => {
 const encodePrompt = (p: PromptInput, i: number) => {
   if (Array.isArray(p) || ArrayBuffer.isView(p)) return { tokens: int32Tensor(p as TokenArray, `prompts[${i}]`) };
   if (typeof p !== "object" || p === null) throw new GradUsageError(`prompts[${i}] is ${String(p)}: a prompt is token ids, { tokens } or { messages }.`, "invalid_datum");
-  const prompt = p as { tokens: TokenArray } | Omit<MessagesDatum, "trainOn">;
+  const prompt = p as { tokens: TokenArray } | Omit<MessagesDatum, "trainOn"> | ContinuePrompt;
+  if ("continue" in prompt) {
+    const { tokens, ...rest } = prompt.continue;
+    const turns = encodeMessages(rest, ["messages", "tools", "thinking", "preserveThinking"]);
+    return { continue: { tokens: int32Tensor(tokens, `prompts[${i}].continue.tokens`), ...turns } };
+  }
   if ("tokens" in prompt) return { tokens: int32Tensor(prompt.tokens, `prompts[${i}].tokens`) };
   return encodeMessages(prompt, ["messages", "tools", "thinking"]);
 };
 
 // ---------------------------------------------------------------- losses and optimizer
 
-export type LossInput = ReturnType<typeof losses.crossEntropy> | ReturnType<typeof losses.linear> | TrainerLoss;
+export type LossInput =
+  | ReturnType<typeof losses.crossEntropy>
+  | ReturnType<typeof losses.linear>
+  | ReturnType<typeof losses.importanceSampling>
+  | ReturnType<typeof losses.ppo>
+  | TrainerLoss;
+
+const RL_LOSSES = new Set(["importance_sampling", "ppo"]);
 
 const toLoss = (loss: LossInput): TrainerLoss => {
   if ("type" in loss) return loss;
-  const { kind, ...rest } = loss as { kind: string; scale?: number; reduction?: string };
+  const { kind, scale, clipLow, clipHigh, ...rest } = loss as { kind: string; scale?: number; clipLow?: number; clipHigh?: number; reduction?: string };
   if (rest.reduction !== undefined) {
     throw new GradUsageError("A trainer loss takes `scale`, not `reduction` (a recipe option): pass scale = 1 / the batch's weight sum to average.", "invalid_loss");
   }
-  if (kind !== "cross_entropy" && kind !== "linear") throw new GradUsageError(`A trainer's loss is losses.crossEntropy() or losses.linear(), not ${kind}.`, "invalid_loss");
-  return { type: kind, ...(rest.scale !== undefined ? { scale: rest.scale } : {}) };
+  if (!["cross_entropy", "linear", ...RL_LOSSES].includes(kind)) {
+    throw new GradUsageError(`A trainer's loss is losses.crossEntropy(), linear(), importanceSampling() or ppo(), not ${kind}.`, "invalid_loss");
+  }
+  if (kind !== "ppo" && (clipLow !== undefined || clipHigh !== undefined)) throw new GradUsageError(`clipLow and clipHigh are ppo's, not ${kind}'s.`, "invalid_loss");
+  return {
+    type: kind,
+    ...(scale !== undefined ? { scale } : {}),
+    ...(clipLow !== undefined ? { clipLow } : {}),
+    ...(clipHigh !== undefined ? { clipHigh } : {}),
+  } as TrainerLoss;
 };
 
 export type AdamWInput = ReturnType<typeof optim.adamW>;
@@ -188,14 +234,18 @@ const toOptimStep = (adam: AdamWInput) => {
 export type ForwardBackwardOutput = Omit<ForwardBackwardResult, "type">;
 export type ForwardOutput = Omit<ForwardResultData, "type" | "logprobs"> & { logprobs: Float32Array[] };
 export type OptimStepOutput = Omit<OptimStepResult, "type">;
+/** One sample: its tokens and log-probs, `text`, the parsed assistant `message` (`parsed` false: a malformed tool call, raw text in `content`). */
 export interface Sample {
   tokens: Int32Array;
   logprobs: Float32Array;
   text: string;
-  finishReason: "stop" | "length";
+  finishReason: "stop" | "length" | "context_full";
+  message: SampledAssistantMessage;
+  parsed: boolean;
 }
+/** Per prompt: `promptTokens` (what to train on), `reset` (a continue's template rewrote history: a fresh render) and the samples. */
 export interface SampleOutput {
-  results: { promptTokens: Int32Array; samples: Sample[] }[];
+  results: { promptTokens: Int32Array; reset: boolean; samples: Sample[] }[];
 }
 export type SaveStateOutput = Omit<SaveStateResult, "type">;
 export interface ExportOutput {
@@ -286,6 +336,11 @@ interface Entry {
 
 const FINISHED = new Set(["done", "failed"]);
 const LONG_POLL_S = 30;
+/** The ops/wait long-poll while snapshot samples are outstanding, and the ids it takes at most. */
+const LANE_POLL_S = 2;
+const WAIT_IDS_MAX = 1024;
+/** A snapshot sample's server deadline: queued longer, it fails deadline_exceeded unrun and unbilled. */
+const SAMPLE_DEADLINE_S = 900;
 /** How often close() re-reads the trainer while the server finishes its ops and saves the state. */
 const CLOSE_POLL_MS = 1_000;
 /** Consecutive failed long-polls (each already retried by the transport) before the futures fail: about 3 minutes. */
@@ -309,6 +364,8 @@ export class Trainer {
   #resync = false;
   #tail: Promise<void> = Promise.resolve();
   readonly #outstanding = new Map<number, Entry>();
+  /** Snapshot samples by op id: they have no seq. */
+  readonly #lane = new Map<string, Entry>();
   #polling = false;
 
   constructor(core: Core, data: TrainerData) {
@@ -323,14 +380,32 @@ export class Trainer {
     return this;
   }
 
-  /** Gradients of `loss` over `data`, added to the pending gradients (default loss: cross-entropy, mean over trained tokens). */
-  forwardBackward(data: readonly DatumInput[], loss: LossInput = { type: "cross_entropy" }): OpFuture<ForwardBackwardOutput> {
-    return this.#submit("forward_backward", () => ({ data: encodeData(data), loss: toLoss(loss) }), (r) => strip(r as ForwardBackwardResult));
+  /**
+   * Gradients of `loss` over `data`, added to the pending gradients (default loss: cross-entropy,
+   * mean over trained tokens). `temperature` divides the logits first: the RL losses need the
+   * sampling temperature (1 when not given).
+   */
+  forwardBackward(data: readonly DatumInput[], loss: LossInput = { type: "cross_entropy" }, options: { temperature?: number } = {}): OpFuture<ForwardBackwardOutput> {
+    return this.#submit(
+      "forward_backward",
+      () => {
+        const wire = toLoss(loss);
+        const temperature = options.temperature ?? (RL_LOSSES.has(wire.type) ? 1 : undefined);
+        return { data: encodeData(data), loss: wire, ...(temperature !== undefined ? { temperature } : {}) };
+      },
+      (r) => strip(r as ForwardBackwardResult),
+    );
   }
 
-  /** Per-token log-probs (`logprobs[i]` predicts `tokens[i]`) under the current, base or initial weights; nothing is trained. */
-  forward(data: readonly DatumInput[], options: { weights?: "current" | "base" | "initial" } = {}): OpFuture<ForwardOutput> {
-    return this.#submit("forward", () => ({ data: encodeData(data), weights: options.weights ?? "current" }), (r) => {
+  /** Per-token log-probs (`logprobs[i]` predicts `tokens[i]`) under the current, base or initial weights or a live snapshot; nothing is trained. */
+  forward(data: readonly DatumInput[], options: { weights?: "current" | "base" | "initial" | `snapshot:${number}` | Snapshot; temperature?: number } = {}): OpFuture<ForwardOutput> {
+    const weights = options.weights instanceof Snapshot ? undefined : (options.weights ?? "current");
+    const snapshot = options.weights instanceof Snapshot ? options.weights : undefined;
+    return this.#submit("forward", () => {
+      const w = snapshot ? `snapshot:${snapshot.seq ?? 0}` : weights;
+      if (snapshot && snapshot.seq === undefined) throw new GradUsageError("This snapshot's POST has not been answered yet: await snapshot.ready() first.", "snapshot_not_found");
+      return { data: encodeData(data), weights: w, ...(options.temperature !== undefined ? { temperature: options.temperature } : {}) };
+    }, (r) => {
       const { logprobs, ...rest } = strip(r as ForwardResultData);
       return { ...rest, logprobs: logprobs.map(floats) };
     });
@@ -346,24 +421,64 @@ export class Trainer {
     prompts: readonly PromptInput[] | TokenArray,
     options: { maxTokens: number; numSamples?: number; temperature?: number; topP?: number; stop?: (string | number)[]; seed?: number },
   ): OpFuture<SampleOutput> {
-    return this.#submit(
-      "sample",
-      () => ({
-        prompts: onePrompt(prompts) ? [encodePrompt(prompts, 0)] : (prompts as readonly PromptInput[]).map(encodePrompt),
-        numSamples: options.numSamples ?? 1,
-        maxTokens: options.maxTokens,
-        temperature: options.temperature ?? 1,
-        topP: options.topP ?? 1,
-        ...(options.stop !== undefined ? { stop: options.stop } : {}),
-        ...(options.seed !== undefined ? { seed: options.seed } : {}),
-      }),
-      (r) => ({
-        results: (r as SampleOutputWire).results.map((res) => ({
-          promptTokens: ints(res.promptTokens),
-          samples: res.samples.map((s) => ({ tokens: ints(s.tokens), logprobs: floats(s.logprobs), text: s.text, finishReason: s.finishReason })),
-        })),
-      }),
-    );
+    return this.#submit("sample", () => sampleBody(prompts, options), decodeSample);
+  }
+
+  /**
+   * Freezes the adapter as it is after the ops sent so far: a `Snapshot` to sample from while
+   * training goes on (its samples queue until it is applied). Release it when done; a trainer
+   * holds `maxSnapshots` (4) at most, and the server releases one unused for `snapshotTtlS`.
+   */
+  snapshot(): Snapshot {
+    const future = this.#submit("snapshot", () => ({}), (r) => (r as { snapshot: { seq: number; step: number } }).snapshot);
+    const posted = this.#tail.then(async () => {
+      const seq = future.op?.seq;
+      if (seq !== undefined && seq !== null) return seq;
+      await future.result(); // the POST was refused: its error
+      throw new GradError("The snapshot op has no seq; this is a server bug.", { code: "missing_seq" });
+    });
+    posted.catch(() => {});
+    return new Snapshot(this, future, posted);
+  }
+
+  /** The trainer's pending and live snapshots. */
+  async snapshots(options?: RequestOptions): Promise<SnapshotData[]> {
+    return (await this.#core.api.listTrainerSnapshots(this.id, options)).data;
+  }
+
+  /** @internal A snapshot sample: no seq, its requestKey makes a resend return the same op. Resolved through ops/wait. */
+  _submitLane(snapshotSeq: Promise<number>, body: Record<string, unknown>): OpFuture<SampleOutput> {
+    const future = new OpFuture<SampleOutput>("sample");
+    const entry: Entry = { future: future as OpFuture<unknown>, decode: decodeSample };
+    void (async () => {
+      try {
+        const seq = await snapshotSeq;
+        const api = this.#core.api;
+        const send = () => api.sampleTrainerSnapshot(this.id, seq, body as unknown as Parameters<typeof api.sampleTrainerSnapshot>[2]);
+        let op: TrainerOp;
+        try {
+          op = await send();
+        } catch (error) {
+          if (isDefinite(error)) throw error;
+          op = await send(); // the same requestKey: the op it created, if it did
+        }
+        entry.future._track(op);
+        if (FINISHED.has(op.status)) {
+          await this.#settle(entry, op);
+          return;
+        }
+        this.#lane.set(op.id, entry);
+        void this.#poll();
+      } catch (error) {
+        entry.future._settle({ error });
+      }
+    })();
+    return future;
+  }
+
+  /** @internal */
+  get _core(): Core {
+    return this.#core;
   }
 
   /** Saves the full state (weights, AdamW state, pending gradients, step) as a checkpoint to resume from. */
@@ -524,9 +639,15 @@ export class Trainer {
     let backoff = 500;
     let failures = 0;
     try {
-      while (this.#outstanding.size > 0) {
-        const lowest = Math.min(...this.#outstanding.keys());
+      while (this.#outstanding.size > 0 || this.#lane.size > 0) {
         try {
+          if (this.#lane.size > 0) {
+            await this.#waitOps();
+            backoff = 500;
+            failures = 0;
+            continue;
+          }
+          const lowest = Math.min(...this.#outstanding.keys());
           if (await this.#pollAwaited(lowest)) {
             backoff = 500;
             failures = 0;
@@ -556,8 +677,9 @@ export class Trainer {
           failures = 0;
         } catch (error) {
           if (!isTransient(error) || ++failures >= MAX_POLL_FAILURES) {
-            for (const entry of this.#outstanding.values()) entry.future._settle({ error });
+            for (const entry of [...this.#outstanding.values(), ...this.#lane.values()]) entry.future._settle({ error });
             this.#outstanding.clear();
+            this.#lane.clear();
             return;
           }
           await this.#core.poll.sleep(backoff);
@@ -566,6 +688,26 @@ export class Trainer {
       }
     } finally {
       this.#polling = false;
+    }
+  }
+
+  /**
+   * While snapshot samples are outstanding: one ops/wait over every outstanding op of both lanes,
+   * which answers as soon as one finished. Short (2 s), because it covers only the ops known when
+   * it starts and rollouts keep sending new samples.
+   */
+  async #waitOps(): Promise<void> {
+    const ids = [...this.#lane.keys()];
+    for (const entry of this.#outstanding.values()) if (entry.future.op?.id) ids.push(entry.future.op.id);
+    const page = await this.#core.api.waitTrainerOps(this.id, { ids: ids.slice(0, WAIT_IDS_MAX), waitS: LANE_POLL_S });
+    for (const op of page.data) {
+      if (!FINISHED.has(op.status)) continue;
+      const seq = op.seq;
+      const entry = seq === null || seq === undefined ? this.#lane.get(op.id) : this.#outstanding.get(seq);
+      if (!entry) continue;
+      if (seq === null || seq === undefined) this.#lane.delete(op.id);
+      else this.#outstanding.delete(seq);
+      await this.#settle(entry, op);
     }
   }
 
@@ -597,7 +739,118 @@ export class Trainer {
   }
 }
 
-type SampleOutputWire = { results: { promptTokens: Tensor; samples: { tokens: Tensor; logprobs: Tensor; text: string; finishReason: "stop" | "length" }[] }[] };
+type SampleOutputWire = {
+  results: { promptTokens: Tensor; reset?: boolean; samples: { tokens: Tensor; logprobs: Tensor; text: string; finishReason: Sample["finishReason"]; message?: SampledAssistantMessage; parsed?: boolean }[] }[];
+};
+
+interface SampleOptions {
+  maxTokens: number;
+  numSamples?: number;
+  temperature?: number;
+  topP?: number;
+  stop?: (string | number)[];
+  seed?: number;
+}
+
+const sampleBody = (prompts: readonly PromptInput[] | TokenArray, options: SampleOptions): Record<string, unknown> => ({
+  prompts: onePrompt(prompts) ? [encodePrompt(prompts, 0)] : (prompts as readonly PromptInput[]).map(encodePrompt),
+  numSamples: options.numSamples ?? 1,
+  maxTokens: options.maxTokens,
+  temperature: options.temperature ?? 1,
+  topP: options.topP ?? 1,
+  ...(options.stop !== undefined ? { stop: options.stop } : {}),
+  ...(options.seed !== undefined ? { seed: options.seed } : {}),
+});
+
+const decodeSample = (r: unknown): SampleOutput => ({
+  results: (r as SampleOutputWire).results.map((res) => ({
+    promptTokens: ints(res.promptTokens),
+    reset: res.reset ?? false,
+    samples: res.samples.map((s) => ({
+      tokens: ints(s.tokens),
+      logprobs: floats(s.logprobs),
+      text: s.text,
+      finishReason: s.finishReason,
+      message: s.message ?? { role: "assistant", content: s.text },
+      parsed: s.parsed ?? true,
+    })),
+  })),
+});
+
+const randomKey = (): string => {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+};
+
+/**
+ * Frozen weights of a trainer (`trainer.snapshot()`): an exact copy of the adapter after the ops
+ * before it, to sample from while training goes on. `sample()` runs on the trainer's sample lane
+ * (no seq; batched with other rollouts' turns, between training ops). Multi-turn rollouts send
+ * `{ continue: { tokens, messages } }` prompts. Release it when done.
+ */
+export class Snapshot {
+  /** The snapshot op's seq (its id in the trainer), once its POST is answered. */
+  seq: number | undefined;
+  #released = false;
+
+  /** @internal */
+  constructor(
+    readonly trainer: Trainer,
+    readonly op: OpFuture<{ seq: number; step: number }>,
+    readonly posted: Promise<number>,
+  ) {
+    void posted.then((seq) => {
+      this.seq = seq;
+    }, () => {});
+  }
+
+  /** The seq, once the snapshot op is accepted (throws the POST's error if it was refused). */
+  ready(): Promise<number> {
+    return this.posted;
+  }
+
+  /** The optimizer step it froze (waits until the snapshot is applied). */
+  async step(): Promise<number> {
+    return (await this.op.result()).step;
+  }
+
+  /**
+   * Samples from the snapshot. `requestKey` (default: random) makes a resend return the same op;
+   * a sample still queued `deadlineS` (900) after it was sent fails `deadline_exceeded`, unrun and unbilled.
+   */
+  sample(prompts: readonly PromptInput[] | TokenArray, options: SampleOptions & { requestKey?: string; deadlineS?: number }): OpFuture<SampleOutput> {
+    if (this.#released) {
+      const refused = new OpFuture<SampleOutput>("sample");
+      refused._settle({ error: new GradUsageError("This snapshot was released.", "snapshot_released") });
+      return refused;
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = { ...sampleBody(prompts, options), requestKey: options.requestKey ?? randomKey(), deadlineS: options.deadlineS ?? SAMPLE_DEADLINE_S };
+    } catch (error) {
+      const refused = new OpFuture<SampleOutput>("sample");
+      refused._settle({ error });
+      return refused;
+    }
+    return this.trainer._submitLane(this.posted, body);
+  }
+
+  /** Releases it (idempotent): its queued samples fail `snapshot_released`. */
+  async release(options?: RequestOptions): Promise<SnapshotData | undefined> {
+    if (this.#released) return undefined;
+    let seq: number;
+    try {
+      seq = await this.posted;
+    } catch {
+      this.#released = true; // never created
+      return undefined;
+    }
+    const out = await this.trainer._core.api.releaseTrainerSnapshot(this.trainer.id, seq, options);
+    this.#released = true;
+    return out;
+  }
+}
 type RenderOutputWire = { data: { tokens: Tensor; weights: Tensor; truncated: boolean }[] };
 
 const strip = <R extends { type: string }>(result: R): Omit<R, "type"> => {
