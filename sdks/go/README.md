@@ -68,7 +68,8 @@ compiles every Go snippet of the public docs.
 
 - Services: `client.Datasets`, `Imports`, `Runs`, `Checkpoints`, `Artifacts`
   (`Get`, `List`, `Download`, `Delete`, `Upload`, `FromHF`, `WaitImport`),
-  `Evals`, `Keys`, `Models`. `client.API` is the generated client (one method
+  `Evals`, `Keys`, `Models`, `Trainers` (`Create`, `Resume`, `Get`, `List`,
+  `Close`; see below). `client.API` is the generated client (one method
   per operation).
 - `c.Artifacts.Upload(ctx, "./my-lora", grad.UploadParams{Base: "qwen/qwen3-8b"})`
   and `c.Artifacts.FromHF(ctx, "hf://owner/name@rev", grad.FromHFParams{...})`
@@ -99,6 +100,45 @@ compiles every Go snippet of the public docs.
 - `run.Metrics(ctx, true)` streams Server-Sent Events and reconnects with
   `Last-Event-ID`; `Artifacts.Download` streams to disk and verifies SHA-256
   (`grad.ErrChecksumMismatch`).
+
+## Custom training loops (Trainer)
+
+A trainer is a LoRA on one GPU worker that you drive op by op
+([docs/TRAINER_API.md](../../docs/TRAINER_API.md)). Each op method returns an
+`*OpFuture[T]` at once (`Result(ctx)`, `Done()`); the SDK sends the ops one at a
+time in `seq` order from a goroutine (retries reuse the seq, so an op never runs
+twice) and resolves every outstanding future with one long-poll, so queue the next
+op before reading a result:
+
+```go
+tr, err := c.Trainers.Create(ctx, grad.TrainerParams{Model: "qwen/qwen3-8b", MaxCostUSD: 20})
+if err != nil {
+	return err
+}
+defer tr.Close(context.Background(), false) // runs the ops already sent, saves the state, frees the GPU
+
+chat := grad.Datum{Messages: []grad.Message{{Role: "user", Content: "Hi"}, {Role: "assistant", Content: "Hello!"}}}
+fb := tr.ForwardBackward(ctx, []grad.Datum{chat}, nil) // nil: grad.CrossEntropy{}
+tr.OptimStep(ctx, grad.AdamW{LR: 5e-4})                 // queued right behind it
+loss, err := fb.Result(ctx)
+
+out, err := tr.Sample(ctx, []grad.Prompt{{Messages: chat.Messages[:1]}}, grad.SampleOptions{MaxTokens: 64}).Result(ctx)
+g := out.Results[0] // PromptTokens []int32; Samples[i].Tokens []int32, .Logprobs []float32
+tr.ForwardBackward(ctx, []grad.Datum{grad.DatumFromSample(g.PromptTokens, g.Samples[0])}, nil)
+
+saved, err := tr.SaveState(ctx, "").Result(ctx) // c.Trainers.Resume(ctx, saved.Checkpoint.ID, grad.TrainerParams{MaxCostUSD: 20})
+exported, err := tr.Export(ctx, "my-lora").Result(ctx)
+```
+
+Token datums are `grad.Datum{Tokens: []int32, Weights: []float32}` for
+`grad.CrossEntropy{Scale}` or `{Tokens, Coefficients}` for `grad.Linear{Scale}`.
+`ctx` on an op method bounds waiting for its turn to be sent; once sent, its POST
+finishes. A failed op's `Result` returns a `*grad.TrainerOpError` (`Code`
+`trainer_lost`, `invalid_datum`, ..., `Details`), and a refused POST
+(`budget_exceeded`, `datum_too_long`) its `*grad.APIError` without using up the seq.
+`CustomLoss` (a loss written in PyTorch) is Python only: it needs torch on the
+client. In Go, compute the gradient yourself and send it as `Coefficients` with
+`grad.Linear{}`.
 
 ## Errors
 

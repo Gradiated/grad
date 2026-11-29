@@ -122,6 +122,8 @@ type AdamW struct {
 	Betas       [2]float64
 	WeightDecay float64
 	GradClip    float64
+	// Eps is a trainer setting (0: 1e-8); recipes train with 1e-8.
+	Eps float64
 }
 
 // Common holds the settings every recipe accepts. Zero values are left unset,
@@ -219,6 +221,9 @@ func (c Common) spec(kind generated.RecipeKind) (RecipeSpec, error) {
 		s.Adapter = &a
 	}
 	if o := c.Optimizer; o != nil {
+		if o.Eps != 0 && o.Eps != 1e-8 {
+			return s, newError("unsupported_recipe_option", "AdamW.Eps is a trainer setting; recipes train with eps 1e-8")
+		}
 		if o.LR != 0 {
 			if c.LR != nil && c.LR != o.LR {
 				return s, fmt.Errorf("grad: LR %v conflicts with AdamW.LR %v", c.LR, o.LR)

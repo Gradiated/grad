@@ -3,12 +3,18 @@ package grad_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"iter"
+	"net/http"
 	"net/url"
 	"reflect"
 	"regexp"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	grad "github.com/Gradiated/grad/sdks/go"
 	"github.com/Gradiated/grad/sdks/go/generated"
@@ -438,4 +444,259 @@ func optional[T ~string](p *T) any {
 		return nil
 	}
 	return string(*p)
+}
+
+// TestTrainerParity replays tests/fixtures/wire/trainer-parity.json: the same trainer calls send
+// the same requests and decode the same results in every SDK.
+func TestTrainerParity(t *testing.T) {
+	ctx := context.Background()
+	fx := loadTrainerFixture(t)
+	base := "/v1/trainers/" + fx.Trainer["id"].(string)
+	// Session ops answer done at once (nothing to poll); in decode mode each op type answers
+	// with the fixture's op of that type, and in fail mode with the failed op.
+	var modeMu sync.Mutex
+	mode := "session"
+	setMode := func(m string) {
+		modeMu.Lock()
+		mode = m
+		modeMu.Unlock()
+	}
+	ops := func(w http.ResponseWriter, r *http.Request, body []byte) {
+		modeMu.Lock()
+		m := mode
+		modeMu.Unlock()
+		typ := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		switch m {
+		case "decode":
+			jsonValue(202, fx.Ops[typ])(w, r, body)
+		case "fail":
+			jsonValue(202, fx.Ops["failed"])(w, r, body)
+		default:
+			var req struct{ Seq int }
+			_ = json.Unmarshal(body, &req)
+			op := map[string]any{}
+			for k, v := range fx.Ops["forward_backward"] {
+				op[k] = v
+			}
+			op["seq"] = req.Seq
+			jsonValue(202, op)(w, r, body)
+		}
+	}
+	routes := map[string]route{
+		"POST /v1/trainers":       jsonValue(202, fx.Trainer),
+		"GET /v1/trainers":        jsonValue(200, map[string]any{"data": []any{}, "next_cursor": nil}),
+		"POST " + base + "/close": jsonValue(200, fx.Trainer),
+		"GET " + base + "/ops":    jsonValue(200, map[string]any{"data": []any{}, "next_cursor": nil}),
+		"POST " + base + "/*":     ops,
+	}
+	f := newFake(t, routes)
+	c, _ := f.client(grad.WithSleep(func(ctx context.Context, _ time.Duration) error {
+		time.Sleep(time.Millisecond)
+		return ctx.Err()
+	}))
+
+	requests := map[string]func(){
+		"create": func() {
+			_, _ = c.Trainers.Create(ctx, grad.TrainerParams{Model: "test/tiny-qwen3", MaxCostUSD: 5, Adapter: &grad.LoRA{Rank: 8, Alpha: 16},
+				IdleTimeoutS: 120, AutosaveEvery: 10, Name: "parity-trainer", IdempotencyKey: "parity-trainer-key"})
+		},
+		"create_from_artifact": func() {
+			_, _ = c.Trainers.Create(ctx, grad.TrainerParams{Model: "support-sft@2026-11-27-1", MaxCostUSD: 2})
+		},
+		"resume": func() {
+			_, _ = c.Trainers.Resume(ctx, "ckpt_0123456789abcdef01234567", grad.TrainerParams{MaxCostUSD: 3, Name: "resumed"})
+		},
+		"list": func() {
+			for range c.Trainers.List(ctx, grad.TrainerListOptions{Search: "parity", Limit: 10}) {
+				break
+			}
+		},
+		"close_abort": func() { _, _ = c.Trainers.Close(ctx, fx.Trainer["id"].(string), true) },
+	}
+	if len(requests) != len(fx.Requests) {
+		t.Fatalf("%d request cases here, %d in the fixture", len(requests), len(fx.Requests))
+	}
+	for _, rc := range fx.Requests {
+		call, ok := requests[rc.Case]
+		if !ok {
+			t.Fatalf("no call for case %s", rc.Case)
+		}
+		before := len(f.requests())
+		call()
+		var sent *recorded
+		for _, r := range f.requests()[before:] {
+			if r.Method == rc.Method && r.Path == rc.Path {
+				sent = &r
+				break
+			}
+		}
+		if sent == nil {
+			t.Fatalf("%s: no %s %s", rc.Case, rc.Method, rc.Path)
+		}
+		if rc.Method == "GET" {
+			q, _ := url.ParseQuery(sent.Query)
+			got := map[string]string{}
+			for k := range q {
+				got[k] = q.Get(k)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(rc.Query) {
+				t.Errorf("%s: query %v, want %v", rc.Case, got, rc.Query)
+			}
+			continue
+		}
+		assertJSON(t, rc.Case, sent.Body, rc.Body)
+		if rc.IdempotencyKey != nil && sent.Header.Get("Idempotency-Key") != *rc.IdempotencyKey {
+			t.Errorf("%s: Idempotency-Key %q", rc.Case, sent.Header.Get("Idempotency-Key"))
+		}
+	}
+
+	tr, err := c.Trainers.Create(ctx, grad.TrainerParams{Model: "test/tiny-qwen3", MaxCostUSD: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat := []grad.Message{{Role: "user", Content: "What is 2 plus 2?"}, {Role: "assistant", Content: "It is 4."}}
+	session := map[string]func(){
+		"forward_backward_tokens": func() {
+			tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{5, 6, 7}, Weights: []float32{0, 1, 0.5}}}, grad.CrossEntropy{Scale: 0.5})
+		},
+		"forward_backward_linear": func() {
+			tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{5, 6, 7}, Coefficients: []float32{0, -0.5, 2.25}}}, grad.Linear{})
+		},
+		"forward_backward_messages": func() {
+			tr.ForwardBackward(ctx, []grad.Datum{{Messages: chat, TrainOn: "all_assistant", Thinking: "off"}}, nil)
+		},
+		"forward_base": func() { tr.Forward(ctx, []grad.Datum{{Tokens: []int32{5, 6, 7}}}, "base") },
+		"optim_step": func() {
+			tr.OptimStep(ctx, grad.AdamW{LR: 0.0001, Betas: [2]float64{0.9, 0.99}, WeightDecay: 0.01, GradClip: 0.5})
+		},
+		"optim_step_defaults": func() { tr.OptimStep(ctx, grad.AdamW{LR: 0.0005}) },
+		"sample": func() {
+			tr.Sample(ctx, []grad.Prompt{{Tokens: []int32{5, 6}}, {Messages: chat[:1]}},
+				grad.SampleOptions{NumSamples: 2, MaxTokens: 8, Temperature: grad.Float(0.7), TopP: grad.Float(0.9), Stop: []any{"\n", 151645}, Seed: grad.Int(3)})
+		},
+		"sample_defaults": func() { tr.Sample(ctx, []grad.Prompt{{Tokens: []int32{5, 6}}}, grad.SampleOptions{MaxTokens: 4}) },
+		"save_state":      func() { tr.SaveState(ctx, "step-1") },
+		"export":          func() { tr.Export(ctx, "") },
+		"render":          func() { tr.Render(ctx, []grad.Datum{{Messages: chat, TrainOn: "last"}}) },
+		"forward_backward_from_sample": func() {
+			tr.ForwardBackward(ctx, []grad.Datum{grad.DatumFromSample([]int32{5, 6}, grad.Sample{Tokens: []int32{7, 8, 9}})}, nil)
+		},
+		"close": func() {
+			if err := tr.Close(ctx, false); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	before := len(f.requests())
+	for _, sc := range fx.Session {
+		call, ok := session[sc.Case]
+		if !ok {
+			t.Fatalf("no call for session case %s", sc.Case)
+		}
+		call()
+	}
+	var sent []recorded
+	for _, r := range f.requests()[before:] {
+		if r.Method == "POST" && strings.HasPrefix(r.Path, base+"/") {
+			sent = append(sent, r)
+		}
+	}
+	if len(sent) != len(fx.Session) {
+		t.Fatalf("%d session POSTs, want %d", len(sent), len(fx.Session))
+	}
+	for i, sc := range fx.Session {
+		if sent[i].Path != sc.Path {
+			t.Errorf("%s: POST %s, want %s", sc.Case, sent[i].Path, sc.Path)
+		}
+		assertJSON(t, sc.Case, sent[i].Body, sc.Body)
+	}
+
+	// Decoding: every op type's result, and a failed op.
+	setMode("decode")
+	dec, err := c.Trainers.Create(ctx, grad.TrainerParams{Model: "test/tiny-qwen3", MaxCostUSD: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	one := []grad.Datum{{Tokens: []int32{1}}}
+	fb, err1 := dec.ForwardBackward(ctx, one, nil).Result(ctx)
+	fwd, err2 := dec.Forward(ctx, one, "").Result(ctx)
+	step, err3 := dec.OptimStep(ctx, grad.AdamW{LR: 1e-4}).Result(ctx)
+	smp, err4 := dec.Sample(ctx, []grad.Prompt{{Tokens: []int32{1}}}, grad.SampleOptions{MaxTokens: 1}).Result(ctx)
+	save, err5 := dec.SaveState(ctx, "").Result(ctx)
+	exp, err6 := dec.Export(ctx, "").Result(ctx)
+	ren, err7 := dec.Render(ctx, []grad.Datum{{Messages: chat}}).Result(ctx)
+	if err := errors.Join(err1, err2, err3, err4, err5, err6, err7); err != nil {
+		t.Fatal(err)
+	}
+	setMode("fail")
+	_, ferr := dec.ForwardBackward(ctx, one, nil).Result(ctx)
+	var opErr *grad.TrainerOpError
+	if !errors.As(ferr, &opErr) {
+		t.Fatalf("failed op: %v", ferr)
+	}
+	s0 := smp.Results[0].Samples[0]
+	floats := func(xs []float32) []any {
+		out := make([]any, len(xs))
+		for i, x := range xs {
+			out[i] = float64(x)
+		}
+		return out
+	}
+	ints := func(xs []int32) []any {
+		out := make([]any, len(xs))
+		for i, x := range xs {
+			out[i] = float64(x)
+		}
+		return out
+	}
+	got := map[string]any{
+		"forward_backward.loss":                      fb.Loss,
+		"forward_backward.loss_sum":                  fb.LossSum,
+		"forward_backward.weight_sum":                fb.WeightSum,
+		"forward_backward.metrics.trained_tokens":    float64(fb.Metrics.TrainedTokens),
+		"forward_backward.metrics.token_accuracy":    fb.Metrics.TokenAccuracy,
+		"forward.logprobs[0]":                        floats(fwd.Logprobs[0]),
+		"forward.loss":                               nil,
+		"optim_step.step":                            float64(step.Step),
+		"optim_step.grad_norm":                       *step.GradNorm,
+		"optim_step.skipped":                         step.Skipped,
+		"sample.results[0].prompt_tokens":            ints(smp.Results[0].PromptTokens),
+		"sample.results[0].samples[0].tokens":        ints(s0.Tokens),
+		"sample.results[0].samples[0].logprobs":      floats(s0.Logprobs),
+		"sample.results[0].samples[0].text":          s0.Text,
+		"sample.results[0].samples[0].finish_reason": s0.FinishReason,
+		"save_state.checkpoint.id":                   save.Checkpoint.ID,
+		"save_state.checkpoint.step":                 float64(save.Checkpoint.Step),
+		"export.artifact.name":                       exp.Artifact.Name,
+		"export.artifact.version":                    exp.Artifact.Version,
+		"render.data[0].tokens":                      ints(ren.Data[0].Tokens),
+		"render.data[0].weights":                     floats(ren.Data[0].Weights),
+		"render.data[0].truncated":                   ren.Data[0].Truncated,
+		"failed.code":                                opErr.Code,
+		"failed.checkpoint_id":                       opErr.Details["checkpoint_id"],
+	}
+	if fwd.Loss != nil {
+		t.Errorf("forward.loss %v, want nil", *fwd.Loss)
+	}
+	for k, want := range fx.Expect {
+		if fmt.Sprint(got[k]) != fmt.Sprint(want) {
+			t.Errorf("%s = %v, want %v", k, got[k], want)
+		}
+	}
+	if len(got) != len(fx.Expect) {
+		t.Errorf("%d decoded values, the fixture expects %d", len(got), len(fx.Expect))
+	}
+}
+
+func assertJSON(t *testing.T, name string, sent []byte, want any) {
+	t.Helper()
+	var got any
+	if err := json.Unmarshal(sent, &got); err != nil {
+		t.Fatalf("%s: body %q: %v", name, sent, err)
+	}
+	g, _ := json.Marshal(got)
+	w, _ := json.Marshal(want)
+	if string(g) != string(w) {
+		t.Errorf("%s: sent %s\n  want %s", name, g, w)
+	}
 }

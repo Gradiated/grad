@@ -1,0 +1,517 @@
+package grad_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	grad "github.com/Gradiated/grad/sdks/go"
+)
+
+type trainerFixture struct {
+	Trainer  map[string]any `json:"trainer"`
+	Requests []struct {
+		Case           string            `json:"case"`
+		Method         string            `json:"method"`
+		Path           string            `json:"path"`
+		IdempotencyKey *string           `json:"idempotency_key"`
+		Body           any               `json:"body"`
+		Query          map[string]string `json:"query"`
+	} `json:"requests"`
+	Session []struct {
+		Case string `json:"case"`
+		Path string `json:"path"`
+		Body any    `json:"body"`
+	} `json:"session"`
+	Ops    map[string]map[string]any `json:"ops"`
+	Expect map[string]any            `json:"expect"`
+}
+
+func loadTrainerFixture(t *testing.T) trainerFixture {
+	t.Helper()
+	var f trainerFixture
+	if err := json.Unmarshal(wire(t, "trainer-parity.json"), &f); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// fakeTrainer is a trainer on a fake server: op POSTs check seq like grad-server (same seq and
+// body: 200 with the kept op; any other: 409 seq_conflict), ops finish when finish says so
+// (default: at once), and the after_seq listing returns the finished ones.
+type fakeTrainer struct {
+	fx       trainerFixture
+	base     string
+	mu       sync.Mutex
+	nextSeq  int
+	ops      []map[string]any
+	bodies   map[int]string
+	inject   []route
+	inFlight int
+	maxIn    int
+	finish   func(seq int) bool
+	f        *fake
+}
+
+func newFakeTrainer(t *testing.T) *fakeTrainer {
+	fx := loadTrainerFixture(t)
+	ft := &fakeTrainer{fx: fx, nextSeq: 1, bodies: map[int]string{}, finish: func(int) bool { return true }}
+	ft.base = "/v1/trainers/" + fx.Trainer["id"].(string)
+	routes := map[string]route{
+		"POST /v1/trainers": jsonValue(202, fx.Trainer),
+		"GET " + ft.base:    ft.get,
+		"POST " + ft.base + "/close": func(w http.ResponseWriter, r *http.Request, body []byte) {
+			out := map[string]any{}
+			for k, v := range fx.Trainer {
+				out[k] = v
+			}
+			out["status"] = "closed"
+			jsonValue(200, out)(w, r, body)
+		},
+		"GET " + ft.base + "/ops":   ft.list,
+		"GET " + ft.base + "/ops/*": ft.getOp,
+	}
+	for _, typ := range []string{"forward_backward", "forward", "optim_step", "sample", "save_state", "export", "render"} {
+		typ := typ
+		routes["POST "+ft.base+"/"+typ] = func(w http.ResponseWriter, r *http.Request, body []byte) { ft.post(typ, w, r, body) }
+	}
+	ft.f = newFake(t, routes)
+	return ft
+}
+
+func (ft *fakeTrainer) client(t *testing.T, opts ...grad.Option) *grad.Client {
+	// Real (1 ms) sleeps: the fake answers long-polls at once.
+	c, _ := ft.f.client(append([]grad.Option{grad.WithSleep(func(ctx context.Context, _ time.Duration) error {
+		time.Sleep(time.Millisecond)
+		return ctx.Err()
+	})}, opts...)...)
+	return c
+}
+
+func (ft *fakeTrainer) settled(op map[string]any) bool {
+	if op["status"] == "queued" && ft.finish(int(op["seq"].(float64))) {
+		op["status"] = "done"
+	}
+	return op["status"] == "done" || op["status"] == "failed"
+}
+
+func (ft *fakeTrainer) wireOp(op map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range op {
+		if k == "result" && op["status"] != "done" {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func (ft *fakeTrainer) get(w http.ResponseWriter, r *http.Request, body []byte) {
+	ft.mu.Lock()
+	out := map[string]any{}
+	for k, v := range ft.fx.Trainer {
+		out[k] = v
+	}
+	out["next_seq"] = ft.nextSeq
+	ft.mu.Unlock()
+	jsonValue(200, out)(w, r, body)
+}
+
+func (ft *fakeTrainer) list(w http.ResponseWriter, r *http.Request, body []byte) {
+	after, _ := strconv.Atoi(r.URL.Query().Get("after_seq"))
+	ft.mu.Lock()
+	data := []any{}
+	for _, op := range ft.ops {
+		if int(op["seq"].(float64)) > after && ft.settled(op) {
+			data = append(data, ft.wireOp(op))
+		}
+	}
+	ft.mu.Unlock()
+	jsonValue(200, map[string]any{"data": data, "next_cursor": nil})(w, r, body)
+}
+
+func (ft *fakeTrainer) getOp(w http.ResponseWriter, r *http.Request, body []byte) {
+	id := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	for _, op := range ft.ops {
+		if op["id"] == id {
+			ft.settled(op)
+			jsonValue(200, ft.wireOp(op))(w, r, body)
+			return
+		}
+	}
+	problem(404, "not_found")(w, r, body)
+}
+
+func (ft *fakeTrainer) post(typ string, w http.ResponseWriter, r *http.Request, body []byte) {
+	ft.mu.Lock()
+	ft.inFlight++
+	ft.maxIn = max(ft.maxIn, ft.inFlight)
+	ft.mu.Unlock()
+	time.Sleep(time.Millisecond)
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	ft.inFlight--
+	if len(ft.inject) > 0 {
+		next := ft.inject[0]
+		ft.inject = ft.inject[1:]
+		next(w, r, body)
+		return
+	}
+	var req struct{ Seq int }
+	_ = json.Unmarshal(body, &req)
+	if kept, ok := ft.bodies[req.Seq]; ok && kept == string(body) {
+		jsonValue(200, ft.wireOp(ft.ops[req.Seq-1]))(w, r, body)
+		return
+	}
+	if req.Seq != ft.nextSeq {
+		problem(409, "seq_conflict")(w, r, body)
+		return
+	}
+	ft.nextSeq++
+	op := map[string]any{}
+	for _, tmpl := range ft.fx.Ops {
+		if tmpl["type"] == typ && tmpl["status"] == "done" {
+			for k, v := range tmpl {
+				op[k] = v
+			}
+		}
+	}
+	op["id"] = fmt.Sprintf("op_%024d", req.Seq)
+	op["seq"], op["type"], op["status"], op["result_url"] = float64(req.Seq), typ, "queued", nil
+	ft.ops = append(ft.ops, op)
+	ft.bodies[req.Seq] = string(body)
+	jsonValue(202, ft.wireOp(op))(w, r, body)
+}
+
+func (ft *fakeTrainer) postSeqs() []int {
+	var out []int
+	for _, r := range ft.f.requests() {
+		if r.Method == "POST" && strings.HasPrefix(r.Path, ft.base+"/") && !strings.HasSuffix(r.Path, "/close") {
+			var req struct{ Seq int }
+			_ = json.Unmarshal(r.Body, &req)
+			out = append(out, req.Seq)
+		}
+	}
+	return out
+}
+
+func createTrainer(t *testing.T, c *grad.Client) *grad.Trainer {
+	t.Helper()
+	tr, err := c.Trainers.Create(context.Background(), grad.TrainerParams{Model: "test/tiny-qwen3", MaxCostUSD: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tr
+}
+
+func TestTensorsRoundTrip(t *testing.T) {
+	ints := []int32{0, 1, -1, 151645, 2147483647, -2147483648}
+	got, err := grad.DecodeInt32(grad.Int32Tensor(ints))
+	if err != nil || fmt.Sprint(got) != fmt.Sprint(ints) {
+		t.Fatalf("int32 round trip: %v %v", got, err)
+	}
+	floats := []float32{0, 1, 0.5, -2.25}
+	gotF, err := grad.DecodeFloat32(grad.Float32Tensor(floats))
+	if err != nil || fmt.Sprint(gotF) != fmt.Sprint(floats) {
+		t.Fatalf("float32 round trip: %v %v", gotF, err)
+	}
+	if b := grad.Int32Tensor([]int32{1}).B64; b != "AQAAAA==" {
+		t.Fatalf("int32 1 is %s, want little-endian AQAAAA==", b)
+	}
+	if b := grad.Float32Tensor([]float32{1}).B64; b != "AACAPw==" {
+		t.Fatalf("float32 1 is %s, want AACAPw==", b)
+	}
+	if _, err := grad.DecodeInt32(grad.Float32Tensor(floats)); err == nil {
+		t.Fatal("decoding a float32 tensor as int32 should fail")
+	}
+	d := grad.DatumFromSample([]int32{5, 6}, grad.Sample{Tokens: []int32{7, 8, 9}})
+	if fmt.Sprint(d.Tokens, d.Weights) != "[5 6 7 8 9] [0 0 1 1 1]" {
+		t.Fatalf("DatumFromSample: %v %v", d.Tokens, d.Weights)
+	}
+}
+
+func TestTrainerSeqOrderAndFutures(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	tr := createTrainer(t, ft.client(t))
+	fb := tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{5, 6, 7}, Weights: []float32{0, 1, 1}}}, nil)
+	step := tr.OptimStep(ctx, grad.AdamW{LR: 1e-4})
+	fwd := tr.Forward(ctx, []grad.Datum{{Tokens: []int32{5, 6, 7}}}, "initial")
+	smp := tr.Sample(ctx, []grad.Prompt{{Tokens: []int32{5, 6}}}, grad.SampleOptions{MaxTokens: 4})
+	save := tr.SaveState(ctx, "")
+	exp := tr.Export(ctx, "x")
+	ren := tr.Render(ctx, []grad.Datum{{Messages: []grad.Message{{Role: "user", Content: "hi"}}}})
+
+	loss, err := fb.Result(ctx)
+	if err != nil || loss.Loss != 1.25 || loss.LossSum != 1.875 || loss.Metrics.TrainedTokens != 3 {
+		t.Fatalf("forward_backward: %+v %v", loss, err)
+	}
+	if s, err := step.Result(ctx); err != nil || s.Step != 1 || *s.GradNorm != 0.75 {
+		t.Fatalf("optim_step: %+v %v", s, err)
+	}
+	if f, err := fwd.Result(ctx); err != nil || fmt.Sprint(f.Logprobs) != "[[0 -1.5 -0.25]]" || f.Loss != nil {
+		t.Fatalf("forward: %+v %v", f, err)
+	}
+	s, err := smp.Result(ctx)
+	if err != nil || fmt.Sprint(s.Results[0].PromptTokens, s.Results[0].Samples[0].Tokens) != "[5 6] [7 8 9]" || s.Results[0].Samples[0].FinishReason != "length" {
+		t.Fatalf("sample: %+v %v", s, err)
+	}
+	if c, err := save.Result(ctx); err != nil || c.Checkpoint.ID != "ckpt_0123456789abcdef01234567" {
+		t.Fatalf("save_state: %+v %v", c, err)
+	}
+	if a, err := exp.Result(ctx); err != nil || a.Artifact.Name != "my-lora" {
+		t.Fatalf("export: %+v %v", a, err)
+	}
+	if r, err := ren.Result(ctx); err != nil || fmt.Sprint(r.Data[0].Weights) != "[0 0 1 1]" {
+		t.Fatalf("render: %+v %v", r, err)
+	}
+	if !fb.Done() || fb.Op() == nil || fb.Op().Seq != 1 {
+		t.Fatalf("future state: done %v op %+v", fb.Done(), fb.Op())
+	}
+	if got := fmt.Sprint(ft.postSeqs()); got != "[1 2 3 4 5 6 7]" {
+		t.Fatalf("POST seqs %s", got)
+	}
+	if ft.maxIn != 1 {
+		t.Fatalf("%d op POSTs in flight at once, want 1", ft.maxIn)
+	}
+	for _, r := range ft.f.requests() {
+		if r.Method == "GET" && strings.HasPrefix(r.Path, ft.base+"/ops/") {
+			t.Fatalf("a per-op GET %s; the listing resolves in-order ops", r.Path)
+		}
+		if r.Method == "GET" && r.Path == ft.base+"/ops" {
+			q, _ := url.ParseQuery(r.Query)
+			if q.Get("wait") != "30" || q.Get("limit") != "200" || q.Get("after_seq") == "" {
+				t.Fatalf("long-poll query %s", r.Query)
+			}
+		}
+	}
+}
+
+func TestTrainerRetriesWithTheSameSeqAndBody(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	tr := createTrainer(t, ft.client(t))
+	ft.inject = []route{problem(503, "unavailable")}
+	fb := tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{1, 2}}}, nil)
+	step := tr.OptimStep(ctx, grad.AdamW{LR: 1e-4})
+	if _, err := step.Result(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fb.Result(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(ft.postSeqs()); got != "[1 1 2]" {
+		t.Fatalf("POST seqs %s", got)
+	}
+	var keys []string
+	for _, r := range ft.f.requests() {
+		if r.Path == ft.base+"/forward_backward" {
+			keys = append(keys, r.Header.Get("Idempotency-Key"))
+		}
+	}
+	if len(keys) != 2 || keys[0] != keys[1] || keys[0] == "" {
+		t.Fatalf("Idempotency-Keys %v", keys)
+	}
+}
+
+func TestTrainerRefusedPostFreesItsSeq(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	tr := createTrainer(t, ft.client(t))
+	ft.inject = []route{problem(409, "budget_exceeded")}
+	bad := tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{1, 2}}}, nil)
+	good := tr.OptimStep(ctx, grad.AdamW{LR: 1e-4})
+	_, err := bad.Result(ctx)
+	var conflict *grad.ConflictError
+	if !errors.As(err, &conflict) || conflict.Code != "budget_exceeded" {
+		t.Fatalf("want ConflictError budget_exceeded, got %v", err)
+	}
+	if _, err := good.Result(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(ft.postSeqs()); got != "[1 1]" {
+		t.Fatalf("POST seqs %s", got)
+	}
+}
+
+func TestTrainerLostAnswerReadsNextSeq(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	tr := createTrainer(t, ft.client(t, grad.WithMaxRetries(0)))
+	// The op is created but its answer is lost; next_seq (2) says it exists.
+	lost := func(w http.ResponseWriter, r *http.Request, body []byte) {
+		ft.inject = nil
+		ft.mu.Unlock()
+		ft.post("forward_backward", httptestRecorder{}, r, body)
+		ft.mu.Lock()
+		problem(502, "bad_gateway")(w, r, body)
+	}
+	ft.inject = []route{lost}
+	created := tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{1, 2}}}, nil)
+	next := tr.OptimStep(ctx, grad.AdamW{LR: 1e-4})
+	if r, err := created.Result(ctx); err != nil || r.Loss != 1.25 {
+		t.Fatalf("created op: %+v %v", r, err)
+	}
+	if _, err := next.Result(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(ft.ops) != 2 {
+		t.Fatalf("%d ops on the server, want 2", len(ft.ops))
+	}
+}
+
+// httptestRecorder discards a response (the lost answer).
+type httptestRecorder struct{}
+
+func (httptestRecorder) Header() http.Header         { return http.Header{} }
+func (httptestRecorder) Write(b []byte) (int, error) { return len(b), nil }
+func (httptestRecorder) WriteHeader(int)             {}
+
+func TestTrainerSeqConflictIsTheFuturesError(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	tr := createTrainer(t, ft.client(t))
+	ft.nextSeq = 4
+	_, err := tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{1, 2}}}, nil).Result(ctx)
+	var conflict *grad.ConflictError
+	if !errors.As(err, &conflict) || conflict.Code != "seq_conflict" {
+		t.Fatalf("want seq_conflict, got %v", err)
+	}
+}
+
+func TestTrainerFailedOpAndOutOfOrderFinishes(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	// Op 1 finishes only once the client waits on it by id (the listing returns op 2 first).
+	waited := false
+	ft.finish = func(seq int) bool { return seq != 1 || waited }
+	ft.f.routes["GET "+ft.base+"/ops/*"] = func(w http.ResponseWriter, r *http.Request, body []byte) {
+		ft.mu.Lock()
+		waited = true
+		ft.ops[0]["status"], ft.ops[0]["error"] = "failed", ft.fx.Ops["failed"]["error"]
+		ft.mu.Unlock()
+		ft.getOp(w, r, body)
+	}
+	tr := createTrainer(t, ft.client(t))
+	a := tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{1, 2}}}, nil)
+	b := tr.OptimStep(ctx, grad.AdamW{LR: 1e-4})
+	if _, err := b.Result(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err := a.Result(ctx)
+	var opErr *grad.TrainerOpError
+	if !errors.As(err, &opErr) || opErr.Code != "trainer_lost" || opErr.Details["checkpoint_id"] != "ckpt_0123456789abcdef01234567" || opErr.Op.Seq != 1 {
+		t.Fatalf("want TrainerOpError trainer_lost, got %v", err)
+	}
+	var gerr *grad.GradError
+	if !errors.As(err, &gerr) {
+		t.Fatal("TrainerOpError must unwrap to *GradError")
+	}
+}
+
+func TestTrainerResultURLWithoutAPIKey(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	fx := ft.fx
+	op := map[string]any{}
+	for k, v := range fx.Ops["forward"] {
+		if k != "result" {
+			op[k] = v
+		}
+	}
+	op["seq"], op["result_url"] = 1, ft.f.srv.URL+"/bucket/ops/1.json?X-Amz-Signature=abc"
+	var opMu sync.Mutex
+	ft.f.routes["POST "+ft.base+"/forward"] = func(w http.ResponseWriter, r *http.Request, body []byte) {
+		opMu.Lock()
+		defer opMu.Unlock()
+		jsonValue(202, op)(w, r, body)
+	}
+	ft.f.routes["GET /bucket/ops/1.json"] = jsonValue(200, fx.Ops["forward"]["result"])
+	ft.f.routes["GET /bucket/gone.json"] = problem(404, "NoSuchKey")
+	tr := createTrainer(t, ft.client(t))
+	out, err := tr.Forward(ctx, []grad.Datum{{Tokens: []int32{1, 2, 3}}}, "").Result(ctx)
+	if err != nil || fmt.Sprint(out.Logprobs) != "[[0 -1.5 -0.25]]" {
+		t.Fatalf("result_url: %+v %v", out, err)
+	}
+	if got := ft.f.last("GET", "/bucket/ops/1.json").Header.Get("Authorization"); got != "" {
+		t.Fatalf("the presigned GET sent Authorization %q", got)
+	}
+	opMu.Lock()
+	op["result_url"] = "/bucket/gone.json"
+	opMu.Unlock()
+	_, err = tr.Forward(ctx, []grad.Datum{{Tokens: []int32{1, 2, 3}}}, "").Result(ctx)
+	var gerr *grad.GradError
+	if !errors.As(err, &gerr) || gerr.Code != "result_expired" {
+		t.Fatalf("want result_expired, got %v", err)
+	}
+}
+
+func TestTrainerPollErrorFailsOutstandingFutures(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	ft.finish = func(int) bool { return false }
+	ft.f.routes["GET "+ft.base+"/ops"] = problem(404, "not_found")
+	delete(ft.f.routes, "GET "+ft.base+"/ops/*")
+	tr := createTrainer(t, ft.client(t))
+	a := tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{1, 2}}}, nil)
+	b := tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{1, 2}}}, nil)
+	for _, f := range []*grad.OpFuture[grad.ForwardBackwardResult]{a, b} {
+		if _, err := f.Result(ctx); !grad.IsNotFound(err) {
+			t.Fatalf("want not_found, got %v", err)
+		}
+	}
+}
+
+func TestTrainerArgumentErrorsAndClose(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	c := ft.client(t)
+	tr := createTrainer(t, c)
+	if _, err := tr.OptimStep(ctx, grad.AdamW{}).Result(ctx); err == nil || !strings.Contains(err.Error(), "LR") {
+		t.Fatalf("AdamW without LR: %v", err)
+	}
+	if _, err := tr.Sample(ctx, []grad.Prompt{{Tokens: []int32{1}}}, grad.SampleOptions{}).Result(ctx); err == nil {
+		t.Fatal("Sample without MaxTokens should fail")
+	}
+	if _, err := c.Trainers.Create(ctx, grad.TrainerParams{Model: "m", MaxCostUSD: 1, Adapter: &grad.LoRA{MergeOnExport: true}}); err == nil {
+		t.Fatal("MergeOnExport should be refused")
+	}
+	if _, err := (grad.SFTRecipe{Common: grad.Common{Optimizer: &grad.AdamW{Eps: 1e-6}}}).RecipeSpec(); err == nil {
+		t.Fatal("a recipe should refuse AdamW.Eps")
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := tr.ForwardBackward(cancelled, []grad.Datum{{Tokens: []int32{1}}}, nil).Result(ctx); err == nil {
+		t.Fatal("an op whose ctx ended before its turn should fail")
+	}
+	tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{1, 2}}}, nil)
+	tr.OptimStep(ctx, grad.AdamW{LR: 1e-4})
+	if err := tr.Close(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, r := range ft.f.requests() {
+		if r.Method == "POST" {
+			paths = append(paths, r.Path[strings.LastIndex(r.Path, "/")+1:])
+		}
+	}
+	if got := strings.Join(paths, ","); got != "trainers,forward_backward,optim_step,close" {
+		t.Fatalf("POSTs %s: close must come after the ops already called", got)
+	}
+	if body := string(ft.f.last("POST", ft.base+"/close").Body); body != `{"abort":true}` {
+		t.Fatalf("close body %s", body)
+	}
+	if tr.Status != "closed" {
+		t.Fatalf("status %s", tr.Status)
+	}
+}

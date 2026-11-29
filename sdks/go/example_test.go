@@ -157,3 +157,44 @@ func Example_evaluation() {
 	n, _ := hard.Count(ctx)
 	fmt.Printf("Saved %d failing examples\n", n)
 }
+
+// README "Custom training loops (Trainer)".
+func Example_trainer() {
+	ctx := context.Background()
+	c := grad.NewClient()
+	run := func() error {
+		tr, err := c.Trainers.Create(ctx, grad.TrainerParams{Model: "qwen/qwen3-8b", MaxCostUSD: 20})
+		if err != nil {
+			return err
+		}
+		defer tr.Close(context.Background(), false)
+
+		chat := grad.Datum{Messages: []grad.Message{{Role: "user", Content: "Hi"}, {Role: "assistant", Content: "Hello!"}}}
+		fb := tr.ForwardBackward(ctx, []grad.Datum{chat}, nil)
+		tr.OptimStep(ctx, grad.AdamW{LR: 5e-4})
+		loss, err := fb.Result(ctx)
+		if err != nil {
+			return err
+		}
+		fmt.Println(loss.Loss)
+
+		out, err := tr.Sample(ctx, []grad.Prompt{{Messages: chat.Messages[:1]}}, grad.SampleOptions{MaxTokens: 64}).Result(ctx)
+		if err != nil {
+			return err
+		}
+		g := out.Results[0]
+		tr.ForwardBackward(ctx, []grad.Datum{grad.DatumFromSample(g.PromptTokens, g.Samples[0])}, nil)
+
+		saved, err := tr.SaveState(ctx, "").Result(ctx)
+		if err != nil {
+			return err
+		}
+		exported, err := tr.Export(ctx, "my-lora").Result(ctx)
+		if err != nil {
+			return err
+		}
+		fmt.Println(saved.Checkpoint.ID, exported.Artifact.Ref())
+		return nil
+	}
+	_ = run
+}

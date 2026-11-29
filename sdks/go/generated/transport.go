@@ -505,7 +505,9 @@ type RequestSpec struct {
 	// Path, a presigned upload URL: no API key is sent and only ctx bounds the attempt.
 	Upload     io.ReadSeeker
 	UploadSize int64
-	Accept     string
+	// Presigned sends the request to the absolute URL in Path without the API key (a presigned GET).
+	Presigned bool
+	Accept    string
 	// Idempotent marks an operation that accepts an Idempotency-Key: it is sent
 	// with one and retried like a GET.
 	Idempotent bool
@@ -588,7 +590,7 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 		payload = raw
 	}
 	target := t.buildURL(spec)
-	if spec.Upload != nil {
+	if spec.Upload != nil || spec.Presigned {
 		target = spec.Path
 	}
 	shown := redactURL(target)
@@ -640,7 +642,7 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 			accept = "application/json"
 		}
 		req.Header.Set("Accept", accept)
-		if t.apiKey != "" && spec.Upload == nil {
+		if t.apiKey != "" && spec.Upload == nil && !spec.Presigned {
 			req.Header.Set("Authorization", "Bearer "+t.apiKey)
 		}
 		if payload != nil {
@@ -781,6 +783,20 @@ func (t *Transport) DoJSON(ctx context.Context, spec RequestSpec, out any, opts 
 			Message: fmt.Sprintf("%s %s returned %d with a body that does not decode: %v: %s", method, a.url, a.resp.StatusCode, err, snippet), Cause: err}}
 	}
 	return nil
+}
+
+// GetPresignedJSON decodes the JSON at a presigned URL (relative URLs resolve against the API)
+// into out, with the client's retry policy and no API key.
+func (t *Transport) GetPresignedJSON(ctx context.Context, rawURL string, out any) error {
+	base, err := url.Parse(t.baseURL + "/")
+	if err != nil {
+		return err
+	}
+	ref, err := url.Parse(rawURL)
+	if err != nil {
+		return &GradError{Code: "invalid_url", Message: fmt.Sprintf("presigned URL %q is invalid: %v", redactURL(rawURL), err), Cause: err}
+	}
+	return t.DoJSON(ctx, RequestSpec{Method: "GET", Path: base.ResolveReference(ref).String(), Presigned: true}, out)
 }
 
 // Upload sends body to a presigned upload URL (relative URLs resolve against the API) with the

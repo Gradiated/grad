@@ -1,0 +1,995 @@
+package grad
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"iter"
+	"math"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Gradiated/grad/sdks/go/generated"
+)
+
+// Trainer wire types re-exported for convenience.
+type (
+	// TrainerOp is one op of a trainer as the server reports it.
+	TrainerOp = generated.TrainerOp
+	// TrainerStatus is a trainer's lifecycle state.
+	TrainerStatus = generated.TrainerStatus
+	// Tensor is a wire per-token array: dtype and little-endian bytes in base64.
+	Tensor = generated.Tensor
+	// TrainerLossMetrics are a loss result's token counts and accuracy.
+	TrainerLossMetrics = generated.TrainerLossMetrics
+)
+
+// ---------------------------------------------------------------- tensors
+
+// Int32Tensor encodes token ids as a little-endian int32 tensor.
+func Int32Tensor(values []int32) Tensor {
+	buf := make([]byte, 4*len(values))
+	for i, v := range values {
+		binary.LittleEndian.PutUint32(buf[4*i:], uint32(v))
+	}
+	return Tensor{Dtype: generated.TensorDtypeInt32, B64: base64.StdEncoding.EncodeToString(buf)}
+}
+
+// Float32Tensor encodes per-token weights, coefficients or log-probs as a little-endian float32 tensor.
+func Float32Tensor(values []float32) Tensor {
+	buf := make([]byte, 4*len(values))
+	for i, v := range values {
+		binary.LittleEndian.PutUint32(buf[4*i:], math.Float32bits(v))
+	}
+	return Tensor{Dtype: generated.TensorDtypeFloat32, B64: base64.StdEncoding.EncodeToString(buf)}
+}
+
+func tensorBytes(t Tensor, want generated.TensorDtype) ([]byte, error) {
+	if t.Dtype != want {
+		return nil, newError("invalid_tensor", "a %s tensor where %s was expected", t.Dtype, want)
+	}
+	raw, err := base64.StdEncoding.DecodeString(t.B64)
+	if err != nil {
+		return nil, newError("invalid_tensor", "tensor base64: %v", err)
+	}
+	if len(raw)%4 != 0 {
+		return nil, newError("invalid_tensor", "a %s tensor has %d bytes, not a multiple of 4", t.Dtype, len(raw))
+	}
+	return raw, nil
+}
+
+// DecodeInt32 decodes an int32 tensor.
+func DecodeInt32(t Tensor) ([]int32, error) {
+	raw, err := tensorBytes(t, generated.TensorDtypeInt32)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]int32, len(raw)/4)
+	for i := range out {
+		out[i] = int32(binary.LittleEndian.Uint32(raw[4*i:]))
+	}
+	return out, nil
+}
+
+// DecodeFloat32 decodes a float32 tensor.
+func DecodeFloat32(t Tensor) ([]float32, error) {
+	raw, err := tensorBytes(t, generated.TensorDtypeFloat32)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]float32, len(raw)/4)
+	for i := range out {
+		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[4*i:]))
+	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------- data
+
+// Datum is one example: token ids with per-token Weights (cross-entropy) or Coefficients
+// (linear), index 0 of both 0; or a chat (Messages, rendered on the worker with the base's
+// chat template, weight 1 on the trained assistant turns).
+type Datum struct {
+	Tokens       []int32
+	Weights      []float32
+	Coefficients []float32
+
+	Messages []Message
+	Tools    []map[string]any
+	// TrainOn is "last" (the default) or "all_assistant".
+	TrainOn string
+	// Thinking is "auto" (the default), "on" or "off".
+	Thinking string
+}
+
+// DatumFromSample is the datum that trains a sample exactly as it was generated:
+// promptTokens + the sample's tokens, weight 0 on the prompt and 1 on the sample.
+func DatumFromSample(promptTokens []int32, s Sample) Datum {
+	tokens := append(append(make([]int32, 0, len(promptTokens)+len(s.Tokens)), promptTokens...), s.Tokens...)
+	weights := make([]float32, len(tokens))
+	for i := len(promptTokens); i < len(weights); i++ {
+		weights[i] = 1
+	}
+	return Datum{Tokens: tokens, Weights: weights}
+}
+
+// Prompt is what Sample continues: token ids, or a chat (rendered with its generation header).
+type Prompt struct {
+	Tokens   []int32
+	Messages []Message
+	Tools    []map[string]any
+	Thinking string
+}
+
+func (d Datum) wire(i int) (generated.Datum, error) {
+	if len(d.Messages) > 0 {
+		if d.Tokens != nil || d.Weights != nil || d.Coefficients != nil {
+			return generated.Datum{}, newError("invalid_datum", "data[%d] has both messages and tokens", i)
+		}
+		w := generated.Datum{Messages: d.Messages, Tools: d.Tools}
+		if d.TrainOn != "" {
+			w.TrainOn = ptr(generated.DatumTrainOn(d.TrainOn))
+		}
+		if d.Thinking != "" {
+			w.Thinking = ptr(generated.DatumThinking(d.Thinking))
+		}
+		return w, nil
+	}
+	if d.Tokens == nil {
+		return generated.Datum{}, newError("invalid_datum", "data[%d] needs Tokens or Messages", i)
+	}
+	w := generated.Datum{Tokens: ptr(Int32Tensor(d.Tokens))}
+	if d.Weights != nil {
+		w.Weights = ptr(Float32Tensor(d.Weights))
+	}
+	if d.Coefficients != nil {
+		w.Coefficients = ptr(Float32Tensor(d.Coefficients))
+	}
+	return w, nil
+}
+
+func wireData(data []Datum) ([]generated.Datum, error) {
+	out := make([]generated.Datum, len(data))
+	for i, d := range data {
+		w, err := d.wire(i)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = w
+	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------- losses and options
+
+// Loss is a forward_backward loss: CrossEntropy or Linear.
+type Loss interface{ trainerLoss() generated.TrainerLoss }
+
+// CrossEntropy is Scale * sum(weights * -logprob); Scale 0 means 1 / the call's weight sum
+// (the mean over trained tokens). To split one batch over calls, pass the whole batch's 1/sum.
+type CrossEntropy struct{ Scale float64 }
+
+// Linear is Scale * sum(coefficients * logprob) over token datums' Coefficients (Scale 0 means 1).
+type Linear struct{ Scale float64 }
+
+func (l CrossEntropy) trainerLoss() generated.TrainerLoss {
+	return generated.TrainerLoss{Type: "cross_entropy", Scale: optFloat(l.Scale)}
+}
+
+func (l Linear) trainerLoss() generated.TrainerLoss {
+	return generated.TrainerLoss{Type: "linear", Scale: optFloat(l.Scale)}
+}
+
+func (o AdamW) optimStep(seq int) (*generated.OptimStepRequest, error) {
+	if o.LR <= 0 {
+		return nil, newError("invalid_optimizer", "OptimStep needs AdamW{LR: ...} with LR > 0")
+	}
+	betas := o.Betas
+	if betas == [2]float64{} {
+		betas = [2]float64{0.9, 0.95}
+	}
+	eps := o.Eps
+	if eps == 0 {
+		eps = 1e-8
+	}
+	clip := o.GradClip
+	if clip == 0 {
+		clip = 1
+	} else if clip < 0 {
+		clip = 0
+	}
+	return &generated.OptimStepRequest{Seq: seq, LR: o.LR, Beta1: ptr(betas[0]), Beta2: ptr(betas[1]), Eps: ptr(eps),
+		WeightDecay: ptr(o.WeightDecay), GradClipNorm: ptr(clip)}, nil
+}
+
+// SampleOptions configure Trainer.Sample. MaxTokens is required.
+type SampleOptions struct {
+	MaxTokens int
+	// NumSamples per prompt (default 1).
+	NumSamples int
+	// Temperature (default 1; grad.Float(0) is greedy) and TopP (default 1).
+	Temperature *float64
+	TopP        *float64
+	// Stop strings and token ids (they replace the base's stop tokens).
+	Stop []any
+	Seed *int
+}
+
+// ---------------------------------------------------------------- results
+
+// ForwardBackwardResult is a forward_backward op's loss and metrics.
+type ForwardBackwardResult = generated.ForwardBackwardResult
+
+// OptimStepResult is an optim_step op's step, gradient norm and whether it skipped (no gradients).
+type OptimStepResult = generated.OptimStepResult
+
+// SaveStateResult is a save_state op's checkpoint (Checkpoint.ID resumes it).
+type SaveStateResult = generated.SaveStateResult
+
+// ForwardResult holds per-datum log-probs (Logprobs[d][i] predicts token i; [0] is 0), and the
+// cross-entropy loss fields when every datum has weights.
+type ForwardResult struct {
+	Logprobs  [][]float32
+	Loss      *float64
+	LossSum   *float64
+	WeightSum *float64
+	Metrics   *TrainerLossMetrics
+}
+
+// Sample is one generated continuation.
+type Sample struct {
+	Tokens       []int32
+	Logprobs     []float32
+	Text         string
+	FinishReason string
+}
+
+// SampleGroup is one prompt's tokens (as rendered) and its samples.
+type SampleGroup struct {
+	PromptTokens []int32
+	Samples      []Sample
+}
+
+// SampleResult holds one SampleGroup per prompt.
+type SampleResult struct{ Results []SampleGroup }
+
+// ExportResult is the exported peft_lora artifact.
+type ExportResult struct{ Artifact *Artifact }
+
+// RenderedDatum is exactly what a chat datum trains.
+type RenderedDatum struct {
+	Tokens    []int32
+	Weights   []float32
+	Truncated bool
+}
+
+// TrainerRenderResult holds one RenderedDatum per chat.
+type TrainerRenderResult struct{ Data []RenderedDatum }
+
+// TrainerOpError is a trainer op that finished failed. Code is the op error's (trainer_lost,
+// invalid_datum, op_failed, trainer_closed, ...); Details holds its other fields.
+type TrainerOpError struct {
+	*GradError
+	Op      *TrainerOp
+	Details map[string]any
+}
+
+// Unwrap exposes the embedded *GradError.
+func (e *TrainerOpError) Unwrap() error { return e.GradError }
+
+func newTrainerOpError(op *TrainerOp) *TrainerOpError {
+	code, msg, details := "op_failed", "the op failed", map[string]any{}
+	if op.Error != nil {
+		code, msg, details = op.Error.Code, op.Error.Message, op.Error.AdditionalProperties
+	}
+	return &TrainerOpError{
+		GradError: &GradError{Code: code, Message: fmt.Sprintf("grad: trainer op %s (%s, seq %d) failed: %s: %s", op.ID, op.Type, op.Seq, code, msg)},
+		Op:        op, Details: details,
+	}
+}
+
+// OpFuture is a queued trainer op. Result waits for it; Done reports whether it finished.
+// Every outstanding op of a trainer resolves through one long-poll.
+type OpFuture[T any] struct {
+	done   chan struct{}
+	mu     sync.Mutex
+	op     *TrainerOp
+	value  T
+	err    error
+	decode func(raw json.RawMessage) (T, error)
+}
+
+// Result waits for the op and returns its result, a *TrainerOpError when it failed, or the
+// request error when it was never queued (an *APIError such as budget_exceeded).
+func (f *OpFuture[T]) Result(ctx context.Context) (T, error) {
+	select {
+	case <-f.done:
+		return f.value, f.err
+	case <-ctx.Done():
+		var zero T
+		return zero, &GradError{Code: "aborted", Message: "grad: stopped waiting for the trainer op: " + ctx.Err().Error(), Cause: ctx.Err()}
+	}
+}
+
+// Done reports whether the op has finished (or could not be queued).
+func (f *OpFuture[T]) Done() bool {
+	select {
+	case <-f.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// Op is the op as the server last returned it (nil until its POST is answered).
+func (f *OpFuture[T]) Op() *TrainerOp {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.op
+}
+
+func (f *OpFuture[T]) track(op *TrainerOp) {
+	f.mu.Lock()
+	f.op = op
+	f.mu.Unlock()
+}
+
+func (f *OpFuture[T]) fail(err error) {
+	if f.Done() {
+		return
+	}
+	f.err = err
+	close(f.done)
+}
+
+func (f *OpFuture[T]) resolve(raw json.RawMessage) {
+	if f.Done() {
+		return
+	}
+	f.value, f.err = f.decode(raw)
+	close(f.done)
+}
+
+// settler is the type-erased side of an OpFuture.
+type settler interface {
+	track(op *TrainerOp)
+	Op() *TrainerOp
+	fail(err error)
+	resolve(raw json.RawMessage)
+}
+
+// ---------------------------------------------------------------- trainer
+
+// Trainer is a LoRA on one GPU worker that you drive op by op. Each op method returns an
+// *OpFuture at once; the SDK sends the POSTs one at a time in seq order (ctx bounds waiting for
+// the op's turn; once sent, its POST finishes regardless) and resolves the futures with one
+// long-poll. Always Close it (defer): that runs the ops already sent, saves the final state
+// and releases the GPU.
+type Trainer struct {
+	generated.Trainer
+	c *Client
+
+	mu          sync.Mutex
+	nextSeq     int
+	resync      bool
+	queue       []func()
+	sending     bool
+	idle        *sync.Cond
+	outstanding map[int]settler
+	polling     bool
+}
+
+func (c *Client) trainer(t *generated.Trainer) *Trainer {
+	tr := &Trainer{Trainer: *t, c: c, nextSeq: t.NextSeq, outstanding: map[int]settler{}}
+	tr.idle = sync.NewCond(&tr.mu)
+	return tr
+}
+
+// Refresh re-reads the trainer (status, step, usage, ...).
+func (t *Trainer) Refresh(ctx context.Context) error {
+	api, err := t.c.api()
+	if err != nil {
+		return err
+	}
+	fresh, err := api.GetTrainer(ctx, t.ID)
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	t.Trainer = *fresh
+	t.mu.Unlock()
+	return nil
+}
+
+// ForwardBackward adds the gradient of loss over data to the pending gradients (loss nil:
+// CrossEntropy{}, the mean over trained tokens).
+func (t *Trainer) ForwardBackward(ctx context.Context, data []Datum, loss Loss) *OpFuture[ForwardBackwardResult] {
+	if loss == nil {
+		loss = CrossEntropy{}
+	}
+	return submit(ctx, t, "forward_backward", func(seq int) (any, error) {
+		w, err := wireData(data)
+		return &generated.ForwardBackwardRequest{Seq: seq, Data: w, Loss: loss.trainerLoss()}, err
+	}, decodeAs[ForwardBackwardResult])
+}
+
+// Forward returns per-token log-probs under weights "current" (""), "base" or "initial"; nothing is trained.
+func (t *Trainer) Forward(ctx context.Context, data []Datum, weights string) *OpFuture[ForwardResult] {
+	if weights == "" {
+		weights = "current"
+	}
+	return submit(ctx, t, "forward", func(seq int) (any, error) {
+		w, err := wireData(data)
+		return &generated.ForwardRequest{Seq: seq, Data: w, Weights: ptr(generated.ForwardRequestWeights(weights))}, err
+	}, func(raw json.RawMessage) (ForwardResult, error) {
+		r, err := decodeAs[generated.ForwardResult](raw)
+		if err != nil {
+			return ForwardResult{}, err
+		}
+		out := ForwardResult{Loss: r.Loss, LossSum: r.LossSum, WeightSum: r.WeightSum, Metrics: r.Metrics, Logprobs: make([][]float32, len(r.Logprobs))}
+		for i, lp := range r.Logprobs {
+			if out.Logprobs[i], err = DecodeFloat32(lp); err != nil {
+				return ForwardResult{}, err
+			}
+		}
+		return out, nil
+	})
+}
+
+// OptimStep takes one AdamW step on the pending gradients. Zero fields are the defaults
+// (betas 0.9/0.95, Eps 1e-8, WeightDecay 0, GradClip 1; a negative GradClip disables clipping).
+func (t *Trainer) OptimStep(ctx context.Context, o AdamW) *OpFuture[OptimStepResult] {
+	return submit(ctx, t, "optim_step", func(seq int) (any, error) { return o.optimStep(seq) }, decodeAs[OptimStepResult])
+}
+
+// Sample generates from the current weights, in op order. Train a sample with DatumFromSample.
+func (t *Trainer) Sample(ctx context.Context, prompts []Prompt, o SampleOptions) *OpFuture[SampleResult] {
+	return submit(ctx, t, "sample", func(seq int) (any, error) {
+		if o.MaxTokens <= 0 {
+			return nil, newError("invalid_request", "Sample needs SampleOptions.MaxTokens")
+		}
+		n := o.NumSamples
+		if n == 0 {
+			n = 1
+		}
+		temp, topP := 1.0, 1.0
+		if o.Temperature != nil {
+			temp = *o.Temperature
+		}
+		if o.TopP != nil {
+			topP = *o.TopP
+		}
+		req := &generated.SampleRequest{Seq: seq, NumSamples: &n, MaxTokens: o.MaxTokens, Temperature: &temp, TopP: &topP, Stop: o.Stop, Seed: o.Seed}
+		for i, p := range prompts {
+			switch {
+			case len(p.Messages) > 0:
+				w := generated.SamplePrompt{Messages: p.Messages, Tools: p.Tools}
+				if p.Thinking != "" {
+					w.Thinking = ptr(generated.SamplePromptThinking(p.Thinking))
+				}
+				req.Prompts = append(req.Prompts, w)
+			case p.Tokens != nil:
+				req.Prompts = append(req.Prompts, generated.SamplePrompt{Tokens: ptr(Int32Tensor(p.Tokens))})
+			default:
+				return nil, newError("invalid_request", "prompts[%d] needs Tokens or Messages", i)
+			}
+		}
+		return req, nil
+	}, func(raw json.RawMessage) (SampleResult, error) {
+		r, err := decodeAs[generated.SampleResult](raw)
+		if err != nil {
+			return SampleResult{}, err
+		}
+		out := SampleResult{Results: make([]SampleGroup, len(r.Results))}
+		for i, g := range r.Results {
+			if out.Results[i].PromptTokens, err = DecodeInt32(g.PromptTokens); err != nil {
+				return SampleResult{}, err
+			}
+			for _, s := range g.Samples {
+				tokens, err := DecodeInt32(s.Tokens)
+				if err != nil {
+					return SampleResult{}, err
+				}
+				logprobs, err := DecodeFloat32(s.Logprobs)
+				if err != nil {
+					return SampleResult{}, err
+				}
+				out.Results[i].Samples = append(out.Results[i].Samples, Sample{Tokens: tokens, Logprobs: logprobs, Text: s.Text, FinishReason: string(s.FinishReason)})
+			}
+		}
+		return out, nil
+	})
+}
+
+// SaveState saves the full state (weights, AdamW state, pending gradients, step) as a
+// checkpoint to resume from with Trainers.Resume; name may be "".
+func (t *Trainer) SaveState(ctx context.Context, name string) *OpFuture[SaveStateResult] {
+	return submit(ctx, t, "save_state", func(seq int) (any, error) {
+		return &generated.SaveStateRequest{Seq: seq, Name: optString(name)}, nil
+	}, decodeAs[SaveStateResult])
+}
+
+// Export writes the current adapter as a peft_lora artifact (name "": the trainer's).
+func (t *Trainer) Export(ctx context.Context, name string) *OpFuture[ExportResult] {
+	return submit(ctx, t, "export", func(seq int) (any, error) {
+		return &generated.TrainerExportRequest{Seq: seq, Name: optString(name)}, nil
+	}, func(raw json.RawMessage) (ExportResult, error) {
+		r, err := decodeAs[generated.ExportResult](raw)
+		if err != nil {
+			return ExportResult{}, err
+		}
+		return ExportResult{Artifact: t.c.artifact(&r.Artifact)}, nil
+	})
+}
+
+// Render returns exactly the tokens and weights the worker trains for these chats (Messages,
+// Tools, TrainOn, Thinking of each Datum).
+func (t *Trainer) Render(ctx context.Context, chats []Datum) *OpFuture[TrainerRenderResult] {
+	return submit(ctx, t, "render", func(seq int) (any, error) {
+		req := &generated.TrainerRenderRequest{Seq: seq}
+		for i, d := range chats {
+			if len(d.Messages) == 0 || d.Tokens != nil {
+				return nil, newError("invalid_datum", "render data[%d] must be a chat (Messages)", i)
+			}
+			item := generated.TrainerRenderRequestDataItem{Messages: d.Messages, Tools: d.Tools}
+			if d.TrainOn != "" {
+				item.TrainOn = ptr(generated.TrainerRenderRequestDataItemTrainOn(d.TrainOn))
+			}
+			if d.Thinking != "" {
+				item.Thinking = ptr(generated.TrainerRenderRequestDataItemThinking(d.Thinking))
+			}
+			req.Data = append(req.Data, item)
+		}
+		return req, nil
+	}, func(raw json.RawMessage) (TrainerRenderResult, error) {
+		r, err := decodeAs[generated.RenderResult](raw)
+		if err != nil {
+			return TrainerRenderResult{}, err
+		}
+		out := TrainerRenderResult{Data: make([]RenderedDatum, len(r.Data))}
+		for i, d := range r.Data {
+			if out.Data[i].Tokens, err = DecodeInt32(d.Tokens); err != nil {
+				return TrainerRenderResult{}, err
+			}
+			if out.Data[i].Weights, err = DecodeFloat32(d.Weights); err != nil {
+				return TrainerRenderResult{}, err
+			}
+			out.Data[i].Truncated = d.Truncated
+		}
+		return out, nil
+	})
+}
+
+// Close closes the trainer once every op method called so far has been sent: the server runs
+// them (abort: fails the unfinished ones instead), saves the final state and releases the GPU.
+// Idempotent; outstanding futures still resolve.
+func (t *Trainer) Close(ctx context.Context, abort bool) error {
+	t.mu.Lock()
+	for t.sending {
+		t.idle.Wait()
+	}
+	t.mu.Unlock()
+	api, err := t.c.api()
+	if err != nil {
+		return err
+	}
+	closed, err := api.CloseTrainer(ctx, t.ID, &generated.CloseTrainerRequest{Abort: &abort})
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	t.Trainer = *closed
+	t.mu.Unlock()
+	return nil
+}
+
+func decodeAs[T any](raw json.RawMessage) (T, error) {
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return out, &DecodeError{GradError: &GradError{Code: "invalid_json", Message: "grad: decoding a trainer op result: " + err.Error(), Cause: err}}
+	}
+	return out, nil
+}
+
+// submit queues one op: its body is built (with its seq) when its turn comes.
+func submit[T any](ctx context.Context, t *Trainer, typ string, body func(seq int) (any, error), decode func(json.RawMessage) (T, error)) *OpFuture[T] {
+	f := &OpFuture[T]{done: make(chan struct{}), decode: decode}
+	t.mu.Lock()
+	t.queue = append(t.queue, func() { t.post(ctx, typ, body, f) })
+	if !t.sending {
+		t.sending = true
+		go t.send()
+	}
+	t.mu.Unlock()
+	return f
+}
+
+// send runs the queued POSTs one at a time, in order.
+func (t *Trainer) send() {
+	for {
+		t.mu.Lock()
+		if len(t.queue) == 0 {
+			t.sending = false
+			t.idle.Broadcast()
+			t.mu.Unlock()
+			return
+		}
+		next := t.queue[0]
+		t.queue = t.queue[1:]
+		t.mu.Unlock()
+		next()
+	}
+}
+
+// definite reports a refusal the server answered (4xx other than 408/429): the op was not
+// created and its seq is still free.
+func definite(err error) bool {
+	var api *APIError
+	if errors.As(err, &api) {
+		return api.Status >= 400 && api.Status < 500 && api.Status != http.StatusRequestTimeout && api.Status != http.StatusTooManyRequests
+	}
+	var gerr *GradError
+	return errors.As(err, &gerr) && gerr.Status == 0 && !isTransient(err) && gerr.Code != "aborted"
+}
+
+func (t *Trainer) post(ctx context.Context, typ string, body func(seq int) (any, error), f settler) {
+	if err := ctx.Err(); err != nil {
+		f.fail(&GradError{Code: "aborted", Message: "grad: trainer op not sent: " + err.Error(), Cause: err})
+		return
+	}
+	api, err := t.c.api()
+	if err != nil {
+		f.fail(err)
+		return
+	}
+	// Once sent, a POST runs to its end: cancelling ctx mid-flight would leave the op's fate unknown.
+	sendCtx := context.WithoutCancel(ctx)
+	if t.resync {
+		fresh, err := api.GetTrainer(sendCtx, t.ID)
+		if err != nil {
+			f.fail(err)
+			return
+		}
+		t.nextSeq, t.resync = fresh.NextSeq, false
+	}
+	seq := t.nextSeq
+	req, err := body(seq)
+	if err != nil {
+		f.fail(err)
+		return
+	}
+	op, err := t.postOp(sendCtx, api, typ, req)
+	if err == nil {
+		t.nextSeq = seq + 1
+		t.track(seq, f, op)
+		return
+	}
+	if definite(err) {
+		f.fail(err)
+		return
+	}
+	// No answer: the op may exist. The trainer's next_seq says whether it does.
+	fresh, gerr := api.GetTrainer(sendCtx, t.ID)
+	if gerr != nil {
+		t.resync = true
+	} else if fresh.NextSeq > seq {
+		t.nextSeq = seq + 1
+		t.track(seq, f, nil)
+		return
+	}
+	f.fail(err)
+}
+
+func (t *Trainer) postOp(ctx context.Context, api *generated.Client, typ string, req any) (*TrainerOp, error) {
+	switch r := req.(type) {
+	case *generated.ForwardBackwardRequest:
+		return api.TrainerForwardBackward(ctx, t.ID, r)
+	case *generated.ForwardRequest:
+		return api.TrainerForward(ctx, t.ID, r)
+	case *generated.OptimStepRequest:
+		return api.TrainerOptimStep(ctx, t.ID, r)
+	case *generated.SampleRequest:
+		return api.TrainerSample(ctx, t.ID, r)
+	case *generated.SaveStateRequest:
+		return api.TrainerSaveState(ctx, t.ID, r)
+	case *generated.TrainerExportRequest:
+		return api.TrainerExport(ctx, t.ID, r)
+	case *generated.TrainerRenderRequest:
+		return api.TrainerRender(ctx, t.ID, r)
+	}
+	return nil, newError("invalid_request", "unknown trainer op %s", typ)
+}
+
+func finished(op *TrainerOp) bool {
+	return op.Status == generated.TrainerOpStatusDone || op.Status == generated.TrainerOpStatusFailed
+}
+
+func (t *Trainer) track(seq int, f settler, op *TrainerOp) {
+	if op != nil {
+		f.track(op)
+		if finished(op) {
+			t.settle(f, op)
+			return
+		}
+	}
+	t.mu.Lock()
+	t.outstanding[seq] = f
+	start := !t.polling
+	t.polling = true
+	t.mu.Unlock()
+	if start {
+		go t.poll()
+	}
+}
+
+func (t *Trainer) settle(f settler, op *TrainerOp) {
+	f.track(op)
+	if op.Status == generated.TrainerOpStatusFailed {
+		f.fail(newTrainerOpError(op))
+		return
+	}
+	var raw json.RawMessage
+	switch {
+	case op.Result != nil:
+		b, err := json.Marshal(op.Result)
+		if err != nil {
+			f.fail(err)
+			return
+		}
+		raw = b
+	case op.ResultURL != nil:
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if err := t.c.API.T.GetPresignedJSON(ctx, *op.ResultURL, &raw); err != nil {
+			var api *APIError
+			if errors.As(err, &api) && (api.Status == http.StatusNotFound || api.Status == http.StatusForbidden) {
+				err = &GradError{Code: "result_expired", Message: fmt.Sprintf("grad: trainer op %s's result is gone (large results are kept 24 h)", op.ID), Cause: err}
+			}
+			f.fail(err)
+			return
+		}
+	default:
+		f.fail(newError("missing_result", "trainer op %s is done without a result; this is a server bug", op.ID))
+		return
+	}
+	f.resolve(raw)
+}
+
+const (
+	longPollS = 30.0
+	// maxPollFailures failed long-polls in a row (each already retried) fail the futures: about 3 minutes.
+	maxPollFailures = 20
+)
+
+// poll resolves every outstanding future with one long-poll at a time, until none is left.
+func (t *Trainer) poll() {
+	ctx := context.Background()
+	backoff, failures := 500*time.Millisecond, 0
+	for {
+		t.mu.Lock()
+		if len(t.outstanding) == 0 {
+			t.polling = false
+			t.mu.Unlock()
+			return
+		}
+		lowest := math.MaxInt
+		for seq := range t.outstanding {
+			lowest = min(lowest, seq)
+		}
+		t.mu.Unlock()
+
+		err := t.pollOnce(ctx, lowest)
+		if err == nil {
+			backoff, failures = 500*time.Millisecond, 0
+			continue
+		}
+		failures++
+		if !isTransient(err) || failures >= maxPollFailures {
+			t.mu.Lock()
+			pending := t.outstanding
+			t.outstanding = map[int]settler{}
+			t.polling = false
+			t.mu.Unlock()
+			for _, f := range pending {
+				f.fail(err)
+			}
+			return
+		}
+		_ = t.c.sleep(ctx, backoff)
+		backoff = min(2*backoff, 10*time.Second)
+	}
+}
+
+func (t *Trainer) take(seq int) settler {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	f := t.outstanding[seq]
+	delete(t.outstanding, seq)
+	return f
+}
+
+func (t *Trainer) pollOnce(ctx context.Context, lowest int) error {
+	page, err := t.c.API.ListTrainerOps(ctx, t.ID, &generated.ListTrainerOpsParams{AfterSeq: ptr(lowest - 1), Wait: ptr(longPollS), Limit: ptr(200)})
+	if err != nil {
+		return err
+	}
+	for i := range page.Data {
+		op := &page.Data[i]
+		if !finished(op) {
+			continue
+		}
+		if f := t.take(op.Seq); f != nil {
+			t.settle(f, op)
+		}
+	}
+	if len(page.Data) == 0 {
+		// A long-poll that answered empty at once (a proxy, an old server) must not spin.
+		return t.c.sleep(ctx, 250*time.Millisecond)
+	}
+	t.mu.Lock()
+	f := t.outstanding[lowest]
+	t.mu.Unlock()
+	if f == nil {
+		return nil
+	}
+	// Finished ops after a still-running one (an abort fails the queued ones first): the
+	// listing would answer at once from now on, so wait on the lowest op itself.
+	known := f.Op()
+	if known == nil {
+		return t.c.sleep(ctx, time.Second)
+	}
+	op, err := t.c.API.GetTrainerOp(ctx, t.ID, known.ID, &generated.GetTrainerOpParams{Wait: ptr(longPollS)})
+	if err != nil {
+		return err
+	}
+	if finished(op) && t.take(lowest) != nil {
+		t.settle(f, op)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- service
+
+// TrainerParams describe a new trainer. Zero values are left to the server's defaults.
+type TrainerParams struct {
+	// Model is a catalog id ("qwen/qwen3-8b"), or a peft_lora artifact ("name@version",
+	// Artifact.Ref()) to keep training with a fresh optimizer.
+	Model string
+	// MaxCostUSD is a hard cap (required): an op that could pass it is refused before it runs.
+	MaxCostUSD float64
+	// Adapter is a LoRA (the server's default: rank 32, alpha 32); MergeOnExport is a recipe option.
+	Adapter *LoRA
+	// IdleTimeoutS parks the trainer after this long with no op (default 300; 30 to 900).
+	IdleTimeoutS int
+	// AutosaveEvery saves the state every N optimizer steps.
+	AutosaveEvery int
+	Name          string
+	// IdempotencyKey makes a retried Create (even from another process) return the same trainer.
+	IdempotencyKey string
+}
+
+func (p TrainerParams) wire(withAdapter bool) (*generated.CreateTrainerRequest, error) {
+	if p.MaxCostUSD <= 0 {
+		return nil, newError("invalid_request", "TrainerParams.MaxCostUSD is required")
+	}
+	req := &generated.CreateTrainerRequest{MaxCostUSD: p.MaxCostUSD, IdleTimeoutS: optInt(p.IdleTimeoutS),
+		AutosaveEvery: optInt(p.AutosaveEvery), Name: optString(p.Name)}
+	if p.Adapter != nil {
+		if !withAdapter {
+			return nil, newError("invalid_request", "a resumed trainer keeps its checkpoint's adapter; Adapter is refused")
+		}
+		if p.Adapter.MergeOnExport {
+			return nil, newError("invalid_request", "LoRA.MergeOnExport is a recipe option; a trainer exports its adapter")
+		}
+		req.Adapter = &generated.TrainerAdapter{Kind: ptr(generated.TrainerAdapterKind("lora")), Rank: optInt(p.Adapter.Rank), Alpha: optInt(p.Adapter.Alpha)}
+	}
+	return req, nil
+}
+
+// TrainersService starts and reads trainers.
+type TrainersService struct{ c *Client }
+
+// Create starts a trainer (queued until a GPU worker loads it; ops can be sent at once).
+func (s *TrainersService) Create(ctx context.Context, p TrainerParams) (*Trainer, error) {
+	api, err := s.c.api()
+	if err != nil {
+		return nil, err
+	}
+	if p.Model == "" {
+		return nil, newError("invalid_request", "TrainerParams.Model is required")
+	}
+	req, err := p.wire(true)
+	if err != nil {
+		return nil, err
+	}
+	if strings.Contains(p.Model, "@") {
+		req.FromArtifact = &p.Model
+	} else {
+		req.Model = &p.Model
+	}
+	t, err := api.CreateTrainer(ctx, req, idempotency(p.IdempotencyKey)...)
+	if err != nil {
+		return nil, err
+	}
+	return s.c.trainer(t), nil
+}
+
+// Resume starts a new trainer from a saved state (SaveState, an autosave, or a lost trainer's
+// checkpoint): weights, AdamW state, pending gradients and step. p.Model and p.Adapter must be empty.
+func (s *TrainersService) Resume(ctx context.Context, checkpoint string, p TrainerParams) (*Trainer, error) {
+	api, err := s.c.api()
+	if err != nil {
+		return nil, err
+	}
+	if p.Model != "" {
+		return nil, newError("invalid_request", "Resume takes its model from the checkpoint; leave TrainerParams.Model empty")
+	}
+	req, err := p.wire(false)
+	if err != nil {
+		return nil, err
+	}
+	req.FromCheckpoint = &checkpoint
+	t, err := api.CreateTrainer(ctx, req, idempotency(p.IdempotencyKey)...)
+	if err != nil {
+		return nil, err
+	}
+	return s.c.trainer(t), nil
+}
+
+// Get fetches a trainer.
+func (s *TrainersService) Get(ctx context.Context, id string) (*Trainer, error) {
+	api, err := s.c.api()
+	if err != nil {
+		return nil, err
+	}
+	t, err := api.GetTrainer(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.c.trainer(t), nil
+}
+
+// TrainerListOptions filter Trainers.List.
+type TrainerListOptions struct {
+	// Search keeps trainers whose name contains it (any case) or whose id is exactly it.
+	Search string
+	// Limit is the page size (default 50, at most 200).
+	Limit int
+}
+
+// List iterates over trainers, newest first.
+func (s *TrainersService) List(ctx context.Context, o TrainerListOptions) iter.Seq2[*Trainer, error] {
+	return paginate(ctx, func(ctx context.Context, cursor *string) ([]*Trainer, *string, error) {
+		api, err := s.c.api()
+		if err != nil {
+			return nil, nil, err
+		}
+		page, err := api.ListTrainers(ctx, &generated.ListTrainersParams{Cursor: cursor, Q: optString(o.Search), Limit: optInt(o.Limit)})
+		if err != nil {
+			return nil, nil, err
+		}
+		out := make([]*Trainer, len(page.Data))
+		for i := range page.Data {
+			out[i] = s.c.trainer(&page.Data[i])
+		}
+		return out, page.NextCursor, nil
+	})
+}
+
+// Close closes a trainer by id (see Trainer.Close).
+func (s *TrainersService) Close(ctx context.Context, id string, abort bool) (*Trainer, error) {
+	api, err := s.c.api()
+	if err != nil {
+		return nil, err
+	}
+	t, err := api.CloseTrainer(ctx, id, &generated.CloseTrainerRequest{Abort: &abort})
+	if err != nil {
+		return nil, err
+	}
+	return s.c.trainer(t), nil
+}

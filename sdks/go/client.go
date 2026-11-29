@@ -45,6 +45,8 @@ type Client struct {
 	Secrets     *SecretsService
 	Sources     *SourcesService
 	Usage       *UsageService
+	// Trainers start LoRAs you drive op by op (custom training loops).
+	Trainers *TrainersService
 
 	baseURL    string
 	apiKey     string
@@ -329,6 +331,7 @@ func NewClient(opts ...Option) *Client {
 	c.Secrets = &SecretsService{c: c}
 	c.Sources = &SourcesService{c: c}
 	c.Usage = &UsageService{c: c}
+	c.Trainers = &TrainersService{c: c}
 	return c
 }
 
