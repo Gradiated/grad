@@ -1056,7 +1056,7 @@ describe("trainers", () => {
     await click(byText(container, ".page-header button", "Close"));
     expect(container.querySelector(".dialog")?.textContent).toContain("Runs the ops already submitted");
     await click(container.querySelector(".dialog input[type=checkbox]"));
-    expect(container.querySelector(".dialog")?.textContent).toContain("Fails the ops not finished yet");
+    expect(container.querySelector(".dialog")?.textContent).toContain("Fails the ops the worker has not started");
     await click(byText(container, ".dialog button", "Abort and close"));
     await waitFor(() => expect(posted).toEqual([`/v1/trainers/${TRAINER.id}/close {"abort":true}`]));
     await waitFor(() => expect(container.querySelector(".dialog")).toBeNull());
