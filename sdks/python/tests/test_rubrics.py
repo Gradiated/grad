@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import unittest
+from typing import Any
 
 import _fakes  # noqa: F401
 
 import grad
-from grad import Judge, Rubric, Scorer, StatefulScorer, Trajectory, validators
+from grad import GroupScorer, Judge, Rubric, Scorer, StatefulScorer, Task, Trajectory, validators
 from grad._generated.client import SCHEMA_ENUMS, SCHEMA_FIELDS
 from grad.rubrics import coerce_rubric, model_ref
 
@@ -120,6 +121,117 @@ class ScorerTests(unittest.TestCase):
             StatefulScorer("needs", fn=lambda t, h: 1.0, requirements=["definitely-not-installed-pkg==1.0"]).check_requirements()
         with self.assertRaises(grad.ScorerError):
             Rubric([StatefulScorer("needs", fn=lambda t, h: 1.0, requirements=["definitely-not-installed-pkg==1.0"])]).check_requirements()
+
+    def test_group_scorer_sync_async_signatures_and_validation(self) -> None:
+        def diversity(trajs: list[Trajectory]) -> list[float]:
+            seen = [t.text for t in trajs]
+            return [1.0 / seen.count(t.text) for t in trajs]
+
+        gs = GroupScorer(diversity, weight=0.4)
+        self.assertEqual(gs.name, "diversity")
+        self.assertEqual(gs.weight, 0.4)
+        self.assertTrue(gs.is_local)
+        self.assertEqual(gs.to_wire_item(), {"name": "diversity", "kind": "code", "runtime": "local", "weight": 0.4})
+        self.assertTrue(set(gs.to_wire_item()) <= ITEM_FIELDS)
+        self.assertEqual(gs.with_weight(0.25).weight, 0.25)
+        self.assertIn("diversity", repr(gs))
+
+        group = [answer("a"), answer("a"), answer("b")]
+        self.assertEqual(gs.score(group), [0.5, 0.5, 1.0])
+
+        # 1-arg callable with optional hyperparameter default must stay 1-arg.
+        def scaled(trajs: list[Trajectory], scale: float = 2.0) -> list[float]:
+            return [scale * i for i in range(len(trajs))]
+
+        self.assertEqual(GroupScorer(scaled).score(group), [0.0, 2.0, 4.0])
+
+        # 2-arg callable receives a task Mapping with attribute access.
+        def matches_task(task: Any, trajs: list[Trajectory]) -> list[float | None]:
+            want = str(task["expected_output"])
+            self.assertEqual(task.expected_output, want)
+            self.assertEqual(task.id, "t1")
+            return [1.0 if t.text == want else None for t in trajs]
+
+        gs_task = GroupScorer(matches_task, name="task_match", weight=0.5)
+        task_obj = Task(id="t1", prompt="q", expected_output="b", metadata={"tag": "math"})
+        self.assertEqual(gs_task.score(group, task=task_obj), [None, None, 1.0])
+        self.assertEqual(gs_task.score(group, task={"id": "t1", "expected_output": "a"}), [1.0, 1.0, None])
+
+        # Async 1-arg and 2-arg group scorers run on the shared _aio loop.
+        async def async_rank(trajs: list[Trajectory]) -> tuple[float, ...]:
+            return tuple(float(len(t.text)) - 0.5 for t in trajs)
+
+        async def async_task_rank(task: Any, trajs: list[Trajectory]) -> list[float]:
+            return [1.0 if t.text == task["expected_output"] else -0.5 for t in trajs]
+
+        self.assertEqual(GroupScorer(async_rank).score([answer("x"), answer("yy")]), [0.5, 1.5])
+        self.assertEqual(GroupScorer(async_task_rank).score([answer("a"), answer("b")], task=task_obj), [-0.5, 1.0])
+
+        # Bool coercion and array-like .tolist() return values.
+        class ArrayLike:
+            def __init__(self, vals: list[Any]) -> None:
+                self._vals = vals
+
+            def tolist(self) -> list[Any]:
+                return list(self._vals)
+
+        self.assertEqual(GroupScorer(lambda ts: [True, False], name="bools").score(group[:2]), [1.0, 0.0])
+        self.assertEqual(GroupScorer(lambda ts: ArrayLike([0.2, 0.8]), name="arr").score(group[:2]), [0.2, 0.8])
+
+        # Construction errors.
+        with self.assertRaises(TypeError):
+            GroupScorer(123)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            GroupScorer(lambda ts: [1.0] * len(ts))  # unnamed lambda
+        with self.assertRaises(ValueError):
+            GroupScorer(lambda: [], name="zero_args")
+        with self.assertRaises(ValueError):
+            GroupScorer(lambda a, b, c: [], name="three_args")
+        with self.assertRaises(ValueError):
+            GroupScorer(diversity, weight=0.0)
+        with self.assertRaises(ValueError):
+            GroupScorer(diversity, name="bad name")
+
+        # Return validation and exception wrapping -> ScorerError.
+        with self.assertRaisesRegex(grad.ScorerError, "returned 1 scores for 2"):
+            GroupScorer(lambda ts: [1.0], name="short").score(group[:2])
+        for bad_ret in ("ab", b"ab", {"a": 1.0}, 42, [float("nan"), 0.0], [float("inf"), 0.0], ["x", 0.0]):
+            with self.subTest(bad_ret=bad_ret), self.assertRaises(grad.ScorerError):
+                GroupScorer(lambda ts, r=bad_ret: r, name="bad").score(group[:2])
+
+        def boom(trajs: list[Trajectory]) -> list[float]:
+            raise RuntimeError("group boom")
+
+        with self.assertRaisesRegex(grad.ScorerError, "RuntimeError: group boom"):
+            GroupScorer(boom).score(group[:2], where="task t0")
+
+        with self.assertRaises(grad.ScorerError):
+            GroupScorer(diversity, requirements=["definitely-not-installed-pkg==1.0"]).check_requirements()
+
+    def test_rubric_with_group_scorer_combine_and_score_group(self) -> None:
+        def bonus(trajs: list[Trajectory]) -> list[float | None]:
+            return [1.0, None]
+
+        rubric = Rubric([Scorer("exact", fn=lambda t: 1.0 if t.text == "ok" else 0.0, weight=3.0), (GroupScorer(bonus), 1.0)])
+        self.assertEqual([g.name for g in rubric.group_scorers], ["bonus"])
+        # score_local skips GroupScorer; combine merges both after score_group.
+        t0, t1, t_err = answer("ok"), answer("no"), Trajectory(finish_reason="error", error="boom")
+        t0.scores = rubric.score_local(t0)
+        t1.scores = rubric.score_local(t1)
+        self.assertEqual(t0.scores, {"exact": 1.0})
+        self.assertEqual(t1.scores, {"exact": 0.0})
+        rubric.score_group([t0, t_err, t1])
+        self.assertEqual(t0.scores, {"exact": 1.0, "bonus": 1.0})
+        self.assertEqual(t0.reward, 1.0)
+        # None omits key from traj.scores and combine counts it as 0.
+        self.assertEqual(t1.scores, {"exact": 0.0})
+        self.assertEqual(t1.reward, 0.0)
+        self.assertEqual(t_err.scores, {})
+        self.assertIsNone(t_err.reward)
+
+        # RouterRecipe rejects GroupScorer cleanly.
+        with self.assertRaises(grad.NotAvailableInV0Error):
+            grad.RouterRecipe(models=["a", "b"], rubric=rubric)
 
 
 class ValidatorTests(unittest.TestCase):

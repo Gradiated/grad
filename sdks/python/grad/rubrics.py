@@ -12,6 +12,9 @@ Where each item runs:
   pulls the model outputs, calls your function and posts the scores.
 * ``StatefulScorer(name, fn=f(traj, handle))`` scores an environment rollout against the
   environment's live state (its handle); it is only usable inside an ``Environment`` rubric.
+* ``GroupScorer(fn, name=..., weight=1.0)`` scores a task's whole rollout group together
+  (``fn(trajectories)`` or ``fn(task, trajectories)``, sync or ``async def``) once all
+  rollouts for that task finish, in both training rollouts and agent evals.
 
 A rubric's one number is :func:`combine`: the weighted mean of the item scores (a missing
 score counts as 0), rounded to 4 decimals exactly as the server does. It is the training
@@ -22,17 +25,20 @@ from __future__ import annotations
 
 import decimal
 import importlib.metadata
+import inspect
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from . import _aio
 from ._errors import NotAvailableInV0Error, ScorerError
+from ._models import AttrDict
 from .records import Trajectory
 from .validators import Validator
 
-__all__ = ["Judge", "Rubric", "Scorer", "StatefulScorer", "coerce_rubric", "combine", "model_ref"]
+__all__ = ["GroupScorer", "Judge", "Rubric", "Scorer", "StatefulScorer", "coerce_rubric", "combine", "model_ref"]
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
 _REQ_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(?:(==|>=|<=|~=|!=|>|<)\s*([^\s;,]+))?")
@@ -262,11 +268,143 @@ class StatefulScorer:
         return f"StatefulScorer({self.name!r}, weight={self.weight})"
 
 
-RubricItem = Judge | Scorer | StatefulScorer
+def _as_group_score(value: Any, name: str, index: int, where: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ScorerError(f"GroupScorer '{name}' returned {value!r} at index {index} for {where}; return finite floats (or None).")
+    return float(value)
+
+
+def _task_mapping(task: Any, record: Mapping[str, Any] | None = None) -> AttrDict:
+    """Build a mapping with attribute access for 2-arg ``GroupScorer(task, trajectories)``."""
+    if isinstance(task, Mapping) and record is None:
+        return task if isinstance(task, AttrDict) else AttrDict(task)
+    out: dict[str, Any] = dict(record) if record is not None else {}
+    if isinstance(task, Mapping):
+        out.update(task)
+    elif task is not None:
+        out.update(
+            {
+                "id": getattr(task, "id", None),
+                "prompt": getattr(task, "prompt", None),
+                "messages": getattr(task, "messages", None),
+                "expected_output": getattr(task, "expected_output", None),
+                "seed": dict(getattr(task, "seed", None) or {}),
+                "metadata": dict(getattr(task, "metadata", None) or {}),
+                "max_turns": getattr(task, "max_turns", None),
+            }
+        )
+    return AttrDict(out)
+
+
+def _takes_task(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    pos = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+    required = [p for p in pos if p.default is inspect.Parameter.empty]
+    if len(required) > 2:
+        raise ValueError(
+            f"GroupScorer '{name}' fn takes {len(required)} required positional arguments; expected fn(trajectories) or fn(task, trajectories)."
+        )
+    if not pos and not has_varargs:
+        raise ValueError(f"GroupScorer '{name}' fn takes no positional arguments; expected fn(trajectories) or fn(task, trajectories).")
+    return len(required) == 2
+
+
+class GroupScorer:
+    """Scores a task's whole rollout group together (diversity, relative ranking, consensus).
+
+    ``fn`` takes either ``(trajectories,)`` or ``(task, trajectories)`` (sync ``def`` or
+    ``async def``, detected from its signature) and returns one finite float (or ``None``,
+    treated as 0 by :func:`combine`) per trajectory. In ``rollout_groups`` /
+    ``iter_rollout_groups`` and agent evals (``client.evals.create(env=...)``), it runs once
+    all rollouts for a task complete, receiving only non-error trajectories (skipped when all
+    failed), merges each returned score under ``name`` into ``traj.scores`` and recomputes
+    ``traj.reward = combine(rubric, traj.scores)``.
+    """
+
+    is_local = True
+
+    def __init__(
+        self,
+        fn: Callable[..., Any],
+        name: str | None = None,
+        weight: float = 1.0,
+        *,
+        requirements: Sequence[str] | None = None,
+    ) -> None:
+        if not callable(fn):
+            raise TypeError(f"GroupScorer fn must be callable, got {type(fn).__name__}.")
+        if name is None:
+            inferred = getattr(fn, "__name__", "")
+            if not isinstance(inferred, str) or not _NAME_RE.match(inferred):
+                raise ValueError(f"GroupScorer could not infer a valid name from {fn!r}; pass name=... explicitly.")
+            name = inferred
+        self.name = _check_name(name, "GroupScorer")
+        self.fn = fn
+        self.weight = _check_weight(weight, f"GroupScorer '{self.name}'")
+        self.requirements = [str(r) for r in (requirements or [])]
+        self._takes_task = _takes_task(fn, self.name)
+
+    def with_weight(self, weight: float) -> GroupScorer:
+        """A copy with another weight."""
+        return GroupScorer(self.fn, name=self.name, weight=weight, requirements=self.requirements)
+
+    def to_wire_item(self) -> dict[str, Any]:
+        """The ``EvalRubricItem`` of an agent eval: a local code item (the SDK posts its scores)."""
+        return {"name": self.name, "kind": "code", "runtime": "local", "weight": self.weight}
+
+    def check_requirements(self) -> None:
+        """Raise :class:`grad.ScorerError` when a declared requirement is not installed locally."""
+        _check_requirements("GroupScorer", self.name, self.requirements)
+
+    def score(
+        self,
+        trajectories: Sequence[Trajectory],
+        *,
+        task: Any = None,
+        record: Mapping[str, Any] | None = None,
+        where: str = "a rollout group",
+    ) -> list[float | None]:
+        """Run the group scorer on ``trajectories`` and return one score per trajectory."""
+        trajs = list(trajectories)
+        try:
+            raw = self.fn(_task_mapping(task, record), trajs) if self._takes_task else self.fn(trajs)
+            raw = _aio.resolve(raw)
+        except ScorerError:
+            raise
+        except Exception as exc:
+            raise ScorerError(f"GroupScorer '{self.name}' raised {type(exc).__name__}: {exc} (on {where}).") from exc
+        if isinstance(raw, (str, bytes, bytearray, Mapping)):
+            raise ScorerError(f"GroupScorer '{self.name}' returned {type(raw).__name__} for {where}; return a sequence of {len(trajs)} floats.")
+        if hasattr(raw, "tolist"):
+            raw = raw.tolist()
+        if not isinstance(raw, Sequence):
+            raise ScorerError(f"GroupScorer '{self.name}' returned {type(raw).__name__} for {where}; return a sequence of {len(trajs)} floats.")
+        if len(raw) != len(trajs):
+            raise ScorerError(f"GroupScorer '{self.name}' returned {len(raw)} scores for {len(trajs)} trajectories (on {where}).")
+        return [_as_group_score(val, self.name, i, where) for i, val in enumerate(raw)]
+
+    def __repr__(self) -> str:
+        fn = getattr(self.fn, "__name__", "fn")
+        return f"GroupScorer({self.name!r}, fn={fn}, weight={self.weight})"
+
+
+RubricItem = Judge | Scorer | StatefulScorer | GroupScorer
 
 
 def _coerce_item(item: Any, index: int) -> RubricItem:
-    if isinstance(item, (Judge, Scorer, StatefulScorer)):
+    if isinstance(item, (Judge, Scorer, StatefulScorer, GroupScorer)):
         return item
     if isinstance(item, tuple) and len(item) == 2:
         inner, weight = item
@@ -318,12 +456,17 @@ class Rubric:
         """The ``Judge`` items."""
         return [item for item in self.items if isinstance(item, Judge)]
 
+    @property
+    def group_scorers(self) -> list[GroupScorer]:
+        """The ``GroupScorer`` items."""
+        return [item for item in self.items if isinstance(item, GroupScorer)]
+
     def to_wire_items(self) -> list[dict[str, Any]]:
         """``EvalRubricItem`` dicts for the server."""
         return [item.to_wire_item() for item in self.items]
 
     def check_requirements(self) -> None:
-        """Verify every local scorer's (including stateful scorers') declared requirements are installed."""
+        """Verify every local scorer's (including stateful and group scorers') declared requirements are installed."""
         for item in self.items:
             check = getattr(item, "check_requirements", None)
             if callable(check):
@@ -336,8 +479,10 @@ class Rubric:
         return {name: s.score(traj, where="a sample record (dry run)") for name, s in self.local_scorers.items()}
 
     def score_local(self, traj: Trajectory, handle: Any = None, *, skip_judges: bool = False) -> dict[str, float]:
-        """Score every non-judge item in this process (environment rollouts). A ``Judge`` raises
-        unless ``skip_judges`` (agent evals, where the server runs it over the trajectory)."""
+        """Score every per-trajectory non-judge item in this process (environment rollouts).
+        ``GroupScorer`` items are skipped here (they run once a task's whole group finishes via
+        :meth:`score_group`). A ``Judge`` raises unless ``skip_judges`` (agent evals, where the
+        server runs it over the trajectory)."""
         out: dict[str, float] = {}
         for item in self.items:
             if isinstance(item, Judge):
@@ -347,8 +492,10 @@ class Rubric:
                     f"Judge '{item.name}' in a training reward",
                     "judges run on the server, over the posted trajectories of an agent eval; a training "
                     "rollout's reward is computed in your process.",
-                    alternative="Score rollouts with a Scorer, StatefulScorer or validator; keep the Judge for evals.",
+                    alternative="Score rollouts with a Scorer, StatefulScorer, GroupScorer or validator; keep the Judge for evals.",
                 )
+            if isinstance(item, GroupScorer):
+                continue
             if isinstance(item, StatefulScorer):
                 out[item.name] = item.score(traj, handle)
             elif isinstance(item.fn, Validator):
@@ -356,6 +503,33 @@ class Rubric:
             else:
                 out[item.name] = item.score(traj, where="a rollout")
         return out
+
+    def score_group(
+        self,
+        trajectories: Sequence[Trajectory],
+        *,
+        task: Any = None,
+        record: Mapping[str, Any] | None = None,
+        where: str = "a rollout group",
+    ) -> None:
+        """Run every :class:`GroupScorer` on the non-error trajectories in ``trajectories``,
+        merge their scores into ``traj.scores``, and recompute ``traj.reward = combine(self, traj.scores)``.
+        Error and timeout trajectories are excluded and left untouched; if none succeeded, every
+        ``GroupScorer`` is skipped."""
+        if not self.group_scorers:
+            return
+        ok = [t for t in trajectories if not t.failed]
+        if not ok:
+            return
+        for scorer in self.group_scorers:
+            values = scorer.score(ok, task=task, record=record, where=where)
+            for traj, val in zip(ok, values):
+                if val is None:
+                    traj.scores.pop(scorer.name, None)
+                else:
+                    traj.scores[scorer.name] = val
+        for traj in ok:
+            traj.reward = combine(self, traj.scores)
 
     def overall(self, scores: Mapping[str, float]) -> float:
         """:func:`combine` of ``scores`` with this rubric."""

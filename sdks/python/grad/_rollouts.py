@@ -470,7 +470,8 @@ def iter_rollout_groups(
         raise ValueError("timeout_s must be positive.")
     if max_turns is not None and (isinstance(max_turns, bool) or max_turns < 1):
         raise ValueError("max_turns must be at least 1.")
-    work = [(t, task, s) for t, task in enumerate(tasks_of(tasks)) for s in range(group_size)]
+    task_list = tasks_of(tasks)
+    work = [(t, task, s) for t, task in enumerate(task_list) for s in range(group_size)]
     if env.rubric is not None and env.rubric.judges and not judges:
         names = ", ".join(j.name for j in env.rubric.judges)
         raise ValueError(f"The rubric's Judge items ({names}) run only in evals; a training reward is computed in your process. Use a Scorer or validator.")
@@ -498,7 +499,11 @@ def iter_rollout_groups(
             group[traj.sample_index or 0] = traj
             if all(t is not None for t in group):
                 groups.pop(key)
-                yield [t for t in group if t is not None]
+                ready = [t for t in group if t is not None]
+                if env.rubric is not None and env.rubric.group_scorers:
+                    task = task_list[key]
+                    env.rubric.score_group(ready, task=task, where=f"task {task.id or key}")
+                yield ready
 
 
 def run_rollouts(

@@ -442,6 +442,8 @@ class _EnvEvalRun:
         ran = 0
         buffer: list[dict[str, Any]] = []
         last = time.monotonic()
+        rubric = self.env.rubric
+        has_group_scorers = rubric is not None and bool(rubric.group_scorers)
         if total > 0:
             rollouts = run_rollouts(
                 self.env,
@@ -460,15 +462,52 @@ class _EnvEvalRun:
                 metadata={"eval_id": ev.id, **({"workspace_id": ev.workspace_id} if ev.workspace_id else {})},
             )
             with contextlib.closing(rollouts):
-                for k, traj in rollouts:
-                    task, record = tasks[traj.task_index or 0]
-                    buffer.append(_output(labels[k], task, record, traj))
-                    ran += 1
-                    if on_progress is not None:
-                        on_progress(ran, total)
-                    if len(buffer) >= OUTPUTS_PER_REQUEST or time.monotonic() - last > FLUSH_S:
-                        self.post(ev.id, buffer)
-                        buffer, last = [], time.monotonic()
+                if has_group_scorers:
+                    expected: dict[tuple[int, int], list[int]] = {}
+                    for k, items in enumerate(work_by_policy):
+                        for t_idx, _, s_idx in items:
+                            expected.setdefault((k, t_idx), []).append(s_idx)
+                    for s_list in expected.values():
+                        s_list.sort()
+                    pending: dict[tuple[int, int], dict[int, Trajectory]] = {}
+                    for k, traj in rollouts:
+                        t_idx = traj.task_index or 0
+                        s_idx = traj.sample_index or 0
+                        ran += 1
+                        if on_progress is not None:
+                            on_progress(ran, total)
+                        bucket = pending.setdefault((k, t_idx), {})
+                        bucket[s_idx] = traj
+                        want = expected[(k, t_idx)]
+                        if len(bucket) == len(want):
+                            pending.pop((k, t_idx))
+                            group = [bucket[s] for s in want]
+                            task, record = tasks[t_idx]
+                            assert rubric is not None
+                            rubric.score_group(
+                                group,
+                                task=task,
+                                record=record,
+                                where=f"eval {ev.id} model {labels[k]} task {task.id or t_idx}",
+                            )
+                            if buffer and len(buffer) + len(group) > OUTPUTS_PER_REQUEST:
+                                self.post(ev.id, buffer)
+                                buffer, last = [], time.monotonic()
+                            for item in group:
+                                buffer.append(_output(labels[k], task, record, item))
+                            if len(buffer) >= OUTPUTS_PER_REQUEST or time.monotonic() - last > FLUSH_S:
+                                self.post(ev.id, buffer)
+                                buffer, last = [], time.monotonic()
+                else:
+                    for k, traj in rollouts:
+                        task, record = tasks[traj.task_index or 0]
+                        buffer.append(_output(labels[k], task, record, traj))
+                        ran += 1
+                        if on_progress is not None:
+                            on_progress(ran, total)
+                        if len(buffer) >= OUTPUTS_PER_REQUEST or time.monotonic() - last > FLUSH_S:
+                            self.post(ev.id, buffer)
+                            buffer, last = [], time.monotonic()
         self.post(ev.id, buffer)
         self.client.wire.complete_eval(ev.id, {})
         return ran

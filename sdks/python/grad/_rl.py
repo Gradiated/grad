@@ -15,17 +15,18 @@ from typing import Any
 
 from ._rollouts import rollout_metrics
 from .records import Trajectory
-from .specs import advantages
+from .specs import KL, advantages
 from .trainers import Datum, _values
 
-__all__ = ["Batch", "mean_reward", "recompute_logprobs", "with_advantages"]
+__all__ = ["Batch", "KL", "mean_reward", "recompute_logprobs", "with_advantages"]
 
 
 class Batch(builtins.list[Datum]):
     """The datums of rollout groups, ready for ``forward_backward``. ``temperature`` is the
     sampling temperature (``forward_backward`` uses it), ``sources[i]`` is datum ``i``'s
     ``(trainer_id, snapshot_seq)`` and ``metrics`` the rollouts' rates (``rollout_metrics``)
-    plus ``groups``, ``groups_used``, ``groups_skipped`` and ``datums``."""
+    plus ``groups``, ``groups_used``, ``groups_skipped``, ``datums`` and (when ``kl=`` is used)
+    ``kl_policy_ref`` and ``kl_policy_ref_v2``."""
 
     def __init__(self, datums: Iterable[Datum] = (), *, temperature: float = 1.0, sources: Sequence[tuple[str | None, int | None]] = (), metrics: dict[str, float] | None = None) -> None:
         super().__init__(datums)
@@ -44,7 +45,77 @@ def _skip_threshold(skip_zero_var: float | bool | None) -> float | None:
     return float(skip_zero_var)
 
 
-def with_advantages(groups: Sequence[Sequence[Trajectory]], estimator: Any = None, *, skip_zero_var: float | bool | None = 1e-6) -> Batch:
+def _apply_kl(datums: list[Datum], temperature: float, kl: KL) -> tuple[list[Datum], dict[str, float]]:
+    weights_list = [_values(d.weights) for d in datums]
+    if not any(t > 0 and float(w) != 0.0 for ws in weights_list for t, w in enumerate(ws)):
+        return datums, {"kl_policy_ref": 0.0, "kl_policy_ref_v2": 0.0}
+
+    out = kl.trainer.forward(list(datums), weights=kl.weights, temperature=temperature).result()
+    ref_lps = [_values(lp) for lp in out.logprobs]
+    if len(ref_lps) != len(datums):
+        raise ValueError(f"KL reference forward returned {len(ref_lps)} logprob rows for {len(datums)} datums.")
+
+    slp_list = [_values(d.sampling_logprobs) for d in datums]
+    adv_list = [_values(d.advantages) for d in datums]
+
+    total_w = 0.0
+    sum_w_diff = 0.0
+    sum_w_diff_sq = 0.0
+    for i, (ws, slps, rlps, advs) in enumerate(zip(weights_list, slp_list, ref_lps, adv_list)):
+        n = len(ws)
+        if len(rlps) != n or len(slps) != n or len(advs) != n:
+            raise ValueError(
+                f"KL reference logprobs length mismatch on datum {i}: "
+                f"weights={n}, sampling_logprobs={len(slps)}, ref_logprobs={len(rlps)}, advantages={len(advs)}."
+            )
+        for t in range(1, n):
+            w = float(ws[t])
+            if w == 0.0:
+                continue
+            slp = float(slps[t])
+            rlp = float(rlps[t])
+            diff = slp - rlp
+            if not (math.isfinite(w) and math.isfinite(slp) and math.isfinite(rlp) and math.isfinite(diff)):
+                raise ValueError(f"Non-finite logprob or weight at datum {i} token {t} during KL advantage shaping.")
+            total_w += w
+            sum_w_diff += w * diff
+            sum_w_diff_sq += w * diff * diff
+
+    if not math.isfinite(total_w) or total_w == 0.0:
+        return datums, {"kl_policy_ref": 0.0, "kl_policy_ref_v2": 0.0}
+
+    avg_diff = sum_w_diff / total_w
+    kl_v2 = 0.5 * (sum_w_diff_sq / total_w)
+
+    shaped: list[Datum] = []
+    for d, ws, slps, rlps, advs in zip(datums, weights_list, slp_list, ref_lps, adv_list):
+        n = len(ws)
+        new_adv = [0.0] * n
+        running = 0.0
+        for t in range(n - 1, 0, -1):
+            if float(ws[t]) != 0.0:
+                diff = float(slps[t]) - float(rlps[t])
+                pen = kl.coef * (avg_diff - diff)
+                running = pen + kl.discount * running if kl.discount > 0.0 else pen
+                new_adv[t] = float(advs[t]) + running
+        shaped.append(
+            Datum(
+                tokens=list(_values(d.tokens)),
+                weights=list(ws),
+                sampling_logprobs=list(slps),
+                advantages=new_adv,
+            )
+        )
+    return shaped, {"kl_policy_ref": avg_diff, "kl_policy_ref_v2": kl_v2}
+
+
+def with_advantages(
+    groups: Sequence[Sequence[Trajectory]],
+    estimator: Any = None,
+    *,
+    skip_zero_var: float | bool | None = 1e-6,
+    kl: KL | None = None,
+) -> Batch:
     """Turn rollout groups into a :class:`Batch`: each trajectory's advantage (``estimator`` of
     its group's rewards, default ``advantages.GroupStd()``) on every sampled token of each of its
     segments.
@@ -56,10 +127,13 @@ def with_advantages(groups: Sequence[Sequence[Trajectory]], estimator: Any = Non
       billed), and ``True`` uses the default ``1e-6`` threshold.
     * It refuses rollouts sampled with ``top_p != 1`` (the logprobs are not the policy's),
       rollouts at different temperatures, and rollouts without tokens (``policies.OpenAI``).
-
-    Every argument after ``groups`` is keyword-only, so a KL penalty can come later as one
-    more (``kl=``) without breaking calls.
+    * Pass ``kl=grad.KL(trainer, coef=..., weights="base", discount=0.0)`` to shape per-token
+      advantages with a zero-centered KL penalty to reference weights via a single ``forward``
+      call on ``trainer`` at the batch temperature, recording ``kl_policy_ref`` and
+      ``kl_policy_ref_v2`` in ``batch.metrics``.
     """
+    if kl is not None and not isinstance(kl, KL):
+        raise TypeError(f"kl must be a grad.KL instance or None, got {type(kl).__name__}.")
     estimator = advantages.GroupStd() if estimator is None else estimator
     threshold = _skip_threshold(skip_zero_var)
     temperatures = set()
@@ -105,9 +179,13 @@ def with_advantages(groups: Sequence[Sequence[Trajectory]], estimator: Any = Non
                 sources.append((t.policy.get("trainer_id"), t.policy.get("snapshot_seq")))
     if len(temperatures) > 1:
         raise ValueError(f"The rollouts were sampled at different temperatures ({sorted(temperatures)}); train each temperature's batch separately.")
+    temperature = temperatures.pop() if temperatures else 1.0
     metrics = rollout_metrics(groups)
     metrics.update({"groups": float(len(groups)), "groups_used": float(used), "groups_skipped": float(skipped), "datums": float(len(datums))})
-    return Batch(datums, temperature=temperatures.pop() if temperatures else 1.0, sources=sources, metrics=metrics)
+    if kl is not None and kl.coef > 0.0 and datums:
+        datums, kl_metrics = _apply_kl(datums, temperature, kl)
+        metrics.update(kl_metrics)
+    return Batch(datums, temperature=temperature, sources=sources, metrics=metrics)
 
 
 def _std(values: Sequence[float]) -> float:

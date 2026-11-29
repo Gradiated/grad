@@ -605,6 +605,262 @@ class Advantages(unittest.TestCase):
         with self.assertRaises(ValueError):
             calc_env().rollout_groups(RecordingPolicy(), TASKS[:1], group_size=1, preserve_thinking="yes")  # type: ignore[arg-type]
 
+    def test_kl_exports_and_validation(self) -> None:
+        from grad import KL, _rl
+
+        self.assertIs(grad.KL, _rl.KL)
+        self.assertIs(grad.KL, advantages.KL)
+
+        class FakeTrainer:
+            def forward(self, data: Any, weights: Any = "current", *, temperature: float | None = None) -> Any:
+                raise AssertionError("should not be called")
+
+        t: Any = FakeTrainer()
+        kl = KL(trainer=t, coef=0.05)
+        self.assertEqual((kl.coef, kl.weights, kl.discount), (0.05, "base", 0.0))
+        self.assertEqual(KL(t, 0.1, weights="initial", discount=0.9).weights, "initial")
+        self.assertEqual(KL(t, 0.1, weights="snapshot:12").weights, "snapshot:12")
+
+        # Snapshot object normalized to "snapshot:<seq>".
+        snap = grad.Snapshot(t, mock.Mock(seq=7, _done=False, _error=None))
+        self.assertEqual(KL(t, 0.1, weights=snap).weights, "snapshot:7")
+
+        with self.assertRaises(TypeError):
+            KL(trainer=object(), coef=0.1)  # type: ignore[arg-type]
+        for bad_coef in (-0.01, float("nan"), float("inf"), True, "0.1"):
+            with self.subTest(bad_coef=bad_coef), self.assertRaises(ValueError):
+                KL(trainer=t, coef=bad_coef)  # type: ignore[arg-type]
+        for bad_discount in (-0.1, 1.0, 1.5, float("nan"), float("inf"), False):
+            with self.subTest(bad_discount=bad_discount), self.assertRaises(ValueError):
+                KL(trainer=t, coef=0.1, discount=bad_discount)  # type: ignore[arg-type]
+        for bad_weights in ("", "   ", "bogus", "snapshot:0", "snapshot:-1", "snapshot:abc"):
+            with self.subTest(bad_weights=bad_weights), self.assertRaises(ValueError):
+                KL(trainer=t, coef=0.1, weights=bad_weights)
+        with self.assertRaises(TypeError):
+            KL(trainer=t, coef=0.1, weights=123)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            grad.with_advantages([[traj(1.0), traj(0.0)]], kl="bad")  # type: ignore[arg-type]
+
+    def test_kl_exact_math_discount_zero_and_nonzero_and_edge_cases(self) -> None:
+        from grad import KL
+
+        class RecordingTrainer:
+            def __init__(self, ref_logprobs: list[list[float]]) -> None:
+                self.ref_logprobs = ref_logprobs
+                self.calls: list[dict[str, Any]] = []
+
+            def forward(self, data: Any, weights: Any = "current", *, temperature: float | None = None) -> Any:
+                self.calls.append({"data": list(data), "weights": weights, "temperature": temperature})
+                out = mock.Mock(logprobs=self.ref_logprobs)
+                return mock.Mock(result=lambda: out)
+
+        def make_traj(reward: float, segs: list[tuple[list[int], list[float], list[float]]], *, temperature: float = 0.7) -> Trajectory:
+            t = Trajectory(reward=reward, finish_reason="done", sampling={"temperature": temperature, "top_p": 1.0}, policy={"trainer_id": "trn_1", "snapshot_seq": 3})
+            for toks, ws, slps in segs:
+                t.segments.append(grad.TokenSegment(tokens=list(toks), weights=list(ws), sampling_logprobs=list(slps), turn_ids=[-1 if w == 0 else 0 for w in ws]))
+            return t
+
+        # 1. Exact math for discount=0.0, temperature forwarding, weights="initial", no input mutation.
+        t0 = make_traj(1.0, [([10, 11, 12, 13], [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, -1.0, -2.0])])
+        t1 = make_traj(0.0, [([10, 11, 14, 15], [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, -0.5, -1.5])])
+        orig_seg0 = list(t0.segments[0].sampling_logprobs)
+        ref = [[0.0, 0.0, -1.5, -1.0], [0.0, 0.0, -2.0, -1.5]]
+        trainer: Any = RecordingTrainer(ref)
+        batch = grad.with_advantages([[t0, t1]], advantages.GroupMean(), kl=KL(trainer, coef=0.2, weights="initial", discount=0.0))
+        self.assertEqual(len(trainer.calls), 1)
+        self.assertEqual(trainer.calls[0]["weights"], "initial")
+        self.assertEqual(trainer.calls[0]["temperature"], 0.7)
+        # diffs: [0.5, -1.0, 1.5, 0.0] -> avg_diff = 0.25, kl_v2 = 0.5 * (0.25 + 1.0 + 2.25 + 0) / 4 = 0.4375
+        self.assertAlmostEqual(batch.metrics["kl_policy_ref"], 0.25, places=12)
+        self.assertAlmostEqual(batch.metrics["kl_policy_ref_v2"], 0.4375, places=12)
+        for got, want in zip(batch[0].advantages, [0.0, 0.0, 0.5 + 0.2 * (0.25 - 0.5), 0.5 + 0.2 * (0.25 - (-1.0))]):
+            self.assertAlmostEqual(got, want, places=12)
+        for got, want in zip(batch[1].advantages, [0.0, 0.0, -0.5 + 0.2 * (0.25 - 1.5), -0.5 + 0.2 * (0.25 - 0.0)]):
+            self.assertAlmostEqual(got, want, places=12)
+        self.assertEqual(t0.segments[0].sampling_logprobs, orig_seg0)
+
+        # 2. Exact math for discount=0.9 over multi-turn action positions (obs tokens stay 0.0 and don't decay).
+        tm0 = make_traj(1.0, [([10, 11, 12, 13, 14, 15, 16], [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0], [0.0, 0.0, -1.0, -2.0, 0.0, 0.0, -0.5])])
+        tm1 = make_traj(0.0, [([10, 11, 17], [0.0, 0.0, 1.0], [0.0, 0.0, -1.5])])
+        ref_disc = [[0.0, 0.0, -1.5, -1.0, 0.0, 0.0, -2.0], [0.0, 0.0, -1.5]]
+        trainer_disc: Any = RecordingTrainer(ref_disc)
+        batch_disc = grad.with_advantages([[tm0, tm1]], advantages.GroupMean(), kl=KL(trainer_disc, coef=0.2, weights="snapshot:9", discount=0.9))
+        self.assertEqual(trainer_disc.calls[0]["weights"], "snapshot:9")
+        self.assertAlmostEqual(batch_disc.metrics["kl_policy_ref"], 0.25, places=12)
+        # datum 0 raw pens at action pos (2, 3, 6): (-0.05, +0.25, -0.25)
+        # discounted reverse cumsum: g6 = -0.25, g3 = 0.25 + 0.9*(-0.25) = 0.025, g2 = -0.05 + 0.9*0.025 = -0.0275
+        want0 = [0.0, 0.0, 0.5 - 0.0275, 0.5 + 0.025, 0.0, 0.0, 0.5 - 0.25]
+        for got, want in zip(batch_disc[0].advantages, want0):
+            self.assertAlmostEqual(got, want, places=12)
+        # datum 1 raw pen at pos 2: +0.05
+        for got, want in zip(batch_disc[1].advantages, [0.0, 0.0, -0.5 + 0.05]):
+            self.assertAlmostEqual(got, want, places=12)
+
+        # 3. Multi-segment trajectory (2 segments on t_multi -> 3 datums total in 1 forward call).
+        t_multi = make_traj(
+            1.0,
+            [
+                ([1, 2, 3], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]),
+                ([4, 5, 6], [0.0, 0.0, 1.0], [0.0, 0.0, -2.0]),
+            ],
+        )
+        t_other = make_traj(0.0, [([7, 8, 9], [0.0, 0.0, 1.0], [0.0, 0.0, -1.5])])
+        trainer_multi: Any = RecordingTrainer([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0], [0.0, 0.0, -1.5]])
+        batch_multi = grad.with_advantages([[t_multi, t_other]], advantages.GroupMean(), kl=KL(trainer_multi, coef=0.3, weights="base"))
+        self.assertEqual(len(trainer_multi.calls), 1)
+        self.assertEqual(len(trainer_multi.calls[0]["data"]), 3)
+        self.assertEqual(len(batch_multi), 3)
+        # diffs: [0.0, -1.0, 0.0] -> avg_diff = -1/3
+        self.assertAlmostEqual(batch_multi.metrics["kl_policy_ref"], -1.0 / 3.0, places=12)
+        self.assertAlmostEqual(batch_multi[0].advantages[2], 0.5 + 0.3 * (-1.0 / 3.0 - 0.0), places=12)
+        self.assertAlmostEqual(batch_multi[1].advantages[2], 0.5 + 0.3 * (-1.0 / 3.0 - (-1.0)), places=12)
+        self.assertAlmostEqual(batch_multi[2].advantages[2], -0.5 + 0.3 * (-1.0 / 3.0 - 0.0), places=12)
+
+        # 4. coef=0.0 and empty batch: zero RPC calls, kl_policy_ref omitted.
+        noop_trainer: Any = RecordingTrainer([])
+        b_zero = grad.with_advantages([[t0, t1]], advantages.GroupMean(), kl=KL(noop_trainer, coef=0.0))
+        self.assertEqual(noop_trainer.calls, [])
+        self.assertNotIn("kl_policy_ref", b_zero.metrics)
+        self.assertEqual(b_zero[0].advantages, [0.0, 0.0, 0.5, 0.5])
+
+        b_empty = grad.with_advantages([], kl=KL(noop_trainer, coef=0.1))
+        self.assertEqual(noop_trainer.calls, [])
+        self.assertNotIn("kl_policy_ref", b_empty.metrics)
+
+        # 5. All zero-weight datums: zero RPC calls, kl_policy_ref=0.0; mixed zero-weight datum stays 0.0.
+        tz0 = make_traj(1.0, [([1, 2, 3], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])])
+        tz1 = make_traj(0.0, [([1, 2, 3], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])])
+        b_all_zero = grad.with_advantages([[tz0, tz1]], advantages.GroupMean(), kl=KL(noop_trainer, coef=0.1))
+        self.assertEqual(noop_trainer.calls, [])
+        self.assertEqual(b_all_zero.metrics["kl_policy_ref"], 0.0)
+        self.assertEqual(b_all_zero.metrics["kl_policy_ref_v2"], 0.0)
+
+        trainer_mixed: Any = RecordingTrainer([[0.0, 0.0, 0.0], [0.0, 0.0, -2.0, -1.5]])
+        b_mixed = grad.with_advantages([[tz0, t1]], advantages.GroupMean(), kl=KL(trainer_mixed, coef=0.1))
+        self.assertEqual(b_mixed[0].advantages, [0.0, 0.0, 0.0])
+        self.assertAlmostEqual(b_mixed.metrics["kl_policy_ref"], 0.75, places=12)
+
+        # 6. NaN/Inf and shape mismatch guards.
+        bad_nan: Any = RecordingTrainer([[0.0, 0.0, float("nan"), -1.0], [0.0, 0.0, -2.0, -1.5]])
+        with self.assertRaisesRegex(ValueError, "Non-finite"):
+            grad.with_advantages([[t0, t1]], advantages.GroupMean(), kl=KL(bad_nan, coef=0.1))
+
+        bad_rows: Any = RecordingTrainer([[0.0, 0.0, -1.5, -1.0]])
+        with self.assertRaisesRegex(ValueError, "returned 1 logprob rows"):
+            grad.with_advantages([[t0, t1]], advantages.GroupMean(), kl=KL(bad_rows, coef=0.1))
+
+        bad_len: Any = RecordingTrainer([[0.0, 0.0, -1.5], [0.0, 0.0, -2.0, -1.5]])
+        with self.assertRaisesRegex(ValueError, "length mismatch"):
+            grad.with_advantages([[t0, t1]], advantages.GroupMean(), kl=KL(bad_len, coef=0.1))
+
+    def test_group_scorer_in_rollout_groups_and_failures(self) -> None:
+        # 1. Weighted combination of per-trajectory Scorer + sync & async GroupScorer (1-arg and 2-arg).
+        seen_tasks: list[tuple[str | None, int]] = []
+
+        def unique_answer(trajs: list[Trajectory]) -> list[float]:
+            texts = [t.text for t in trajs]
+            return [1.0 / texts.count(t.text) for t in trajs]
+
+        async def task_bonus(task: Any, trajs: list[Trajectory]) -> list[float | None]:
+            seen_tasks.append((task["id"], len(trajs)))
+            return [1.0 if i == 0 else None for i in range(len(trajs))]
+
+        rubric = Rubric(
+            [
+                Scorer("correct", fn=correct, weight=2.0),
+                grad.GroupScorer(unique_answer, weight=1.0),
+                grad.GroupScorer(task_bonus, weight=1.0),
+            ]
+        )
+        env = environments.Tools([calculator], rubric=rubric, max_turns=4)
+        groups = env.rollout_groups(CalcPolicy(wrong={"x"}), TASKS[:2], group_size=2, seed=1)
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(sorted(seen_tasks), [("t0", 2), ("t1", 2)])
+        for g in groups:
+            # With wrong={"x"} and seed=1, sample 0 answers "0" and sample 1 answers the real result -> distinct texts -> unique_answer=1.0 each.
+            self.assertEqual(g[0].scores, {"correct": 0.0, "unique_answer": 1.0, "task_bonus": 1.0})
+            self.assertEqual(g[0].reward, grad.combine(rubric, g[0].scores))
+            self.assertEqual(g[1].scores, {"correct": 1.0, "unique_answer": 1.0})
+            self.assertEqual(g[1].reward, grad.combine(rubric, g[1].scores))
+        # Identical answers (no wrong) get unique_answer = 0.5 each, and GroupScorer rewards feed straight into with_advantages.
+        same_groups = env.rollout_groups(CalcPolicy(), TASKS[:1], group_size=2, seed=1)
+        self.assertEqual(same_groups[0][0].scores["unique_answer"], 0.5)
+        self.assertEqual(same_groups[0][1].scores["unique_answer"], 0.5)
+        batch = grad.with_advantages(same_groups, advantages.GroupMean())
+        self.assertEqual(len(batch), 2)
+
+        # 2. Partial error/timeout trajectories excluded from GroupScorer; all-failed group skips GroupScorer.
+        group_calls: list[int] = []
+
+        def record_group(trajs: list[Trajectory]) -> list[float]:
+            group_calls.append(len(trajs))
+            return [0.8 for _ in trajs]
+
+        class FlakyEnv(Environment[str]):
+            def __init__(self) -> None:
+                super().__init__(rubric=Rubric([Scorer("base", fn=lambda t: 0.4, weight=1.0), grad.GroupScorer(record_group, weight=1.0)]))
+                self._n = 0
+                self._lock = threading.Lock()
+
+            def setup(self, task: Task, rollout_id: str) -> str:
+                return str(task.id)
+
+            def step(self, handle: str, action: grad.Action) -> Observation:
+                if handle == "t1":
+                    raise RuntimeError("all fail on t1")
+                with self._lock:
+                    idx = self._n
+                    self._n += 1
+                if idx == 0:
+                    raise RuntimeError("one fails on t0")
+                return Observation(done=True)
+
+        partial_groups = FlakyEnv().rollout_groups(CalcPolicy(), TASKS[:2], group_size=3, max_concurrency=3)
+        # t0 had 2 ok + 1 error -> GroupScorer called once with len 2; t1 had 0 ok -> skipped!
+        self.assertEqual(group_calls, [2])
+        ok_t0 = [t for t in partial_groups[0] if not t.failed]
+        err_t0 = [t for t in partial_groups[0] if t.failed]
+        self.assertEqual(len(ok_t0), 2)
+        self.assertEqual(len(err_t0), 1)
+        for t in ok_t0:
+            self.assertEqual(t.scores, {"base": 0.4, "record_group": 0.8})
+            self.assertEqual(t.reward, 0.6)
+        self.assertEqual(err_t0[0].scores, {})
+        self.assertIsNone(err_t0[0].reward)
+        self.assertTrue(all(t.failed and t.reward is None for t in partial_groups[1]))
+
+        # 3. GroupScorer exception raises ScorerError and tears down all in-flight handles cleanly.
+        torn: list[str] = []
+        torn_lock = threading.Lock()
+
+        def failing_group(trajs: list[Trajectory]) -> list[float]:
+            raise ValueError("bad group")
+
+        class SlowTeardownEnv(Environment[str]):
+            def __init__(self) -> None:
+                super().__init__(rubric=Rubric([grad.GroupScorer(failing_group)]))
+
+            def setup(self, task: Task, rollout_id: str) -> str:
+                return f"{task.id}:{rollout_id}"
+
+            def step(self, handle: str, action: grad.Action) -> Observation:
+                if not handle.startswith("t0:"):
+                    time.sleep(0.15)
+                return Observation(done=True)
+
+            def teardown(self, handle: str) -> None:
+                with torn_lock:
+                    torn.append(handle)
+
+        with self.assertRaisesRegex(grad.ScorerError, "ValueError: bad group"):
+            SlowTeardownEnv().rollout_groups(CalcPolicy(), TASKS[:2], group_size=1, max_concurrency=2)
+        self.assertEqual(len(torn), 2)
+
+        # 4. Judge is still refused in rollout_groups even when paired with GroupScorer.
+        env_judge = environments.Tools([calculator], rubric=Rubric([grad.GroupScorer(unique_answer), grad.Judge(model="qwen/qwen3-32b")]))
+        with self.assertRaisesRegex(ValueError, "Judge items"):
+            env_judge.rollout_groups(CalcPolicy(), TASKS[:1], group_size=2)
+
 
 class Patches(unittest.TestCase):
     def test_teardown_timeout_constant_bounds_the_stop(self) -> None:

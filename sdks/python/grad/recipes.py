@@ -20,7 +20,7 @@ from typing import Any, ClassVar, Literal
 from ._errors import NotAvailableInV0Error
 from ._generated.client import SCHEMA_FIELDS
 from .records import Context
-from .rubrics import coerce_rubric, model_ref
+from .rubrics import StatefulScorer, coerce_rubric, model_ref
 from .specs import AdamWSpec, AdapterSpec, LoggerSpec, LossSpec, PoolingSpec, SplitSpec, adapters
 
 __all__ = [
@@ -324,7 +324,7 @@ class RouterRecipe(Recipe):
         super().__post_init__()
         if self.rubric is not None and not isinstance(self.rubric, str):
             rubric = coerce_rubric(self.rubric)
-            if rubric.local_scorers:
+            if rubric.local_scorers or rubric.group_scorers or any(isinstance(i, StatefulScorer) for i in rubric.items):
                 raise _unsupported(
                     "RouterRecipe",
                     "rubric=Scorer(fn=...)",

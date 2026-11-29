@@ -364,6 +364,82 @@ class EnvEvalClient(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "agent evals"):
             client.evals.create(models=["m1"], dataset="calc", thinking="off")
 
+    def test_group_scorer_in_env_evals(self) -> None:
+        records = [
+            {"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output, "category": "arith"}
+            for t in TASKS[:2]
+        ]
+        server = FakeEnvEvalServer(datasets={"calc": records})
+        client, _ = wire_env_eval_client(server)
+
+        seen_groups: list[tuple[str, int, str]] = []
+
+        async def group_bonus(task: Any, trajs: list[Trajectory]) -> list[float | None]:
+            seen_groups.append((str(task["id"]), len(trajs), str(task["category"])))
+            return [0.5 if i == 0 else None for i in range(len(trajs))]
+
+        rubric = Rubric([Scorer("correct", fn=correct, weight=1.0), grad.GroupScorer(group_bonus, weight=1.0)])
+        env = environments.Tools([calculator], rubric=rubric, max_turns=4)
+        p1 = CalcPolicy()
+        p1.label = "m1"
+        p2 = CalcPolicy(wrong={"all"})
+        p2.label = "m2"
+
+        seen_progress: list[tuple[int, int]] = []
+        ev = client.evals.create(env=env, dataset="calc", models=[p1, p2], samples=2, seed=1).wait(
+            on_progress=lambda d, tot: seen_progress.append((d, tot))
+        )
+        self.assertEqual(ev.status, "completed")
+        self.assertEqual(seen_progress[-1], (8, 8))
+        self.assertEqual(
+            server.create_bodies[-1]["rubric"],
+            [
+                {"name": "correct", "kind": "code", "runtime": "local", "weight": 1.0},
+                {"name": "group_bonus", "kind": "code", "runtime": "local", "weight": 1.0},
+            ],
+        )
+        self.assertEqual(len(seen_groups), 4)
+        self.assertTrue(all(cnt == 2 and cat == "arith" for _, cnt, cat in seen_groups))
+        self.assertEqual(server.outputs[ev.id][("m1", 0, 0)]["scores"], {"correct": 1.0, "group_bonus": 0.5})
+        self.assertEqual(server.outputs[ev.id][("m1", 0, 1)]["scores"], {"correct": 1.0})
+        self.assertEqual(server.outputs[ev.id][("m2", 0, 0)]["scores"], {"correct": 0.0, "group_bonus": 0.5})
+        self.assertEqual(server.outputs[ev.id][("m2", 0, 1)]["scores"], {"correct": 1.0})
+
+        # samples=1 invokes GroupScorer cleanly, and Judge + GroupScorer works together.
+        server_j = FakeEnvEvalServer(datasets={"calc": records[:1]}, judge_transition=True)
+        client_j, _ = wire_env_eval_client(server_j)
+        env_j = environments.Tools(
+            [calculator],
+            rubric=Rubric(
+                [Scorer("correct", fn=correct), grad.GroupScorer(lambda ts: [0.6] * len(ts), name="grp"), Judge(model="qwen/qwen3-32b")]
+            ),
+            max_turns=4,
+        )
+        ev_j = client_j.evals.create(env=env_j, dataset="calc", models=[p1], samples=1).wait()
+        self.assertEqual(ev_j.status, "completed")
+        self.assertEqual(server_j.outputs[ev_j.id][("m1", 0, 0)]["scores"], {"correct": 1.0, "grp": 0.6})
+
+        # Error in a GroupScorer during env eval raises ScorerError and tears down live handles.
+        torn: list[str] = []
+
+        class ErrGroupEnv(Environment[str]):
+            def __init__(self) -> None:
+                super().__init__(rubric=Rubric([grad.GroupScorer(lambda ts: [float("nan")] * len(ts), name="bad_grp")]))
+
+            def setup(self, task: Task, rollout_id: str) -> str:
+                return rollout_id
+
+            def teardown(self, handle: str) -> None:
+                torn.append(handle)
+
+        server_e = FakeEnvEvalServer(datasets={"calc": records[:1]})
+        client_e, _ = wire_env_eval_client(server_e)
+        ev_e = client_e.evals.create(env=ErrGroupEnv(), dataset="calc", models=[p1], samples=2)
+        torn.clear()
+        with self.assertRaisesRegex(grad.ScorerError, "bad_grp"):
+            ev_e.wait()
+        self.assertEqual(len(torn), 2)
+
     def test_baseline_eval_with_at_in_model_label_and_name_lookup(self) -> None:
         records = [{"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output} for t in TASKS[:1]]
         server = FakeEnvEvalServer(datasets={"calc": records})

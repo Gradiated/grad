@@ -949,7 +949,7 @@ class Trainer(APIObject):
             return self._submit("forward_backward", body, with_staleness)
         return self._submit("forward_backward", body, decode)
 
-    def forward(self, data: Any, weights: str = "current", *, temperature: float | None = None) -> Future[ForwardResult]:
+    def forward(self, data: Any, weights: str | Snapshot = "current", *, temperature: float | None = None) -> Future[ForwardResult]:
         """Per-token log-probs of ``data`` under the ``current`` adapter, the ``base`` model, the
         ``initial`` adapter (the one the trainer started from) or a live snapshot
         (``"snapshot:<seq>"``, or pass the :class:`Snapshot`); no gradient. ``temperature``

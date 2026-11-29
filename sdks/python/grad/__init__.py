@@ -111,7 +111,7 @@ from .recipes import (
     SFTRecipe,
 )
 from .records import Context, PreferencePair, Record, Task, TokenSegment, Trajectory, Triplet
-from .rubrics import Judge, Rubric, Scorer, StatefulScorer, combine
+from .rubrics import GroupScorer, Judge, Rubric, Scorer, StatefulScorer, combine
 from . import sources
 from .trainers import (
     CustomLossOutput,
@@ -132,7 +132,7 @@ from .trainers import (
     Trainer,
     masked_mean,
 )
-from ._rl import Batch, mean_reward, recompute_logprobs, with_advantages
+from ._rl import Batch, KL, mean_reward, recompute_logprobs, with_advantages
 from .specs import adapters, advantages, heads, loggers, losses, mergers, optim, pooling, splits
 from .recipes import EvalSpec
 
@@ -141,6 +141,7 @@ __all__ = [
     "EnvironmentHung",
     "Gate",
     "GateResult",
+    "KL",
     "Snapshot",
     "SnapshotInfo",
     "TokenSegment",
@@ -209,6 +210,7 @@ __all__ = [
     "GradApiError",
     "GradConfigError",
     "GradError",
+    "GroupScorer",
     "ImportFailedError",
     "ImportJob",
     "InferenceUnavailableError",

@@ -10,14 +10,19 @@ never silently trains with something other than what you asked for.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ._errors import NotAvailableInV0Error
+
+if TYPE_CHECKING:
+    from .trainers import Snapshot, Trainer
 
 __all__ = [
     "AdapterSpec",
     "AdamWSpec",
+    "KL",
     "LossSpec",
     "SplitSpec",
     "Unavailable",
@@ -382,6 +387,58 @@ class AdvantageSpec(_Spec):
         raise ValueError(f"Unknown advantage estimator {self.kind!r}.")
 
 
+_FORWARD_WEIGHTS_RE = re.compile(r"^(current|base|initial|snapshot:[1-9][0-9]{0,9})$")
+
+
+@dataclass(frozen=True)
+class KL:
+    """KL-to-reference advantage shaping for :func:`grad.with_advantages`.
+
+    Scores the batch once on ``trainer`` under ``weights`` (``"base"``, ``"initial"``,
+    ``"snapshot:<seq>"`` or a :class:`grad.Snapshot`) at the batch's sampling temperature,
+    then adds ``coef * (avg_diff - diff_t)`` (where ``diff_t = sampling_logprob_t - ref_logprob_t``
+    and ``avg_diff`` is the weighted mean across action tokens in the batch) to every action
+    token's advantage. With ``discount > 0``, applies the reverse discounted sum over action
+    positions within each datum.
+    """
+
+    trainer: Trainer
+    coef: float
+    weights: str | Snapshot = "base"
+    discount: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not callable(getattr(self.trainer, "forward", None)):
+            raise TypeError(f"KL trainer must be a Trainer with a forward() method, got {type(self.trainer).__name__}.")
+        if isinstance(self.coef, bool) or not isinstance(self.coef, (int, float)) or not math.isfinite(self.coef) or self.coef < 0.0:
+            raise ValueError(f"KL coef must be a finite non-negative number, got {self.coef!r}.")
+        object.__setattr__(self, "coef", float(self.coef))
+        if (
+            isinstance(self.discount, bool)
+            or not isinstance(self.discount, (int, float))
+            or not math.isfinite(self.discount)
+            or not 0.0 <= self.discount < 1.0
+        ):
+            raise ValueError(f"KL discount must be a finite number in [0, 1), got {self.discount!r}.")
+        object.__setattr__(self, "discount", float(self.discount))
+        weights: Any = self.weights
+        if not isinstance(weights, str):
+            from .trainers import Snapshot
+
+            if isinstance(weights, Snapshot):
+                weights = f"snapshot:{weights.seq}"
+            else:
+                raise TypeError(
+                    f"KL weights must be a string ('base', 'initial', 'snapshot:<seq>') or Snapshot, got {type(weights).__name__}."
+                )
+        if not _FORWARD_WEIGHTS_RE.match(weights):
+            raise ValueError(f"KL weights must be 'base', 'initial', 'current', or 'snapshot:<seq>', got {weights!r}.")
+        object.__setattr__(self, "weights", weights)
+
+
+_KL = KL
+
+
 class advantages:
     """Advantage estimators: ``grad.with_advantages(groups, advantages.GroupStd())``.
 
@@ -391,7 +448,10 @@ class advantages:
       ``min_std`` (say 0.1) stops near-equal continuous rewards from becoming unit advantages.
     * ``GroupMean()``: ``r - mean`` (Dr. GRPO; the safer choice for continuous rewards).
     * ``RLOO()``: ``r_i - mean of the others`` (needs 2 or more rollouts a group).
+    * ``KL(trainer, coef, weights="base", discount=0.0)``: KL-to-reference advantage shaping.
     """
+
+    KL = _KL
 
     @staticmethod
     def GroupStd(min_std: float = 1e-6) -> AdvantageSpec:
