@@ -2,8 +2,10 @@ package grad
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,8 +28,12 @@ type (
 	TrainerStatus = generated.TrainerStatus
 	// Tensor is a wire per-token array: dtype and little-endian bytes in base64.
 	Tensor = generated.Tensor
-	// TrainerLossMetrics are a loss result's token counts and accuracy.
+	// TrainerLossMetrics are a loss result's token counts and accuracy (and the RL diagnostics).
 	TrainerLossMetrics = generated.TrainerLossMetrics
+	// SnapshotInfo is a snapshot as the server has it (seq, step, status, timestamps).
+	SnapshotInfo = generated.Snapshot
+	// SampledMessage is a sample parsed as an assistant message (content, reasoning, tool calls).
+	SampledMessage = generated.SampledAssistantMessage
 )
 
 // ---------------------------------------------------------------- tensors
@@ -92,13 +98,16 @@ func DecodeFloat32(t Tensor) ([]float32, error) {
 
 // ---------------------------------------------------------------- data
 
-// Datum is one example: token ids with per-token Weights (cross-entropy) or Coefficients
-// (linear), index 0 of both 0; or a chat (Messages, rendered on the worker with the base's
-// chat template, weight 1 on the trained assistant turns).
+// Datum is one example: token ids with per-token Weights (cross-entropy; the RL losses' mask),
+// Coefficients (linear), SamplingLogprobs and Advantages (the RL losses), index 0 of each 0; or
+// a chat (Messages, rendered on the worker with the base's chat template, weight 1 on the
+// trained assistant turns).
 type Datum struct {
-	Tokens       []int32
-	Weights      []float32
-	Coefficients []float32
+	Tokens           []int32
+	Weights          []float32
+	Coefficients     []float32
+	SamplingLogprobs []float32
+	Advantages       []float32
 
 	Messages []Message
 	Tools    []map[string]any
@@ -119,17 +128,31 @@ func DatumFromSample(promptTokens []int32, s Sample) Datum {
 	return Datum{Tokens: tokens, Weights: weights}
 }
 
-// Prompt is what Sample continues: token ids, or a chat (rendered with its generation header).
+// Prompt is what Sample continues: token ids, a chat (rendered with its generation header) or
+// the Continue of a multi-turn rollout.
 type Prompt struct {
 	Tokens   []int32
 	Messages []Message
 	Tools    []map[string]any
 	Thinking string
+	Continue *Continuation
+}
+
+// Continuation is the next turn of a multi-turn rollout: the trajectory's Tokens so far (ending
+// with the last sampled turn) and the whole conversation, ending with the environment's new tool
+// or user messages. The result's PromptTokens are Tokens plus the rendered new turns (or a fresh
+// render with Reset), so sampled tokens are never re-tokenized.
+type Continuation struct {
+	Tokens           []int32
+	Messages         []Message
+	Tools            []map[string]any
+	Thinking         string
+	PreserveThinking bool
 }
 
 func (d Datum) wire(i int) (generated.Datum, error) {
 	if len(d.Messages) > 0 {
-		if d.Tokens != nil || d.Weights != nil || d.Coefficients != nil {
+		if d.Tokens != nil || d.Weights != nil || d.Coefficients != nil || d.SamplingLogprobs != nil || d.Advantages != nil {
 			return generated.Datum{}, newError("invalid_datum", "data[%d] has both messages and tokens", i)
 		}
 		w := generated.Datum{Messages: d.Messages, Tools: d.Tools}
@@ -151,6 +174,12 @@ func (d Datum) wire(i int) (generated.Datum, error) {
 	if d.Coefficients != nil {
 		w.Coefficients = ptr(Float32Tensor(d.Coefficients))
 	}
+	if d.SamplingLogprobs != nil {
+		w.SamplingLogprobs = ptr(Float32Tensor(d.SamplingLogprobs))
+	}
+	if d.Advantages != nil {
+		w.Advantages = ptr(Float32Tensor(d.Advantages))
+	}
 	return w, nil
 }
 
@@ -168,8 +197,45 @@ func wireData(data []Datum) ([]generated.Datum, error) {
 
 // ---------------------------------------------------------------- losses and options
 
-// Loss is a forward_backward loss: CrossEntropy or Linear.
+// Loss is a forward_backward loss: CrossEntropy, Linear, ImportanceSampling or PPO.
 type Loss interface{ trainerLoss() generated.TrainerLoss }
+
+// ImportanceSampling (RL) is Scale * sum(w * -ratio * advantage), ratio = exp(logprob -
+// sampling_logprob), over token datums' Weights, SamplingLogprobs and Advantages (Scale 0: 1/sum(w)).
+type ImportanceSampling struct{ Scale float64 }
+
+// PPO (RL) is the clipped surrogate over the same fields; nil clips are the server's 0.2.
+type PPO struct {
+	ClipLow, ClipHigh *float64
+	Scale             float64
+}
+
+func (l ImportanceSampling) trainerLoss() generated.TrainerLoss {
+	return generated.TrainerLoss{Type: "importance_sampling", Scale: optFloat(l.Scale)}
+}
+
+func (l PPO) trainerLoss() generated.TrainerLoss {
+	return generated.TrainerLoss{Type: "ppo", Scale: optFloat(l.Scale), ClipLow: l.ClipLow, ClipHigh: l.ClipHigh}
+}
+
+// OpOptions are ForwardBackward's and Forward's optional settings.
+type OpOptions struct {
+	// Temperature divides the logits before the log-softmax (0: unset, the server's 1). The RL
+	// losses need the sampling temperature; they send 1 when it is unset.
+	Temperature float64
+}
+
+func temperature(opts []OpOptions, rl bool) *float64 {
+	for _, o := range opts {
+		if o.Temperature != 0 {
+			return ptr(o.Temperature)
+		}
+	}
+	if rl {
+		return ptr(1.0)
+	}
+	return nil
+}
 
 // CrossEntropy is Scale * sum(weights * -logprob); Scale 0 means 1 / the call's weight sum
 // (the mean over trained tokens). To split one batch over calls, pass the whole batch's 1/sum.
@@ -242,17 +308,23 @@ type ForwardResult struct {
 	Metrics   *TrainerLossMetrics
 }
 
-// Sample is one generated continuation.
+// Sample is one generated continuation: its tokens and log-probs, Text, FinishReason (stop,
+// length or context_full) and the parsed assistant Message (Parsed false: a malformed tool call,
+// the raw text in Message.Content).
 type Sample struct {
 	Tokens       []int32
 	Logprobs     []float32
 	Text         string
 	FinishReason string
+	Message      SampledMessage
+	Parsed       bool
 }
 
-// SampleGroup is one prompt's tokens (as rendered) and its samples.
+// SampleGroup is one prompt's tokens (as rendered; train on them) and its samples. Reset: a
+// Continue whose template rewrote history, so PromptTokens are a fresh render.
 type SampleGroup struct {
 	PromptTokens []int32
+	Reset        bool
 	Samples      []Sample
 }
 
@@ -392,11 +464,12 @@ type Trainer struct {
 	sending     bool
 	idle        *sync.Cond
 	outstanding map[int]settler
+	lane        map[string]settler // snapshot samples by op id (they have no seq)
 	polling     bool
 }
 
 func (c *Client) trainer(t *generated.Trainer) *Trainer {
-	tr := &Trainer{Trainer: *t, c: c, nextSeq: t.NextSeq, outstanding: map[int]settler{}}
+	tr := &Trainer{Trainer: *t, c: c, nextSeq: t.NextSeq, outstanding: map[int]settler{}, lane: map[string]settler{}}
 	tr.idle = sync.NewCond(&tr.mu)
 	return tr
 }
@@ -418,25 +491,28 @@ func (t *Trainer) Refresh(ctx context.Context) error {
 }
 
 // ForwardBackward adds the gradient of loss over data to the pending gradients (loss nil:
-// CrossEntropy{}, the mean over trained tokens).
-func (t *Trainer) ForwardBackward(ctx context.Context, data []Datum, loss Loss) *OpFuture[ForwardBackwardResult] {
+// CrossEntropy{}, the mean over trained tokens). OpOptions.Temperature divides the logits first.
+func (t *Trainer) ForwardBackward(ctx context.Context, data []Datum, loss Loss, opts ...OpOptions) *OpFuture[ForwardBackwardResult] {
 	if loss == nil {
 		loss = CrossEntropy{}
 	}
 	return submit(ctx, t, "forward_backward", func(seq int) (any, error) {
 		w, err := wireData(data)
-		return &generated.ForwardBackwardRequest{Seq: seq, Data: w, Loss: loss.trainerLoss()}, err
+		l := loss.trainerLoss()
+		rl := l.Type == "importance_sampling" || l.Type == "ppo"
+		return &generated.ForwardBackwardRequest{Seq: seq, Data: w, Loss: l, Temperature: temperature(opts, rl)}, err
 	}, decodeAs[ForwardBackwardResult])
 }
 
-// Forward returns per-token log-probs under weights "current" (""), "base" or "initial"; nothing is trained.
-func (t *Trainer) Forward(ctx context.Context, data []Datum, weights string) *OpFuture[ForwardResult] {
+// Forward returns per-token log-probs under weights "current" (""), "base", "initial" or a live
+// snapshot ("snapshot:<seq>", see Snapshot.Weights); nothing is trained.
+func (t *Trainer) Forward(ctx context.Context, data []Datum, weights string, opts ...OpOptions) *OpFuture[ForwardResult] {
 	if weights == "" {
 		weights = "current"
 	}
 	return submit(ctx, t, "forward", func(seq int) (any, error) {
 		w, err := wireData(data)
-		return &generated.ForwardRequest{Seq: seq, Data: w, Weights: ptr(weights)}, err
+		return &generated.ForwardRequest{Seq: seq, Data: w, Weights: ptr(weights), Temperature: temperature(opts, false)}, err
 	}, func(raw json.RawMessage) (ForwardResult, error) {
 		r, err := decodeAs[generated.ForwardResult](raw)
 		if err != nil {
@@ -461,60 +537,259 @@ func (t *Trainer) OptimStep(ctx context.Context, o AdamW) *OpFuture[OptimStepRes
 // Sample generates from the current weights, in op order. Train a sample with DatumFromSample.
 func (t *Trainer) Sample(ctx context.Context, prompts []Prompt, o SampleOptions) *OpFuture[SampleResult] {
 	return submit(ctx, t, "sample", func(seq int) (any, error) {
-		if o.MaxTokens <= 0 {
-			return nil, newError("invalid_request", "Sample needs SampleOptions.MaxTokens")
-		}
-		n := o.NumSamples
-		if n == 0 {
-			n = 1
-		}
-		temp, topP := 1.0, 1.0
-		if o.Temperature != nil {
-			temp = *o.Temperature
-		}
-		if o.TopP != nil {
-			topP = *o.TopP
-		}
-		req := &generated.SampleRequest{Seq: seq, NumSamples: &n, MaxTokens: o.MaxTokens, Temperature: &temp, TopP: &topP, Stop: o.Stop, Seed: o.Seed}
-		for i, p := range prompts {
-			switch {
-			case len(p.Messages) > 0:
-				w := generated.SamplePrompt{Messages: p.Messages, Tools: p.Tools}
-				if p.Thinking != "" {
-					w.Thinking = ptr(generated.SamplePromptThinking(p.Thinking))
-				}
-				req.Prompts = append(req.Prompts, w)
-			case p.Tokens != nil:
-				req.Prompts = append(req.Prompts, generated.SamplePrompt{Tokens: ptr(Int32Tensor(p.Tokens))})
-			default:
-				return nil, newError("invalid_request", "prompts[%d] needs Tokens or Messages", i)
-			}
-		}
-		return req, nil
-	}, func(raw json.RawMessage) (SampleResult, error) {
-		r, err := decodeAs[generated.SampleResult](raw)
+		req, err := sampleRequest(prompts, o)
 		if err != nil {
+			return nil, err
+		}
+		return &generated.SampleRequest{Seq: seq, Prompts: req.Prompts, NumSamples: req.NumSamples, MaxTokens: req.MaxTokens, Temperature: req.Temperature, TopP: req.TopP, Stop: req.Stop, Seed: req.Seed}, nil
+	}, decodeSample)
+}
+
+func sampleRequest(prompts []Prompt, o SampleOptions) (*generated.SnapshotSampleRequest, error) {
+	if o.MaxTokens <= 0 {
+		return nil, newError("invalid_request", "Sample needs SampleOptions.MaxTokens")
+	}
+	n := o.NumSamples
+	if n == 0 {
+		n = 1
+	}
+	temp, topP := 1.0, 1.0
+	if o.Temperature != nil {
+		temp = *o.Temperature
+	}
+	if o.TopP != nil {
+		topP = *o.TopP
+	}
+	req := &generated.SnapshotSampleRequest{NumSamples: &n, MaxTokens: o.MaxTokens, Temperature: &temp, TopP: &topP, Stop: o.Stop, Seed: o.Seed}
+	for i, p := range prompts {
+		switch {
+		case p.Continue != nil:
+			c := p.Continue
+			w := &generated.SampleContinuation{Tokens: Int32Tensor(c.Tokens), Messages: c.Messages, Tools: c.Tools}
+			if c.Thinking != "" {
+				w.Thinking = ptr(generated.SampleContinuationThinking(c.Thinking))
+			}
+			if c.PreserveThinking {
+				w.PreserveThinking = ptr(true)
+			}
+			req.Prompts = append(req.Prompts, generated.SamplePrompt{Continue: w})
+		case len(p.Messages) > 0:
+			w := generated.SamplePrompt{Messages: p.Messages, Tools: p.Tools}
+			if p.Thinking != "" {
+				w.Thinking = ptr(generated.SamplePromptThinking(p.Thinking))
+			}
+			req.Prompts = append(req.Prompts, w)
+		case p.Tokens != nil:
+			req.Prompts = append(req.Prompts, generated.SamplePrompt{Tokens: ptr(Int32Tensor(p.Tokens))})
+		default:
+			return nil, newError("invalid_request", "prompts[%d] needs Tokens, Messages or Continue", i)
+		}
+	}
+	return req, nil
+}
+
+func decodeSample(raw json.RawMessage) (SampleResult, error) {
+	r, err := decodeAs[generated.SampleResult](raw)
+	if err != nil {
+		return SampleResult{}, err
+	}
+	out := SampleResult{Results: make([]SampleGroup, len(r.Results))}
+	for i, g := range r.Results {
+		if out.Results[i].PromptTokens, err = DecodeInt32(g.PromptTokens); err != nil {
 			return SampleResult{}, err
 		}
-		out := SampleResult{Results: make([]SampleGroup, len(r.Results))}
-		for i, g := range r.Results {
-			if out.Results[i].PromptTokens, err = DecodeInt32(g.PromptTokens); err != nil {
+		out.Results[i].Reset = g.Reset
+		for _, s := range g.Samples {
+			tokens, err := DecodeInt32(s.Tokens)
+			if err != nil {
 				return SampleResult{}, err
 			}
-			for _, s := range g.Samples {
-				tokens, err := DecodeInt32(s.Tokens)
-				if err != nil {
-					return SampleResult{}, err
-				}
-				logprobs, err := DecodeFloat32(s.Logprobs)
-				if err != nil {
-					return SampleResult{}, err
-				}
-				out.Results[i].Samples = append(out.Results[i].Samples, Sample{Tokens: tokens, Logprobs: logprobs, Text: s.Text, FinishReason: string(s.FinishReason)})
+			logprobs, err := DecodeFloat32(s.Logprobs)
+			if err != nil {
+				return SampleResult{}, err
 			}
+			out.Results[i].Samples = append(out.Results[i].Samples, Sample{Tokens: tokens, Logprobs: logprobs, Text: s.Text, FinishReason: string(s.FinishReason), Message: s.Message, Parsed: s.Parsed})
 		}
-		return out, nil
-	})
+	}
+	return out, nil
+}
+
+// Snapshot freezes the adapter as it is after the ops sent so far: frozen weights to sample from
+// while training goes on (its samples queue until it is applied). Release it when done; a trainer
+// holds MaxSnapshots (4) at most, and the server releases one unused for SnapshotTTLS.
+func (t *Trainer) Snapshot(ctx context.Context) *Snapshot {
+	snap := &Snapshot{trainer: t, posted: make(chan struct{})}
+	snap.op = submit(ctx, t, "snapshot", func(seq int) (any, error) {
+		return &generated.SnapshotRequest{Seq: seq}, nil
+	}, decodeAs[generated.SnapshotResult])
+	t.mu.Lock()
+	t.queue = append(t.queue, func() { close(snap.posted) }) // runs right after the snapshot's POST
+	t.mu.Unlock()
+	return snap
+}
+
+// Snapshots lists the trainer's pending and live snapshots.
+func (t *Trainer) Snapshots(ctx context.Context) ([]SnapshotInfo, error) {
+	api, err := t.c.api()
+	if err != nil {
+		return nil, err
+	}
+	out, err := api.ListTrainerSnapshots(ctx, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	return out.Data, nil
+}
+
+// Snapshot is frozen weights of a trainer: an exact copy of the adapter after the ops before it.
+// Sample runs on the trainer's sample lane (no seq; batched with other rollouts' turns, between
+// training ops); multi-turn rollouts send Prompt{Continue: ...}. Release it when done.
+type Snapshot struct {
+	trainer  *Trainer
+	op       *OpFuture[generated.SnapshotResult]
+	posted   chan struct{}
+	mu       sync.Mutex
+	released bool
+}
+
+// SnapshotSampleOptions are SampleOptions plus the sample lane's RequestKey (default: random; a
+// resend with it returns the same op) and DeadlineS (default 900: queued longer, the sample fails
+// deadline_exceeded, unrun and unbilled).
+type SnapshotSampleOptions struct {
+	SampleOptions
+	RequestKey string
+	DeadlineS  int
+}
+
+// Ready waits until the snapshot op is accepted and returns its seq (its id in the trainer).
+func (s *Snapshot) Ready(ctx context.Context) (int, error) {
+	select {
+	case <-s.posted:
+	case <-ctx.Done():
+		return 0, &GradError{Code: "aborted", Message: "grad: stopped waiting for the snapshot: " + ctx.Err().Error(), Cause: ctx.Err()}
+	}
+	if op := s.op.Op(); op != nil && op.Seq != nil {
+		return *op.Seq, nil
+	}
+	if _, err := s.op.Result(ctx); err != nil {
+		return 0, err
+	}
+	return 0, newError("missing_seq", "the snapshot op has no seq; this is a server bug")
+}
+
+// Weights is the snapshot as Forward's weights ("snapshot:<seq>").
+func (s *Snapshot) Weights(ctx context.Context) (string, error) {
+	seq, err := s.Ready(ctx)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("snapshot:%d", seq), nil
+}
+
+// Step waits until the snapshot is applied and returns the optimizer step it froze.
+func (s *Snapshot) Step(ctx context.Context) (int, error) {
+	r, err := s.op.Result(ctx)
+	return r.Snapshot.Step, err
+}
+
+// Sample samples from the snapshot on the sample lane.
+func (s *Snapshot) Sample(ctx context.Context, prompts []Prompt, o SnapshotSampleOptions) *OpFuture[SampleResult] {
+	f := &OpFuture[SampleResult]{done: make(chan struct{}), decode: decodeSample}
+	s.mu.Lock()
+	released := s.released
+	s.mu.Unlock()
+	if released {
+		f.fail(newError("snapshot_released", "this snapshot was released"))
+		return f
+	}
+	req, err := sampleRequest(prompts, o.SampleOptions)
+	if err != nil {
+		f.fail(err)
+		return f
+	}
+	req.RequestKey = o.RequestKey
+	if req.RequestKey == "" {
+		req.RequestKey = randomKey()
+	}
+	deadline := o.DeadlineS
+	if deadline == 0 {
+		deadline = sampleDeadlineS
+	}
+	req.DeadlineS = &deadline
+	go s.trainer.postLane(ctx, s, req, f)
+	return f
+}
+
+// Release releases the snapshot (idempotent): its queued samples fail snapshot_released.
+func (s *Snapshot) Release(ctx context.Context) (*SnapshotInfo, error) {
+	s.mu.Lock()
+	if s.released {
+		s.mu.Unlock()
+		return nil, nil
+	}
+	s.mu.Unlock()
+	seq, err := s.Ready(ctx)
+	if err != nil {
+		s.mu.Lock()
+		s.released = true // never created
+		s.mu.Unlock()
+		return nil, nil
+	}
+	api, err := s.trainer.c.api()
+	if err != nil {
+		return nil, err
+	}
+	out, err := api.ReleaseTrainerSnapshot(ctx, s.trainer.ID, seq)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.released = true
+	s.mu.Unlock()
+	return out, nil
+}
+
+func randomKey() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// postLane POSTs a snapshot sample (no seq; a resend after a lost answer carries the same
+// RequestKey, so it returns the op it created) and tracks it for ops/wait.
+func (t *Trainer) postLane(ctx context.Context, s *Snapshot, req *generated.SnapshotSampleRequest, f *OpFuture[SampleResult]) {
+	seq, err := s.Ready(ctx)
+	if err != nil {
+		f.fail(err)
+		return
+	}
+	api, err := t.c.api()
+	if err != nil {
+		f.fail(err)
+		return
+	}
+	sendCtx := context.WithoutCancel(ctx)
+	op, err := api.SampleTrainerSnapshot(sendCtx, t.ID, seq, req)
+	if err != nil && !definite(err) {
+		op, err = api.SampleTrainerSnapshot(sendCtx, t.ID, seq, req)
+	}
+	if err != nil {
+		f.fail(err)
+		return
+	}
+	f.track(op)
+	if finished(op) {
+		t.settle(f, op)
+		return
+	}
+	t.mu.Lock()
+	t.lane[op.ID] = f
+	start := !t.polling
+	t.polling = true
+	t.mu.Unlock()
+	if start {
+		go t.poll()
+	}
 }
 
 // SaveState saves the full state (weights, AdamW state, pending gradients, step) as a
@@ -733,6 +1008,8 @@ func (t *Trainer) postOp(ctx context.Context, api *generated.Client, typ string,
 		return api.TrainerExport(ctx, t.ID, r)
 	case *generated.TrainerRenderRequest:
 		return api.TrainerRender(ctx, t.ID, r)
+	case *generated.SnapshotRequest:
+		return api.TrainerSnapshot(ctx, t.ID, r)
 	}
 	return nil, newError("invalid_request", "unknown trainer op %s", typ)
 }
@@ -807,6 +1084,12 @@ const (
 	closePoll = time.Second
 	// maxPollFailures failed long-polls in a row (each already retried) fail the futures: about 3 minutes.
 	maxPollFailures = 20
+	// lanePollS is the ops/wait long-poll while snapshot samples are outstanding: short, because
+	// it covers only the ops known when it starts. waitIDsMax is what one ops/wait takes.
+	lanePollS  = 2.0
+	waitIDsMax = 1024
+	// sampleDeadlineS is a snapshot sample's default server deadline.
+	sampleDeadlineS = 900
 )
 
 // poll resolves every outstanding future with one long-poll at a time, until none is left.
@@ -815,7 +1098,7 @@ func (t *Trainer) poll() {
 	backoff, failures := 500*time.Millisecond, 0
 	for {
 		t.mu.Lock()
-		if len(t.outstanding) == 0 {
+		if len(t.outstanding) == 0 && len(t.lane) == 0 {
 			t.polling = false
 			t.mu.Unlock()
 			return
@@ -824,9 +1107,15 @@ func (t *Trainer) poll() {
 		for seq := range t.outstanding {
 			lowest = min(lowest, seq)
 		}
+		laneWork := len(t.lane) > 0
 		t.mu.Unlock()
 
-		err := t.pollOnce(ctx, lowest)
+		var err error
+		if laneWork {
+			err = t.waitOps(ctx)
+		} else {
+			err = t.pollOnce(ctx, lowest)
+		}
 		if err == nil {
 			backoff, failures = 500*time.Millisecond, 0
 			continue
@@ -835,10 +1124,14 @@ func (t *Trainer) poll() {
 		if !isTransient(err) || failures >= maxPollFailures {
 			t.mu.Lock()
 			pending := t.outstanding
-			t.outstanding = map[int]settler{}
+			lane := t.lane
+			t.outstanding, t.lane = map[int]settler{}, map[string]settler{}
 			t.polling = false
 			t.mu.Unlock()
 			for _, f := range pending {
+				f.fail(err)
+			}
+			for _, f := range lane {
 				f.fail(err)
 			}
 			return
@@ -846,6 +1139,48 @@ func (t *Trainer) poll() {
 		_ = t.c.sleep(ctx, backoff)
 		backoff = min(2*backoff, 10*time.Second)
 	}
+}
+
+// waitOps is one ops/wait over every outstanding op of both lanes: it answers as soon as one finished.
+func (t *Trainer) waitOps(ctx context.Context) error {
+	t.mu.Lock()
+	ids := make([]string, 0, len(t.lane)+len(t.outstanding))
+	for id := range t.lane {
+		ids = append(ids, id)
+	}
+	for _, f := range t.outstanding {
+		if op := f.Op(); op != nil {
+			ids = append(ids, op.ID)
+		}
+	}
+	t.mu.Unlock()
+	if len(ids) > waitIDsMax {
+		ids = ids[:waitIDsMax]
+	}
+	page, err := t.c.API.WaitTrainerOps(ctx, t.ID, &generated.WaitTrainerOpsRequest{IDs: ids, WaitS: ptr(lanePollS)})
+	if err != nil {
+		return err
+	}
+	for i := range page.Data {
+		op := &page.Data[i]
+		if !finished(op) {
+			continue
+		}
+		var f settler
+		t.mu.Lock()
+		if op.Seq == nil {
+			f = t.lane[op.ID]
+			delete(t.lane, op.ID)
+		} else {
+			f = t.outstanding[*op.Seq]
+			delete(t.outstanding, *op.Seq)
+		}
+		t.mu.Unlock()
+		if f != nil {
+			t.settle(f, op)
+		}
+	}
+	return nil
 }
 
 func (t *Trainer) take(seq int) settler {

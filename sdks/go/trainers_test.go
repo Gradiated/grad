@@ -642,3 +642,189 @@ func TestTrainerCloseWaitsUntilClosedAndStepFollowsOptimStep(t *testing.T) {
 		t.Fatalf("after Close: %s %v (%d reads)", tr.Status, tr.LastCheckpoint, reads)
 	}
 }
+
+// addLane gives the fake trainer a snapshot route (seq-ordered, done at once, step 2), a sample
+// lane for snapshot 1 (deduplicated by request_key) and ops/wait, which finishes the samples it is asked about.
+func (ft *fakeTrainer) addLane() (samples *[]map[string]any, waits *[][]string) {
+	samples, waits = &[]map[string]any{}, &[][]string{}
+	ft.f.routes["POST "+ft.base+"/snapshot"] = func(w http.ResponseWriter, r *http.Request, body []byte) {
+		var req struct{ Seq int }
+		_ = json.Unmarshal(body, &req)
+		ft.mu.Lock()
+		ft.nextSeq = req.Seq + 1
+		ft.mu.Unlock()
+		jsonValue(202, map[string]any{"id": fmt.Sprintf("op_%024d", req.Seq), "trainer_id": ft.fx.Trainer["id"], "seq": req.Seq, "type": "snapshot", "status": "done",
+			"result": map[string]any{"type": "snapshot", "snapshot": map[string]any{"seq": req.Seq, "step": 2}}, "result_url": nil, "error": nil})(w, r, body)
+	}
+	laneOp := func(s map[string]any) map[string]any {
+		return map[string]any{"id": s["id"], "trainer_id": ft.fx.Trainer["id"], "seq": nil, "lane": "sample", "snapshot_seq": 1, "type": "sample", "status": s["status"], "result_url": nil, "error": nil, "result": s["result"]}
+	}
+	ft.f.routes["POST "+ft.base+"/snapshots/1/sample"] = func(w http.ResponseWriter, r *http.Request, body []byte) {
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		ft.mu.Lock()
+		defer ft.mu.Unlock()
+		for _, s := range *samples {
+			if s["body"].(map[string]any)["request_key"] == req["request_key"] {
+				jsonValue(200, laneOp(s))(w, r, body)
+				return
+			}
+		}
+		s := map[string]any{"id": fmt.Sprintf("op_lane%d", len(*samples)), "body": req, "status": "queued"}
+		*samples = append(*samples, s)
+		jsonValue(202, laneOp(s))(w, r, body)
+	}
+	ft.f.routes["POST "+ft.base+"/ops/wait"] = func(w http.ResponseWriter, r *http.Request, body []byte) {
+		var req struct{ IDs []string }
+		_ = json.Unmarshal(body, &req)
+		ft.mu.Lock()
+		defer ft.mu.Unlock()
+		*waits = append(*waits, req.IDs)
+		data := []any{}
+		for _, s := range *samples {
+			for _, id := range req.IDs {
+				if s["id"] == id {
+					s["status"] = "done"
+					s["result"] = map[string]any{"type": "sample", "results": []any{map[string]any{"prompt_tokens": grad.Int32Tensor([]int32{5, 6}), "reset": true, "samples": []any{map[string]any{
+						"tokens": grad.Int32Tensor([]int32{7}), "logprobs": grad.Float32Tensor([]float32{-0.5}), "text": "", "finish_reason": "stop", "parsed": true,
+						"message": map[string]any{"role": "assistant", "content": "", "tool_calls": []any{map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "calc", "arguments": "{}"}}}},
+					}}}}}
+					data = append(data, laneOp(s))
+				}
+			}
+		}
+		jsonValue(200, map[string]any{"data": data})(w, r, body)
+	}
+	ft.f.routes["DELETE "+ft.base+"/snapshots/1"] = jsonValue(200, map[string]any{"trainer_id": ft.fx.Trainer["id"], "seq": 1, "step": 2, "status": "released", "created_at": "t", "last_sample_at": nil, "released_at": "t"})
+	ft.f.routes["GET "+ft.base+"/snapshots"] = jsonValue(200, map[string]any{"data": []any{map[string]any{"trainer_id": ft.fx.Trainer["id"], "seq": 1, "step": 2, "status": "live", "created_at": "t", "last_sample_at": nil, "released_at": nil}}})
+	return samples, waits
+}
+
+func TestTrainerRLLossesDatumFieldsAndTemperature(t *testing.T) {
+	ft := newFakeTrainer(t)
+	tr := createTrainer(t, ft.client(t))
+	ctx := context.Background()
+	d := grad.Datum{Tokens: []int32{5, 6, 7}, Weights: []float32{0, 1, 1}, SamplingLogprobs: []float32{0, -0.5, -0.25}, Advantages: []float32{0, 1, 1}}
+	futs := []interface{ Done() bool }{
+		tr.ForwardBackward(ctx, []grad.Datum{d}, grad.PPO{ClipLow: grad.Float(0.2), ClipHigh: grad.Float(0.28)}),
+		tr.ForwardBackward(ctx, []grad.Datum{d}, grad.ImportanceSampling{Scale: 0.5}, grad.OpOptions{Temperature: 0.7}),
+		tr.Forward(ctx, []grad.Datum{d}, "snapshot:3", grad.OpOptions{Temperature: 0.7}),
+		tr.ForwardBackward(ctx, []grad.Datum{d}, nil),
+	}
+	if err := tr.Close(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	_ = futs
+	var bodies []map[string]any
+	for _, r := range ft.f.requests() {
+		if r.Method == "POST" && (strings.HasSuffix(r.Path, "/forward_backward") || strings.HasSuffix(r.Path, "/forward")) {
+			var b map[string]any
+			_ = json.Unmarshal(r.Body, &b)
+			bodies = append(bodies, b)
+		}
+	}
+	if len(bodies) != 4 {
+		t.Fatalf("bodies = %d", len(bodies))
+	}
+	loss := bodies[0]["loss"].(map[string]any)
+	if loss["type"] != "ppo" || loss["clip_low"] != 0.2 || loss["clip_high"] != 0.28 || bodies[0]["temperature"] != 1.0 {
+		t.Fatalf("ppo body = %v", bodies[0])
+	}
+	datum := bodies[0]["data"].([]any)[0].(map[string]any)
+	if datum["sampling_logprobs"].(map[string]any)["b64"] != grad.Float32Tensor([]float32{0, -0.5, -0.25}).B64 || datum["advantages"] == nil {
+		t.Fatalf("datum = %v", datum)
+	}
+	if bodies[1]["loss"].(map[string]any)["type"] != "importance_sampling" || bodies[1]["temperature"] != 0.7 {
+		t.Fatalf("is body = %v", bodies[1])
+	}
+	if bodies[2]["weights"] != "snapshot:3" || bodies[2]["temperature"] != 0.7 {
+		t.Fatalf("forward body = %v", bodies[2])
+	}
+	if _, ok := bodies[3]["temperature"]; ok {
+		t.Fatalf("cross-entropy sent a temperature: %v", bodies[3])
+	}
+}
+
+func TestTrainerSnapshotSamplesOnTheLane(t *testing.T) {
+	ft := newFakeTrainer(t)
+	samples, waits := ft.addLane()
+	tr := createTrainer(t, ft.client(t))
+	ctx := context.Background()
+	snap := tr.Snapshot(ctx)
+	callID := "c1"
+	first := snap.Sample(ctx, []grad.Prompt{{Messages: []grad.Message{{Role: "user", Content: "q"}}}}, grad.SnapshotSampleOptions{SampleOptions: grad.SampleOptions{MaxTokens: 4}, RequestKey: "k1", DeadlineS: 60})
+	second := snap.Sample(ctx, []grad.Prompt{{Continue: &grad.Continuation{Tokens: []int32{5, 6, 7}, Messages: []grad.Message{{Role: "user", Content: "q"}, {Role: "assistant", Content: ""}, {Role: "tool", Content: "4", ToolCallID: &callID}}}}},
+		grad.SnapshotSampleOptions{SampleOptions: grad.SampleOptions{MaxTokens: 4, Temperature: grad.Float(0.7)}})
+	a, err := first.Result(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.Result(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if seq, _ := snap.Ready(ctx); seq != 1 {
+		t.Fatalf("seq = %d", seq)
+	}
+	if step, _ := snap.Step(ctx); step != 2 {
+		t.Fatalf("step = %d", step)
+	}
+	if w, _ := snap.Weights(ctx); w != "snapshot:1" {
+		t.Fatalf("weights = %s", w)
+	}
+	g := a.Results[0]
+	if !g.Reset || len(g.PromptTokens) != 2 || !g.Samples[0].Parsed || g.Samples[0].FinishReason != "stop" || g.Samples[0].Message.ToolCalls[0].Function.Name != "calc" {
+		t.Fatalf("result = %+v", a)
+	}
+	// The two lane POSTs race: tell them apart by request key.
+	body, body2 := (*samples)[0]["body"].(map[string]any), (*samples)[1]["body"].(map[string]any)
+	if body["request_key"] != "k1" {
+		body, body2 = body2, body
+	}
+	if body["request_key"] != "k1" || body["deadline_s"] != 60.0 || body["max_tokens"] != 4.0 {
+		t.Fatalf("first body = %v", body)
+	}
+	cont := body2["prompts"].([]any)[0].(map[string]any)["continue"].(map[string]any)
+	if cont["tokens"].(map[string]any)["b64"] != grad.Int32Tensor([]int32{5, 6, 7}).B64 || len(body2["request_key"].(string)) != 32 || body2["deadline_s"] != 900.0 || body2["temperature"] != 0.7 {
+		t.Fatalf("continue body = %v", body2)
+	}
+	if len(*waits) == 0 {
+		t.Fatal("no ops/wait")
+	}
+	infos, err := tr.Snapshots(ctx)
+	if err != nil || infos[0].Status != "live" {
+		t.Fatalf("snapshots = %v, %v", infos, err)
+	}
+	if info, err := snap.Release(ctx); err != nil || info.Status != "released" {
+		t.Fatalf("release = %v, %v", info, err)
+	}
+	if info, err := snap.Release(ctx); err != nil || info != nil {
+		t.Fatalf("second release = %v, %v", info, err)
+	}
+	if _, err := snap.Sample(ctx, []grad.Prompt{{Tokens: []int32{1}}}, grad.SnapshotSampleOptions{SampleOptions: grad.SampleOptions{MaxTokens: 1}}).Result(ctx); err == nil || !strings.Contains(err.Error(), "released") {
+		t.Fatalf("sample after release: %v", err)
+	}
+	if n := ft.f.count("DELETE", ft.base+"/snapshots/1"); n != 1 {
+		t.Fatalf("DELETE count = %d", n)
+	}
+}
+
+func TestTrainerRefusedSnapshotFailsItsSamples(t *testing.T) {
+	ft := newFakeTrainer(t)
+	ft.f.routes["POST "+ft.base+"/snapshot"] = problem(409, "too_many_snapshots")
+	tr := createTrainer(t, ft.client(t))
+	ctx := context.Background()
+	snap := tr.Snapshot(ctx)
+	if _, err := snap.Ready(ctx); err == nil {
+		t.Fatal("Ready of a refused snapshot succeeded")
+	}
+	var api *grad.APIError
+	if _, err := snap.Sample(ctx, []grad.Prompt{{Tokens: []int32{1}}}, grad.SnapshotSampleOptions{SampleOptions: grad.SampleOptions{MaxTokens: 1}}).Result(ctx); !errors.As(err, &api) || api.Code != "too_many_snapshots" {
+		t.Fatalf("sample error = %v", err)
+	}
+	if info, err := snap.Release(ctx); info != nil || err != nil {
+		t.Fatalf("release = %v, %v", info, err)
+	}
+	if _, err := snap.Sample(ctx, nil, grad.SnapshotSampleOptions{}).Result(ctx); err == nil {
+		t.Fatal("a sample without MaxTokens was sent")
+	}
+}
