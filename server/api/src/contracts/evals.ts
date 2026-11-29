@@ -147,7 +147,7 @@ export const EvalGateResultSchema = z
 export type EvalGateResult = z.infer<typeof EvalGateResultSchema>;
 
 export const EvalTrajectorySchema = z
-  .object({
+  .strictObject({
     messages: z.array(z.record(z.string(), z.unknown())),
     turns: z.number().int().min(0),
     finish_reason: z.string().min(1).max(64),
@@ -461,7 +461,7 @@ export type EvalOutput = z.infer<typeof EvalOutputSchema>;
 export const MAX_CLIENT_EVAL_OUTPUTS_PER_BATCH = 256;
 
 export const ClientEvalOutputInputSchema = z
-  .object({
+  .strictObject({
     model: z.string().min(1).max(200),
     task_index: z.number().int().min(0),
     task_id: z.string().min(1).max(512),
@@ -474,7 +474,7 @@ export const ClientEvalOutputInputSchema = z
     error: z.string().max(2000).nullable().default(null),
     trajectory: nullable(EvalTrajectorySchema).optional(),
     usage: z
-      .object({
+      .strictObject({
         prompt_tokens: z.number().int().min(0).default(0),
         completion_tokens: z.number().int().min(0).default(0),
         cost_usd: z.number().min(0).optional(),

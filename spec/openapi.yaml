@@ -4787,6 +4787,7 @@ components:
         - messages
         - turns
         - finish_reason
+      additionalProperties: false
     TrainerListEvalOutputsRequest:
       type: object
       properties:
@@ -5963,6 +5964,7 @@ components:
             cost_usd:
               type: number
               minimum: 0
+          additionalProperties: false
       required:
         - model
         - task_index
@@ -5971,6 +5973,7 @@ components:
         - record
         - input
         - output
+      additionalProperties: false
     CompleteEvalRequest:
       type: object
       properties: {}
