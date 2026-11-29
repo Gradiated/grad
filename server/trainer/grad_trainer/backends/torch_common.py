@@ -688,18 +688,26 @@ def generate(
 ) -> tuple[Any, int]:
     """``model.generate`` over left-padded ``prompts`` in eval mode (gradient checkpointing keeps
     a trained model in train mode, which turns the KV cache off), under no_grad, with padded
-    SDPA attention (varlen attention reads packed rows and builds no mask). Returns the output
-    and the padded prompt width (the new tokens start there)."""
+    SDPA attention (varlen attention reads packed rows and builds no mask). ``config`` is the
+    whole generation setup: the checkpoint's generation_config.json (Qwen's top_k 20, a
+    repetition penalty, its EOS ids) is not merged in, so what is sampled is the distribution
+    the model's logits give. Returns the output and the padded prompt width (the new tokens
+    start there)."""
+    from transformers import GenerationConfig
+
     width = max(len(p) for p in prompts)
     ids = torch.full((len(prompts), width), pad_id, dtype=torch.long)
     mask = torch.zeros((len(prompts), width), dtype=torch.long)
     for i, prompt in enumerate(prompts):
         ids[i, width - len(prompt) :] = torch.tensor(list(prompt), dtype=torch.long)
         mask[i, width - len(prompt) :] = 1
-    text_config = (model.get_base_model() if hasattr(model, "get_base_model") else model).config.get_text_config()
+    lm = base_causal_lm(model)
+    text_config = lm.config.get_text_config()
     attention = text_config._attn_implementation
+    defaults = lm.generation_config
     training = model.training
     model.eval()
+    lm.generation_config = GenerationConfig()
     if attention == VARLEN_ATTENTION:
         text_config._attn_implementation = "sdpa"
     try:
@@ -707,6 +715,7 @@ def generate(
             out = model.generate(input_ids=ids.to(device), attention_mask=mask.to(device), generation_config=config, **kwargs)
     finally:
         text_config._attn_implementation = attention
+        lm.generation_config = defaults
         model.train(training)
     return out, width
 

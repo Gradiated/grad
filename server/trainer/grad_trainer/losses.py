@@ -5,7 +5,7 @@ and additive over datums, so micro-batching (a datum never spans two micro-batch
 splitting one batch across several calls (pass the total's ``scale``) give the same gradient.
 
 A loss turns the datums into per-token float inputs (``prepare``: a ``mask`` of the tokens it
-reads plus the arrays ``terms`` needs, each laid out like the tokens) and sums its terms over
+reads and the arrays ``terms`` needs, each laid out like the tokens) and sums its terms over
 one micro-batch (``terms``). The engine runs the model only on masked positions and backprops
 ``scale * terms``, so adding a loss (phase 2: importance sampling, PPO) never touches the
 engine or grad-server's queue.
@@ -36,9 +36,11 @@ class Datum:
 
 @dataclass
 class Prepared:
-    """A loss's inputs for one call: per-datum arrays (``mask`` included), the scale, and
-    ``weight_sum`` (the sum of the per-token weights the loss reports)."""
+    """A loss's inputs for one call: the tokens it reads (``mask``, nonzero = read), the
+    per-datum arrays ``terms`` gets, the scale, and ``weight_sum`` (the sum of the per-token
+    weights the loss reports)."""
 
+    mask: list[np.ndarray]
     arrays: dict[str, list[np.ndarray]]
     scale: float
     weight_sum: float
@@ -71,10 +73,6 @@ def _field(datums: Sequence[Datum], name: str, loss: str) -> list[np.ndarray]:
     return out
 
 
-def _mask(arrays: Sequence[np.ndarray]) -> list[np.ndarray]:
-    return [(a != 0).astype(np.float32) for a in arrays]
-
-
 class Linear:
     """``scale * sum(coefficients * logprobs)``: the surrogate a client-side custom loss reduces
     to (its gradient with respect to the log-probs of the datum's tokens), and a loss in its
@@ -88,7 +86,7 @@ class Linear:
 
     def prepare(self, datums: Sequence[Datum]) -> Prepared:
         c = _field(datums, "coefficients", self.name)
-        return Prepared({"mask": _mask(c), "c": c}, self.scale, float(sum(float(x.sum()) for x in c)))
+        return Prepared(c, {"c": c}, self.scale, float(sum(float(x.sum()) for x in c)))
 
     def terms(self, logprobs: Any, values: dict[str, Any]) -> Any:
         return (values["c"] * logprobs).sum()
@@ -103,14 +101,13 @@ class CrossEntropy(Linear):
     name = "cross_entropy"
 
     def __init__(self, scale: float | None = None) -> None:
-        super().__init__(1.0)
-        self.explicit_scale = scale
+        self.scale = scale  # type: ignore[assignment]
 
     def prepare(self, datums: Sequence[Datum]) -> Prepared:
         w = _field(datums, "weights", self.name)
         total = float(sum(float(x.sum()) for x in w))
-        scale = self.explicit_scale if self.explicit_scale is not None else (1.0 / total if total else 1.0)
-        return Prepared({"mask": _mask(w), "c": [-x for x in w]}, scale, total)
+        scale = self.scale if self.scale is not None else (1.0 / total if total else 1.0)
+        return Prepared(w, {"c": [-x for x in w]}, scale, total)
 
 
 def from_wire(loss: dict[str, Any]) -> Loss:

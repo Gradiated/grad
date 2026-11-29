@@ -100,7 +100,7 @@ class TrainerLiveTest(unittest.TestCase):
 
         from grad_trainer.engine import AdamW, LoraEngine
         from grad_trainer.losses import CrossEntropy
-        from grad_trainer.session import decode
+        from grad_trainer.session import decode, encode
 
         status, trainer = call(
             self.base,
@@ -113,6 +113,10 @@ class TrainerLiveTest(unittest.TestCase):
 
         data = [{"messages": chat} for chat in CHATS]
         fb1 = self.op(tid, "forward_backward", {"data": data, "loss": {"type": "cross_entropy"}})
+        # Bad input fails its op, not the trainer; a datum that trains nothing adds nothing.
+        bad = self.op(tid, "sample", {"prompts": [{"tokens": encode([5, 10**8], "int32")}], "max_tokens": 2})
+        nothing = {"tokens": encode([5, 6, 7], "int32"), "weights": encode([0, 0, 0], "float32")}
+        zero = self.op(tid, "forward_backward", {"data": [nothing], "loss": {"type": "cross_entropy"}})
         self.op(tid, "optim_step", {"lr": 5e-2})
         sample = self.op(tid, "sample", {"prompts": [{"messages": CHATS[0][:1]}], "num_samples": 2, "max_tokens": 4, "seed": 1})
         render = self.op(tid, "render", {"data": data[:1]})
@@ -123,6 +127,9 @@ class TrainerLiveTest(unittest.TestCase):
         self.assertEqual(first["status"], "done", first)
         self.assertGreater(first["result"]["loss"], 0)
         self.assertEqual(first["usage"]["tokens"], first["result"]["metrics"]["tokens"])
+        failed = self.wait(tid, bad)
+        self.assertEqual((failed["status"], failed["error"]["code"]), ("failed", "invalid_datum"), failed)
+        self.assertEqual(self.wait(tid, zero)["result"]["metrics"]["trained_tokens"], 0)
         sampled = self.wait(tid, sample)["result"]["results"][0]
         self.assertEqual(len(sampled["samples"]), 2)
         prompt_tokens = decode(sampled["prompt_tokens"]).tolist()
@@ -245,9 +252,12 @@ class TrainerLiveTest(unittest.TestCase):
         data = [{"messages": chat} for chat in CHATS]
         self.wait(tid, self.op(tid, "forward_backward", {"data": data, "loss": {"type": "cross_entropy"}}))
         self.wait(tid, self.op(tid, "optim_step", {"lr": 1e-2}))  # autosaved at step 1
-        self.op(tid, "forward_backward", {"data": data, "loss": {"type": "cross_entropy"}})  # pending gradients
+        pending = self.op(tid, "forward_backward", {"data": data, "loss": {"type": "cross_entropy"}})  # pending gradients
         long = self.op(tid, "sample", {"prompts": [{"messages": CHATS[0][:1]}] * 8, "max_tokens": 400, "stop": []})
         self.op(tid, "optim_step", {"lr": 1e-2})
+        # The worker prefetches op N+1 while op N runs, so the sample can read "running" before
+        # seq 3's result is in: wait for that first.
+        self.wait(tid, pending)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             _, op = call(self.base, f"/v1/trainers/{tid}/ops/{long['id']}")
@@ -268,7 +278,7 @@ class TrainerLiveTest(unittest.TestCase):
         self.assertIn(t["last_checkpoint"], t["error"])
         _, ops = call(self.base, f"/v1/trainers/{tid}/ops")
         by_seq = {o["seq"]: o for o in ops["data"]}
-        self.assertEqual([by_seq[s]["status"] for s in (1, 2, 3)], ["done", "done", "done"])
+        self.assertEqual([by_seq[s]["status"] for s in (1, 2, 3)], ["done", "done", "done"], [by_seq[s].get("error") for s in (1, 2, 3)])
         for s in (4, 5):
             self.assertEqual(by_seq[s]["error"]["code"], "trainer_lost", by_seq[s])
         self.assertEqual(by_seq[5]["error"]["checkpoint_id"], t["last_checkpoint"])

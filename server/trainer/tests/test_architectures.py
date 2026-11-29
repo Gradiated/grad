@@ -214,3 +214,31 @@ class RecipeTests(TorchCase):
         model = transformers.Qwen3_5ForConditionalGeneration.from_pretrained(str(out.artifact_dir))
         with torch.no_grad():
             self.assertTrue(torch.isfinite(model(input_ids=torch.tensor([[3, 7, 11]])).logits).all())
+
+
+class SoftcapSampleTests(TorchCase):
+    def test_sample_logprobs_are_the_soft_capped_logits_over_the_temperature(self) -> None:
+        """Gemma 4 soft-caps its logits at 30 in its own forward: a sample's log-probs are
+        log_softmax(softcap(logits) / temperature), and at temperature 1 what forward scores."""
+        import numpy as np
+        import torch
+
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.losses import Datum
+
+        build("gemma4")
+        eng = LoraEngine.load(ARCHS["gemma4"][0], {"kind": "lora", "rank": 4, "alpha": 8}, device=torch.device("cpu"), seed=0, template_revision=ARCHS["gemma4"][1])
+        with torch.no_grad():
+            eng.lm.lm_head.weight.mul_(40)  # logits past the cap, so a missing or doubled cap shows
+        prompt = [5, 17, 99, 240, 31]
+        for temperature in (1.0, 0.7):
+            for s in eng.sample([prompt], num_samples=2, max_tokens=6, temperature=temperature, top_p=1.0, seed=3, stop=[])[0]:
+                ids = torch.tensor([prompt + s["tokens"]])
+                with torch.no_grad():
+                    raw = eng.lm(input_ids=ids).logits[0, len(prompt) - 1 : -1].float()  # the model caps them
+                self.assertLessEqual(float(raw.abs().max()), 30.0 + 1e-3)
+                want = torch.log_softmax(raw / temperature, -1).gather(-1, torch.tensor(s["tokens"])[:, None]).squeeze(-1)
+                np.testing.assert_allclose(s["logprobs"], want.numpy(), atol=1e-5)
+                if temperature == 1.0:
+                    scored = eng.forward([Datum(tokens=np.array(prompt + s["tokens"]))])[0][0][len(prompt) :]
+                    np.testing.assert_allclose(scored, s["logprobs"], atol=1e-4)

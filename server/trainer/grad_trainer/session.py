@@ -1,10 +1,11 @@
 """Trainer sessions: the op loop over a ``LoraEngine`` (docs/TRAINER_API.md).
 
-``Session`` turns one op (its wire request) into engine calls and a wire result, with no HTTP,
-so a server-side driver (GRPORecipe, later) can run the same loop in process. ``serve`` is the
-worker's driver: it loads the engine, takes ops from grad-server in seq order (prefetching the
-next while one runs, posting results in the background), saves and parks the state when idle,
-and closes.
+``Session`` turns one op (its wire request: base64 tensors, chats) into engine calls and a wire
+result, with no HTTP. ``serve`` is the worker's driver: it loads the engine, takes ops from
+grad-server in seq order (prefetching the next while one runs, posting results in the
+background), saves and parks the state when idle, and closes. An in-process driver (phase 3's
+GRPORecipe) calls ``LoraEngine`` and the loss objects directly: the numerics are the engine's,
+and this module is only the wire and the op queue.
 
 Wire tensors are ``{"dtype": "int32"|"float32", "b64": ...}`` (little-endian).
 """
@@ -51,6 +52,34 @@ class Outcome:
     tokens: int
 
 
+def failed_op(op_type: str, exc: Exception, device: Any) -> dict[str, Any]:
+    """The op's ``error`` for an exception it raised: every op but ``optim_step`` changes
+    nothing when it fails (forward_backward restores the pending gradient, forward the
+    weights, sample the RNG; save_state and export only write files), so it fails the op and
+    the trainer goes on. Re-raised, failing the trainer: ``optim_step`` (it may be half
+    applied), the worker's own lease and transport errors, and a GPU whose context the error
+    broke (a device-side assert: every later call would fail too)."""
+    from .gpu import is_out_of_memory, release_gpu_memory
+    from .worker import LeaseLost, ServerError, ServerUnreachable, _HandBack, _Unanswered
+
+    if isinstance(exc, RecipeDataError):
+        return {"code": "invalid_datum", "message": str(exc)[:2000]}
+    if op_type == "optim_step" or isinstance(exc, (LeaseLost, ServerError, ServerUnreachable, _HandBack, _Unanswered)):
+        raise exc
+    oom = is_out_of_memory(exc)
+    release_gpu_memory()
+    if getattr(device, "type", None) == "cuda":
+        import torch
+
+        torch.cuda.synchronize(device)  # raises on a broken context: the trainer fails
+    if not oom:
+        from .worker import _log_traceback
+
+        _log_traceback(f"trainer {op_type} op failed; the trainer's state is unchanged")
+    message = "Out of GPU memory; send a smaller batch." if oom else f"The op failed: {type(exc).__name__}: {exc}"
+    return {"code": "op_failed", "message": message[:2000]}
+
+
 class Session:
     """One trainer's engine and the ops it runs. ``applied_seq`` is the last op applied (a
     saved state records it, and a resume checks it)."""
@@ -81,7 +110,6 @@ class Session:
                     coefficients=None if d.get("coefficients") is None else decode(d["coefficients"]),
                 )
             )
-        self.engine.check_tokens(out)
         return out, truncated
 
     def prompt(self, p: dict[str, Any]) -> list[int]:
@@ -229,8 +257,6 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
 
     from .backends import torch_common as tc
     from .bundles import bundle_directory
-    from .gpu import is_out_of_memory, release_gpu_memory
-
     spec = job["trainer"]
     worker._phase(state, "loading_model")
     resume = worker._load_resume(job, job_dir)
@@ -372,14 +398,9 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 taken = seq - 1
                 fetcher = _Fetcher(take, state.stop)
                 continue
-            except RecipeDataError as exc:
-                body = {"status": "failed", "step": engine.step, "error": {"code": "invalid_datum", "message": str(exc)[:2000]}}
             except Exception as exc:
-                if op_type == "optim_step" or not (is_out_of_memory(exc) or isinstance(exc, (ValueError, TypeError, KeyError))):
-                    raise  # the state may be half-updated: the trainer fails (worker._run_claimed hands it back)
-                release_gpu_memory()
-                message = "Out of GPU memory; send a smaller batch." if is_out_of_memory(exc) else f"The op failed: {exc}"
-                body = {"status": "failed", "step": engine.step, "error": {"code": "op_failed", "message": message[:2000]}}
+                # Raises when the trainer must fail (worker._run_claimed hands it back).
+                body = {"status": "failed", "step": engine.step, "error": failed_op(op_type, exc, device)}
             session.applied_seq = seq
             posted.append(results.submit(post, seq, body))
             worker._phase(state, "waiting")

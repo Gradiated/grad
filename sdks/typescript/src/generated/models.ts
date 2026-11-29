@@ -1654,7 +1654,7 @@ export interface TrainerRenderRequest {
   }>;
 }
 
-/** `tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): the model's log-prob of each from the raw logits (temperature 1, before top-p), close to what `forward` scores but not bit-equal. */
+/** `tokens` (int32): the sampled tokens, a stop token included. `logprobs` (float32, aligned with them): each token's log-prob in the distribution it was sampled from (the logits over `temperature`, renormalised over the `top_p` nucleus; at `temperature` 0, the plain log-probs), so importance ratios are exact. At temperature 1 and top_p 1 it is what `forward` scores, close but not bit-equal. */
 export interface TrainerSample {
   tokens: Tensor;
   logprobs: Tensor;

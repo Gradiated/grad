@@ -15,7 +15,7 @@ a hand-written ``forward_backward`` + ``optim_step`` give the same losses:
 - ``sample(...)`` is HF ``generate`` with a KV cache and the LoRA active, batched to a KV
   budget.
 - ``save_state`` / ``load_state`` keep the adapter, AdamW state, pending gradients, RNG, step
-  and the last op applied: one path for save_state, parks and autosaves.
+  and the last op applied: one path for save_state, parks, autosaves and close.
 """
 
 from __future__ import annotations
@@ -63,20 +63,31 @@ Abort = Callable[[], bool] | None
 
 
 class _SampledLogprobs:
-    """A logits processor that keeps the log-prob of each sampled token under the raw logits
-    (temperature 1, before top-p): ``generate`` hands custom processors the float32 logits
-    before its temperature and top-p warpers, and the token sampled from step t's logits is
-    the last of ``input_ids`` at step t + 1. It holds one step's ``[rows, vocab]``;
-    ``output_logits=True`` kept every step's for the whole call (Qwen3: 608 KB a generated
-    token, four times its KV cache at 8B), so a KV-budget batch ran out of GPU memory."""
+    """A logits processor that applies ``temperature`` and top-p itself (transformers' own
+    warpers, so the numbers are theirs) and keeps the log-prob of each sampled token under
+    that processed distribution: what ``generate`` samples from (its warpers stay off). Custom
+    processors get the logits before transformers' warpers, and the token sampled from step
+    t is the last of ``input_ids`` at step t + 1. It holds one step's ``[rows, vocab]``;
+    ``output_logits``/``output_scores`` keep every step's for the whole call (Qwen3: 608 KB a
+    generated token, four times its KV cache at 8B), so a KV-budget batch ran out of GPU
+    memory. ``temperature`` 0 (greedy) applies nothing: the plain log-probs."""
 
-    def __init__(self) -> None:
+    def __init__(self, temperature: float = 1.0, top_p: float = 1.0) -> None:
+        from transformers import TemperatureLogitsWarper, TopPLogitsWarper
+
+        self.warpers: list[Any] = []
+        if temperature > 0 and temperature != 1.0:
+            self.warpers.append(TemperatureLogitsWarper(temperature))
+        if temperature > 0 and top_p < 1.0:
+            self.warpers.append(TopPLogitsWarper(top_p))
         self.last: torch.Tensor | None = None
         self.steps: list[torch.Tensor] = []
 
     def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
         if self.last is not None:
             self.steps.append(self.last.gather(-1, input_ids[:, -1:]).squeeze(-1))
+        for warper in self.warpers:
+            scores = warper(input_ids, scores)
         self.last = torch.log_softmax(scores.float(), dim=-1)
         return scores
 
@@ -215,24 +226,31 @@ class LoraEngine:
         )
         return tokenize_rendered(rendered, self.tokenizer).input_ids.tolist()
 
-    def check_tokens(self, datums: Sequence[Datum]) -> None:
-        """Every datum fits the trainer and names only vocabulary ids (before any compute)."""
+    def check_tokens(self, sequences: Sequence[Sequence[int] | np.ndarray], what: str = "data") -> None:
+        """Every sequence fits the trainer and names only vocabulary ids, before any compute: a
+        bad id would be an IndexError on the CPU and a device-side assert (a dead CUDA
+        context) on a GPU."""
         vocab = int(self.lm.get_input_embeddings().num_embeddings)
-        for i, d in enumerate(datums):
-            n = len(d.tokens)
-            if n < 1 or n > self.max_len:
-                raise RecipeDataError(f"data[{i}] has {n} tokens; this trainer takes 1 to {self.max_len}.")
-            if int(np.min(d.tokens)) < 0 or int(np.max(d.tokens)) >= vocab:
-                raise RecipeDataError(f"data[{i}] has a token id outside the vocabulary (0..{vocab - 1}).")
+        for i, ids in enumerate(sequences):
+            n = len(ids)
+            if n < 1:
+                raise RecipeDataError(f"{what}[{i}] has no tokens.")
+            if n > self.max_len:
+                raise RecipeDataError(f"{what}[{i}] has {n} tokens; this trainer takes 1 to {self.max_len}.")
+            if int(np.min(ids)) < 0 or int(np.max(ids)) >= vocab:
+                raise RecipeDataError(f"{what}[{i}] has a token id outside the vocabulary (0..{vocab - 1}).")
 
     # -- compute ----------------------------------------------------------------------------
     def _micro(
         self, datums: Sequence[Datum], mask: Sequence[np.ndarray], values: dict[str, list[np.ndarray]], *, grad: bool, abort: Abort
     ) -> Iterator[tc.TokenLogprobs]:
-        """Log-probs at the masked positions, one micro-batch at a time."""
+        """Log-probs at the masked positions, one micro-batch at a time. A datum with nothing
+        masked costs no compute (and so no micro-batch is empty, which backward can't take)."""
+        self.check_tokens([d.tokens for d in datums])
+        keep = [i for i, m in enumerate(mask) if np.any(m[1:])]
         lengths = [len(d.tokens) for d in datums]
-        examples = [(d.tokens, m != 0) for d, m in zip(datums, mask)]
-        rows = tc.batch_rows(lengths, self.max_len, self.varlen)
+        examples = {i: (datums[i].tokens, mask[i] != 0) for i in keep}
+        rows = [[keep[j] for j in row] for row in tc.batch_rows([lengths[i] for i in keep], self.max_len, self.varlen)]
         for group in tc.group_rows(rows, lengths, self.micro_batch_tokens):
             if abort is not None and abort():
                 raise OpAborted()
@@ -251,7 +269,6 @@ class LoraEngine:
         datum token), ``trained_tokens`` (the ones the loss reads) and ``token_accuracy``
         (argmax right, over those)."""
         prepared = loss.prepare(datums)
-        values = {k: v for k, v in prepared.arrays.items() if k != "mask"}
         pending = {n: p.grad for n, p in self.params.items()}
         if backward:
             for p in self.params.values():
@@ -260,7 +277,7 @@ class LoraEngine:
         correct = 0.0
         trained = 0
         try:
-            for out in self._micro(datums, prepared.arrays["mask"], values, grad=backward, abort=abort):
+            for out in self._micro(datums, prepared.mask, prepared.arrays, grad=backward, abort=abort):
                 value = loss.terms(out.logprobs, out.values)
                 if backward and value.requires_grad:  # a micro-batch the loss reads no token of adds nothing
                     (value * prepared.scale).backward()
@@ -356,9 +373,13 @@ class LoraEngine:
     def optim_step(self, adam: AdamW) -> float | None:
         """One AdamW update from the pending gradients (then cleared), every hyperparameter set
         from ``adam``; returns their norm before clipping. Nothing pending: a no-op (None),
-        because a zero-gradient AdamW step would still decay the weights and moments."""
+        because a zero-gradient AdamW step would still decay the weights and moments. Calls
+        that trained no token are a zero gradient, which torch's AdamW does step on."""
         if self.pending_calls == 0:
             return None
+        for p in self.params.values():
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
         for group in self.optimizer.param_groups:
             group["betas"] = (adam.beta1, adam.beta2)
             group["eps"] = adam.eps
@@ -389,80 +410,98 @@ class LoraEngine:
         abort: Abort = None,
     ) -> list[list[dict[str, Any]]]:
         """``num_samples`` continuations of each prompt with the current weights, batched to
-        ``sample_batch_tokens``: tokens (a stop token included), text, the model's log-prob of
-        each token (the raw logits: temperature 1, before top-p; close to what ``forward``
-        scores, not bit-equal) and ``finish_reason`` (stop or length). ``stop`` None stops at
-        ``stop_ids()``; a list of strings and token ids replaces them (``[]``: only
-        ``max_tokens``)."""
+        ``sample_batch_tokens`` (longest first, so rows pad little): tokens (a stop token
+        included), text, the log-prob each token had in the distribution it was drawn from
+        (the model's logits over ``temperature``, renormalised over the top-p nucleus;
+        ``temperature`` 0 is greedy and reports the plain log-probs; at temperature 1 and top_p
+        1 it is what ``forward`` scores, close but not bit-equal) and ``finish_reason`` (stop or
+        length). The request is the whole sampling setup: the checkpoint's generation_config
+        adds nothing (``tc.generate``). ``stop`` None stops at ``stop_ids()``; a list of
+        strings and token ids replaces them (``[]``: only ``max_tokens``). ``seed`` draws from
+        its own generator; without one the trainer's RNG advances (a saved state keeps it), and
+        an aborted call puts it back."""
         from transformers import GenerationConfig, LogitsProcessorList, StoppingCriteria, StoppingCriteriaList
+        from transformers.generation.stopping_criteria import StopStringCriteria
 
         for i, p in enumerate(prompts):
             if len(p) + max_tokens > self.max_len:
                 raise RecipeDataError(
                     f"prompts[{i}] has {len(p)} tokens; with max_tokens {max_tokens} that is over this trainer's {self.max_len}."
                 )
-        stop_ids = self.stop_ids() if stop is None else sorted({s for s in stop if isinstance(s, int)})
-        stop_strings = [] if stop is None else [s for s in stop if isinstance(s, str)]
+        self.check_tokens(prompts, "prompts")
+        ids = self.stop_ids() if stop is None else sorted({s for s in stop if isinstance(s, int)})
+        stop_ids = torch.tensor(ids, dtype=torch.long, device=self.device)
+        strings = [s for s in stop or [] if isinstance(s, str)]
+        stop_strings = StopStringCriteria(self.tokenizer, strings) if strings else None
 
-        class _Abort(StoppingCriteria):
+        class _Stops(StoppingCriteria):
+            """Ends a row at its first stop token or string and records where: transformers
+            sees no EOS, so it neither pads rows nor stops on the checkpoint's own EOS."""
+
+            def __init__(self, width: int) -> None:
+                self.width = width
+                self.ends: dict[int, int] = {}
+
             def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> Any:
                 if abort is not None and abort():
                     raise OpAborted()
-                return torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
+                done = torch.isin(input_ids[:, -1], stop_ids)
+                if stop_strings is not None:
+                    done = done | stop_strings(input_ids, scores).to(done.device)
+                for r in done.nonzero().flatten().tolist():
+                    self.ends.setdefault(r, input_ids.shape[1] - self.width)
+                return done
 
         flat = [list(p) for p in prompts for _ in range(num_samples)]
-        out: list[dict[str, Any]] = []
+        order = sorted(range(len(flat)), key=lambda i: (-len(flat[i]), i))
+        out: list[dict[str, Any]] = [{} for _ in flat]
+        rng = tc.rng_state() if seed is None else None
         forked = torch.random.fork_rng(devices=[self.device] if self.device.type == "cuda" else [])
-        with forked if seed is not None else contextlib.nullcontext():
-            if seed is not None:
-                torch.manual_seed(seed)
-            for chunk in tc.chunk_by_tokens(range(len(flat)), [len(p) + max_tokens for p in flat], self.sample_batch_tokens):
-                config = GenerationConfig(
-                    max_new_tokens=max_tokens,
-                    do_sample=temperature > 0,
-                    temperature=temperature if temperature > 0 else 1.0,
-                    top_p=top_p,
-                    top_k=0,
-                    eos_token_id=stop_ids or None,
-                    pad_token_id=self.pad_id,
-                    use_cache=True,
-                    return_dict_in_generate=True,
-                    **({"stop_strings": stop_strings} if stop_strings else {}),
-                )
-                result, width = tc.generate(
-                    self.model,
-                    [flat[i] for i in chunk],
-                    pad_id=self.pad_id,
-                    device=self.device,
-                    config=config,
-                    stopping_criteria=StoppingCriteriaList([_Abort()]),
-                    logits_processor=LogitsProcessorList([scorer := _SampledLogprobs()]),
-                    **({"tokenizer": self.tokenizer} if stop_strings else {}),
-                )
-                new = result.sequences[:, width:]
-                logprobs = scorer.finish(new)
-                for r in range(len(chunk)):
-                    out.append(self._finish(new[r].tolist(), logprobs[r].tolist(), stop_ids, stop_strings))
+        try:
+            with forked if seed is not None else contextlib.nullcontext():
+                if seed is not None:
+                    torch.manual_seed(seed)
+                for chunk in tc.chunk_by_tokens(order, [len(p) + max_tokens for p in flat], self.sample_batch_tokens):
+                    rows = [flat[i] for i in chunk]
+                    stops = _Stops(max(len(p) for p in rows))
+                    scorer = _SampledLogprobs(temperature, top_p)
+                    # generate's own warpers stay off (temperature 1, top_p 1): the scorer applies
+                    # them, so what it records is exactly what generate samples from.
+                    config = GenerationConfig(
+                        max_new_tokens=max_tokens,
+                        do_sample=temperature > 0,
+                        temperature=1.0,
+                        top_p=1.0,
+                        top_k=0,
+                        pad_token_id=self.pad_id,
+                        use_cache=True,
+                        return_dict_in_generate=True,
+                    )
+                    result, width = tc.generate(
+                        self.model,
+                        rows,
+                        pad_id=self.pad_id,
+                        device=self.device,
+                        config=config,
+                        stopping_criteria=StoppingCriteriaList([stops]),
+                        logits_processor=LogitsProcessorList([scorer]),
+                    )
+                    new = result.sequences[:, width:]
+                    logprobs = scorer.finish(new)
+                    for r, i in enumerate(chunk):
+                        end = stops.ends.get(r, logprobs.shape[1])
+                        tokens = new[r, :end].tolist()
+                        out[i] = {
+                            "tokens": tokens,
+                            "text": self.tokenizer.decode(tokens, skip_special_tokens=True),
+                            "logprobs": logprobs[r, :end].tolist(),
+                            "finish_reason": "stop" if r in stops.ends else "length",
+                        }
+        except BaseException:
+            if rng is not None:
+                tc.set_rng_state(rng)
+            raise
         return [out[i * num_samples : (i + 1) * num_samples] for i in range(len(prompts))]
-
-    def _finish(self, tokens: list[int], logprobs: list[float], stop_ids: list[int], stop_strings: list[str]) -> dict[str, Any]:
-        end, finish = len(tokens), "length"
-        hit = next((k for k, t in enumerate(tokens) if t in stop_ids), None)
-        if hit is not None:
-            end, finish = hit + 1, "stop"
-        elif stop_strings:
-            # Rows a stop string ended are padded to the batch's length.
-            while end > 0 and tokens[end - 1] == self.pad_id:
-                end -= 1
-            text = self.tokenizer.decode(tokens[:end], skip_special_tokens=True)
-            if end < len(tokens) or any(s in text for s in stop_strings):
-                finish = "stop"
-        return {
-            "tokens": tokens[:end],
-            "text": self.tokenizer.decode(tokens[:end], skip_special_tokens=True),
-            "logprobs": logprobs[:end],
-            "finish_reason": finish,
-        }
 
     # -- state ------------------------------------------------------------------------------
     def export_peft(self, directory: Path) -> dict[str, Any]:
@@ -480,37 +519,26 @@ class LoraEngine:
             "deployable": True,
         }
 
-    def snapshot(self, last_applied_seq: int) -> dict[str, Any]:
-        """An in-memory copy of the state (on the CPU): all a save pauses the GPU for."""
-        return {
-            "params": {n: p.detach().to("cpu", copy=True) for n, p in self.params.items()},
-            "grads": {n: p.grad.detach().to("cpu", copy=True) for n, p in self.params.items() if p.grad is not None},
-            "optimizer": tc.to_cpu(self.optimizer.state_dict()),
-            "rng": tc.rng_state(),
-            "meta": {
-                "version": 1,
-                "step": self.step,
-                "pending_calls": self.pending_calls,
-                "last_applied_seq": last_applied_seq,
-                "model": self.resolved.model_id,
-                "lora": self.lora,
-            },
-        }
-
-    def write_snapshot(self, snapshot: dict[str, Any], directory: Path) -> None:
-        """A snapshot's files: the adapter (so the directory is also a ``peft_lora`` artifact)
-        and ``trainer_state/`` (AdamW state, pending gradients and their call count, RNG, step,
-        the last op applied, the starting adapter)."""
-        tc.export_peft_adapter(self.model, directory, self.resolved, state_dict=snapshot["params"])
+    def save_state(self, directory: Path, *, last_applied_seq: int = 0) -> None:
+        """The state's files, one path for save_state, parks, autosaves and close: the adapter
+        (so the directory is also a ``peft_lora`` artifact) and ``trainer_state/`` (AdamW
+        state, pending gradients and their call count, RNG, step, the last op applied, the
+        starting adapter). It runs between ops, so it reads the live tensors."""
+        tc.export_peft_adapter(self.model, directory, self.resolved)
         state = directory / STATE_DIR
-        tc.save_state_dict(snapshot["optimizer"], snapshot["rng"], state, extra={"grads": snapshot["grads"]})
+        grads = {n: p.grad for n, p in self.params.items() if p.grad is not None}  # torch.save copies off the GPU
+        tc.save_state_dict(self.optimizer.state_dict(), tc.rng_state(), state, extra={"grads": grads})
         if self.initial is not None:
             tc.save_named(self.initial, state / "initial")
-        (state / STATE_FILE).write_text(json.dumps(snapshot["meta"], sort_keys=True))
-
-    def save_state(self, directory: Path, *, last_applied_seq: int = 0) -> None:
-        """``write_snapshot(snapshot())``: save_state, parks and autosaves share this path."""
-        self.write_snapshot(self.snapshot(last_applied_seq), directory)
+        meta = {
+            "version": 1,
+            "step": self.step,
+            "pending_calls": self.pending_calls,
+            "last_applied_seq": last_applied_seq,
+            "model": self.resolved.model_id,
+            "lora": self.lora,
+        }
+        (state / STATE_FILE).write_text(json.dumps(meta, sort_keys=True))
 
     def load_state(self, directory: Path) -> dict[str, Any]:
         """Restores a saved state's AdamW state, pending gradients, RNG, step and starting adapter
