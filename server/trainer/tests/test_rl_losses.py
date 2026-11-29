@@ -1,0 +1,253 @@
+"""The RL losses (importance_sampling, ppo), their diagnostics and temperature on the tiny
+models (torch, CPU fp32): design p7 §9.1."""
+
+from __future__ import annotations
+
+import math
+
+from helpers import TorchCase
+from test_engine import ADAPTER, RECORDS, engine, grads
+
+
+def rl_datums(eng, *, advantages=(1.0, -0.5, 2.0, -1.5), delta: float = 0.0):
+    """Rendered chats as RL datums: weights 1 on the answer, sampling log-probs from ``forward``
+    plus ``delta`` (0: on-policy), one advantage per datum broadcast on its trained tokens."""
+    import numpy as np
+
+    from grad_trainer.losses import Datum
+
+    rendered = [eng.render(r["messages"])[0] for r in RECORDS[: len(advantages)]]
+    logprobs = eng.forward([Datum(tokens=d.tokens) for d in rendered])[0]
+    out = []
+    for d, lp, a in zip(rendered, logprobs, advantages):
+        mask = d.weights != 0
+        slp = np.where(mask, lp + delta, 0).astype(np.float32)
+        out.append(Datum(tokens=d.tokens, weights=d.weights, sampling_logprobs=slp, advantages=(mask * a).astype(np.float32)))
+    return out
+
+
+def assert_same_grads(case, a, b, rtol=1e-5, atol=1e-6) -> None:
+    import torch
+
+    for name, param in a.params.items():
+        torch.testing.assert_close(param.grad, b.params[name].grad, rtol=rtol, atol=atol, msg=name)
+
+
+class PolicyGradientTests(TorchCase):
+    def test_importance_sampling_on_policy_is_linear_with_minus_advantage_times_weight(self) -> None:
+        from grad_trainer.losses import Datum, ImportanceSampling, Linear
+
+        a, b = engine(), engine()
+        datums = rl_datums(a)
+        total = sum(float(d.weights.sum()) for d in datums)
+        out = a.forward_backward(datums, ImportanceSampling())
+        b.forward_backward([Datum(tokens=d.tokens, coefficients=-d.advantages * d.weights) for d in datums], Linear(scale=1 / total))
+        assert_same_grads(self, a, b)
+        self.assertEqual(out["weight_sum"], total)
+        # On policy every ratio is 1 (to float error) and the sampler agrees with the trainer.
+        self.assertAlmostEqual(out["ratio_mean"], 1.0, places=5)
+        self.assertLess(out["sample_train_max_diff"], 1e-5)
+        self.assertLess(abs(out["kl_sample_train"]), 1e-6)
+        self.assertNotIn("clip_fraction", out)
+
+    def test_ppo_matches_a_per_token_reference_inside_and_outside_the_clip(self) -> None:
+        """Ratios forced to 0.5, 0.9, 1.1 and 1.5 per datum, advantages of both signs: PPO's
+        gradient is Linear's with d(term)/d(logprob) = -w*A*r where the ratio is not clipped and
+        0 where it is, and its loss is the per-token reference sum."""
+        import numpy as np
+
+        from grad_trainer.losses import PPO, Datum, Linear
+
+        a, b = engine(), engine()
+        base = rl_datums(a, advantages=(1.0, -1.0, 1.0, -1.0))
+        ratios = (0.5, 0.9, 1.1, 1.5)
+        lows, highs = 0.2, 0.28
+        datums, coefficients, reference, clipped, trained = [], [], 0.0, 0, 0
+        for d, r in zip(base, ratios):
+            mask = d.weights != 0
+            slp = np.where(mask, d.sampling_logprobs - math.log(r), 0).astype(np.float32)
+            datums.append(Datum(tokens=d.tokens, weights=d.weights, sampling_logprobs=slp, advantages=d.advantages))
+            adv = d.advantages
+            clip = min(max(r, 1 - lows), 1 + highs)
+            is_clipped = mask & (clip * adv < r * adv)
+            coefficients.append(np.where(is_clipped, 0.0, -d.weights * adv * r).astype(np.float32))
+            reference += float((d.weights * -np.minimum(r * adv, clip * adv)).sum())
+            clipped += int(is_clipped.sum())
+            trained += int(mask.sum())
+        out = a.forward_backward(datums, PPO(clip_low=lows, clip_high=highs))
+        total = sum(float(d.weights.sum()) for d in datums)
+        b.forward_backward([Datum(tokens=d.tokens, coefficients=c) for d, c in zip(datums, coefficients)], Linear(scale=1 / total))
+        assert_same_grads(self, a, b, rtol=1e-4, atol=1e-6)
+        self.assertAlmostEqual(out["loss_sum"], reference, delta=1e-4 * max(1.0, abs(reference)))
+        self.assertAlmostEqual(out["clip_fraction"], clipped / trained, places=6)
+        self.assertAlmostEqual(out["ratio_max"], 1.5, places=4)
+
+    def test_ppo_clips_both_sides(self) -> None:
+        """A > 0 with r above 1 + clip_high, and A < 0 with r below 1 - clip_low: every token is
+        clipped, so the gradient is exactly 0 and clip_fraction is 1."""
+        import numpy as np
+
+        from grad_trainer.losses import PPO, Datum
+
+        eng = engine()
+        base = rl_datums(eng, advantages=(1.0, -1.0))
+        datums = []
+        for d, r in zip(base, (1.6, 0.5)):
+            mask = d.weights != 0
+            slp = np.where(mask, d.sampling_logprobs - math.log(r), 0).astype(np.float32)
+            datums.append(Datum(tokens=d.tokens, weights=d.weights, sampling_logprobs=slp, advantages=d.advantages))
+        out = eng.forward_backward(datums, PPO())
+        self.assertAlmostEqual(out["clip_fraction"], 1.0)
+        self.assertTrue(all(float(p.grad.abs().max()) == 0.0 for p in eng.params.values()))
+
+    def test_one_batch_split_across_two_calls_with_the_totals_scale_is_the_same_gradient(self) -> None:
+        from grad_trainer.losses import PPO, ImportanceSampling
+
+        for loss in (ImportanceSampling, PPO):
+            a, b = engine(), engine()
+            datums = rl_datums(a, delta=0.05)
+            scale = 1 / sum(float(d.weights.sum()) for d in datums)
+            whole = a.forward_backward(datums, loss(scale))
+            first = b.forward_backward(datums[:1], loss(scale))
+            second = b.forward_backward(datums[1:], loss(scale))
+            assert_same_grads(self, a, b)
+            self.assertAlmostEqual(whole["loss"], first["loss"] + second["loss"], places=6)
+
+    def test_kl_sample_train_for_a_known_shift(self) -> None:
+        """Sampling log-probs shifted by delta on every trained token: k1 = delta, k2 = delta^2/2,
+        max diff = |delta|, every ratio exp(-delta)."""
+        from grad_trainer.losses import ImportanceSampling
+
+        eng = engine()
+        for delta in (0.1, -0.25):
+            out = eng.forward_backward(rl_datums(eng, delta=delta), ImportanceSampling(), backward=False)
+            self.assertAlmostEqual(out["kl_sample_train"], delta, places=5)
+            self.assertAlmostEqual(out["kl_sample_train_v2"], delta * delta / 2, places=5)
+            self.assertAlmostEqual(out["sample_train_max_diff"], abs(delta), places=5)
+            self.assertAlmostEqual(out["ratio_mean"], math.exp(-delta), places=5)
+            self.assertAlmostEqual(out["ratio_max"], math.exp(-delta), places=5)
+
+    def test_the_diagnostics_are_the_same_across_micro_batches(self) -> None:
+        from grad_trainer.losses import PPO
+
+        whole, split = engine(), engine()
+        split.micro_batch_tokens = 32  # one datum a micro-batch
+        datums = rl_datums(whole, delta=0.2)
+        a = whole.forward_backward(datums, PPO(), backward=False)
+        b = split.forward_backward(datums, PPO(), backward=False)
+        for key in ("kl_sample_train", "kl_sample_train_v2", "sample_train_max_diff", "ratio_mean", "ratio_max", "clip_fraction"):
+            self.assertAlmostEqual(a[key], b[key], places=5, msg=key)
+
+    def test_a_datum_without_what_the_loss_reads_is_refused(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.losses import PPO, Datum, ImportanceSampling
+
+        eng = engine()
+        d = rl_datums(eng)[0]
+        for field in ("weights", "sampling_logprobs", "advantages"):
+            fields = {k: getattr(d, k) for k in ("weights", "sampling_logprobs", "advantages") if k != field}
+            for loss in (ImportanceSampling(), PPO()):
+                with self.assertRaisesRegex(RecipeDataError, f"no {field}"):
+                    eng.forward_backward([Datum(tokens=d.tokens, **fields)], loss)
+        self.assertTrue(all(p.grad is None for p in eng.params.values()))
+
+
+class TemperatureTests(TorchCase):
+    def test_forward_at_a_temperature_is_the_log_softmax_of_the_logits_over_it(self) -> None:
+        import numpy as np
+        import torch
+
+        from grad_trainer.losses import Datum
+
+        eng = engine()
+        tokens = eng.render(RECORDS[0]["messages"])[0].tokens
+        with torch.no_grad():
+            logits = eng.model(input_ids=torch.tensor([tokens.tolist()])).logits[0, :-1].float()
+        for temperature in (1.0, 0.7, 1.6):
+            got = eng.forward([Datum(tokens=tokens)], temperature=temperature)[0][0]
+            want = torch.log_softmax(logits / temperature, -1).gather(-1, torch.tensor(tokens[1:].tolist())[:, None]).squeeze(-1)
+            np.testing.assert_allclose(got[1:], want.numpy(), atol=1e-5, err_msg=str(temperature))
+
+    def test_sample_logprobs_at_a_temperature_are_what_forward_scores_at_it(self) -> None:
+        """Design p7 §5.3 test 6 (one turn): a sample's log-probs equal forward's at the same
+        temperature (CPU fp32, 1e-4), and PPO on it is on-policy (kl_sample_train under 1e-5)."""
+        import numpy as np
+
+        from grad_trainer.losses import PPO, Datum
+
+        eng = engine()
+        prompt = eng.prompt_tokens([{"role": "user", "content": "Count to five."}])
+        for temperature in (1.0, 0.7):
+            for s in eng.sample([prompt], num_samples=2, max_tokens=12, temperature=temperature, top_p=1.0, seed=4, stop=[])[0]:
+                tokens = np.array(prompt + s["tokens"])
+                scored = eng.forward([Datum(tokens=tokens)], temperature=temperature)[0][0][len(prompt) :]
+                np.testing.assert_allclose(scored, s["logprobs"], atol=1e-4)
+                weights = np.r_[np.zeros(len(prompt)), np.ones(len(s["tokens"]))].astype(np.float32)
+                slp = np.r_[np.zeros(len(prompt)), s["logprobs"]].astype(np.float32)
+                datum = Datum(tokens=tokens, weights=weights, sampling_logprobs=slp, advantages=weights)
+                out = eng.forward_backward([datum], PPO(), backward=False, temperature=temperature)
+                self.assertLess(abs(out["kl_sample_train"]), 1e-5)
+                self.assertLess(out["sample_train_max_diff"], 1e-4)
+
+    def test_temperature_out_of_range_is_a_data_error(self) -> None:
+        import numpy as np
+
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.losses import Datum
+
+        eng = engine()
+        for bad in (0.0, 2.5):
+            with self.assertRaisesRegex(RecipeDataError, "temperature"):
+                eng.forward([Datum(tokens=np.array([1, 2, 3]))], temperature=bad)
+
+
+class SoftcapTemperatureTests(TorchCase):
+    def test_gemma_forward_caps_then_divides_by_the_temperature_as_sample_does(self) -> None:
+        """Gemma 4 soft-caps at 30: forward at temperature t is log_softmax(softcap(logits)/t),
+        the order the sampler applies them, and equals the sample's log-probs at t."""
+        import numpy as np
+        import torch
+
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.losses import Datum
+        from test_architectures import ARCHS, build
+
+        build("gemma4")
+        eng = LoraEngine.load(ARCHS["gemma4"][0], ADAPTER, device=torch.device("cpu"), seed=0, template_revision=ARCHS["gemma4"][1])
+        with torch.no_grad():
+            eng.lm.lm_head.weight.mul_(40)  # logits past the cap: dividing before capping would differ
+        prompt = [5, 17, 99, 240, 31]
+        for temperature in (0.7, 1.3):
+            for s in eng.sample([prompt], num_samples=2, max_tokens=6, temperature=temperature, top_p=1.0, seed=3, stop=[])[0]:
+                scored = eng.forward([Datum(tokens=np.array(prompt + s["tokens"]))], temperature=temperature)[0][0][len(prompt) :]
+                np.testing.assert_allclose(scored, s["logprobs"], atol=1e-4, err_msg=str(temperature))
+
+
+class WireTests(TorchCase):
+    def test_session_runs_the_rl_losses_from_the_wire_and_reports_their_metrics(self) -> None:
+        from grad_trainer.session import Session, encode
+
+        eng = engine()
+        session = Session(eng)
+        datums = rl_datums(eng, delta=0.1)
+        wire = [
+            {
+                "tokens": encode(d.tokens, "int32"),
+                "weights": encode(d.weights, "float32"),
+                "sampling_logprobs": encode(d.sampling_logprobs, "float32"),
+                "advantages": encode(d.advantages, "float32"),
+            }
+            for d in datums
+        ]
+        out = session.run("forward_backward", {"data": wire, "loss": {"type": "ppo", "clip_low": 0.2, "clip_high": 0.28}, "temperature": 0.9})
+        metrics = out.result["metrics"]
+        for key in ("kl_sample_train", "kl_sample_train_v2", "sample_train_max_diff", "ratio_mean", "ratio_max", "clip_fraction"):
+            self.assertIn(key, metrics)
+        self.assertEqual(out.tokens, sum(len(d.tokens) for d in datums))
+        ce = session.run("forward_backward", {"data": wire, "loss": {"type": "cross_entropy"}})
+        self.assertNotIn("kl_sample_train", ce.result["metrics"])
+        before = grads(eng)
+        out = session.run("forward_backward", {"data": wire, "loss": {"type": "importance_sampling"}})
+        self.assertIn("ratio_mean", out.result["metrics"])
+        self.assertTrue(any(float((p.grad - before[n]).abs().max()) > 0 for n, p in eng.params.items()))
+

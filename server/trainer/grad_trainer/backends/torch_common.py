@@ -588,18 +588,26 @@ def logit_softcap(lm: Any) -> float | None:
 
 
 def _chunk_cross_entropy(
-    lm_head: Any, h: torch.Tensor, targets: torch.Tensor, softcap: float | None
+    lm_head: Any, h: torch.Tensor, targets: torch.Tensor, softcap: float | None, temperature: float = 1.0
 ) -> tuple[torch.Tensor, torch.Tensor]:
     logits = lm_head(h).float()
     if softcap:
         logits = torch.tanh(logits / softcap) * softcap
+    if temperature != 1.0:  # after the cap, as the sampler's warpers see the model's logits
+        logits = logits / temperature
     return F.cross_entropy(logits, targets, reduction="none"), logits.argmax(-1) == targets
 
 
 def chunked_cross_entropy(
-    lm_head: Any, h: torch.Tensor, targets: torch.Tensor, chunk: int = CE_CHUNK_POSITIONS, softcap: float | None = None
+    lm_head: Any,
+    h: torch.Tensor,
+    targets: torch.Tensor,
+    chunk: int = CE_CHUNK_POSITIONS,
+    softcap: float | None = None,
+    temperature: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-position CE of ``lm_head(h)`` (soft-capped like the model's forward when ``softcap``)
+    """Per-position CE of ``lm_head(h)`` (soft-capped like the model's forward when ``softcap``,
+    then divided by ``temperature``: the distribution ``sample`` draws from at that temperature)
     and whether the argmax is right, ``chunk`` rows at a time.
 
     Full-vocabulary fp32 logits exist for one chunk at a time: under autograd each chunk is
@@ -611,10 +619,10 @@ def chunked_cross_entropy(
         part, want = h[start : start + chunk], targets[start : start + chunk]
         if torch.is_grad_enabled() and part.requires_grad:
             loss, right = torch.utils.checkpoint.checkpoint(
-                _chunk_cross_entropy, lm_head, part, want, softcap, use_reentrant=False
+                _chunk_cross_entropy, lm_head, part, want, softcap, temperature, use_reentrant=False
             )
         else:
-            loss, right = _chunk_cross_entropy(lm_head, part, want, softcap)
+            loss, right = _chunk_cross_entropy(lm_head, part, want, softcap, temperature)
         losses.append(loss)
         correct.append(right)
     if not losses:
@@ -637,8 +645,9 @@ class TokenLogprobs:
     values: dict[str, torch.Tensor]
 
 
-def packed_token_logprobs(lm: Any, batch: PackedBatch) -> TokenLogprobs:
-    """Log-probs of every trained token given the ones before it (the CE the loss uses, negated).
+def packed_token_logprobs(lm: Any, batch: PackedBatch, temperature: float = 1.0) -> TokenLogprobs:
+    """Log-probs of every trained token given the ones before it (the CE the loss uses, negated),
+    at ``temperature`` (the logits divided by it after the soft cap).
 
     The LM head runs only on positions whose next token is trained, in chunks
     (``chunked_cross_entropy``), which keeps memory low for large vocabularies.
@@ -661,7 +670,7 @@ def packed_token_logprobs(lm: Any, batch: PackedBatch) -> TokenLogprobs:
     target_mask = batch.trained[:, 1:] & (seg[:, 1:] == seg[:, :-1])
     h = hidden[:, :-1][target_mask]
     targets = batch.input_ids[:, 1:][target_mask]
-    losses, correct = chunked_cross_entropy(lm.lm_head, h, targets, softcap=logit_softcap(lm))
+    losses, correct = chunked_cross_entropy(lm.lm_head, h, targets, softcap=logit_softcap(lm), temperature=temperature)
     return TokenLogprobs(
         logprobs=-losses,
         segment=seg[:, 1:][target_mask],

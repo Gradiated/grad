@@ -30,6 +30,9 @@ from .errors import RecipeConfigError, RecipeDataError
 from .losses import Datum, from_wire
 
 _DTYPES = {"int32": "<i4", "float32": "<f4"}
+PER_TOKEN_FIELDS = ("weights", "coefficients", "sampling_logprobs", "advantages")
+METRICS = ("tokens", "trained_tokens", "token_accuracy")
+RL_METRICS = ("kl_sample_train", "kl_sample_train_v2", "sample_train_max_diff", "ratio_mean", "ratio_max", "clip_fraction")
 
 
 def decode(t: dict[str, Any]) -> np.ndarray:
@@ -103,13 +106,8 @@ class Session:
                 out.append(datum)
                 truncated += int(cut)
                 continue
-            out.append(
-                Datum(
-                    tokens=decode(d["tokens"]).astype(np.int64),
-                    weights=None if d.get("weights") is None else decode(d["weights"]),
-                    coefficients=None if d.get("coefficients") is None else decode(d["coefficients"]),
-                )
-            )
+            fields = {k: decode(d[k]) for k in PER_TOKEN_FIELDS if d.get(k) is not None}
+            out.append(Datum(tokens=decode(d["tokens"]).astype(np.int64), **fields))
         return out, truncated
 
     def prompt(self, p: dict[str, Any]) -> list[int]:
@@ -122,8 +120,8 @@ class Session:
         e = self.engine
         if op_type == "forward_backward":
             datums, truncated = self.datums(request["data"])
-            m = e.forward_backward(datums, from_wire(request["loss"]), abort=abort)
-            metrics = {k: m[k] for k in ("tokens", "trained_tokens", "token_accuracy")}
+            m = e.forward_backward(datums, from_wire(request["loss"]), abort=abort, temperature=float(request.get("temperature", 1.0)))
+            metrics = {k: m[k] for k in (*METRICS, *RL_METRICS) if k in m}
             if truncated:
                 metrics["truncated"] = truncated
             return Outcome(
@@ -132,14 +130,16 @@ class Session:
             )
         if op_type == "forward":
             datums, _ = self.datums(request["data"])
-            logprobs, m = e.forward(datums, weights=request.get("weights", "current"), abort=abort)
+            logprobs, m = e.forward(
+                datums, weights=request.get("weights", "current"), abort=abort, temperature=float(request.get("temperature", 1.0))
+            )
             return Outcome(
                 {
                     "logprobs": [encode(lp, "float32") for lp in logprobs],
                     "loss": None if m is None else m["loss"],
                     "loss_sum": None if m is None else m["loss_sum"],
                     "weight_sum": None if m is None else m["weight_sum"],
-                    "metrics": None if m is None else {k: m[k] for k in ("tokens", "trained_tokens", "token_accuracy")},
+                    "metrics": None if m is None else {k: m[k] for k in METRICS},
                 },
                 sum(len(d.tokens) for d in datums),
             )

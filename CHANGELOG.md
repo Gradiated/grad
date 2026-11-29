@@ -31,6 +31,10 @@ Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Mig
   `fut.future()` is the op as a `concurrent.futures.Future` (`as_completed`, `asyncio.wrap_future`); one
   background long-poll per trainer serves every awaited op. TypeScript: an `OpFuture` is a `PromiseLike`, so
   `await fut` and `Promise.all([a, b])` work without `.result()`.
+- **RL losses on trainers:** `importance_sampling` and `ppo` (`clip_low`, `clip_high`) read the new datum fields
+  `sampling_logprobs` and `advantages` with `weights` as the mask, and report `kl_sample_train`,
+  `kl_sample_train_v2`, `sample_train_max_diff`, `ratio_mean`, `ratio_max` and (ppo) `clip_fraction`.
+  `forward` and `forward_backward` take `temperature` (the soft-capped logits divided by it, as the sampler does).
 - **One engine for recipes and trainers** (`grad_trainer/engine.py`): SFTRecipe's forward, backward and
   optimizer steps moved onto it, and a parity test checks a hand-written loop gives SFTRecipe's losses.
 - **Fixed: batched generation on CUDA attended padding.** A model loaded for packed (varlen) training generated

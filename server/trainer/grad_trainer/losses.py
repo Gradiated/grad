@@ -7,8 +7,9 @@ splitting one batch across several calls (pass the total's ``scale``) give the s
 A loss turns the datums into per-token float inputs (``prepare``: a ``mask`` of the tokens it
 reads and the arrays ``terms`` needs, each laid out like the tokens) and sums its terms over
 one micro-batch (``terms``). The engine runs the model only on masked positions and backprops
-``scale * terms``, so adding a loss (phase 2: importance sampling, PPO) never touches the
-engine or grad-server's queue.
+``scale * terms``, so adding a loss never touches the engine or grad-server's queue. A loss may
+also report diagnostics (``stats``: per-token reductions the engine accumulates across
+micro-batches), as the RL losses do for the sampler/trainer mismatch.
 
 ``logprobs[i]`` is the log-probability of ``tokens[i]`` given ``tokens[:i]``; token 0 has none,
 so index 0 of every per-token array must be 0.
@@ -27,11 +28,15 @@ from .errors import RecipeDataError
 @dataclass(frozen=True)
 class Datum:
     """One sequence and its per-token fields, each of length T. ``weights`` are what
-    cross_entropy trains; ``coefficients`` are a linear loss's d(loss)/d(logprob)."""
+    cross_entropy trains (and the RL losses' mask and weighting); ``coefficients`` are a linear
+    loss's d(loss)/d(logprob); ``sampling_logprobs`` the log-prob each token had when it was
+    sampled and ``advantages`` its advantage (the RL losses')."""
 
     tokens: np.ndarray  # int [T]
     weights: np.ndarray | None = None  # float32 [T]
     coefficients: np.ndarray | None = None  # float32 [T]
+    sampling_logprobs: np.ndarray | None = None  # float32 [T]
+    advantages: np.ndarray | None = None  # float32 [T]
 
 
 @dataclass
@@ -54,6 +59,12 @@ class Loss(Protocol):
     def terms(self, logprobs: Any, values: dict[str, Any]) -> Any:
         """``sum_i w_i * term_i`` over one micro-batch's masked tokens (unscaled; torch in and out)."""
         ...
+
+
+Stats = dict[str, tuple[str, Any]]
+"""A loss's diagnostics over one micro-batch: ``name -> ("mean" | "max", value)``. A mean's value
+is its sum over the micro-batch's masked tokens (the engine divides by the call's), a max's is
+the micro-batch's max."""
 
 
 def _field(datums: Sequence[Datum], name: str, loss: str) -> list[np.ndarray]:
@@ -110,12 +121,96 @@ class CrossEntropy(Linear):
         return Prepared(w, {"c": [-x for x in w]}, scale, total)
 
 
+class _PolicyGradient(CrossEntropy):
+    """The RL losses: per-token terms of the ratio ``r = exp(logprob - sampling_logprob)`` and the
+    advantage, weighted by ``weights`` (0 on prompt and environment tokens, the mask) and scaled
+    like cross_entropy (default ``1 / sum(weights)`` of the call). They report how far the
+    trainer's log-probs are from the sampler's over the tokens they read (``stats``)."""
+
+    def prepare(self, datums: Sequence[Datum]) -> Prepared:
+        w = _field(datums, "weights", self.name)
+        slp = _field(datums, "sampling_logprobs", self.name)
+        adv = _field(datums, "advantages", self.name)
+        total = float(sum(float(x.sum()) for x in w))
+        scale = self.scale if self.scale is not None else (1.0 / total if total else 1.0)
+        return Prepared(w, {"w": w, "slp": slp, "adv": adv}, scale, total)
+
+    def ratio(self, logprobs: Any, values: dict[str, Any]) -> Any:
+        import torch
+
+        return torch.exp(logprobs - values["slp"])
+
+    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
+        """``kl_sample_train`` (k1: mean of sampling - train log-prob, which can cancel),
+        ``kl_sample_train_v2`` (half the mean square), ``sample_train_max_diff`` and the ratio's
+        mean and max, Tinker's definitions over the tokens the loss reads."""
+        lp = logprobs.detach()
+        d = values["slp"] - lp
+        r = self.ratio(lp, values)
+        empty = d.numel() == 0
+        return {
+            "kl_sample_train": ("mean", d.sum()),
+            "kl_sample_train_v2": ("mean", 0.5 * (d * d).sum()),
+            "sample_train_max_diff": ("max", d.new_zeros(()) if empty else d.abs().max()),
+            "ratio_mean": ("mean", r.sum()),
+            "ratio_max": ("max", r.new_zeros(()) if empty else r.max()),
+        }
+
+
+class ImportanceSampling(_PolicyGradient):
+    """``scale * sum(w * -(r * A))``: the off-policy policy gradient (REINFORCE corrected by the
+    sampler's log-probs). At ``r = 1`` its gradient is ``Linear``'s with ``coefficients = -A * w``."""
+
+    name = "importance_sampling"
+
+    def terms(self, logprobs: Any, values: dict[str, Any]) -> Any:
+        return (values["w"] * -(self.ratio(logprobs, values) * values["adv"])).sum()
+
+
+class PPO(_PolicyGradient):
+    """``scale * sum(w * -min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A))``: PPO's clipped
+    surrogate. A clipped token's gradient is 0; ``clip_fraction`` is their share."""
+
+    name = "ppo"
+
+    def __init__(self, scale: float | None = None, clip_low: float = 0.2, clip_high: float = 0.2) -> None:
+        super().__init__(scale)
+        if not (0 <= clip_low <= 1 and 0 <= clip_high <= 1):
+            raise RecipeDataError("ppo clip_low and clip_high must be between 0 and 1.")
+        self.clip_low = clip_low
+        self.clip_high = clip_high
+
+    def _clipped(self, r: Any) -> Any:
+        import torch
+
+        return torch.clamp(r, 1.0 - self.clip_low, 1.0 + self.clip_high)
+
+    def terms(self, logprobs: Any, values: dict[str, Any]) -> Any:
+        import torch
+
+        r = self.ratio(logprobs, values)
+        adv = values["adv"]
+        return (values["w"] * -torch.minimum(r * adv, self._clipped(r) * adv)).sum()
+
+    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
+        r = self.ratio(logprobs.detach(), values)
+        adv = values["adv"]
+        # The clipped side is the smaller one: its gradient is 0.
+        clipped = (self._clipped(r) * adv < r * adv).float()
+        return {**super().stats(logprobs, values), "clip_fraction": ("mean", clipped.sum())}
+
+
 def from_wire(loss: dict[str, Any]) -> Loss:
     """The engine loss for a ``forward_backward`` request's ``loss`` (grad-server validated it)."""
     kind = loss.get("type")
     scale = loss.get("scale")
+    explicit = None if scale is None else float(scale)
     if kind == "cross_entropy":
-        return CrossEntropy(None if scale is None else float(scale))
+        return CrossEntropy(explicit)
     if kind == "linear":
         return Linear(1.0 if scale is None else float(scale))
-    raise RecipeDataError(f"Unknown loss type {kind!r}; supported: cross_entropy, linear.")
+    if kind == "importance_sampling":
+        return ImportanceSampling(explicit)
+    if kind == "ppo":
+        return PPO(explicit, float(loss.get("clip_low", 0.2)), float(loss.get("clip_high", 0.2)))
+    raise RecipeDataError(f"Unknown loss type {kind!r}; supported: cross_entropy, linear, importance_sampling, ppo.")

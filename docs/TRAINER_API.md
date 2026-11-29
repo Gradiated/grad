@@ -4,7 +4,7 @@ A **trainer** is a LoRA on one GPU worker that a client drives op by op: send ba
 
 Nothing new is needed to run it: a trainer is a job of kind `trainer` on the one Postgres queue, served by the GPU workers that serve train jobs, and its checkpoints and artifacts are the same registries runs use. Self-hosted parity holds (Postgres and S3 only).
 
-Status: phase 1 (`cross_entropy` and `linear` losses, `forward`, `optim_step`, `sample`, `save_state`, `export`, `render`). Phase 2 adds the RL losses (`importance_sampling`, `ppo`), `snapshot()` and client-side environments; phase 3 adds `GRPORecipe` on the same primitives. See [Later](#later).
+Status: phase 1 (`cross_entropy` and `linear` losses, `forward`, `optim_step`, `sample`, `save_state`, `export`, `render`) and, in progress, phase 2: the RL losses (`importance_sampling`, `ppo`) with `temperature`, snapshots and the sample lane, `continue` prompts, client-side environments and agent evals. Phase 3 adds `GRPORecipe` on the same primitives. See [Later](#later).
 
 ## Quick look
 
@@ -40,8 +40,8 @@ Each op POST returns an **Op** at once (the client's future) and the ops of a tr
 
 | Route | Body (besides `seq`) | Result |
 | --- | --- | --- |
-| `forward_backward` | `data: Datum[]`, `loss` | `{loss, loss_sum, weight_sum, metrics: {tokens, trained_tokens, token_accuracy}}` |
-| `forward` | `data`, `weights: current \| base \| initial` | `{logprobs: Tensor[], loss, loss_sum, weight_sum, metrics}` (the loss fields when every datum has weights, else null) |
+| `forward_backward` | `data: Datum[]`, `loss`, `temperature 1` | `{loss, loss_sum, weight_sum, metrics: {tokens, trained_tokens, token_accuracy, …the RL losses' diagnostics}}` |
+| `forward` | `data`, `weights: current \| base \| initial \| snapshot:<seq>`, `temperature 1` | `{logprobs: Tensor[], loss, loss_sum, weight_sum, metrics}` (the loss fields when every datum has weights, else null) |
 | `optim_step` | `lr`, `beta1 0.9`, `beta2 0.95`, `eps 1e-8`, `weight_decay 0`, `grad_clip_norm 1.0` | `{step, grad_norm, skipped}` |
 | `sample` | `prompts` (`{tokens}` or `{messages, tools?, thinking?}`), `num_samples 1`, `max_tokens`, `temperature 1`, `top_p 1`, `stop?` (strings and token ids), `seed?` | `{results: [{prompt_tokens, samples: [{tokens, logprobs, text, finish_reason}]}]}` |
 | `save_state` | `name?` | `{checkpoint: {id, step}}` |
@@ -60,7 +60,7 @@ Each op POST returns an **Op** at once (the client's future) and the ops of a tr
 ### Data
 
 ```
-Datum = {tokens: Tensor(int32)[T], weights?: Tensor(float32)[T], coefficients?: Tensor(float32)[T]}
+Datum = {tokens: Tensor(int32)[T], weights?, coefficients?, sampling_logprobs?, advantages?: Tensor(float32)[T]}
       | {messages, tools?, train_on: "last" | "all_assistant" = "last", thinking: "auto" | "on" | "off" = "auto"}
 Tensor = {dtype: "int32" | "float32", b64: <little-endian bytes, base64>}
 ```
@@ -77,6 +77,10 @@ A loss is a weighted sum over tokens, additive over datums: `loss = scale · Σ 
 - `{type: "cross_entropy", scale?}`: `scale · Σ weights · (−logprob)`. `scale` defaults to `1/Σweights` of the call, the mean over trained tokens with 0/1 weights (SFTRecipe's `per_token`). To split one batch across several calls (gradient accumulation), pass `scale = 1/Σweights` of the whole batch to each; with the default, each call is its own mean, so the sum weights every call equally instead of every token. A chat's weights exist only once it is rendered: `render` the whole batch once up front and train on the returned token datums.
 - A call whose loss reads no token (all weights or coefficients 0) adds nothing and reports `trained_tokens: 0`.
 - `{type: "linear", scale?}`: `scale · Σ coefficients · logprob` (scale 1 by default). It reads token datums' `coefficients`.
+- `{type: "importance_sampling", scale?}`: `scale · Σ w · −(r·A)` with `r = exp(logprob − sampling_logprob)`, the off-policy policy gradient. At `r = 1` its gradient is `linear`'s with `coefficients = −A·w`.
+- `{type: "ppo", scale?, clip_low 0.2, clip_high 0.2}`: `scale · Σ w · −min(r·A, clip(r, 1 − clip_low, 1 + clip_high)·A)`. A clipped token's gradient is 0.
+
+The RL losses read token datums' `weights` (the mask: 0 on prompt and environment tokens, and the weighting), `sampling_logprobs` (a sample's `logprobs`, 0 elsewhere) and `advantages`, and refuse a datum without one (`invalid_datum`). `scale` defaults to `1/Σweights` like cross_entropy. Send `temperature` equal to the sampling temperature (`forward` and `forward_backward` divide the soft-capped logits by it before the log-softmax, the order the sampler applies them), and sample with `top_p` 1: a nucleus-truncated distribution is not what `forward` scores. Their results add, over the tokens they read: `kl_sample_train` (mean of `sampling_logprob − logprob`, k1, which can cancel to about 0), `kl_sample_train_v2` (half the mean square), `sample_train_max_diff`, `ratio_mean`, `ratio_max` and, for `ppo`, `clip_fraction`. With a snapshot and no optimizer step in between they measure numerics only (CPU fp32: under 1e-5); otherwise they mix numerics and staleness, so check numerics on staleness-0 data with `kl_sample_train_v2` or `sample_train_max_diff`. Synchronous PPO with one update per batch has ratios of about 1, so it never clips. The engine accumulates each diagnostic across micro-batches (`Loss.stats`); the reductions are means over the call's trained tokens and maxima.
 
 Every result reports `loss_sum` (`Σ w·term`), `weight_sum` (`Σ w`) and `loss`. Internally `cross_entropy` is `linear` with `coefficients = −weights`. The default `1/Σweights` assumes non-negative weights: with negative ones (unlikelihood terms) pass `scale` yourself, since `Σw` can be near 0 or negative.
 

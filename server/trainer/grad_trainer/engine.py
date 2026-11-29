@@ -242,10 +242,20 @@ class LoraEngine:
 
     # -- compute ----------------------------------------------------------------------------
     def _micro(
-        self, datums: Sequence[Datum], mask: Sequence[np.ndarray], values: dict[str, list[np.ndarray]], *, grad: bool, abort: Abort
+        self,
+        datums: Sequence[Datum],
+        mask: Sequence[np.ndarray],
+        values: dict[str, list[np.ndarray]],
+        *,
+        grad: bool,
+        abort: Abort,
+        temperature: float = 1.0,
     ) -> Iterator[tc.TokenLogprobs]:
-        """Log-probs at the masked positions, one micro-batch at a time. A datum with nothing
-        masked costs no compute (and so no micro-batch is empty, which backward can't take)."""
+        """Log-probs at the masked positions (at ``temperature``), one micro-batch at a time. A
+        datum with nothing masked costs no compute (and so no micro-batch is empty, which
+        backward can't take)."""
+        if not 0 < temperature <= 2:
+            raise RecipeDataError(f"temperature must be in (0, 2], not {temperature}.")
         self.check_tokens([d.tokens for d in datums])
         keep = [i for i, m in enumerate(mask) if np.any(m[1:])]
         lengths = [len(d.tokens) for d in datums]
@@ -256,19 +266,21 @@ class LoraEngine:
                 raise OpAborted()
             batch = tc.collate_packed(group, examples, self.pad_id, self.device, varlen=self.varlen, values=values)
             with torch.set_grad_enabled(grad):
-                yield tc.packed_token_logprobs(self.lm, batch)
+                yield tc.packed_token_logprobs(self.lm, batch, temperature)
 
     def forward_backward(
-        self, datums: Sequence[Datum], loss: Loss, *, backward: bool = True, abort: Abort = None
+        self, datums: Sequence[Datum], loss: Loss, *, backward: bool = True, abort: Abort = None, temperature: float = 1.0
     ) -> dict[str, float]:
         """Adds the gradient of ``loss`` over ``datums`` to the pending one (``backward=False``:
-        only the loss). Atomic: an error, or ``abort()`` returning True between micro-batches,
-        leaves the pending gradient as it was.
+        only the loss), with the log-probs at ``temperature``. Atomic: an error, or ``abort()``
+        returning True between micro-batches, leaves the pending gradient as it was.
 
         Returns ``loss`` (``scale * loss_sum``), ``loss_sum``, ``weight_sum``, ``tokens`` (every
-        datum token), ``trained_tokens`` (the ones the loss reads) and ``token_accuracy``
-        (argmax right, over those)."""
+        datum token), ``trained_tokens`` (the ones the loss reads), ``token_accuracy`` (argmax
+        right, over those) and the loss's own diagnostics (``Loss.stats``: means over the
+        trained tokens, maxima)."""
         prepared = loss.prepare(datums)
+        stats = getattr(loss, "stats", None)
         pending = {n: p.grad for n, p in self.params.items()}
         if backward:
             for p in self.params.values():
@@ -276,14 +288,21 @@ class LoraEngine:
         loss_sum = 0.0
         correct = 0.0
         trained = 0
+        sums: dict[str, float] = {}
+        maxima: dict[str, float] = {}
         try:
-            for out in self._micro(datums, prepared.mask, prepared.arrays, grad=backward, abort=abort):
+            for out in self._micro(datums, prepared.mask, prepared.arrays, grad=backward, abort=abort, temperature=temperature):
                 value = loss.terms(out.logprobs, out.values)
                 if backward and value.requires_grad:  # a micro-batch the loss reads no token of adds nothing
                     (value * prepared.scale).backward()
                 loss_sum += float(value.detach())
                 correct += float(out.correct.sum())
                 trained += int(out.logprobs.numel())
+                for name, (reduction, v) in (stats(out.logprobs, out.values) if stats else {}).items():
+                    if reduction == "max":
+                        maxima[name] = max(maxima.get(name, 0.0), float(v))
+                    else:
+                        sums[name] = sums.get(name, 0.0) + float(v)
         except BaseException:
             if backward:
                 for n, p in self.params.items():
@@ -302,6 +321,8 @@ class LoraEngine:
             "tokens": float(sum(len(d.tokens) for d in datums)),
             "trained_tokens": float(trained),
             "token_accuracy": correct / max(trained, 1),
+            **{name: total / max(trained, 1) for name, total in sums.items()},
+            **maxima,
         }
 
     @contextlib.contextmanager
@@ -330,10 +351,11 @@ class LoraEngine:
                     p.copy_(saved[n])
 
     def forward(
-        self, datums: Sequence[Datum], *, weights: str = "current", abort: Abort = None
+        self, datums: Sequence[Datum], *, weights: str = "current", abort: Abort = None, temperature: float = 1.0
     ) -> tuple[list[np.ndarray], dict[str, float] | None]:
         """Per-token log-probs ``[T]`` of every datum (index 0 is 0: nothing predicts it) under
-        ``weights``, and the cross_entropy metrics when every datum carries weights."""
+        ``weights`` at ``temperature``, and the cross_entropy metrics when every datum carries
+        weights."""
         mask = []
         for d in datums:
             m = np.ones(len(d.tokens), dtype=np.float32)
@@ -347,7 +369,7 @@ class LoraEngine:
         correct = 0.0
         trained = 0
         with self._weights(weights):
-            for out in self._micro(datums, mask, {"c": c}, grad=False, abort=abort):
+            for out in self._micro(datums, mask, {"c": c}, grad=False, abort=abort, temperature=temperature):
                 seg = out.segment.cpu().numpy()
                 pos = out.position.cpu().numpy()
                 lp = out.logprobs.float().cpu().numpy()
