@@ -58,6 +58,32 @@ func TestLiveTrainer(t *testing.T) {
 		t.Fatalf("trained the sample with weight sum %v", r.WeightSum)
 	}
 
+	// Phase 2: snapshot + sample lane + PPO loss at temperature=0.7.
+	snap := tr.Snapshot(ctx)
+	defer func() { _, _ = snap.Release(context.Background()) }()
+	laneOut := must(snap.Sample(ctx, []grad.Prompt{{Messages: chats[0].Messages[:1]}}, grad.SnapshotSampleOptions{
+		SampleOptions: grad.SampleOptions{MaxTokens: 4, Temperature: grad.Float(0.7), Seed: grad.Int(2)},
+	}).Result(ctx))(t)
+	sRow := laneOut.Results[0]
+	sp := sRow.Samples[0]
+	pLen := len(sRow.PromptTokens)
+	tLen := pLen + len(sp.Tokens)
+	toks := append(append(make([]int32, 0, tLen), sRow.PromptTokens...), sp.Tokens...)
+	weights := make([]float32, tLen)
+	slp := make([]float32, tLen)
+	adv := make([]float32, tLen)
+	for i := range sp.Tokens {
+		weights[pLen+i] = 1
+		slp[pLen+i] = sp.Logprobs[i]
+		adv[pLen+i] = 1
+	}
+	ppo := must(tr.ForwardBackward(ctx, []grad.Datum{{Tokens: toks, Weights: weights, SamplingLogprobs: slp, Advantages: adv}},
+		grad.PPO{ClipLow: grad.Float(0.2), ClipHigh: grad.Float(0.28)}, grad.OpOptions{Temperature: 0.7}).Result(ctx))(t)
+	if ppo.Metrics.KLSampleTrain == nil || *ppo.Metrics.KLSampleTrain > 1e-4 || *ppo.Metrics.KLSampleTrain < -1e-4 {
+		t.Fatalf("ppo kl_sample_train = %v", ppo.Metrics.KLSampleTrain)
+	}
+	must(snap.Release(ctx))(t)
+
 	// A bad datum fails its own future; the trainer keeps going.
 	_, err := tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{1, 2}, Weights: []float32{1, 1}}}, nil).Result(ctx)
 	var gerr *grad.GradError

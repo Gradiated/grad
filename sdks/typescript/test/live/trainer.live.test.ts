@@ -67,6 +67,33 @@ describe.skipIf(skip !== undefined)("live: trainer on the torch worker", () => {
       expect(logprobs[0]).toBe(0);
       expect((await trained.result()).weightSum).toBe(sample?.tokens.length);
 
+      // Phase 2: snapshot + sample lane + PPO loss at temperature=0.7.
+      const snap = trainer.snapshot();
+      try {
+        const laneOut = await snap.sample([{ messages: chats[0]?.messages.slice(0, 1) ?? [] }], { maxTokens: 4, temperature: 0.7, seed: 2 });
+        const row = laneOut.results[0];
+        const sp = row?.samples[0];
+        expect(sp?.tokens.length).toBeGreaterThan(0);
+        const pLen = row?.promptTokens.length ?? 0;
+        const tLen = pLen + (sp?.tokens.length ?? 0);
+        const w = new Float32Array(tLen);
+        const slp = new Float32Array(tLen);
+        const adv = new Float32Array(tLen);
+        for (let i = 0; i < (sp?.tokens.length ?? 0); i++) {
+          w[pLen + i] = 1;
+          slp[pLen + i] = sp?.logprobs[i] ?? 0;
+          adv[pLen + i] = 1;
+        }
+        const ppo = await trainer.forwardBackward(
+          [{ tokens: [...(row?.promptTokens ?? []), ...(sp?.tokens ?? [])], weights: w, samplingLogprobs: slp, advantages: adv }],
+          losses.ppo({ clipLow: 0.2, clipHigh: 0.28 }),
+          { temperature: 0.7 },
+        );
+        expect(Math.abs(ppo.metrics.klSampleTrain ?? 1)).toBeLessThan(1e-4);
+      } finally {
+        await snap.release();
+      }
+
       // A bad datum fails its own future; the trainer keeps going.
       const bad = trainer.forwardBackward([{ tokens: [1, 2], weights: [1, 1] }]);
       await expect(bad.result()).rejects.toMatchObject({ code: "invalid_datum" });
