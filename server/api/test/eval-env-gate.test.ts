@@ -777,4 +777,609 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
     expect(failed.status).toBe("failed");
     expect(failed.error).toContain(`--resume ${created.id}`);
   });
+
+  it("preserves the final assistant turn in renderTrajectoryTranscript even when followed by a huge tool output", () => {
+    const traj: EvalTrajectory = {
+      messages: [
+        { role: "user", content: "Find the answer" },
+        { role: "assistant", content: "FINAL_ASSISTANT_DECISION" },
+        { role: "tool", name: "dump", content: "z".repeat(20_000) },
+      ],
+      turns: 1,
+      finish_reason: "max_turns",
+    };
+    const capped = renderTrajectoryTranscript(traj, null, 200);
+    expect(capped.length).toBeLessThanOrEqual(200);
+    expect(capped).toContain("FINAL_ASSISTANT_DECISION");
+  });
+
+  it("rejects duplicate models in an eval request with 422 duplicate_model", async () => {
+    t = await makeTestApp({ inferenceConfigured: false });
+    await seedDataset(t, "dup-ds", [{ id: "t1" }]);
+    const res = await t.json("/v1/evals", {
+      method: "POST",
+      body: {
+        name: "dup-models",
+        models: ["agent-a", "agent-a"],
+        dataset: "dup-ds",
+        rubric: [{ name: "ok", kind: "code", runtime: "local", weight: 1 }],
+        env: { name: "d:env", max_turns: 2 },
+      },
+    });
+    expect(res.status).toBe(422);
+    expect(codeOf(res)).toBe("duplicate_model");
+  });
+
+  it("does not report false baseline_mismatch for reordered rubric items, empty/reordered regex flags, or omitted code runtime", async () => {
+    t = await makeTestApp({ inferenceConfigured: false });
+    const N = 30;
+    await seedDataset(
+      t,
+      "canon-ds",
+      Array.from({ length: N }, (_, i) => ({ id: `t${i}` })),
+    );
+    const created = await t.json<EvalRun>("/v1/evals", {
+      method: "POST",
+      body: {
+        name: "base-canon",
+        models: ["agent"],
+        dataset: "canon-ds",
+        rubric: [
+          { name: "b_code", kind: "code", runtime: "local", weight: 1 },
+          {
+            name: "a_re",
+            kind: "regex",
+            pattern: "ok",
+            flags: "im",
+            weight: 1,
+          },
+          { name: "c_re", kind: "regex", pattern: "yes", flags: "", weight: 1 },
+        ],
+        samples: 1,
+        temperature: 0,
+        env: { name: "c:env", max_turns: 3, fingerprint: "fp_canon" },
+      },
+    });
+    expect(created.status).toBe(202);
+    await t.json(`/v1/evals/${created.body.id}/outputs`, {
+      method: "POST",
+      body: {
+        outputs: Array.from({ length: N }, (_, i) => ({
+          model: "agent",
+          task_index: i,
+          task_id: `t${i}`,
+          sample_index: 0,
+          record: { id: `t${i}` },
+          input: [{ role: "user", content: `q${i}` }],
+          output: "ok yes",
+          scores: { b_code: 1, a_re: 1, c_re: 1 },
+          error: null,
+        })),
+      },
+    });
+    const base = (
+      await t.json<EvalRun>(`/v1/evals/${created.body.id}/complete`, {
+        method: "POST",
+        body: {},
+      })
+    ).body;
+    expect(base.status).toBe("completed");
+
+    // Same rubric semantically: different order, omitted runtime on code, reordered flags "mi", omitted empty flags.
+    const cand = await t.json<EvalRun>("/v1/evals", {
+      method: "POST",
+      body: {
+        name: "cand-canon",
+        models: ["agent"],
+        dataset: "canon-ds",
+        rubric: [
+          { name: "c_re", kind: "regex", pattern: "yes", weight: 1 },
+          {
+            name: "a_re",
+            kind: "regex",
+            pattern: "ok",
+            flags: "mi",
+            weight: 1,
+          },
+          { name: "b_code", kind: "code", weight: 1 },
+        ],
+        samples: 1,
+        temperature: 0,
+        env: { name: "c:env", max_turns: 3, fingerprint: "fp_canon" },
+        baseline_eval: { id: base.id, model: "agent" },
+        gate: { max_drop: 0, rule: "significant" },
+      },
+    });
+    expect(cand.status, JSON.stringify(cand.body)).toBe(202);
+  });
+
+  it("handles missing or corrupt S3 trajectories gracefully during env-eval judging by falling back to output text", async () => {
+    h = await makeEvalHarness();
+    const { t: app, fake } = h;
+    await seedDataset(app, "corrupt-traj-ds", qaRecords(2));
+    const seen: string[] = [];
+    fake.setModel("qwen/qwen3-32b", (req) => {
+      const text = String(req.messages.at(-1)?.content ?? "");
+      seen.push(text);
+      return {
+        content: '{"score": 1.0}',
+        usage: { prompt_tokens: 50, completion_tokens: 10 },
+      };
+    });
+
+    const created = (
+      await app.json<EvalRun>("/v1/evals", {
+        method: "POST",
+        body: {
+          name: "env-missing-traj",
+          models: ["agent-v1"],
+          dataset: "corrupt-traj-ds",
+          rubric: [
+            {
+              name: "quality",
+              kind: "judge",
+              model: "qwen/qwen3-32b",
+              weight: 1,
+            },
+          ],
+          samples: 1,
+          temperature: 0,
+          env: { name: "tools:env", max_turns: 2 },
+        },
+      })
+    ).body;
+
+    const bigTrajA: EvalTrajectory = {
+      messages: [
+        { role: "user", content: "q0" },
+        { role: "tool", content: "x".repeat(20_000) },
+        { role: "assistant", content: "fallback-0" },
+      ],
+      turns: 2,
+      finish_reason: "done",
+    };
+    const bigTrajB: EvalTrajectory = {
+      messages: [
+        { role: "user", content: "q1" },
+        { role: "tool", content: "y".repeat(20_000) },
+        { role: "assistant", content: "fallback-1" },
+      ],
+      turns: 2,
+      finish_reason: "done",
+    };
+    await app.json(`/v1/evals/${created.id}/outputs`, {
+      method: "POST",
+      body: {
+        outputs: [
+          {
+            model: "agent-v1",
+            task_index: 0,
+            task_id: "q0",
+            sample_index: 0,
+            record: { id: "q0" },
+            input: [{ role: "user", content: "q0" }],
+            output: "FALLBACK_OUTPUT_ZERO",
+            scores: {},
+            error: null,
+            trajectory: bigTrajA,
+          },
+          {
+            model: "agent-v1",
+            task_index: 1,
+            task_id: "q1",
+            sample_index: 0,
+            record: { id: "q1" },
+            input: [{ role: "user", content: "q1" }],
+            output: "FALLBACK_OUTPUT_ONE",
+            scores: {},
+            error: null,
+            trajectory: bigTrajB,
+          },
+        ],
+      },
+    });
+
+    // Delete #0's S3 trajectory and corrupt #1's S3 trajectory.
+    const stored = await app.deps.store.evals.listOutputs(
+      created.id,
+      {},
+      { limit: 10 },
+    );
+    const key0 = stored.data[0]!.trajectory_key!;
+    const key1 = stored.data[1]!.trajectory_key!;
+    await app.deps.storage.delete(key0);
+    await app.deps.storage.delete(key1);
+    await app.deps.storage.put(key1, Buffer.from("{not-valid-json", "utf8"));
+
+    await app.json(`/v1/evals/${created.id}/complete`, {
+      method: "POST",
+      body: {},
+    });
+    expect(await h.worker.drain()).toBe(1);
+
+    const done = (await app.json<EvalRun>(`/v1/evals/${created.id}`)).body;
+    expect(done.status).toBe("completed");
+    expect(done.summary[0]?.overall).toBe(1);
+    expect(seen.join("\n")).toContain("FALLBACK_OUTPUT_ZERO");
+    expect(seen.join("\n")).toContain("FALLBACK_OUTPUT_ONE");
+  });
+
+  it("enforces workspace isolation, body limits, unreferencedKeys protection, multi-page fields=key pagination, and complete vs cancel races", async () => {
+    t = await makeTestApp({ inferenceConfigured: false });
+    const N = 65;
+    await seedDataset(
+      t,
+      "iso-ds",
+      Array.from({ length: N }, (_, i) => ({ id: `t${i}` })),
+    );
+    const created = (
+      await t.json<EvalRun>("/v1/evals", {
+        method: "POST",
+        body: {
+          name: "iso-env",
+          models: ["agent"],
+          dataset: "iso-ds",
+          rubric: [{ name: "ok", kind: "code", runtime: "local", weight: 1 }],
+          samples: 1,
+          temperature: 0,
+          env: { name: "iso:env", max_turns: 2 },
+        },
+      })
+    ).body;
+    expect(created.status).toBe("awaiting_outputs");
+
+    // Another workspace cannot post outputs, complete, or list keys.
+    const otherKey = await t.mintKey("ws_other", ["runs:read", "runs:write"]);
+    const badPost = await t.json(`/v1/evals/${created.id}/outputs`, {
+      method: "POST",
+      token: otherKey,
+      body: {
+        outputs: [
+          {
+            model: "agent",
+            task_index: 0,
+            task_id: "t0",
+            sample_index: 0,
+            record: { id: "t0" },
+            input: [],
+            output: "x",
+            scores: { ok: 1 },
+            error: null,
+          },
+        ],
+      },
+    });
+    expect(badPost.status).toBe(404);
+    expect(
+      (
+        await t.json(`/v1/evals/${created.id}/complete`, {
+          method: "POST",
+          token: otherKey,
+          body: {},
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await t.json(`/v1/evals/${created.id}/outputs?fields=key`, {
+          token: otherKey,
+        })
+      ).status,
+    ).toBe(404);
+
+    // >256 outputs refused with 422.
+    const tooMany = await t.json(`/v1/evals/${created.id}/outputs`, {
+      method: "POST",
+      body: {
+        outputs: Array.from({ length: 257 }, (_, i) => ({
+          model: "agent",
+          task_index: i % N,
+          task_id: `t${i % N}`,
+          sample_index: 0,
+          record: { id: `t${i % N}` },
+          input: [],
+          output: "x",
+          scores: { ok: 1 },
+          error: null,
+        })),
+      },
+    });
+    expect(tooMany.status).toBe(422);
+
+    // >16 MiB body refused with 413 payload_too_large.
+    const huge = await t.json(`/v1/evals/${created.id}/outputs`, {
+      method: "POST",
+      body: `{"outputs":[{"model":"agent","task_index":0,"task_id":"t0","sample_index":0,"record":{},"input":[],"output":"${"a".repeat(16 * 1024 * 1024 + 100)}","scores":{},"error":null}]}`,
+      headers: { "Content-Type": "application/json" },
+    });
+    expect(huge.status).toBe(413);
+    expect(codeOf(huge)).toBe("payload_too_large");
+
+    // Post all 65 outputs (first one with >16 KiB trajectory in S3) and verify unreferencedKeys protects it.
+    const bigTraj: EvalTrajectory = {
+      messages: [
+        { role: "user", content: "q0" },
+        { role: "tool", content: "b".repeat(20_000) },
+        { role: "assistant", content: "done" },
+      ],
+      turns: 2,
+      finish_reason: "done",
+    };
+    const posted = await t.json<{ accepted: number; generated: number }>(
+      `/v1/evals/${created.id}/outputs`,
+      {
+        method: "POST",
+        body: {
+          outputs: Array.from({ length: N }, (_, i) => ({
+            model: "agent",
+            task_index: i,
+            task_id: `t${i}`,
+            sample_index: 0,
+            record: { id: `t${i}` },
+            input: [{ role: "user", content: `q${i}` }],
+            output: "done",
+            scores: { ok: 1 },
+            error: null,
+            ...(i === 0 ? { trajectory: bigTraj } : {}),
+          })),
+        },
+      },
+    );
+    expect(posted.body).toEqual({ accepted: N, generated: N });
+
+    const firstRow = (
+      await t.deps.store.evals.listOutputs(created.id, {}, { limit: 1 })
+    ).data[0]!;
+    expect(firstRow.trajectory_key).toBeTruthy();
+    expect(
+      await t.deps.store.unreferencedKeys([
+        firstRow.trajectory_key!,
+        "ws/ws_a/evals/fake/trajectories/orphan.json",
+      ]),
+    ).toEqual(["ws/ws_a/evals/fake/trajectories/orphan.json"]);
+
+    // Multi-page ?fields=key resume returns all 65 distinct cells in order.
+    const seenIndices: number[] = [];
+    let cursor: string | null = null;
+    for (let pages = 0; pages < 10; pages += 1) {
+      const url: string = `/v1/evals/${created.id}/outputs?fields=key&limit=20${
+        cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""
+      }`;
+      const page: {
+        status: number;
+        body: {
+          data: Array<{ task_index: number }>;
+          next_cursor: string | null;
+        };
+      } = await t.json<{
+        data: Array<{ task_index: number }>;
+        next_cursor: string | null;
+      }>(url);
+      expect(page.status).toBe(200);
+      for (const row of page.body.data) seenIndices.push(row.task_index);
+      cursor = page.body.next_cursor;
+      if (!cursor) break;
+    }
+    expect(seenIndices).toEqual(Array.from({ length: N }, (_, i) => i));
+
+    // Concurrent complete vs cancel: one wins; if cancel won, complete returns 409 (never 200 cancelled).
+    const [comp, canc] = await Promise.all([
+      t.json<EvalRun>(`/v1/evals/${created.id}/complete`, {
+        method: "POST",
+        body: {},
+      }),
+      t.json<EvalRun>(`/v1/evals/${created.id}/cancel`, { method: "POST" }),
+    ]);
+    const final = (await t.json<EvalRun>(`/v1/evals/${created.id}`)).body;
+    if (final.status === "cancelled") {
+      expect(canc.status).toBe(200);
+      expect(comp.status).toBe(409);
+      expect(codeOf(comp)).toBe("eval_not_awaiting_outputs");
+    } else {
+      expect(final.status).toBe("completed");
+      expect(comp.status).toBe(200);
+      expect(canc.status).toBe(409);
+    }
+  });
+
+  it("handles judge score retries idempotently, ignores errored outputs, and stops cleanly on mid-judging cancel", async () => {
+    h = await makeEvalHarness();
+    const { t: app, fake } = h;
+    await seedDataset(app, "retry-judge-ds", qaRecords(4));
+    let judgeCalls = 0;
+    fake.setModel("qwen/qwen3-32b", () => {
+      judgeCalls += 1;
+      return {
+        content: '{"score": 0.8}',
+        usage: { prompt_tokens: 40, completion_tokens: 10 },
+      };
+    });
+
+    const created = (
+      await app.json<EvalRun>("/v1/evals", {
+        method: "POST",
+        body: {
+          name: "env-judge-idemp",
+          models: ["agent"],
+          dataset: "retry-judge-ds",
+          rubric: [
+            {
+              name: "quality",
+              kind: "judge",
+              model: "qwen/qwen3-32b",
+              weight: 1,
+            },
+          ],
+          samples: 1,
+          temperature: 0,
+          env: { name: "j:env", max_turns: 2 },
+        },
+      })
+    ).body;
+    await app.json(`/v1/evals/${created.id}/outputs`, {
+      method: "POST",
+      body: {
+        outputs: [0, 1, 2, 3].map((i) => ({
+          model: "agent",
+          task_index: i,
+          task_id: `q${i}`,
+          sample_index: 0,
+          record: { id: `q${i}` },
+          input: [{ role: "user", content: `q${i}` }],
+          output: i === 3 ? null : `ans ${i}`,
+          scores: {},
+          error: i === 3 ? "rollout_error" : null,
+        })),
+      },
+    });
+    await app.json(`/v1/evals/${created.id}/complete`, {
+      method: "POST",
+      body: {},
+    });
+
+    // Claim manually to verify /eval-scores retry idempotency and error guard.
+    const claimed = (
+      await app.json<{ job: { id: string; attempt: number } }>(
+        "/v1/trainer-jobs/claim",
+        {
+          method: "POST",
+          token: TRAINER_KEY,
+          body: { worker_id: "w-judge", lease_seconds: 60, kinds: ["eval"] },
+        },
+      )
+    ).body.job;
+    const outs = (
+      await app.deps.store.evals.listOutputs(created.id, {}, { limit: 10 })
+    ).data;
+    const okRow = outs[0]!;
+    const errRow = outs[3]!;
+    const postScores = () =>
+      app.json<{ accepted: number; should_stop: boolean }>(
+        `/v1/trainer-jobs/${claimed.id}/eval-scores`,
+        {
+          method: "POST",
+          token: TRAINER_KEY,
+          body: {
+            worker_id: "w-judge",
+            attempt: claimed.attempt,
+            scores: [
+              {
+                output_id: okRow.id,
+                scores: { quality: 0.8 },
+                judge_tokens: { "qwen/qwen3-32b": 50 },
+              },
+              {
+                output_id: errRow.id,
+                scores: { quality: 1.0 },
+                judge_tokens: { "qwen/qwen3-32b": 50 },
+              },
+            ],
+          },
+        },
+      );
+    // First post accepts only the non-error row; errored row is ignored.
+    const r1 = await postScores();
+    expect(r1.status).toBe(200);
+    expect(r1.body).toEqual({ accepted: 1, should_stop: false });
+    // Retry of the exact same batch accepts 0 and never double-bills.
+    const r2 = await postScores();
+    expect(r2.status).toBe(200);
+    expect(r2.body).toEqual({ accepted: 0, should_stop: false });
+
+    // Cancel mid-judging: next score post returns should_stop=true and bills only the 50 judge tokens.
+    await app.json(`/v1/evals/${created.id}/cancel`, { method: "POST" });
+    const r3 = await postScores();
+    expect(r3.status).toBe(200);
+    expect(r3.body.should_stop).toBe(true);
+    const ledger = await ledgerOf(created.id);
+    expect(ledger.reduce((a, u) => a + u.tokens, 0)).toBe(50);
+    expect(judgeCalls).toBe(0);
+  });
+
+  it("handles zero-variance and all-error gate edge cases without NaN", async () => {
+    t = await makeTestApp({ inferenceConfigured: false });
+    const N = 30;
+    await seedDataset(
+      t,
+      "edge-gate-ds",
+      Array.from({ length: N }, (_, i) => ({ id: `e${i}` })),
+    );
+    const created = (
+      await t.json<EvalRun>("/v1/evals", {
+        method: "POST",
+        body: {
+          name: "edge-gate",
+          models: ["base", "same", "all-err"],
+          baseline: "base",
+          dataset: "edge-gate-ds",
+          rubric: [{ name: "ok", kind: "code", runtime: "local", weight: 1 }],
+          samples: 1,
+          temperature: 0,
+          env: { name: "edge:env", max_turns: 2 },
+          gate: { max_drop: 0, rule: "significant" },
+        },
+      })
+    ).body;
+    await t.json(`/v1/evals/${created.id}/outputs`, {
+      method: "POST",
+      body: {
+        outputs: [
+          ...Array.from({ length: N }, (_, i) => ({
+            model: "base",
+            task_index: i,
+            task_id: `e${i}`,
+            sample_index: 0,
+            record: { id: `e${i}` },
+            input: [],
+            output: "ok",
+            scores: { ok: 1 },
+            error: null,
+          })),
+          ...Array.from({ length: N }, (_, i) => ({
+            model: "same",
+            task_index: i,
+            task_id: `e${i}`,
+            sample_index: 0,
+            record: { id: `e${i}` },
+            input: [],
+            output: "ok",
+            scores: { ok: 1 },
+            error: null,
+          })),
+          ...Array.from({ length: N }, (_, i) => ({
+            model: "all-err",
+            task_index: i,
+            task_id: `e${i}`,
+            sample_index: 0,
+            record: { id: `e${i}` },
+            input: [],
+            output: null,
+            scores: {},
+            error: "boom",
+          })),
+        ],
+      },
+    });
+    const done = (
+      await t.json<EvalRun>(`/v1/evals/${created.id}/complete`, {
+        method: "POST",
+        body: {},
+      })
+    ).body;
+    expect(done.status).toBe("completed");
+    expect(done.gate).toEqual({
+      max_drop: 0,
+      rule: "significant",
+      passed: false,
+      regressed: ["all-err"],
+      paired_tasks: 30,
+      min_detectable_drop: 0,
+    });
+    const sameSummary = done.summary.find((s) => s.model === "same");
+    expect(sameSummary?.vs_baseline).toEqual({
+      delta: 0,
+      ci_low: 0,
+      ci_high: 0,
+    });
+  });
 });

@@ -149,7 +149,8 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
                WHERE NOT EXISTS (SELECT 1 FROM grad_artifacts a WHERE a.storage_key = k.key)
                  AND NOT EXISTS (SELECT 1 FROM grad_dataset_parts p WHERE p.key = k.key)
                  AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o WHERE o.request_key = k.key)
-                 AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o WHERE o.result_key = k.key)`,
+                 AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o WHERE o.result_key = k.key)
+                 AND NOT EXISTS (SELECT 1 FROM grad_eval_outputs eo WHERE eo.trajectory_key = k.key)`,
               [[...keys]],
             )
           ).map((r) => r.key),

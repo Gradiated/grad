@@ -71,13 +71,44 @@ export const renderTrajectoryTranscript = (
       ? lines.slice(lastAssistantIdx).join("\n\n")
       : (lines.at(-1) ?? "");
   const avail = maxChars - TRANSCRIPT_ELLIPSIS.length;
-  if (avail <= 0) return tailText.slice(0, maxChars);
-  if (tailText.length >= avail) {
-    return tailText.slice(tailText.length - maxChars);
+  if (avail <= 0) {
+    const base =
+      lastAssistantIdx >= 0
+        ? (lines[lastAssistantIdx] ?? "")
+        : (lines.at(-1) ?? "");
+    return base.slice(0, maxChars);
   }
-  const headBudget = avail - tailText.length;
-  const head = full.slice(0, headBudget);
-  return `${head}${TRANSCRIPT_ELLIPSIS}${tailText}`;
+  if (tailText.length < avail) {
+    const headBudget = avail - tailText.length;
+    const head = full.slice(0, headBudget);
+    return `${head}${TRANSCRIPT_ELLIPSIS}${tailText}`;
+  }
+  // Trailing tool/user turns after the final assistant turn pushed tailText
+  // past maxChars: keep the final assistant turn intact rather than slicing it off.
+  if (lastAssistantIdx >= 0) {
+    const assistant = lines[lastAssistantIdx] ?? "";
+    if (assistant.length <= maxChars) {
+      const before = lines.slice(0, lastAssistantIdx).join("\n\n");
+      const after = lines.slice(lastAssistantIdx + 1).join("\n\n");
+      const prefix =
+        before.length > 0 && assistant.length < avail
+          ? `${before.slice(0, Math.min(before.length, Math.floor((avail - assistant.length) / 2)))}${TRANSCRIPT_ELLIPSIS}`
+          : "";
+      const roomForAfter =
+        maxChars -
+        prefix.length -
+        assistant.length -
+        2 -
+        TRANSCRIPT_ELLIPSIS.length;
+      if (after.length > 0 && roomForAfter > 0) {
+        return `${prefix}${assistant}\n\n${after.slice(0, roomForAfter)}${TRANSCRIPT_ELLIPSIS}`;
+      }
+      if (prefix) return `${prefix}${assistant}`;
+      return assistant;
+    }
+    return assistant.slice(assistant.length - maxChars);
+  }
+  return tailText.slice(tailText.length - maxChars);
 };
 
 interface ScoringInput {

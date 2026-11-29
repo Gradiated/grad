@@ -328,7 +328,7 @@ export const createEvalRepository = (db: Db, clock: Clock): EvalRepository => {
          FROM jsonb_to_recordset($3::jsonb) AS x(
            id text, scores jsonb, judge_tokens integer, judge_cost_usd double precision, error text
          )
-         WHERE o.eval_id = $1 AND o.id = x.id AND o.judge_attempt IS NULL
+         WHERE o.eval_id = $1 AND o.id = x.id AND o.error IS NULL AND o.judge_attempt IS NULL
          RETURNING o.id`,
         [
           evalId,

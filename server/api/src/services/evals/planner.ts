@@ -34,17 +34,19 @@ import { MIN_GATE_PAIRED_TASKS } from "./aggregate.js";
 
 /** Deterministic canonical hash of a rubric for baseline_eval comparability checks. */
 export const rubricHash = (rubric: readonly EvalRubricItem[]): string => {
-  const canonical = rubric.map((item) => ({
-    name: item.name,
-    kind: item.kind,
-    weight: item.weight,
-    pattern: item.pattern ?? null,
-    flags: item.flags ?? null,
-    validator: item.validator ?? null,
-    model: item.model ?? null,
-    prompt: item.prompt ?? null,
-    runtime: item.runtime ?? null,
-  }));
+  const canonical = [...rubric]
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .map((item) => ({
+      name: item.name,
+      kind: item.kind,
+      weight: item.weight,
+      pattern: item.pattern ?? null,
+      flags: item.flags ? [...new Set(item.flags)].sort().join("") : null,
+      validator: item.validator ?? null,
+      model: item.model ? item.model.trim().toLowerCase() : null,
+      prompt: item.prompt ?? null,
+      runtime: item.kind === "code" ? "local" : (item.runtime ?? null),
+    }));
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 };
 
@@ -349,6 +351,9 @@ export const planEvalRequest = async (
   const scoring = effectiveMode === "score";
   const envMode = effectiveMode === "env";
 
+  if (new Set(request.models).size !== request.models.length) {
+    throw invalid("duplicate_model", "Eval models must be unique.");
+  }
   if (request.baseline && request.baseline_eval) {
     throw invalid(
       "invalid_baseline",
@@ -443,6 +448,7 @@ export const planEvalRequest = async (
       mismatches.push(`mode (${base.mode} vs ${effectiveMode})`);
     }
     if (
+      base.dataset_id !== dataset.dataset.id ||
       base.dataset_name !== dataset.dataset.name ||
       base.dataset_version !== dataset.version.version
     ) {

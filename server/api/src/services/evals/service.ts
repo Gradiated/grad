@@ -9,6 +9,7 @@ import {
 } from "../../cloud/gateway.js";
 import { addSeconds } from "../../clock.js";
 import {
+  EvalTrajectorySchema,
   NON_DEPLOYABLE_FORMATS,
   PlanEvalRequestSchema,
   RECORD_MODEL,
@@ -44,7 +45,11 @@ import {
 } from "../../errors.js";
 import { createOnce, type Created } from "../../idempotency.js";
 import { newId } from "../../ids.js";
-import { ObjectExistsError, type ObjectStore } from "../../storage/types.js";
+import {
+  ObjectExistsError,
+  ObjectNotFoundError,
+  type ObjectStore,
+} from "../../storage/types.js";
 import type {
   CheckpointRecord,
   DatasetPart,
@@ -77,6 +82,7 @@ import {
   loadForWorker,
   isTerminal,
 } from "../jobs.js";
+import { log } from "../../telemetry/log.js";
 import { metrics } from "../../telemetry/metrics.js";
 import { scoreUpdate } from "../record-merge.js";
 import { settleLabelledRuns } from "../router-labels.js";
@@ -96,7 +102,7 @@ const sha256 = (text: string): string =>
   createHash("sha256").update(text).digest("hex");
 
 const trajectoryKey = (workspaceId: string, evalId: string, sha: string) =>
-  `ws/${workspaceId}/evals/${evalId}/trajectories/${sha}.json`;
+  `ws/${encodeURIComponent(workspaceId)}/evals/${evalId}/trajectories/${sha}.json`;
 
 const putOnce = async (
   storage: ObjectStore,
@@ -593,7 +599,10 @@ export const createEvalService = (
         temperature: row.temperature,
         max_tokens: row.max_tokens,
         limit: row.limit,
-        done: await store.evals.listDoneOutputs(row.id, row.samples),
+        done:
+          row.mode === "env"
+            ? {}
+            : await store.evals.listDoneOutputs(row.id, row.samples),
       },
       price_per_million_tokens: null,
       max_cost_usd: null,
@@ -1344,15 +1353,26 @@ export const createEvalService = (
           { status: "queued", generated: count },
           { status: ["awaiting_outputs"] },
         );
-        return toPublic(await load(workspaceId, id));
+      } else {
+        await finalize(
+          { ...record, generated: count },
+          { status: ["awaiting_outputs"] },
+        );
       }
 
-      await finalize(
-        { ...record, generated: count },
-        { status: ["awaiting_outputs"] },
-      );
+      const after = await load(workspaceId, id);
+      if (
+        after.status !== "queued" &&
+        after.status !== "running" &&
+        after.status !== "completed"
+      ) {
+        throw conflict(
+          "eval_not_awaiting_outputs",
+          `Eval '${id}' is ${after.status} and cannot be completed.`,
+        );
+      }
 
-      return toPublic(await load(workspaceId, id));
+      return toPublic(after);
     },
 
     listWorkerOutputs: async (principal, id, body) => {
@@ -1365,10 +1385,45 @@ export const createEvalService = (
         page.data.map(async (row) => {
           let trajectory: EvalTrajectory | null = row.trajectory ?? null;
           if (trajectory === null && row.trajectory_key) {
-            const bytes = await deps.storage.get(row.trajectory_key);
-            trajectory = JSON.parse(
-              Buffer.from(bytes).toString("utf8"),
-            ) as EvalTrajectory;
+            try {
+              const bytes = await deps.storage.get(row.trajectory_key);
+              const parsed = EvalTrajectorySchema.safeParse(
+                JSON.parse(Buffer.from(bytes).toString("utf8")),
+              );
+              if (parsed.success) {
+                trajectory = parsed.data;
+              } else {
+                log(
+                  "warn",
+                  "corrupt eval trajectory payload; falling back to output text",
+                  {
+                    eval_id: id,
+                    output_id: row.id,
+                    trajectory_key: row.trajectory_key,
+                  },
+                );
+              }
+            } catch (error) {
+              // Missing or unparseable S3 trajectory falls back to row.output;
+              // transient S3 outages (StorageUnavailableError) still bubble for retry.
+              if (
+                error instanceof ObjectNotFoundError ||
+                error instanceof SyntaxError
+              ) {
+                log(
+                  "warn",
+                  "eval trajectory unreadable; falling back to output text",
+                  {
+                    eval_id: id,
+                    output_id: row.id,
+                    trajectory_key: row.trajectory_key,
+                    error: errorMessage(error),
+                  },
+                );
+              } else {
+                throw error;
+              }
+            }
           }
           return {
             id: row.id,
