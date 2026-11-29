@@ -104,21 +104,30 @@ Because token alignment and assistant parsing live on the worker, TypeScript, Go
 
 ```ts
 // Multi-turn rollout on a frozen snapshot in TypeScript (same wire primitives in Go and Rust)
+import type { ChatMessage } from "@gradiated/grad";
+
 const snap = trainer.snapshot();
 try {
-  const messages: Array<Record<string, unknown>> = [{ role: "user", content: "What is 12 * 7?" }];
+  const messages: ChatMessage[] = [{ role: "user", content: "What is 12 * 7?" }];
+  const segments: number[][] = [];
   let tokens: number[] | null = null;
   for (let turn = 0; turn < 4; turn++) {
     const prompt = tokens === null
       ? { messages, tools }
-      : { continue: { tokens: int32Tensor(tokens), messages, tools } };
-    const out = await snap.sample({ prompts: [prompt], maxTokens: 256, temperature: 1.0 });
+      : { continue: { tokens, messages, tools } };
+    const out = await snap.sample([prompt], { maxTokens: 256, temperature: 1.0 });
     const row = out.results[0]!;
     const sample = row.samples[0]!;
-    tokens = [...decodeInt32(row.prompt_tokens), ...decodeInt32(sample.tokens)];
-    messages.push(sample.message);
-    if (sample.finish_reason !== "stop" || !sample.message.tool_calls?.length) break;
-    messages.push(...runMyTools(sample.message.tool_calls)); // { role: "tool", tool_call_id, content }
+    if (tokens === null || row.reset) {
+      tokens = [...row.promptTokens, ...sample.tokens];
+      segments.push(tokens);
+    } else {
+      tokens.push(...row.promptTokens.slice(tokens.length), ...sample.tokens);
+    }
+    const assistant: ChatMessage = sample.parsed ? { ...sample.message } : { role: "assistant", content: sample.text };
+    messages.push(assistant);
+    if (sample.finishReason !== "stop" || !sample.parsed || !sample.message.toolCalls?.length) break;
+    messages.push(...runMyTools(sample.message.toolCalls)); // { role: "tool", toolCallId, content }
   }
 } finally {
   await snap.release();

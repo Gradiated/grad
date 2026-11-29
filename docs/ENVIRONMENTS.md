@@ -15,15 +15,18 @@ For tool-calling agents, wrap plain (or `async def`) Python functions in `enviro
 
 ```python
 import grad
-from grad import Rubric, Scorer, environments, validators
+from grad import Rubric, Scorer, Trajectory, environments
 
 def calculator(expression: str) -> str:
     """Evaluate a safe arithmetic expression."""
     ...
 
+def correct(traj: Trajectory) -> float:
+    return 1.0 if traj.text.strip().endswith(str(traj.expected_output)) else 0.0
+
 env = environments.Tools(
     [calculator],
-    rubric=Rubric([Scorer("correct", fn=validators.NumericMatch(field="answer"))]),
+    rubric=Rubric([Scorer("correct", fn=correct)]),
     max_turns=4,
     version="1",  # bump when tools or grading change so old eval baselines aren't paired
 )
@@ -60,7 +63,7 @@ class TicketEnv(Environment[TicketStore]):
 
 - Every method (`setup`, `step`, `evaluate`, `teardown`) may be a regular function or an `async def`; async methods run on one shared background event-loop thread.
 - `StatefulScorer(name, fn=lambda traj, handle: ...)` scores against the live handle before `teardown` runs, and serializes as a local code item in agent evals.
-- Step rewards (`Observation(reward=...)`) sum into the `step_reward` score.
+- Step rewards (`Observation(reward=...)`) sum into the `step_reward` score (in `[0, 1]`). When using a `rubric`, include a `"step_reward"` item if you want `combine` to weight it; without a rubric, every score returned by `evaluate()` plus `step_reward` is weighted equally.
 - The single reward definition for both training and evals is `grad.combine(rubric, scores)`: the weighted mean rounded to 4 decimals using JavaScript half-up semantics, matching the server's `combineScores` bit for bit (verified against `tests/fixtures/wire/combine-scores.json`).
 
 ## Policies
@@ -79,11 +82,14 @@ Rollouts and agent evals accept any `Policy`:
 
 ```python
 import grad
-from grad import Grad, Rubric, Scorer, advantages, environments, losses, optim, validators
+from grad import Grad, Rubric, Scorer, Trajectory, advantages, environments, losses, optim
+
+def correct(traj: Trajectory) -> float:
+    return 1.0 if traj.text.strip().endswith(str(traj.expected_output)) else 0.0
 
 env = environments.Tools(
     [calculator],
-    rubric=Rubric([Scorer("correct", fn=validators.NumericMatch(field="answer"))]),
+    rubric=Rubric([Scorer("correct", fn=correct)]),
     max_turns=4,
 )
 
@@ -192,8 +198,14 @@ grad eval \
 | `0` | Passed (or no gate configured and error rate within `--max-error-rate`) |
 | `8` | Gate failed: a model regressed against the baseline (`eval_regressed`) |
 | `9` | Too many failed rollouts: error rate exceeded `--max-error-rate` (`eval_error_rate`) |
-| `2` | Usage error (including missing `grad-sdk` in `$GRAD_PYTHON`) |
-| `1` | API or runtime error |
+| `2` | Usage or config error (including missing `grad-sdk` in `$GRAD_PYTHON`) |
+| `3` | Authentication or permission error |
+| `4` | Resource or baseline eval not found |
+| `5` | Validation or conflict error |
+| `6` | Feature or inference endpoint unavailable |
+| `7` | Server-side eval failed |
+| `1` | Other API or runtime error |
+| `130` | Interrupted (`SIGINT`) |
 
 In GitHub Actions, the runner automatically uses `$GITHUB_RUN_ID` as the `Idempotency-Key` (so re-running a cancelled or failed job resumes from stored outputs) and appends a Markdown table with the verdict, confidence intervals, paired deltas, and error rates to `$GITHUB_STEP_SUMMARY`.
 
