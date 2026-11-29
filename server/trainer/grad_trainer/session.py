@@ -572,13 +572,19 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
 
     results = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-op-result")
     posted: list[Future[Any]] = []
+    # Dedicated tokenizer for the prefetch thread so it never shares mutable Rust tokenizer state
+    # with LoraEngine.sample on the main thread.
+    prefetch_renderer = TokenizerRenderer(tc.load_tokenizer(engine.resolved), engine.template_revision, engine.max_len)
+    max_in_flight_results = 64
 
     def _download_request(op: dict[str, Any], label: str) -> dict[str, Any]:
         if op.get("request") is None and op.get("request_url"):
             path = job_dir / f"{label}.json"
-            worker.client.download(str(op["request_url"]), path)
-            op["request"] = json.loads(path.read_text())
-            path.unlink(missing_ok=True)
+            try:
+                worker.client.download(str(op["request_url"]), path)
+                op["request"] = json.loads(path.read_text())
+            finally:
+                path.unlink(missing_ok=True)
         return dict(op.get("request") or {})
 
     def take(after_seq: int, wait_s: float) -> dict[str, Any]:
@@ -588,27 +594,28 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
             return worker._post(state, "ops/next", {"after_seq": after_seq, "wait_s": wait_s}, attempts=3)
 
         out = worker._until_answered(f"ops/next after seq {after_seq}", _next)
+        if state.stop.is_set():
+            return {}
         op = out.get("op")
         if op:
             req = _download_request(op, f"op-{op['seq']}")
             # Render chats and prompts on this prefetch thread, off the GPU critical path.
             try:
-                op["_prepared"] = (session.renderer.prepare(str(op["type"]), req), None)
+                op["_prepared"] = (prefetch_renderer.prepare(str(op["type"]), req), None)
             except Exception as exc:
                 op["_prepared"] = (None, exc)
         return out
 
-    def post(seq: int, body: dict[str, Any]) -> None:
+    def _post_result(path: str, label: str, body: dict[str, Any], *, include_step: bool = False) -> None:
         from .worker import ServerError
 
         try:
-            worker._until_answered(f"op {seq}'s result", lambda: worker._post(state, f"ops/{seq}/result", body, attempts=3))
+            worker._until_answered(f"{label}'s result", lambda: worker._post(state, path, body, attempts=3))
         except ServerError as exc:
             if exc.status != 413 or body.get("status") != "done":
                 raise
-            fallback = {
+            fallback: dict[str, Any] = {
                 "status": "failed",
-                "step": body.get("step", engine.step),
                 "tokens": body.get("tokens", 0),
                 "compute_ms": body.get("compute_ms", 0),
                 "error": {
@@ -616,33 +623,29 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     "message": f"The op's result exceeded the server's payload limit ({exc.detail or exc})."[:2000],
                 },
             }
-            worker._until_answered(f"op {seq}'s 413 fallback", lambda: worker._post(state, f"ops/{seq}/result", fallback, attempts=3))
+            if include_step:
+                fallback["step"] = body.get("step", engine.step)
+            worker._until_answered(f"{label}'s 413 fallback", lambda: worker._post(state, path, fallback, attempts=3))
+
+    def post(seq: int, body: dict[str, Any]) -> None:
+        _post_result(f"ops/{seq}/result", f"op {seq}", body, include_step=True)
 
     def post_sample(op_id: str, body: dict[str, Any]) -> None:
-        from .worker import ServerError
+        _post_result(f"samples/{op_id}/result", f"sample {op_id}", body)
 
-        try:
-            worker._until_answered(f"sample {op_id}'s result", lambda: worker._post(state, f"samples/{op_id}/result", body, attempts=3))
-        except ServerError as exc:
-            if exc.status != 413 or body.get("status") != "done":
-                raise
-            fallback = {
-                "status": "failed",
-                "tokens": body.get("tokens", 0),
-                "compute_ms": body.get("compute_ms", 0),
-                "error": {
-                    "code": "result_too_large",
-                    "message": f"The op's result exceeded the server's payload limit ({exc.detail or exc})."[:2000],
-                },
-            }
-            worker._until_answered(
-                f"sample {op_id}'s 413 fallback", lambda: worker._post(state, f"samples/{op_id}/result", fallback, attempts=3)
-            )
+    def settle(wait: bool = True) -> None:
+        if wait:
+            while posted:
+                posted.pop(0).result()
+            return
+        while posted and posted[0].done():
+            posted.pop(0).result()
+        while len(posted) >= max_in_flight_results:
+            posted.pop(0).result()
 
-    def settle() -> None:
-        for future in posted:
-            future.result()
-        posted.clear()
+    def submit_result(fn: Callable[..., None], *args: Any) -> None:
+        settle(wait=False)
+        posted.append(results.submit(fn, *args))
 
     def save(reason: str, name: str | None = None) -> str:
         """The state as a checkpoint (one per applied seq); returns its id."""
@@ -695,31 +698,33 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         worker._phase(state, "training")
         state.last_step_at = time.monotonic()
 
-        # Download and render each op's prompts individually so one bad continue/prompt fails
-        # only that op and does not poison the rest of the batch.
-        valid_ops: list[dict[str, Any]] = []
-        valid_reqs: list[dict[str, Any]] = []
-        valid_prompts: list[tuple[list[int], bool]] = []
-        for sop in sample_ops:
+        # Download, render, and validate each op's prompts individually so one bad continue,
+        # oversized chat, or out-of-vocab prompt fails only that op without poisoning siblings.
+        grouped: dict[Any, tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[tuple[list[int], bool]]]] = {}
+        for idx, sop in enumerate(sample_ops):
             op_id = str(sop["id"])
             try:
                 req = _download_request(sop, f"sample-{op_id}")
                 rendered_prompts = [session.prompt(p) for p in req["prompts"]]
+                session.validate_sample_prompts(req, rendered_prompts)
+                snap_seq = int(sop["snapshot_seq"])
+                gkey: Any = (snap_seq, _generation_key(req), idx if req.get("seed") is not None else None)
             except Exception as exc:
-                posted.append(
-                    results.submit(
-                        post_sample,
-                        op_id,
-                        {"status": "failed", "tokens": 0, "compute_ms": 0, "error": failed_op("sample", exc, device)},
-                    )
+                submit_result(
+                    post_sample,
+                    op_id,
+                    {"status": "failed", "tokens": 0, "compute_ms": 0, "error": failed_op("sample", exc, device)},
                 )
                 continue
-            valid_ops.append(sop)
-            valid_reqs.append(req)
-            valid_prompts.extend(rendered_prompts)
+            if gkey not in grouped:
+                grouped[gkey] = (snap_seq, [], [], [])
+            _, g_ops, g_reqs, g_prompts = grouped[gkey]
+            g_ops.append(sop)
+            g_reqs.append(req)
+            g_prompts.extend(rendered_prompts)
 
-        if valid_ops:
-            snap_seq = int(valid_ops[0]["snapshot_seq"])
+        groups_list = list(grouped.values())
+        for g_pos, (snap_seq, valid_ops, valid_reqs, valid_prompts) in enumerate(groups_list):
             _sync(device)
             started = time.monotonic()
             try:
@@ -728,8 +733,9 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
             except OpAborted:
                 fetcher.close()
                 settle()
-                for sop in valid_ops:
-                    post_sample(str(sop["id"]), {"status": "requeue", "tokens": 0, "compute_ms": 0})
+                for _, rem_ops, _, _ in groups_list[g_pos:]:
+                    for sop in rem_ops:
+                        post_sample(str(sop["id"]), {"status": "requeue", "tokens": 0, "compute_ms": 0})
                 fetcher = _Fetcher(take, state.stop)
                 return True
             except Exception as exc:
@@ -738,23 +744,19 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 k = len(valid_ops)
                 for i, sop in enumerate(valid_ops):
                     share = batch_ms // k + (1 if i < batch_ms % k else 0)
-                    posted.append(
-                        results.submit(
-                            post_sample,
-                            str(sop["id"]),
-                            {"status": "failed", "tokens": 0, "compute_ms": share, "error": err},
-                        )
+                    submit_result(
+                        post_sample,
+                        str(sop["id"]),
+                        {"status": "failed", "tokens": 0, "compute_ms": share, "error": err},
                     )
             else:
                 k = len(valid_ops)
                 for i, (sop, outcome) in enumerate(zip(valid_ops, outcomes)):
                     share = batch_ms // k + (1 if i < batch_ms % k else 0)
-                    posted.append(
-                        results.submit(
-                            post_sample,
-                            str(sop["id"]),
-                            {"status": "done", "result": outcome.result, "tokens": outcome.tokens, "compute_ms": share},
-                        )
+                    submit_result(
+                        post_sample,
+                        str(sop["id"]),
+                        {"status": "done", "result": outcome.result, "tokens": outcome.tokens, "compute_ms": share},
                     )
         worker._phase(state, "waiting")
         idle_since = time.monotonic()
@@ -766,6 +768,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
     autosave_every = spec.get("autosave_every")
     try:
         while True:
+            settle(wait=False)
             draining = state.stop.is_set()
             idle_left = float(spec["idle_timeout_s"]) - (time.monotonic() - idle_since)
             if draining or idle_left <= 0:
@@ -838,7 +841,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     settle()
                     post(seq, body)
                 else:
-                    posted.append(results.submit(post, seq, body))
+                    submit_result(post, seq, body)
                 worker._phase(state, "waiting")
                 idle_since = time.monotonic()
                 if autosave_every and op_type == "optim_step" and body.get("result", {}).get("skipped") is False:

@@ -346,6 +346,181 @@ class WorkerSchedulerTests(TorchCase):
         self.assertEqual(next_calls, 3)
         self.assertTrue(any(w.startswith("ops/next") for w in until_whats), until_whats)
 
+    def test_sample_batch_isolates_oversized_chat_and_bad_vocab_prompts_from_healthy_siblings(self) -> None:
+        """One op with an out-of-vocab token id or an oversized chat prompt inside a claimed sample
+        batch must fail ONLY that op (invalid_datum) without poisoning healthy sibling ops."""
+        ensure_tiny_models()
+        train_queue = [{"seq": 1, "type": "snapshot", "request": {}}]
+        # max_seq_len=256 in _job(); a 300-word chat exceeds 256 tokens, and token 999999 is OOV.
+        sample_batch = [
+            {"id": "smp_good_1", "snapshot_seq": 1, "request": {"prompts": [{"messages": CHATS[0][:1]}], "max_tokens": 4, "num_samples": 1}},
+            {"id": "smp_oov", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5, 999999], "int32")}], "max_tokens": 4, "num_samples": 1}},
+            {
+                "id": "smp_long_chat",
+                "snapshot_seq": 1,
+                "request": {"prompts": [{"messages": [{"role": "user", "content": "word " * 400}]}], "max_tokens": 4, "num_samples": 1},
+            },
+            {"id": "smp_good_2", "snapshot_seq": 1, "request": {"prompts": [{"messages": CHATS[1][:1]}], "max_tokens": 4, "num_samples": 1}},
+        ]
+        sample_results: dict[str, dict[str, Any]] = {}
+        snap1_live = False
+
+        def handle(suffix: str, payload: dict[str, Any]) -> dict[str, Any]:
+            nonlocal snap1_live
+            if suffix == "ready":
+                return {}
+            if suffix == "states":
+                return {"checkpoint_id": "ckpt_iso", "step": payload["step"]}
+            if suffix == "ops/next":
+                after = int(payload["after_seq"])
+                op = next((o for o in train_queue if o["seq"] == after + 1), None)
+                samples = len(sample_batch) if snap1_live else 0
+                return {"op": op, "close": op is None and samples == 0, "samples": samples, "snapshots": [1]}
+            if suffix == "samples/claim":
+                ops = list(sample_batch)
+                sample_batch.clear()
+                return {"ops": ops}
+            if suffix.startswith("ops/") and suffix.endswith("/result"):
+                if int(suffix.split("/")[1]) == 1:
+                    snap1_live = True
+                return {"accepted": True}
+            if suffix.startswith("samples/") and suffix.endswith("/result"):
+                sample_results[suffix.split("/")[1]] = payload
+                return {"accepted": True}
+            raise AssertionError(f"unexpected call {suffix}")
+
+        worker = _FakeTrainerWorker(handle)
+        out = serve(worker, self._job(), _FakeState(), self.tmpdir())
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(sample_results["smp_good_1"]["status"], "done", sample_results["smp_good_1"])
+        self.assertEqual(sample_results["smp_good_2"]["status"], "done", sample_results["smp_good_2"])
+        self.assertEqual(sample_results["smp_oov"]["status"], "failed")
+        self.assertEqual(sample_results["smp_oov"]["error"]["code"], "invalid_datum")
+        self.assertEqual(sample_results["smp_long_chat"]["status"], "failed")
+        self.assertEqual(sample_results["smp_long_chat"]["error"]["code"], "invalid_datum")
+
+    def test_background_result_post_error_surfaces_promptly_without_burning_remaining_ops(self) -> None:
+        """A fatal error in the background result poster (e.g. non-413 ServerError) must surface
+        on the next loop iteration instead of silently running the rest of a long queue."""
+        ensure_tiny_models()
+        train_queue = [{"seq": i, "type": "render", "request": {"data": [{"messages": CHATS[0]}]}} for i in range(1, 21)]
+        ops_taken: list[int] = []
+        result_done = threading.Event()
+
+        def handle(suffix: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if suffix == "ready":
+                return {}
+            if suffix == "ops/next":
+                after = int(payload["after_seq"])
+                if after >= 2:
+                    # Wait briefly so seq 1's background POST has completed before seq 3 is handed out.
+                    result_done.wait(timeout=2.0)
+                op = next((o for o in train_queue if o["seq"] == after + 1), None)
+                if op:
+                    ops_taken.append(int(op["seq"]))
+                return {"op": op, "close": op is None, "samples": 0, "snapshots": []}
+            if suffix == "ops/1/result":
+                result_done.set()
+                raise ServerError(409, "op_out_of_order", "http://srv/ops/1/result", "seq mismatch")
+            if suffix.startswith("ops/") and suffix.endswith("/result"):
+                return {"accepted": True}
+            raise AssertionError(f"unexpected call {suffix}")
+
+        worker = _FakeTrainerWorker(handle)
+        with self.assertRaises(ServerError):
+            serve(worker, self._job(), _FakeState(), self.tmpdir())
+        # Must abort quickly after seq 1's POST fails, never draining all 20 ops.
+        self.assertLess(len(ops_taken), 10, f"worker kept burning ops after fatal result error: {ops_taken}")
+
+    def test_prefetch_thread_uses_dedicated_tokenizer_instance(self) -> None:
+        """The grad-op-fetch prefetch thread must not share LoraEngine's tokenizer instance with
+        the main thread's sample/decode calls (Rust PreTrainedTokenizerFast is not thread-safe)."""
+        ensure_tiny_models()
+        prefetch_tok_ids: list[int] = []
+        engine_tok_ids: list[int] = []
+        train_queue = [{"seq": 1, "type": "render", "request": {"data": [{"messages": CHATS[0]}]}}]
+
+        def handle(suffix: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if suffix == "ready":
+                return {}
+            if suffix == "states":
+                return {"checkpoint_id": "ckpt_tok", "step": payload["step"]}
+            if suffix == "ops/next":
+                after = int(payload["after_seq"])
+                op = next((o for o in train_queue if o["seq"] == after + 1), None)
+                return {"op": op, "close": op is None, "samples": 0, "snapshots": []}
+            if suffix.startswith("ops/") and suffix.endswith("/result"):
+                return {"accepted": True}
+            raise AssertionError(f"unexpected call {suffix}")
+
+        orig_prepare = TokenizerRenderer.prepare
+        from grad_trainer.session import Session
+
+        orig_init = Session.__init__
+
+        def spy_init(self_s: Session, eng: Any, **kw: Any) -> None:
+            orig_init(self_s, eng, **kw)
+            engine_tok_ids.append(id(eng.tokenizer))
+
+        def spy_prepare(self_r: TokenizerRenderer, op_type: str, request: dict[str, Any]) -> Any:
+            prefetch_tok_ids.append(id(self_r.tokenizer))
+            return orig_prepare(self_r, op_type, request)
+
+        with mock.patch.object(Session, "__init__", spy_init), mock.patch.object(TokenizerRenderer, "prepare", spy_prepare):
+            out = serve(_FakeTrainerWorker(handle), self._job(), _FakeState(), self.tmpdir())
+        self.assertEqual(out["status"], "completed")
+        self.assertTrue(prefetch_tok_ids and engine_tok_ids)
+        self.assertNotEqual(prefetch_tok_ids[0], engine_tok_ids[0])
+
+    def test_lane_fairness_under_simultaneous_train_and_sample_flood(self) -> None:
+        """With many ops queued on both lanes, serve() strictly alternates 1:1 (neither lane starved)."""
+        ensure_tiny_models()
+        train_queue = [
+            {"seq": 1, "type": "snapshot", "request": {}},
+            *[{"seq": i, "type": "render", "request": {"data": [{"messages": CHATS[0]}]}} for i in range(2, 7)],
+        ]
+        sample_batches = [
+            [{"id": f"smp_{i}", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5, 6], "int32")}], "max_tokens": 2, "num_samples": 1}}]
+            for i in range(5)
+        ]
+        order: list[str] = []
+        snap1_live = False
+
+        def handle(suffix: str, payload: dict[str, Any]) -> dict[str, Any]:
+            nonlocal snap1_live
+            if suffix == "ready":
+                return {}
+            if suffix == "states":
+                return {"checkpoint_id": "ckpt_fair", "step": payload["step"]}
+            if suffix == "ops/next":
+                after = int(payload["after_seq"])
+                op = next((o for o in train_queue if o["seq"] == after + 1), None)
+                samples = len(sample_batches) if snap1_live else 0
+                return {"op": op, "close": op is None and samples == 0, "samples": samples, "snapshots": [1]}
+            if suffix == "samples/claim":
+                batch = sample_batches.pop(0) if sample_batches else []
+                if batch:
+                    order.append("S")
+                return {"ops": batch}
+            if suffix.startswith("ops/") and suffix.endswith("/result"):
+                seq = int(suffix.split("/")[1])
+                if seq == 1:
+                    snap1_live = True
+                else:
+                    order.append("T")
+                return {"accepted": True}
+            if suffix.startswith("samples/") and suffix.endswith("/result"):
+                return {"accepted": True}
+            raise AssertionError(f"unexpected call {suffix}")
+
+        out = serve(_FakeTrainerWorker(handle), self._job(), _FakeState(), self.tmpdir())
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(order.count("T"), 5)
+        self.assertEqual(order.count("S"), 5)
+        # Never runs more than 2 of one lane in a row (strict alternation once both lanes are active).
+        self.assertNotIn("TTT", "".join(order))
+        self.assertNotIn("SSS", "".join(order))
+
 
 if __name__ == "__main__":
     unittest.main()
