@@ -127,6 +127,10 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if gt (int $w.gpuCount) 0 }}
+            - name: dshm
+              mountPath: /dev/shm
+            {{- end }}
             - name: hf-cache
               mountPath: /home/grad/.cache
             {{- if $k8s }}
@@ -193,6 +197,12 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if and $trainerKinds (gt (int $w.gpuCount) 0) }}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $w.shmSize | default $d.shmSize | default "2Gi" }}
+        {{- end }}
         {{- if has "eval" $w.kinds }}
         # The eval's dataset version; the worker stops at tmpSizeGb, under the limit.
         - name: eval-tmp

@@ -394,6 +394,10 @@
         },
         "leaseSeconds": {
           "type": "integer"
+        },
+        "shmSize": {
+          "type": "string",
+          "description": "Default sizeLimit for the memory-backed /dev/shm emptyDir mounted on GPU worker pods (gpuCount > 0)."
         }
       }
     },
@@ -752,6 +756,10 @@
           "minimum": 0,
           "maximum": 1,
           "description": "GPUs per worker pod: 0 or 1. A worker trains one run on one GPU, so a second GPU in the pod would sit idle; scale GPUs with replicaCount (or KEDA), one pod per GPU."
+        },
+        "shmSize": {
+          "type": "string",
+          "description": "Override workerDefaults.shmSize for this GPU worker pool's /dev/shm emptyDir."
         },
         "terminationGracePeriodSeconds": {
           "type": "integer",

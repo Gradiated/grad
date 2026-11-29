@@ -243,6 +243,10 @@ workerDefaults:
   apiKeySecretKey: trainer-api-key
   pollIntervalSeconds: "1.0"
   leaseSeconds: 180
+  # Memory-backed /dev/shm sizeLimit mounted on GPU worker pods (gpuCount > 0) for
+  # colocated vLLM LoRA hot-sync and PyTorch shared memory (K8s defaults to 64Mi).
+  # Override per pool with workers.<name>.shmSize.
+  shmSize: 2Gi
 
 workers:
   # How workers authenticate to grad-server (GRAD_WORKER_AUTH):
@@ -288,7 +292,8 @@ workers:
         memory: 8Gi
       limits:
         cpu: "8"
-        memory: 32Gi
+        # 64Gi gives colocated vLLM sleep-swap headroom for 8B-14B models (trainer falls back cleanly under lower cgroup limits).
+        memory: 64Gi
   import:
     enabled: true
     kinds: [import, eval]
