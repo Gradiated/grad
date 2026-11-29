@@ -323,6 +323,38 @@ class SampleTests(TorchCase):
         with self.assertRaisesRegex(Exception, "over this trainer"):
             eng.sample([prompt], num_samples=1, max_tokens=eng.max_len, temperature=1.0, top_p=1.0)
 
+    def test_sample_holds_one_step_of_logits_not_every_steps(self) -> None:
+        """Regression (H100, qwen3-0.6b): ``output_logits=True`` kept every step's float32
+        ``[rows, vocab]`` logits for the whole generate call (608 KB a token at Qwen3's
+        vocabulary), so a 256-prompt sample with max_tokens 512 ran out of GPU memory inside
+        the KV budget, and 64 prompts peaked at 62 GiB on a 0.6B model."""
+        from unittest import mock
+
+        import numpy as np
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.losses import Datum
+
+        eng = engine()
+        prompt = eng.prompt_tokens([{"role": "user", "content": "Count."}])
+        outputs = []
+
+        def recording(*args, **kwargs):
+            out = generate(*args, **kwargs)
+            outputs.append(out[0])
+            return out
+
+        generate = tc.generate
+        with mock.patch.object(tc, "generate", recording):
+            out = eng.sample([prompt, prompt[:-2]], num_samples=2, max_tokens=7, temperature=1.3, top_p=0.7, stop=[], seed=5)
+        self.assertTrue(outputs)
+        self.assertTrue(all(getattr(o, "logits", None) is None for o in outputs))
+        for p, group in zip([prompt, prompt[:-2]], out):
+            for s in group:
+                self.assertEqual((len(s["tokens"]), len(s["logprobs"])), (7, 7))
+                scored = eng.forward([Datum(tokens=np.array(p + s["tokens"]))])[0][0][len(p) :]
+                np.testing.assert_allclose(scored, s["logprobs"], atol=1e-4)  # raw: not temperature 1.3 or top-p
+
     def test_batched_generation_with_varlen_attention_matches_one_prompt_at_a_time(self) -> None:
         """Regression: a model loaded for packed varlen training (CUDA) generated left-padded
         batches with no attention mask, so short prompts attended the padding (distillation's

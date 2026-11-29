@@ -62,6 +62,32 @@ class OpAborted(Exception):
 Abort = Callable[[], bool] | None
 
 
+class _SampledLogprobs:
+    """A logits processor that keeps the log-prob of each sampled token under the raw logits
+    (temperature 1, before top-p): ``generate`` hands custom processors the float32 logits
+    before its temperature and top-p warpers, and the token sampled from step t's logits is
+    the last of ``input_ids`` at step t + 1. It holds one step's ``[rows, vocab]``;
+    ``output_logits=True`` kept every step's for the whole call (Qwen3: 608 KB a generated
+    token, four times its KV cache at 8B), so a KV-budget batch ran out of GPU memory."""
+
+    def __init__(self) -> None:
+        self.last: torch.Tensor | None = None
+        self.steps: list[torch.Tensor] = []
+
+    def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+        if self.last is not None:
+            self.steps.append(self.last.gather(-1, input_ids[:, -1:]).squeeze(-1))
+        self.last = torch.log_softmax(scores.float(), dim=-1)
+        return scores
+
+    def finish(self, new: torch.Tensor) -> torch.Tensor:
+        """``[rows, steps]`` log-probs of ``new`` (the generated tokens)."""
+        if self.last is not None:
+            self.steps.append(self.last.gather(-1, new[:, len(self.steps) : len(self.steps) + 1]).squeeze(-1))
+            self.last = None
+        return torch.stack(self.steps, dim=1) if self.steps else new.new_zeros((new.shape[0], 0), dtype=torch.float32)
+
+
 class LoraEngine:
     def __init__(
         self,
@@ -368,7 +394,7 @@ class LoraEngine:
         scores, not bit-equal) and ``finish_reason`` (stop or length). ``stop`` None stops at
         ``stop_ids()``; a list of strings and token ids replaces them (``[]``: only
         ``max_tokens``)."""
-        from transformers import GenerationConfig, StoppingCriteria, StoppingCriteriaList
+        from transformers import GenerationConfig, LogitsProcessorList, StoppingCriteria, StoppingCriteriaList
 
         for i, p in enumerate(prompts):
             if len(p) + max_tokens > self.max_len:
@@ -400,7 +426,6 @@ class LoraEngine:
                     eos_token_id=stop_ids or None,
                     pad_token_id=self.pad_id,
                     use_cache=True,
-                    output_logits=True,
                     return_dict_in_generate=True,
                     **({"stop_strings": stop_strings} if stop_strings else {}),
                 )
@@ -411,11 +436,11 @@ class LoraEngine:
                     device=self.device,
                     config=config,
                     stopping_criteria=StoppingCriteriaList([_Abort()]),
+                    logits_processor=LogitsProcessorList([scorer := _SampledLogprobs()]),
                     **({"tokenizer": self.tokenizer} if stop_strings else {}),
                 )
                 new = result.sequences[:, width:]
-                logits = torch.stack(result.logits, dim=1).float()  # [B, steps, V], raw
-                logprobs = torch.log_softmax(logits, dim=-1).gather(-1, new[:, : logits.shape[1], None]).squeeze(-1)
+                logprobs = scorer.finish(new)
                 for r in range(len(chunk)):
                     out.append(self._finish(new[r].tolist(), logprobs[r].tolist(), stop_ids, stop_strings))
         return [out[i * num_samples : (i + 1) * num_samples] for i in range(len(prompts))]
