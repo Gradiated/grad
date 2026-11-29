@@ -132,7 +132,7 @@ Open for Josh: sampled tokens and `forward` tokens bill at the train rate for no
 
 - A trainer op's body is at most 16 MiB (`413 payload_too_large`: split the batch, passing the whole batch's loss `scale` to each call). Trainer op bodies and worker results wait on their own large-body gate (4 per replica), not the 2-slot one dataset pushes use.
 - A datum (and a sample's prompt plus `max_tokens`) is at most `max_seq_len` tokens: `min(the base's context, 8192)` (`422 datum_too_long`). At most 4096 datums an op, 1024 prompts a sample, 64 samples a prompt, and 1,048,576 generated tokens a sample (`prompts × num_samples × max_tokens`, `422 sample_too_large`: the result must fit what a worker can post back).
-- Requests and results over 256 KiB are objects in storage (`ws/<ws>/trainers/<id>/ops/…`), never rows: the row keeps the key, and the worker or client fetches them through presigned URLs. A request object is written only once its op is accepted and is deleted when the op finishes; a result object 24 h later; the orphaned-blob sweep and the workspace purge catch the rest.
+- Requests and results over 256 KiB are objects in storage (`ws/<ws>/trainers/<id>/ops/…`), never rows: the row keeps the key, and the worker or client fetches them through presigned URLs. A request object is written before the trainer's lock is taken (a slow store never blocks the trainer's other ops, results or close), deleted at once if the op is refused, and deleted when the op finishes; a result object 24 h later; the orphaned-blob sweep and the workspace purge catch the rest.
 
 | Code | Status | When |
 | --- | --- | --- |

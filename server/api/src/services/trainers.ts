@@ -1115,12 +1115,21 @@ export const createTrainerService = (
         );
       }
       const { seq, ...request } = body;
-      // A large request is an object at a key its hash names, written under
-      // the lock once the op is accepted: a refused or resent op writes none.
-      const big = Buffer.byteLength(raw, "utf8") > INLINE_PAYLOAD_BYTES;
-      let requestKey: string | null = null;
+      // A large request is an object at a key its seq and hash name, written
+      // before the trainer's lock: a storage stall never holds the lock (and
+      // a database connection) that every op, result and close of the
+      // trainer waits on. A resend writes the same bytes; a refused op's
+      // object is deleted below.
+      const requestKey =
+        Buffer.byteLength(raw, "utf8") > INLINE_PAYLOAD_BYTES
+          ? payloadKey(t0, `${seq}-${hash}-in`)
+          : null;
+      let created = false;
       try {
-        return await store.transaction(async () => {
+        if (requestKey) {
+          await putOnce(storage, requestKey, JSON.stringify(request));
+        }
+        const out = await store.transaction(async () => {
           const t = await lock(t0.id);
           const existing = await store.trainers.getOpBySeq(t.id, seq);
           if (existing) {
@@ -1172,10 +1181,6 @@ export const createTrainerService = (
               );
             }
           }
-          if (big) {
-            requestKey = payloadKey(t, `${seq}-${hash}-in`);
-            await putOnce(storage, requestKey, JSON.stringify(request));
-          }
           const op = await store.trainers.insertOp({
             trainerId: t.id,
             seq,
@@ -1198,17 +1203,20 @@ export const createTrainerService = (
 
           return { op: await publicOp(op), created: true };
         });
-      } catch (error) {
-        // Written, then the insert rolled back: unless a row names it after
-        // all (a commit whose answer was lost), it is an orphan.
-        const key = requestKey as string | null;
-        if (key) {
+        created = out.created;
+
+        return out;
+      } finally {
+        // Not this request's op: unless a row names the object (a resend of a
+        // pending op, a commit whose answer was lost), it is an orphan.
+        if (requestKey && !created) {
           const kept = await store.trainers
             .getOpBySeq(t0.id, seq)
             .catch(() => null);
-          if (kept?.request_key !== key) await deleteQuietly([key]);
+          if (kept?.request_key !== requestKey) {
+            await deleteQuietly([requestKey]);
+          }
         }
-        throw error;
       }
     },
 

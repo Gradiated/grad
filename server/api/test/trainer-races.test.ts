@@ -293,6 +293,44 @@ describe("trainer races", () => {
       await t.deps.storage.listOlder(prefix, new Date(Date.now() + 60_000), 10),
     ).toEqual([]);
   });
+  it("writes a large request before taking the trainer's lock: a stalled storage blocks nothing else", async () => {
+    const c = await setup();
+    const trainer = await c.create();
+    // Storage stalls (an S3 brownout) on the big request's write.
+    const storage = t.deps.storage;
+    const put = storage.put.bind(storage);
+    let release: () => void = () => undefined;
+    const stalled = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let stalls = 0;
+    storage.put = async (...args: Parameters<typeof storage.put>) => {
+      if (args[0].endsWith("-in.json")) {
+        stalls += 1;
+        await stalled;
+      }
+      return put(...args);
+    };
+    const big = Array.from({ length: 64 }, () => datum(512));
+    const pending = c.submit(trainer.id, "forward", { seq: 1, data: big });
+    await expect.poll(() => stalls).toBe(1);
+    // The trainer's row lock is free: a close (which takes it) answers now.
+    const closed = await Promise.race([
+      t.json(`/v1/trainers/${trainer.id}/close`, { body: {} }),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
+    ]).finally(release);
+    expect(closed?.status).toBe(200);
+    // The closed trainer refuses the op, and its request object is deleted.
+    expect(((await pending).body as { code?: string }).code).toBe(
+      "trainer_closed",
+    );
+    storage.put = put;
+    const prefix = `ws/${encodeURIComponent(WORKSPACE_A)}/trainers/${trainer.id}`;
+    expect(
+      await storage.listOlder(prefix, new Date(Date.now() + 60_000), 10),
+    ).toEqual([]);
+  });
+
   it("closes a deleted workspace's trainers: parked, queued and running, their ops failed", async () => {
     const c = await setup();
     const running = await c.create();
