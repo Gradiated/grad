@@ -8,7 +8,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Migrations `0014_trainers.sql`,
-`0016_trainer_lanes.sql` and `0017_eval_env_and_gates.sql` (expand-only). Before upgrading, note:
+`0016_trainer_lanes.sql`, `0017_eval_env_and_gates.sql`, `0019_trainer_ops_order_index.sql`, and
+`0020_checkpoint_ttl_and_metadata.sql` (expand-only). Before upgrading, note:
 
 - **Breaking (API):** `Checkpoint.run_id` is nullable (a trainer's checkpoints have `trainer_id`), and
   `ArtifactProvenance` has `trainer_id` and the `source` value `trainer`.
@@ -31,10 +32,11 @@ Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Mig
   `fut.future()` is the op as a `concurrent.futures.Future` (`as_completed`, `asyncio.wrap_future`); one
   background long-poll per trainer serves every awaited op. TypeScript: an `OpFuture` is a `PromiseLike`, so
   `await fut` and `Promise.all([a, b])` work without `.result()`.
-- **RL losses on trainers:** `importance_sampling` and `ppo` (`clip_low`, `clip_high`) read the new datum fields
-  `sampling_logprobs` and `advantages` with `weights` as the mask, and report `kl_sample_train`,
-  `kl_sample_train_v2`, `sample_train_max_diff`, `ratio_mean`, `ratio_max` and (ppo) `clip_fraction`.
-  `forward` and `forward_backward` take `temperature` (the soft-capped logits divided by it, as the sampler does).
+- **RL losses on trainers:** `importance_sampling`, `ppo` (`clip_low`, `clip_high`; recommended default for async/stale rollouts), `cispo` (`clip_low`, `clip_high`), and `dro` (`beta`, strictly masked by `weights`) read the datum fields `sampling_logprobs` and `advantages` with `weights` as the mask, and report `kl_sample_train`, `kl_sample_train_v2`, `sample_train_max_diff`, `ratio_mean`, `ratio_max`, and (`ppo`/`cispo`) `clip_fraction`. `forward` and `forward_backward` take `temperature` (the soft-capped logits divided by it, as the sampler does).
+- **Calibrated `lr="auto"` on `optim_step` (all 4 SDKs):** `optim.AdamW(lr="auto", objective="sft"|"rl"|"dpo")` resolves the model's calibrated LR server-side from `catalog.ts` (including calibrated `rl` LRs across trainable Qwen3/3.5/3.6/3.8 and Gemma 4 models), exposes `Trainer.calibrated_lrs`, returns the applied numeric `lr` on `OptimStepResult`, and refuses uncalibrated models/objectives with `422 uncalibrated_model`.
+- **`top_k`, `top_logprobs`, and `prompt_logprobs` on `sample` (both `HFSampler` and colocated `VLLMSampler`, all 4 SDKs):** `sample` accepts `top_k` (`1..1000`), `top_logprobs` (`0..20`, returning per-token `[{token_id, logprob}]` sorted descending from the processed sampling distribution), and `prompt_logprobs` (bool, returning per-prompt-token `float32` log-probs with index 0 = `0.0` matching `forward()`).
+- **Checkpoint TTLs, `save_state(metadata=...)`, and `410 checkpoint_expired` (migration `0020`, all 4 SDKs, CLI, Web UI):** `POST /v1/trainers` accepts `checkpoint_ttl_s` (`300..7776000` s) for automatic `autosave`/`park` checkpoints; `save_state` accepts optional `ttl_s` (`300..7776000`, omitted/null = permanent) and `metadata` (JSON object ≤ 16 KiB serialized UTF-8) returned on `SaveStateResult.checkpoint.{expires_at, metadata}`; final `close` checkpoints stay permanent; maintenance sweeps expired trainer checkpoint S3 blobs outside DB locks while keeping tombstone rows so resuming returns `410 checkpoint_expired`.
+- **Expanded built-in verified HF benchmarks (4 → 11):** added pinned, public, parquet-native `arc_easy`, `hellaswag`, `winogrande`, `truthfulqa_mc1`, `boolq`, `openbookqa`, and `commonsense_qa` alongside `gsm8k`, `math500`, `arc_challenge`, and `mmlu_pro` in `benchmarks.ts`, `benchmarks.py`, Go SDK, and CLI help.
 - **Environments run, on your machine (Python).** `env.rollout_groups(policy, tasks, group_size=8)` and
   `env.iter_rollout_groups(...)` (groups as they finish) run multi-turn rollouts of an `Environment` or
   `ToolsEnvironment` (sync or `async def`; `setup=` gives tools per-rollout `state`) against a policy: a
