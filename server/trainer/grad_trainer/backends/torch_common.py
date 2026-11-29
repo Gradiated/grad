@@ -209,9 +209,14 @@ def _register_varlen_attention() -> None:
 _register_varlen_attention()
 
 
+def text_max_len(config: Any, max_seq_len: int | None = None, cap: int = 8192) -> int:
+    text_cfg = config.get_text_config() if hasattr(config, "get_text_config") else getattr(config, "text_config", config)
+    limit = int(getattr(text_cfg, "max_position_embeddings", cap) or cap)
+    return min(max_seq_len or min(limit, cap), limit)
+
+
 def model_max_len(model: Any, spec: TrainSpec, cap: int = 8192) -> int:
-    limit = int(getattr(model.config, "max_position_embeddings", cap) or cap)
-    return min(spec.max_seq_len or min(limit, cap), limit)
+    return text_max_len(model.config, spec.max_seq_len, cap=cap)
 
 
 def lora_settings(adapter: dict[str, Any]) -> dict[str, Any]:

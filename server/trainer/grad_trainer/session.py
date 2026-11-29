@@ -40,7 +40,11 @@ def decode(t: dict[str, Any]) -> np.ndarray:
     dtype = _DTYPES.get(str(t.get("dtype")))
     if dtype is None:
         raise RecipeDataError(f"Unknown tensor dtype {t.get('dtype')!r}.")
-    return np.frombuffer(base64.b64decode(str(t.get("b64", ""))), dtype=dtype)
+    try:
+        raw = base64.b64decode(str(t.get("b64", "")), validate=True)
+        return np.frombuffer(raw, dtype=dtype).copy()
+    except ValueError as exc:
+        raise RecipeDataError(f"Invalid base64 tensor payload: {exc}") from exc
 
 
 def encode(values: Any, dtype: str) -> dict[str, str]:
@@ -56,10 +60,17 @@ class Outcome:
     tokens: int
 
 
-def _generation_key(request: dict[str, Any]) -> str:
-    """What one ``generate`` call shares: everything but the prompts (and the seed: a seeded
-    op runs alone)."""
-    return json.dumps({k: v for k, v in request.items() if k not in ("prompts", "seed", "request_key", "deadline_s")}, sort_keys=True)
+def _generation_key(request: dict[str, Any]) -> tuple[Any, ...]:
+    """What one ``generate`` call shares: normalized sampling parameters (defaults canonicalized
+    so omitted and explicit defaults match)."""
+    stop = request.get("stop")
+    return (
+        int(request.get("num_samples", 1)),
+        int(request["max_tokens"]),
+        float(request.get("temperature", 1.0)),
+        float(request.get("top_p", 1.0)),
+        None if stop is None else tuple(stop),
+    )
 
 
 def failed_op(op_type: str, exc: Exception, device: Any) -> dict[str, Any]:
@@ -138,9 +149,7 @@ class TokenizerRenderer:
             raise RecipeConfigError(f"Model '{model_id}' is a {resolved.family} model; a trainer needs a causal LM.")
         tokenizer = tc.load_tokenizer(resolved)
         config = AutoConfig.from_pretrained(str(resolved.path), trust_remote_code=False)
-        text_cfg = getattr(config, "text_config", config)
-        limit = int(getattr(text_cfg, "max_position_embeddings", 8192) or 8192)
-        max_len = min(max_seq_len or min(limit, 8192), limit)
+        max_len = tc.text_max_len(config, max_seq_len)
         return cls(tokenizer, template_revision or resolved.template_revision, max_len)
 
     def render(
@@ -276,6 +285,36 @@ class Session:
         )
         return Outcome({"results": [r for r, _ in results]}, sum(t for _, t in results))
 
+    def validate_sample_prompts(
+        self, request: dict[str, Any], prompts: list[tuple[list[int], bool]]
+    ) -> None:
+        """Validate one sample request's rendered prompts and generation parameters before batching,
+        so a single bad prompt/op never poisons healthy sibling ops in a sample batch."""
+        import math
+
+        e = self.engine
+        wire = request["prompts"]
+        if len(prompts) != len(wire):
+            raise RecipeDataError(f"Expected {len(wire)} rendered prompts, got {len(prompts)}.")
+        n = int(request.get("num_samples", 1))
+        asked = int(request["max_tokens"])
+        temperature = float(request.get("temperature", 1.0))
+        top_p = float(request.get("top_p", 1.0))
+        if not (math.isfinite(temperature) and 0.0 <= temperature <= 2.0):
+            raise RecipeDataError(f"temperature must be in [0, 2], not {temperature}.")
+        if not (math.isfinite(top_p) and 0.0 < top_p <= 1.0):
+            raise RecipeDataError(f"top_p must be in (0, 1], not {top_p}.")
+        if n < 1:
+            raise RecipeDataError(f"num_samples must be >= 1, not {n}.")
+        if asked < 0:
+            raise RecipeDataError(f"max_tokens must be >= 0, not {asked}.")
+        e.check_tokens([tokens for tokens, _ in prompts], "prompts", check_max_len=False)
+        for i, (p, (tokens, _)) in enumerate(zip(wire, prompts)):
+            if "continue" not in p and len(tokens) + asked > e.max_len:
+                raise RecipeDataError(
+                    f"prompts[{i}] has {len(tokens)} tokens; with max_tokens {asked} that is over this trainer's {e.max_len}."
+                )
+
     def _sample(
         self,
         request: dict[str, Any],
@@ -290,17 +329,19 @@ class Session:
         e = self.engine
         wire = request["prompts"]
         prompts = [self.prompt(p) for p in wire] if pre_prompts is None else pre_prompts
+        self.validate_sample_prompts(request, prompts)
         n = int(request.get("num_samples", 1))
         asked = int(request["max_tokens"])
         budgets = [min(asked, e.max_len - len(tokens)) if "continue" in p else asked for p, (tokens, _) in zip(wire, prompts)]
         groups: list[list[dict[str, Any]]] = [[] for _ in prompts]
-        for budget in sorted(set(budgets)):
+        for g_idx, budget in enumerate(sorted(set(budgets))):
             index = [i for i, b in enumerate(budgets) if b == budget]
             if budget <= 0:
                 empty = {"tokens": [], "logprobs": [], "text": "", "finish_reason": "context_full"}
                 for i in index:
                     groups[i] = [dict(empty) for _ in range(n)]
                 continue
+            group_seed = None if seed is None else (int(seed) + g_idx) % (2**31)
             out = e.sample(
                 [prompts[i][0] for i in index],
                 num_samples=n,
@@ -308,7 +349,7 @@ class Session:
                 temperature=float(request.get("temperature", 1.0)),
                 top_p=float(request.get("top_p", 1.0)),
                 stop=request.get("stop"),
-                seed=seed,
+                seed=group_seed,
                 abort=abort,
                 weights=weights,
             )
@@ -359,6 +400,8 @@ class Session:
         key = _generation_key(first)
         if any(_generation_key(r) != key for r in requests[1:]):
             raise RecipeDataError("A sample batch mixes generation configs.")
+        if len(requests) > 1 and any(r.get("seed") is not None for r in requests):
+            raise RecipeDataError("A seeded sample op must run alone, not in a multi-op batch.")
         seed = first["seed"] if len(requests) == 1 and first.get("seed") is not None else secrets.randbelow(2**31)
         merged = {**first, "prompts": [p for r in requests for p in r["prompts"]]}
         results = self._sample(merged, abort=abort, weights=f"snapshot:{int(snapshot_seq)}", seed=seed, pre_prompts=pre_prompts)

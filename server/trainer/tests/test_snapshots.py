@@ -135,3 +135,157 @@ class SampleBatchTests(TorchCase):
         out = session.run("snapshot", {}, seq=12)
         self.assertEqual(out.result, {"snapshot": {"seq": 12, "step": 1}})
         self.assertIn(12, eng.snapshots)
+
+    def test_drop_snapshots_releases_all_tensor_references_and_save_state_clears_stale_snapshots(self) -> None:
+        import gc
+        import weakref
+
+        eng = engine()
+        eng.take_snapshot(1)
+        eng.take_snapshot(2)
+        refs = [weakref.ref(t) for t in eng.snapshots[1].values()]
+        directory = self.tmpdir() / "reused-state"
+        eng.save_state(directory, last_applied_seq=2)
+        eng.drop_snapshots([2])
+        gc.collect()
+        self.assertTrue(all(r() is None for r in refs), "dropped snapshot tensors must have zero lingering references")
+
+        # Re-saving into the same directory must not leave dropped snapshot 1 on disk.
+        eng.save_state(directory, last_applied_seq=3)
+        resumed = engine(adapter_dir=directory)
+        resumed.load_state(directory)
+        self.assertEqual(list(resumed.snapshots), [2])
+
+    def test_weights_swap_restores_live_weights_even_if_copy_fails_mid_swap(self) -> None:
+        import torch
+
+        eng = engine()
+        train(eng, 1)
+        eng.take_snapshot(5)
+        train(eng, 1)
+        before = live(eng)
+
+        # Corrupt the second parameter in snapshot 5 with a non-broadcastable shape so .copy_() fails halfway through.
+        names = list(eng.params)
+        eng.snapshots[5][names[1]] = torch.zeros((2, 3, 5), dtype=eng.params[names[1]].dtype)
+        with self.assertRaises(RuntimeError):
+            with eng._weights("snapshot:5"):
+                pass
+        for n, p in eng.params.items():
+            self.assertTrue(torch.equal(p, before[n]), f"parameter {n} was corrupted by mid-swap failure")
+
+    def test_sample_batch_normalizes_defaults_rejects_multi_seeded_and_varies_clamped_budget_seeds(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.session import Session, decode, encode
+
+        eng = engine(max_seq_len=64)
+        session = Session(eng)
+        eng.take_snapshot(1)
+        # Omitted defaults vs explicit defaults (and int 1 vs float 1.0) must batch cleanly.
+        req_a = {"max_tokens": 4, "prompts": [{"tokens": encode([5, 6, 7], "int32")}]}
+        req_b = {
+            "max_tokens": 4,
+            "num_samples": 1,
+            "temperature": 1,
+            "top_p": 1,
+            "stop": None,
+            "prompts": [{"tokens": encode([8, 9, 10, 11, 12], "int32")}],
+        }
+        outcomes = session.sample_batch(1, [req_a, req_b])
+        self.assertEqual(len(outcomes), 2)
+
+        # Multiple ops with any seed must be refused instead of silently dropping the seed.
+        with self.assertRaisesRegex(RecipeDataError, "seed"):
+            session.sample_batch(1, [{**req_a, "seed": 7}, req_b])
+
+        # Two continue prompts with different clamped budgets must not share the exact same RNG seed.
+        im_end = eng.tokenizer.convert_tokens_to_ids("<|im_end|>")
+        user = [{"role": "user", "content": "Hi."}]
+        base_prompt = eng.prompt_tokens(user)
+        fill = eng.tokenizer("x", add_special_tokens=False)["input_ids"]
+        seen_seeds: list[int | None] = []
+        orig_sample = eng.sample
+
+        def spy_sample(*args, **kwargs):
+            seen_seeds.append(kwargs.get("seed"))
+            return orig_sample(*args, **kwargs)
+
+        eng.sample = spy_sample  # type: ignore[method-assign]
+        p1 = base_prompt + fill * 20 + [im_end]
+        p2 = base_prompt + fill * 22 + [im_end]
+        m1 = [*user, {"role": "assistant", "content": "x" * 20}, {"role": "user", "content": "a"}]
+        m2 = [*user, {"role": "assistant", "content": "x" * 22}, {"role": "user", "content": "a"}]
+        session.sample_batch(
+            1,
+            [
+                {"max_tokens": 40, "stop": [], "prompts": [{"continue": {"tokens": encode(p1, "int32"), "messages": m1}}]},
+                {"max_tokens": 40, "stop": [], "prompts": [{"continue": {"tokens": encode(p2, "int32"), "messages": m2}}]},
+            ],
+        )
+        self.assertEqual(len(seen_seeds), 2)
+        self.assertNotEqual(seen_seeds[0], seen_seeds[1])
+
+    def test_heterogeneous_prompt_batching_matches_unbatched_and_forward_across_architectures(self) -> None:
+        import numpy as np
+        import torch
+
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.losses import Datum
+        from grad_trainer.session import TokenizerRenderer
+        from test_architectures import ARCHS, build
+        from test_engine import ADAPTER, QWEN_ID
+
+        short_p = [5, 17, 23, 9]
+        long_p = [5, 17, 23, 9, 31, 42, 55, 61, 72, 83, 94, 105, 116, 127, 138, 149, 15, 25, 35, 45]
+        for name, model_id, rev in (
+            ("qwen3", QWEN_ID, "qwen3@3"),
+            ("qwen3_5", ARCHS["qwen3_5"][0], ARCHS["qwen3_5"][1]),
+            ("gemma4", ARCHS["gemma4"][0], ARCHS["gemma4"][1]),
+        ):
+            with self.subTest(arch=name):
+                if name != "qwen3":
+                    build(name)
+                eng = LoraEngine.load(model_id, ADAPTER, device=torch.device("cpu"), seed=0, template_revision=rev)
+                renderer = TokenizerRenderer.for_model(model_id, template_revision=rev)
+                # Multimodal models must agree on text_config.max_position_embeddings
+                self.assertEqual(eng.max_len, renderer.max_len)
+
+                u_short = eng.sample([short_p], num_samples=1, max_tokens=6, temperature=0.0, top_p=1.0, stop=[])[0][0]
+                u_long = eng.sample([long_p], num_samples=1, max_tokens=6, temperature=0.0, top_p=1.0, stop=[])[0][0]
+                batched = eng.sample([short_p, long_p], num_samples=1, max_tokens=6, temperature=0.0, top_p=1.0, stop=[])
+                self.assertEqual(batched[0][0]["tokens"], u_short["tokens"])
+                self.assertEqual(batched[1][0]["tokens"], u_long["tokens"])
+                np.testing.assert_allclose(batched[0][0]["logprobs"], u_short["logprobs"], atol=1e-4)
+                np.testing.assert_allclose(batched[1][0]["logprobs"], u_long["logprobs"], atol=1e-4)
+
+                stoch = eng.sample([short_p, long_p], num_samples=2, max_tokens=6, temperature=0.7, top_p=1.0, seed=5, stop=[])
+                for p, samples in zip((short_p, long_p), stoch):
+                    for s in samples:
+                        f = eng.forward([Datum(tokens=np.array(p + s["tokens"]))], temperature=0.7)[0][0][len(p) :]
+                        np.testing.assert_allclose(f, s["logprobs"], atol=1e-4)
+
+    def test_sample_validation_stop_string_prompt_boundary_and_decode_errors(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.session import decode
+
+        eng = engine()
+        prompt_ids = eng.tokenizer("Hello\n\n", add_special_tokens=False)["input_ids"]
+        baseline = eng.sample([prompt_ids], num_samples=1, max_tokens=4, temperature=0.0, top_p=1.0, stop=[])[0][0]
+        first_piece = eng.tokenizer.decode(baseline["tokens"][:1], skip_special_tokens=False)
+        # Stop string straddling prompt end + first generated token must NOT prematurely stop generation.
+        straddle = eng.sample([prompt_ids], num_samples=1, max_tokens=4, temperature=0.0, top_p=1.0, stop=["\n\n" + first_piece])[0][0]
+        self.assertEqual(straddle["tokens"], baseline["tokens"])
+        self.assertEqual(straddle["finish_reason"], "length")
+
+        # Invalid sampling parameters raise RecipeDataError.
+        for kw in ({"temperature": -0.1}, {"temperature": 2.5}, {"top_p": 0.0}, {"top_p": 1.5}, {"num_samples": 0}, {"max_tokens": -1}):
+            args = {"num_samples": 1, "max_tokens": 2, "temperature": 1.0, "top_p": 1.0, **kw}
+            with self.assertRaises(RecipeDataError, msg=str(kw)):
+                eng.sample([[5, 6]], **args)
+
+        # decode() returns writable numpy array and turns malformed base64/length into RecipeDataError.
+        arr = decode({"dtype": "float32", "b64": "AACAPw=="})
+        self.assertTrue(arr.flags.writeable)
+        for bad in ({"dtype": "float32", "b64": "!!!not-b64!!!"}, {"dtype": "int32", "b64": "AAA="}):
+            with self.assertRaises(RecipeDataError):
+                decode(bad)

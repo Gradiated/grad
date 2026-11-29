@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
@@ -172,8 +174,7 @@ class LoraEngine:
         tokenizer = tc.load_tokenizer(resolved)
         with setup_step("model_load"):
             base = tc.load_causal_lm(resolved, device, packed=True)
-        limit = int(getattr(base.config, "max_position_embeddings", 8192) or 8192)
-        max_len = min(max_seq_len or min(limit, 8192), limit)
+        max_len = tc.text_max_len(base.config, max_seq_len)
         checkpointing = device.type == "cuda" if gradient_checkpointing is None else gradient_checkpointing
         torch.manual_seed(seed)
         with setup_step("adapter"):
@@ -236,7 +237,9 @@ class LoraEngine:
         )
         return tokenize_rendered(rendered, self.tokenizer).input_ids.tolist()
 
-    def check_tokens(self, sequences: Sequence[Sequence[int] | np.ndarray], what: str = "data") -> None:
+    def check_tokens(
+        self, sequences: Sequence[Sequence[int] | np.ndarray], what: str = "data", *, check_max_len: bool = True
+    ) -> None:
         """Every sequence fits the trainer and names only vocabulary ids, before any compute: a
         bad id would be an IndexError on the CPU and a device-side assert (a dead CUDA
         context) on a GPU."""
@@ -245,7 +248,7 @@ class LoraEngine:
             n = len(ids)
             if n < 1:
                 raise RecipeDataError(f"{what}[{i}] has no tokens.")
-            if n > self.max_len:
+            if check_max_len and n > self.max_len:
                 raise RecipeDataError(f"{what}[{i}] has {n} tokens; this trainer takes 1 to {self.max_len}.")
             if int(np.min(ids)) < 0 or int(np.max(ids)) >= vocab:
                 raise RecipeDataError(f"{what}[{i}] has a token id outside the vocabulary (0..{vocab - 1}).")
@@ -371,14 +374,16 @@ class LoraEngine:
             return
         with torch.no_grad():
             saved = {n: p.detach().clone() for n, p in self.params.items()}
-            for n, p in self.params.items():
-                p.copy_(source[n].to(p.device, p.dtype))
         try:
+            with torch.no_grad():
+                for n, p in self.params.items():
+                    p.copy_(source[n].to(p.device, p.dtype))
             yield
         finally:
             with torch.no_grad():
                 for n, p in self.params.items():
                     p.copy_(saved[n])
+            del saved
 
     def forward(
         self, datums: Sequence[Datum], *, weights: str = "current", abort: Abort = None, temperature: float = 1.0
@@ -479,6 +484,14 @@ class LoraEngine:
         from transformers import GenerationConfig, LogitsProcessorList, StoppingCriteria, StoppingCriteriaList
         from transformers.generation.stopping_criteria import StopStringCriteria
 
+        if not (math.isfinite(temperature) and 0.0 <= temperature <= 2.0):
+            raise RecipeDataError(f"temperature must be in [0, 2], not {temperature}.")
+        if not (math.isfinite(top_p) and 0.0 < top_p <= 1.0):
+            raise RecipeDataError(f"top_p must be in (0, 1], not {top_p}.")
+        if num_samples < 1:
+            raise RecipeDataError(f"num_samples must be >= 1, not {num_samples}.")
+        if max_tokens < 0:
+            raise RecipeDataError(f"max_tokens must be >= 0, not {max_tokens}.")
         for i, p in enumerate(prompts):
             if len(p) + max_tokens > self.max_len:
                 raise RecipeDataError(
@@ -487,7 +500,7 @@ class LoraEngine:
         self.check_tokens(prompts, "prompts")
         ids = self.stop_ids() if stop is None else sorted({s for s in stop if isinstance(s, int)})
         stop_ids = torch.tensor(ids, dtype=torch.long, device=self.device)
-        strings = [s for s in stop or [] if isinstance(s, str)]
+        strings = [s for s in stop or [] if isinstance(s, str) and s]
         stop_strings = StopStringCriteria(self.tokenizer, strings) if strings else None
 
         class _Stops(StoppingCriteria):
@@ -503,7 +516,7 @@ class LoraEngine:
                     raise OpAborted()
                 done = torch.isin(input_ids[:, -1], stop_ids)
                 if stop_strings is not None:
-                    done = done | stop_strings(input_ids, scores).to(done.device)
+                    done = done | stop_strings(input_ids[:, self.width :], scores).to(done.device)
                 for r in done.nonzero().flatten().tolist():
                     self.ends.setdefault(r, input_ids.shape[1] - self.width)
                 return done
@@ -584,8 +597,10 @@ class LoraEngine:
         state = directory / STATE_DIR
         grads = {n: p.grad for n, p in self.params.items() if p.grad is not None}  # torch.save copies off the GPU
         tc.save_state_dict(self.optimizer.state_dict(), tc.rng_state(), state, extra={"grads": grads})
+        shutil.rmtree(state / "initial", ignore_errors=True)
         if self.initial is not None:
             tc.save_named(self.initial, state / "initial")
+        shutil.rmtree(state / "snapshots", ignore_errors=True)
         for seq, weights in self.snapshots.items():
             tc.save_named(weights, state / "snapshots" / str(seq))
         meta = {
