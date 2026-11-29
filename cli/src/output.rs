@@ -13,6 +13,9 @@ pub const EXIT_NOT_FOUND: i32 = 4;
 pub const EXIT_CONFLICT: i32 = 5;
 pub const EXIT_UNAVAILABLE: i32 = 6;
 pub const EXIT_RUN_FAILED: i32 = 7;
+pub const EXIT_REGRESSION: i32 = 8;
+#[allow(dead_code)] // returned by the Python env-eval runner (grad eval --env)
+pub const EXIT_ERROR_RATE: i32 = 9;
 pub const EXIT_INTERRUPTED: i32 = 130;
 
 /// A CLI failure with its exit code and JSON error shape.

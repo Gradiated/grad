@@ -13,6 +13,8 @@ Exit codes:
   5    conflict or validation error (409/422)
   6    capability unavailable on this server (inference_unavailable, secrets_unavailable)
   7    run, eval or import finished unsuccessfully (failed, cancelled; runs also stopped_budget, stopped_balance)
+  8    eval gate: a model regressed against the baseline (--max-drop)
+  9    agent eval: more rollouts failed than --max-error-rate (an environment or endpoint fault, not a regression)
   130  interrupted (Ctrl-C); a started run keeps going on the server";
 
 const MAIN_AFTER: &str = "\
@@ -162,7 +164,7 @@ Examples:
 
 -f takes the flat YAML written by `grad runs inspect RUN --yaml`; flags override it.
 --wait streams live metrics and prints the eval report and the download command.")]
-    Train(TrainArgs),
+    Train(Box<TrainArgs>),
 
     /// Inspect and control training runs
     Runs {
@@ -203,7 +205,7 @@ Examples:
 --rubric takes a YAML/JSON list of rubric items (regex, validator, judge).
 Code scorers run in your process: use the Python SDK for those."
     )]
-    Eval(EvalTop),
+    Eval(Box<EvalTop>),
 
     /// List, inspect, download, upload, import and delete immutable artifacts
     Artifacts {
@@ -904,8 +906,8 @@ pub struct EvalRunArgs {
     /// Models to compare, comma-separated (catalog ids or NAME@VERSION artifacts)
     #[arg(long, value_delimiter = ',', required = true)]
     pub models: Vec<String>,
-    /// Dataset of held-out tasks
-    #[arg(long, required = true)]
+    /// Dataset of held-out tasks (optional with --env when the environment carries tasks)
+    #[arg(long, required_unless_present = "env")]
     pub dataset: Option<String>,
     /// Pin a dataset version
     #[arg(long)]
@@ -940,15 +942,67 @@ pub struct EvalRunArgs {
     /// Give up waiting after this many seconds
     #[arg(long, value_name = "SECS", default_value_t = 86_400)]
     pub timeout: u64,
-    /// Idempotency-Key: rerunning with the same key returns the eval it created
+    /// Idempotency-Key: rerunning with the same key returns the eval it created (an agent eval
+    /// resumes it; default in GitHub Actions: $GITHUB_RUN_ID)
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,
+    /// Gate: exit 8 when a model drops more than this against --baseline or --baseline-eval
+    #[arg(long, value_name = "DROP")]
+    pub max_drop: Option<f64>,
+    /// Gate rule: significant (the paired 95% CI's upper bound is below -max-drop) or delta (the point estimate is)
+    #[arg(long, value_parser = ["significant", "delta"], requires = "max_drop")]
+    pub gate_rule: Option<String>,
+    /// Compare against a completed eval: ID[@MODEL] or name:NAME[@MODEL] (the newest completed eval with that name)
+    #[arg(long, value_name = "EVAL", conflicts_with = "baseline")]
+    pub baseline_eval: Option<String>,
+    /// Agent eval: your environment, module:attr or path/to/env.py:attr (runs here, in ${GRAD_PYTHON:-python3})
+    #[arg(long, value_name = "MODULE:ATTR", help_heading = "Agent evals (--env)")]
+    pub env: Option<String>,
+    /// OpenAI-compatible endpoint serving --models (ends in /v1)
+    #[arg(
+        long,
+        value_name = "URL",
+        requires = "env",
+        help_heading = "Agent evals (--env)"
+    )]
+    pub inference_url: Option<String>,
+    /// Environment variable holding the endpoint's API key
+    #[arg(
+        long,
+        value_name = "VAR",
+        requires = "env",
+        help_heading = "Agent evals (--env)"
+    )]
+    pub inference_key_env: Option<String>,
+    /// Turns per rollout at most (default: the environment's max_turns)
+    #[arg(long, requires = "env", help_heading = "Agent evals (--env)")]
+    pub max_turns: Option<i64>,
+    /// Rollouts at once, across all models
+    #[arg(long, requires = "env", help_heading = "Agent evals (--env)")]
+    pub max_concurrency: Option<i64>,
+    /// Environment time per rollout in seconds (waiting for the model does not count)
+    #[arg(long, requires = "env", help_heading = "Agent evals (--env)")]
+    pub timeout_s: Option<f64>,
+    /// Exit 9 when more rollouts than this share fail (default 0.05)
+    #[arg(long, requires = "env", help_heading = "Agent evals (--env)")]
+    pub max_error_rate: Option<f64>,
+    /// Sampling seed for reproducible rollouts
+    #[arg(long, requires = "env", help_heading = "Agent evals (--env)")]
+    pub seed: Option<i64>,
+    /// Resume an existing agent eval by id (runs only missing cells)
+    #[arg(
+        long,
+        value_name = "EVAL_ID",
+        requires = "env",
+        help_heading = "Agent evals (--env)"
+    )]
+    pub resume: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum EvalCmd {
     /// Estimate tasks, model/judge calls and cost
-    Plan(EvalRunArgs),
+    Plan(Box<EvalRunArgs>),
     /// Show an eval and its summary
     #[command(visible_alias = "get")]
     Status {
@@ -957,7 +1011,7 @@ pub enum EvalCmd {
     },
     /// List evals (newest first)
     List {
-        /// Only these statuses, comma-separated: queued, running, awaiting_scores, completed, failed, cancelled
+        /// Only these statuses, comma-separated: queued, running, awaiting_outputs, awaiting_scores, completed, failed, cancelled
         #[arg(long, value_name = "STATUS", value_delimiter = ',')]
         status: Vec<String>,
         /// Only names containing this text (any case), or this exact id

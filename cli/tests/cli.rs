@@ -4322,3 +4322,273 @@ fn trainers_list_show_and_close() {
         r.stdout
     );
 }
+
+#[test]
+fn eval_env_execs_the_python_runner_with_the_flags_and_its_exit_code() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("evalenv");
+    // A stand-in Python: `-c import grad.cli` succeeds; the runner call records its argv and
+    // environment, then exits 8 (a regression) as the real runner would.
+    let fake = sb.path("fake-python");
+    let log = sb.path("argv.txt");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > {log}\necho \"url=$GRADIATED_BASE_URL key=$GRADIATED_API_KEY\" >> {log}\nexit 8\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut c = sb.grad(Some("http://grad.test"));
+    c.env("GRAD_PYTHON", &fake);
+    let ran = run(
+        c,
+        &[
+            "eval",
+            "--env",
+            "agent/env.py:env",
+            "--models",
+            "base,tuned",
+            "--dataset",
+            "tasks",
+            "--inference-url",
+            "http://inference.test/v1",
+            "--inference-key-env",
+            "INFERENCE_KEY",
+            "--baseline",
+            "base",
+            "--max-drop",
+            "0.02",
+            "--gate-rule",
+            "delta",
+            "--samples",
+            "3",
+            "--max-turns",
+            "4",
+            "--timeout-s",
+            "60",
+            "--max-error-rate",
+            "0.1",
+            "--idempotency-key",
+            "run-7",
+            "--wait",
+            "--json",
+        ],
+    );
+    assert_eq!(ran.code, 8, "{}", ran.stderr);
+    let argv = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = argv.lines().collect();
+    assert_eq!(&lines[..3], &["-m", "grad.cli", "env-eval"]);
+    let pairs: Vec<(&str, &str)> = lines[3..lines.len() - 2]
+        .chunks(2)
+        .map(|p| (p[0], p[1]))
+        .collect();
+    for want in [
+        ("--env", "agent/env.py:env"),
+        ("--models", "base,tuned"),
+        ("--dataset", "tasks"),
+        ("--inference-url", "http://inference.test/v1"),
+        ("--inference-key-env", "INFERENCE_KEY"),
+        ("--baseline", "base"),
+        ("--max-drop", "0.02"),
+        ("--gate-rule", "delta"),
+        ("--max-error-rate", "0.1"),
+        ("--samples", "3"),
+        ("--max-turns", "4"),
+        ("--timeout-s", "60"),
+        ("--idempotency-key", "run-7"),
+    ] {
+        assert!(pairs.contains(&want), "{want:?} not forwarded: {argv}");
+    }
+    assert_eq!(lines[lines.len() - 2], "--json");
+    assert_eq!(
+        lines[lines.len() - 1],
+        "url=http://grad.test key=grad_cli_test"
+    );
+
+    // No Python SDK: a usage error that says how to install it.
+    let mut c = sb.grad(Some("http://grad.test"));
+    c.env("GRAD_PYTHON", sb.path("no-such-python"));
+    let ran = run(
+        c,
+        &[
+            "eval",
+            "--env",
+            "env.py:env",
+            "--models",
+            "m",
+            "--dataset",
+            "d",
+        ],
+    );
+    assert_eq!(ran.code, 2);
+    assert!(
+        ran.stderr.contains("pip install grad-sdk"),
+        "{}",
+        ran.stderr
+    );
+
+    // Agent-eval flags without --env, and --rubric with it, are usage errors.
+    let ran = run(
+        sb.grad(Some("http://grad.test")),
+        &[
+            "eval",
+            "--models",
+            "m",
+            "--dataset",
+            "d",
+            "--inference-url",
+            "http://x/v1",
+        ],
+    );
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    let mut c = sb.grad(Some("http://grad.test"));
+    c.env("GRAD_PYTHON", &fake);
+    let ran = run(
+        c,
+        &[
+            "eval",
+            "--env",
+            "env.py:env",
+            "--models",
+            "m",
+            "--dataset",
+            "d",
+            "--rubric",
+            "r.yaml",
+        ],
+    );
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+
+    // --dataset is optional with --env (env can supply tasks) and --resume is forwarded.
+    let fake9 = sb.path("fake-python-9");
+    let log9 = sb.path("argv9.txt");
+    std::fs::write(
+        &fake9,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > {log}\nexit 9\n",
+            log = log9.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake9, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut c = sb.grad(Some("http://grad.test"));
+    c.env("GRAD_PYTHON", &fake9);
+    let ran = run(
+        c,
+        &[
+            "eval",
+            "--env",
+            "agent/env.py:env",
+            "--models",
+            "base",
+            "--inference-url",
+            "http://inference.test/v1",
+            "--resume",
+            "ev_123",
+        ],
+    );
+    assert_eq!(ran.code, 9, "{}", ran.stderr);
+    let argv9 = std::fs::read_to_string(&log9).unwrap();
+    assert!(argv9.contains("--resume\nev_123"), "{argv9}");
+    assert!(!argv9.contains("--dataset"), "{argv9}");
+}
+
+#[test]
+fn eval_single_turn_gate_exits_8_on_regression_and_writes_step_summary() {
+    let sb = Sandbox::new("evalgate");
+    let completed = json!({
+        "id": "ev_gated_1",
+        "name": "sql-gate",
+        "mode": "eval",
+        "status": "completed",
+        "models": ["sql-helper@2026-11-26-1"],
+        "samples": 1,
+        "pass_threshold": 0.5,
+        "total_cost_usd": 0.01,
+        "summary": [{
+            "model": "sql-helper@2026-11-26-1",
+            "overall": 0.70,
+            "ci_low": 0.65,
+            "ci_high": 0.75,
+            "pass_at_k": {"pass@1": 0.70},
+            "vs_baseline": {"delta": -0.15, "ci_low": -0.20, "ci_high": -0.10},
+            "tasks": 50,
+            "errors": 0,
+            "tokens_per_task": 100,
+            "cost_per_1k_tasks_usd": 0.20
+        }],
+        "progress": {"generated": 50, "total_outputs": 50, "pending_local_scores": 0},
+        "gate": {
+            "max_drop": 0.02,
+            "rule": "significant",
+            "passed": false,
+            "regressed": ["sql-helper@2026-11-26-1"],
+            "paired_tasks": 50,
+            "min_detectable_drop": 0.015
+        },
+        "created_at": "2026-11-29T00:00:00Z"
+    });
+    let base_eval = json!({
+        "id": "ev_base_main",
+        "name": "nightly",
+        "mode": "eval",
+        "status": "completed",
+        "models": ["qwen/qwen3-8b"],
+        "samples": 1,
+        "pass_threshold": 0.5,
+        "total_cost_usd": 0.0,
+        "summary": [],
+        "progress": {"generated": 50, "total_outputs": 50, "pending_local_scores": 0},
+        "created_at": "2026-11-29T00:00:00Z"
+    });
+    let completed_c = completed.clone();
+    let base_c = base_eval.clone();
+    let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/evals") => Reply::json(200, json!({"data": [base_c], "next_cursor": null})),
+        ("GET", "/v1/evals/ev_base_main") => Reply::json(200, base_c.clone()),
+        ("POST", "/v1/evals") => Reply::json(202, completed_c.clone()),
+        ("GET", "/v1/evals/ev_gated_1") => Reply::json(200, completed_c.clone()),
+        _ => Reply::problem(404, "not_found", r.path()),
+    });
+    let summary_path = sb.path("step_summary.md");
+    let mut c = sb.grad(Some(&srv.url));
+    c.env("GITHUB_STEP_SUMMARY", &summary_path);
+    let ran = run(
+        c,
+        &[
+            "eval",
+            "--models",
+            "sql-helper@2026-11-26-1",
+            "--dataset",
+            "sql-holdout",
+            "--baseline-eval",
+            "name:nightly",
+            "--max-drop",
+            "0.02",
+            "--wait",
+            "--json",
+        ],
+    );
+    assert_eq!(ran.code, 8, "stdout={} stderr={}", ran.stdout, ran.stderr);
+    let err: Value = serde_json::from_str(&ran.stderr).expect("json error envelope");
+    assert_eq!(err["error"]["code"], "eval_regressed");
+    assert_eq!(err["error"]["exit_code"], 8);
+    assert_eq!(
+        err["error"]["details"]["regressed"],
+        json!(["sql-helper@2026-11-26-1"])
+    );
+    let md = std::fs::read_to_string(&summary_path).unwrap();
+    assert!(md.contains("**regressed**"), "{md}");
+    assert!(md.contains("paired tasks 50"), "{md}");
+    let create_body = srv.last("POST", "/v1/evals").unwrap().json();
+    assert_eq!(
+        create_body["baseline_eval"],
+        json!({"id": "ev_base_main", "model": "qwen/qwen3-8b"})
+    );
+    assert_eq!(
+        create_body["gate"],
+        json!({"max_drop": 0.02, "rule": "significant"})
+    );
+}
