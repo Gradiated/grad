@@ -12,19 +12,28 @@ export type Tone = "green" | "red" | "amber" | "blue" | "accent" | "";
 
 const STATUS_TONE: Record<string, Tone> = {
   queued: "amber",
+  pending: "amber",
   stopped_balance: "amber",
   running: "blue",
   loading: "blue",
   ready: "blue",
+  live: "green",
   done: "green",
+  awaiting_outputs: "accent",
   awaiting_scores: "accent",
   completed: "green",
   failed: "red",
   cancelled: "",
+  released: "",
   stopped_budget: "amber",
 };
 
-const STATUS_LABEL: Record<string, string> = { stopped_budget: "stopped at cap", stopped_balance: "out of balance", awaiting_scores: "awaiting scores" };
+const STATUS_LABEL: Record<string, string> = {
+  stopped_budget: "stopped at cap",
+  stopped_balance: "out of balance",
+  awaiting_outputs: "awaiting outputs",
+  awaiting_scores: "awaiting scores",
+};
 
 export const Badge = ({ tone = "", live, status, children }: { tone?: Tone; live?: boolean; status?: string; children: ReactNode }) => (
   <span className={`badge${tone ? ` ${tone}` : ""}${live ? " live" : ""}`} data-status={status}>
@@ -83,9 +92,9 @@ export const Empty = ({ title, icon, children }: { title: ReactNode; icon?: Reac
   </div>
 );
 
-export const Banner = ({ tone = "error", action, children }: { tone?: "error" | "warn" | "info"; action?: ReactNode; children: ReactNode }) => (
+export const Banner = ({ tone = "error", action, children }: { tone?: "error" | "warn" | "info" | "success"; action?: ReactNode; children: ReactNode }) => (
   <div className={`banner ${tone}`} role={tone === "error" ? "alert" : "status"}>
-    {tone === "info" ? <IconInfo /> : <IconAlert />}
+    {tone === "info" ? <IconInfo /> : tone === "success" ? <IconCheck /> : <IconAlert />}
     <div className="body">{children}</div>
     {action}
   </div>

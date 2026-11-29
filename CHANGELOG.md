@@ -94,6 +94,14 @@ Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Mig
   tasks, reporting `paired_tasks` and `min_detectable_drop`) work for both single-turn and env evals. Shared golden
   reward fixture `tests/fixtures/wire/combine-scores.json` pins exact `toFixed(4)` half-up parity between TypeScript
   and Python.
+- **Web console for Trainer phase 2 and Agent Evals (`server/ui`):** Evals now show `awaiting_outputs` status,
+  environment metadata (`env.name`, `max_turns`, `fingerprint`), `baseline_eval` links and deltas, regression gate
+  banners (`passed`, `regressed`, `rule`, `max_drop`, `paired_tasks`, `min_detectable_drop`), and a paginated
+  Outputs panel with an expandable trajectory viewer (inline or lazily fetched from S3 `trajectory_url` with
+  formatted tool calls/responses, reasoning toggle, finish reason, and error banners). Trainers now show GPU
+  utilization (`(train_s + sample_s) / ready_s`), sample queue depth, `closing` state, a Snapshots panel with
+  confirmed release (`DELETE /v1/trainers/{id}/snapshots/{seq}`), and op lane / `snapshot_seq` / `compute_ms`
+  columns.
 - **One engine for recipes and trainers** (`grad_trainer/engine.py`): SFTRecipe's forward, backward and
   optimizer steps moved onto it, and a parity test checks a hand-written loop gives SFTRecipe's losses.
 - **Fixed: batched generation on CUDA attended padding.** A model loaded for packed (varlen) training generated

@@ -254,6 +254,9 @@ const EVAL: Wire = {
   mode: "eval",
   models: ["qwen/qwen3-8b", "support-sft@2026-11-27-1"],
   baseline: "qwen/qwen3-8b",
+  baseline_eval: null,
+  env: null,
+  gate: null,
   task_source: { kind: "dataset", dataset: "support-holdout", version: 2 },
   rubric: [],
   samples: 4,
@@ -281,6 +284,8 @@ const EVAL: Wire = {
   total_cost_usd: 0.83,
   scored_dataset_version: null,
   error: null,
+  waiting_reason: null,
+  last_output_at: null,
   created_at: iso(NOW - 50 * 60_000),
   updated_at: iso(NOW - 44 * 60_000),
   completed_at: iso(NOW - 44 * 60_000),
@@ -421,6 +426,11 @@ const trainer = (over: Wire): Wire => ({
   step: 0,
   next_seq: 1,
   pending_ops: 0,
+  closing: false,
+  max_snapshots: 4,
+  snapshot_ttl_s: 600,
+  sample_queue: { queued: 0, running: 0 },
+  utilization: { train_s: 0, sample_s: 0, ready_s: 0 },
   usage: { tokens: 0, cost_usd: 0 },
   max_cost_usd: 20,
   reserved_cost_usd: 0,
@@ -447,7 +457,7 @@ const loopOps = (trainerId: string, steps: number, start: number): Wire[] => {
   let t = start;
   const push = (type: string, result: Wire | null, tokens: number, ms: number) => {
     seq += 1;
-    ops.push({ id: `op_${trainerId.slice(4, 12)}${String(seq).padStart(16, "0")}`, trainer_id: trainerId, seq, type, status: "done", result, result_url: null, error: null, usage: { tokens, cost_usd: (tokens / 1e6) * 1.2 }, created_at: iso(t), started_at: iso(t + 40), finished_at: iso(t + ms) });
+    ops.push({ id: `op_${trainerId.slice(4, 12)}${String(seq).padStart(16, "0")}`, trainer_id: trainerId, seq, lane: "train", snapshot_seq: null, request_key: null, type, status: "done", result, result_url: null, error: null, usage: { tokens, cost_usd: (tokens / 1e6) * 1.2 }, compute_ms: Math.round(ms * 0.85), created_at: iso(t), started_at: iso(t + 40), finished_at: iso(t + ms) });
     t += ms + 60;
   };
   for (let step = 1; step <= steps; step++) {
@@ -475,6 +485,8 @@ export const TRAINERS = {
     step: 42,
     next_seq: Number(LIVE_OPS[0]?.seq) + 1,
     pending_ops: 2,
+    sample_queue: { queued: 8, running: 4 },
+    utilization: { train_s: 312.4, sample_s: 684.2, ready_s: 1200 },
     usage: { tokens: tokensOf(LIVE_OPS), cost_usd: (tokensOf(LIVE_OPS) / 1e6) * 1.2 },
     reserved_cost_usd: 0.08,
     last_checkpoint: "ckpt_7c2e4a910000000000000040",
@@ -520,6 +532,17 @@ export const workspace = (over: Routes = {}): Routes => {
       return json({ data: LIVE_OPS.slice(from, from + limit), next_cursor: from + limit < LIVE_OPS.length ? String(from + limit) : null });
     },
     "GET /v1/trainers/:id/ops": { data: [], next_cursor: null },
+    [`GET /v1/trainers/${LIVE_TRAINER_ID}/snapshots`]: {
+      data: [
+        { trainer_id: LIVE_TRAINER_ID, seq: 128, step: 42, status: "live", created_at: iso(NOW - 3 * 60_000), last_sample_at: iso(NOW - 15_000), released_at: null },
+      ],
+    },
+    "GET /v1/trainers/:id/snapshots": { data: [] },
+    "DELETE /v1/trainers/:id/snapshots/:seq": (url) => {
+      const parts = url.pathname.split("/");
+      const seq = Number(parts[parts.length - 1] ?? 1);
+      return json({ trainer_id: LIVE_TRAINER_ID, seq, step: 42, status: "released", created_at: iso(NOW - 3 * 60_000), last_sample_at: iso(NOW - 15_000), released_at: iso(Date.now()) });
+    },
     "POST /v1/trainers/:id/close": (url) => json({ ...(Object.values(TRAINERS).find((t) => url.pathname.includes(String(t.id))) ?? TRAINERS.ready), status: "closed", pending_ops: 0, closed_at: iso(Date.now()) }),
     "GET /v1/datasets": listed(DATASETS as Wire[]),
     "GET /v1/datasets/:name": (url) => json(DATASETS.find((d) => url.pathname.endsWith(`/${d.name}`)) ?? DATASETS[0]),
@@ -529,6 +552,7 @@ export const workspace = (over: Routes = {}): Routes => {
     "GET /v1/evals": listed([RUNNING_EVAL, EVAL] as Wire[]),
     [`GET /v1/evals/${EVAL.id}`]: EVAL,
     [`GET /v1/evals/${RUNNING_EVAL.id}`]: RUNNING_EVAL,
+    "GET /v1/evals/:id/outputs": { data: [], next_cursor: null },
     [`GET /v1/evals/${EVAL.id}/failures`]: {
       data: [
         {

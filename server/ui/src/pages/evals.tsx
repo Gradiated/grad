@@ -1,12 +1,15 @@
-import type { EvalModelSummary, EvalRun } from "@sdk/generated/models.js";
+import { useState } from "react";
+
+import type { EvalGateResult, EvalModelSummary, EvalOutput, EvalRun } from "@sdk/generated/models.js";
 
 import { IconChevron, IconEvals, IconSearch } from "../components/icons.js";
-import { Badge, Banner, Card, Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge } from "../components/ui.js";
+import { Message, Turns } from "../components/record.js";
+import { TrajectoryViewer } from "../components/trajectory.js";
+import { Badge, Banner, Card, CopyButton, Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge } from "../components/ui.js";
 import { useApi } from "../lib/api.js";
 import { ago, compact, dateTime, int, num, usd } from "../lib/format.js";
 import { useDebounced, useNow, usePagedList, useResource, useTitle } from "../lib/hooks.js";
 import { Link, setQuery, useLocation } from "../lib/router.js";
-import { Turns } from "../components/record.js";
 
 const TERMINAL_EVAL = new Set(["completed", "failed", "cancelled"]);
 
@@ -24,7 +27,7 @@ export const EvalsPage = () => {
       <div className="page-header">
         <div>
           <h1 className="page-title">Evals</h1>
-          <div className="page-sub">Model comparisons and dataset scoring jobs.</div>
+          <div className="page-sub">Model comparisons, agent environment runs and dataset scoring jobs.</div>
         </div>
       </div>
       <div className="toolbar">
@@ -50,6 +53,7 @@ export const EvalsPage = () => {
               {list.items.map((e) => {
                 const href = `/evals/${encodeURIComponent(e.id)}`;
                 const frac = e.progress.totalOutputs > 0 ? e.progress.generated / e.progress.totalOutputs : 0;
+                const modeLabel = e.mode === "score" ? "scoring" : e.mode === "env" ? (e.env ? `env · ${e.env.name}` : "env") : "eval";
                 return (
                   <tr key={e.id} {...rowLink(href)}>
                     <td>
@@ -58,8 +62,13 @@ export const EvalsPage = () => {
                         <span className="sub">{e.id}</span>
                       </div>
                     </td>
-                    <td>
-                      <StatusBadge status={e.status} />
+                    <td className="cell-status">
+                      <div className="cell-stack">
+                        <StatusBadge status={e.status} />
+                        {e.gate && e.gate.passed !== null && (
+                          <Badge tone={e.gate.passed ? "green" : "red"}>{e.gate.passed ? "gate pass" : "gate fail"}</Badge>
+                        )}
+                      </div>
                     </td>
                     <td className="clip" title={e.models.join(", ")}>
                       <div className="cell-main">
@@ -68,7 +77,7 @@ export const EvalsPage = () => {
                           {e.models.length > 1 && <span className="faint"> +{e.models.length - 1}</span>}
                         </span>
                         <span className="sub">
-                          {e.mode === "score" ? "scoring" : "eval"} · {e.taskSource.dataset} v{e.taskSource.version}
+                          {modeLabel} · {e.taskSource.dataset} v{e.taskSource.version}
                         </span>
                       </div>
                     </td>
@@ -136,13 +145,59 @@ export const EvalDetailPage = ({ id }: { id: string }) => {
                   {e.taskSource.dataset}
                 </Link>
                 <span className="faint">v{e.taskSource.version}</span>
+                {e.env && (
+                  <>
+                    <span className="sep" />
+                    <span className="group">
+                      <span className="chip mono">env</span>
+                      <span className="mono">{e.env.name}</span>
+                      <span className="faint">·</span>
+                      <span>
+                        max {int(e.env.maxTurns)} turn{e.env.maxTurns === 1 ? "" : "s"}
+                      </span>
+                    </span>
+                    {e.env.fingerprint && (
+                      <span className="group">
+                        <span className="chip mono fp-chip" title={`fingerprint: ${e.env.fingerprint}`}>
+                          {e.env.fingerprint}
+                        </span>
+                        <CopyButton text={e.env.fingerprint} label="Copy environment fingerprint" />
+                      </span>
+                    )}
+                  </>
+                )}
+                {e.baselineEval && (
+                  <>
+                    <span className="sep" />
+                    <span className="group">
+                      <span>baseline</span>
+                      <Link className="link mono" href={`/evals/${encodeURIComponent(e.baselineEval.id)}`}>
+                        {e.baselineEval.id}
+                      </Link>
+                      <span className="mono faint">({e.baselineEval.model})</span>
+                    </span>
+                  </>
+                )}
                 <span className="sep" />
                 <span title={dateTime(e.createdAt)}>created {ago(e.createdAt, now)}</span>
+                {e.lastOutputAt && (
+                  <>
+                    <span className="sep" />
+                    <span title={dateTime(e.lastOutputAt)}>last output {ago(e.lastOutputAt, now)}</span>
+                  </>
+                )}
               </div>
             </div>
           </div>
           {e.error && <Banner>{e.error}</Banner>}
+          {e.status === "awaiting_outputs" && (
+            <Banner tone="info">
+              Waiting for rollout outputs from the client ({int(e.progress.generated)} / {int(e.progress.totalOutputs)} received)
+              {e.lastOutputAt ? ` · last output ${ago(e.lastOutputAt, now)}` : ""}.
+            </Banner>
+          )}
           {e.status === "awaiting_scores" && <Banner tone="info">Waiting for {int(e.progress.pendingLocalScores)} local scores from the SDK ({e.localScorers.join(", ")}).</Banner>}
+          {e.gate && <GateBanner gate={e.gate} status={e.status} />}
           <div className="stats">
             <Stat label="Outputs" value={`${int(e.progress.generated)} / ${int(e.progress.totalOutputs)}`} hint={`${e.samples} sample${e.samples === 1 ? "" : "s"} per task`} />
             <Stat label="Cost" value={usd(e.totalCostUsd)} />
@@ -151,10 +206,58 @@ export const EvalDetailPage = ({ id }: { id: string }) => {
             {e.scoredDatasetVersion !== null && <Stat label="Scored version" value={`v${e.scoredDatasetVersion}`} />}
           </div>
           <Summary run={e} />
+          {(e.mode === "env" || e.progress.generated > 0) && <Outputs run={e} />}
           {e.status === "completed" && <Failures run={e} />}
         </>
       )}
     </div>
+  );
+};
+
+const GateBanner = ({ gate, status }: { gate: EvalGateResult; status: EvalRun["status"] }) => {
+  const terminal = TERMINAL_EVAL.has(status);
+  const tone = gate.passed === true ? "success" : gate.passed === false ? "error" : terminal ? "warn" : "info";
+  const headline =
+    gate.passed === true
+      ? "Regression gate passed"
+      : gate.passed === false
+        ? "Regression gate failed"
+        : terminal
+          ? "Regression gate inconclusive"
+          : "Regression gate pending";
+  return (
+    <Banner tone={tone}>
+      <div className="gate-banner">
+        <div className="gate-head">
+          <strong>{headline}</strong>
+          {gate.passed === false && gate.regressed.length > 0 && (
+            <span className="gate-regressed">
+              Regressed:{" "}
+              {gate.regressed.map((m) => (
+                <span key={m} className="chip mono">
+                  {m}
+                </span>
+              ))}
+            </span>
+          )}
+          {gate.passed === null && terminal && <span className="muted small">Requires at least 30 paired tasks to evaluate.</span>}
+        </div>
+        <div className="chips">
+          <span className="chip">
+            rule <b>{gate.rule}</b>
+          </span>
+          <span className="chip">
+            max drop <b>{num(gate.maxDrop, 4)}</b>
+          </span>
+          <span className="chip">
+            paired tasks <b>{gate.pairedTasks !== null ? int(gate.pairedTasks) : "—"}</b>
+          </span>
+          <span className="chip">
+            min detectable drop <b>{gate.minDetectableDrop !== null ? num(gate.minDetectableDrop, 4) : "—"}</b>
+          </span>
+        </div>
+      </div>
+    </Banner>
   );
 };
 
@@ -179,6 +282,8 @@ const Summary = ({ run }: { run: EvalRun }) => {
   const lo = Math.min(0, ...rows.map((r) => r.ciLow));
   const hi = Math.max(1, ...rows.map((r) => r.ciHigh));
   const ks = [...new Set(rows.flatMap((r) => Object.keys(r.passAtK)))].sort((a, b) => kOf(a) - kOf(b));
+  const baselineLabel = run.baseline ?? run.baselineEval?.model ?? null;
+  const regressed = new Set(run.gate?.regressed ?? []);
   return (
     <Card title="Summary" tight>
       <div className="table-wrap" tabIndex={0}>
@@ -193,7 +298,11 @@ const Summary = ({ run }: { run: EvalRun }) => {
                   {passLabel(k)}
                 </th>
               ))}
-              {run.baseline && <th className="right">vs {run.baseline}</th>}
+              {baselineLabel && (
+                <th className="right" title={run.baselineEval ? `${run.baselineEval.id} (${run.baselineEval.model})` : undefined}>
+                  vs {baselineLabel}
+                </th>
+              )}
               <th className="right">Tasks</th>
               <th className="right">Errors</th>
               <th className="right">Tokens/task</th>
@@ -202,7 +311,16 @@ const Summary = ({ run }: { run: EvalRun }) => {
           </thead>
           <tbody>
             {rows.map((r) => (
-              <SummaryRow key={r.model} row={r} ks={ks} lo={lo} hi={hi} baseline={run.baseline} />
+              <SummaryRow
+                key={r.model}
+                row={r}
+                ks={ks}
+                lo={lo}
+                hi={hi}
+                baseline={run.baseline}
+                showVsBaseline={baselineLabel !== null}
+                regressed={regressed.has(r.model)}
+              />
             ))}
           </tbody>
         </table>
@@ -212,7 +330,23 @@ const Summary = ({ run }: { run: EvalRun }) => {
   );
 };
 
-const SummaryRow = ({ row, ks, lo, hi, baseline }: { row: EvalModelSummary; ks: string[]; lo: number; hi: number; baseline: string | null }) => {
+const SummaryRow = ({
+  row,
+  ks,
+  lo,
+  hi,
+  baseline,
+  showVsBaseline,
+  regressed,
+}: {
+  row: EvalModelSummary;
+  ks: string[];
+  lo: number;
+  hi: number;
+  baseline: string | null;
+  showVsBaseline: boolean;
+  regressed: boolean;
+}) => {
   const d = row.vsBaseline;
   const sig = d && (d.ciLow > 0 ? "up" : d.ciHigh < 0 ? "down" : "");
   return (
@@ -221,6 +355,7 @@ const SummaryRow = ({ row, ks, lo, hi, baseline }: { row: EvalModelSummary; ks: 
         <span className="actions">
           <span className="mono">{row.model}</span>
           {row.model === baseline && <Badge>baseline</Badge>}
+          {regressed && <Badge tone="red">regressed</Badge>}
         </span>
       </td>
       <td className="right num">
@@ -239,7 +374,7 @@ const SummaryRow = ({ row, ks, lo, hi, baseline }: { row: EvalModelSummary; ks: 
           {num(row.passAtK[k], 3)}
         </td>
       ))}
-      {baseline && (
+      {showVsBaseline && (
         <td className={`right num delta ${sig ?? ""}`}>
           {d ? (
             <span title={`95% CI ${num(d.ciLow, 3)} to ${num(d.ciHigh, 3)}`}>
@@ -256,6 +391,80 @@ const SummaryRow = ({ row, ks, lo, hi, baseline }: { row: EvalModelSummary; ks: 
       <td className="right num muted">{compact(row.tokensPerTask)}</td>
       <td className="right num">{usd(row.costPer1kTasksUsd)}</td>
     </tr>
+  );
+};
+
+const Outputs = ({ run }: { run: EvalRun }) => {
+  const { client } = useApi();
+  const [model, setModel] = useState("");
+  const list = usePagedList((cursor, signal) => client.listEvalOutputs(run.id, { limit: 20, cursor, model: model || undefined }, { signal }), [run.id, model], {
+    pollMs: () => (TERMINAL_EVAL.has(run.status) ? undefined : 4000),
+  });
+  return (
+    <Card
+      title="Outputs"
+      count={list.items.length ? `${list.items.length}${list.hasMore ? "+" : ""}` : undefined}
+      actions={
+        run.models.length > 1 ? (
+          <select className="input" aria-label="Filter outputs by model" value={model} onChange={(ev) => setModel(ev.target.value)}>
+            <option value="">All models</option>
+            {run.models.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
+        ) : undefined
+      }
+      tight
+    >
+      <ErrorBanner error={list.error} onRetry={list.reload} stale={list.items.length > 0} />
+      {list.loading && (
+        <div className="skeleton-block" aria-label="Loading outputs">
+          <div className="skeleton" />
+          <div className="skeleton" />
+        </div>
+      )}
+      {!list.loading && !list.error && list.items.length === 0 && (
+        <Empty title={run.status === "awaiting_outputs" ? "Waiting for outputs" : "No outputs"}>
+          {run.status === "awaiting_outputs" ? "Rollout outputs appear here as the client posts them." : "No outputs were recorded for this filter."}
+        </Empty>
+      )}
+      {list.items.map((o) => (
+        <OutputRow key={o.id} output={o} showSample={run.samples > 1} />
+      ))}
+      <LoadMore list={list} label="Load more outputs" />
+    </Card>
+  );
+};
+
+const OutputRow = ({ output: o, showSample }: { output: EvalOutput; showSample: boolean }) => {
+  const scoreEntries = Object.entries(o.scores);
+  const totalTokens = o.usage.promptTokens + o.usage.completionTokens;
+  const hasTrajectory = Boolean(o.trajectory || o.trajectoryUrl);
+  return (
+    <div className="output-row">
+      <div className="record-head">
+        <span>
+          <span className="mono">{o.taskId}</span>
+          {showSample && <span className="faint mono"> #{o.sampleIndex + 1}</span>} <span className="faint">·</span> <span className="mono muted">{o.model}</span>
+        </span>
+        <div className="chips">
+          {scoreEntries.map(([name, value]) => (
+            <span key={name} className="chip">
+              {name} <b>{num(value, 3)}</b>
+            </span>
+          ))}
+          {totalTokens > 0 && <span className="chip">{compact(totalTokens)} tok</span>}
+        </div>
+      </div>
+      {o.error && <div className="output-error">{o.error}</div>}
+      {hasTrajectory ? (
+        <TrajectoryViewer trajectory={o.trajectory} trajectoryUrl={o.trajectoryUrl} />
+      ) : (
+        o.output && <Message role="assistant" text={o.output} />
+      )}
+    </div>
   );
 };
 

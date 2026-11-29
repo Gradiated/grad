@@ -1154,6 +1154,13 @@ label.field {
   color: var(--blue);
 }
 
+.banner.success {
+  background: var(--green-soft);
+  border-color: color-mix(in srgb, var(--green) 28%, transparent);
+  border-left-color: var(--green);
+  color: var(--green);
+}
+
 .banner .body {
   color: var(--text);
   min-width: 0;
@@ -2122,4 +2129,189 @@ details.disclosure:not([open]) > summary.card-header {
   color: var(--text);
   font-weight: 600;
   background: var(--accent-soft);
+}
+
+/* ------------------------------------------------------------ eval gates & trajectories */
+
+.fp-chip {
+  max-width: 18ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gate-banner {
+  display: grid;
+  gap: 8px;
+}
+
+.gate-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.gate-regressed {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.output-row {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.output-row:last-child {
+  border-bottom: 0;
+}
+
+.output-error {
+  color: var(--red);
+  font-size: var(--text-sm);
+  font-family: var(--mono);
+  background: var(--red-soft);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  overflow-wrap: anywhere;
+}
+
+.traj {
+  display: grid;
+  gap: 8px;
+}
+
+.traj-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.traj-toggle {
+  margin-left: -8px;
+}
+
+.traj-chev {
+  transition: transform var(--dur-fast) var(--ease);
+}
+
+.traj-chev.open {
+  transform: rotate(90deg);
+}
+
+.traj-panel {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+}
+
+.traj-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.traj-messages {
+  display: grid;
+  gap: 10px;
+}
+
+.traj-msg {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.traj-msg-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.traj-msg-body {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.traj-text-wrap {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.traj-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.traj-text.clamped,
+.traj-pre.clamped {
+  max-height: 14em;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, #000 75%, transparent);
+}
+
+.traj-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--code-bg);
+  font: var(--text-sm) / 1.55 var(--mono);
+  font-variant-ligatures: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+}
+
+.traj-more {
+  justify-self: start;
+  margin-left: -8px;
+}
+
+.traj-thinking {
+  display: grid;
+  gap: 6px;
+  padding-left: 10px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--muted);
+}
+
+.traj-thinking > .btn {
+  justify-self: start;
+  margin-left: -8px;
+}
+
+.traj-calls {
+  display: grid;
+  gap: 6px;
+}
+
+.traj-call {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+
+.traj-call-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
 }

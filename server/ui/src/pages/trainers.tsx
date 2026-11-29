@@ -1,18 +1,40 @@
 import { useEffect, useRef, useState } from "react";
 
-import type { Trainer, TrainerOp } from "@sdk/generated/models.js";
+import type { Snapshot, Trainer, TrainerOp } from "@sdk/generated/models.js";
 
 import { IconChevron, IconSearch, IconStop, IconTrainers } from "../components/icons.js";
-import { Banner, Card, Confirm, CopyButton, Empty, ErrorBanner, LoadMore, Meter, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge } from "../components/ui.js";
+import { Badge, Banner, Card, Confirm, CopyButton, Empty, ErrorBanner, LoadMore, Meter, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
 import { useApi } from "../lib/api.js";
-import { ago, compact, dateTime, duration, int, num, time, usd } from "../lib/format.js";
+import { ago, compact, dateTime, duration, int, num, pct, time, usd } from "../lib/format.js";
 import { useDebounced, useNow, usePagedList, useResource, useTitle } from "../lib/hooks.js";
 import { Link, setQuery, useLocation } from "../lib/router.js";
 
 /** A closed or failed trainer never changes again. */
 export const isEndedTrainer = (t: Pick<Trainer, "status">): boolean => t.status === "closed" || t.status === "failed";
-/** Queued, loading or ready: a GPU is (about to be) busy with it. Parked holds no GPU. */
-const isBusy = (t: Pick<Trainer, "status" | "pendingOps">): boolean => t.status === "queued" || t.status === "loading" || (t.status === "ready" && t.pendingOps > 0);
+
+const sampleQueueDepth = (t: Pick<Trainer, "sampleQueue">): number => (t.sampleQueue?.queued ?? 0) + (t.sampleQueue?.running ?? 0);
+
+/** Queued, loading, closing or ready with work: a GPU is (about to be) busy with it. Parked holds no GPU. */
+const isBusy = (t: Pick<Trainer, "status" | "pendingOps" | "sampleQueue" | "closing">): boolean =>
+  t.status === "queued" || t.status === "loading" || Boolean(t.closing) || (t.status === "ready" && (t.pendingOps > 0 || sampleQueueDepth(t) > 0));
+
+/** Busy fraction `(train_s + sample_s) / ready_s`, or null when `ready_s <= 0`. */
+export const busyFraction = (u: Trainer["utilization"] | null | undefined): number | null => {
+  if (!u || !Number.isFinite(u.readyS) || u.readyS <= 0) return null;
+  const train = Number.isFinite(u.trainS) ? Math.max(0, u.trainS) : 0;
+  const sample = Number.isFinite(u.sampleS) ? Math.max(0, u.sampleS) : 0;
+  return Math.min(1, (train + sample) / u.readyS);
+};
+
+/** Compact seconds formatter for utilization counters and TTLs. */
+export const formatSecs = (s: number | null | undefined): string => {
+  if (s === null || s === undefined || !Number.isFinite(s) || s < 0) return "—";
+  if (s === 0) return "0s";
+  if (s < 10) return `${s.toFixed(1)}s`;
+  return duration(s * 1000);
+};
+
+const formatTtl = (s: number): string => (s % 60 === 0 && s >= 60 ? `${s / 60} min` : `${int(s)} s`);
 
 const STATUS_NOTE: Record<string, string> = {
   queued: "waiting for a GPU",
@@ -62,6 +84,17 @@ export const TrainersPage = () => {
               {list.loading && <SkeletonRows cols={6} />}
               {list.items.map((t) => {
                 const href = `/trainers/${encodeURIComponent(t.id)}`;
+                const samples = sampleQueueDepth(t);
+                const note =
+                  t.closing && !isEndedTrainer(t)
+                    ? "closing"
+                    : t.pendingOps > 0 && samples > 0
+                      ? `${int(t.pendingOps)} pending · ${int(samples)} sample`
+                      : t.pendingOps > 0
+                        ? `${int(t.pendingOps)} pending`
+                        : samples > 0
+                          ? `${int(samples)} sample queued`
+                          : (STATUS_NOTE[t.status] ?? (t.closedAt ? `closed ${ago(t.closedAt, now)}` : "—"));
                 return (
                   <tr key={t.id} {...rowLink(href)}>
                     <td>
@@ -72,8 +105,11 @@ export const TrainersPage = () => {
                     </td>
                     <td className="cell-status">
                       <div className="cell-stack">
-                        <StatusBadge status={t.status} />
-                        <span className="small muted">{t.pendingOps > 0 ? `${int(t.pendingOps)} pending` : (STATUS_NOTE[t.status] ?? (t.closedAt ? `closed ${ago(t.closedAt, now)}` : "—"))}</span>
+                        <span className="actions">
+                          <StatusBadge status={t.status} />
+                          {t.closing && !isEndedTrainer(t) && <Badge tone="amber">closing</Badge>}
+                        </span>
+                        <span className="small muted">{note}</span>
                       </div>
                     </td>
                     <td className="clip" title={t.model}>
@@ -117,14 +153,24 @@ export const TrainersPage = () => {
 /** An op's run time: most take well under a second, so "0.18s" below 10 s. */
 const took = (ms: number): string => (ms >= 0 && ms < 10_000 ? `${(ms / 1000).toFixed(2)}s` : duration(ms));
 
+/** Worker compute time: milliseconds below 1 s, seconds above. */
+export const formatComputeMs = (ms: number | null | undefined): string => {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return "—";
+  return ms < 1000 ? `${int(ms)}ms` : took(ms);
+};
+
 /** One line for an op's outcome: its error, or the result's headline number. */
 export const opOutcome = (op: TrainerOp): string => {
   if (op.error) return `${op.error.code}: ${op.error.message}`;
   const r = op.result;
   if (!r) return op.status === "done" && op.resultUrl ? "large result (fetch it with the SDK)" : "—";
   switch (r.type) {
-    case "forward_backward":
-      return `loss ${num(r.loss)} · ${compact(r.metrics.trainedTokens)} trained tokens`;
+    case "forward_backward": {
+      const parts = [`loss ${num(r.loss)}`, `${compact(r.metrics.trainedTokens)} trained tokens`];
+      if (r.metrics.klSampleTrain !== undefined) parts.push(`kl ${num(r.metrics.klSampleTrain, 3)}`);
+      if (r.metrics.clipFraction !== undefined) parts.push(`clip ${pct(r.metrics.clipFraction)}`);
+      return parts.join(" · ");
+    }
     case "forward":
       return r.loss === null ? `${int(r.logprobs.length)} log-prob rows` : `loss ${num(r.loss)}`;
     case "optim_step":
@@ -137,6 +183,8 @@ export const opOutcome = (op: TrainerOp): string => {
       return `artifact ${r.artifact.name}@${r.artifact.version}`;
     case "render":
       return `${int(r.data.length)} rendered`;
+    case "snapshot":
+      return `snapshot @${int(r.snapshot.seq)} · step ${int(r.snapshot.step)}`;
     default:
       return "—";
   }
@@ -149,7 +197,7 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
     pollMs: (t) => (t && isEndedTrainer(t) ? undefined : t && isBusy(t) ? 2000 : 10_000),
   });
   const t = res.data;
-  const [closing, setClosing] = useState(false);
+  const [closingDialog, setClosingDialog] = useState(false);
   useTitle(t?.name);
 
   if (!t) {
@@ -163,6 +211,12 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
 
   const ended = isEndedTrainer(t);
   const committed = t.usage.costUsd + t.reservedCostUsd;
+  const util = t.utilization ?? { trainS: 0, sampleS: 0, readyS: 0 };
+  const busy = busyFraction(util);
+  const sq = t.sampleQueue ?? { queued: 0, running: 0 };
+  const sqTotal = sq.queued + sq.running;
+  const utilTitle = `train ${formatSecs(util.trainS)} · sample ${formatSecs(util.sampleS)} · ready ${formatSecs(util.readyS)}`;
+
   return (
     <div className="page">
       <Crumbs name={t.name} />
@@ -171,6 +225,7 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
           <h1 className="page-title">
             {t.name}
             <StatusBadge status={t.status} />
+            {t.closing && !ended && <Badge tone="amber">closing</Badge>}
           </h1>
           <div className="page-sub">
             <span className="group">
@@ -213,7 +268,7 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
         </div>
         <div className="actions">
           {!ended && (
-            <button type="button" className="btn danger" onClick={() => setClosing(true)}>
+            <button type="button" className="btn danger" onClick={() => setClosingDialog(true)}>
               <IconStop /> Close
             </button>
           )}
@@ -231,6 +286,7 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
           )}
         </Banner>
       )}
+      {t.closing && !ended && <Banner tone="info">Closing: finishing submitted ops, saving the final checkpoint and releasing the GPU. New ops are refused.</Banner>}
       {t.status === "queued" && t.queueMessage && <Banner tone="info">{t.queueMessage}</Banner>}
       {t.status === "parked" && <Banner tone="info">Parked after {t.idleTimeoutS % 60 === 0 ? `${t.idleTimeoutS / 60} min` : `${t.idleTimeoutS} s`} without an op: its state is saved and it holds no GPU or cost. The next op resumes it.</Banner>}
       {!ended && t.maxCostUsd > 0 && committed >= t.maxCostUsd * 0.85 && (
@@ -242,6 +298,16 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
       <div className="stats">
         <Stat label="Step" value={int(t.step)} hint="optimizer steps" />
         <Stat label="Pending ops" value={int(t.pendingOps)} hint={`next seq ${int(t.nextSeq)}`} />
+        <Stat label="Sample queue" value={int(sqTotal)} hint={`${int(sq.running)} running · ${int(sq.queued)} queued`} />
+        <div className="stat">
+          <div className="stat-label">GPU busy</div>
+          <div className="stat-value" title={utilTitle}>
+            {busy !== null ? pct(busy) : "—"}
+          </div>
+          <div className="stat-hint" title={utilTitle}>
+            train {formatSecs(util.trainS)} · sample {formatSecs(util.sampleS)} · ready {formatSecs(util.readyS)}
+          </div>
+        </div>
         <Stat label="Tokens" value={compact(t.usage.tokens)} hint={`${usd(t.pricePerMillionTokens)} / M`} />
         <div className="stat">
           <div className="stat-label">Cost</div>
@@ -267,9 +333,10 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
         />
       </div>
 
+      <Snapshots trainer={t} now={now} onChange={res.reload} />
       <Ops trainer={t} onChange={res.reload} />
 
-      {closing && <CloseDialog trainer={t} onDone={res.reload} onClose={() => setClosing(false)} />}
+      {closingDialog && <CloseDialog trainer={t} onDone={res.reload} onClose={() => setClosingDialog(false)} />}
     </div>
   );
 };
@@ -281,6 +348,105 @@ const Crumbs = ({ name }: { name: string }) => (
     <span>{name}</span>
   </div>
 );
+
+const Snapshots = ({ trainer, now, onChange }: { trainer: Trainer; now: number; onChange: () => void }) => {
+  const { client } = useApi();
+  const toast = useToast();
+  const ended = isEndedTrainer(trainer);
+  const res = useResource((signal) => client.listTrainerSnapshots(trainer.id, { signal }), [trainer.id], {
+    pollMs: () => (ended ? undefined : isBusy(trainer) ? 2000 : 10_000),
+  });
+  const [releasing, setReleasing] = useState<Snapshot | null>(null);
+  const items = res.data?.data ?? [];
+  const activeCount = items.filter((s) => s.status !== "released").length;
+  const maxSnapshots = trainer.maxSnapshots ?? 4;
+  const ttlS = trainer.snapshotTtlS ?? 600;
+
+  return (
+    <Card
+      title="Snapshots"
+      count={`${int(activeCount)} / ${int(maxSnapshots)}`}
+      actions={
+        <span className="small muted num" title={`max_snapshots=${maxSnapshots}, snapshot_ttl_s=${ttlS}`}>
+          max {int(maxSnapshots)} · TTL {formatTtl(ttlS)}
+        </span>
+      }
+      tight
+    >
+      <ErrorBanner error={res.error} onRetry={res.reload} stale={items.length > 0} />
+      {res.loading && !res.data ? (
+        <div className="skeleton-block" aria-label="Loading snapshots">
+          <div className="skeleton" />
+        </div>
+      ) : items.length === 0 && !res.error ? (
+        <Empty title="No active snapshots">
+          Call <code>trainer.snapshot()</code> to freeze weights for sample-lane rollouts.
+        </Empty>
+      ) : items.length > 0 ? (
+        <div className="table-wrap" tabIndex={0}>
+          <table className="table">
+            <thead>
+              <tr>
+                <th className="right">Seq</th>
+                <th className="right">Step</th>
+                <th>Status</th>
+                <th>Created</th>
+                <th>Last sampled</th>
+                <th className="right">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((s) => (
+                <tr key={s.seq}>
+                  <td className="right num mono">@{int(s.seq)}</td>
+                  <td className="right num">{s.step !== null ? int(s.step) : "—"}</td>
+                  <td>
+                    <StatusBadge status={s.status} />
+                  </td>
+                  <td className="muted" title={dateTime(s.createdAt)}>
+                    {ago(s.createdAt, now)}
+                  </td>
+                  <td className="muted" title={s.lastSampleAt ? dateTime(s.lastSampleAt) : "Not sampled yet"}>
+                    {s.lastSampleAt ? ago(s.lastSampleAt, now) : "never"}
+                  </td>
+                  <td className="right">
+                    {!ended && s.status !== "released" ? (
+                      <button type="button" className="btn danger sm" onClick={() => setReleasing(s)}>
+                        Release
+                      </button>
+                    ) : (
+                      <span className="faint">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+      {releasing && (
+        <Confirm
+          title={`Release snapshot @${int(releasing.seq)}?`}
+          danger
+          confirm="Release snapshot"
+          body={
+            <p>
+              Frees the frozen adapter weights for snapshot <span className="mono">@{int(releasing.seq)}</span> on the worker and fails any queued sample ops targeting it with <code>snapshot_released</code>.
+            </p>
+          }
+          onConfirm={async () => {
+            const seq = releasing.seq;
+            await client.releaseTrainerSnapshot(trainer.id, seq);
+            res.reload();
+            onChange();
+            toast(`Released snapshot @${int(seq)}`);
+          }}
+          onClose={() => setReleasing(null)}
+        />
+      )}
+    </Card>
+  );
+};
 
 const Ops = ({ trainer, onChange }: { trainer: Trainer; onChange: () => void }) => {
   const { client } = useApi();
@@ -304,31 +470,45 @@ const Ops = ({ trainer, onChange }: { trainer: Trainer; onChange: () => void }) 
           <thead>
             <tr>
               <th className="right">Seq</th>
+              <th>Lane</th>
               <th>Type</th>
               <th>Status</th>
               <th>Result</th>
               <th className="right">Tokens</th>
+              <th className="right">Compute</th>
               <th>Started → finished</th>
             </tr>
           </thead>
           <tbody aria-busy={list.loading}>
-            {list.loading && <SkeletonRows rows={3} cols={6} />}
-            {list.items.map((op) => (
-              <tr key={op.id}>
-                <td className="right num muted">{op.seq}</td>
-                <td className="mono">{op.type}</td>
-                <td>
-                  <StatusBadge status={op.status} />
-                </td>
-                <td className={`clip${op.error ? " error-text" : ""}`} title={opOutcome(op)}>
-                  {opOutcome(op)}
-                </td>
-                <td className="right num">{op.usage.tokens > 0 ? compact(op.usage.tokens) : "—"}</td>
-                <td className="muted num" title={op.startedAt ? `${dateTime(op.startedAt)} → ${dateTime(op.finishedAt)}` : `submitted ${dateTime(op.createdAt)}`}>
-                  {op.startedAt ? `${time(op.startedAt)} → ${op.finishedAt ? `${time(op.finishedAt)} (${took(Date.parse(op.finishedAt) - Date.parse(op.startedAt))})` : "running"}` : "waiting"}
-                </td>
-              </tr>
-            ))}
+            {list.loading && <SkeletonRows rows={3} cols={8} />}
+            {list.items.map((op) => {
+              const lane = op.lane ?? "train";
+              return (
+                <tr key={op.id}>
+                  <td className="right num muted">{op.seq !== null && op.seq !== undefined ? int(op.seq) : "-"}</td>
+                  <td>
+                    <span className="actions">
+                      <Badge tone={lane === "sample" ? "accent" : ""}>{lane}</Badge>
+                      {op.snapshotSeq !== null && op.snapshotSeq !== undefined && <span className="chip mono">@{int(op.snapshotSeq)}</span>}
+                    </span>
+                  </td>
+                  <td className="mono">{op.type}</td>
+                  <td>
+                    <StatusBadge status={op.status} />
+                  </td>
+                  <td className={`clip${op.error ? " error-text" : ""}`} title={opOutcome(op)}>
+                    {opOutcome(op)}
+                  </td>
+                  <td className="right num">{op.usage.tokens > 0 ? compact(op.usage.tokens) : "—"}</td>
+                  <td className="right num muted" title={op.computeMs !== null && op.computeMs !== undefined ? `${int(op.computeMs)} ms` : undefined}>
+                    {formatComputeMs(op.computeMs)}
+                  </td>
+                  <td className="muted num" title={op.startedAt ? `${dateTime(op.startedAt)} → ${dateTime(op.finishedAt)}` : `submitted ${dateTime(op.createdAt)}`}>
+                    {op.startedAt ? `${time(op.startedAt)} → ${op.finishedAt ? `${time(op.finishedAt)} (${took(Date.parse(op.finishedAt) - Date.parse(op.startedAt))})` : "running"}` : "waiting"}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
@@ -345,6 +525,7 @@ const Ops = ({ trainer, onChange }: { trainer: Trainer; onChange: () => void }) 
 const CloseDialog = ({ trainer, onDone, onClose }: { trainer: Trainer; onDone: () => void; onClose: () => void }) => {
   const { client } = useApi();
   const [abort, setAbort] = useState(false);
+  const totalQueued = trainer.pendingOps + (trainer.sampleQueue?.queued ?? 0);
   return (
     <Confirm
       title="Close this trainer?"
@@ -353,10 +534,10 @@ const CloseDialog = ({ trainer, onDone, onClose }: { trainer: Trainer; onDone: (
       body={
         <div className="form">
           <p>{abort ? "Fails the ops the worker has not started (trainer_closed); the one it is running finishes. Saves the final state as a checkpoint and releases the GPU." : "Runs the ops already submitted, saves the final state as a checkpoint and releases the GPU."} A closed trainer takes no more ops.</p>
-          {trainer.pendingOps > 0 && (
+          {totalQueued > 0 && (
             <label className="field-inline">
               <input type="checkbox" checked={abort} onChange={(e) => setAbort(e.target.checked)} />
-              Abort the {int(trainer.pendingOps)} pending op{trainer.pendingOps === 1 ? "" : "s"} instead of running them
+              Abort the {int(totalQueued)} pending op{totalQueued === 1 ? "" : "s"} instead of running them
             </label>
           )}
         </div>
