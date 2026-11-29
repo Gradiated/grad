@@ -38,6 +38,7 @@ from .backends import torch_common as tc
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import CrossEntropy, Datum, Loss
 from .models import ResolvedModel, describe_model, resolve_model
+from .sampler import SampleItem, Sampler, make_sampler
 from .telemetry import setup_step
 from .templates import end_of_turn_ids, render_chat, tokenize_rendered
 
@@ -72,43 +73,6 @@ class OpAborted(Exception):
 Abort = Callable[[], bool] | None
 
 
-class _SampledLogprobs:
-    """A logits processor that applies ``temperature`` and top-p itself (transformers' own
-    warpers, so the numbers are theirs) and keeps the log-prob of each sampled token under
-    that processed distribution: what ``generate`` samples from (its warpers stay off). Custom
-    processors get the logits before transformers' warpers, and the token sampled from step
-    t is the last of ``input_ids`` at step t + 1. It holds one step's ``[rows, vocab]``;
-    ``output_logits``/``output_scores`` keep every step's for the whole call (Qwen3: 608 KB a
-    generated token, four times its KV cache at 8B), so a KV-budget batch ran out of GPU
-    memory. ``temperature`` 0 (greedy) applies nothing: the plain log-probs."""
-
-    def __init__(self, temperature: float = 1.0, top_p: float = 1.0) -> None:
-        from transformers import TemperatureLogitsWarper, TopPLogitsWarper
-
-        self.warpers: list[Any] = []
-        if temperature > 0 and temperature != 1.0:
-            self.warpers.append(TemperatureLogitsWarper(temperature))
-        if temperature > 0 and top_p < 1.0:
-            self.warpers.append(TopPLogitsWarper(top_p))
-        self.last: torch.Tensor | None = None
-        self.steps: list[torch.Tensor] = []
-
-    def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
-        if self.last is not None:
-            self.steps.append(self.last.gather(-1, input_ids[:, -1:]).squeeze(-1))
-        for warper in self.warpers:
-            scores = warper(input_ids, scores)
-        self.last = torch.log_softmax(scores.float(), dim=-1)
-        return scores
-
-    def finish(self, new: torch.Tensor) -> torch.Tensor:
-        """``[rows, steps]`` log-probs of ``new`` (the generated tokens)."""
-        if self.last is not None:
-            self.steps.append(self.last.gather(-1, new[:, len(self.steps) : len(self.steps) + 1]).squeeze(-1))
-            self.last = None
-        return torch.stack(self.steps, dim=1) if self.steps else new.new_zeros((new.shape[0], 0), dtype=torch.float32)
-
-
 class LoraEngine:
     def __init__(
         self,
@@ -121,6 +85,7 @@ class LoraEngine:
         max_len: int,
         micro_batch_tokens: int,
         template_revision: str,
+        work_dir: Path | None = None,
     ) -> None:
         self.resolved = resolved
         self.tokenizer = tokenizer
@@ -130,6 +95,7 @@ class LoraEngine:
         self.device = device
         self.max_len = max_len
         self.micro_batch_tokens = micro_batch_tokens
+        self.work_dir = work_dir
         # Rows x (prompt + max_tokens) per generate call, which sizes the KV cache: at 8B
         # (147 KB a token) 64K tokens is 9.6 GB, and 128K tokens peaks at ~34 GB on an 80 GB GPU.
         kv_scale = 8 if (device.type == "cuda" and torch.cuda.get_device_properties(device).total_memory >= 60 * 2**30) else 4
@@ -143,12 +109,15 @@ class LoraEngine:
         # Every optim_step sets the hyperparameters; these are placeholders.
         self.optimizer = torch.optim.AdamW(list(self.params.values()), lr=0.0, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0)
         self.step = 0
+        # Monotonic version bumped on every non-skipped optim_step and load_state (tracks weights="current").
+        self._weights_version = 0
         # forward_backward calls whose gradients are pending.
         self.pending_calls = 0
         # The adapter the trainer started from when it isn't a fresh LoRA (forward weights="initial").
         self.initial: dict[str, torch.Tensor] | None = None
         # Frozen copies of the adapter by snapshot seq, on the device (weights="snapshot:<seq>").
         self.snapshots: dict[int, dict[str, torch.Tensor]] = {}
+        self._sampler: Sampler = make_sampler(self)
 
     @classmethod
     def load(
@@ -164,6 +133,7 @@ class LoraEngine:
         max_seq_len: int | None = None,
         template_revision: str | None = None,
         resolved: ResolvedModel | None = None,
+        work_dir: Path | None = None,
     ) -> LoraEngine:
         """The base from the models cache plus a fresh LoRA, or the adapter in ``adapter_dir``
         (an artifact's or a saved state's). ``gradient_checkpointing`` None: on CUDA only."""
@@ -192,6 +162,7 @@ class LoraEngine:
             max_len=max_len,
             micro_batch_tokens=micro_batch_tokens or tc.default_micro_batch_tokens(base),
             template_revision=template_revision or resolved.template_revision,
+            work_dir=work_dir,
         )
         if adapter_dir is not None:
             engine.initial = {n: p.detach().to("cpu", copy=True) for n, p in engine.params.items()}
@@ -293,6 +264,7 @@ class LoraEngine:
         datum token), ``trained_tokens`` (the ones the loss reads), ``token_accuracy`` (argmax
         right, over those) and the loss's own diagnostics (``Loss.stats``: means over the
         trained tokens, maxima)."""
+        self._sampler.on_train_start()
         prepared = loss.prepare(datums)
         stats = getattr(loss, "stats", None)
         pending = {n: p.grad for n, p in self.params.items()}
@@ -350,6 +322,7 @@ class LoraEngine:
         wanted = {int(s) for s in keep}
         for seq in [s for s in self.snapshots if s not in wanted]:
             del self.snapshots[seq]
+        self._sampler.drop_snapshots(wanted)
 
     @contextlib.contextmanager
     def _weights(self, which: str) -> Iterator[None]:
@@ -392,6 +365,7 @@ class LoraEngine:
         """Per-token log-probs ``[T]`` of every datum (index 0 is 0: nothing predicts it) under
         ``weights`` at ``temperature``, and the cross_entropy metrics when every datum carries
         weights."""
+        self._sampler.on_train_start()
         mask = []
         for d in datums:
             m = np.ones(len(d.tokens), dtype=np.float32)
@@ -433,6 +407,7 @@ class LoraEngine:
         from ``adam``; returns their norm before clipping. Nothing pending: a no-op (None),
         because a zero-gradient AdamW step would still decay the weights and moments. Calls
         that trained no token are a zero gradient, which torch's AdamW does step on."""
+        self._sampler.on_train_start()
         if self.pending_calls == 0:
             return None
         for p in self.params.values():
@@ -444,6 +419,7 @@ class LoraEngine:
             group["weight_decay"] = adam.weight_decay
         norm = tc.optimizer_step(self.optimizer, list(self.params.values()), adam.lr, adam.grad_clip_norm)
         self.step += 1
+        self._weights_version += 1
         self.pending_calls = 0
         return norm
 
@@ -456,6 +432,48 @@ class LoraEngine:
             eos = getattr(source, "eos_token_id", None)
             ids.update([eos] if isinstance(eos, int) else list(eos or []))
         return sorted(ids)
+
+    def resolve_stops(self, stop: Sequence[str | int] | None) -> tuple[list[int], list[str]]:
+        """Normalize ``stop`` into ``(stop_ids, stop_strings)``."""
+        ids = self.stop_ids() if stop is None else sorted({s for s in stop if isinstance(s, int)})
+        strings = [s for s in stop or [] if isinstance(s, str) and s]
+        return ids, strings
+
+    def _validate_sample_params(
+        self, *, num_samples: int, max_tokens: int, temperature: float, top_p: float
+    ) -> None:
+        if not (math.isfinite(temperature) and 0.0 <= temperature <= 2.0):
+            raise RecipeDataError(f"temperature must be in [0, 2], not {temperature}.")
+        if not (math.isfinite(top_p) and 0.0 < top_p <= 1.0):
+            raise RecipeDataError(f"top_p must be in (0, 1], not {top_p}.")
+        if num_samples < 1:
+            raise RecipeDataError(f"num_samples must be >= 1, not {num_samples}.")
+        if max_tokens < 0:
+            raise RecipeDataError(f"max_tokens must be >= 0, not {max_tokens}.")
+
+    def sample_many(
+        self,
+        items: Sequence[SampleItem],
+        *,
+        weights: str = "current",
+        abort: Abort = None,
+    ) -> list[list[dict[str, Any]]]:
+        """Generate continuations for a batch of ``SampleItem``s (possibly with different
+        per-item ``max_tokens`` or ``seed``), delegating to the active ``Sampler``."""
+        for i, item in enumerate(items):
+            self._validate_sample_params(
+                num_samples=item.num_samples,
+                max_tokens=item.max_tokens,
+                temperature=item.temperature,
+                top_p=item.top_p,
+            )
+            if len(item.prompt_tokens) + item.max_tokens > self.max_len:
+                raise RecipeDataError(
+                    f"prompts[{i}] has {len(item.prompt_tokens)} tokens; with max_tokens {item.max_tokens} that is over this trainer's {self.max_len}."
+                )
+        if items:
+            self.check_tokens([item.prompt_tokens for item in items], "prompts")
+        return self._sampler.sample_many(items, weights=weights, abort=abort)
 
     def sample(
         self,
@@ -482,96 +500,31 @@ class LoraEngine:
         its own generator; without one the trainer's RNG advances (a saved state keeps it), and
         an aborted call puts it back. ``weights`` as for ``forward`` (a snapshot's for the
         sample lane)."""
-        from transformers import GenerationConfig, LogitsProcessorList, StoppingCriteria, StoppingCriteriaList
-        from transformers.generation.stopping_criteria import StopStringCriteria
+        self._validate_sample_params(
+            num_samples=num_samples,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+        )
+        ids, strings = self.resolve_stops(stop)
+        items = [
+            SampleItem(
+                prompt_tokens=list(p),
+                num_samples=num_samples,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                stop_ids=list(ids),
+                stop_strings=list(strings),
+                seed=seed,
+            )
+            for p in prompts
+        ]
+        return self.sample_many(items, weights=weights, abort=abort)
 
-        if not (math.isfinite(temperature) and 0.0 <= temperature <= 2.0):
-            raise RecipeDataError(f"temperature must be in [0, 2], not {temperature}.")
-        if not (math.isfinite(top_p) and 0.0 < top_p <= 1.0):
-            raise RecipeDataError(f"top_p must be in (0, 1], not {top_p}.")
-        if num_samples < 1:
-            raise RecipeDataError(f"num_samples must be >= 1, not {num_samples}.")
-        if max_tokens < 0:
-            raise RecipeDataError(f"max_tokens must be >= 0, not {max_tokens}.")
-        for i, p in enumerate(prompts):
-            if len(p) + max_tokens > self.max_len:
-                raise RecipeDataError(
-                    f"prompts[{i}] has {len(p)} tokens; with max_tokens {max_tokens} that is over this trainer's {self.max_len}."
-                )
-        self.check_tokens(prompts, "prompts")
-        ids = self.stop_ids() if stop is None else sorted({s for s in stop if isinstance(s, int)})
-        stop_ids = torch.tensor(ids, dtype=torch.long, device=self.device)
-        strings = [s for s in stop or [] if isinstance(s, str) and s]
-        stop_strings = StopStringCriteria(self.tokenizer, strings) if strings else None
-
-        class _Stops(StoppingCriteria):
-            """Ends a row at its first stop token or string and records where: transformers
-            sees no EOS, so it neither pads rows nor stops on the checkpoint's own EOS."""
-
-            def __init__(self, width: int) -> None:
-                self.width = width
-                self.ends: dict[int, int] = {}
-
-            def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> Any:
-                if abort is not None and abort():
-                    raise OpAborted()
-                done = torch.isin(input_ids[:, -1], stop_ids)
-                if stop_strings is not None:
-                    done = done | stop_strings(input_ids[:, self.width :], scores).to(done.device)
-                for r in done.nonzero().flatten().tolist():
-                    self.ends.setdefault(r, input_ids.shape[1] - self.width)
-                return done
-
-        flat = [list(p) for p in prompts for _ in range(num_samples)]
-        order = sorted(range(len(flat)), key=lambda i: (-len(flat[i]), i))
-        out: list[dict[str, Any]] = [{} for _ in flat]
-        rng = tc.rng_state() if seed is None else None
-        forked = torch.random.fork_rng(devices=[self.device] if self.device.type == "cuda" else [])
-        try:
-            with forked if seed is not None else contextlib.nullcontext(), self._weights(weights):
-                if seed is not None:
-                    torch.manual_seed(seed)
-                for chunk in tc.chunk_by_tokens(order, [len(p) + max_tokens for p in flat], self.sample_batch_tokens):
-                    rows = [flat[i] for i in chunk]
-                    stops = _Stops(max(len(p) for p in rows))
-                    scorer = _SampledLogprobs(temperature, top_p)
-                    # generate's own warpers stay off (temperature 1, top_p 1): the scorer applies
-                    # them, so what it records is exactly what generate samples from.
-                    config = GenerationConfig(
-                        max_new_tokens=max_tokens,
-                        do_sample=temperature > 0,
-                        temperature=1.0,
-                        top_p=1.0,
-                        top_k=0,
-                        pad_token_id=self.pad_id,
-                        use_cache=True,
-                        return_dict_in_generate=True,
-                    )
-                    result, width = tc.generate(
-                        self.model,
-                        rows,
-                        pad_id=self.pad_id,
-                        device=self.device,
-                        config=config,
-                        stopping_criteria=StoppingCriteriaList([stops]),
-                        logits_processor=LogitsProcessorList([scorer]),
-                    )
-                    new = result.sequences[:, width:]
-                    logprobs = scorer.finish(new)
-                    for r, i in enumerate(chunk):
-                        end = stops.ends.get(r, logprobs.shape[1])
-                        tokens = new[r, :end].tolist()
-                        out[i] = {
-                            "tokens": tokens,
-                            "text": self.tokenizer.decode(tokens, skip_special_tokens=True),
-                            "logprobs": logprobs[r, :end].tolist(),
-                            "finish_reason": "stop" if r in stops.ends else "length",
-                        }
-        except BaseException:
-            if rng is not None:
-                tc.set_rng_state(rng)
-            raise
-        return [out[i * num_samples : (i + 1) * num_samples] for i in range(len(prompts))]
+    def close(self) -> None:
+        """Releases sampler resources (colocated worker subprocess, temp adapter dir)."""
+        self._sampler.close()
 
     # -- state ------------------------------------------------------------------------------
     def export_peft(self, directory: Path) -> dict[str, Any]:
@@ -640,7 +593,9 @@ class LoraEngine:
                 raise RecipeConfigError("A saved snapshot doesn't match this model's trainable parameters.")
             self.snapshots[int(path.parent.name)] = {n: loaded[n].to(p.device, p.dtype) for n, p in self.params.items()}
         self.step = int(meta["step"])
+        self._weights_version += 1
         self.pending_calls = int(meta.get("pending_calls", 0))
+        self._sampler.drop_snapshots(set(self.snapshots))
         return meta
 
     @staticmethod

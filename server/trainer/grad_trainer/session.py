@@ -28,6 +28,7 @@ import numpy as np
 from .engine import AdamW, LoraEngine, OpAborted, SnapshotReleased
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import Datum, from_wire
+from .sampler import SampleItem
 from .templates import InvalidContinuation, decode_raw, parse_assistant, render_chat, render_continuation, tokenize_rendered
 
 _DTYPES = {"int32": "<i4", "float32": "<f4"}
@@ -332,28 +333,36 @@ class Session:
         self.validate_sample_prompts(request, prompts)
         n = int(request.get("num_samples", 1))
         asked = int(request["max_tokens"])
+        temperature = float(request.get("temperature", 1.0))
+        top_p = float(request.get("top_p", 1.0))
+        stop_ids, stop_strings = e.resolve_stops(request.get("stop"))
         budgets = [min(asked, e.max_len - len(tokens)) if "continue" in p else asked for p, (tokens, _) in zip(wire, prompts)]
+        budget_rank = {b: idx for idx, b in enumerate(sorted(set(budgets)))}
         groups: list[list[dict[str, Any]]] = [[] for _ in prompts]
-        for g_idx, budget in enumerate(sorted(set(budgets))):
-            index = [i for i, b in enumerate(budgets) if b == budget]
+        active_indices: list[int] = []
+        active_items: list[SampleItem] = []
+        for i, ((tokens, _), budget) in enumerate(zip(prompts, budgets)):
             if budget <= 0:
                 empty = {"tokens": [], "logprobs": [], "text": "", "finish_reason": "context_full"}
-                for i in index:
-                    groups[i] = [dict(empty) for _ in range(n)]
+                groups[i] = [dict(empty) for _ in range(n)]
                 continue
-            group_seed = None if seed is None else (int(seed) + g_idx) % (2**31)
-            out = e.sample(
-                [prompts[i][0] for i in index],
-                num_samples=n,
-                max_tokens=budget,
-                temperature=float(request.get("temperature", 1.0)),
-                top_p=float(request.get("top_p", 1.0)),
-                stop=request.get("stop"),
-                seed=group_seed,
-                abort=abort,
-                weights=weights,
+            item_seed = None if seed is None else (int(seed) + budget_rank[budget]) % (2**31)
+            active_indices.append(i)
+            active_items.append(
+                SampleItem(
+                    prompt_tokens=list(tokens),
+                    num_samples=n,
+                    max_tokens=budget,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop_ids=list(stop_ids),
+                    stop_strings=list(stop_strings),
+                    seed=item_seed,
+                )
             )
-            for i, samples in zip(index, out):
+        if active_items:
+            out = e.sample_many(active_items, weights=weights, abort=abort)
+            for i, samples in zip(active_indices, out):
                 groups[i] = samples
         results = []
         for p, (prompt, reset), samples in zip(wire, prompts, groups):
@@ -536,6 +545,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
     adapter_dir = resume.checkpoint_dir if resume else (base.directory if base else None)
     device = tc.pick_device()
     tc.setup_torch(0)
+    engine: LoraEngine | None = None
     try:
         engine = LoraEngine.load(
             str(spec["model"]),
@@ -544,6 +554,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
             seed=0,
             adapter_dir=adapter_dir,
             max_seq_len=int(spec["max_seq_len"]),
+            work_dir=job_dir,
         )
         expected = spec.get("applied_seq")
         session = Session(engine, applied_seq=int(expected or 0))
@@ -555,6 +566,8 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     "it is not the state to resume."
                 )
     except (RecipeConfigError, RecipeDataError) as exc:
+        if engine is not None:
+            engine.close()
         return worker._complete(state, {"status": "failed", "error": f"The trainer could not load: {exc}"[:4000]})
     ref = worker._ref(state)
     worker._post(
@@ -857,6 +870,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
     finally:
         fetcher.close()
         results.shutdown(wait=True)
+        engine.close()
         del ref
         if device.type == "cuda":
             torch.cuda.synchronize()

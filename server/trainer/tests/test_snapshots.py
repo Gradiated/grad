@@ -203,14 +203,14 @@ class SampleBatchTests(TorchCase):
         user = [{"role": "user", "content": "Hi."}]
         base_prompt = eng.prompt_tokens(user)
         fill = eng.tokenizer("x", add_special_tokens=False)["input_ids"]
-        seen_seeds: list[int | None] = []
-        orig_sample = eng.sample
+        seen_calls: list[list[int | None]] = []
+        orig_sample_many = eng.sample_many
 
-        def spy_sample(*args, **kwargs):
-            seen_seeds.append(kwargs.get("seed"))
-            return orig_sample(*args, **kwargs)
+        def spy_sample_many(items, *args, **kwargs):
+            seen_calls.append([item.seed for item in items])
+            return orig_sample_many(items, *args, **kwargs)
 
-        eng.sample = spy_sample  # type: ignore[method-assign]
+        eng.sample_many = spy_sample_many  # type: ignore[method-assign]
         p1 = base_prompt + fill * 20 + [im_end]
         p2 = base_prompt + fill * 22 + [im_end]
         m1 = [*user, {"role": "assistant", "content": "x" * 20}, {"role": "user", "content": "a"}]
@@ -222,8 +222,9 @@ class SampleBatchTests(TorchCase):
                 {"max_tokens": 40, "stop": [], "prompts": [{"continue": {"tokens": encode(p2, "int32"), "messages": m2}}]},
             ],
         )
-        self.assertEqual(len(seen_seeds), 2)
-        self.assertNotEqual(seen_seeds[0], seen_seeds[1])
+        self.assertEqual(len(seen_calls), 1)
+        self.assertEqual(len(seen_calls[0]), 2)
+        self.assertNotEqual(seen_calls[0][0], seen_calls[0][1])
 
     def test_heterogeneous_prompt_batching_matches_unbatched_and_forward_across_architectures(self) -> None:
         import numpy as np
