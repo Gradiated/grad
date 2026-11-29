@@ -755,11 +755,26 @@ export interface ArtifactRepository {
    */
   deleteExpiredCheckpoints(now: Date, limit: number): Promise<string[]>;
   /**
-   * Marks up to `limit` expired trainer checkpoints with `expired_at = now`
-   * (keeping tombstone rows so resuming returns `410 checkpoint_expired`) and
-   * returns the storage keys no remaining active row references.
+   * Lists up to `limit` expired run checkpoints and `limit` expired trainer checkpoints
+   * without mutating them, plus the subset of their `storage_key`s not referenced by
+   * any active row outside this batch (so the caller can delete S3 blobs outside DB locks).
    */
-  expireTrainerCheckpoints(now: Date, limit: number): Promise<string[]>;
+  listExpiredCheckpoints(
+    now: Date,
+    limit: number,
+  ): Promise<{
+    items: Array<{ id: string; storageKey: string; isTrainer: boolean }>;
+    unsharedKeys: string[];
+  }>;
+  /**
+   * Finalizes expired checkpoints whose S3 blobs have been deleted (or were shared):
+   * deletes run checkpoint rows and marks trainer checkpoint tombstones with `expired_at = now`.
+   */
+  finalizeExpiredCheckpoints(input: {
+    runIds: readonly string[];
+    trainerIds: readonly string[];
+    now: Date;
+  }): Promise<void>;
 
   /** Allocates `name@YYYY-MM-DD-n` (UTC day of `now`) atomically. */
   createRelease(input: {

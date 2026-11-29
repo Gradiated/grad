@@ -82,7 +82,7 @@ export const createArtifactRepository = (
     }),
   insertTrainerCheckpoint: (input) =>
     db.atomic(async () => {
-      const inserted = first(
+      const row = first(
         await db.query(
           `INSERT INTO grad_artifacts
              (id, workspace_id, kind, trainer_id, trainer_seq, attempt, step, format, base_model,
@@ -90,8 +90,19 @@ export const createArtifactRepository = (
            VALUES ($1, $2, 'checkpoint', $3, $4, $5, $6, 'peft_lora', $7, 'sft', $8, $9, $10,
                    $11::jsonb, $12::timestamptz, $13::timestamptz)
            ON CONFLICT (trainer_id, trainer_seq) WHERE kind = 'checkpoint' AND trainer_id IS NOT NULL
-           DO NOTHING
-           RETURNING *`,
+           DO UPDATE SET
+             attempt = CASE WHEN grad_artifacts.expired_at IS NOT NULL THEN EXCLUDED.attempt ELSE grad_artifacts.attempt END,
+             storage_key = CASE WHEN grad_artifacts.expired_at IS NOT NULL THEN EXCLUDED.storage_key ELSE grad_artifacts.storage_key END,
+             sha256 = CASE WHEN grad_artifacts.expired_at IS NOT NULL THEN EXCLUDED.sha256 ELSE grad_artifacts.sha256 END,
+             size_bytes = CASE WHEN grad_artifacts.expired_at IS NOT NULL THEN EXCLUDED.size_bytes ELSE grad_artifacts.size_bytes END,
+             manifest = CASE WHEN grad_artifacts.expired_at IS NOT NULL THEN EXCLUDED.manifest ELSE grad_artifacts.manifest END,
+             expires_at = CASE
+               WHEN grad_artifacts.expired_at IS NOT NULL THEN EXCLUDED.expires_at
+               WHEN grad_artifacts.expires_at IS NULL OR EXCLUDED.expires_at IS NULL THEN NULL
+               ELSE GREATEST(grad_artifacts.expires_at, EXCLUDED.expires_at)
+             END,
+             expired_at = NULL
+           RETURNING *, (xmax = 0) AS was_inserted`,
           [
             newId("ckpt"),
             input.workspaceId,
@@ -109,17 +120,11 @@ export const createArtifactRepository = (
           ],
         ),
       );
-      if (inserted)
-        return { checkpoint: toCheckpoint(inserted), created: true };
-      const existing = first(
-        await db.query(
-          `SELECT * FROM grad_artifacts
-           WHERE kind = 'checkpoint' AND trainer_id = $1 AND trainer_seq = $2`,
-          [input.trainerId, input.seq],
-        ),
-      );
 
-      return { checkpoint: toCheckpoint(existing ?? {}), created: false };
+      return {
+        checkpoint: toCheckpoint(row ?? {}),
+        created: row?.was_inserted === true,
+      };
     }),
   getCheckpoint: async (workspaceId, id) => {
     const row = first(
@@ -206,33 +211,80 @@ export const createArtifactRepository = (
 
     return keys.filter((key) => !shared.has(key));
   },
-  expireTrainerCheckpoints: async (now, limit) => {
-    const expired = await db.query<{ storage_key: string }>(
-      `UPDATE grad_artifacts
-       SET expired_at = $1::timestamptz
-       WHERE (workspace_id, id) IN (
-         SELECT workspace_id, id FROM grad_artifacts
-         WHERE kind = 'checkpoint'
-           AND trainer_id IS NOT NULL
-           AND expires_at IS NOT NULL
-           AND expires_at <= $1::timestamptz
+  listExpiredCheckpoints: async (now, limit) => {
+    const iso = now.toISOString();
+    const [runRows, trainerRows] = await Promise.all([
+      db.query<{ id: string; storage_key: string }>(
+        `SELECT id, storage_key FROM grad_artifacts
+         WHERE kind = 'checkpoint' AND trainer_id IS NULL
+           AND expires_at IS NOT NULL AND expires_at <= $1::timestamptz
+         ORDER BY expires_at LIMIT $2`,
+        [iso, limit],
+      ),
+      db.query<{ id: string; storage_key: string }>(
+        `SELECT id, storage_key FROM grad_artifacts
+         WHERE kind = 'checkpoint' AND trainer_id IS NOT NULL
+           AND expires_at IS NOT NULL AND expires_at <= $1::timestamptz
            AND expired_at IS NULL
-         ORDER BY expires_at LIMIT $2)
-       RETURNING storage_key`,
-      [now.toISOString(), limit],
-    );
-    const keys = [...new Set(expired.map((r) => r.storage_key))];
-    if (keys.length === 0) return [];
+         ORDER BY expires_at LIMIT $2`,
+        [iso, limit],
+      ),
+    ]);
+    const items = [
+      ...runRows.map((r) => ({
+        id: r.id,
+        storageKey: r.storage_key,
+        isTrainer: false,
+      })),
+      ...trainerRows.map((r) => ({
+        id: r.id,
+        storageKey: r.storage_key,
+        isTrainer: true,
+      })),
+    ];
+    if (items.length === 0) return { items: [], unsharedKeys: [] };
+
+    const ids = items.map((i) => i.id);
+    const keys = [...new Set(items.map((i) => i.storageKey))];
     const shared = new Set(
       (
         await db.query<{ storage_key: string }>(
-          "SELECT DISTINCT storage_key FROM grad_artifacts WHERE storage_key = ANY($1::text[]) AND expired_at IS NULL",
-          [keys],
+          `SELECT DISTINCT storage_key FROM grad_artifacts
+           WHERE storage_key = ANY($1::text[])
+             AND expired_at IS NULL
+             AND NOT (id = ANY($2::text[]))`,
+          [keys, ids],
         )
       ).map((r) => r.storage_key),
     );
 
-    return keys.filter((key) => !shared.has(key));
+    return {
+      items,
+      unsharedKeys: keys.filter((key) => !shared.has(key)),
+    };
+  },
+  finalizeExpiredCheckpoints: async ({ runIds, trainerIds, now }) => {
+    const iso = now.toISOString();
+    if (runIds.length > 0) {
+      await db.query(
+        `DELETE FROM grad_artifacts
+         WHERE kind = 'checkpoint' AND trainer_id IS NULL
+           AND id = ANY($1::text[])
+           AND expires_at IS NOT NULL AND expires_at <= $2::timestamptz`,
+        [[...runIds], iso],
+      );
+    }
+    if (trainerIds.length > 0) {
+      await db.query(
+        `UPDATE grad_artifacts
+         SET expired_at = $2::timestamptz
+         WHERE kind = 'checkpoint' AND trainer_id IS NOT NULL
+           AND id = ANY($1::text[])
+           AND expires_at IS NOT NULL AND expires_at <= $2::timestamptz
+           AND expired_at IS NULL`,
+        [[...trainerIds], iso],
+      );
+    }
   },
 
   createRelease: (input) =>

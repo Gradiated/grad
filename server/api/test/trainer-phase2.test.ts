@@ -1338,4 +1338,157 @@ describe("trainer phase 2", () => {
     expect(resumedAutoExpired.status).toBe(410);
     expect(resumedAutoExpired.body.code).toBe("checkpoint_expired");
   });
+
+  it("handles S3 delete failures during checkpoint expiry sweep without losing track, deletes outside DB locks, and upgrades same-seq close checkpoints to permanent", async () => {
+    const tr = await c.create({
+      model: "qwen/qwen3-1.7b",
+      checkpoint_ttl_s: 300,
+    });
+    const op1 = await c.submit(tr.id, "save_state", {
+      seq: 1,
+      ttl_s: 300,
+      metadata: { idx: 1 },
+    });
+    const op2 = await c.submit(tr.id, "save_state", {
+      seq: 2,
+      ttl_s: 300,
+      metadata: { idx: 2 },
+    });
+    expect([op1.status, op2.status]).toEqual([202, 202]);
+
+    const job = await c.claim();
+    await c.next(job, 0);
+    // Worker passes only metadata (omits ttl_s): server must still pick up ttl_s from op.request.
+    const up1 = await c.worker.upload(job, "checkpoint", "s3-fail-1");
+    const st1 = await c.worker.call<{
+      checkpoint_id: string;
+      expires_at: string | null;
+    }>(`/v1/trainer-jobs/${job.id}/states`, {
+      ...c.worker.ref(job),
+      seq: 1,
+      step: 1,
+      upload_id: up1,
+      reason: "save_state",
+      metadata: { idx: 1 },
+    });
+    expect(st1.status).toBe(200);
+    expect(st1.body.expires_at).not.toBeNull();
+    await c.result(job, 1, { step: 1, checkpoint_id: st1.body.checkpoint_id });
+
+    await c.next(job, 1);
+    const ckpt2 = await c.saveState(job, 2, "save_state", 2);
+    await c.result(job, 2, { step: 2, checkpoint_id: ckpt2 });
+
+    // Autosave at seq 3 (300s TTL) followed by close at the SAME seq 3 must become permanent!
+    const ckptAuto3 = await c.saveState(job, 3, "autosave", 3);
+    const rowAuto3 = await t.deps.store.artifacts.getCheckpoint(
+      "ws_a",
+      ckptAuto3,
+    );
+    expect(rowAuto3?.expires_at).not.toBeNull();
+    const ckptClose3 = await c.saveState(job, 3, "close", 3);
+    expect(ckptClose3).toBe(ckptAuto3);
+    const rowClose3 = await t.deps.store.artifacts.getCheckpoint(
+      "ws_a",
+      ckptClose3,
+    );
+    expect(rowClose3?.expires_at).toBeNull();
+
+    const row1 = await t.deps.store.artifacts.getCheckpoint(
+      "ws_a",
+      st1.body.checkpoint_id,
+    );
+    const row2 = await t.deps.store.artifacts.getCheckpoint("ws_a", ckpt2);
+    expect(row1).not.toBeNull();
+    expect(row2).not.toBeNull();
+
+    // Advance past 300s and inject a transient S3 delete failure on row1's blob only.
+    t.clock.advanceSeconds(350);
+    const origDelete = t.deps.storage.delete.bind(t.deps.storage);
+    let failFirst = true;
+    let dbLockCheckedDuringDelete = false;
+    t.deps.storage.delete = async (key: string) => {
+      // Prove S3 delete runs outside any trainer DB lock.
+      await t.deps.store.transaction(async () => {
+        const locked = await t.deps.store.trainers.lock(tr.id);
+        if (locked !== null) dbLockCheckedDuringDelete = true;
+      });
+      if (failFirst && key === row1!.storage_key) {
+        throw new Error("simulated S3 503");
+      }
+      return origDelete(key);
+    };
+    try {
+      await t.services.maintenance.tick();
+      expect(dbLockCheckedDuringDelete).toBe(true);
+
+      // row2 succeeded (blob gone, tombstone expired_at set) even though row1 failed!
+      expect(await t.deps.storage.head(row2!.storage_key)).toBeNull();
+      const r2After = await t.deps.store.artifacts.getCheckpoint("ws_a", ckpt2);
+      expect(r2After?.expired_at).not.toBeNull();
+
+      // row1 failed S3 delete -> NOT tombstoned yet (will be retried!), blob still there,
+      // AND from_checkpoint STILL rejects with 410 checkpoint_expired!
+      expect(await t.deps.storage.head(row1!.storage_key)).not.toBeNull();
+      const r1Mid = await t.deps.store.artifacts.getCheckpoint(
+        "ws_a",
+        st1.body.checkpoint_id,
+      );
+      expect(r1Mid?.expired_at).toBeNull();
+      const resMid = await t.json<{ code: string }>("/v1/trainers", {
+        body: { from_checkpoint: st1.body.checkpoint_id, max_cost_usd: 5 },
+      });
+      expect(resMid.status).toBe(410);
+      expect(resMid.body.code).toBe("checkpoint_expired");
+
+      // Next sweep after S3 recovers retries row1, deletes its blob, and sets expired_at.
+      failFirst = false;
+      const report2 = await t.services.maintenance.tick();
+      expect(report2.deletedCheckpoints).toBeGreaterThanOrEqual(1);
+      expect(await t.deps.storage.head(row1!.storage_key)).toBeNull();
+      const r1Done = await t.deps.store.artifacts.getCheckpoint(
+        "ws_a",
+        st1.body.checkpoint_id,
+      );
+      expect(r1Done?.expired_at).not.toBeNull();
+    } finally {
+      t.deps.storage.delete = origDelete;
+    }
+
+    // Same-seq close checkpoint survives 100 days and remains resumable.
+    t.clock.advanceSeconds(100 * 86_400);
+    await t.services.maintenance.tick();
+    const r3Final = await t.deps.store.artifacts.getCheckpoint(
+      "ws_a",
+      ckptClose3,
+    );
+    expect(r3Final?.expired_at).toBeNull();
+    expect(await t.deps.storage.head(r3Final!.storage_key)).not.toBeNull();
+    const res3 = await t.json("/v1/trainers", {
+      body: { from_checkpoint: ckptClose3, max_cost_usd: 5 },
+    });
+    expect(res3.status).toBe(202);
+  });
+
+  it("calibrates sft/rl/dpo for every builtin trainable causal LM without leaking rl into TrainableModel.recipes", async () => {
+    const models = t.deps.catalog.list();
+    for (const m of models) {
+      expect(m.recipes as string[]).not.toContain("rl");
+      if (
+        m.family === "llm" &&
+        m.recipes.includes("sft") &&
+        !m.id.startsWith("test/")
+      ) {
+        expect(m.calibrated_lrs.sft).toBeGreaterThan(0);
+        expect(m.calibrated_lrs.rl).toBeGreaterThan(0);
+        expect(m.calibrated_lrs.dpo).toBeGreaterThan(0);
+      }
+    }
+    for (const evalOnly of ["qwen/qwen3-32b", "google/gemma-4-31b-it"]) {
+      const m = t.deps.catalog.find(evalOnly);
+      expect(m).toBeDefined();
+      expect(m?.recipes).toEqual([]);
+      expect(m?.calibrated_lrs).toEqual({});
+    }
+  });
 });

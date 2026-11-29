@@ -2,6 +2,7 @@ import type { Artifact, Checkpoint } from "../contracts.js";
 import type { AppDependencies } from "../deps.js";
 import { conflict, notFound } from "../errors.js";
 import { ObjectNotFoundError } from "../storage/types.js";
+import { log } from "../telemetry/log.js";
 import type {
   CheckpointRecord,
   Page,
@@ -220,15 +221,37 @@ export const createCheckpointService = (
     },
 
     collectExpired: async (now) => {
-      const runKeys = await store.artifacts.deleteExpiredCheckpoints(now, 100);
-      const trainerKeys = await store.artifacts.expireTrainerCheckpoints(
-        now,
-        100,
-      );
-      const keys = [...new Set([...runKeys, ...trainerKeys])];
-      for (const key of keys) await storage.delete(key);
+      const { items, unsharedKeys } =
+        await store.artifacts.listExpiredCheckpoints(now, 100);
+      if (items.length === 0) return 0;
 
-      return keys.length;
+      const unshared = new Set(unsharedKeys);
+      const deletedKeys = new Set<string>();
+      for (const key of unsharedKeys) {
+        try {
+          await storage.delete(key);
+          deletedKeys.add(key);
+        } catch (error) {
+          log("warn", "expired checkpoint blob delete failed; will retry", {
+            key,
+            error,
+          });
+        }
+      }
+
+      const ready = items.filter(
+        (item) =>
+          !unshared.has(item.storageKey) || deletedKeys.has(item.storageKey),
+      );
+      if (ready.length > 0) {
+        await store.artifacts.finalizeExpiredCheckpoints({
+          runIds: ready.filter((i) => !i.isTrainer).map((i) => i.id),
+          trainerIds: ready.filter((i) => i.isTrainer).map((i) => i.id),
+          now,
+        });
+      }
+
+      return deletedKeys.size;
     },
   };
 };

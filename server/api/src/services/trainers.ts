@@ -200,6 +200,9 @@ const sampleKey = (request: Record<string, unknown>): string | null => {
   const { prompts: _, ...rest } = request;
   const config: Record<string, unknown> = {
     ...rest,
+    num_samples: rest.num_samples ?? 1,
+    temperature: rest.temperature ?? 1,
+    top_p: rest.top_p ?? 1,
     top_k: rest.top_k ?? null,
     top_logprobs: rest.top_logprobs ?? 0,
     prompt_logprobs: rest.prompt_logprobs ?? false,
@@ -1202,7 +1205,9 @@ export const createTrainerService = (
       if (type === "optim_step" && request.lr === "auto") {
         const objective =
           typeof request.objective === "string" ? request.objective : "sft";
-        const calibrated = catalog.find(t0.model)?.calibrated_lrs?.[objective];
+        const lrs = catalog.find(t0.model)?.calibrated_lrs;
+        const calibrated =
+          lrs && Object.hasOwn(lrs, objective) ? lrs[objective] : undefined;
         if (calibrated === undefined) {
           throw invalid(
             "uncalibrated_model",
@@ -1917,18 +1922,18 @@ export const createTrainerService = (
       let reqMeta = body.metadata;
       if (
         body.reason === "save_state" &&
-        reqTtl === undefined &&
-        reqMeta === undefined
+        (reqTtl === undefined || reqMeta === undefined)
       ) {
         const op = await store.trainers.getOpBySeq(id, body.seq);
         if (op?.type === "save_state" && op.request) {
           if (
-            typeof op.request.ttl_s === "number" ||
-            op.request.ttl_s === null
+            reqTtl === undefined &&
+            (typeof op.request.ttl_s === "number" || op.request.ttl_s === null)
           ) {
             reqTtl = op.request.ttl_s;
           }
           if (
+            reqMeta === undefined &&
             op.request.metadata &&
             typeof op.request.metadata === "object" &&
             !Array.isArray(op.request.metadata)
