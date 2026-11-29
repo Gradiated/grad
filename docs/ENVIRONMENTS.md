@@ -2,7 +2,7 @@
 
 An **environment** runs your multi-turn task, tools, and local scorers **on your own machine or in your CI** — never on `grad`'s servers. Only model turns and finished eval outputs cross the wire.
 
-- **RL training loops:** roll out against a live [`Trainer`](TRAINER_API.md) or frozen `trainer.snapshot()`, compute group advantages, and train with `losses.PPO` or `losses.ImportanceSampling`.
+- **RL training loops:** roll out against a live [`Trainer`](TRAINER_API.md) or frozen `trainer.snapshot()`, compute group advantages, and train with `losses.PPO` (recommended default for async/stale rollouts), `losses.ImportanceSampling`, `losses.CISPO`, or `losses.DRO`.
 - **Agent evals (`mode: "env"`):** roll out one or more policies against the same environment, post outputs and trajectories to `grad-server`, let the eval worker run any `Judge` items over the trajectories, and gate pull requests in CI with confidence intervals and exit codes.
 
 The `Environment` classes, rollout runner, advantage estimators, and `grad eval --env` runner are **Python-only** because your environment and tool functions execute in-process. TypeScript, Go, and Rust ship full wire parity for RL losses, snapshots, `continue` prompts, `ops/wait`, and the env-eval / gate endpoints (see [docs/TRAINER_API.md](TRAINER_API.md) for a 20-line TypeScript multi-turn loop).
@@ -241,9 +241,9 @@ with trainer.snapshot() as snap, snap.proxy(thinking="auto", preserve_thinking=F
     trainer.forward_backward(batch, loss=losses.PPO())
 ```
 
-- **Endpoints:** `GET /v1/models`, `POST /v1/chat/completions` (OpenAI non-streaming + SSE streaming), and `POST /v1/messages` (Anthropic non-streaming + SSE streaming, translating `system`, `thinking`, `tool_use`, and `tool_result` blocks).
-- **Automatic `continue` alignment:** sessions are keyed by `X-Grad-Session` or `X-Session-Id` (default `"default"`). Whenever a request's messages extend the session's previous turn, the proxy sends a `continue` prompt with the prior token segment and appends exact `(prompt_tokens, tokens, logprobs)` into `Trajectory.segments` (starting a new segment on `reset=True`). Starting a non-extending conversation archives the previous trajectory in that session.
-- **Zero extra dependencies:** runs on stdlib `ThreadingHTTPServer` bound to `127.0.0.1` by default, with a 16 MiB request body limit and OpenAI/Anthropic error envelopes. `trainer.proxy(...)` takes a fresh snapshot and releases it on exit.
+- **Endpoints:** `GET /v1/models`, `POST /v1/chat/completions` (OpenAI non-streaming + SSE streaming, `n >= 1` capturing all branches, `top_k`, and HTTP/1.1 `Transfer-Encoding: chunked`), and `POST /v1/messages` (Anthropic non-streaming + SSE streaming, translating `system`, `thinking`, `tool_use`, `tool_result`, and `top_k`).
+- **Automatic `continue` alignment:** sessions are keyed by `X-Grad-Session` or `X-Session-Id` (default `"default"`). Whenever a request's messages extend a session's previous turn (including any branch from an `n > 1` call), the proxy sends a `continue` prompt with the prior token segment and appends exact `(prompt_tokens, tokens, logprobs)` into `Trajectory.segments` (starting a new segment on `reset=True`). Starting a non-extending conversation archives the previous trajectory in that session.
+- **Zero extra dependencies:** runs on stdlib `ThreadingHTTPServer` bound to `127.0.0.1` by default (emitting a warning if bound to a non-loopback address), with a 16 MiB request body limit and OpenAI/Anthropic error envelopes. `trainer.proxy(...)` takes a fresh snapshot and releases it on exit (`grad.cli proxy` handles both `SIGINT` and `SIGTERM`).
 - **CLI:** launch from a terminal with `python -m grad.cli proxy --trainer trn_... [--snapshot SEQ] [--port 0] [--json]`.
 
 ### `inspect-ai` model provider (`grad-sdk[inspect]`)

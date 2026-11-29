@@ -767,6 +767,9 @@ func TestTrainerOptimStepAutoLR(t *testing.T) {
 	if body["lr"] != "auto" || body["objective"] != "rl" {
 		t.Fatalf("optim_step body = %v", body)
 	}
+	if _, err := tr.OptimStep(ctx, grad.AdamW{AutoLR: true, LR: 1e-4}).Result(ctx); err == nil {
+		t.Fatal("expected error when both AutoLR and LR are set")
+	}
 }
 
 func TestTrainerSnapshotSamplesOnTheLane(t *testing.T) {

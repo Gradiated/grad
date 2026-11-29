@@ -611,6 +611,11 @@ describe("Trainer phase 2", () => {
         { tokenId: 4, logprob: -1.5 },
       ],
     ]);
+    // topLogprobs: 0 is omitted, while negative values are forwarded (not silently dropped).
+    await trainer.sample([[1, 2, 3]], { maxTokens: 4, topLogprobs: 0 });
+    expect(server.lastBody<Record<string, unknown>>("POST", `${T}/sample`)).not.toHaveProperty("top_logprobs");
+    await trainer.sample([[1, 2, 3]], { maxTokens: 4, topLogprobs: -1 });
+    expect(server.lastBody<Record<string, unknown>>("POST", `${T}/sample`)).toMatchObject({ top_logprobs: -1 });
   });
 
   it("sends checkpointTtlS on create and ttlS + metadata on saveState", async () => {

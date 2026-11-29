@@ -249,6 +249,7 @@ func TestRecipesSendOnlyUserSetFields(t *testing.T) {
 		{grad.SFTRecipe{Common: grad.Common{Adapter: grad.LoRA{Rank: 16}, LR: 1e-4, LRScale: 2, Epochs: 2, Schedule: "cosine", Warmup: 0.1, TrainOn: "all_assistant", Thinking: "off", PreserveThinking: true, Reduction: "per_token", Select: "last", CheckpointTTLDays: 7}, MergeOnExport: true},
 			`{"kind":"sft","adapter":{"kind":"lora","rank":16,"merge_on_export":true},"lr":0.0001,"lr_scale":2,"epochs":2,"schedule":"cosine","warmup":0.1,"train_on":"all_assistant","thinking":"off","preserve_thinking":true,"reduction":"per_token","select":"last","checkpoint_ttl_days":7}`},
 		{grad.SFTRecipe{Common: grad.Common{Optimizer: &grad.AdamW{LR: 1e-4}}}, `{"kind":"sft","lr":0.0001,"optimizer":{"kind":"adamw","betas":[0.9,0.95],"weight_decay":0,"grad_clip":1}}`},
+		{grad.SFTRecipe{Common: grad.Common{Optimizer: &grad.AdamW{AutoLR: true}}}, `{"kind":"sft","lr":"auto","optimizer":{"kind":"adamw","betas":[0.9,0.95],"weight_decay":0,"grad_clip":1}}`},
 		{grad.DPORecipe{Common: grad.Common{Model: "fast-diff-merge@sft-v1"}, Beta: 0.3}, `{"kind":"dpo","model":"fast-diff-merge@sft-v1","beta":0.3}`},
 		{grad.RouterRecipe{Models: []string{"a", "b"}, Rubric: "resolved"}, `{"kind":"router","models":["a","b"],"rubric":"resolved"}`},
 		{grad.EmbeddingRecipe{Pool: "mean"}, `{"kind":"embedding","pool":{"kind":"mean"}}`},
@@ -273,6 +274,9 @@ func TestRecipesSendOnlyUserSetFields(t *testing.T) {
 	for _, bad := range []grad.Recipe{
 		grad.SFTRecipe{MergeOnExport: true, Common: grad.Common{Adapter: grad.PrefixKV{}}},
 		grad.SFTRecipe{Common: grad.Common{LR: 1e-3, Optimizer: &grad.AdamW{LR: 1e-4}}},
+		grad.SFTRecipe{Common: grad.Common{Optimizer: &grad.AdamW{Objective: "rl"}}},
+		grad.SFTRecipe{Common: grad.Common{Optimizer: &grad.AdamW{AutoLR: true, LR: 1e-4}}},
+		grad.SFTRecipe{Common: grad.Common{LR: 1e-3, Optimizer: &grad.AdamW{AutoLR: true}}},
 		grad.RouterRecipe{Models: []string{"a", "b"}, Rubric: grad.Scorer{Name: "mine", Fn: func(context.Context, grad.ScoreInput) (float64, error) { return 1, nil }}},
 		grad.RouterRecipe{Rubric: grad.Judge{Name: "j", Model: "m"}},
 		grad.RouterRecipe{Rubric: 42},

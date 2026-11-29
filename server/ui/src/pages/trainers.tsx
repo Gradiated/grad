@@ -173,8 +173,12 @@ export const opOutcome = (op: TrainerOp): string => {
     }
     case "forward":
       return r.loss === null ? `${int(r.logprobs.length)} log-prob rows` : `loss ${num(r.loss)}`;
-    case "optim_step":
-      return r.skipped ? `step ${int(r.step)} · skipped (no gradients)` : `step ${int(r.step)} · grad_norm ${num(r.gradNorm)}`;
+    case "optim_step": {
+      if (r.skipped) return `step ${int(r.step)} · skipped (no gradients)`;
+      const parts = [`step ${int(r.step)}`, `grad_norm ${num(r.gradNorm)}`];
+      if (r.lr !== undefined) parts.push(`lr ${num(r.lr)}`);
+      return parts.join(" · ");
+    }
     case "sample":
       return `${int(r.results.reduce((n, p) => n + p.samples.length, 0))} samples`;
     case "save_state": {

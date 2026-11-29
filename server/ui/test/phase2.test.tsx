@@ -667,5 +667,24 @@ describe("trainer phase 2 UI: utilization, snapshots, release, closing and op la
     await waitFor(() => expect(container.textContent).toContain("ckpt_9"));
     expect(container.textContent).toContain("auto TTL 60 min");
     expect(container.textContent).toContain("2 metadata keys");
+    expect(
+      opOutcome({
+        id: "op_opt_1",
+        trainerId: "trn_ttl_1",
+        lane: "train",
+        seq: 10,
+        snapshotSeq: null,
+        type: "optim_step",
+        status: "done",
+        result: { type: "optim_step", step: 25, gradNorm: 0.4, skipped: false, lr: 4e-5 },
+        resultUrl: null,
+        error: null,
+        usage: { tokens: 0, costUsd: 0 },
+        computeMs: 12,
+        createdAt: "2026-11-29T10:00:00Z",
+        startedAt: "2026-11-29T10:00:00Z",
+        finishedAt: "2026-11-29T10:00:01Z",
+      } as TrainerOp),
+    ).toBe("step 25 · grad_norm 0.4 · lr 4.00e-5");
   });
 });

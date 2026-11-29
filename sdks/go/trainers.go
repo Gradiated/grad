@@ -278,6 +278,9 @@ func (o AdamW) optimStep(seq int) (*generated.OptimStepRequest, error) {
 	var lr any
 	var objective *generated.OptimStepObjective
 	if o.AutoLR {
+		if o.LR != 0 {
+			return nil, newError("invalid_optimizer", "OptimStep AdamW cannot set both AutoLR and LR")
+		}
 		lr = "auto"
 	} else {
 		if o.LR <= 0 {

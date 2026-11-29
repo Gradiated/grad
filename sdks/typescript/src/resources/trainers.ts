@@ -833,7 +833,7 @@ const sampleBody = (prompts: readonly PromptInput[] | TokenArray, options: Sampl
   temperature: options.temperature ?? 1,
   topP: options.topP ?? 1,
   ...(options.topK !== undefined && options.topK !== null ? { topK: options.topK } : {}),
-  ...(options.topLogprobs !== undefined && options.topLogprobs > 0 ? { topLogprobs: options.topLogprobs } : {}),
+  ...(options.topLogprobs !== undefined && options.topLogprobs !== 0 ? { topLogprobs: options.topLogprobs } : {}),
   ...(options.promptLogprobs ? { promptLogprobs: true } : {}),
   ...(options.stop !== undefined ? { stop: options.stop } : {}),
   ...(options.seed !== undefined ? { seed: options.seed } : {}),

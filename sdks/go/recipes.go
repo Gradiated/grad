@@ -227,7 +227,18 @@ func (c Common) spec(kind generated.RecipeKind) (RecipeSpec, error) {
 		if o.Eps != 0 && o.Eps != 1e-8 {
 			return s, newError("unsupported_recipe_option", "AdamW.Eps is a trainer setting; recipes train with eps 1e-8")
 		}
-		if o.LR != 0 {
+		if o.Objective != "" {
+			return s, newError("unsupported_recipe_option", "AdamW.Objective is a trainer setting; recipes pick their own objective")
+		}
+		if o.AutoLR && o.LR != 0 {
+			return s, newError("invalid_optimizer", "AdamW cannot set both AutoLR and LR")
+		}
+		if o.AutoLR {
+			if c.LR != nil && c.LR != "auto" {
+				return s, fmt.Errorf("grad: LR %v conflicts with AdamW.AutoLR", c.LR)
+			}
+			s.LR = "auto"
+		} else if o.LR != 0 {
 			if c.LR != nil && c.LR != o.LR {
 				return s, fmt.Errorf("grad: LR %v conflicts with AdamW.LR %v", c.LR, o.LR)
 			}

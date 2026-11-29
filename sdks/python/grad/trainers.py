@@ -652,7 +652,7 @@ def _sample_body(
     }
     if top_k is not None:
         body["top_k"] = top_k
-    if top_logprobs is not None and top_logprobs > 0:
+    if top_logprobs is not None and top_logprobs != 0:
         body["top_logprobs"] = top_logprobs
     if prompt_logprobs:
         body["prompt_logprobs"] = True

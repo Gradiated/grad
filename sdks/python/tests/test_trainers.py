@@ -1172,6 +1172,11 @@ class ResultAndPollResilience(unittest.TestCase):
             out.results[0].samples[0].top_logprobs,
             [[{"token_id": 9, "logprob": -0.2}, {"token_id": 4, "logprob": -1.5}]],
         )
+        # top_logprobs=0 is omitted, while negative values are forwarded (not silently dropped).
+        trainer.sample([[1, 2, 3]], max_tokens=4, top_logprobs=0)
+        self.assertNotIn("top_logprobs", [s for s in sender.sent if s.method == "POST" and s.path.endswith("/sample")][-1].json)
+        trainer.sample([[1, 2, 3]], max_tokens=4, top_logprobs=-1)
+        self.assertEqual([s for s in sender.sent if s.method == "POST" and s.path.endswith("/sample")][-1].json["top_logprobs"], -1)
 
     def test_checkpoint_ttl_and_save_state_metadata(self) -> None:
         trainer, server, sender = setup()

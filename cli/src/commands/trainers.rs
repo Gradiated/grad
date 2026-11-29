@@ -181,10 +181,16 @@ pub(crate) fn op_outcome(op: &TrainerOp) -> String {
             None => format!("{} log-prob rows", r.logprobs.as_ref().map_or(0, Vec::len)),
         },
         "optim_step" if r.skipped == Some(true) => "skipped (no gradients)".into(),
-        "optim_step" => format!(
-            "grad_norm {}",
-            r.grad_norm.map(num).unwrap_or_else(|| "-".into())
-        ),
+        "optim_step" => {
+            let gn = format!(
+                "grad_norm {}",
+                r.grad_norm.map(num).unwrap_or_else(|| "-".into())
+            );
+            match r.lr {
+                Some(lr) => format!("{gn}, lr {}", num(lr)),
+                None => gn,
+            }
+        }
         "sample" => format!(
             "{} samples",
             r.results
@@ -407,6 +413,10 @@ mod tests {
             (
                 json!({"type": "optim_step", "status": "done", "result": {"type": "optim_step", "step": 3, "grad_norm": 0.5, "skipped": false}}),
                 "grad_norm 0.5",
+            ),
+            (
+                json!({"type": "optim_step", "status": "done", "result": {"type": "optim_step", "step": 4, "grad_norm": 0.25, "skipped": false, "lr": 0.00004}}),
+                "grad_norm 0.25, lr 4.0e-5",
             ),
             (
                 json!({"type": "optim_step", "status": "done", "result": {"type": "optim_step", "step": 3, "grad_norm": null, "skipped": true}}),
