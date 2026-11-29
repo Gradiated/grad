@@ -482,10 +482,15 @@ func TestTrainerParity(t *testing.T) {
 			jsonValue(202, op)(w, r, body)
 		}
 	}
+	closed := map[string]any{}
+	for k, v := range fx.Trainer {
+		closed[k] = v
+	}
+	closed["status"] = "closed"
 	routes := map[string]route{
 		"POST /v1/trainers":       jsonValue(202, fx.Trainer),
 		"GET /v1/trainers":        jsonValue(200, map[string]any{"data": []any{}, "next_cursor": nil}),
-		"POST " + base + "/close": jsonValue(200, fx.Trainer),
+		"POST " + base + "/close": jsonValue(200, closed),
 		"GET " + base + "/ops":    jsonValue(200, map[string]any{"data": []any{}, "next_cursor": nil}),
 		"POST " + base + "/*":     ops,
 	}

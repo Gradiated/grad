@@ -115,7 +115,7 @@ tr, err := c.Trainers.Create(ctx, grad.TrainerParams{Model: "qwen/qwen3-8b", Max
 if err != nil {
 	return err
 }
-defer tr.Close(context.Background(), false) // runs the ops already sent, saves the state, frees the GPU
+defer tr.Close(context.Background(), false) // runs the ops already sent, saves the state (tr.LastCheckpoint), frees the GPU; waits until closed
 
 chat := grad.Datum{Messages: []grad.Message{{Role: "user", Content: "Hi"}, {Role: "assistant", Content: "Hello!"}}}
 fb := tr.ForwardBackward(ctx, []grad.Datum{chat}, nil) // nil: grad.CrossEntropy{}
@@ -135,7 +135,10 @@ Token datums are `grad.Datum{Tokens: []int32, Weights: []float32}` for
 `ctx` on an op method bounds waiting for its turn to be sent; once sent, its POST
 finishes. A failed op's `Result` returns a `*grad.TrainerOpError` (`Code`
 `trainer_lost`, `invalid_datum`, ..., `Details`), and a refused POST
-(`budget_exceeded`, `datum_too_long`) its `*grad.APIError` without using up the seq.
+(`budget_exceeded`, `datum_too_long`, `seq_conflict`) its `*grad.APIError` without using up the seq;
+after a `seq_conflict` or a POST with no answer, the next op re-reads the trainer's `next_seq`.
+`tr.Step` follows each `OptimStep` result read. Start the next stage from an export with
+`TrainerParams{Model: exported.Artifact.Ref()}`.
 `CustomLoss` (a loss written in PyTorch) is Python only: it needs torch on the
 client. In Go, compute the gradient yourself and send it as `Coefficients` with
 `grad.Linear{}`.

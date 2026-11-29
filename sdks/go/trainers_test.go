@@ -515,3 +515,130 @@ func TestTrainerArgumentErrorsAndClose(t *testing.T) {
 		t.Fatalf("status %s", tr.Status)
 	}
 }
+
+func TestTrainerSeqConflictResyncsTheNextOp(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	tr := createTrainer(t, ft.client(t))
+	ft.nextSeq = 4 // another sender (or a POST whose caller gave up after it landed) took 1..3
+	if _, err := tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{1, 2}}}, nil).Result(ctx); err == nil {
+		t.Fatal("want seq_conflict")
+	}
+	if _, err := tr.OptimStep(ctx, grad.AdamW{LR: 1e-4}).Result(ctx); err != nil {
+		t.Fatalf("the op after a seq_conflict: %v", err)
+	}
+	if got := fmt.Sprint(ft.postSeqs()); got != "[1 4]" {
+		t.Fatalf("POST seqs %s, want [1 4]", got)
+	}
+}
+
+func TestTrainerLostAnswerAtAnotherSendersSeqFails(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	tr := createTrainer(t, ft.client(t, grad.WithMaxRetries(0)))
+	// Another sender's op lands at seq 1 and this POST's answer is lost.
+	other := func(w http.ResponseWriter, r *http.Request, body []byte) {
+		ft.inject = nil
+		ft.mu.Unlock()
+		ft.post("forward_backward", httptestRecorder{}, r, []byte(`{"seq":1,"data":[],"loss":{"type":"linear"}}`))
+		ft.mu.Lock()
+		problem(502, "bad_gateway")(w, r, body)
+	}
+	ft.inject = []route{other}
+	mine := tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{1, 2}}}, nil)
+	next := tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{1, 2}}}, nil)
+	if _, err := mine.Result(ctx); err == nil {
+		t.Fatal("an op whose seq another sender took must fail, not resolve with the other op")
+	}
+	if _, err := next.Result(ctx); err != nil {
+		t.Fatalf("the op after: %v", err)
+	}
+	if len(ft.ops) != 2 {
+		t.Fatalf("%d ops on the server, want 2", len(ft.ops))
+	}
+}
+
+func TestTrainerAwaitingTheLastOpLongPollsIt(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	tr := createTrainer(t, ft.client(t))
+	const n = 10
+	// Ops finish one per waiting listing (it answers when the next op is done), or up to the op a
+	// waiting by-id GET names; nothing finishes until all n are queued.
+	gate := -1
+	waited := func() []string {
+		var out []string
+		for _, r := range ft.f.requests()[gate:] {
+			if q, _ := url.ParseQuery(r.Query); r.Method == "GET" && strings.HasPrefix(r.Path, ft.base+"/ops") && q.Get("wait") != "" {
+				out = append(out, r.Path)
+			}
+		}
+		return out
+	}
+	ft.finish = func(seq int) bool {
+		if gate < 0 && len(ft.ops) == n {
+			gate = len(ft.f.requests())
+		}
+		if gate < 0 {
+			return false
+		}
+		upTo := 0
+		for _, p := range waited() {
+			if p == ft.base+"/ops" {
+				upTo++
+			} else if id, err := strconv.Atoi(p[strings.LastIndex(p, "_")+1:]); err == nil {
+				upTo = max(upTo, id)
+			}
+		}
+		return seq <= upTo
+	}
+	var futures []*grad.OpFuture[grad.ForwardBackwardResult]
+	for range n {
+		futures = append(futures, tr.ForwardBackward(ctx, []grad.Datum{{Tokens: []int32{1, 2}}}, nil))
+	}
+	if _, err := futures[n-1].Result(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gets := 0
+	for _, r := range ft.f.requests()[gate:] {
+		if r.Method == "GET" && strings.HasPrefix(r.Path, ft.base+"/ops") {
+			gets++
+		}
+	}
+	if gets > 3 {
+		t.Fatalf("%d op GETs to read the last of %d ops, want at most 3", gets, n)
+	}
+	for _, f := range futures {
+		if !f.Done() {
+			t.Fatal("every earlier future settles with the last")
+		}
+	}
+}
+
+func TestTrainerCloseWaitsUntilClosedAndStepFollowsOptimStep(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	tr := createTrainer(t, ft.client(t))
+	if r, err := tr.OptimStep(ctx, grad.AdamW{LR: 1e-4}).Result(ctx); err != nil || tr.Step != r.Step || r.Step == 0 {
+		t.Fatalf("Step %d after optim_step %+v %v", tr.Step, r, err)
+	}
+	reads := 0
+	ft.f.routes["POST "+ft.base+"/close"] = jsonValue(200, ft.fx.Trainer) // still running its ops
+	ft.f.routes["GET "+ft.base] = func(w http.ResponseWriter, r *http.Request, body []byte) {
+		out := map[string]any{}
+		for k, v := range ft.fx.Trainer {
+			out[k] = v
+		}
+		reads++
+		if reads >= 2 {
+			out["status"], out["last_checkpoint"] = "closed", "ckpt_final"
+		}
+		jsonValue(200, out)(w, r, body)
+	}
+	if err := tr.Close(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if tr.Status != "closed" || tr.LastCheckpoint == nil || *tr.LastCheckpoint != "ckpt_final" || reads != 2 {
+		t.Fatalf("after Close: %s %v (%d reads)", tr.Status, tr.LastCheckpoint, reads)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Gradiated/grad/sdks/go/generated"
@@ -297,6 +298,7 @@ func newTrainerOpError(op *TrainerOp) *TrainerOpError {
 // Every outstanding op of a trainer resolves through one long-poll.
 type OpFuture[T any] struct {
 	done   chan struct{}
+	waited atomic.Bool
 	mu     sync.Mutex
 	op     *TrainerOp
 	value  T
@@ -307,6 +309,7 @@ type OpFuture[T any] struct {
 // Result waits for the op and returns its result, a *TrainerOpError when it failed, or the
 // request error when it was never queued (an *APIError such as budget_exceeded).
 func (f *OpFuture[T]) Result(ctx context.Context) (T, error) {
+	f.waited.Store(true)
 	select {
 	case <-f.done:
 		return f.value, f.err
@@ -333,6 +336,9 @@ func (f *OpFuture[T]) Op() *TrainerOp {
 	return f.op
 }
 
+// awaited: someone waits in Result, so the long-poll waits on this op, not the next to finish.
+func (f *OpFuture[T]) awaited() bool { return f.waited.Load() }
+
 func (f *OpFuture[T]) track(op *TrainerOp) {
 	f.mu.Lock()
 	f.op = op
@@ -357,6 +363,7 @@ func (f *OpFuture[T]) resolve(raw json.RawMessage) {
 
 // settler is the type-erased side of an OpFuture.
 type settler interface {
+	awaited() bool
 	track(op *TrainerOp)
 	Op() *TrainerOp
 	fail(err error)
@@ -566,8 +573,9 @@ func (t *Trainer) Render(ctx context.Context, chats []Datum) *OpFuture[TrainerRe
 }
 
 // Close closes the trainer once every op method called so far has been sent: the server runs
-// them (abort: fails the unfinished ones instead), saves the final state and releases the GPU.
-// Idempotent; outstanding futures still resolve.
+// them, saves the final state (LastCheckpoint) and releases the GPU, and Close waits until it
+// has (Status closed or failed; ctx stops the wait, not the close). abort fails the unfinished
+// ops instead and returns at once. Idempotent; outstanding futures still resolve.
 func (t *Trainer) Close(ctx context.Context, abort bool) error {
 	t.mu.Lock()
 	for t.sending {
@@ -585,6 +593,17 @@ func (t *Trainer) Close(ctx context.Context, abort bool) error {
 	t.mu.Lock()
 	t.Trainer = *closed
 	t.mu.Unlock()
+	for !abort && closed.Status != generated.TrainerStatusClosed && closed.Status != generated.TrainerStatusFailed {
+		if err := t.c.sleep(ctx, closePoll); err != nil {
+			return err
+		}
+		if closed, err = api.GetTrainer(ctx, t.ID); err != nil {
+			return err
+		}
+		t.mu.Lock()
+		t.Trainer = *closed
+		t.mu.Unlock()
+	}
 	return nil
 }
 
@@ -670,17 +689,26 @@ func (t *Trainer) post(ctx context.Context, typ string, body func(seq int) (any,
 		return
 	}
 	if definite(err) {
+		// Another sender took this seq: the next op re-reads next_seq instead of conflicting forever.
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Code == "seq_conflict" {
+			t.resync = true
+		}
 		f.fail(err)
 		return
 	}
-	// No answer: the op may exist. The trainer's next_seq says whether it does.
+	// No answer: the op may exist. If next_seq moved past it, a resend of the same body returns
+	// it (another sender's op at this seq is a 409 instead, never mistaken for ours).
 	fresh, gerr := api.GetTrainer(sendCtx, t.ID)
 	if gerr != nil {
 		t.resync = true
 	} else if fresh.NextSeq > seq {
-		t.nextSeq = seq + 1
-		t.track(seq, f, nil)
-		return
+		if op, rerr := t.postOp(sendCtx, api, typ, req); rerr == nil {
+			t.nextSeq = seq + 1
+			t.track(seq, f, op)
+			return
+		}
+		t.resync = true
 	}
 	f.fail(err)
 }
@@ -757,11 +785,22 @@ func (t *Trainer) settle(f settler, op *TrainerOp) {
 		f.fail(newError("missing_result", "trainer op %s is done without a result; this is a server bug", op.ID))
 		return
 	}
+	if op.Type == generated.TrainerOpTypeOptimStep {
+		// Keep t.Step current without a Refresh.
+		var r struct{ Step int }
+		if json.Unmarshal(raw, &r) == nil {
+			t.mu.Lock()
+			t.Step = max(t.Step, r.Step)
+			t.mu.Unlock()
+		}
+	}
 	f.resolve(raw)
 }
 
 const (
 	longPollS = 30.0
+	// closePoll is how often Close re-reads the trainer while the server finishes and saves it.
+	closePoll = time.Second
 	// maxPollFailures failed long-polls in a row (each already retried) fail the futures: about 3 minutes.
 	maxPollFailures = 20
 )
@@ -814,6 +853,9 @@ func (t *Trainer) take(seq int) settler {
 }
 
 func (t *Trainer) pollOnce(ctx context.Context, lowest int) error {
+	if done, err := t.pollAwaited(ctx, lowest); done || err != nil {
+		return err
+	}
 	page, err := t.c.API.ListTrainerOps(ctx, t.ID, &generated.ListTrainerOpsParams{AfterSeq: ptr(lowest - 1), Wait: ptr(longPollS), Limit: ptr(200)})
 	if err != nil {
 		return err
@@ -851,6 +893,40 @@ func (t *Trainer) pollOnce(ctx context.Context, lowest int) error {
 		t.settle(f, op)
 	}
 	return nil
+}
+
+// pollAwaited waits on the lowest awaited op when an earlier one is still outstanding: its own
+// long-poll, then one listing (no wait) settles every op before it (they run in seq order).
+// Waiting on the listing instead would cost one request per op that finishes first. It reports
+// false when there is no such op.
+func (t *Trainer) pollAwaited(ctx context.Context, lowest int) (bool, error) {
+	t.mu.Lock()
+	target, f := math.MaxInt, settler(nil)
+	for seq, s := range t.outstanding {
+		if s.awaited() && seq < target {
+			target, f = seq, s
+		}
+	}
+	t.mu.Unlock()
+	if f == nil || target == lowest || f.Op() == nil {
+		return false, nil
+	}
+	op, err := t.c.API.GetTrainerOp(ctx, t.ID, f.Op().ID, &generated.GetTrainerOpParams{Wait: ptr(longPollS)})
+	if err != nil || !finished(op) {
+		return true, err
+	}
+	page, err := t.c.API.ListTrainerOps(ctx, t.ID, &generated.ListTrainerOpsParams{AfterSeq: ptr(lowest - 1), Limit: ptr(200)})
+	if err != nil {
+		return true, err
+	}
+	for _, done := range append(page.Data, *op) {
+		if finished(&done) {
+			if s := t.take(done.Seq); s != nil {
+				t.settle(s, &done)
+			}
+		}
+	}
+	return true, nil
 }
 
 // ---------------------------------------------------------------- service
