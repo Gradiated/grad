@@ -424,12 +424,81 @@ class Failures(unittest.TestCase):
             env.rollout_groups(CalcPolicy(), TASKS, group_size=0)
         with self.assertRaises(ValueError):
             env.rollout_groups(CalcPolicy(), TASKS, timeout_s=0)
+        with self.assertRaises(ValueError):
+            env.rollout_groups(CalcPolicy(), TASKS, max_turns=0)
         with self.assertRaises(TypeError):
             env.rollout_groups(object(), TASKS)
         with self.assertRaises(TypeError):
             env.rollout_groups(CalcPolicy(), [3])
         records = [{"prompt": "What is 2 * 3?", "expected_output": "6", "id": "r1"}]
         self.assertEqual(env.rollout_groups(CalcPolicy(), records, group_size=1)[0][0].reward, 1.0)
+
+    def test_async_tool_in_tools_environment_is_cancelled_on_timeout(self) -> None:
+        cancelled: list[str] = []
+
+        async def slow_calc(expression: str) -> str:
+            """Evaluate arithmetic slowly on 12 * 7."""
+            if "12 * 7" in expression:
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    cancelled.append(expression)
+                    raise
+            return calculator(expression)
+
+        env = environments.Tools([slow_calc], rubric=Rubric([Scorer("correct", fn=correct)]), max_turns=4)
+        env.functions = {"calculator": slow_calc}
+        # max_concurrency=1: if the hung async tool wasn't cancelled, task 1 would hit EnvironmentHung!
+        groups = env.rollout_groups(CalcPolicy(), TASKS[:2], group_size=1, max_concurrency=1, timeout_s=0.15)
+        self.assertEqual([g[0].finish_reason for g in groups], ["timeout", "done"])
+        self.assertEqual(len(cancelled), 1)
+
+    def test_fatal_error_does_not_hang_on_blocked_sibling_policy_call_and_runs_teardown(self) -> None:
+        release = threading.Event()
+        torn: list[str] = []
+
+        class Tracked(Environment[str]):
+            def setup(self, task: Task, rollout_id: str) -> str:
+                return str(task.id)
+
+            def teardown(self, handle: str) -> None:
+                torn.append(handle)
+
+        class FatalAndBlocked(CalcPolicy):
+            def turn(self, req: TurnRequest) -> TurnResult:
+                if "12 * 7" in req.messages[0]["content"]:
+                    time.sleep(0.05)
+                    raise TrainerOpError({"id": "op_1", "type": "sample", "seq": None, "error": {"code": "budget_exceeded", "message": "cap"}})
+                release.wait(10)
+                return super().turn(req)
+
+        with mock.patch.object(_rollouts, "TEARDOWN_S", 0.3):
+            start = time.monotonic()
+            with self.assertRaises(TrainerOpError) as ctx:
+                Tracked().rollout_groups(FatalAndBlocked(), TASKS[:2], group_size=1, max_concurrency=2)
+            elapsed = time.monotonic() - start
+        release.set()
+        self.assertEqual(ctx.exception.code, "budget_exceeded")
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(sorted(torn), ["t0", "t1"])
+
+    def test_empty_observation_with_done_false_fails_with_clear_error(self) -> None:
+        class EmptyObs(Environment[None]):
+            def step(self, handle: None, action: grad.Action) -> Observation:
+                return Observation(done=False)
+
+            def evaluate(self, handle: None, trajectory: Trajectory) -> float:
+                return 0.0
+
+        t = EmptyObs(max_turns=3).rollout_groups(CalcPolicy(), TASKS[:1], group_size=1)[0][0]
+        self.assertEqual(t.finish_reason, "error")
+        self.assertIn("done=False", t.error or "")
+
+    def test_reset_rate_ignores_zero_turn_failed_rollouts(self) -> None:
+        failed = [Trajectory(turns=0, finish_reason="error") for _ in range(3)]
+        ok = Trajectory(turns=3, finish_reason="done", metrics={"resets": 2.0})
+        m = grad.rollout_metrics([failed + [ok]])
+        self.assertEqual(m["reset_rate"], 1.0)
 
 
 def traj(reward: float | None, *, reason: str = "done", top_p: float = 1.0, temperature: float = 1.0, tokens: bool = True) -> Trajectory:
@@ -456,6 +525,26 @@ class Advantages(unittest.TestCase):
             advantages.RLOO()([1.0])
         with self.assertRaises(ValueError):
             advantages.GroupStd(min_std=0)
+        with self.assertRaises(ValueError):
+            advantages.GroupStd(min_std=float("inf"))
+        with self.assertRaises(ValueError):
+            advantages.GroupStd(min_std=True)  # type: ignore[arg-type]
+
+    def test_with_advantages_skip_zero_var_bool_and_non_finite_checks(self) -> None:
+        # skip_zero_var=True must use the default 1e-6 threshold, NOT numeric 1 (which would drop all [0, 1] rewards!).
+        batch = grad.with_advantages([[traj(1.0), traj(0.0)], [traj(0.5), traj(0.5)]], skip_zero_var=True)
+        self.assertEqual(len(batch), 2)
+        self.assertEqual((batch.metrics["groups_used"], batch.metrics["groups_skipped"]), (1.0, 1.0))
+        kept = grad.with_advantages([[traj(0.5), traj(0.5)]], skip_zero_var=False)
+        self.assertEqual(len(kept), 2)
+        with self.assertRaises(ValueError):
+            grad.with_advantages([[traj(1.0), traj(0.0)]], skip_zero_var=-0.1)
+        with self.assertRaises(ValueError):
+            grad.with_advantages([[traj(float("nan")), traj(1.0)]])
+        with self.assertRaises(ValueError):
+            grad.with_advantages([[traj(1.0), traj(0.0)]], lambda _r: [1.0])
+        with self.assertRaises(ValueError):
+            grad.with_advantages([[traj(1.0), traj(0.0)]], lambda _r: [float("nan"), 0.0])
 
     def test_with_advantages_builds_datums_and_drops_what_it_should(self) -> None:
         groups = [

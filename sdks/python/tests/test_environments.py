@@ -62,6 +62,19 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(params["properties"]["i"], {})
         self.assertNotIn("args", params["properties"])
 
+    def test_tool_schema_tolerates_unresolvable_local_annotation(self) -> None:
+        class LocalState:
+            pass
+
+        def my_tool(query: str, state: LocalState) -> str:
+            """Search."""
+            return query
+
+        schema = tool_schema(my_tool, skip=("state",))
+        self.assertEqual(schema["function"]["name"], "my_tool")
+        self.assertEqual(schema["function"]["parameters"]["required"], ["query"])
+        self.assertNotIn("state", schema["function"]["parameters"]["properties"])
+
     def test_base_environment_defaults_and_rubric_scoring(self) -> None:
         action = Action.from_message({"role": "assistant", "content": "x", "tool_calls": [{"function": {"name": "a", "arguments": "[1]"}}, {"function": {"name": "b", "arguments": ""}}]})
         self.assertEqual(action.tool_calls, [ToolCall("a", {"_raw": [1]}), ToolCall("b", {})])

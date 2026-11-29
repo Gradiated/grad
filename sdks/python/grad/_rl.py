@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import builtins
+import math
 from collections.abc import Iterable, Sequence
 from typing import Any
 
@@ -33,7 +34,17 @@ class Batch(builtins.list[Datum]):
         self.metrics = dict(metrics or {})
 
 
-def with_advantages(groups: Sequence[Sequence[Trajectory]], estimator: Any = None, *, skip_zero_var: float | None = 1e-6) -> Batch:
+def _skip_threshold(skip_zero_var: float | bool | None) -> float | None:
+    if skip_zero_var is True:
+        return 1e-6
+    if skip_zero_var is False or skip_zero_var is None:
+        return None
+    if not isinstance(skip_zero_var, (int, float)) or not math.isfinite(skip_zero_var) or skip_zero_var < 0:
+        raise ValueError(f"skip_zero_var must be a non-negative finite number, bool, or None, got {skip_zero_var!r}.")
+    return float(skip_zero_var)
+
+
+def with_advantages(groups: Sequence[Sequence[Trajectory]], estimator: Any = None, *, skip_zero_var: float | bool | None = 1e-6) -> Batch:
     """Turn rollout groups into a :class:`Batch`: each trajectory's advantage (``estimator`` of
     its group's rewards, default ``advantages.GroupStd()``) on every sampled token of each of its
     segments.
@@ -41,7 +52,8 @@ def with_advantages(groups: Sequence[Sequence[Trajectory]], estimator: Any = Non
     * Failed rollouts (``error``, ``timeout``) are dropped: an infrastructure fault is not the
       policy's. A group left with fewer than 2 is skipped.
     * A group whose rewards' standard deviation is below ``skip_zero_var`` is skipped (it has no
-      signal); ``None`` keeps it (its advantages are 0, which costs no compute but is billed).
+      signal); ``None`` or ``False`` keeps it (its advantages are 0, which costs no compute but is
+      billed), and ``True`` uses the default ``1e-6`` threshold.
     * It refuses rollouts sampled with ``top_p != 1`` (the logprobs are not the policy's),
       rollouts at different temperatures, and rollouts without tokens (``policies.OpenAI``).
 
@@ -49,6 +61,7 @@ def with_advantages(groups: Sequence[Sequence[Trajectory]], estimator: Any = Non
     more (``kl=``) without breaking calls.
     """
     estimator = advantages.GroupStd() if estimator is None else estimator
+    threshold = _skip_threshold(skip_zero_var)
     temperatures = set()
     datums: list[Datum] = []
     sources: list[tuple[str | None, int | None]] = []
@@ -64,13 +77,24 @@ def with_advantages(groups: Sequence[Sequence[Trajectory]], estimator: Any = Non
             if float(t.sampling.get("top_p", 1.0)) != 1.0:
                 raise ValueError(f"Rollout {t.rollout_id} was sampled with top_p={t.sampling.get('top_p')}: RL needs top_p=1 (the nucleus changes the distribution).")
             temperatures.add(float(t.sampling.get("temperature", 1.0)))
-        rewards = [float(t.reward or 0.0) for t in kept]
-        if len(kept) < 2 or (skip_zero_var is not None and _std(rewards) < skip_zero_var):
+        rewards: list[float] = []
+        for t in kept:
+            r = float(0.0 if t.reward is None else t.reward)
+            if not math.isfinite(r):
+                raise ValueError(f"Rollout {t.rollout_id} has non-finite reward {t.reward!r}.")
+            rewards.append(r)
+        if len(kept) < 2 or (threshold is not None and _std(rewards) < threshold):
             skipped += 1
             continue
+        advs = list(estimator(rewards))
+        if len(advs) != len(kept):
+            raise ValueError(f"Advantage estimator returned {len(advs)} values for a group of {len(kept)} rollouts.")
+        for t, a in zip(kept, advs):
+            if isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(a):
+                raise ValueError(f"Advantage estimator returned non-finite advantage {a!r} for rollout {t.rollout_id}.")
         used += 1
-        for t, a in zip(kept, estimator(rewards)):
-            for d in Datum.from_trajectory(t, a):
+        for t, a in zip(kept, advs):
+            for d in Datum.from_trajectory(t, float(a)):
                 datums.append(d)
                 sources.append((t.policy.get("trainer_id"), t.policy.get("snapshot_seq")))
     if len(temperatures) > 1:

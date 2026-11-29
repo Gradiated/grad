@@ -134,7 +134,7 @@ class Environment(Generic[H]):
         self.rubric: Rubric | None = None if rubric is None else coerce_rubric(rubric)
         self.tasks = tasks
         if max_turns is not None:
-            if max_turns < 1:
+            if isinstance(max_turns, bool) or max_turns < 1:
                 raise ValueError("max_turns must be at least 1.")
             self.max_turns = max_turns
         if system_prompt is not None:
@@ -262,7 +262,10 @@ def tool_schema(fn: Callable[..., Any], *, skip: Sequence[str] = ()) -> dict[str
     """An OpenAI ``function`` tool definition from a typed Python function and its docstring
     (parameters named in ``skip`` are left out)."""
     sig = inspect.signature(fn)
-    hints = typing.get_type_hints(fn)
+    try:
+        hints = typing.get_type_hints(fn)
+    except Exception:
+        hints = {}
     props: dict[str, Any] = {}
     required = []
     for name, param in sig.parameters.items():

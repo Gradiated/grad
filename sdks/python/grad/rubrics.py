@@ -60,6 +60,23 @@ def _check_weight(weight: Any, what: str) -> float:
     return float(weight)
 
 
+def _check_requirements(kind: str, name: str, requirements: Sequence[str]) -> None:
+    for req in requirements:
+        match = _REQ_RE.match(req)
+        if not match:
+            raise ScorerError(f"{kind} '{name}': cannot parse requirement {req!r}.")
+        dist, op, version = match.groups()
+        try:
+            installed = importlib.metadata.version(dist)
+        except importlib.metadata.PackageNotFoundError:
+            raise ScorerError(
+                f"{kind} '{name}' requires {req!r}, which is not installed in this Python "
+                f"environment. Python scorers run locally in v0: `pip install '{req}'`."
+            ) from None
+        if op == "==" and version is not None and installed != version:
+            raise ScorerError(f"{kind} '{name}' requires {req!r} but {dist} {installed} is installed.")
+
+
 def _as_score(value: Any, name: str, where: str) -> float:
     if isinstance(value, bool):
         return 1.0 if value else 0.0
@@ -176,20 +193,7 @@ class Scorer:
 
     def check_requirements(self) -> None:
         """Raise :class:`grad.ScorerError` when a declared requirement is not installed locally."""
-        for req in self.requirements:
-            match = _REQ_RE.match(req)
-            if not match:
-                raise ScorerError(f"Scorer '{self.name}': cannot parse requirement {req!r}.")
-            dist, op, version = match.groups()
-            try:
-                installed = importlib.metadata.version(dist)
-            except importlib.metadata.PackageNotFoundError:
-                raise ScorerError(
-                    f"Scorer '{self.name}' requires {req!r}, which is not installed in this Python "
-                    f"environment. Python scorers run locally in v0: `pip install '{req}'`."
-                ) from None
-            if op == "==" and version is not None and installed != version:
-                raise ScorerError(f"Scorer '{self.name}' requires {req!r} but {dist} {installed} is installed.")
+        _check_requirements("Scorer", self.name, self.requirements)
 
     def score(self, traj: Trajectory | str, *, where: str = "a sample") -> float:
         """Run the check locally and return a score in [0, 1]."""
@@ -240,10 +244,16 @@ class StatefulScorer:
         """The ``EvalRubricItem`` of an agent eval: a local code item (the SDK posts its scores)."""
         return {"name": self.name, "kind": "code", "runtime": "local", "weight": self.weight}
 
+    def check_requirements(self) -> None:
+        """Raise :class:`grad.ScorerError` when a declared requirement is not installed locally."""
+        _check_requirements("StatefulScorer", self.name, self.requirements)
+
     def score(self, traj: Trajectory, handle: Any, *, where: str = "a rollout") -> float:
         """Run the check against ``handle`` and return a score in [0, 1]."""
         try:
             value = self.fn(traj, handle)
+        except ScorerError:
+            raise
         except Exception as exc:
             raise ScorerError(f"StatefulScorer '{self.name}' raised {type(exc).__name__}: {exc} (on {where}).") from exc
         return _as_score(value, self.name, where)
@@ -309,13 +319,15 @@ class Rubric:
         return [item for item in self.items if isinstance(item, Judge)]
 
     def to_wire_items(self) -> list[dict[str, Any]]:
-        """``EvalRubricItem`` dicts for the server (raises for stateful scorers)."""
+        """``EvalRubricItem`` dicts for the server."""
         return [item.to_wire_item() for item in self.items]
 
     def check_requirements(self) -> None:
-        """Verify every local scorer's declared requirements are installed."""
-        for scorer in self.local_scorers.values():
-            scorer.check_requirements()
+        """Verify every local scorer's (including stateful scorers') declared requirements are installed."""
+        for item in self.items:
+            check = getattr(item, "check_requirements", None)
+            if callable(check):
+                check()
 
     def dry_run(self, sample: Mapping[str, Any] | Trajectory) -> dict[str, float]:
         """Run each local scorer once on a sample record so a broken function fails before any spend."""

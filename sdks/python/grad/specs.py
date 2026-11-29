@@ -9,6 +9,7 @@ never silently trains with something other than what you asked for.
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -110,8 +111,8 @@ class LossSpec(_Spec):
 
 
 def _scale(scale: float | None) -> float | None:
-    if scale is not None and (isinstance(scale, bool) or not isinstance(scale, (int, float)) or not scale > 0):
-        raise ValueError(f"scale must be a positive number, got {scale!r}.")
+    if scale is not None and (isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or not scale > 0):
+        raise ValueError(f"scale must be a finite positive number, got {scale!r}.")
     return None if scale is None else float(scale)
 
 
@@ -366,6 +367,8 @@ class AdvantageSpec(_Spec):
         n = len(rewards)
         if n == 0:
             return []
+        if any(isinstance(r, bool) or not isinstance(r, (int, float)) or not math.isfinite(r) for r in rewards):
+            raise ValueError(f"rewards must be finite numbers, got {rewards!r}.")
         mean = sum(rewards) / n
         if self.kind == "group_mean":
             return [r - mean for r in rewards]
@@ -393,8 +396,8 @@ class advantages:
     @staticmethod
     def GroupStd(min_std: float = 1e-6) -> AdvantageSpec:
         """Normalise by the group mean and standard deviation (the default)."""
-        if not min_std > 0:
-            raise ValueError(f"min_std must be positive, got {min_std}.")
+        if isinstance(min_std, bool) or not isinstance(min_std, (int, float)) or not math.isfinite(min_std) or not min_std > 0:
+            raise ValueError(f"min_std must be a finite positive number, got {min_std!r}.")
         return AdvantageSpec(kind="group_std", min_std=float(min_std))
 
     @staticmethod

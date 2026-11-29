@@ -116,6 +116,10 @@ class ScorerTests(unittest.TestCase):
             StatefulScorer("s", fn=None)  # type: ignore[arg-type]
         self.assertEqual(scorer.with_weight(0.2).weight, 0.2)
         self.assertIn("refund_state", repr(scorer))
+        with self.assertRaises(grad.ScorerError):
+            StatefulScorer("needs", fn=lambda t, h: 1.0, requirements=["definitely-not-installed-pkg==1.0"]).check_requirements()
+        with self.assertRaises(grad.ScorerError):
+            Rubric([StatefulScorer("needs", fn=lambda t, h: 1.0, requirements=["definitely-not-installed-pkg==1.0"])]).check_requirements()
 
 
 class ValidatorTests(unittest.TestCase):

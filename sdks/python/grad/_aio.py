@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import threading
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, TypeVar
 
 T = TypeVar("T")
 
 _lock = threading.Lock()
 _loop: asyncio.AbstractEventLoop | None = None
+_tls = threading.local()
 
 
 def loop() -> asyncio.AbstractEventLoop:
@@ -39,8 +41,41 @@ def submit(awaitable: Awaitable[T]) -> concurrent.futures.Future[T]:
     return asyncio.run_coroutine_threadsafe(run(), loop())
 
 
-def resolve(value: Any) -> Any:
+@contextlib.contextmanager
+def track_calls(
+    on_submit: Callable[[concurrent.futures.Future[Any]], None],
+    on_clear: Callable[[], None],
+    on_cancelled: Callable[[], BaseException],
+) -> Iterator[None]:
+    """Track awaitables resolved via :func:`resolve` on the current thread so they can be cancelled."""
+    prev = getattr(_tls, "tracker", None)
+    _tls.tracker = (on_submit, on_clear, on_cancelled)
+    try:
+        yield
+    finally:
+        _tls.tracker = prev
+
+
+def resolve(value: Any, *, timeout: float | None = None) -> Any:
     """``value``, or its result when it is awaitable (run on the shared loop, blocking this thread)."""
     if not hasattr(value, "__await__"):
         return value
-    return submit(value).result()
+    tracker = getattr(_tls, "tracker", None)
+    cf = submit(value)
+    if tracker is not None:
+        on_submit, on_clear, on_cancelled = tracker
+        try:
+            on_submit(cf)
+            return cf.result(timeout=timeout)
+        except concurrent.futures.CancelledError:
+            raise on_cancelled() from None
+        except concurrent.futures.TimeoutError:
+            cf.cancel()
+            raise TimeoutError(f"async call did not finish within {timeout}s") from None
+        finally:
+            on_clear()
+    try:
+        return cf.result(timeout=timeout)
+    except concurrent.futures.TimeoutError:
+        cf.cancel()
+        raise TimeoutError(f"async call did not finish within {timeout}s") from None

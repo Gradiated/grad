@@ -25,12 +25,13 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import dataclasses
+import math
 import queue
 import threading
 import time
 import uuid
 import warnings
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -46,6 +47,8 @@ __all__ = ["EnvironmentHung", "iter_rollout_groups", "rollout_metrics", "run_rol
 
 #: How long a teardown (after a timeout, an interrupt or a fatal error) may take before it is abandoned.
 TEARDOWN_S = 30.0
+#: How long shutdown waits for a live worker thread to enter teardown before running background teardown.
+STOP_GRACE_S = 0.25
 #: How long the supervisor sleeps at most between timeout checks.
 TICK_S = 0.05
 #: Op errors that end every rollout, not one: nothing more can be sampled.
@@ -109,10 +112,12 @@ class _Rollout:
     env_since: float | None = None
     call: concurrent.futures.Future[Any] | None = None
     abandoned: bool = False
+    abandoned_at: float | None = None
     delivered: bool = False
     handle: Any = None
     has_handle: bool = False
     torn_down: bool = False
+    teardown_done: bool = False
     thread: threading.Thread | None = None
 
     def env_elapsed(self, now: float) -> float:
@@ -141,17 +146,31 @@ class _Runner:
         with r.lock:
             if r.abandoned:
                 raise _Abandoned
+            if self.stop.is_set():
+                raise _Stopped
             r.env_since = time.monotonic()
+
+        def on_submit(cf: concurrent.futures.Future[Any]) -> None:
+            with r.lock:
+                if r.abandoned:
+                    cf.cancel()
+                    raise _Abandoned
+                if self.stop.is_set():
+                    cf.cancel()
+                    raise _Stopped
+                r.call = cf
+
+        def on_clear() -> None:
+            with r.lock:
+                r.call = None
+
+        def on_cancelled() -> BaseException:
+            with r.lock:
+                return _Abandoned() if r.abandoned else _Stopped()
+
         try:
-            out = fn(*args)
-            if hasattr(out, "__await__"):
-                cf = _aio.submit(out)
-                with r.lock:
-                    r.call = cf
-                try:
-                    out = cf.result()
-                except concurrent.futures.CancelledError:
-                    raise _Abandoned from None
+            with _aio.track_calls(on_submit, on_clear, on_cancelled):
+                out = _aio.resolve(fn(*args))
         finally:
             with r.lock:
                 r.env_spent += time.monotonic() - (r.env_since or time.monotonic())
@@ -160,6 +179,8 @@ class _Runner:
         with r.lock:
             if r.abandoned:
                 raise _Abandoned
+            if self.stop.is_set():
+                raise _Stopped
         return out
 
     def check_stop(self, r: _Rollout) -> None:
@@ -248,6 +269,8 @@ class _Runner:
                 reason = "done"
                 break
             new = obs.turn_messages()
+            if not new:
+                raise ValueError("Environment.step() returned done=False with no text or messages; return Observation(done=True) to end the rollout, or include text/messages for the next turn.")
             messages.extend(new)
             with r.lock:
                 traj.messages.extend(dict(m) for m in new)
@@ -304,11 +327,19 @@ class _Runner:
                 return
             r.torn_down = True
         try:
-            _aio.resolve(self.env.teardown(r.handle))
+            _aio.resolve(self.env.teardown(r.handle), timeout=TEARDOWN_S)
         except Exception as exc:  # a teardown failure must not lose the rollout's result
             warnings.warn(f"teardown of rollout {r.traj.rollout_id} raised {type(exc).__name__}: {exc}", RuntimeWarning, stacklevel=1)
+        finally:
+            with r.lock:
+                r.teardown_done = True
 
     # -- supervisor
+
+    def cancel_active(self, r: _Rollout) -> None:
+        with r.lock:
+            if r.call is not None:
+                r.call.cancel()
 
     def abandon(self, r: _Rollout, reason: str) -> None:
         """Time out ``r``: deliver its partial trajectory and tear it down from a fresh thread."""
@@ -316,6 +347,7 @@ class _Runner:
             if r.delivered or r.abandoned:
                 return
             r.abandoned = r.delivered = True
+            r.abandoned_at = time.monotonic()
             if r.call is not None:
                 r.call.cancel()
             # A copy: the abandoned thread may still append to its own trajectory.
@@ -328,20 +360,41 @@ class _Runner:
         self.background_teardown(r)
 
     def background_teardown(self, r: _Rollout) -> None:
+        with r.lock:
+            if not r.has_handle or r.torn_down:
+                return
         t = threading.Thread(target=self.teardown, args=(r,), name=f"grad-teardown-{r.traj.rollout_id}", daemon=True)
         t.start()
         self.teardowns.append(t)
 
-    def join_teardowns(self, live: Sequence[_Rollout]) -> None:
-        """Wait (at most ``TEARDOWN_S`` in all) for live rollouts to stop and for teardowns."""
-        deadline = time.monotonic() + TEARDOWN_S
+    def join_teardowns(self, live: Sequence[_Rollout], *, deadline: float | None = None) -> None:
+        """Wait (at most until ``deadline``, default ``TEARDOWN_S`` from now) for live rollouts to tear down."""
+        end = time.monotonic() + TEARDOWN_S if deadline is None else deadline
         for r in live:
-            if r.thread is not None and not r.abandoned:
-                r.thread.join(max(0.0, deadline - time.monotonic()))
-                if r.thread.is_alive():
-                    self.abandon(r, "stopped")
+            self.cancel_active(r)
+        grace = min(end, time.monotonic() + min(STOP_GRACE_S, TEARDOWN_S / 2.0))
+        for r in live:
+            if r.thread is None or not r.thread.is_alive():
+                continue
+            with r.lock:
+                in_teardown = r.torn_down
+                already_abandoned = r.abandoned
+            if not already_abandoned and not in_teardown:
+                r.thread.join(max(0.0, grace - time.monotonic()))
+        for r in live:
+            if r.thread is not None and r.thread.is_alive():
+                with r.lock:
+                    needs_bg = r.has_handle and not r.torn_down
+                if needs_bg:
+                    self.background_teardown(r)
         for t in self.teardowns:
-            t.join(max(0.0, deadline - time.monotonic()))
+            t.join(max(0.0, end - time.monotonic()))
+        for r in live:
+            if r.thread is not None and r.thread.is_alive():
+                with r.lock:
+                    running_teardown = r.torn_down and not r.teardown_done
+                if running_teardown:
+                    r.thread.join(max(0.0, end - time.monotonic()))
 
 
 def _rubric_items(rubric: Rubric | None, scores: Mapping[str, float]) -> Any:
@@ -391,10 +444,12 @@ def iter_rollout_groups(
     """Yield each task's ``group_size`` trajectories as soon as the group is complete (see
     ``Environment.iter_rollout_groups``). ``judges=True`` (agent evals) lets the rubric carry
     ``Judge`` items, which the server scores; a training rollout refuses them."""
-    if group_size < 1 or max_concurrency < 1:
+    if isinstance(group_size, bool) or group_size < 1 or isinstance(max_concurrency, bool) or max_concurrency < 1:
         raise ValueError("group_size and max_concurrency must be at least 1.")
-    if not timeout_s > 0:
+    if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or not timeout_s > 0:
         raise ValueError("timeout_s must be positive.")
+    if max_turns is not None and (isinstance(max_turns, bool) or max_turns < 1):
+        raise ValueError("max_turns must be at least 1.")
     work = [(t, task, s) for t, task in enumerate(tasks_of(tasks)) for s in range(group_size)]
     if env.rubric is not None and env.rubric.judges and not judges:
         names = ", ".join(j.name for j in env.rubric.judges)
@@ -404,7 +459,7 @@ def iter_rollout_groups(
         env,
         [policy],
         work,
-        max_turns=max_turns or env.max_turns,
+        max_turns=env.max_turns if max_turns is None else max_turns,
         max_tokens=max_tokens,
         temperature=temperature,
         top_p=top_p,
@@ -414,11 +469,14 @@ def iter_rollout_groups(
         metadata=metadata or {},
     )
     groups: dict[int, list[Trajectory | None]] = {}
-    for _, traj in rollouts:
-        group = groups.setdefault(traj.task_index or 0, [None] * group_size)
-        group[traj.sample_index or 0] = traj
-        if all(t is not None for t in group):
-            yield [t for t in group if t is not None]
+    with contextlib.closing(rollouts):
+        for _, traj in rollouts:
+            key = traj.task_index or 0
+            group = groups.setdefault(key, [None] * group_size)
+            group[traj.sample_index or 0] = traj
+            if all(t is not None for t in group):
+                groups.pop(key)
+                yield [t for t in group if t is not None]
 
 
 def run_rollouts(
@@ -434,7 +492,7 @@ def run_rollouts(
     timeout_s: float,
     seed: int | None,
     metadata: Mapping[str, str],
-) -> Iterator[tuple[int, Trajectory]]:
+) -> Generator[tuple[int, Trajectory], None, None]:
     """Run ``(task_index, task, sample_index)`` rollouts for every policy (``policies[k]``) with
     one ``max_concurrency`` across them, yielding ``(k, trajectory)`` as each finishes."""
     with contextlib.ExitStack() as stack:
@@ -473,7 +531,8 @@ def run_rollouts(
                     r.thread = threading.Thread(target=runners[k].run, args=(r,), name=f"grad-rollout-{traj.rollout_id}", daemon=True)
                     live.append(r)
                     r.thread.start()
-                if todo and len(live) >= max_concurrency and all(r.abandoned for r in live):
+                now = time.monotonic()
+                if todo and len(live) >= max_concurrency and all(r.abandoned and r.abandoned_at is not None and (now - r.abandoned_at) >= STOP_GRACE_S for r in live):
                     raise EnvironmentHung(
                         f"All {max_concurrency} rollout slots are held by environment calls that never returned (timed out after "
                         f"{timeout_s:g}s and abandoned). Fix the hang, or raise max_concurrency."
@@ -492,19 +551,19 @@ def run_rollouts(
                     for runner in runners:
                         runner.stop.set()
                     todo.clear()
+                    break
                 now = time.monotonic()
                 for r in live:
                     if not r.delivered and r.env_elapsed(now) > timeout_s:
                         runners[owner[id(r)]].abandon(r, f"environment calls took longer than timeout_s={timeout_s:g}")
-                if fatal is not None and not any(not r.delivered and not r.abandoned for r in live):
-                    break
             if fatal is not None:
                 raise fatal
         finally:
             for runner in runners:
                 runner.stop.set()
+            deadline = time.monotonic() + TEARDOWN_S
             for k, runner in enumerate(runners):
-                runner.join_teardowns([r for r in live if owner[id(r)] == k])
+                runner.join_teardowns([r for r in live if owner[id(r)] == k], deadline=deadline)
 
 
 def rollout_metrics(groups: Sequence[Sequence[Trajectory]]) -> dict[str, float]:
@@ -516,6 +575,7 @@ def rollout_metrics(groups: Sequence[Sequence[Trajectory]]) -> dict[str, float]:
         return {}
     n = len(trajs)
     turns = sum(t.turns for t in trajs)
+    subsequent_turns = sum(max(0, t.turns - 1) for t in trajs)
     ok = [t for t in trajs if not t.failed]
     rewards = [t.reward for t in ok if t.reward is not None]
     out = {
@@ -525,7 +585,7 @@ def rollout_metrics(groups: Sequence[Sequence[Trajectory]]) -> dict[str, float]:
         "timeout_rate": sum(t.finish_reason == "timeout" for t in trajs) / n,
         "truncation_rate": sum(t.finish_reason in ("length", "context_full") for t in trajs) / n,
         "parse_fail_rate": sum(t.metrics.get("parse_failures", 0.0) for t in trajs) / turns if turns else 0.0,
-        "reset_rate": sum(t.metrics.get("resets", 0.0) for t in trajs) / max(1, turns - n) if turns > n else 0.0,
+        "reset_rate": sum(t.metrics.get("resets", 0.0) for t in trajs) / subsequent_turns if subsequent_turns else 0.0,
         "mean_turns": turns / n,
     }
     return out

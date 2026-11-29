@@ -19,6 +19,7 @@ later turn sends the trajectory's own tokens plus the new environment messages (
 from __future__ import annotations
 
 import json
+import math
 import random
 import time
 from collections.abc import Mapping, Sequence
@@ -135,6 +136,10 @@ class OpenAI:
             raise ValueError("policies.OpenAI needs a model name.")
         if not base_url:
             raise ValueError("policies.OpenAI needs base_url= (an OpenAI-compatible endpoint ending in /v1).")
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError(f"policies.OpenAI timeout_s must be a finite positive number, got {timeout_s!r}.")
+        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+            raise ValueError(f"policies.OpenAI retries must be a non-negative integer, got {retries!r}.")
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.label = label or model
@@ -144,6 +149,12 @@ class OpenAI:
 
     def __repr__(self) -> str:
         return f"policies.OpenAI({self.model!r}, base_url={self.base_url!r})"
+
+    def __enter__(self) -> OpenAI:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     def info(self) -> dict[str, Any]:
         """``Trajectory.policy`` for its rollouts."""
@@ -218,8 +229,24 @@ class OpenAI:
                     return out
                 if last or response.status_code not in _RETRY_STATUSES:
                     raise PolicyError(f"POST {url} answered {response.status_code}: {response.text[:300]}")
+                retry_after = _retry_after_seconds(response.headers.get("retry-after"))
+                if retry_after is not None:
+                    time.sleep(retry_after)
+                    continue
             time.sleep(min(8.0, 0.5 * 2**attempt) * (0.5 + random.random()))
         raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _retry_after_seconds(header: str | None) -> float | None:
+    if not header:
+        return None
+    try:
+        secs = float(header.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(secs) or secs < 0:
+        return None
+    return min(60.0, secs)
 
 
 def label_of(policy: Any) -> str:

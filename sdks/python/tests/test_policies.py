@@ -96,6 +96,12 @@ class OpenAIPolicy(unittest.TestCase):
             policies.OpenAI("", base_url="http://x")
         with self.assertRaises(ValueError):
             policies.OpenAI("m", base_url="")
+        with self.assertRaises(ValueError):
+            policies.OpenAI("m", base_url="http://x", retries=-1)
+        with self.assertRaises(ValueError):
+            policies.OpenAI("m", base_url="http://x", timeout_s=0)
+        with policies.OpenAI("m", base_url="http://x", transport=endpoint([completion({"role": "assistant", "content": "ok"})])[0]) as p:
+            self.assertEqual(p.turn(TurnRequest(messages=[{"role": "user", "content": "q"}])).text, "ok")
         with self.assertRaises(TypeError):
             policies.check_policies([object()])
         self.assertEqual(policies.info_of(object()), {"label": "object"})
