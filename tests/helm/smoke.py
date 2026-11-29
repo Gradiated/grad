@@ -191,7 +191,7 @@ def main() -> None:
 
         train_logs = kubectl("logs", f"deploy/{full}-worker-train", ns=ns)
         import_logs = kubectl("logs", f"deploy/{full}-worker-import", "-c", "grad-trainer", ns=ns)
-        check(rid in train_logs and "(train)" in train_logs, "the train worker ran it")
+        check(rid in train_logs and "(train,trainer)" in train_logs, "the train worker (kinds: train, trainer) ran it")
         check(rid not in import_logs and "(import)" in import_logs, "the import worker (kinds: import) never claimed it")
         check("rejected the worker token" not in train_logs + import_logs, "no worker token was rejected")
         restarts = kubectl("get", "pods", "-l", "app.kubernetes.io/component=worker", "-o",
