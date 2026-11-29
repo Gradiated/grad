@@ -523,6 +523,7 @@ class _SessionState:
 class _ProxyServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(self, server_address: tuple[str, int], proxy: SnapshotProxy) -> None:
         self.proxy = proxy
