@@ -194,10 +194,12 @@ const insertJob = async (
     idempotency?: IdempotencyInput | undefined;
     maxQueued?: number | undefined;
     minGpuMemoryGb?: number | null | undefined;
+    status?: JobStatus | undefined;
   },
 ): Promise<string> => {
+  const status = input.status ?? "queued";
   await assertWorkspaceActive(db, input.workspaceId);
-  if (input.maxQueued !== undefined) {
+  if (input.maxQueued !== undefined && status === "queued") {
     await assertQueueRoom(db, input.workspaceId, input.kind, input.maxQueued);
   }
   const ts = nowIso(clock);
@@ -208,7 +210,7 @@ const insertJob = async (
     `INSERT INTO grad_jobs
        (id, workspace_id, kind, status, max_attempts, waiting_on, payload,
         idempotency_key, request_hash, created_at, updated_at, min_gpu_memory_gb)
-     VALUES ($1, $2, $3, 'queued', $4, $5, $6::jsonb, $7, $8, $9::timestamptz, $9::timestamptz, $10)`,
+     VALUES ($1, $2, $3, $11, $4, $5, $6::jsonb, $7, $8, $9::timestamptz, $9::timestamptz, $10)`,
     [
       id,
       input.workspaceId,
@@ -223,6 +225,7 @@ const insertJob = async (
       input.idempotency?.hash ?? null,
       ts,
       input.minGpuMemoryGb ?? null,
+      status,
     ],
   );
 

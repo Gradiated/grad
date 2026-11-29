@@ -190,6 +190,21 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
   );
 
   app.use(
+    "/v1/evals/*/outputs",
+    bodyLimit({
+      maxSize: MAX_TRAINER_BODY_BYTES,
+      onError: (c) =>
+        problemResponse(
+          c,
+          413,
+          "payload_too_large",
+          "Request payload too large",
+          `Env-eval output batches are limited to ${MAX_TRAINER_BODY_BYTES / (1024 * 1024)} MiB; send fewer outputs per request.`,
+        ),
+    }),
+  );
+
+  app.use(
     "/v1/*",
     bodyLimit({
       maxSize: MAX_JSON_BODY_BYTES,

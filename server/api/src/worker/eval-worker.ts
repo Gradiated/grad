@@ -2,9 +2,11 @@ import type { z } from "@hono/zod-openapi";
 
 import {
   RECORD_MODEL,
+  type ChatMessage,
   type EvalCallCountsSchema,
   type EvalOutputInputSchema,
   type TrainerJob,
+  type WorkerEvalScoreInputSchema,
 } from "../contracts.js";
 import { errorMessage } from "../errors.js";
 import { inferenceErrorReason } from "../services/evals/inference.js";
@@ -20,7 +22,11 @@ import {
   sleep,
 } from "../services/evals/inference.js";
 import { evalTasks } from "../services/evals/planner.js";
-import { scoreOutput, type ScoringContext } from "../services/evals/scoring.js";
+import {
+  renderTrajectoryTranscript,
+  scoreOutput,
+  type ScoringContext,
+} from "../services/evals/scoring.js";
 import type {
   ChatCompletionClient,
   InferenceClients,
@@ -48,6 +54,7 @@ import { openDownloadedVersion } from "./dataset-file.js";
 
 type EvalJob = NonNullable<TrainerJob["eval"]>;
 type OutputInput = z.input<typeof EvalOutputInputSchema>;
+type ScoreInput = z.input<typeof WorkerEvalScoreInputSchema>;
 type CallCounts = z.infer<typeof EvalCallCountsSchema>;
 
 interface EvalWorkerOptions {
@@ -576,67 +583,151 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
     let version: Awaited<ReturnType<typeof openDownloadedVersion>> | null =
       null;
     try {
-      // The version is read from local disk a page at a time and its tasks
-      // made as they come: memory is bounded by the page, not the dataset.
-      // A halt ends the download (minutes for a large version) at once:
-      // a stopping worker hands its eval back within the pod's grace period.
-      const url = job.dataset.download_url;
-      const lines = async function* () {
-        for await (const line of client.datasetLines(url)) {
-          if (halted()) throw new Halted();
-          yield line;
-        }
-      };
-      version = await openDownloadedVersion(lines(), {
-        maxBytes: options.tmpMaxBytes,
-      }).catch((error: unknown) => {
-        if (error instanceof Halted) return null;
-        throw error;
-      });
-      const tasks =
-        version &&
-        evalTasks(
-          version.records(),
-          ev.limit ?? undefined,
-          ev.mode === "score" ? ev.rubric.map((r) => r.name) : null,
-        );
-      // Per model: a million done outputs are 21 MB as number sets, 93 as string keys.
-      const done = new Map(
-        Object.entries(ev.done).map(([model, indices]) => [
-          model,
-          new Set(indices),
-        ]),
-      );
+      if (ev.mode === "env") {
+        // Env eval with judges: judge stored trajectories and write judge scores back.
+        const judgeRubric = ev.rubric.filter((r) => r.kind === "judge");
+        let scoreBuf: ScoreInput[] = [];
+        let lastScoreSent = Date.now();
+        let sendingScores: Promise<void> = Promise.resolve();
+        const sendScores = () => {
+          sendingScores = sendingScores.then(async () => {
+            const scores = scoreBuf;
+            scoreBuf = [];
+            lastScoreSent = Date.now();
+            if (halt === "lost" || scores.length === 0) return;
+            const calls = counts;
+            counts = emptyCounts();
+            try {
+              const res = await client.postEvalScores!(ref, { scores, calls });
+              if (res.should_stop) halt ??= "cancelled";
+            } catch (error) {
+              if (!(error instanceof LeaseLost)) throw error;
+              halt = "lost";
+            }
+          });
+          return sendingScores;
+        };
+        const addScore = async (entry: ScoreInput) => {
+          scoreBuf.push(entry);
+          if (
+            scoreBuf.length >= batchSize ||
+            Date.now() - lastScoreSent >= batchMaxAgeMs
+          ) {
+            await sendScores();
+          }
+        };
 
-      let page = tasks ? await take(tasks, TASK_PAGE) : [];
-      while (page.length > 0) {
-        const work: Array<{ task: EvalTask; model: string; sample: number }> =
-          [];
-        for (const task of page) {
-          for (const model of ev.models) {
-            for (let sample = 0; sample < ev.samples; sample += 1) {
-              const index = task.task_index * ev.samples + sample;
-              if (!done.get(model)?.has(index)) {
-                work.push({ task, model, sample });
+        let cursor: string | null = null;
+        while (!halted()) {
+          const page = await client.listEvalOutputs!(ref, {
+            cursor,
+            limit: batchSize,
+          });
+          if (page.data.length === 0) break;
+          await runPool(page.data, options.concurrency, async (row) => {
+            if (halted()) return;
+            try {
+              const transcript = renderTrajectoryTranscript(
+                row.trajectory,
+                row.output,
+              );
+              const reference =
+                typeof row.expected_output === "string"
+                  ? row.expected_output
+                  : row.expected_output !== null &&
+                      row.expected_output !== undefined
+                    ? JSON.stringify(row.expected_output)
+                    : null;
+              const scored = await scoreOutput(
+                judgeRubric,
+                {
+                  prompt: row.input as ChatMessage[],
+                  output: transcript,
+                  reference,
+                },
+                ctx,
+              );
+              await addScore({
+                output_id: row.id,
+                scores: scored.scores,
+                judge_tokens: scored.judgeTokens,
+                error:
+                  scored.errors.length > 0
+                    ? scored.errors.join("; ").slice(0, 2000)
+                    : null,
+              });
+            } catch (error) {
+              if (!(error instanceof InferenceOutage)) throw error;
+              outage ??= error;
+            }
+          });
+          await sendScores();
+          if (!page.next_cursor || halted()) break;
+          cursor = page.next_cursor;
+        }
+      } else {
+        // The version is read from local disk a page at a time and its tasks
+        // made as they come: memory is bounded by the page, not the dataset.
+        // A halt ends the download (minutes for a large version) at once:
+        // a stopping worker hands its eval back within the pod's grace period.
+        const url = job.dataset.download_url;
+        const lines = async function* () {
+          for await (const line of client.datasetLines(url)) {
+            if (halted()) throw new Halted();
+            yield line;
+          }
+        };
+        version = await openDownloadedVersion(lines(), {
+          maxBytes: options.tmpMaxBytes,
+        }).catch((error: unknown) => {
+          if (error instanceof Halted) return null;
+          throw error;
+        });
+        const tasks =
+          version &&
+          evalTasks(
+            version.records(),
+            ev.limit ?? undefined,
+            ev.mode === "score" ? ev.rubric.map((r) => r.name) : null,
+          );
+        // Per model: a million done outputs are 21 MB as number sets, 93 as string keys.
+        const done = new Map(
+          Object.entries(ev.done).map(([model, indices]) => [
+            model,
+            new Set(indices),
+          ]),
+        );
+
+        let page = tasks ? await take(tasks, TASK_PAGE) : [];
+        while (page.length > 0) {
+          const work: Array<{ task: EvalTask; model: string; sample: number }> =
+            [];
+          for (const task of page) {
+            for (const model of ev.models) {
+              for (let sample = 0; sample < ev.samples; sample += 1) {
+                const index = task.task_index * ev.samples + sample;
+                if (!done.get(model)?.has(index)) {
+                  work.push({ task, model, sample });
+                }
               }
             }
           }
+          await runPool(work, options.concurrency, async (item) => {
+            if (halted()) return;
+            try {
+              await add(
+                await generateOne(ev, item.task, item.model, item.sample, ctx),
+              );
+            } catch (error) {
+              if (!(error instanceof InferenceOutage)) throw error;
+              // Not stored: the next attempt (or this one, resumed) redoes it.
+              outage ??= error;
+            }
+          });
+          await send();
+          if (halted() || !tasks) break;
+          page = await take(tasks, TASK_PAGE);
         }
-        await runPool(work, options.concurrency, async (item) => {
-          if (halted()) return;
-          try {
-            await add(
-              await generateOne(ev, item.task, item.model, item.sample, ctx),
-            );
-          } catch (error) {
-            if (!(error instanceof InferenceOutage)) throw error;
-            // Not stored: the next attempt (or this one, resumed) redoes it.
-            outage ??= error;
-          }
-        });
-        await send();
-        if (halted() || !tasks) break;
-        page = await take(tasks, TASK_PAGE);
       }
       if (halt === "lost") return "lease_lost";
       if (outage && halt === null && !stopping) {

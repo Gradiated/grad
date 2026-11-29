@@ -153,6 +153,10 @@ export const toEvalDomain = (r: Row): EvalDomain => ({
   models: j(r.models, []),
   model_targets: j(r.model_targets, {}),
   baseline: sn(r.baseline),
+  baseline_eval: j<EvalDomain["baseline_eval"]>(r.baseline_eval, null),
+  env: j<EvalDomain["env"]>(r.env, null),
+  gate: j<EvalDomain["gate"]>(r.gate, null),
+  last_output_at: isoN(r.last_output_at),
   dataset_id: s(r.dataset_id),
   dataset_name: s(r.dataset_name),
   dataset_version: n(r.dataset_version),
@@ -262,6 +266,11 @@ export const toEvalOutput = (r: Row): EvalOutputRow => ({
   completion_tokens: n(r.completion_tokens),
   cost_usd: n(r.cost_usd),
   created_at: iso(r.created_at),
+  trajectory: j<EvalOutputRow["trajectory"]>(r.trajectory, null),
+  trajectory_key: sn(r.trajectory_key),
+  judge_attempt: nn(r.judge_attempt),
+  judge_tokens: n(r.judge_tokens),
+  judge_cost_usd: n(r.judge_cost_usd),
 });
 
 export const toLedgerRow = (r: Row): LedgerRow => ({

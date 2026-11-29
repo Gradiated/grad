@@ -406,11 +406,37 @@ const (
 	CheckpointEventTypeCheckpoint CheckpointEventType = "checkpoint"
 )
 
+// ClientEvalOutputInput is generated from the OpenAPI schema.
+type ClientEvalOutputInput struct {
+	Model          string                      `json:"model"`
+	TaskIndex      int                         `json:"task_index"`
+	TaskID         string                      `json:"task_id"`
+	SampleIndex    int                         `json:"sample_index"`
+	Record         map[string]any              `json:"record"`
+	Input          []map[string]any            `json:"input"`
+	Output         *string                     `json:"output"`
+	ExpectedOutput any                         `json:"expected_output,omitempty"`
+	Scores         map[string]float64          `json:"scores,omitempty"`
+	Error          *string                     `json:"error,omitempty"`
+	Trajectory     *EvalTrajectory             `json:"trajectory,omitempty"`
+	Usage          *ClientEvalOutputInputUsage `json:"usage,omitempty"`
+}
+
+// ClientEvalOutputInputUsage is generated from the OpenAPI schema.
+type ClientEvalOutputInputUsage struct {
+	PromptTokens     *int     `json:"prompt_tokens,omitempty"`
+	CompletionTokens *int     `json:"completion_tokens,omitempty"`
+	CostUSD          *float64 `json:"cost_usd,omitempty"`
+}
+
 // CloseTrainerRequest is generated from the OpenAPI schema.
 type CloseTrainerRequest struct {
 	// Abort Fail the ops the worker has not taken yet (`trainer_closed`) instead of running them; the ones it took (the one running, and the next it prefetched) finish.
 	Abort *bool `json:"abort,omitempty"`
 }
+
+// CompleteEvalRequest is generated from the OpenAPI schema.
+type CompleteEvalRequest map[string]any
 
 // CompletedEvent is generated from the OpenAPI schema.
 type CompletedEvent struct {
@@ -750,13 +776,57 @@ const (
 	DecisionHeadReportTypeScore  DecisionHeadReportType = "score"
 )
 
-// EvalMode `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version.
+// EvalBaselineRef is generated from the OpenAPI schema.
+type EvalBaselineRef struct {
+	// ID Completed eval id to pair per-task scores against.
+	ID string `json:"id"`
+	// Model Model label inside `id` whose scores form the baseline.
+	Model string `json:"model"`
+}
+
+// EvalEnvConfig is generated from the OpenAPI schema.
+type EvalEnvConfig struct {
+	// Name Display name of the client environment (`module:attr`).
+	Name string `json:"name"`
+	// MaxTurns Maximum agent turns per rollout.
+	MaxTurns int `json:"max_turns"`
+	// Fingerprint Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval.
+	Fingerprint *string `json:"fingerprint,omitempty"`
+}
+
+// EvalGateInput is generated from the OpenAPI schema.
+type EvalGateInput struct {
+	MaxDrop *float64      `json:"max_drop,omitempty"`
+	Rule    *EvalGateRule `json:"rule,omitempty"`
+}
+
+// EvalGateResult is generated from the OpenAPI schema.
+type EvalGateResult struct {
+	MaxDrop           float64      `json:"max_drop"`
+	Rule              EvalGateRule `json:"rule"`
+	Passed            *bool        `json:"passed"`
+	Regressed         []string     `json:"regressed"`
+	PairedTasks       *int         `json:"paired_tasks"`
+	MinDetectableDrop *float64     `json:"min_detectable_drop"`
+}
+
+// EvalGateRule `significant` fails when the paired 95% CI upper bound is below `-max_drop`; `delta` fails when the point estimate is below `-max_drop`.
+type EvalGateRule string
+
+// Values of EvalGateRule.
+const (
+	EvalGateRuleSignificant EvalGateRule = "significant"
+	EvalGateRuleDelta       EvalGateRule = "delta"
+)
+
+// EvalMode `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`.
 type EvalMode string
 
 // Values of EvalMode.
 const (
 	EvalModeEval  EvalMode = "eval"
 	EvalModeScore EvalMode = "score"
+	EvalModeEnv   EvalMode = "env"
 )
 
 // EvalModelSummary is generated from the OpenAPI schema.
@@ -794,6 +864,7 @@ type EvalModelSummaryVsBaseline struct {
 type EvalOutput struct {
 	ID             string             `json:"id"`
 	EvalID         string             `json:"eval_id"`
+	TaskIndex      int                `json:"task_index"`
 	TaskID         string             `json:"task_id"`
 	Model          string             `json:"model"`
 	SampleIndex    int                `json:"sample_index"`
@@ -804,6 +875,8 @@ type EvalOutput struct {
 	Scores         map[string]float64 `json:"scores"`
 	Error          *string            `json:"error"`
 	Usage          EvalOutputUsage    `json:"usage"`
+	Trajectory     *EvalTrajectory    `json:"trajectory,omitempty"`
+	TrajectoryURL  *string            `json:"trajectory_url,omitempty"`
 }
 
 // EvalOutputUsage is generated from the OpenAPI schema.
@@ -1039,12 +1112,15 @@ type EvalRun struct {
 	Name        string     `json:"name"`
 	Status      EvalStatus `json:"status"`
 	Mode        EvalMode   `json:"mode"`
-	// Models The models evaluated: catalog ids, artifacts (`name@version`) or models the inference endpoint serves.
+	// Models The models evaluated: catalog ids, artifacts (`name@version`), models the inference endpoint serves, or policy labels in `env` mode.
 	Models []string `json:"models"`
 	// Baseline The model the summary compares the others with (`vs_baseline`); null for none.
-	Baseline   *string           `json:"baseline"`
-	TaskSource EvalRunTaskSource `json:"task_source"`
-	Rubric     []EvalRubricItem  `json:"rubric"`
+	Baseline     *string           `json:"baseline"`
+	BaselineEval *EvalBaselineRef  `json:"baseline_eval"`
+	Env          *EvalEnvConfig    `json:"env"`
+	Gate         *EvalGateResult   `json:"gate"`
+	TaskSource   EvalRunTaskSource `json:"task_source"`
+	Rubric       []EvalRubricItem  `json:"rubric"`
 	// Samples Answers generated per task and model.
 	Samples int `json:"samples"`
 	// Temperature Sampling temperature of the model calls.
@@ -1067,8 +1143,10 @@ type EvalRun struct {
 	Error *string `json:"error"`
 	// WaitingReason While running: the eval's model calls are waiting for capacity (a serving pool at zero that has not woken yet), for a rate limit (a full eval lane), or for an inference endpoint that is down. The worker keeps its lease and retries; this is not counted as a failed attempt. null otherwise.
 	WaitingReason *EvalRunWaitingReason `json:"waiting_reason"`
-	CreatedAt     string                `json:"created_at"`
-	UpdatedAt     string                `json:"updated_at"`
+	// LastOutputAt When the last client output was received in `env` mode; null otherwise.
+	LastOutputAt *string `json:"last_output_at"`
+	CreatedAt    string  `json:"created_at"`
+	UpdatedAt    string  `json:"updated_at"`
 	// CompletedAt When the eval reached a final status; null until then.
 	CompletedAt *string `json:"completed_at"`
 }
@@ -1110,12 +1188,13 @@ type EvalStatus string
 
 // Values of EvalStatus.
 const (
-	EvalStatusQueued         EvalStatus = "queued"
-	EvalStatusRunning        EvalStatus = "running"
-	EvalStatusAwaitingScores EvalStatus = "awaiting_scores"
-	EvalStatusCompleted      EvalStatus = "completed"
-	EvalStatusFailed         EvalStatus = "failed"
-	EvalStatusCancelled      EvalStatus = "cancelled"
+	EvalStatusQueued          EvalStatus = "queued"
+	EvalStatusRunning         EvalStatus = "running"
+	EvalStatusAwaitingOutputs EvalStatus = "awaiting_outputs"
+	EvalStatusAwaitingScores  EvalStatus = "awaiting_scores"
+	EvalStatusCompleted       EvalStatus = "completed"
+	EvalStatusFailed          EvalStatus = "failed"
+	EvalStatusCancelled       EvalStatus = "cancelled"
 )
 
 // EvalTaskOutcome is generated from the OpenAPI schema.
@@ -1127,6 +1206,15 @@ type EvalTaskOutcome struct {
 	SampleScores []float64     `json:"sample_scores"`
 	JudgeModel   *string       `json:"judge_model"`
 	Record       DatasetRecord `json:"record"`
+}
+
+// EvalTrajectory is generated from the OpenAPI schema.
+type EvalTrajectory struct {
+	Messages     []map[string]any `json:"messages"`
+	Turns        int              `json:"turns"`
+	FinishReason string           `json:"finish_reason"`
+	Policy       map[string]any   `json:"policy,omitempty"`
+	Error        *string          `json:"error,omitempty"`
 }
 
 // ExportResult is generated from the OpenAPI schema.
@@ -1510,7 +1598,16 @@ type ListEvalOutputsParams struct {
 	Cursor        *string
 	Model         *string
 	MissingScorer *string
+	Fields        *ListEvalOutputsParamsFields
 }
+
+// ListEvalOutputsParamsFields is an enumeration of allowed values.
+type ListEvalOutputsParamsFields string
+
+// Values of ListEvalOutputsParamsFields.
+const (
+	ListEvalOutputsParamsFieldsKey ListEvalOutputsParamsFields = "key"
+)
 
 // ListEvalOutputsResponse is generated from the OpenAPI schema.
 type ListEvalOutputsResponse struct {
@@ -1539,7 +1636,7 @@ type ListEvalsParams struct {
 	// Limit Page size (default 50). Values above 200 are clamped to 200.
 	Limit  *int
 	Cursor *string
-	// Status Only these statuses, comma-separated: queued, running, awaiting_scores, completed, failed, cancelled.
+	// Status Only these statuses, comma-separated: queued, running, awaiting_outputs, awaiting_scores, completed, failed, cancelled.
 	Status *string
 	// Q Only items whose name contains this text (any case), or whose id is exactly this.
 	Q *string
@@ -1973,10 +2070,13 @@ type PlanCostBreakdown struct {
 // PlanEvalRequest is generated from the OpenAPI schema.
 type PlanEvalRequest struct {
 	Name *string `json:"name,omitempty"`
-	// Models The models to evaluate: catalog ids, artifacts (`name@version`) or models your inference endpoint serves.
+	// Models The models to evaluate: catalog ids, artifacts (`name@version`), models your inference endpoint serves, or policy labels when `env` is set.
 	Models []string `json:"models"`
-	// Baseline One of `models`; the summary reports every other model's difference from it.
-	Baseline *string `json:"baseline,omitempty"`
+	// Baseline One of `models`; the summary reports every other model's difference from it. Mutually exclusive with `baseline_eval`.
+	Baseline     *string          `json:"baseline,omitempty"`
+	BaselineEval *EvalBaselineRef `json:"baseline_eval,omitempty"`
+	Gate         *EvalGateInput   `json:"gate,omitempty"`
+	Env          *EvalEnvConfig   `json:"env,omitempty"`
 	// Dataset The dataset whose records are the tasks.
 	Dataset string `json:"dataset"`
 	// DatasetVersion The version to evaluate. Default: the current one, pinned when the eval is created.
@@ -2088,6 +2188,17 @@ const (
 	PoolingSpecKindMean PoolingSpecKind = "mean"
 	PoolingSpecKindCls  PoolingSpecKind = "cls"
 )
+
+// PostEvalOutputsRequest is generated from the OpenAPI schema.
+type PostEvalOutputsRequest struct {
+	Outputs []ClientEvalOutputInput `json:"outputs"`
+}
+
+// PostEvalOutputsResponse is generated from the OpenAPI schema.
+type PostEvalOutputsResponse struct {
+	Accepted  int `json:"accepted"`
+	Generated int `json:"generated"`
+}
 
 // PostEvalScoresRequest is generated from the OpenAPI schema.
 type PostEvalScoresRequest struct {

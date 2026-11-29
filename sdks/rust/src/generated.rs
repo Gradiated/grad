@@ -605,11 +605,65 @@ string_enum! {
     }
 }
 
+/// Generated from the OpenAPI schema `EvalBaselineRef`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EvalBaselineRef {
+    /// Completed eval id to pair per-task scores against.
+    pub id: String,
+    /// Model label inside `id` whose scores form the baseline.
+    pub model: String,
+}
+
+/// Generated from the OpenAPI schema `EvalEnvConfig`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EvalEnvConfig {
+    /// Display name of the client environment (`module:attr`).
+    pub name: String,
+    /// Maximum agent turns per rollout.
+    pub max_turns: i64,
+    /// Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+
+/// Generated from the OpenAPI schema `EvalGateInput`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EvalGateInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_drop: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<EvalGateRule>,
+}
+
+/// Generated from the OpenAPI schema `EvalGateResult`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EvalGateResult {
+    pub max_drop: f64,
+    pub rule: EvalGateRule,
+    pub passed: Option<bool>,
+    pub regressed: Vec<String>,
+    pub paired_tasks: Option<i64>,
+    pub min_detectable_drop: Option<f64>,
+}
+
 string_enum! {
-    /// `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version.
+    /// `significant` fails when the paired 95% CI upper bound is below `-max_drop`; `delta` fails when the point estimate is below `-max_drop`.
+    EvalGateRule {
+        Significant => "significant",
+        Delta => "delta",
+    }
+}
+
+string_enum! {
+    /// `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`.
     EvalMode {
         Eval => "eval",
         Score => "score",
+        Env => "env",
     }
 }
 
@@ -654,6 +708,7 @@ pub struct EvalModelSummaryVsBaseline {
 pub struct EvalOutput {
     pub id: String,
     pub eval_id: String,
+    pub task_index: i64,
     pub task_id: String,
     pub model: String,
     pub sample_index: i64,
@@ -665,6 +720,10 @@ pub struct EvalOutput {
     pub scores: BTreeMap<String, f64>,
     pub error: Option<String>,
     pub usage: EvalOutputUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trajectory: Option<EvalTrajectory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trajectory_url: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `EvalOutputUsage`.
@@ -884,10 +943,13 @@ pub struct EvalRun {
     pub name: String,
     pub status: EvalStatus,
     pub mode: EvalMode,
-    /// The models evaluated: catalog ids, artifacts (`name@version`) or models the inference endpoint serves.
+    /// The models evaluated: catalog ids, artifacts (`name@version`), models the inference endpoint serves, or policy labels in `env` mode.
     pub models: Vec<String>,
     /// The model the summary compares the others with (`vs_baseline`); null for none.
     pub baseline: Option<String>,
+    pub baseline_eval: Option<EvalBaselineRef>,
+    pub env: Option<EvalEnvConfig>,
+    pub gate: Option<EvalGateResult>,
     pub task_source: EvalRunTaskSource,
     pub rubric: Vec<EvalRubricItem>,
     /// Answers generated per task and model.
@@ -912,6 +974,8 @@ pub struct EvalRun {
     pub error: Option<String>,
     /// While running: the eval's model calls are waiting for capacity (a serving pool at zero that has not woken yet), for a rate limit (a full eval lane), or for an inference endpoint that is down. The worker keeps its lease and retries; this is not counted as a failed attempt. null otherwise.
     pub waiting_reason: Option<EvalRunWaitingReason>,
+    /// When the last client output was received in `env` mode; null otherwise.
+    pub last_output_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     /// When the eval reached a final status; null until then.
@@ -957,6 +1021,7 @@ string_enum! {
     EvalStatus {
         Queued => "queued",
         Running => "running",
+        AwaitingOutputs => "awaiting_outputs",
         AwaitingScores => "awaiting_scores",
         Completed => "completed",
         Failed => "failed",
@@ -975,6 +1040,19 @@ pub struct EvalTaskOutcome {
     pub sample_scores: Vec<f64>,
     pub judge_model: Option<String>,
     pub record: DatasetRecord,
+}
+
+/// Generated from the OpenAPI schema `EvalTrajectory`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EvalTrajectory {
+    pub messages: Vec<BTreeMap<String, Value>>,
+    pub turns: i64,
+    pub finish_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<BTreeMap<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `ExportResult`.
@@ -1396,11 +1474,17 @@ pub struct PlanCostBreakdown {
 pub struct PlanEvalRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// The models to evaluate: catalog ids, artifacts (`name@version`) or models your inference endpoint serves.
+    /// The models to evaluate: catalog ids, artifacts (`name@version`), models your inference endpoint serves, or policy labels when `env` is set.
     pub models: Vec<String>,
-    /// One of `models`; the summary reports every other model's difference from it.
+    /// One of `models`; the summary reports every other model's difference from it. Mutually exclusive with `baseline_eval`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_eval: Option<EvalBaselineRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<EvalGateInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<EvalEnvConfig>,
     /// The dataset whose records are the tasks.
     pub dataset: String,
     /// The version to evaluate. Default: the current one, pinned when the eval is created.

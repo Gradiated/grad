@@ -524,12 +524,25 @@ components:
           type: array
           items:
             type: string
-          description: "The models evaluated: catalog ids, artifacts (`name@version`) or models the inference endpoint serves."
+          description: "The models evaluated: catalog ids, artifacts (`name@version`), models the inference endpoint serves, or
+            policy labels in `env` mode."
         baseline:
           type:
             - string
             - "null"
           description: The model the summary compares the others with (`vs_baseline`); null for none.
+        baseline_eval:
+          anyOf:
+            - $ref: "#/components/schemas/EvalBaselineRef"
+            - type: "null"
+        env:
+          anyOf:
+            - $ref: "#/components/schemas/EvalEnvConfig"
+            - type: "null"
+        gate:
+          anyOf:
+            - $ref: "#/components/schemas/EvalGateResult"
+            - type: "null"
         task_source:
           type: object
           properties:
@@ -629,6 +642,12 @@ components:
           description: "While running: the eval's model calls are waiting for capacity (a serving pool at zero that has not woken
             yet), for a rate limit (a full eval lane), or for an inference endpoint that is down. The worker keeps its
             lease and retries; this is not counted as a failed attempt. null otherwise."
+        last_output_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: When the last client output was received in `env` mode; null otherwise.
         created_at:
           type: string
           format: date-time
@@ -649,6 +668,9 @@ components:
         - mode
         - models
         - baseline
+        - baseline_eval
+        - env
+        - gate
         - task_source
         - rubric
         - samples
@@ -663,6 +685,7 @@ components:
         - scored_dataset_version
         - error
         - waiting_reason
+        - last_output_at
         - created_at
         - updated_at
         - completed_at
@@ -671,6 +694,7 @@ components:
       enum:
         - queued
         - running
+        - awaiting_outputs
         - awaiting_scores
         - completed
         - failed
@@ -680,8 +704,90 @@ components:
       enum:
         - eval
         - score
+        - env
       description: "`eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model
-        `record`) and writes the scores to the dataset's next version."
+        `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose
+        rollouts post outputs via `/outputs` and `/complete`."
+    EvalBaselineRef:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Completed eval id to pair per-task scores against.
+        model:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Model label inside `id` whose scores form the baseline.
+      required:
+        - id
+        - model
+      additionalProperties: false
+    EvalEnvConfig:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Display name of the client environment (`module:attr`).
+        max_turns:
+          type: integer
+          minimum: 1
+          maximum: 256
+          description: Maximum agent turns per rollout.
+        fingerprint:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Client-computed hash of tool schemas and optional environment version, checked when pairing against a
+            baseline_eval.
+      required:
+        - name
+        - max_turns
+      additionalProperties: false
+    EvalGateResult:
+      type: object
+      properties:
+        max_drop:
+          type: number
+          minimum: 0
+          maximum: 1
+        rule:
+          $ref: "#/components/schemas/EvalGateRule"
+        passed:
+          type:
+            - boolean
+            - "null"
+        regressed:
+          type: array
+          items:
+            type: string
+        paired_tasks:
+          type:
+            - integer
+            - "null"
+          minimum: 0
+        min_detectable_drop:
+          type:
+            - number
+            - "null"
+      required:
+        - max_drop
+        - rule
+        - passed
+        - regressed
+        - paired_tasks
+        - min_detectable_drop
+    EvalGateRule:
+      type: string
+      enum:
+        - significant
+        - delta
+      description: "`significant` fails when the paired 95% CI upper bound is below `-max_drop`; `delta` fails when the point
+        estimate is below `-max_drop`."
     EvalRubricItem:
       type: object
       properties:
@@ -4585,6 +4691,185 @@ components:
       description: "Failed calls by reason: rate_limited (429), capacity_unavailable (the endpoint has no capacity, e.g. a
         pool waking from zero), timeout, unreachable, server_error (other 5xx), rejected (other 4xx), malformed (an
         unparsable answer)."
+    TrainerListEvalOutputsResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrainerEvalOutputForScoring"
+        next_cursor:
+          type:
+            - string
+            - "null"
+      required:
+        - data
+        - next_cursor
+    TrainerEvalOutputForScoring:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+        task_index:
+          type: integer
+          minimum: 0
+        task_id:
+          type: string
+          minLength: 1
+        model:
+          type: string
+          minLength: 1
+        sample_index:
+          type: integer
+          minimum: 0
+        input:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+        output:
+          type:
+            - string
+            - "null"
+        expected_output: {}
+        record:
+          type: object
+          additionalProperties: {}
+        scores:
+          type: object
+          additionalProperties:
+            type: number
+        error:
+          type:
+            - string
+            - "null"
+        trajectory:
+          anyOf:
+            - $ref: "#/components/schemas/EvalTrajectory"
+            - type: "null"
+      required:
+        - id
+        - task_index
+        - task_id
+        - model
+        - sample_index
+        - input
+        - output
+        - record
+        - scores
+        - error
+        - trajectory
+    EvalTrajectory:
+      type: object
+      properties:
+        messages:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+        turns:
+          type: integer
+          minimum: 0
+        finish_reason:
+          type: string
+          minLength: 1
+          maxLength: 64
+        policy:
+          type: object
+          additionalProperties: {}
+        error:
+          anyOf:
+            - type: string
+              maxLength: 2000
+            - type: "null"
+      required:
+        - messages
+        - turns
+        - finish_reason
+    TrainerListEvalOutputsRequest:
+      type: object
+      properties:
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+          pattern: ^[A-Za-z0-9._:-]+$
+        attempt:
+          type: integer
+          minimum: 1
+        cursor:
+          type:
+            - string
+            - "null"
+          maxLength: 4096
+          default: null
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 200
+          default: 50
+      required:
+        - worker_id
+        - attempt
+    PostTrainerEvalScoresResponse:
+      type: object
+      properties:
+        accepted:
+          type: integer
+          minimum: 0
+        should_stop:
+          type: boolean
+      required:
+        - accepted
+        - should_stop
+    PostTrainerEvalScoresRequest:
+      type: object
+      properties:
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+          pattern: ^[A-Za-z0-9._:-]+$
+        attempt:
+          type: integer
+          minimum: 1
+        scores:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrainerEvalScoreInput"
+          maxItems: 200
+        calls:
+          $ref: "#/components/schemas/TrainerEvalCallCounts"
+      required:
+        - worker_id
+        - attempt
+        - scores
+    TrainerEvalScoreInput:
+      type: object
+      properties:
+        output_id:
+          type: string
+          minLength: 1
+        scores:
+          type: object
+          additionalProperties:
+            type: number
+        judge_tokens:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+          default: {}
+        error:
+          type:
+            - string
+            - "null"
+          maxLength: 2000
+          default: null
+      required:
+        - output_id
+        - scores
     CompleteTrainerJobResponse:
       type: object
       properties:
@@ -5445,12 +5730,20 @@ components:
             maxLength: 200
           minItems: 1
           maxItems: 16
-          description: "The models to evaluate: catalog ids, artifacts (`name@version`) or models your inference endpoint serves."
+          description: "The models to evaluate: catalog ids, artifacts (`name@version`), models your inference endpoint serves, or
+            policy labels when `env` is set."
         baseline:
           type: string
           minLength: 1
           maxLength: 200
-          description: One of `models`; the summary reports every other model's difference from it.
+          description: One of `models`; the summary reports every other model's difference from it. Mutually exclusive with
+            `baseline_eval`.
+        baseline_eval:
+          $ref: "#/components/schemas/EvalBaselineRef"
+        gate:
+          $ref: "#/components/schemas/EvalGateInput"
+        env:
+          $ref: "#/components/schemas/EvalEnvConfig"
         dataset:
           type: string
           minLength: 1
@@ -5503,6 +5796,17 @@ components:
         - models
         - dataset
       additionalProperties: false
+    EvalGateInput:
+      type: object
+      properties:
+        max_drop:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0
+        rule:
+          $ref: "#/components/schemas/EvalGateRule"
+      additionalProperties: false
     EvalOutput:
       type: object
       properties:
@@ -5512,6 +5816,9 @@ components:
         eval_id:
           type: string
           minLength: 1
+        task_index:
+          type: integer
+          minimum: 0
         task_id:
           type: string
           minLength: 1
@@ -5552,9 +5859,18 @@ components:
           required:
             - prompt_tokens
             - completion_tokens
+        trajectory:
+          anyOf:
+            - $ref: "#/components/schemas/EvalTrajectory"
+            - type: "null"
+        trajectory_url:
+          anyOf:
+            - type: string
+            - type: "null"
       required:
         - id
         - eval_id
+        - task_index
         - task_id
         - model
         - sample_index
@@ -5564,6 +5880,102 @@ components:
         - scores
         - error
         - usage
+    PostEvalOutputsResponse:
+      type: object
+      properties:
+        accepted:
+          type: integer
+          minimum: 0
+        generated:
+          type: integer
+          minimum: 0
+      required:
+        - accepted
+        - generated
+    PostEvalOutputsRequest:
+      type: object
+      properties:
+        outputs:
+          type: array
+          items:
+            $ref: "#/components/schemas/ClientEvalOutputInput"
+          minItems: 1
+          maxItems: 256
+      required:
+        - outputs
+      additionalProperties: false
+    ClientEvalOutputInput:
+      type: object
+      properties:
+        model:
+          type: string
+          minLength: 1
+          maxLength: 200
+        task_index:
+          type: integer
+          minimum: 0
+        task_id:
+          type: string
+          minLength: 1
+          maxLength: 512
+        sample_index:
+          type: integer
+          minimum: 0
+        record:
+          type: object
+          additionalProperties: {}
+        input:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+        output:
+          type:
+            - string
+            - "null"
+        expected_output: {}
+        scores:
+          type: object
+          additionalProperties:
+            type: number
+          default: {}
+        error:
+          type:
+            - string
+            - "null"
+          maxLength: 2000
+          default: null
+        trajectory:
+          anyOf:
+            - $ref: "#/components/schemas/EvalTrajectory"
+            - type: "null"
+        usage:
+          type: object
+          properties:
+            prompt_tokens:
+              type: integer
+              minimum: 0
+              default: 0
+            completion_tokens:
+              type: integer
+              minimum: 0
+              default: 0
+            cost_usd:
+              type: number
+              minimum: 0
+      required:
+        - model
+        - task_index
+        - task_id
+        - sample_index
+        - record
+        - input
+        - output
+    CompleteEvalRequest:
+      type: object
+      properties: {}
+      default: {}
+      additionalProperties: false
     PostEvalScoresResponse:
       type: object
       properties:
@@ -10409,6 +10821,156 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+  /v1/trainer-jobs/{id}/eval-outputs:
+    post:
+      operationId: listTrainerEvalOutputs
+      summary: Page through stored env-eval outputs and trajectories awaiting worker judge scoring
+      tags: *a4
+      x-internal: true
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainerListEvalOutputsRequest"
+      responses:
+        "200":
+          description: Outputs to judge.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerListEvalOutputsResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainer-jobs/{id}/eval-scores:
+    post:
+      operationId: postTrainerEvalScores
+      summary: Store worker-computed judge scores for env-eval outputs and bill judge tokens
+      tags: *a4
+      x-internal: true
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PostTrainerEvalScoresRequest"
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PostTrainerEvalScoresResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
   /v1/trainer-jobs/{id}/complete:
     post:
       operationId: completeTrainerJob
@@ -11640,9 +12202,11 @@ paths:
         - schema:
             type: string
             example: queued,running
-            description: "Only these statuses, comma-separated: queued, running, awaiting_scores, completed, failed, cancelled."
+            description: "Only these statuses, comma-separated: queued, running, awaiting_outputs, awaiting_scores, completed,
+              failed, cancelled."
           required: false
-          description: "Only these statuses, comma-separated: queued, running, awaiting_scores, completed, failed, cancelled."
+          description: "Only these statuses, comma-separated: queued, running, awaiting_outputs, awaiting_scores, completed,
+            failed, cancelled."
           name: status
           in: query
         - schema:
@@ -11836,6 +12400,13 @@ paths:
           required: false
           name: missing_scorer
           in: query
+        - schema:
+            type: string
+            enum:
+              - key
+          required: false
+          name: fields
+          in: query
       responses:
         "200":
           description: Eval outputs.
@@ -11856,6 +12427,157 @@ paths:
                 required:
                   - data
                   - next_cursor
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    post:
+      operationId: postEvalOutputs
+      summary: Post client-side rollout outputs and trajectories for an env-mode eval (idempotent per cell)
+      tags:
+        - Evals
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PostEvalOutputsRequest"
+      responses:
+        "200":
+          description: Accepted outputs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PostEvalOutputsResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/evals/{id}/complete:
+    post:
+      operationId: completeEval
+      summary: Finalize an env-mode eval once all expected outputs are posted (or queue it for judge scoring)
+      tags:
+        - Evals
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompleteEvalRequest"
+      responses:
+        "200":
+          description: Completed or queued evaluation run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvalRun"
         "400":
           description: Malformed request.
           content:
@@ -12207,7 +12929,7 @@ paths:
   /v1/evals/{id}/cancel:
     post:
       operationId: cancelEval
-      summary: Cancel a queued, running or awaiting_scores evaluation
+      summary: Cancel a queued, running, awaiting_outputs or awaiting_scores evaluation
       description: An eval that is already cancelled is returned as it is, so a retried cancel is a no-op.
       tags:
         - Evals

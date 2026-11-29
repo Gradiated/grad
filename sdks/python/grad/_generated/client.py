@@ -228,12 +228,32 @@ ClaimJobResponse = TypedDict(
     },
 )
 
+ClientEvalOutputInput = TypedDict(
+    "ClientEvalOutputInput",
+    {
+        "model": "str",
+        "task_index": "int",
+        "task_id": "str",
+        "sample_index": "int",
+        "record": "dict[str, Any]",
+        "input": "list[dict[str, Any]]",
+        "output": "str | None",
+        "expected_output": "NotRequired[Any]",
+        "scores": "NotRequired[dict[str, float]]",
+        "error": "NotRequired[str | None]",
+        "trajectory": "NotRequired[EvalTrajectory | None]",
+        "usage": "NotRequired[dict[str, Any]]",
+    },
+)
+
 CloseTrainerRequest = TypedDict(
     "CloseTrainerRequest",
     {
         "abort": "NotRequired[bool]",
     },
 )
+
+CompleteEvalRequest: TypeAlias = "dict[str, Any]"
 
 CompleteTrainerJobRequest = TypedDict(
     "CompleteTrainerJobRequest",
@@ -454,7 +474,46 @@ DecisionHeadReport = TypedDict(
     },
 )
 
-EvalMode: TypeAlias = "Literal['eval', 'score']"
+EvalBaselineRef = TypedDict(
+    "EvalBaselineRef",
+    {
+        "id": "str",
+        "model": "str",
+    },
+)
+
+EvalEnvConfig = TypedDict(
+    "EvalEnvConfig",
+    {
+        "name": "str",
+        "max_turns": "int",
+        "fingerprint": "NotRequired[str]",
+    },
+)
+
+EvalGateInput = TypedDict(
+    "EvalGateInput",
+    {
+        "max_drop": "NotRequired[float]",
+        "rule": "NotRequired[EvalGateRule]",
+    },
+)
+
+EvalGateResult = TypedDict(
+    "EvalGateResult",
+    {
+        "max_drop": "float",
+        "rule": "EvalGateRule",
+        "passed": "bool | None",
+        "regressed": "list[str]",
+        "paired_tasks": "int | None",
+        "min_detectable_drop": "float | None",
+    },
+)
+
+EvalGateRule: TypeAlias = "Literal['significant', 'delta']"
+
+EvalMode: TypeAlias = "Literal['eval', 'score', 'env']"
 
 EvalModelSummary = TypedDict(
     "EvalModelSummary",
@@ -477,6 +536,7 @@ EvalOutput = TypedDict(
     {
         "id": "str",
         "eval_id": "str",
+        "task_index": "int",
         "task_id": "str",
         "model": "str",
         "sample_index": "int",
@@ -487,6 +547,8 @@ EvalOutput = TypedDict(
         "scores": "dict[str, float]",
         "error": "str | None",
         "usage": "dict[str, Any]",
+        "trajectory": "NotRequired[EvalTrajectory | None]",
+        "trajectory_url": "NotRequired[str | None]",
     },
 )
 
@@ -565,6 +627,9 @@ EvalRun = TypedDict(
         "mode": "EvalMode",
         "models": "list[str]",
         "baseline": "str | None",
+        "baseline_eval": "EvalBaselineRef | None",
+        "env": "EvalEnvConfig | None",
+        "gate": "EvalGateResult | None",
         "task_source": "dict[str, Any]",
         "rubric": "list[EvalRubricItem]",
         "samples": "int",
@@ -579,13 +644,14 @@ EvalRun = TypedDict(
         "scored_dataset_version": "int | None",
         "error": "str | None",
         "waiting_reason": "Literal['capacity_unavailable', 'rate_limited', 'inference_unavailable'] | None",
+        "last_output_at": "str | None",
         "created_at": "str",
         "updated_at": "str",
         "completed_at": "str | None",
     },
 )
 
-EvalStatus: TypeAlias = "Literal['queued', 'running', 'awaiting_scores', 'completed', 'failed', 'cancelled']"
+EvalStatus: TypeAlias = "Literal['queued', 'running', 'awaiting_outputs', 'awaiting_scores', 'completed', 'failed', 'cancelled']"
 
 EvalTaskOutcome = TypedDict(
     "EvalTaskOutcome",
@@ -597,6 +663,17 @@ EvalTaskOutcome = TypedDict(
         "sample_scores": "list[float]",
         "judge_model": "str | None",
         "record": "DatasetRecord",
+    },
+)
+
+EvalTrajectory = TypedDict(
+    "EvalTrajectory",
+    {
+        "messages": "list[dict[str, Any]]",
+        "turns": "int",
+        "finish_reason": "str",
+        "policy": "NotRequired[dict[str, Any]]",
+        "error": "NotRequired[str | None]",
     },
 )
 
@@ -873,6 +950,9 @@ PlanEvalRequest = TypedDict(
         "name": "NotRequired[str]",
         "models": "list[str]",
         "baseline": "NotRequired[str]",
+        "baseline_eval": "NotRequired[EvalBaselineRef]",
+        "gate": "NotRequired[EvalGateInput]",
+        "env": "NotRequired[EvalEnvConfig]",
         "dataset": "str",
         "dataset_version": "NotRequired[int]",
         "rubric": "NotRequired[list[EvalRubricItem]]",
@@ -939,6 +1019,21 @@ PoolingSpec = TypedDict(
     },
 )
 
+PostEvalOutputsRequest = TypedDict(
+    "PostEvalOutputsRequest",
+    {
+        "outputs": "list[ClientEvalOutputInput]",
+    },
+)
+
+PostEvalOutputsResponse = TypedDict(
+    "PostEvalOutputsResponse",
+    {
+        "accepted": "int",
+        "generated": "int",
+    },
+)
+
 PostEvalScoresRequest = TypedDict(
     "PostEvalScoresRequest",
     {
@@ -970,6 +1065,24 @@ PostTrainerEvalOutputsResponse = TypedDict(
     {
         "accepted": "int",
         "generated": "int",
+        "should_stop": "bool",
+    },
+)
+
+PostTrainerEvalScoresRequest = TypedDict(
+    "PostTrainerEvalScoresRequest",
+    {
+        "worker_id": "str",
+        "attempt": "int",
+        "scores": "list[TrainerEvalScoreInput]",
+        "calls": "NotRequired[TrainerEvalCallCounts]",
+    },
+)
+
+PostTrainerEvalScoresResponse = TypedDict(
+    "PostTrainerEvalScoresResponse",
+    {
+        "accepted": "int",
         "should_stop": "bool",
     },
 )
@@ -1662,6 +1775,34 @@ TrainerEvalOutput = TypedDict(
     },
 )
 
+TrainerEvalOutputForScoring = TypedDict(
+    "TrainerEvalOutputForScoring",
+    {
+        "id": "str",
+        "task_index": "int",
+        "task_id": "str",
+        "model": "str",
+        "sample_index": "int",
+        "input": "list[dict[str, Any]]",
+        "output": "str | None",
+        "expected_output": "NotRequired[Any]",
+        "record": "dict[str, Any]",
+        "scores": "dict[str, float]",
+        "error": "str | None",
+        "trajectory": "EvalTrajectory | None",
+    },
+)
+
+TrainerEvalScoreInput = TypedDict(
+    "TrainerEvalScoreInput",
+    {
+        "output_id": "str",
+        "scores": "dict[str, float]",
+        "judge_tokens": "NotRequired[dict[str, int]]",
+        "error": "NotRequired[str | None]",
+    },
+)
+
 TrainerExportRequest = TypedDict(
     "TrainerExportRequest",
     {
@@ -1710,6 +1851,24 @@ TrainerJob = TypedDict(
         "base": "dict[str, Any] | None",
         "trainer": "NotRequired[dict[str, Any] | None]",
         "traceparent": "NotRequired[str | None]",
+    },
+)
+
+TrainerListEvalOutputsRequest = TypedDict(
+    "TrainerListEvalOutputsRequest",
+    {
+        "worker_id": "str",
+        "attempt": "int",
+        "cursor": "NotRequired[str | None]",
+        "limit": "NotRequired[int]",
+    },
+)
+
+TrainerListEvalOutputsResponse = TypedDict(
+    "TrainerListEvalOutputsResponse",
+    {
+        "data": "list[TrainerEvalOutputForScoring]",
+        "next_cursor": "str | None",
     },
 )
 
@@ -2236,6 +2395,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CheckpointEvent": frozenset({"attempt", "checkpoint_id", "eval_score", "format", "run_id", "seq", "step", "timestamp", "type"}),
     "ClaimJobRequest": frozenset({"device", "gpu", "kinds", "lease_seconds", "recipes", "worker_id"}),
     "ClaimJobResponse": frozenset({"job", "protocol"}),
+    "ClientEvalOutputInput": frozenset({"error", "expected_output", "input", "model", "output", "record", "sample_index", "scores", "task_id", "task_index", "trajectory", "usage"}),
     "CloseTrainerRequest": frozenset({"abort"}),
     "CompleteTrainerJobRequest": frozenset({"attempt", "error", "error_code", "eval_report", "format", "import_summary", "manifest", "reason", "status", "stop_reason", "tokens_processed", "upload_id", "worker_id"}),
     "CompleteTrainerJobResponse": frozenset({"artifact", "artifact_import", "eval", "import", "job_id", "kind", "run", "status", "trainer"}),
@@ -2254,12 +2414,17 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "DatasetRecord": frozenset({"chosen", "completion", "expected_output", "group_id", "id", "input", "messages", "metadata", "metrics", "negatives", "output", "positive", "prompt", "query", "questions", "rejected", "role", "schema", "scores", "session_id", "source", "state", "timestamp", "tools"}),
     "DatasetRecordsPage": frozenset({"data", "dataset", "next_cursor", "total", "version"}),
     "DecisionHeadReport": frozenset({"accuracy", "brier", "confusion_matrix", "ece", "examples", "macro_f1", "mae", "per_option", "temperature", "type"}),
+    "EvalBaselineRef": frozenset({"id", "model"}),
+    "EvalEnvConfig": frozenset({"fingerprint", "max_turns", "name"}),
+    "EvalGateInput": frozenset({"max_drop", "rule"}),
+    "EvalGateResult": frozenset({"max_drop", "min_detectable_drop", "paired_tasks", "passed", "regressed", "rule"}),
     "EvalModelSummary": frozenset({"ci_high", "ci_low", "cost_per_1k_tasks_usd", "errors", "model", "overall", "pass_at_k", "tasks", "tokens_per_task", "vs_baseline"}),
-    "EvalOutput": frozenset({"error", "eval_id", "expected_output", "id", "input", "model", "output", "record", "sample_index", "scores", "task_id", "usage"}),
+    "EvalOutput": frozenset({"error", "eval_id", "expected_output", "id", "input", "model", "output", "record", "sample_index", "scores", "task_id", "task_index", "trajectory", "trajectory_url", "usage"}),
     "EvalReport": frozenset({"base_kl", "baseline", "best_step", "beta", "candidates", "corpus_size", "dropped_records", "ece", "eval_examples", "eval_kl", "eval_loss", "eval_pairs", "eval_points", "eval_records", "eval_token_accuracy", "fallback_model", "fallback_quality", "final_step", "heads", "kl_reduction", "metric_mode", "metric_name", "mrr", "no_context_kl", "num_tokens", "pareto_summary", "pointwise_brier", "preference_accuracy", "recall_at_1", "recall_at_10", "recall_at_5", "reward_margin", "rollout", "routes_any_traffic", "selected_step", "selection_examples", "teacher", "train_examples", "train_pairs", "train_points", "train_records", "trained_token_fraction", "truncated", "warnings"}),
     "EvalRubricItem": frozenset({"flags", "kind", "model", "name", "pattern", "prompt", "runtime", "validator", "weight"}),
-    "EvalRun": frozenset({"baseline", "completed_at", "created_at", "error", "id", "judge_models", "local_scorers", "max_tokens", "mode", "models", "name", "pass_threshold", "progress", "rubric", "samples", "scored_dataset_version", "status", "summary", "task_source", "temperature", "total_cost_usd", "updated_at", "waiting_reason", "workspace_id"}),
+    "EvalRun": frozenset({"baseline", "baseline_eval", "completed_at", "created_at", "env", "error", "gate", "id", "judge_models", "last_output_at", "local_scorers", "max_tokens", "mode", "models", "name", "pass_threshold", "progress", "rubric", "samples", "scored_dataset_version", "status", "summary", "task_source", "temperature", "total_cost_usd", "updated_at", "waiting_reason", "workspace_id"}),
     "EvalTaskOutcome": frozenset({"judge_model", "model", "passed", "record", "sample_scores", "score", "task_id"}),
+    "EvalTrajectory": frozenset({"error", "finish_reason", "messages", "policy", "turns"}),
     "ExportResult": frozenset({"artifact", "type"}),
     "ForwardBackwardRequest": frozenset({"data", "loss", "seq", "temperature"}),
     "ForwardBackwardResult": frozenset({"loss", "loss_sum", "metrics", "type", "weight_sum"}),
@@ -2281,15 +2446,19 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PhaseEvent": frozenset({"attempt", "autoscaling", "gpu", "message", "phase", "queue_position", "run_id", "seq", "step", "timestamp", "type", "workers_online"}),
     "PinArtifactRequest": frozenset({"holder", "reason"}),
     "PlanCostBreakdown": frozenset({"eval_usd", "teacher_usd", "train_usd"}),
-    "PlanEvalRequest": frozenset({"baseline", "dataset", "dataset_version", "limit", "max_tokens", "models", "name", "pass_threshold", "rubric", "samples", "temperature"}),
+    "PlanEvalRequest": frozenset({"baseline", "baseline_eval", "dataset", "dataset_version", "env", "gate", "limit", "max_tokens", "models", "name", "pass_threshold", "rubric", "samples", "temperature"}),
     "PlanEvalResponse": frozenset({"dataset_version", "estimated_cost_usd", "estimated_judge_calls", "estimated_model_calls", "estimated_tasks", "judge_models", "local_scorers", "pass_threshold", "task_source_kind", "warnings"}),
     "PlanRunRequest": frozenset({"dataset", "max_cost_usd", "name", "recipe", "split"}),
     "PlanRunResponse": frozenset({"cost_breakdown", "dataset_version", "estimated_cost_usd", "estimated_duration_s", "estimated_steps", "estimated_tokens", "labeling", "min_gpu_memory_gb", "price_per_million_tokens", "resolved_config", "teacher", "total_records", "trained_token_fraction", "usable_records", "warnings"}),
     "PoolingSpec": frozenset({"kind"}),
+    "PostEvalOutputsRequest": frozenset({"outputs"}),
+    "PostEvalOutputsResponse": frozenset({"accepted", "generated"}),
     "PostEvalScoresRequest": frozenset({"scores"}),
     "PostEvalScoresResponse": frozenset({"accepted", "pending_local_scores", "status"}),
     "PostTrainerEvalOutputsRequest": frozenset({"attempt", "calls", "outputs", "worker_id"}),
     "PostTrainerEvalOutputsResponse": frozenset({"accepted", "generated", "should_stop"}),
+    "PostTrainerEvalScoresRequest": frozenset({"attempt", "calls", "scores", "worker_id"}),
+    "PostTrainerEvalScoresResponse": frozenset({"accepted", "should_stop"}),
     "PpoLoss": frozenset({"clip_high", "clip_low", "scale", "type"}),
     "Problem": frozenset({"code", "detail", "request_id", "status", "title", "type"}),
     "PromoteCheckpointRequest": frozenset({"name"}),
@@ -2342,10 +2511,14 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrainerEvalCallCounts": frozenset({"judge_error", "judge_errors", "judge_ok", "model_error", "model_errors", "model_ok"}),
     "TrainerEvalErrorCounts": frozenset({"capacity_unavailable", "malformed", "rate_limited", "rejected", "server_error", "timeout", "unreachable"}),
     "TrainerEvalOutput": frozenset({"completion_tokens", "error", "expected_output", "input", "judge_tokens", "model", "output", "prompt_tokens", "record", "sample_index", "scores", "task_id", "task_index"}),
+    "TrainerEvalOutputForScoring": frozenset({"error", "expected_output", "id", "input", "model", "output", "record", "sample_index", "scores", "task_id", "task_index", "trajectory"}),
+    "TrainerEvalScoreInput": frozenset({"error", "judge_tokens", "output_id", "scores"}),
     "TrainerExportRequest": frozenset({"name", "seq"}),
     "TrainerHeartbeatRequest": frozenset({"attempt", "lease_seconds", "stats", "worker_id"}),
     "TrainerHeartbeatResponse": frozenset({"lease_expires_at", "should_stop", "status", "stop_reason"}),
     "TrainerJob": frozenset({"artifact_import", "attempt", "base", "dataset", "eval", "id", "import", "kind", "lease_expires_at", "lease_seconds", "loggers", "max_cost_usd", "price_per_million_tokens", "resume", "run", "traceparent", "trainer"}),
+    "TrainerListEvalOutputsRequest": frozenset({"attempt", "cursor", "limit", "worker_id"}),
+    "TrainerListEvalOutputsResponse": frozenset({"data", "next_cursor"}),
     "TrainerLossMetrics": frozenset({"clip_fraction", "kl_sample_train", "kl_sample_train_v2", "ratio_max", "ratio_mean", "sample_train_max_diff", "token_accuracy", "tokens", "trained_tokens", "truncated"}),
     "TrainerNextOpRequest": frozenset({"after_seq", "attempt", "wait_s", "worker_id"}),
     "TrainerNextOpResponse": frozenset({"close", "op", "samples", "snapshots"}),
@@ -2384,8 +2557,9 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "ApiKeyScope": ("admin", "datasets:read", "datasets:write", "runs:read", "runs:write", "artifacts:read", "artifacts:write", "artifacts:pin", "secrets:read", "secrets:write", "sources:read", "sources:write", "deployments:write", "feedback:write", "env:serve",),
     "ArtifactFormat": ("peft_lora", "merged_safetensors", "prefix_kv", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle", "reference",),
     "ArtifactImportStatus": ("queued", "running", "completed", "failed",),
-    "EvalMode": ("eval", "score",),
-    "EvalStatus": ("queued", "running", "awaiting_scores", "completed", "failed", "cancelled",),
+    "EvalGateRule": ("significant", "delta",),
+    "EvalMode": ("eval", "score", "env",),
+    "EvalStatus": ("queued", "running", "awaiting_outputs", "awaiting_scores", "completed", "failed", "cancelled",),
     "ImportStatus": ("queued", "running", "completed", "failed",),
     "ImportableArtifactFormat": ("peft_lora", "merged_safetensors", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle",),
     "InterruptionReason": ("lease_lost", "compute_reclaimed", "worker_error", "oom",),
@@ -2407,6 +2581,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "cancel_eval": ("POST", "/v1/evals/{id}/cancel"),
     "cancel_run": ("POST", "/v1/runs/{id}/cancel"),
     "close_trainer": ("POST", "/v1/trainers/{id}/close"),
+    "complete_eval": ("POST", "/v1/evals/{id}/complete"),
     "count_runs": ("GET", "/v1/runs/counts"),
     "create_api_key": ("POST", "/v1/keys"),
     "create_artifact_import": ("POST", "/v1/artifact-imports"),
@@ -2456,6 +2631,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "list_usage": ("GET", "/v1/usage"),
     "plan_eval": ("POST", "/v1/evals/plan"),
     "plan_run": ("POST", "/v1/runs/plan"),
+    "post_eval_outputs": ("POST", "/v1/evals/{id}/outputs"),
     "post_eval_scores": ("POST", "/v1/evals/{id}/scores"),
     "promote_checkpoint": ("POST", "/v1/checkpoints/{id}/promote"),
     "push_dataset_records": ("POST", "/v1/datasets/{name}/records"),
@@ -2509,7 +2685,7 @@ class GeneratedApiClient:
         self._t = transport
 
     def cancel_eval(self, id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> EvalRun:
-        """Cancel a queued, running or awaiting_scores evaluation."""
+        """Cancel a queued, running, awaiting_outputs or awaiting_scores evaluation."""
         return cast("EvalRun", self._t.request("POST", f"/v1/evals/{quote_path_param(id, 'id')}/cancel", headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def cancel_run(self, id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> Run:
@@ -2519,6 +2695,10 @@ class GeneratedApiClient:
     def close_trainer(self, id: str, body: CloseTrainerRequest | Mapping[str, Any] | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> Trainer:
         """Close a trainer: run the ops already submitted (or fail them with abort), save the final state, release the GPU."""
         return cast("Trainer", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/close", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def complete_eval(self, id: str, body: CompleteEvalRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> EvalRun:
+        """Finalize an env-mode eval once all expected outputs are posted (or queue it for judge scoring)."""
+        return cast("EvalRun", self._t.request("POST", f"/v1/evals/{quote_path_param(id, 'id')}/complete", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def count_runs(self, *, q: str | None = None, timeout: float | None = None) -> RunCounts:
         """Count the workspace's runs per status."""
@@ -2652,9 +2832,9 @@ class GeneratedApiClient:
         """List failing task records from an evaluation run for mining."""
         return cast("ListEvalFailuresResponse", self._t.request("GET", f"/v1/evals/{quote_path_param(id, 'id')}/failures", query={"limit": limit, "cursor": cursor, "model": model, "threshold": threshold}, timeout=timeout))
 
-    def list_eval_outputs(self, id: str, *, limit: int | None = None, cursor: str | None = None, model: str | None = None, missing_scorer: str | None = None, timeout: float | None = None) -> ListEvalOutputsResponse:
+    def list_eval_outputs(self, id: str, *, limit: int | None = None, cursor: str | None = None, model: str | None = None, missing_scorer: str | None = None, fields: Literal['key'] | None = None, timeout: float | None = None) -> ListEvalOutputsResponse:
         """Page through generated model outputs (filter by model or by a code scorer that still needs a score)."""
-        return cast("ListEvalOutputsResponse", self._t.request("GET", f"/v1/evals/{quote_path_param(id, 'id')}/outputs", query={"limit": limit, "cursor": cursor, "model": model, "missing_scorer": missing_scorer}, timeout=timeout))
+        return cast("ListEvalOutputsResponse", self._t.request("GET", f"/v1/evals/{quote_path_param(id, 'id')}/outputs", query={"limit": limit, "cursor": cursor, "model": model, "missing_scorer": missing_scorer, "fields": fields}, timeout=timeout))
 
     def list_eval_results(self, id: str, *, limit: int | None = None, cursor: str | None = None, model: str | None = None, timeout: float | None = None) -> ListEvalResultsResponse:
         """Per-task, per-model results of a completed evaluation."""
@@ -2720,6 +2900,10 @@ class GeneratedApiClient:
     def plan_run(self, body: PlanRunRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> PlanRunResponse:
         """Dry-run a training recipe at zero cost."""
         return cast("PlanRunResponse", self._t.request("POST", "/v1/runs/plan", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def post_eval_outputs(self, id: str, body: PostEvalOutputsRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> PostEvalOutputsResponse:
+        """Post client-side rollout outputs and trajectories for an env-mode eval (idempotent per cell)."""
+        return cast("PostEvalOutputsResponse", self._t.request("POST", f"/v1/evals/{quote_path_param(id, 'id')}/outputs", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def post_eval_scores(self, id: str, body: PostEvalScoresRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> PostEvalScoresResponse:
         """Post scores computed by local (SDK-side) code scorers; the eval completes when none are missing."""

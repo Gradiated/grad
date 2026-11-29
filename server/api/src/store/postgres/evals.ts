@@ -24,13 +24,16 @@ export const createEvalRepository = (db: Db, clock: Clock): EvalRepository => {
       json: new Set([
         "models",
         "model_targets",
+        "baseline_eval",
+        "env",
+        "gate",
         "rubric",
         "judge_models",
         "judge_targets",
         "local_scorers",
         "summary",
       ]),
-      timestamps: new Set(),
+      timestamps: new Set(["last_output_at"]),
     },
     map: (row) => ({ ...toJob(row), ...toEvalDomain(row) }),
   });
@@ -46,6 +49,7 @@ export const createEvalRepository = (db: Db, clock: Clock): EvalRepository => {
       maxQueued,
       waitingOn,
       idempotency,
+      status,
       totalOutputs,
       ...domain
     }) =>
@@ -57,6 +61,7 @@ export const createEvalRepository = (db: Db, clock: Clock): EvalRepository => {
           maxQueued,
           waitingOn,
           idempotency,
+          status,
         },
         { ...domain, total_outputs: totalOutputs },
       ),
@@ -72,20 +77,35 @@ export const createEvalRepository = (db: Db, clock: Clock): EvalRepository => {
         ...toJob<EvalRecord["status"]>(row),
         ...toEvalDomain(row),
       })),
+    listAwaitingOutputs: async (limit) =>
+      (
+        await db.query(
+          `SELECT * FROM grad_jobs JOIN grad_evals USING (id)
+           WHERE kind = 'eval' AND status = 'awaiting_outputs'
+           ORDER BY updated_at LIMIT $1`,
+          [limit],
+        )
+      ).map((row) => ({
+        ...toJob<EvalRecord["status"]>(row),
+        ...toEvalDomain(row),
+      })),
 
     insertOutputs: async (outputs) => {
       if (outputs.length === 0) return 0;
       const rows = await db.query(
         `INSERT INTO grad_eval_outputs
            (id, eval_id, attempt, task_index, task_id, model, sample_index, record, input, output,
-            expected_output, scores, error, prompt_tokens, completion_tokens, cost_usd, created_at)
+            expected_output, scores, error, prompt_tokens, completion_tokens, cost_usd, created_at,
+            trajectory, trajectory_key)
          SELECT id, eval_id, attempt, task_index, task_id, model, sample_index, record, input, output,
-                expected_output, scores, error, prompt_tokens, completion_tokens, cost_usd, created_at
+                expected_output, scores, error, prompt_tokens, completion_tokens, cost_usd, created_at,
+                trajectory, trajectory_key
          FROM jsonb_to_recordset($1::jsonb) AS o(
            id TEXT, eval_id TEXT, attempt INTEGER, task_index INTEGER, task_id TEXT, model TEXT,
            sample_index INTEGER, record JSONB, input JSONB, output TEXT, expected_output JSONB,
            scores JSONB, error TEXT, prompt_tokens INTEGER, completion_tokens INTEGER,
-           cost_usd DOUBLE PRECISION, created_at TIMESTAMPTZ)
+           cost_usd DOUBLE PRECISION, created_at TIMESTAMPTZ,
+           trajectory JSONB, trajectory_key TEXT)
          ON CONFLICT (eval_id, model, task_index, sample_index) DO NOTHING
          RETURNING id`,
         [
@@ -93,6 +113,8 @@ export const createEvalRepository = (db: Db, clock: Clock): EvalRepository => {
             outputs.map((o) => ({
               ...o,
               expected_output: o.expected_output ?? null,
+              trajectory: o.trajectory ?? null,
+              trajectory_key: o.trajectory_key ?? null,
             })),
           ),
         ],
@@ -191,12 +213,63 @@ export const createEvalRepository = (db: Db, clock: Clock): EvalRepository => {
         o.sample_index,
       ]);
     },
+    listOutputKeys: async (evalId, filter, page) => {
+      const params = new Params();
+      let where = `eval_id = ${params.add(evalId)}`;
+      if (filter.model) where += ` AND model = ${params.add(filter.model)}`;
+      const after = decodeCursor(page.cursor, ["int", "text", "int"]);
+      if (after) {
+        where += ` AND (task_index, model COLLATE "C", sample_index) > (${params.add(after[0])}::int, ${params.add(after[1])}::text, ${params.add(after[2])}::int)`;
+      }
+      const rows = await db.query(
+        `SELECT id, eval_id, task_index, task_id, model, sample_index
+         FROM grad_eval_outputs WHERE ${where}
+         ORDER BY task_index, model COLLATE "C", sample_index
+         LIMIT ${params.add(page.limit + 1)}`,
+        params.values,
+      );
+
+      return toPage(
+        rows.map((r) => ({
+          id: String(r.id),
+          eval_id: String(r.eval_id),
+          task_index: Number(r.task_index),
+          task_id: String(r.task_id),
+          model: String(r.model),
+          sample_index: Number(r.sample_index),
+        })),
+        page.limit,
+        (o) => [o.task_index, o.model, o.sample_index],
+      );
+    },
+    listOutputsForJudging: async (evalId, page) => {
+      const params = new Params();
+      let where = `eval_id = ${params.add(evalId)} AND error IS NULL AND judge_attempt IS NULL`;
+      const after = decodeCursor(page.cursor, ["int", "text", "int"]);
+      if (after) {
+        where += ` AND (task_index, model COLLATE "C", sample_index) > (${params.add(after[0])}::int, ${params.add(after[1])}::text, ${params.add(after[2])}::int)`;
+      }
+      const rows = await db.query(
+        `SELECT * FROM grad_eval_outputs WHERE ${where}
+         ORDER BY task_index, model COLLATE "C", sample_index
+         LIMIT ${params.add(page.limit + 1)}`,
+        params.values,
+      );
+
+      return toPage(rows.map(toEvalOutput), page.limit, (o) => [
+        o.task_index,
+        o.model,
+        o.sample_index,
+      ]);
+    },
     attemptUsage: async (evalId, attempt) => {
       const row = first(
         await db.query(
-          `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS tokens,
-                  COALESCE(SUM(cost_usd), 0) AS cost_usd
-           FROM grad_eval_outputs WHERE eval_id = $1 AND attempt = $2`,
+          `SELECT COALESCE(SUM(CASE WHEN attempt = $2 THEN prompt_tokens + completion_tokens ELSE 0 END), 0)
+                + COALESCE(SUM(CASE WHEN judge_attempt = $2 THEN judge_tokens ELSE 0 END), 0) AS tokens,
+                  COALESCE(SUM(CASE WHEN attempt = $2 THEN cost_usd ELSE 0 END), 0)
+                + COALESCE(SUM(CASE WHEN judge_attempt = $2 THEN judge_cost_usd ELSE 0 END), 0) AS cost_usd
+           FROM grad_eval_outputs WHERE eval_id = $1 AND (attempt = $2 OR judge_attempt = $2)`,
           [evalId, attempt],
         ),
       );
@@ -241,6 +314,49 @@ export const createEvalRepository = (db: Db, clock: Clock): EvalRepository => {
       }
 
       return accepted;
+    },
+    setWorkerJudgeScores: async (evalId, attempt, entries) => {
+      if (entries.length === 0) return 0;
+      const rows = await db.query(
+        `UPDATE grad_eval_outputs o
+         SET scores = o.scores || x.scores,
+             judge_attempt = $2,
+             judge_tokens = x.judge_tokens,
+             judge_cost_usd = x.judge_cost_usd,
+             cost_usd = o.cost_usd + x.judge_cost_usd,
+             error = COALESCE(o.error, x.error)
+         FROM jsonb_to_recordset($3::jsonb) AS x(
+           id text, scores jsonb, judge_tokens integer, judge_cost_usd double precision, error text
+         )
+         WHERE o.eval_id = $1 AND o.id = x.id AND o.judge_attempt IS NULL
+         RETURNING o.id`,
+        [
+          evalId,
+          attempt,
+          JSON.stringify(
+            entries.map((e) => ({
+              id: e.output_id,
+              scores: e.scores,
+              judge_tokens: e.judge_tokens,
+              judge_cost_usd: e.judge_cost_usd,
+              error: e.error,
+            })),
+          ),
+        ],
+      );
+
+      return rows.length;
+    },
+    listTaskMeanScores: async (evalId, model) => {
+      const rows = await db.query(
+        `SELECT task_id, round(avg(COALESCE(score, 0))::numeric, 4)::float8 AS score
+         FROM grad_eval_outputs
+         WHERE eval_id = $1 AND model = $2
+         GROUP BY task_id`,
+        [evalId, model],
+      );
+
+      return new Map(rows.map((r) => [String(r.task_id), Number(r.score)]));
     },
     countMissingScores: async (evalId, scorers) => {
       if (scorers.length === 0) return 0;

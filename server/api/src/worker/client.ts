@@ -11,7 +11,10 @@ import type {
   HeartbeatResponseSchema,
   PostEvalOutputsRequestSchema,
   PostEvalOutputsResponseSchema,
+  PostWorkerEvalScoresRequestSchema,
+  PostWorkerEvalScoresResponseSchema,
   TrainerJob,
+  WorkerListEvalOutputsResponseSchema,
 } from "../contracts.js";
 import { errorMessage } from "../errors.js";
 
@@ -55,6 +58,10 @@ type OutputsBody = Omit<
   z.input<typeof PostEvalOutputsRequestSchema>,
   "worker_id" | "attempt"
 >;
+type ScoresBody = Omit<
+  z.input<typeof PostWorkerEvalScoresRequestSchema>,
+  "worker_id" | "attempt"
+>;
 
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
 const DEFAULT_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 16_000];
@@ -77,6 +84,14 @@ export interface WorkerClient {
     job: AttemptRef,
     body: OutputsBody,
   ): Promise<z.infer<typeof PostEvalOutputsResponseSchema>>;
+  listEvalOutputs?(
+    job: AttemptRef,
+    body: { cursor: string | null; limit: number },
+  ): Promise<z.infer<typeof WorkerListEvalOutputsResponseSchema>>;
+  postEvalScores?(
+    job: AttemptRef,
+    body: ScoresBody,
+  ): Promise<z.infer<typeof PostWorkerEvalScoresResponseSchema>>;
   complete(job: AttemptRef, body: Complete): Promise<Record<string, unknown>>;
 }
 
@@ -233,6 +248,12 @@ export const createWorkerClient = (
 
     postOutputs: (job, body) =>
       json(`/v1/trainer-jobs/${job.id}/outputs`, { ...ref(job), ...body }),
+
+    listEvalOutputs: (job, body) =>
+      json(`/v1/trainer-jobs/${job.id}/eval-outputs`, { ...ref(job), ...body }),
+
+    postEvalScores: (job, body) =>
+      json(`/v1/trainer-jobs/${job.id}/eval-scores`, { ...ref(job), ...body }),
 
     complete: (job, body) =>
       json(`/v1/trainer-jobs/${job.id}/complete`, { ...ref(job), ...body }),

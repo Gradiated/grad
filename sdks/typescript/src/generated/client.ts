@@ -18,6 +18,7 @@ import type {
   ArtifactImport,
   Checkpoint,
   CloseTrainerRequest,
+  CompleteEvalRequest,
   CreateApiKeyRequest,
   CreateArtifactImportRequest,
   CreateDatasetRequest,
@@ -41,6 +42,8 @@ import type {
   PlanEvalResponse,
   PlanRunRequest,
   PlanRunResponse,
+  PostEvalOutputsRequest,
+  PostEvalOutputsResponse,
   PostEvalScoresRequest,
   PostEvalScoresResponse,
   PromoteCheckpointRequest,
@@ -89,6 +92,7 @@ export const CODEC: CodecTable = {
   "Checkpoint": { o: [["workspaceId", "workspace_id", 0], ["runId", "run_id", 0], ["trainerId", "trainer_id", 0], ["evalScore", "eval_score", 0], ["sizeBytes", "size_bytes", 0], ["expiresAt", "expires_at", 0], ["createdAt", "created_at", 0]] },
   "CheckpointEvalResult": { o: [["checkpointId", "checkpoint_id", 0], ["evalId", "eval_id", 0], ["datasetVersion", "dataset_version", 0], ["costUsd", "cost_usd", 0]] },
   "CheckpointEvent": { o: [["runId", "run_id", 0], ["checkpointId", "checkpoint_id", 0], ["evalScore", "eval_score", 0]] },
+  "ClientEvalOutputInput": { o: [["taskIndex", "task_index", 0], ["taskId", "task_id", 0], ["sampleIndex", "sample_index", 0], ["expectedOutput", "expected_output", 0], ["trajectory", "trajectory", "EvalTrajectory"], ["usage", "usage", { o: [["promptTokens", "prompt_tokens", 0], ["completionTokens", "completion_tokens", 0], ["costUsd", "cost_usd", 0]] }]] },
   "CompletedEvent": { o: [["runId", "run_id", 0], ["run", "run", "Run"]] },
   "CreateArtifactImportRequest": { o: [["source", "source", "ArtifactImportSource"], ["baseModel", "base_model", 0]] },
   "CreateImportRequest": { o: [["source", "source", "ImportSource"]] },
@@ -101,11 +105,15 @@ export const CODEC: CodecTable = {
   "DatasetRecordsPage": { o: [["data", "data", { a: "DatasetRecord" }], ["nextCursor", "next_cursor", 0]] },
   "Datum": { u: { o: { o: [["samplingLogprobs", "sampling_logprobs", 0], ["messages", "messages", { a: "ChatMessage" }], ["trainOn", "train_on", 0]] } } },
   "DecisionHeadReport": { o: [["macroF1", "macro_f1", 0], ["perOption", "per_option", 0], ["confusionMatrix", "confusion_matrix", 0]] },
+  "EvalEnvConfig": { o: [["maxTurns", "max_turns", 0]] },
+  "EvalGateInput": { o: [["maxDrop", "max_drop", 0]] },
+  "EvalGateResult": { o: [["maxDrop", "max_drop", 0], ["pairedTasks", "paired_tasks", 0], ["minDetectableDrop", "min_detectable_drop", 0]] },
   "EvalModelSummary": { o: [["ciLow", "ci_low", 0], ["ciHigh", "ci_high", 0], ["passAtK", "pass_at_k", 0], ["vsBaseline", "vs_baseline", { o: [["ciLow", "ci_low", 0], ["ciHigh", "ci_high", 0]] }], ["tokensPerTask", "tokens_per_task", 0], ["costPer1kTasksUsd", "cost_per_1k_tasks_usd", 0]] },
-  "EvalOutput": { o: [["evalId", "eval_id", 0], ["taskId", "task_id", 0], ["sampleIndex", "sample_index", 0], ["input", "input", { a: "ChatMessage" }], ["expectedOutput", "expected_output", 0], ["record", "record", "DatasetRecord"], ["usage", "usage", { o: [["promptTokens", "prompt_tokens", 0], ["completionTokens", "completion_tokens", 0]] }]] },
+  "EvalOutput": { o: [["evalId", "eval_id", 0], ["taskIndex", "task_index", 0], ["taskId", "task_id", 0], ["sampleIndex", "sample_index", 0], ["input", "input", { a: "ChatMessage" }], ["expectedOutput", "expected_output", 0], ["record", "record", "DatasetRecord"], ["usage", "usage", { o: [["promptTokens", "prompt_tokens", 0], ["completionTokens", "completion_tokens", 0]] }], ["trajectory", "trajectory", "EvalTrajectory"], ["trajectoryUrl", "trajectory_url", 0]] },
   "EvalReport": { o: [["metricName", "metric_name", 0], ["metricMode", "metric_mode", 0], ["selectedStep", "selected_step", 0], ["bestStep", "best_step", 0], ["finalStep", "final_step", 0], ["trainRecords", "train_records", 0], ["evalRecords", "eval_records", 0], ["evalLoss", "eval_loss", 0], ["evalTokenAccuracy", "eval_token_accuracy", 0], ["trainedTokenFraction", "trained_token_fraction", 0], ["trainExamples", "train_examples", 0], ["evalExamples", "eval_examples", 0], ["selectionExamples", "selection_examples", 0], ["preferenceAccuracy", "preference_accuracy", 0], ["rewardMargin", "reward_margin", 0], ["trainPairs", "train_pairs", 0], ["evalPairs", "eval_pairs", 0], ["droppedRecords", "dropped_records", 0], ["trainPoints", "train_points", 0], ["evalPoints", "eval_points", 0], ["pointwiseBrier", "pointwise_brier", 0], ["evalKl", "eval_kl", 0], ["baseKl", "base_kl", 0], ["noContextKl", "no_context_kl", 0], ["klReduction", "kl_reduction", 0], ["numTokens", "num_tokens", 0], ["fallbackModel", "fallback_model", 0], ["fallbackQuality", "fallback_quality", 0], ["routesAnyTraffic", "routes_any_traffic", 0], ["paretoSummary", "pareto_summary", "RouterParetoSummary"], ["heads", "heads", { m: "DecisionHeadReport" }], ["recallAt1", "recall_at_1", 0], ["recallAt5", "recall_at_5", 0], ["recallAt10", "recall_at_10", 0], ["corpusSize", "corpus_size", 0], ["baseline", "baseline", "RetrievalMetrics"]] },
-  "EvalRun": { o: [["workspaceId", "workspace_id", 0], ["taskSource", "task_source", 0], ["maxTokens", "max_tokens", 0], ["passThreshold", "pass_threshold", 0], ["judgeModels", "judge_models", 0], ["localScorers", "local_scorers", 0], ["progress", "progress", { o: [["totalOutputs", "total_outputs", 0], ["pendingLocalScores", "pending_local_scores", 0]] }], ["summary", "summary", { a: "EvalModelSummary" }], ["totalCostUsd", "total_cost_usd", 0], ["scoredDatasetVersion", "scored_dataset_version", 0], ["waitingReason", "waiting_reason", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["completedAt", "completed_at", 0]] },
+  "EvalRun": { o: [["workspaceId", "workspace_id", 0], ["baselineEval", "baseline_eval", 0], ["env", "env", "EvalEnvConfig"], ["gate", "gate", "EvalGateResult"], ["taskSource", "task_source", 0], ["maxTokens", "max_tokens", 0], ["passThreshold", "pass_threshold", 0], ["judgeModels", "judge_models", 0], ["localScorers", "local_scorers", 0], ["progress", "progress", { o: [["totalOutputs", "total_outputs", 0], ["pendingLocalScores", "pending_local_scores", 0]] }], ["summary", "summary", { a: "EvalModelSummary" }], ["totalCostUsd", "total_cost_usd", 0], ["scoredDatasetVersion", "scored_dataset_version", 0], ["waitingReason", "waiting_reason", 0], ["lastOutputAt", "last_output_at", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["completedAt", "completed_at", 0]] },
   "EvalTaskOutcome": { o: [["taskId", "task_id", 0], ["sampleScores", "sample_scores", 0], ["judgeModel", "judge_model", 0], ["record", "record", "DatasetRecord"]] },
+  "EvalTrajectory": { o: [["finishReason", "finish_reason", 0]] },
   "ExportResult": { o: [["artifact", "artifact", "Artifact"]] },
   "FilterDatasetRequest": { o: [["createdAfter", "created_after", 0], ["createdBefore", "created_before", 0]] },
   "ForwardBackwardRequest": { o: [["data", "data", { a: "Datum" }], ["loss", "loss", "TrainerLoss"]] },
@@ -126,10 +134,11 @@ export const CODEC: CodecTable = {
   "OptimizerSpec": { o: [["weightDecay", "weight_decay", 0], ["gradClip", "grad_clip", 0]] },
   "PhaseEvent": { o: [["runId", "run_id", 0], ["workersOnline", "workers_online", 0], ["queuePosition", "queue_position", 0], ["gpu", "gpu", "GpuInfo"]] },
   "PlanCostBreakdown": { o: [["trainUsd", "train_usd", 0], ["teacherUsd", "teacher_usd", 0], ["evalUsd", "eval_usd", 0]] },
-  "PlanEvalRequest": { o: [["datasetVersion", "dataset_version", 0], ["maxTokens", "max_tokens", 0], ["passThreshold", "pass_threshold", 0]] },
+  "PlanEvalRequest": { o: [["baselineEval", "baseline_eval", 0], ["gate", "gate", "EvalGateInput"], ["env", "env", "EvalEnvConfig"], ["datasetVersion", "dataset_version", 0], ["maxTokens", "max_tokens", 0], ["passThreshold", "pass_threshold", 0]] },
   "PlanEvalResponse": { o: [["taskSourceKind", "task_source_kind", 0], ["datasetVersion", "dataset_version", 0], ["estimatedTasks", "estimated_tasks", 0], ["estimatedModelCalls", "estimated_model_calls", 0], ["estimatedJudgeCalls", "estimated_judge_calls", 0], ["estimatedCostUsd", "estimated_cost_usd", 0], ["judgeModels", "judge_models", 0], ["localScorers", "local_scorers", 0], ["passThreshold", "pass_threshold", 0]] },
   "PlanRunRequest": { o: [["recipe", "recipe", "RecipeSpec"], ["split", "split", "SplitSpec"], ["maxCostUsd", "max_cost_usd", 0]] },
   "PlanRunResponse": { o: [["resolvedConfig", "resolved_config", "ResolvedRunConfig"], ["datasetVersion", "dataset_version", 0], ["usableRecords", "usable_records", 0], ["totalRecords", "total_records", 0], ["estimatedSteps", "estimated_steps", 0], ["estimatedTokens", "estimated_tokens", 0], ["estimatedCostUsd", "estimated_cost_usd", 0], ["estimatedDurationS", "estimated_duration_s", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["trainedTokenFraction", "trained_token_fraction", 0], ["labeling", "labeling", { o: [["estimatedModelCalls", "estimated_model_calls", 0], ["estimatedJudgeCalls", "estimated_judge_calls", 0], ["estimatedCostUsd", "estimated_cost_usd", 0]] }], ["teacher", "teacher", { o: [["pricePerMillionTokens", "price_per_million_tokens", 0], ["estimatedTokens", "estimated_tokens", 0], ["estimatedCostUsd", "estimated_cost_usd", 0]] }], ["costBreakdown", "cost_breakdown", "PlanCostBreakdown"]] },
+  "PostEvalOutputsRequest": { o: [["outputs", "outputs", { a: "ClientEvalOutputInput" }]] },
   "PostEvalScoresRequest": { o: [["scores", "scores", { a: { o: [["outputId", "output_id", 0]] } }]] },
   "PostEvalScoresResponse": { o: [["pendingLocalScores", "pending_local_scores", 0]] },
   "PpoLoss": { o: [["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0]] },
@@ -272,6 +281,7 @@ export interface ListEvalOutputsParams {
   cursor?: string | undefined;
   model?: string | undefined;
   missingScorer?: string | undefined;
+  fields?: "key" | undefined;
 }
 
 export type ListEvalOutputsResponse = {
@@ -297,7 +307,7 @@ export interface ListEvalsParams {
   /** Page size (default 50). Values above 200 are clamped to 200. */
   limit?: number | undefined;
   cursor?: string | undefined;
-  /** Only these statuses, comma-separated: queued, running, awaiting_scores, completed, failed, cancelled. */
+  /** Only these statuses, comma-separated: queued, running, awaiting_outputs, awaiting_scores, completed, failed, cancelled. */
   status?: string | undefined;
   /** Only items whose name contains this text (any case), or whose id is exactly this. */
   q?: string | undefined;
@@ -497,7 +507,7 @@ export class ApiClient {
   constructor(readonly transport: TransportLike) {}
 
   /**
-   * Cancel a queued, running or awaiting_scores evaluation
+   * Cancel a queued, running, awaiting_outputs or awaiting_scores evaluation
    *
    * `POST /v1/evals/{id}/cancel`
    */
@@ -524,6 +534,16 @@ export class ApiClient {
   async closeTrainer(id: string, body?: CloseTrainerRequest, options?: RequestOptions): Promise<Trainer> {
     const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/close`, json: body, idempotent: true }, options);
     return convertKeys(CODEC, "Trainer", data, "decode") as Trainer;
+  }
+
+  /**
+   * Finalize an env-mode eval once all expected outputs are posted (or queue it for judge scoring)
+   *
+   * `POST /v1/evals/{id}/complete`
+   */
+  async completeEval(id: string, body: CompleteEvalRequest, options?: RequestOptions): Promise<EvalRun> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/evals/${encodePathParam(id, "id")}/complete`, json: body, idempotent: true }, options);
+    return convertKeys(CODEC, "EvalRun", data, "decode") as EvalRun;
   }
 
   /**
@@ -858,7 +878,7 @@ export class ApiClient {
    * `GET /v1/evals/{id}/outputs`
    */
   async listEvalOutputs(id: string, params?: ListEvalOutputsParams, options?: RequestOptions): Promise<ListEvalOutputsResponse> {
-    const data = await this.transport.json({ method: "GET", path: `/v1/evals/${encodePathParam(id, "id")}/outputs`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["model", params?.model], ["missing_scorer", params?.missingScorer]] }, options);
+    const data = await this.transport.json({ method: "GET", path: `/v1/evals/${encodePathParam(id, "id")}/outputs`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["model", params?.model], ["missing_scorer", params?.missingScorer], ["fields", params?.fields]] }, options);
     return convertKeys(CODEC, { o: [["data", "data", { a: "EvalOutput" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListEvalOutputsResponse;
   }
 
@@ -1017,6 +1037,16 @@ export class ApiClient {
   async planRun(body: PlanRunRequest, options?: RequestOptions): Promise<PlanRunResponse> {
     const data = await this.transport.json({ method: "POST", path: `/v1/runs/plan`, json: convertKeys(CODEC, "PlanRunRequest", body, "encode"), idempotent: true }, options);
     return convertKeys(CODEC, "PlanRunResponse", data, "decode") as PlanRunResponse;
+  }
+
+  /**
+   * Post client-side rollout outputs and trajectories for an env-mode eval (idempotent per cell)
+   *
+   * `POST /v1/evals/{id}/outputs`
+   */
+  async postEvalOutputs(id: string, body: PostEvalOutputsRequest, options?: RequestOptions): Promise<PostEvalOutputsResponse> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/evals/${encodePathParam(id, "id")}/outputs`, json: convertKeys(CODEC, "PostEvalOutputsRequest", body, "encode"), idempotent: true }, options);
+    return data as PostEvalOutputsResponse;
   }
 
   /**

@@ -1,6 +1,7 @@
 import { createRoute, type OpenAPIHono, z } from "@hono/zod-openapi";
 
 import {
+  CompleteEvalRequestSchema,
   EvalOutputSchema,
   EvalRunSchema,
   EvalTaskOutcomeSchema,
@@ -11,6 +12,8 @@ import {
   pageOf,
   PlanEvalRequestSchema,
   PlanEvalResponseSchema,
+  PostClientEvalOutputsRequestSchema,
+  PostClientEvalOutputsResponseSchema,
   PostEvalScoresRequestSchema,
   PostEvalScoresResponseSchema,
   SearchQuerySchema,
@@ -142,6 +145,7 @@ export const registerEvalRoutes = (
         query: PageQuerySchema.extend({
           model: ModelFilterSchema,
           missing_scorer: z.string().min(1).max(80).optional(),
+          fields: z.enum(["key"]).optional(),
         }),
       },
       responses: {
@@ -161,11 +165,70 @@ export const registerEvalRoutes = (
             cursor: query.cursor,
             model: query.model,
             missingScorer: query.missing_scorer,
+            fields: query.fields,
           },
         ),
         200,
       );
     },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/v1/evals/{id}/outputs",
+      operationId: "postEvalOutputs",
+      summary:
+        "Post client-side rollout outputs and trajectories for an env-mode eval (idempotent per cell)",
+      tags: ["Evals"],
+      request: {
+        params: IdParamSchema,
+        ...jsonBody(PostClientEvalOutputsRequestSchema),
+      },
+      responses: {
+        200: jsonResponse(
+          PostClientEvalOutputsResponseSchema,
+          "Accepted outputs.",
+        ),
+        ...defaultErrors,
+      },
+    }),
+    async (c) =>
+      c.json(
+        await evals.postClientOutputs(
+          workspaceOf(c, "runs:write"),
+          c.req.valid("param").id,
+          c.req.valid("json"),
+        ),
+        200,
+      ),
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/v1/evals/{id}/complete",
+      operationId: "completeEval",
+      summary:
+        "Finalize an env-mode eval once all expected outputs are posted (or queue it for judge scoring)",
+      tags: ["Evals"],
+      request: {
+        params: IdParamSchema,
+        ...jsonBody(CompleteEvalRequestSchema),
+      },
+      responses: {
+        200: jsonResponse(EvalRunSchema, "Completed or queued evaluation run."),
+        ...defaultErrors,
+      },
+    }),
+    async (c) =>
+      c.json(
+        await evals.completeClientEval(
+          workspaceOf(c, "runs:write"),
+          c.req.valid("param").id,
+        ),
+        200,
+      ),
   );
 
   app.openapi(
@@ -275,7 +338,8 @@ export const registerEvalRoutes = (
       method: "post",
       path: "/v1/evals/{id}/cancel",
       operationId: "cancelEval",
-      summary: "Cancel a queued, running or awaiting_scores evaluation",
+      summary:
+        "Cancel a queued, running, awaiting_outputs or awaiting_scores evaluation",
       description:
         "An eval that is already cancelled is returned as it is, so a retried cancel is a no-op.",
       tags: ["Evals"],

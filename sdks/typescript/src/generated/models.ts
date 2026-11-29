@@ -230,10 +230,31 @@ export interface CheckpointEvent {
   format: ArtifactFormat | null;
 }
 
+export interface ClientEvalOutputInput {
+  model: string;
+  taskIndex: number;
+  taskId: string;
+  sampleIndex: number;
+  record: Record<string, unknown>;
+  input: Array<Record<string, unknown>>;
+  output: string | null;
+  expectedOutput?: unknown | undefined;
+  scores?: Record<string, number> | undefined;
+  error?: string | null | undefined;
+  trajectory?: EvalTrajectory | null | undefined;
+  usage?: {
+    promptTokens?: number | undefined;
+    completionTokens?: number | undefined;
+    costUsd?: number | undefined;
+  } | undefined;
+}
+
 export interface CloseTrainerRequest {
   /** Fail the ops the worker has not taken yet (`trainer_closed`) instead of running them; the ones it took (the one running, and the next it prefetched) finish. */
   abort?: boolean | undefined;
 }
+
+export type CompleteEvalRequest = Record<string, never>;
 
 export interface CompletedEvent {
   type: "completed";
@@ -420,10 +441,45 @@ export interface DecisionHeadReport {
   [key: string]: unknown;
 }
 
-/** `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version. */
-export type EvalMode = "eval" | "score";
+export interface EvalBaselineRef {
+  /** Completed eval id to pair per-task scores against. */
+  id: string;
+  /** Model label inside `id` whose scores form the baseline. */
+  model: string;
+}
 
-export const EvalModeValues = ["eval", "score"] as const;
+export interface EvalEnvConfig {
+  /** Display name of the client environment (`module:attr`). */
+  name: string;
+  /** Maximum agent turns per rollout. */
+  maxTurns: number;
+  /** Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval. */
+  fingerprint?: string | undefined;
+}
+
+export interface EvalGateInput {
+  maxDrop?: number | undefined;
+  rule?: EvalGateRule | undefined;
+}
+
+export interface EvalGateResult {
+  maxDrop: number;
+  rule: EvalGateRule;
+  passed: boolean | null;
+  regressed: Array<string>;
+  pairedTasks: number | null;
+  minDetectableDrop: number | null;
+}
+
+/** `significant` fails when the paired 95% CI upper bound is below `-max_drop`; `delta` fails when the point estimate is below `-max_drop`. */
+export type EvalGateRule = "significant" | "delta";
+
+export const EvalGateRuleValues = ["significant", "delta"] as const;
+
+/** `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`. */
+export type EvalMode = "eval" | "score" | "env";
+
+export const EvalModeValues = ["eval", "score", "env"] as const;
 
 export interface EvalModelSummary {
   /** The model this summary is for. */
@@ -455,6 +511,7 @@ export interface EvalModelSummary {
 export interface EvalOutput {
   id: string;
   evalId: string;
+  taskIndex: number;
   taskId: string;
   model: string;
   sampleIndex: number;
@@ -468,6 +525,8 @@ export interface EvalOutput {
     promptTokens: number;
     completionTokens: number;
   };
+  trajectory?: EvalTrajectory | null | undefined;
+  trajectoryUrl?: string | null | undefined;
 }
 
 export interface EvalReport {
@@ -575,10 +634,13 @@ export interface EvalRun {
   name: string;
   status: EvalStatus;
   mode: EvalMode;
-  /** The models evaluated: catalog ids, artifacts (`name@version`) or models the inference endpoint serves. */
+  /** The models evaluated: catalog ids, artifacts (`name@version`), models the inference endpoint serves, or policy labels in `env` mode. */
   models: Array<string>;
   /** The model the summary compares the others with (`vs_baseline`); null for none. */
   baseline: string | null;
+  baselineEval: EvalBaselineRef | null;
+  env: EvalEnvConfig | null;
+  gate: EvalGateResult | null;
   taskSource: {
     kind: "dataset";
     dataset: string;
@@ -611,15 +673,17 @@ export interface EvalRun {
   error: string | null;
   /** While running: the eval's model calls are waiting for capacity (a serving pool at zero that has not woken yet), for a rate limit (a full eval lane), or for an inference endpoint that is down. The worker keeps its lease and retries; this is not counted as a failed attempt. null otherwise. */
   waitingReason: ("capacity_unavailable" | "rate_limited" | "inference_unavailable") | null;
+  /** When the last client output was received in `env` mode; null otherwise. */
+  lastOutputAt: string | null;
   createdAt: string;
   updatedAt: string;
   /** When the eval reached a final status; null until then. */
   completedAt: string | null;
 }
 
-export type EvalStatus = "queued" | "running" | "awaiting_scores" | "completed" | "failed" | "cancelled";
+export type EvalStatus = "queued" | "running" | "awaiting_outputs" | "awaiting_scores" | "completed" | "failed" | "cancelled";
 
-export const EvalStatusValues = ["queued", "running", "awaiting_scores", "completed", "failed", "cancelled"] as const;
+export const EvalStatusValues = ["queued", "running", "awaiting_outputs", "awaiting_scores", "completed", "failed", "cancelled"] as const;
 
 export interface EvalTaskOutcome {
   taskId: string;
@@ -629,6 +693,14 @@ export interface EvalTaskOutcome {
   sampleScores: Array<number>;
   judgeModel: string | null;
   record: DatasetRecord;
+}
+
+export interface EvalTrajectory {
+  messages: Array<Record<string, unknown>>;
+  turns: number;
+  finishReason: string;
+  policy?: Record<string, unknown> | undefined;
+  error?: string | null | undefined;
 }
 
 export interface ExportResult {
@@ -933,10 +1005,13 @@ export interface PlanCostBreakdown {
 
 export interface PlanEvalRequest {
   name?: string | undefined;
-  /** The models to evaluate: catalog ids, artifacts (`name@version`) or models your inference endpoint serves. */
+  /** The models to evaluate: catalog ids, artifacts (`name@version`), models your inference endpoint serves, or policy labels when `env` is set. */
   models: Array<string>;
-  /** One of `models`; the summary reports every other model's difference from it. */
+  /** One of `models`; the summary reports every other model's difference from it. Mutually exclusive with `baseline_eval`. */
   baseline?: string | undefined;
+  baselineEval?: EvalBaselineRef | undefined;
+  gate?: EvalGateInput | undefined;
+  env?: EvalEnvConfig | undefined;
   /** The dataset whose records are the tasks. */
   dataset: string;
   /** The version to evaluate. Default: the current one, pinned when the eval is created. */
@@ -1020,6 +1095,15 @@ export interface PlanRunResponse {
 
 export interface PoolingSpec {
   kind: "mean" | "cls";
+}
+
+export interface PostEvalOutputsRequest {
+  outputs: Array<ClientEvalOutputInput>;
+}
+
+export interface PostEvalOutputsResponse {
+  accepted: number;
+  generated: number;
 }
 
 export interface PostEvalScoresRequest {

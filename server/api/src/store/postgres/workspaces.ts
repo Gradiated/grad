@@ -96,7 +96,7 @@ export const createWorkspaceRepository = (db: Db): WorkspaceRepository => ({
       await db.query(
         `SELECT id, kind, status FROM grad_jobs
           WHERE workspace_id = $1 AND kind = ANY($2::text[])
-            AND status IN ('queued', 'running', 'awaiting_scores', 'parked')
+            AND status IN ('queued', 'running', 'awaiting_outputs', 'awaiting_scores', 'parked')
           ORDER BY created_at, id`,
         [workspaceId, [...kinds]],
       )

@@ -8,6 +8,7 @@ import {
   EvalModeSchema,
   EvalRubricItemSchema,
   EvalRunSchema,
+  EvalTrajectorySchema,
 } from "./evals.js";
 import {
   CONNECTOR_NAMES,
@@ -458,6 +459,62 @@ export const PostEvalOutputsResponseSchema = z
     }),
   })
   .openapi("PostTrainerEvalOutputsResponse");
+
+export const WorkerListEvalOutputsRequestSchema = z
+  .object({
+    ...AttemptRefShape,
+    cursor: z.string().max(4096).nullable().default(null),
+    limit: z.number().int().min(1).max(MAX_EVAL_OUTPUTS_PER_BATCH).default(50),
+  })
+  .openapi("TrainerListEvalOutputsRequest");
+
+export const WorkerEvalOutputForScoringSchema = z
+  .object({
+    id: z.string().min(1),
+    task_index: z.number().int().min(0),
+    task_id: z.string().min(1),
+    model: z.string().min(1),
+    sample_index: z.number().int().min(0),
+    input: z.array(z.record(z.string(), z.unknown())),
+    output: z.string().nullable(),
+    expected_output: z.unknown().nullable(),
+    record: z.record(z.string(), z.unknown()),
+    scores: z.record(z.string(), z.number()),
+    error: z.string().nullable(),
+    trajectory: nullable(EvalTrajectorySchema),
+  })
+  .openapi("TrainerEvalOutputForScoring");
+
+export const WorkerListEvalOutputsResponseSchema = z
+  .object({
+    data: z.array(WorkerEvalOutputForScoringSchema),
+    next_cursor: z.string().nullable(),
+  })
+  .openapi("TrainerListEvalOutputsResponse");
+
+export const WorkerEvalScoreInputSchema = z
+  .object({
+    output_id: z.string().min(1),
+    scores: z.record(z.string(), z.number()),
+    judge_tokens: z.record(z.string(), z.number().int().min(0)).default({}),
+    error: z.string().max(2000).nullable().default(null),
+  })
+  .openapi("TrainerEvalScoreInput");
+
+export const PostWorkerEvalScoresRequestSchema = z
+  .object({
+    ...AttemptRefShape,
+    scores: z.array(WorkerEvalScoreInputSchema).max(MAX_EVAL_OUTPUTS_PER_BATCH),
+    calls: EvalCallCountsSchema.optional(),
+  })
+  .openapi("PostTrainerEvalScoresRequest");
+
+export const PostWorkerEvalScoresResponseSchema = z
+  .object({
+    accepted: z.number().int().min(0),
+    should_stop: z.boolean(),
+  })
+  .openapi("PostTrainerEvalScoresResponse");
 
 export const COMPLETION_STATUSES = [
   "completed",

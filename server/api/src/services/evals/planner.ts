@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { z } from "@hono/zod-openapi";
 
 import {
   BINARY_RUBRIC_KINDS,
+  EVAL_POLICY_LABEL_RE,
   EvalRubricItemSchema,
   messageText,
   NON_DEPLOYABLE_FORMATS,
@@ -28,12 +30,30 @@ import {
 import { estimateTextTokens } from "../../render.js";
 import type { EvalRecord, EvalTask } from "../../store/types.js";
 import type { DatasetService, ResolvedDatasetVersion } from "../datasets.js";
+import { MIN_GATE_PAIRED_TASKS } from "./aggregate.js";
+
+/** Deterministic canonical hash of a rubric for baseline_eval comparability checks. */
+export const rubricHash = (rubric: readonly EvalRubricItem[]): string => {
+  const canonical = rubric.map((item) => ({
+    name: item.name,
+    kind: item.kind,
+    weight: item.weight,
+    pattern: item.pattern ?? null,
+    flags: item.flags ?? null,
+    validator: item.validator ?? null,
+    model: item.model ?? null,
+    prompt: item.prompt ?? null,
+    runtime: item.runtime ?? null,
+  }));
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+};
 
 type ModelTargets = EvalRecord["model_targets"];
 type JudgeTargets = EvalRecord["judge_targets"];
 
 interface ResolvedEvalPlan {
   response: PlanEvalResponse;
+  mode: EvalMode;
   dataset: ResolvedDatasetVersion;
   targets: ModelTargets;
   /** Usable records (at most the request's limit): one task each. */
@@ -249,8 +269,27 @@ const countTasks = async (
   records: AsyncIterable<DatasetRecord>,
   limit: number | undefined,
   score: readonly string[] | null,
+  envMode = false,
 ): Promise<BuiltTasks> => {
   const built = noTasks();
+  if (envMode) {
+    for await (const record of records) {
+      if (limit !== undefined && built.count >= limit) break;
+      built.count += 1;
+      const pr = recordPromptAndReference(record);
+      if (pr) {
+        built.promptTokens += estimateTextTokens(
+          pr.prompt.map(messageText).join("\n"),
+        );
+        built.referenceTokens +=
+          pr.reference === null ? 256 : estimateTextTokens(pr.reference);
+      } else {
+        built.promptTokens += 256;
+        built.referenceTokens += 256;
+      }
+    }
+    return built;
+  }
   for await (const _ of evalTasks(records, limit, score, built));
 
   return built;
@@ -306,8 +345,51 @@ export const planEvalRequest = async (
   mode: EvalMode = "eval",
   fixedTargets?: ModelTargets,
 ): Promise<ResolvedEvalPlan> => {
-  const scoring = mode === "score";
-  if (!deps.inferenceConfigured && !scoring) {
+  const effectiveMode: EvalMode = request.env ? "env" : mode;
+  const scoring = effectiveMode === "score";
+  const envMode = effectiveMode === "env";
+
+  if (request.baseline && request.baseline_eval) {
+    throw invalid(
+      "invalid_baseline",
+      "Specify either 'baseline' or 'baseline_eval', not both.",
+    );
+  }
+  if (request.gate) {
+    if (!request.baseline && !request.baseline_eval) {
+      throw invalid(
+        "invalid_gate",
+        "A regression gate requires either 'baseline' or 'baseline_eval'.",
+      );
+    }
+    if (request.baseline && !request.models.includes(request.baseline)) {
+      throw invalid(
+        "invalid_gate",
+        `Gate baseline '${request.baseline}' must be listed in 'models'.`,
+      );
+    }
+    if (
+      request.baseline &&
+      request.models.every((m) => m === request.baseline)
+    ) {
+      throw invalid(
+        "invalid_gate",
+        "A gate against an in-eval baseline requires at least one other model to evaluate.",
+      );
+    }
+  }
+  if (envMode) {
+    for (const label of request.models) {
+      if (!EVAL_POLICY_LABEL_RE.test(label)) {
+        throw invalid(
+          "invalid_model_label",
+          `Env-eval policy label '${label}' must match ${EVAL_POLICY_LABEL_RE.source}.`,
+        );
+      }
+    }
+  }
+
+  if (!deps.inferenceConfigured && !scoring && !envMode) {
     throw unavailable(
       "inference_unavailable",
       evalsOnCloud(deps)
@@ -332,6 +414,74 @@ export const planEvalRequest = async (
     throw invalid("duplicate_scorer", "Rubric item names must be unique.");
   }
 
+  let baselineTaskCount: number | null = null;
+  if (request.baseline_eval) {
+    const base = await deps.store.evals.get(
+      workspaceId,
+      request.baseline_eval.id,
+    );
+    if (!base) {
+      throw invalid(
+        "baseline_mismatch",
+        `Baseline eval '${request.baseline_eval.id}' was not found in this workspace.`,
+      );
+    }
+    if (base.status !== "completed") {
+      throw invalid(
+        "baseline_mismatch",
+        `Baseline eval '${base.id}' has status '${base.status}'; only completed evals can be used as a baseline.`,
+      );
+    }
+    if (!base.models.includes(request.baseline_eval.model)) {
+      throw invalid(
+        "baseline_mismatch",
+        `Baseline eval '${base.id}' did not evaluate model '${request.baseline_eval.model}' (models: ${base.models.join(", ")}).`,
+      );
+    }
+    const mismatches: string[] = [];
+    if (base.mode !== effectiveMode) {
+      mismatches.push(`mode (${base.mode} vs ${effectiveMode})`);
+    }
+    if (
+      base.dataset_name !== dataset.dataset.name ||
+      base.dataset_version !== dataset.version.version
+    ) {
+      mismatches.push(
+        `dataset (${base.dataset_name}@v${base.dataset_version} vs ${dataset.dataset.name}@v${dataset.version.version})`,
+      );
+    }
+    if (rubricHash(base.rubric) !== rubricHash(rubric)) {
+      mismatches.push("rubric");
+    }
+    if (
+      (base.env?.fingerprint ?? null) !== (request.env?.fingerprint ?? null)
+    ) {
+      mismatches.push("env.fingerprint");
+    }
+    if (base.samples !== request.samples) {
+      mismatches.push(`samples (${base.samples} vs ${request.samples})`);
+    }
+    if ((base.env?.max_turns ?? null) !== (request.env?.max_turns ?? null)) {
+      mismatches.push(
+        `env.max_turns (${base.env?.max_turns ?? "none"} vs ${request.env?.max_turns ?? "none"})`,
+      );
+    }
+    if (base.temperature !== request.temperature) {
+      mismatches.push(
+        `temperature (${base.temperature} vs ${request.temperature})`,
+      );
+    }
+    if (mismatches.length > 0) {
+      throw invalid(
+        "baseline_mismatch",
+        `Baseline eval '${base.id}' does not match this eval on: ${mismatches.join(", ")}.`,
+      );
+    }
+    baselineTaskCount =
+      base.summary.find((s) => s.model === request.baseline_eval?.model)
+        ?.tasks ?? 0;
+  }
+
   const judgeModels = [...new Set(judgeItems.map((r) => r.model ?? ""))];
   const judgeTargets = await resolveJudgeTargets(
     deps,
@@ -345,14 +495,30 @@ export const planEvalRequest = async (
           price_per_million_tokens: 0,
         },
       }
-    : (fixedTargets ??
-      (await resolveModelTargets(deps, workspaceId, request.models)));
+    : envMode
+      ? {}
+      : (fixedTargets ??
+        (await resolveModelTargets(deps, workspaceId, request.models)));
   const built = await countTasks(
     datasets.records(dataset.version),
     request.limit,
     scoring ? names : null,
+    envMode,
   );
   const taskCount = built.count;
+
+  if (request.gate) {
+    const pairable =
+      baselineTaskCount !== null
+        ? Math.min(taskCount, baselineTaskCount)
+        : taskCount;
+    if (pairable < MIN_GATE_PAIRED_TASKS) {
+      throw invalid(
+        "insufficient_paired_tasks",
+        `Gating requires at least ${MIN_GATE_PAIRED_TASKS} paired tasks; this eval has ${pairable}.`,
+      );
+    }
+  }
 
   const localScorers = rubric
     .filter((r) => r.kind === "code")
@@ -360,7 +526,7 @@ export const planEvalRequest = async (
   const passThreshold = resolvePassThreshold(rubric, request.pass_threshold);
 
   const outputs = taskCount * request.models.length * request.samples;
-  const modelCalls = scoring ? 0 : outputs;
+  const modelCalls = scoring || envMode ? 0 : outputs;
   const judgeCalls = outputs * judgeItems.length;
   const perCallTokens =
     taskCount > 0
@@ -368,9 +534,12 @@ export const planEvalRequest = async (
       : 0;
 
   let cost = 0;
-  for (const model of request.models) {
-    const price = targets[model]?.price_per_million_tokens ?? 0;
-    cost += ((taskCount * request.samples * perCallTokens) / 1_000_000) * price;
+  if (!envMode) {
+    for (const model of request.models) {
+      const price = targets[model]?.price_per_million_tokens ?? 0;
+      cost +=
+        ((taskCount * request.samples * perCallTokens) / 1_000_000) * price;
+    }
   }
   for (const item of judgeItems) {
     const price = judgeTargets[item.model ?? ""]?.price_per_million_tokens ?? 0;
@@ -393,7 +562,9 @@ export const planEvalRequest = async (
   }
   if (taskCount === 0 && !scoring) {
     warnings.push(
-      "The dataset has no records with a usable prompt; nothing would be evaluated.",
+      envMode
+        ? "The dataset has no records; nothing would be evaluated."
+        : "The dataset has no records with a usable prompt; nothing would be evaluated.",
     );
   }
   if (request.samples === 1 && !scoring) {
@@ -409,14 +580,16 @@ export const planEvalRequest = async (
       `baseline '${request.baseline}' is not in models; paired vs_baseline diff will be omitted.`,
     );
   }
-  if (localScorers.length > 0) {
+  if (localScorers.length > 0 && !envMode) {
     warnings.push(
       `Code scorers (${localScorers.join(", ")}) run in your SDK process: the eval waits in 'awaiting_scores' until their scores are posted.`,
     );
   }
-  const unpriced = request.models.filter(
-    (m) => targets[m]?.price_per_million_tokens === null,
-  );
+  const unpriced = envMode
+    ? []
+    : request.models.filter(
+        (m) => targets[m]?.price_per_million_tokens === null,
+      );
   if (unpriced.length > 0) {
     warnings.push(
       `No catalog price for ${unpriced.join(", ")}; their cost is not included.`,
@@ -436,6 +609,7 @@ export const planEvalRequest = async (
       pass_threshold: passThreshold,
       warnings,
     },
+    mode: effectiveMode,
     dataset,
     targets,
     taskCount,
@@ -453,7 +627,9 @@ export const assertNonEmptyPlan = (plan: ResolvedEvalPlan): void => {
       422,
       "empty_eval",
       "Nothing to evaluate",
-      `Dataset '${plan.dataset.dataset.name}' version ${plan.dataset.version.version} has no records with a usable prompt.`,
+      plan.mode === "env"
+        ? `Dataset '${plan.dataset.dataset.name}' version ${plan.dataset.version.version} has no records.`
+        : `Dataset '${plan.dataset.dataset.name}' version ${plan.dataset.version.version} has no records with a usable prompt.`,
     );
   }
 };

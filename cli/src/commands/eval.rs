@@ -99,6 +99,7 @@ pub fn build_request(a: &EvalRunArgs) -> CliResult<PlanEvalRequest> {
         max_tokens: a.max_tokens,
         limit: a.limit,
         pass_threshold: in_range(a.pass_threshold, "--pass-threshold", 0.0, 1.0)?,
+        ..Default::default()
     })
 }
 

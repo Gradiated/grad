@@ -4,6 +4,7 @@ import {
   ChatMessageSchema,
   IsoTimestampSchema,
   ModelIdSchema,
+  nullable,
   SlugSchema,
 } from "./common.js";
 import { DatasetRecordSchema } from "./datasets.js";
@@ -82,17 +83,95 @@ export const EvalRubricItemSchema = z
 
 export type EvalRubricItem = z.infer<typeof EvalRubricItemSchema>;
 
+export const EVAL_POLICY_LABEL_RE = /^[A-Za-z0-9_.:@/-]{1,200}$/;
+
+export const EvalEnvConfigSchema = z
+  .strictObject({
+    name: z.string().min(1).max(200).openapi({
+      description: "Display name of the client environment (`module:attr`).",
+    }),
+    max_turns: z.number().int().min(1).max(256).openapi({
+      description: "Maximum agent turns per rollout.",
+    }),
+    fingerprint: z.string().min(1).max(128).optional().openapi({
+      description:
+        "Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval.",
+    }),
+  })
+  .openapi("EvalEnvConfig");
+
+export type EvalEnvConfig = z.infer<typeof EvalEnvConfigSchema>;
+
+export const EvalBaselineRefSchema = z
+  .strictObject({
+    id: z.string().min(1).max(128).openapi({
+      description: "Completed eval id to pair per-task scores against.",
+    }),
+    model: z.string().min(1).max(200).openapi({
+      description: "Model label inside `id` whose scores form the baseline.",
+    }),
+  })
+  .openapi("EvalBaselineRef");
+
+export type EvalBaselineRef = z.infer<typeof EvalBaselineRefSchema>;
+
+export const EvalGateRuleSchema = z
+  .enum(["significant", "delta"])
+  .openapi("EvalGateRule", {
+    description:
+      "`significant` fails when the paired 95% CI upper bound is below `-max_drop`; `delta` fails when the point estimate is below `-max_drop`.",
+  });
+
+export type EvalGateRule = z.infer<typeof EvalGateRuleSchema>;
+
+export const EvalGateInputSchema = z
+  .strictObject({
+    max_drop: z.number().min(0).max(1).default(0),
+    rule: EvalGateRuleSchema.default("significant"),
+  })
+  .openapi("EvalGateInput");
+
+export type EvalGateInput = z.infer<typeof EvalGateInputSchema>;
+
+export const EvalGateResultSchema = z
+  .object({
+    max_drop: z.number().min(0).max(1),
+    rule: EvalGateRuleSchema,
+    passed: z.boolean().nullable(),
+    regressed: z.array(z.string()),
+    paired_tasks: z.number().int().min(0).nullable(),
+    min_detectable_drop: z.number().nullable(),
+  })
+  .openapi("EvalGateResult");
+
+export type EvalGateResult = z.infer<typeof EvalGateResultSchema>;
+
+export const EvalTrajectorySchema = z
+  .object({
+    messages: z.array(z.record(z.string(), z.unknown())),
+    turns: z.number().int().min(0),
+    finish_reason: z.string().min(1).max(64),
+    policy: z.record(z.string(), z.unknown()).optional(),
+    error: nullable(z.string().max(2000)).optional(),
+  })
+  .openapi("EvalTrajectory");
+
+export type EvalTrajectory = z.infer<typeof EvalTrajectorySchema>;
+
 export const PlanEvalRequestSchema = z
   .object({
     name: SlugSchema.default("eval-run"),
     models: z.array(z.string().min(1).max(200)).min(1).max(16).openapi({
       description:
-        "The models to evaluate: catalog ids, artifacts (`name@version`) or models your inference endpoint serves.",
+        "The models to evaluate: catalog ids, artifacts (`name@version`), models your inference endpoint serves, or policy labels when `env` is set.",
     }),
     baseline: z.string().min(1).max(200).optional().openapi({
       description:
-        "One of `models`; the summary reports every other model's difference from it.",
+        "One of `models`; the summary reports every other model's difference from it. Mutually exclusive with `baseline_eval`.",
     }),
+    baseline_eval: EvalBaselineRefSchema.optional(),
+    gate: EvalGateInputSchema.optional(),
+    env: EvalEnvConfigSchema.optional(),
     dataset: SlugSchema.openapi({
       description: "The dataset whose records are the tasks.",
     }),
@@ -225,6 +304,7 @@ export type EvalTaskOutcome = z.infer<typeof EvalTaskOutcomeSchema>;
 export const EVAL_STATUSES = [
   "queued",
   "running",
+  "awaiting_outputs",
   "awaiting_scores",
   "completed",
   "failed",
@@ -234,10 +314,12 @@ export const EVAL_STATUSES = [
 export const EvalStatusSchema = z.enum(EVAL_STATUSES).openapi("EvalStatus");
 export type EvalStatus = z.infer<typeof EvalStatusSchema>;
 
-export const EvalModeSchema = z.enum(["eval", "score"]).openapi("EvalMode", {
-  description:
-    "`eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version.",
-});
+export const EvalModeSchema = z
+  .enum(["eval", "score", "env"])
+  .openapi("EvalMode", {
+    description:
+      "`eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`.",
+  });
 export type EvalMode = z.infer<typeof EvalModeSchema>;
 
 /** The model name of a scoring job's outputs: the record's own answer. */
@@ -255,12 +337,15 @@ export const EvalRunSchema = z
     mode: EvalModeSchema,
     models: z.array(z.string()).openapi({
       description:
-        "The models evaluated: catalog ids, artifacts (`name@version`) or models the inference endpoint serves.",
+        "The models evaluated: catalog ids, artifacts (`name@version`), models the inference endpoint serves, or policy labels in `env` mode.",
     }),
     baseline: z.string().nullable().openapi({
       description:
         "The model the summary compares the others with (`vs_baseline`); null for none.",
     }),
+    baseline_eval: nullable(EvalBaselineRefSchema),
+    env: nullable(EvalEnvConfigSchema),
+    gate: nullable(EvalGateResultSchema),
     task_source: z.object({
       kind: z.literal("dataset"),
       dataset: SlugSchema,
@@ -318,6 +403,10 @@ export const EvalRunSchema = z
         description:
           "While running: the eval's model calls are waiting for capacity (a serving pool at zero that has not woken yet), for a rate limit (a full eval lane), or for an inference endpoint that is down. The worker keeps its lease and retries; this is not counted as a failed attempt. null otherwise.",
       }),
+    last_output_at: IsoTimestampSchema.nullable().openapi({
+      description:
+        "When the last client output was received in `env` mode; null otherwise.",
+    }),
     created_at: IsoTimestampSchema,
     updated_at: IsoTimestampSchema,
     completed_at: IsoTimestampSchema.nullable().openapi({
@@ -348,6 +437,7 @@ export const EvalOutputSchema = z
   .object({
     id: z.string().min(1),
     eval_id: z.string().min(1),
+    task_index: z.number().int().min(0),
     task_id: z.string().min(1),
     model: z.string().min(1),
     sample_index: z.number().int().min(0),
@@ -361,10 +451,60 @@ export const EvalOutputSchema = z
       prompt_tokens: z.number().int().min(0),
       completion_tokens: z.number().int().min(0),
     }),
+    trajectory: nullable(EvalTrajectorySchema).optional(),
+    trajectory_url: nullable(z.string()).optional(),
   })
   .openapi("EvalOutput");
 
 export type EvalOutput = z.infer<typeof EvalOutputSchema>;
+
+export const MAX_CLIENT_EVAL_OUTPUTS_PER_BATCH = 256;
+
+export const ClientEvalOutputInputSchema = z
+  .object({
+    model: z.string().min(1).max(200),
+    task_index: z.number().int().min(0),
+    task_id: z.string().min(1).max(512),
+    sample_index: z.number().int().min(0),
+    record: z.record(z.string(), z.unknown()),
+    input: z.array(z.record(z.string(), z.unknown())),
+    output: z.string().nullable(),
+    expected_output: z.unknown().optional(),
+    scores: z.record(z.string(), z.number()).default({}),
+    error: z.string().max(2000).nullable().default(null),
+    trajectory: nullable(EvalTrajectorySchema).optional(),
+    usage: z
+      .object({
+        prompt_tokens: z.number().int().min(0).default(0),
+        completion_tokens: z.number().int().min(0).default(0),
+        cost_usd: z.number().min(0).optional(),
+      })
+      .optional(),
+  })
+  .openapi("ClientEvalOutputInput");
+
+export type ClientEvalOutputInput = z.infer<typeof ClientEvalOutputInputSchema>;
+
+export const PostClientEvalOutputsRequestSchema = z
+  .strictObject({
+    outputs: z
+      .array(ClientEvalOutputInputSchema)
+      .min(1)
+      .max(MAX_CLIENT_EVAL_OUTPUTS_PER_BATCH),
+  })
+  .openapi("PostEvalOutputsRequest");
+
+export const PostClientEvalOutputsResponseSchema = z
+  .object({
+    accepted: z.number().int().min(0),
+    generated: z.number().int().min(0),
+  })
+  .openapi("PostEvalOutputsResponse");
+
+export const CompleteEvalRequestSchema = z
+  .strictObject({})
+  .default({})
+  .openapi("CompleteEvalRequest");
 
 export const PostEvalScoresRequestSchema = z
   .strictObject({

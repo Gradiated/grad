@@ -1,0 +1,125 @@
+{
+  "description": "Golden test vectors for combineScores(rubric, scores) across server/api (TypeScript) and sdks/python (grad.combine). Every combined value is the exact IEEE-754 weighted mean rounded half away from zero to 4 decimal places (JavaScript Number.prototype.toFixed(4)); missing rubric scores count as 0 and unknown score keys are ignored.",
+  "cases": [
+    {
+      "name": "empty_rubric",
+      "rubric": [],
+      "scores": { "a": 1 },
+      "combined": 0
+    },
+    {
+      "name": "single_item_exact",
+      "rubric": [
+        { "name": "correct", "kind": "validator", "validator": "exact_match", "weight": 1 }
+      ],
+      "scores": { "correct": 1 },
+      "combined": 1
+    },
+    {
+      "name": "missing_score_counts_as_zero",
+      "rubric": [
+        { "name": "correct", "kind": "code", "runtime": "local", "weight": 1 },
+        { "name": "format", "kind": "validator", "validator": "json", "weight": 1 }
+      ],
+      "scores": { "correct": 1 },
+      "combined": 0.5
+    },
+    {
+      "name": "extra_score_key_ignored",
+      "rubric": [
+        { "name": "correct", "kind": "validator", "validator": "non_empty", "weight": 2 }
+      ],
+      "scores": { "correct": 0.5, "unused": 1 },
+      "combined": 0.5
+    },
+    {
+      "name": "unequal_weights_one_third",
+      "rubric": [
+        { "name": "a", "kind": "code", "runtime": "local", "weight": 1 },
+        { "name": "b", "kind": "code", "runtime": "local", "weight": 2 }
+      ],
+      "scores": { "a": 1, "b": 0 },
+      "combined": 0.3333
+    },
+    {
+      "name": "unequal_weights_two_thirds",
+      "rubric": [
+        { "name": "a", "kind": "code", "runtime": "local", "weight": 2 },
+        { "name": "b", "kind": "code", "runtime": "local", "weight": 1 }
+      ],
+      "scores": { "a": 1, "b": 0 },
+      "combined": 0.6667
+    },
+    {
+      "name": "one_over_32_half_up",
+      "rubric": [
+        { "name": "a", "kind": "code", "runtime": "local", "weight": 1 },
+        { "name": "b", "kind": "code", "runtime": "local", "weight": 31 }
+      ],
+      "scores": { "a": 1, "b": 0 },
+      "combined": 0.0313
+    },
+    {
+      "name": "three_over_32_half_up",
+      "rubric": [
+        { "name": "a", "kind": "code", "runtime": "local", "weight": 3 },
+        { "name": "b", "kind": "code", "runtime": "local", "weight": 29 }
+      ],
+      "scores": { "a": 1, "b": 0 },
+      "combined": 0.0938
+    },
+    {
+      "name": "five_over_32_half_up",
+      "rubric": [
+        { "name": "a", "kind": "code", "runtime": "local", "weight": 5 },
+        { "name": "b", "kind": "code", "runtime": "local", "weight": 27 }
+      ],
+      "scores": { "a": 1, "b": 0 },
+      "combined": 0.1563
+    },
+    {
+      "name": "nine_over_32_half_up",
+      "rubric": [
+        { "name": "a", "kind": "code", "runtime": "local", "weight": 9 },
+        { "name": "b", "kind": "code", "runtime": "local", "weight": 23 }
+      ],
+      "scores": { "a": 1, "b": 0 },
+      "combined": 0.2813
+    },
+    {
+      "name": "multi_item_mixed_weights_and_missing_half_up",
+      "rubric": [
+        { "name": "a", "kind": "code", "runtime": "local", "weight": 1 },
+        { "name": "b", "kind": "code", "runtime": "local", "weight": 2 },
+        { "name": "c", "kind": "judge", "model": "judge/default", "weight": 5 }
+      ],
+      "scores": { "a": 0.75, "b": 0.25 },
+      "combined": 0.1563
+    },
+    {
+      "name": "weighted_with_step_reward",
+      "rubric": [
+        { "name": "correct", "kind": "validator", "validator": "final_number", "weight": 1 },
+        { "name": "step_reward", "kind": "code", "runtime": "local", "weight": 0.25 }
+      ],
+      "scores": { "correct": 1, "step_reward": 0.5 },
+      "combined": 0.9
+    },
+    {
+      "name": "ieee754_exact_binary_below_midpoint",
+      "rubric": [
+        { "name": "a", "kind": "code", "runtime": "local", "weight": 1 }
+      ],
+      "scores": { "a": 0.35505 },
+      "combined": 0.355
+    },
+    {
+      "name": "ieee754_exact_binary_above_midpoint",
+      "rubric": [
+        { "name": "a", "kind": "code", "runtime": "local", "weight": 1 }
+      ],
+      "scores": { "a": 0.26755 },
+      "combined": 0.2676
+    }
+  ]
+}

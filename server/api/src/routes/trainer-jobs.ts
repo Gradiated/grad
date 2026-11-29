@@ -10,6 +10,8 @@ import {
   HeartbeatResponseSchema,
   PostEvalOutputsRequestSchema,
   PostEvalOutputsResponseSchema,
+  PostWorkerEvalScoresRequestSchema,
+  PostWorkerEvalScoresResponseSchema,
   RegisterImportPartRequestSchema,
   RegisterImportPartResponseSchema,
   RegisterCheckpointRequestSchema,
@@ -18,6 +20,8 @@ import {
   ReportProgressResponseSchema,
   TRAINER_PROTOCOL_VERSION,
   UploadTicketSchema,
+  WorkerListEvalOutputsRequestSchema,
+  WorkerListEvalOutputsResponseSchema,
   WorkerUploadRequestSchema,
 } from "../contracts.js";
 import { claimableKinds } from "../adapters.js";
@@ -329,6 +333,77 @@ export const registerTrainerJobRoutes = (
 
       return c.json(
         await services.evals.postOutputs(principal, id, c.req.valid("json")),
+        200,
+      );
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/v1/trainer-jobs/{id}/eval-outputs",
+      operationId: "listTrainerEvalOutputs",
+      summary:
+        "Page through stored env-eval outputs and trajectories awaiting worker judge scoring",
+      tags,
+      "x-internal": true,
+      request: {
+        params: IdParamSchema,
+        ...jsonBody(WorkerListEvalOutputsRequestSchema),
+      },
+      responses: {
+        200: jsonResponse(
+          WorkerListEvalOutputsResponseSchema,
+          "Outputs to judge.",
+        ),
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const principal = requireScope(c, "trainer:worker");
+      const { id } = c.req.valid("param");
+      requireKind(id, ["eval"], "Only eval jobs read stored outputs.");
+
+      return c.json(
+        await services.evals.listWorkerOutputs(
+          principal,
+          id,
+          c.req.valid("json"),
+        ),
+        200,
+      );
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/v1/trainer-jobs/{id}/eval-scores",
+      operationId: "postTrainerEvalScores",
+      summary:
+        "Store worker-computed judge scores for env-eval outputs and bill judge tokens",
+      tags,
+      "x-internal": true,
+      request: {
+        params: IdParamSchema,
+        ...jsonBody(PostWorkerEvalScoresRequestSchema),
+      },
+      responses: {
+        200: jsonResponse(PostWorkerEvalScoresResponseSchema, "Stored."),
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const principal = requireScope(c, "trainer:worker");
+      const { id } = c.req.valid("param");
+      requireKind(id, ["eval"], "Only eval jobs post judge scores.");
+
+      return c.json(
+        await services.evals.postWorkerScores(
+          principal,
+          id,
+          c.req.valid("json"),
+        ),
         200,
       );
     },

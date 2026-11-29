@@ -28,7 +28,7 @@ export const createTelemetryRepository = (db: Db): TelemetryRepository => ({
          SELECT e.payload->>'phase' AS phase FROM grad_job_events e
          WHERE e.job_id = j.id AND e.type = 'phase' ORDER BY e.seq DESC LIMIT 1
        ) p ON j.status = 'queued'
-       WHERE j.status IN ('queued', 'running', 'awaiting_scores') OR j.worker_id IS NOT NULL
+       WHERE j.status IN ('queued', 'running', 'awaiting_outputs', 'awaiting_scores') OR j.worker_id IS NOT NULL
        GROUP BY 1, 2, 3`,
       [at],
     );

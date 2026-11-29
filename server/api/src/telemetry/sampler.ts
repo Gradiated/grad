@@ -14,6 +14,7 @@ const STATES = [
   "blocked",
   "waiting_for_compute",
   "running",
+  "awaiting_outputs",
   "awaiting_scores",
 ] as const;
 

@@ -244,6 +244,7 @@ async fn call(c: &Client, case: &str) -> Result<()> {
                 max_tokens: Some(256),
                 limit: Some(10),
                 pass_threshold: Some(0.5),
+                ..Default::default()
             };
             c.evals()
                 .create(

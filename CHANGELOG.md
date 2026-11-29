@@ -7,8 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Migration `0014_trainers.sql`
-(expand-only). Before upgrading, note:
+Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Migrations `0014_trainers.sql`,
+`0016_trainer_lanes.sql` and `0017_eval_env_and_gates.sql` (expand-only). Before upgrading, note:
 
 - **Breaking (API):** `Checkpoint.run_id` is nullable (a trainer's checkpoints have `trainer_id`), and
   `ArtifactProvenance` has `trainer_id` and the `source` value `trainer`.
@@ -60,6 +60,25 @@ Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Mig
   template rewrote history), clamps `max_tokens` to the room left (`finish_reason: context_full` with none), and
   every sample carries `message` (reasoning and OpenAI-style tool calls, parsed per template family from the
   tokens with special tokens kept) and `parsed`. Gemma 4's `<turn|>` and `<|tool_response>` are always stop ids.
+- **Snapshots, sample lane, and dual-lane worker scheduling:** `POST /v1/trainers/{id}/snapshot` freezes an adapter
+  copy by `seq` (`max_snapshots`, `409 too_many_snapshots`, no eviction, `snapshot_ttl_s` idle release).
+  `POST /v1/trainers/{id}/snapshots/{seq}/sample` runs on the sample lane with `request_key` idempotency, 1024 queue
+  cap (`429 Retry-After: 1`), deadline sweeps (expired samples never unpark), and `POST /v1/trainers/{id}/ops/wait`.
+  The worker alternates train ops and just-in-time batched sample claims (grouped by snapshot and generation config;
+  seeded ops run alone), preserves live snapshots across park and drain, reports per-lane `compute_ms` and
+  `utilization {train_s, sample_s, ready_s}`, renders chats off the GPU critical path in the prefetch thread
+  (`TokenizerRenderer`), and isolates HTTP 413 result errors to `result_too_large` on the single op.
+- **Agent evals (`mode: env`), judges over trajectories, and regression gates:** `POST /v1/evals` with
+  `env: {name, max_turns, fingerprint?}` starts in `awaiting_outputs` (unclaimed, 24 h sweep). Clients post rollout
+  outputs and trajectories to `POST /v1/evals/{id}/outputs` (≤ 16 KiB inline, larger in S3 via presigned
+  `trajectory_url`; `cost_usd: 0` on the server), resume via `GET /v1/evals/{id}/outputs?fields=key`, and finish
+  with `POST /v1/evals/{id}/complete`. Rubrics with judge items queue for the eval worker to score stored
+  trajectories using a canonical 16 KiB capped transcript (preserving the final assistant turn) and bill judge tokens
+  through `billAttempt`. `baseline_eval` pairing (`422 baseline_mismatch` on dataset, version, rubric, fingerprint,
+  samples, max_turns or temperature mismatch) and `gate {max_drop, rule: significant|delta}` (minimum 30 paired
+  tasks, reporting `paired_tasks` and `min_detectable_drop`) work for both single-turn and env evals. Shared golden
+  reward fixture `tests/fixtures/wire/combine-scores.json` pins exact `toFixed(4)` half-up parity between TypeScript
+  and Python.
 - **One engine for recipes and trainers** (`grad_trainer/engine.py`): SFTRecipe's forward, backward and
   optimizer steps moved onto it, and a parity test checks a hand-written loop gives SFTRecipe's losses.
 - **Fixed: batched generation on CUDA attended padding.** A model loaded for packed (varlen) training generated

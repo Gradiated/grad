@@ -2,6 +2,7 @@ import {
   messageText,
   type ChatMessage,
   type EvalRubricItem,
+  type EvalTrajectory,
 } from "../../contracts.js";
 import { errorMessage } from "../../errors.js";
 import { choiceMatches, finalNumberMatches } from "./answers.js";
@@ -9,6 +10,75 @@ import { InferenceOutage } from "./inference.js";
 import type { ChatCompletionClient, RegexEvaluator } from "./types.js";
 
 const MAX_SCORED_CHARS = 16_384;
+const TRANSCRIPT_ELLIPSIS = "\n... [truncated] ...\n";
+
+const formatTrajectoryMessage = (m: Record<string, unknown>): string => {
+  const role = typeof m.role === "string" ? m.role : "unknown";
+  const parts: string[] = [];
+  const content =
+    typeof m.content === "string"
+      ? m.content
+      : m.content !== undefined && m.content !== null
+        ? JSON.stringify(m.content)
+        : "";
+  if (content) parts.push(content);
+  if (Array.isArray(m.tool_calls)) {
+    for (const call of m.tool_calls) {
+      if (call && typeof call === "object") {
+        const fn = (
+          call as { function?: { name?: unknown; arguments?: unknown } }
+        ).function;
+        const name = typeof fn?.name === "string" ? fn.name : "tool";
+        const args =
+          typeof fn?.arguments === "string"
+            ? fn.arguments
+            : JSON.stringify(fn?.arguments ?? {});
+        parts.push(`[tool_call ${name}(${args})]`);
+      }
+    }
+  }
+  const nameSuffix =
+    role === "tool" && typeof m.name === "string" ? `(${m.name})` : "";
+  return `${role}${nameSuffix}: ${parts.join("\n")}`;
+};
+
+/**
+ * Canonical capped transcript of an agent trajectory for judge scoring.
+ * Keeps the final assistant turn intact whenever it fits, truncating the middle.
+ */
+export const renderTrajectoryTranscript = (
+  trajectory: EvalTrajectory | null | undefined,
+  fallbackOutput: string | null,
+  maxChars = MAX_SCORED_CHARS,
+): string => {
+  const messages = trajectory?.messages;
+  if (!messages || messages.length === 0) {
+    return (fallbackOutput ?? "").slice(0, maxChars);
+  }
+  const lines = messages.map(formatTrajectoryMessage);
+  const full = lines.join("\n\n");
+  if (full.length <= maxChars) return full;
+
+  let lastAssistantIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if ((messages[i] as { role?: unknown })?.role === "assistant") {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  const tailText =
+    lastAssistantIdx >= 0
+      ? lines.slice(lastAssistantIdx).join("\n\n")
+      : (lines.at(-1) ?? "");
+  const avail = maxChars - TRANSCRIPT_ELLIPSIS.length;
+  if (avail <= 0) return tailText.slice(0, maxChars);
+  if (tailText.length >= avail) {
+    return tailText.slice(tailText.length - maxChars);
+  }
+  const headBudget = avail - tailText.length;
+  const head = full.slice(0, headBudget);
+  return `${head}${TRANSCRIPT_ELLIPSIS}${tailText}`;
+};
 
 interface ScoringInput {
   prompt: readonly ChatMessage[];

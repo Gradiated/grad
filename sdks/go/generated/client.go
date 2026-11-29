@@ -78,7 +78,7 @@ func NewClient(t *Transport) *Client { return &Client{T: t} }
 
 // CancelEval calls POST /v1/evals/{id}/cancel.
 //
-// Cancel a queued, running or awaiting_scores evaluation.
+// Cancel a queued, running, awaiting_outputs or awaiting_scores evaluation.
 func (c *Client) CancelEval(ctx context.Context, id string, opts ...RequestOption) (*EvalRun, error) {
 	p0, err := EscapePathParam("id", id)
 	if err != nil {
@@ -118,6 +118,25 @@ func (c *Client) CloseTrainer(ctx context.Context, id string, body *CloseTrainer
 	}
 	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/close", Body: body, Idempotent: true}
 	var out Trainer
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CompleteEval calls POST /v1/evals/{id}/complete.
+//
+// Finalize an env-mode eval once all expected outputs are posted (or queue it for judge scoring).
+func (c *Client) CompleteEval(ctx context.Context, id string, body *CompleteEvalRequest, opts ...RequestOption) (*EvalRun, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "CompleteEval: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/evals/" + p0 + "/complete", Body: body, Idempotent: true}
+	var out EvalRun
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}
@@ -727,6 +746,9 @@ func (c *Client) ListEvalOutputs(ctx context.Context, id string, params *ListEva
 		if params.MissingScorer != nil {
 			q.Add("missing_scorer", FormatScalar(*params.MissingScorer))
 		}
+		if params.Fields != nil {
+			q.Add("fields", FormatScalar(*params.Fields))
+		}
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/evals/" + p0 + "/outputs", Query: q}
 	var out ListEvalOutputsResponse
@@ -1121,6 +1143,25 @@ func (c *Client) PlanRun(ctx context.Context, body *PlanRunRequest, opts ...Requ
 	}
 	spec := RequestSpec{Method: "POST", Path: "/v1/runs/plan", Body: body, Idempotent: true}
 	var out PlanRunResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// PostEvalOutputs calls POST /v1/evals/{id}/outputs.
+//
+// Post client-side rollout outputs and trajectories for an env-mode eval (idempotent per cell).
+func (c *Client) PostEvalOutputs(ctx context.Context, id string, body *PostEvalOutputsRequest, opts ...RequestOption) (*PostEvalOutputsResponse, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "PostEvalOutputs: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/evals/" + p0 + "/outputs", Body: body, Idempotent: true}
+	var out PostEvalOutputsResponse
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

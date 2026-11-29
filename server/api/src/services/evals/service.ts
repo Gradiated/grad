@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { z } from "@hono/zod-openapi";
 
 import type { AuthPrincipal } from "../../adapters.js";
@@ -18,14 +19,19 @@ import {
   type EvalRun,
   type EvalStatus,
   type EvalTaskOutcome,
+  type EvalTrajectory,
   type PlanEvalRequest,
   type PlanEvalResponse,
+  type PostClientEvalOutputsRequestSchema,
   type ScoreDatasetRequest,
   type TrainerJob,
 } from "../../contracts.js";
 import type {
   CompleteJobRequestSchema,
   PostEvalOutputsRequestSchema,
+  PostWorkerEvalScoresRequestSchema,
+  WorkerListEvalOutputsRequestSchema,
+  WorkerListEvalOutputsResponseSchema,
 } from "../../contracts/trainer-jobs.js";
 import type { AppDependencies } from "../../deps.js";
 import {
@@ -38,6 +44,7 @@ import {
 } from "../../errors.js";
 import { createOnce, type Created } from "../../idempotency.js";
 import { newId } from "../../ids.js";
+import { ObjectExistsError, type ObjectStore } from "../../storage/types.js";
 import type {
   CheckpointRecord,
   DatasetPart,
@@ -81,6 +88,27 @@ import { assertNonEmptyPlan, planEvalRequest } from "./planner.js";
 const SCORE_ROWS_PAGE = 5_000;
 /** Score updates per dataset part a scoring job writes. */
 const SCORE_PART_RECORDS = 50_000;
+/** Trajectories larger than this go to object storage (design §3.5). */
+export const INLINE_TRAJECTORY_BYTES = 16 * 1024;
+const TRAJECTORY_URL_TTL_SECONDS = 3600;
+
+const sha256 = (text: string): string =>
+  createHash("sha256").update(text).digest("hex");
+
+const trajectoryKey = (workspaceId: string, evalId: string, sha: string) =>
+  `ws/${workspaceId}/evals/${evalId}/trajectories/${sha}.json`;
+
+const putOnce = async (
+  storage: ObjectStore,
+  key: string,
+  text: string,
+): Promise<void> => {
+  try {
+    await storage.put(key, Buffer.from(text, "utf8"));
+  } catch (error) {
+    if (!(error instanceof ObjectExistsError)) throw error;
+  }
+};
 
 /** An eval row ready to insert: planned, balance-checked and resolved. */
 export type NewEval = Parameters<EvalRepository["create"]>[0];
@@ -127,8 +155,17 @@ export interface EvalService {
     input: PageRequest & {
       model?: string | undefined;
       missingScorer?: string | undefined;
+      fields?: "key" | undefined;
     },
   ): Promise<Page<EvalOutput>>;
+  /** Env mode: client posts rollout outputs (and trajectories) idempotently. */
+  postClientOutputs(
+    workspaceId: string,
+    id: string,
+    body: z.infer<typeof PostClientEvalOutputsRequestSchema>,
+  ): Promise<{ accepted: number; generated: number }>;
+  /** Env mode: finalize (or queue for judging when rubric has judges) once all outputs exist. */
+  completeClientEval(workspaceId: string, id: string): Promise<EvalRun>;
   postScores(
     workspaceId: string,
     id: string,
@@ -162,6 +199,18 @@ export interface EvalService {
     id: string,
     body: z.infer<typeof PostEvalOutputsRequestSchema>,
   ): Promise<{ accepted: number; generated: number; should_stop: boolean }>;
+  /** Eval worker (env mode with judges): page through stored outputs awaiting judge scores. */
+  listWorkerOutputs(
+    principal: AuthPrincipal,
+    id: string,
+    body: z.infer<typeof WorkerListEvalOutputsRequestSchema>,
+  ): Promise<z.infer<typeof WorkerListEvalOutputsResponseSchema>>;
+  /** Eval worker (env mode with judges): post judge scores and bill judge tokens. */
+  postWorkerScores(
+    principal: AuthPrincipal,
+    id: string,
+    body: z.infer<typeof PostWorkerEvalScoresRequestSchema>,
+  ): Promise<{ accepted: number; should_stop: boolean }>;
   /** Eval worker: ends the attempt (aggregates a completed eval). */
   complete(
     principal: AuthPrincipal,
@@ -188,11 +237,20 @@ export const AWAITING_SCORES_TIMEOUT_SECONDS = 24 * 3600;
 
 /** Thrown inside finalize's transaction when another caller finalized first. */
 class LostRace extends Error {}
-const ACTIVE: readonly EvalStatus[] = ["queued", "running", "awaiting_scores"];
+const ACTIVE: readonly EvalStatus[] = [
+  "queued",
+  "running",
+  "awaiting_outputs",
+  "awaiting_scores",
+];
 
-const toPublicOutput = (row: EvalOutputRow): EvalOutput => ({
+const toPublicOutput = async (
+  row: EvalOutputRow,
+  storage: ObjectStore,
+): Promise<EvalOutput> => ({
   id: row.id,
   eval_id: row.eval_id,
+  task_index: row.task_index,
   task_id: row.task_id,
   model: row.model,
   sample_index: row.sample_index,
@@ -206,6 +264,18 @@ const toPublicOutput = (row: EvalOutputRow): EvalOutput => ({
     prompt_tokens: row.prompt_tokens,
     completion_tokens: row.completion_tokens,
   },
+  ...(row.trajectory !== undefined && row.trajectory !== null
+    ? { trajectory: row.trajectory }
+    : {}),
+  ...(row.trajectory_key
+    ? {
+        trajectory_url: await storage.presignDownload(
+          row.trajectory_key,
+          TRAJECTORY_URL_TTL_SECONDS,
+          { forClient: true },
+        ),
+      }
+    : {}),
 });
 
 /** The heartbeat phases an eval worker reports while its calls wait. */
@@ -247,6 +317,9 @@ export const createEvalService = (
     mode: record.mode,
     models: record.models,
     baseline: record.baseline,
+    baseline_eval: record.baseline_eval,
+    env: record.env,
+    gate: record.gate,
     task_source: {
       kind: "dataset",
       dataset: record.dataset_name,
@@ -272,6 +345,7 @@ export const createEvalService = (
       record.status !== "running"
         ? null
         : (WAITING_REASONS[record.worker_phase ?? ""] ?? null),
+    last_output_at: record.last_output_at,
     created_at: record.created_at,
     updated_at: record.updated_at,
     completed_at: record.finished_at,
@@ -325,7 +399,13 @@ export const createEvalService = (
     record: EvalRecord,
     expect: JobExpectation,
   ): Promise<EvalRecord | null> => {
-    const aggregator = createEvalAggregator(record);
+    const baselineScores = record.baseline_eval
+      ? await store.evals.listTaskMeanScores(
+          record.baseline_eval.id,
+          record.baseline_eval.model,
+        )
+      : undefined;
+    const aggregator = createEvalAggregator(record, baselineScores);
     const scoreParts: DatasetPart[] = [];
     let updates: DatasetRecord[] = [];
     const flushUpdates = async () => {
@@ -381,6 +461,7 @@ export const createEvalService = (
             // A requeue's note ("lost its lease; requeued") is history now.
             error: null,
             summary: aggregation.summary,
+            gate: aggregation.gate,
             total_cost_usd: aggregation.totalCostUsd,
             generated: aggregation.generated,
             finished_at: clock.now().toISOString(),
@@ -586,7 +667,7 @@ export const createEvalService = (
     }
     const generated = await store.evals.countOutputs(job.id);
 
-    if (job.local_scorers.length > 0) {
+    if (job.mode !== "env" && job.local_scorers.length > 0) {
       const missing = await store.evals.countMissingScores(
         job.id,
         job.local_scorers,
@@ -863,19 +944,22 @@ export const createEvalService = (
       mode,
       checkpoint?.targets,
     );
-    if (mode === "eval") assertNonEmptyPlan(plan);
-    // Evals and dataset.score() spend on the platform's inference and judge
-    // endpoints: the same start-time balance check as runs.
-    const check = await deps.billing.checkCanStartRun(
-      workspaceId,
-      plan.response.estimated_cost_usd,
-    );
-    if (!check.allowed) {
-      throw forbidden(
-        "billing_denied",
-        check.reason ??
-          `Insufficient balance to start this ${mode === "score" ? "scoring job" : "eval"}.`,
+    if (plan.mode === "eval" || plan.mode === "env") assertNonEmptyPlan(plan);
+    // Evals, dataset.score() and env evals with judges spend on the platform's
+    // inference/judge endpoints: the same start-time balance check as runs.
+    // Env evals without judges bill nothing on the server.
+    if (plan.mode !== "env" || plan.judgeModels.length > 0) {
+      const check = await deps.billing.checkCanStartRun(
+        workspaceId,
+        plan.response.estimated_cost_usd,
       );
+      if (!check.allowed) {
+        throw forbidden(
+          "billing_denied",
+          check.reason ??
+            `Insufficient balance to start this ${plan.mode === "score" ? "scoring job" : "eval"}.`,
+        );
+      }
     }
     const modelTargets = await servedTargets(workspaceId, plan.targets);
     const judgeTargets = await servedTargets(workspaceId, plan.judgeTargets);
@@ -885,15 +969,28 @@ export const createEvalService = (
       maxAttempts: deps.settings.maxAttempts,
       maxQueued: deps.settings.queue.maxQueued,
       idempotency,
+      status: plan.mode === "env" ? "awaiting_outputs" : "queued",
       name: request.name,
       models: request.models,
       model_targets: modelTargets,
       baseline: request.baseline ?? null,
+      baseline_eval: request.baseline_eval ?? null,
+      env: request.env ?? null,
+      gate: request.gate
+        ? {
+            max_drop: request.gate.max_drop,
+            rule: request.gate.rule,
+            passed: null,
+            regressed: [],
+            paired_tasks: null,
+            min_detectable_drop: null,
+          }
+        : null,
       dataset_id: plan.dataset.dataset.id,
       dataset_name: plan.dataset.dataset.name,
       dataset_version: plan.dataset.version.version,
       rubric: plan.rubric,
-      mode,
+      mode: plan.mode,
       samples: request.samples,
       temperature: request.temperature,
       max_tokens: request.max_tokens,
@@ -1081,6 +1178,18 @@ export const createEvalService = (
 
     listOutputs: async (workspaceId, id, input) => {
       const record = await load(workspaceId, id);
+      if (input.fields === "key") {
+        const keys = await store.evals.listOutputKeys(
+          id,
+          { model: input.model },
+          { limit: input.limit, cursor: input.cursor },
+        );
+
+        return {
+          data: keys.data as unknown as EvalOutput[],
+          next_cursor: keys.next_cursor,
+        };
+      }
       if (
         input.missingScorer !== undefined &&
         !record.local_scorers.includes(input.missingScorer)
@@ -1097,9 +1206,244 @@ export const createEvalService = (
       );
 
       return {
-        data: page.data.map(toPublicOutput),
+        data: await Promise.all(
+          page.data.map((row) => toPublicOutput(row, deps.storage)),
+        ),
         next_cursor: page.next_cursor,
       };
+    },
+
+    postClientOutputs: async (workspaceId, id, body) => {
+      const record = await load(workspaceId, id);
+      if (record.mode !== "env") {
+        throw conflict(
+          "eval_not_client_driven",
+          `Eval '${id}' has mode '${record.mode}'; only env evals accept client outputs.`,
+        );
+      }
+      if (record.status !== "awaiting_outputs") {
+        throw conflict(
+          "eval_not_awaiting_outputs",
+          `Eval '${id}' is ${record.status}; outputs can only be posted while it is awaiting_outputs.`,
+        );
+      }
+      const perTaskCells = record.models.length * record.samples;
+      const expectedTasks =
+        perTaskCells > 0 ? Math.floor(record.total_outputs / perTaskCells) : 0;
+      for (const o of body.outputs) {
+        const known =
+          record.models.includes(o.model) &&
+          o.sample_index < record.samples &&
+          o.task_index < expectedTasks;
+        if (!known) {
+          throw invalid(
+            "unknown_eval_output",
+            `Output (${o.model}, task ${o.task_index}, sample ${o.sample_index}) is not part of eval '${id}' (models ${record.models.join(", ")}, ${expectedTasks} task(s), ${record.samples} sample(s)).`,
+          );
+        }
+      }
+
+      const now = clock.now().toISOString();
+      const rows: EvalOutputRow[] = [];
+      for (const o of body.outputs) {
+        let inlineTraj: EvalTrajectory | null = null;
+        let trajKey: string | null = null;
+        if (o.trajectory !== undefined && o.trajectory !== null) {
+          const text = JSON.stringify(o.trajectory);
+          if (Buffer.byteLength(text, "utf8") > INLINE_TRAJECTORY_BYTES) {
+            trajKey = trajectoryKey(workspaceId, id, sha256(text));
+            await putOnce(deps.storage, trajKey, text);
+          } else {
+            inlineTraj = o.trajectory;
+          }
+        }
+        rows.push({
+          id: newId("evout"),
+          eval_id: id,
+          attempt: 0,
+          record: o.record as EvalOutputRow["record"],
+          task_index: o.task_index,
+          task_id: o.task_id,
+          model: o.model,
+          sample_index: o.sample_index,
+          input: o.input as EvalOutputRow["input"],
+          output: o.output,
+          expected_output: o.expected_output ?? null,
+          scores: o.scores,
+          error: o.error,
+          prompt_tokens: o.usage?.prompt_tokens ?? 0,
+          completion_tokens: o.usage?.completion_tokens ?? 0,
+          // Client outputs never bill on the server (policy tokens were billed at source).
+          cost_usd: 0,
+          created_at: now,
+          trajectory: inlineTraj,
+          trajectory_key: trajKey,
+        });
+      }
+
+      return store.transaction(async () => {
+        const held = await store.evals.update(
+          id,
+          { last_output_at: now, updated_at: now },
+          { status: ["awaiting_outputs"] },
+        );
+        if (!held) {
+          const cur = await load(workspaceId, id);
+          throw conflict(
+            "eval_not_awaiting_outputs",
+            `Eval '${id}' is ${cur.status}; outputs can only be posted while it is awaiting_outputs.`,
+          );
+        }
+        const accepted = await store.evals.insertOutputs(rows);
+        const generated = held.generated + accepted;
+        if (accepted > 0) {
+          await store.evals.update(
+            id,
+            { generated, last_output_at: now },
+            { status: ["awaiting_outputs"] },
+          );
+        }
+
+        return { accepted, generated };
+      });
+    },
+
+    completeClientEval: async (workspaceId, id) => {
+      const record = await load(workspaceId, id);
+      if (record.mode !== "env") {
+        throw conflict(
+          "eval_not_client_driven",
+          `Eval '${id}' has mode '${record.mode}'; only env evals use /complete.`,
+        );
+      }
+      if (
+        record.status === "queued" ||
+        record.status === "running" ||
+        record.status === "completed"
+      ) {
+        return toPublic(record);
+      }
+      if (record.status !== "awaiting_outputs") {
+        throw conflict(
+          "eval_not_awaiting_outputs",
+          `Eval '${id}' is ${record.status} and cannot be completed.`,
+        );
+      }
+      const count = await store.evals.countOutputs(id);
+      if (count < record.total_outputs) {
+        throw conflict(
+          "eval_incomplete",
+          `Eval '${id}' has ${count} of ${record.total_outputs} expected outputs; post the remaining outputs before completing.`,
+        );
+      }
+
+      if (record.judge_models.length > 0) {
+        // Hand off to the eval worker to run judge items over the stored trajectories.
+        await store.evals.update(
+          id,
+          { status: "queued", generated: count },
+          { status: ["awaiting_outputs"] },
+        );
+        return toPublic(await load(workspaceId, id));
+      }
+
+      await finalize(
+        { ...record, generated: count },
+        { status: ["awaiting_outputs"] },
+      );
+
+      return toPublic(await load(workspaceId, id));
+    },
+
+    listWorkerOutputs: async (principal, id, body) => {
+      leased(principal, id, await store.evals.getById(id), body);
+      const page = await store.evals.listOutputsForJudging(id, {
+        limit: body.limit,
+        cursor: body.cursor ?? undefined,
+      });
+      const data = await Promise.all(
+        page.data.map(async (row) => {
+          let trajectory: EvalTrajectory | null = row.trajectory ?? null;
+          if (trajectory === null && row.trajectory_key) {
+            const bytes = await deps.storage.get(row.trajectory_key);
+            trajectory = JSON.parse(
+              Buffer.from(bytes).toString("utf8"),
+            ) as EvalTrajectory;
+          }
+          return {
+            id: row.id,
+            task_index: row.task_index,
+            task_id: row.task_id,
+            model: row.model,
+            sample_index: row.sample_index,
+            input: row.input,
+            output: row.output,
+            expected_output: row.expected_output ?? null,
+            record: row.record,
+            scores: row.scores,
+            error: row.error,
+            trajectory,
+          };
+        }),
+      );
+
+      return { data, next_cursor: page.next_cursor };
+    },
+
+    postWorkerScores: async (principal, id, body) => {
+      const job = leased(principal, id, await store.evals.getById(id), body);
+      const judges = new Set(Object.keys(job.judge_targets));
+      for (const entry of body.scores) {
+        if (!Object.keys(entry.judge_tokens).every((j) => judges.has(j))) {
+          throw invalid(
+            "unknown_eval_output",
+            `Unknown judge model in score batch for eval '${id}' (judges: ${[...judges].join(", ") || "none"}).`,
+          );
+        }
+      }
+      const pricedEntries = body.scores.map((entry) => {
+        let tokens = 0;
+        let cost = 0;
+        for (const [judge, count] of Object.entries(entry.judge_tokens)) {
+          tokens += count;
+          cost += judgeCost(job, judge, count);
+        }
+        return {
+          output_id: entry.output_id,
+          scores: entry.scores,
+          judge_tokens: tokens,
+          judge_cost_usd: Number(cost.toFixed(8)),
+          error: entry.error ?? null,
+        };
+      });
+
+      const fence = fenceOf(job, ["running", "cancelled"]);
+      const result = await store.transaction(async () => {
+        const held = await store.evals.update(id, {}, fence);
+        if (!held) throw leaseLost(id);
+        const accepted = await store.evals.setWorkerJudgeScores(
+          id,
+          job.attempt,
+          pricedEntries,
+        );
+        await billAttempt(held, held.status === "cancelled");
+
+        return { accepted, should_stop: held.status === "cancelled" };
+      });
+      if (result.accepted > 0 && body.calls) {
+        const c = body.calls;
+        if (c.judge_ok) metrics.judgeCalls.inc({ result: "ok" }, c.judge_ok);
+        if (c.judge_error) {
+          metrics.judgeCalls.inc({ result: "error" }, c.judge_error);
+        }
+        for (const [reason, n] of Object.entries(c.judge_errors ?? {})) {
+          if (n) {
+            metrics.evalInferenceErrors.inc({ target: "judge", reason }, n);
+          }
+        }
+      }
+
+      return result;
     },
 
     postScores: async (workspaceId, id, scores) => {
@@ -1232,6 +1576,17 @@ export const createEvalService = (
           record,
           { status: ["awaiting_scores"] },
           `Timed out after ${AWAITING_SCORES_TIMEOUT_SECONDS / 3600} h waiting for ${missing} local score(s) (code scorers ${record.local_scorers.join(", ")}). They are computed by the SDK: keep ev.wait() running until the eval completes, or run the scorers server-side.`,
+        );
+        if (failed) settled += 1;
+      }
+
+      for (const record of await store.evals.listAwaitingOutputs(100)) {
+        const touched = Date.parse(record.last_output_at ?? record.created_at);
+        if (touched > cutoff.getTime()) continue;
+        const failed = await failAttempt(
+          record,
+          { status: ["awaiting_outputs"] },
+          `Timed out after ${AWAITING_SCORES_TIMEOUT_SECONDS / 3600} h waiting for client outputs (${record.generated}/${record.total_outputs} received). Resume with \`--resume ${record.id}\` before this window expires.`,
         );
         if (failed) settled += 1;
       }

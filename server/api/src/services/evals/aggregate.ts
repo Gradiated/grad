@@ -1,9 +1,12 @@
-import type { EvalModelSummary } from "../../contracts.js";
+import type { EvalGateResult, EvalModelSummary } from "../../contracts.js";
 import type { EvalRecord, EvalScoreRow } from "../../store/types.js";
 import { combineScores } from "./scoring.js";
 import { bootstrapMeanCI, computePassAtK } from "./stats.js";
 
 const round4 = (value: number): number => Number(value.toFixed(4));
+
+/** Minimum paired tasks required before a regression gate is evaluated (design §14). */
+export const MIN_GATE_PAIRED_TASKS = 30;
 
 interface TaskCell {
   samples: number[];
@@ -34,17 +37,22 @@ type EvalRun = Pick<
   | "pass_threshold"
   | "judge_models"
   | "model_targets"
->;
+> &
+  Partial<Pick<EvalRecord, "baseline_eval" | "gate">>;
 
 /**
  * Aggregates per-sample outputs into combined scores and per-model
  * summaries: bootstrap 95% CI over task scores, unbiased pass@k, and a
- * paired bootstrap diff against the baseline over the tasks both models
- * answered. Outputs are added a page at a time in (task, model, sample)
- * order (`listScoreRows`), so memory is a few numbers per task, not the
- * outputs.
+ * paired bootstrap diff against the baseline (in-eval `baseline` or
+ * external `baselineScores` from `baseline_eval`) over the tasks both
+ * models answered. Outputs are added a page at a time in (task, model,
+ * sample) order (`listScoreRows`), so memory is a few numbers per task,
+ * not the outputs.
  */
-export const createEvalAggregator = (evalRun: EvalRun) => {
+export const createEvalAggregator = (
+  evalRun: EvalRun,
+  baselineScores?: ReadonlyMap<string, number>,
+) => {
   const ks = [...new Set([1, evalRun.samples])];
   const totals = new Map<string, ModelTotals>(
     evalRun.models.map((m) => [
@@ -60,6 +68,7 @@ export const createEvalAggregator = (evalRun: EvalRun) => {
     ]),
   );
   let task: number | null = null;
+  let taskId: string | null = null;
   let cells = new Map<string, TaskCell>();
   let totalCost = 0;
   let count = 0;
@@ -68,17 +77,29 @@ export const createEvalAggregator = (evalRun: EvalRun) => {
   const closeTask = () => {
     const scoreOf = (cell: TaskCell) =>
       round4(cell.samples.reduce((a, b) => a + b, 0) / cell.samples.length);
+    const externalBase =
+      baselineScores && taskId !== null
+        ? baselineScores.get(taskId)
+        : undefined;
     const baseCell =
-      evalRun.baseline && totals.has(evalRun.baseline)
+      !baselineScores && evalRun.baseline && totals.has(evalRun.baseline)
         ? cells.get(evalRun.baseline)
         : undefined;
-    const base = baseCell ? scoreOf(baseCell) : undefined;
+    const base =
+      externalBase !== undefined
+        ? externalBase
+        : baseCell
+          ? scoreOf(baseCell)
+          : undefined;
     for (const [model, t] of totals) {
       const cell = cells.get(model);
       if (!cell) continue;
       const score = scoreOf(cell);
       t.scores.push(score);
-      if (base !== undefined && model !== evalRun.baseline) {
+      if (
+        base !== undefined &&
+        (baselineScores !== undefined || model !== evalRun.baseline)
+      ) {
         t.diffs.push(score - base);
       }
       for (const k of ks) {
@@ -101,6 +122,7 @@ export const createEvalAggregator = (evalRun: EvalRun) => {
         if (output.task_index !== task) {
           closeTask();
           task = output.task_index;
+          taskId = output.task_id;
         }
         const cell = cells.get(output.model) ?? {
           samples: [],
@@ -125,6 +147,7 @@ export const createEvalAggregator = (evalRun: EvalRun) => {
 
     finish: (): {
       summary: EvalModelSummary[];
+      gate: EvalGateResult | null;
       totalCostUsd: number;
       generated: number;
     } => {
@@ -167,8 +190,56 @@ export const createEvalAggregator = (evalRun: EvalRun) => {
         },
       );
 
+      let gate: EvalGateResult | null = null;
+      if (evalRun.gate) {
+        const gatedModels =
+          baselineScores !== undefined
+            ? evalRun.models
+            : evalRun.models.filter((m) => m !== evalRun.baseline);
+        const byModel = new Map(summary.map((s) => [s.model, s]));
+        let pairedTasks = gatedModels.length > 0 ? Number.POSITIVE_INFINITY : 0;
+        let minDetectableDrop: number | null = null;
+        for (const m of gatedModels) {
+          const n = totals.get(m)?.diffs.length ?? 0;
+          if (n < pairedTasks) pairedTasks = n;
+          const vb = byModel.get(m)?.vs_baseline;
+          if (vb) {
+            const halfWidth = round4((vb.ci_high - vb.ci_low) / 2);
+            minDetectableDrop =
+              minDetectableDrop === null
+                ? halfWidth
+                : Math.max(minDetectableDrop, halfWidth);
+          }
+        }
+        if (!Number.isFinite(pairedTasks)) pairedTasks = 0;
+
+        const regressed: string[] = [];
+        let passed: boolean | null = null;
+        if (pairedTasks >= MIN_GATE_PAIRED_TASKS && gatedModels.length > 0) {
+          for (const m of gatedModels) {
+            const vb = byModel.get(m)?.vs_baseline;
+            if (!vb) continue;
+            const bad =
+              evalRun.gate.rule === "significant"
+                ? vb.ci_high < -evalRun.gate.max_drop
+                : vb.delta < -evalRun.gate.max_drop;
+            if (bad) regressed.push(m);
+          }
+          passed = regressed.length === 0;
+        }
+        gate = {
+          max_drop: evalRun.gate.max_drop,
+          rule: evalRun.gate.rule,
+          passed,
+          regressed,
+          paired_tasks: pairedTasks,
+          min_detectable_drop: minDetectableDrop,
+        };
+      }
+
       return {
         summary,
+        gate,
         totalCostUsd: Number(totalCost.toFixed(6)),
         generated: count,
       };

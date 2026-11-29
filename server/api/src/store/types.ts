@@ -10,11 +10,15 @@ import type {
   Checkpoint,
   Dataset,
   DatasetRecord,
+  EvalBaselineRef,
+  EvalEnvConfig,
+  EvalGateResult,
   EvalMode,
   EvalModelSummary,
   EvalReport,
   EvalRubricItem,
   EvalStatus,
+  EvalTrajectory,
   ImportJob,
   ImportStatus,
   MetricPoint,
@@ -501,6 +505,7 @@ interface JobCreate {
   maxQueued?: number | undefined;
   waitingOn?: string | null | undefined;
   idempotency?: IdempotencyInput | undefined;
+  status?: JobStatus | undefined;
 }
 
 // --- Imports (a job and its payload) -------------------------------------------
@@ -819,6 +824,10 @@ export interface EvalDomain {
     { inference_model: string; price_per_million_tokens: number | null }
   >;
   baseline: string | null;
+  baseline_eval: EvalBaselineRef | null;
+  env: EvalEnvConfig | null;
+  gate: EvalGateResult | null;
+  last_output_at: string | null;
   dataset_id: string;
   dataset_name: string;
   dataset_version: number;
@@ -859,6 +868,8 @@ type EvalPatch = JobPatch &
       | "summary"
       | "total_cost_usd"
       | "scored_dataset_version"
+      | "gate"
+      | "last_output_at"
     >
   >;
 
@@ -887,6 +898,20 @@ export interface EvalOutputRow {
   completion_tokens: number;
   cost_usd: number;
   created_at: string;
+  trajectory?: EvalTrajectory | null | undefined;
+  trajectory_key?: string | null | undefined;
+  judge_attempt?: number | null | undefined;
+  judge_tokens?: number | undefined;
+  judge_cost_usd?: number | undefined;
+}
+
+export interface EvalOutputKeyRow {
+  id: string;
+  eval_id: string;
+  task_index: number;
+  task_id: string;
+  model: string;
+  sample_index: number;
 }
 
 /** What aggregating an output reads: no record, prompt or answer text. */
@@ -928,6 +953,7 @@ export interface EvalRepository {
         | "summary"
         | "total_cost_usd"
         | "scored_dataset_version"
+        | "last_output_at"
       > & {
         totalOutputs: number;
       },
@@ -946,6 +972,8 @@ export interface EvalRepository {
   ): Promise<EvalRecord | null>;
   /** Evals waiting for SDK-posted scores, least recently touched first. */
   listAwaitingScores(limit: number): Promise<EvalRecord[]>;
+  /** Env evals waiting for SDK-posted outputs, least recently touched first. */
+  listAwaitingOutputs(limit: number): Promise<EvalRecord[]>;
 
   /**
    * First write wins on (eval, model, task, sample): a replay is a no-op.
@@ -975,7 +1003,18 @@ export interface EvalRepository {
     filter: { model?: string | undefined; missingScorer?: string | undefined },
     page: PageRequest,
   ): Promise<Page<EvalOutputRow>>;
-  /** Tokens and cost of the outputs an attempt generated. */
+  /** Lightweight key projection for env-eval resume (`?fields=key`). */
+  listOutputKeys(
+    evalId: string,
+    filter: { model?: string | undefined },
+    page: PageRequest,
+  ): Promise<Page<EvalOutputKeyRow>>;
+  /** Env-eval outputs without an error that still need worker judge scoring. */
+  listOutputsForJudging(
+    evalId: string,
+    page: PageRequest,
+  ): Promise<Page<EvalOutputRow>>;
+  /** Tokens and cost of the outputs an attempt generated (or judged in env mode). */
   attemptUsage(
     evalId: string,
     attempt: number,
@@ -989,6 +1028,26 @@ export interface EvalRepository {
       score: number;
     }>,
   ): Promise<number>;
+  /**
+   * Worker twin of `setScores` for env evals with judges: merges judge scores,
+   * records judge_attempt/tokens/cost once per output (idempotent on retries).
+   */
+  setWorkerJudgeScores(
+    evalId: string,
+    attempt: number,
+    entries: ReadonlyArray<{
+      output_id: string;
+      scores: Record<string, number>;
+      judge_tokens: number;
+      judge_cost_usd: number;
+      error: string | null;
+    }>,
+  ): Promise<number>;
+  /** Per-task mean combined scores for one model of a completed baseline eval. */
+  listTaskMeanScores(
+    evalId: string,
+    model: string,
+  ): Promise<Map<string, number>>;
   /** Outputs missing at least one of `scorers` (outputs with an error excluded). */
   countMissingScores(
     evalId: string,
