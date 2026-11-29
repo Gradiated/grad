@@ -1,0 +1,1120 @@
+"""Sampler protocol, HFSampler parity, VLLMSampler socketpair bridge, and _vllm_worker tests."""
+
+from __future__ import annotations
+
+import json
+import os
+import select
+import shutil
+import socket
+import stat
+import sys
+import threading
+import time
+import types
+import unittest
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+from helpers import TorchCase
+from test_engine import RECORDS, engine
+
+_FAKE_WORKER_CODE = r"""
+import argparse, json, os, select, socket, struct, sys, time
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        c = sock.recv(n - len(buf))
+        if not c:
+            raise EOFError()
+        buf.extend(c)
+    return bytes(buf)
+
+def recv_msg(sock):
+    (n,) = struct.unpack("!I", recv_exact(sock, 4))
+    return json.loads(recv_exact(sock, n).decode("utf-8"))
+
+def send_msg(sock, obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sock.sendall(struct.pack("!I", len(raw)) + raw)
+
+p = argparse.ArgumentParser()
+p.add_argument("--ipc-fd", type=int, required=True)
+args = p.parse_args()
+sock = socket.socket(fileno=args.ipc_fd)
+
+log_path = os.environ.get("FAKE_VLLM_LOG")
+mode = os.environ.get("FAKE_VLLM_MODE", "normal")
+
+def record(event):
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(event) + "\n")
+
+record({
+    "event": "boot",
+    "alloc_conf": os.environ.get("PYTORCH_CUDA_ALLOC_CONF"),
+    "v1_mp": os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING"),
+    "no_usage": os.environ.get("VLLM_NO_USAGE_STATS"),
+    "dnt": os.environ.get("DO_NOT_TRACK"),
+})
+
+while True:
+    try:
+        msg = recv_msg(sock)
+    except EOFError:
+        break
+    cmd = msg.get("cmd")
+    record({"event": "cmd", "msg": msg})
+    if cmd == "abort":
+        continue
+    if cmd == "init":
+        if mode == "fail_init":
+            send_msg(sock, {"ok": False, "error": "injected init failure"})
+            break
+        send_msg(sock, {"ok": True})
+    elif cmd == "sample":
+        req_seq = msg.get("req_seq", 0)
+        if mode == "crash_on_sample":
+            os._exit(2)
+        if mode == "error_on_sample":
+            send_msg(sock, {"ok": False, "error": "injected sample error", "req_seq": req_seq})
+            continue
+        if mode == "bad_logprob_len":
+            send_msg(sock, {
+                "ok": True,
+                "req_seq": req_seq,
+                "results": [[{"tokens": [10, 11], "logprobs": [-0.5], "finish_reason": "length"}]],
+            })
+            continue
+        if mode == "slow_abortable":
+            aborted = False
+            for _ in range(80):
+                r, _, _ = select.select([sock], [], [], 0.01)
+                if r:
+                    m2 = recv_msg(sock)
+                    record({"event": "inner_cmd", "msg": m2})
+                    if m2.get("cmd") == "abort":
+                        aborted = True
+                        break
+            if aborted:
+                send_msg(sock, {"ok": False, "aborted": True, "req_seq": req_seq})
+                mode = "normal"
+                continue
+        results = []
+        for item in msg["items"]:
+            n = int(item["num_samples"])
+            mt = int(item["max_tokens"])
+            stop_ids = list(item.get("stop_ids") or [])
+            stop_strings = list(item.get("stop_strings") or [])
+            seed = int(item["seed"] or 0)
+            group = []
+            for k in range(n):
+                if stop_ids and mt >= 2:
+                    toks = [10 + (seed % 7) + k, stop_ids[0]]
+                    fr = "stop"
+                elif stop_strings and mt >= 2:
+                    toks = [10 + k, 11 + k]
+                    fr = "stop"
+                else:
+                    toks = [20 + ((seed + k + t) % 13) for t in range(mt)]
+                    fr = "length"
+                group.append({
+                    "tokens": toks,
+                    "logprobs": [-0.25 - 0.01 * t for t in range(len(toks))],
+                    "finish_reason": fr,
+                })
+            results.append(group)
+        send_msg(sock, {"ok": True, "req_seq": req_seq, "results": results})
+    elif cmd in ("sleep", "wake_up", "remove_lora"):
+        send_msg(sock, {"ok": True})
+    elif cmd == "shutdown":
+        if mode == "hang_shutdown":
+            time.sleep(30)
+        send_msg(sock, {"ok": True})
+        break
+    else:
+        send_msg(sock, {"ok": False, "error": f"unknown {cmd}"})
+sock.close()
+"""
+
+
+def _write_fake_worker(root: Path) -> Path:
+    script = root / "fake_vllm_worker.py"
+    script.write_text(_FAKE_WORKER_CODE)
+    return script
+
+
+def _read_events(log_file: Path) -> list[dict[str, Any]]:
+    if not log_file.is_file():
+        return []
+    return [json.loads(line) for line in log_file.read_text().splitlines() if line.strip()]
+
+
+class HFSamplerParityTests(TorchCase):
+    def test_hf_sampler_handles_max_tokens_zero_empty_items_and_weights_version(self) -> None:
+        from grad_trainer.engine import AdamW, OpAborted
+        from grad_trainer.losses import CrossEntropy
+        from grad_trainer.sampler import HFSampler, SampleItem
+
+        eng = engine()
+        self.assertIsInstance(eng._sampler, HFSampler)
+        self.assertEqual(eng._weights_version, 0)
+
+        # Skipped optim_step does not bump _weights_version; real optim_step does.
+        self.assertIsNone(eng.optim_step(AdamW(lr=1e-2)))
+        self.assertEqual(eng._weights_version, 0)
+        datums = [eng.render(r["messages"])[0] for r in RECORDS[:2]]
+        eng.forward_backward(datums, CrossEntropy())
+        eng.optim_step(AdamW(lr=1e-2))
+        self.assertEqual(eng._weights_version, 1)
+
+        # load_state bumps _weights_version.
+        state_dir = self.tmpdir() / "state"
+        eng.save_state(state_dir, last_applied_seq=1)
+        eng.load_state(state_dir)
+        self.assertEqual(eng._weights_version, 2)
+
+        # Empty items & max_tokens == 0.
+        self.assertEqual(eng.sample_many([], weights="current"), [])
+        prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+        zero_out = eng.sample([prompt], num_samples=2, max_tokens=0, temperature=1.0, top_p=1.0)
+        self.assertEqual(
+            zero_out,
+            [[{"tokens": [], "text": "", "logprobs": [], "finish_reason": "length"}] * 2],
+        )
+        with self.assertRaises(OpAborted):
+            eng.sample([prompt], num_samples=1, max_tokens=0, temperature=1.0, top_p=1.0, abort=lambda: True)
+
+        # Heterogeneous sample_many preserves original prompt order.
+        items = [
+            SampleItem(prompt, 1, 3, 0.0, 1.0, [], [], 1),
+            SampleItem(prompt, 2, 0, 0.0, 1.0, [], [], 2),
+            SampleItem(prompt, 1, 5, 0.0, 1.0, [], [], 3),
+        ]
+        many = eng.sample_many(items, weights="current")
+        self.assertEqual([len(g) for g in many], [1, 2, 1])
+        self.assertEqual(len(many[0][0]["tokens"]), 3)
+        self.assertEqual(many[1][0]["tokens"], [])
+        self.assertEqual(len(many[2][0]["tokens"]), 5)
+        eng.close()
+
+
+class AutoSelectionAndMemoryPolicyTests(TorchCase):
+    def test_available_host_ram_respects_cgroup_v2_v1_and_meminfo(self) -> None:
+        from grad_trainer.sampler import _available_host_ram_bytes
+
+        # cgroup v2 finite limit smaller than MemAvailable
+        cg = self.tmpdir() / "cg2"
+        cg.mkdir()
+        (cg / "memory.max").write_text(str(32 * 1024**3))
+        (cg / "memory.current").write_text(str(12 * 1024**3))
+        meminfo = self.tmpdir() / "meminfo"
+        meminfo.write_text("MemTotal:       262144000 kB\nMemAvailable:   200000000 kB\n")
+        self.assertEqual(_available_host_ram_bytes(cgroup_root=cg, meminfo_path=meminfo), 20 * 1024**3)
+
+        # cgroup v2 "max" falls back to MemAvailable
+        (cg / "memory.max").write_text("max\n")
+        self.assertEqual(_available_host_ram_bytes(cgroup_root=cg, meminfo_path=meminfo), 200_000_000 * 1024)
+
+        # cgroup v1 finite limit
+        cg1 = self.tmpdir() / "cg1"
+        (cg1 / "memory").mkdir(parents=True)
+        (cg1 / "memory" / "memory.limit_in_bytes").write_text(str(16 * 1024**3))
+        (cg1 / "memory" / "memory.usage_in_bytes").write_text(str(6 * 1024**3))
+        self.assertEqual(_available_host_ram_bytes(cgroup_root=cg1, meminfo_path=meminfo), 10 * 1024**3)
+
+        # Missing both returns None
+        missing = self.tmpdir() / "does-not-exist"
+        self.assertIsNone(_available_host_ram_bytes(cgroup_root=missing, meminfo_path=missing / "meminfo"))
+
+    def test_vllm_importable_checks_current_and_external_python(self) -> None:
+        from grad_trainer.sampler import _vllm_importable
+
+        # Current Python without vllm installed (or mocked spec)
+        with mock.patch("importlib.util.find_spec", return_value=object()):
+            self.assertTrue(_vllm_importable(sys.executable))
+        with mock.patch("importlib.util.find_spec", return_value=None):
+            self.assertFalse(_vllm_importable(sys.executable))
+
+        # Non-existent interpreter
+        self.assertFalse(_vllm_importable(str(self.tmpdir() / "no-such-python")))
+
+        # External executable returning 0 vs 1
+        ok_bin = self.tmpdir() / "fake-py-ok"
+        ok_bin.write_text("#!/bin/sh\nexit 0\n")
+        ok_bin.chmod(ok_bin.stat().st_mode | stat.S_IXUSR)
+        bad_bin = self.tmpdir() / "fake-py-bad"
+        bad_bin.write_text("#!/bin/sh\nexit 1\n")
+        bad_bin.chmod(bad_bin.stat().st_mode | stat.S_IXUSR)
+        self.assertTrue(_vllm_importable(str(ok_bin)))
+        self.assertFalse(_vllm_importable(str(bad_bin)))
+
+    def test_select_memory_mode_matrix_matches_design_policy(self) -> None:
+        from grad_trainer.sampler import _GiB, _select_memory_mode
+
+        # 1.7B on 80 GiB H100 -> coresident
+        mode, util, _ = _select_memory_mode(
+            total_vram=80 * _GiB, free_vram=76 * _GiB, base_bytes=int(3.4 * _GiB), kv_per_tok=114_688, avail_host_ram=60 * _GiB
+        )
+        self.assertEqual(mode, "coresident")
+        self.assertLessEqual(util, 0.45)
+
+        # 1.7B on 24 GiB GPU -> sleep-swap
+        mode, util, _ = _select_memory_mode(
+            total_vram=24 * _GiB, free_vram=20 * _GiB, base_bytes=int(3.4 * _GiB), kv_per_tok=114_688, avail_host_ram=30 * _GiB
+        )
+        self.assertEqual(mode, "sleep")
+        self.assertLessEqual(util, 0.55)
+
+        # 14B on 80 GiB with 64 GiB RAM -> sleep-swap
+        mode, util, _ = _select_memory_mode(
+            total_vram=80 * _GiB, free_vram=50 * _GiB, base_bytes=int(29.5 * _GiB), kv_per_tok=163_840, avail_host_ram=55 * _GiB
+        )
+        self.assertEqual(mode, "sleep")
+        self.assertLessEqual(util, 0.55)
+
+        # 14B on 80 GiB with 32 GiB pod cgroup RAM -> fallback (low RAM)
+        mode, _, reason = _select_memory_mode(
+            total_vram=80 * _GiB, free_vram=50 * _GiB, base_bytes=int(29.5 * _GiB), kv_per_tok=163_840, avail_host_ram=25 * _GiB
+        )
+        self.assertIsNone(mode)
+        self.assertIn("RAM", reason)
+
+        # 32B on 80 GiB -> fallback (low VRAM)
+        mode, _, reason = _select_memory_mode(
+            total_vram=80 * _GiB, free_vram=15 * _GiB, base_bytes=64 * _GiB, kv_per_tok=262_144, avail_host_ram=200 * _GiB
+        )
+        self.assertIsNone(mode)
+        self.assertIn("VRAM", reason)
+
+    def test_make_sampler_selection_and_fallback_matrix(self) -> None:
+        import torch
+
+        from grad_trainer.errors import RecipeConfigError
+        from grad_trainer.sampler import HFSampler, VLLMSampler, _GiB, make_sampler
+
+        eng = engine()
+        orig_batch = eng.sample_batch_tokens
+
+        # Invalid GRAD_SAMPLER
+        with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "bogus"}):
+            with self.assertRaises(RecipeConfigError):
+                make_sampler(eng)
+
+        # Forced hf
+        with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "hf"}):
+            self.assertIsInstance(make_sampler(eng), HFSampler)
+
+        # CPU in auto vs vllm
+        with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "auto"}):
+            self.assertIsInstance(make_sampler(eng), HFSampler)
+        with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "vllm"}):
+            with self.assertRaisesRegex(RecipeConfigError, "not CUDA"):
+                make_sampler(eng)
+
+        # Pretend CUDA device for remaining checks
+        eng.device = torch.device("cuda", 0)
+        try:
+            # Missing vllm -> warn + HF in auto; RecipeConfigError in vllm
+            with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "auto"}), mock.patch(
+                "grad_trainer.sampler._vllm_importable", return_value=False
+            ), mock.patch("grad_trainer.sampler.logs.log") as mock_log:
+                self.assertIsInstance(make_sampler(eng), HFSampler)
+                self.assertTrue(mock_log.called)
+            with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "vllm"}), mock.patch(
+                "grad_trainer.sampler._vllm_importable", return_value=False
+            ):
+                with self.assertRaisesRegex(RecipeConfigError, "not importable"):
+                    make_sampler(eng)
+
+            # Unsupported architecture -> fallback; GRAD_VLLM_ALLOW_ARCHS overrides
+            orig_archs = eng.lm.config.architectures
+            eng.lm.config.architectures = ["Gemma4ForConditionalGeneration"]
+            try:
+                with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "auto"}), mock.patch(
+                    "grad_trainer.sampler._vllm_importable", return_value=True
+                ), mock.patch("grad_trainer.sampler.logs.log"):
+                    self.assertIsInstance(make_sampler(eng), HFSampler)
+                with mock.patch.dict(
+                    os.environ, {"GRAD_SAMPLER": "auto", "GRAD_VLLM_ALLOW_ARCHS": "Gemma4ForConditionalGeneration"}
+                ), mock.patch("grad_trainer.sampler._vllm_importable", return_value=True), mock.patch(
+                    "grad_trainer.sampler._cuda_memory_bytes", return_value=(80 * _GiB, 76 * _GiB)
+                ), mock.patch("grad_trainer.sampler._available_host_ram_bytes", return_value=64 * _GiB):
+                    s = make_sampler(eng)
+                    self.assertIsInstance(s, VLLMSampler)
+                    assert isinstance(s, VLLMSampler)
+                    self.assertEqual(s.memory_mode, "coresident")
+                    self.assertEqual(eng.sample_batch_tokens, 256 * 1024)
+            finally:
+                eng.lm.config.architectures = orig_archs
+                eng.sample_batch_tokens = orig_batch
+
+            # Low cgroup RAM in sleep mode -> fallback
+            with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "auto"}), mock.patch(
+                "grad_trainer.sampler._vllm_importable", return_value=True
+            ), mock.patch("grad_trainer.sampler._cuda_memory_bytes", return_value=(24 * _GiB, 20 * _GiB)), mock.patch(
+                "grad_trainer.sampler._estimate_base_bytes", return_value=int(3.4 * _GiB)
+            ), mock.patch("grad_trainer.sampler._available_host_ram_bytes", return_value=4 * _GiB), mock.patch(
+                "grad_trainer.sampler.logs.log"
+            ) as mock_log:
+                self.assertIsInstance(make_sampler(eng), HFSampler)
+                self.assertIn("RAM", str(mock_log.call_args))
+
+            # CUDA memory query error -> fallback
+            with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "auto"}), mock.patch(
+                "grad_trainer.sampler._vllm_importable", return_value=True
+            ), mock.patch("grad_trainer.sampler._cuda_memory_bytes", side_effect=RuntimeError("no driver")), mock.patch(
+                "grad_trainer.sampler.logs.log"
+            ):
+                self.assertIsInstance(make_sampler(eng), HFSampler)
+        finally:
+            eng.device = torch.device("cpu")
+            eng.sample_batch_tokens = orig_batch
+
+
+class VLLMSamplerFakeWorkerTests(TorchCase):
+    def _attach_fake_vllm(
+        self,
+        eng: Any,
+        *,
+        memory_mode: str = "coresident",
+        strict: bool = False,
+        total_vram: int = 80 * 1024**3,
+        shm_dir: Path | None = None,
+    ) -> tuple[Any, Path]:
+        from grad_trainer.sampler import VLLMSampler
+
+        root = self.tmpdir()
+        worker_script = _write_fake_worker(root)
+        log_file = root / "worker.jsonl"
+        sampler = VLLMSampler(
+            eng,
+            python_bin=sys.executable,
+            memory_mode=memory_mode,
+            gpu_memory_utilization=0.45,
+            total_vram=total_vram,
+            strict=strict,
+            worker_script=worker_script,
+            shm_dir=shm_dir if shm_dir is not None else root / "shm",
+        )
+        if shm_dir is None:
+            (root / "shm").mkdir(exist_ok=True)
+        eng._sampler = sampler
+        self.addCleanup(eng.close)
+        return sampler, log_file
+
+    def test_lazy_init_never_spawns_on_train_forward_or_close(self) -> None:
+        from grad_trainer.engine import AdamW
+        from grad_trainer.losses import CrossEntropy
+
+        eng = engine()
+        sampler, log_file = self._attach_fake_vllm(eng, memory_mode="sleep")
+        datums = [eng.render(r["messages"])[0] for r in RECORDS[:2]]
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_file)}):
+            eng.forward_backward(datums, CrossEntropy())
+            eng.optim_step(AdamW(lr=1e-2))
+            eng.forward(datums)
+            eng.close()
+        self.assertIsNone(sampler._proc)
+        self.assertEqual(_read_events(log_file), [])
+
+    def test_auto_init_failure_falls_back_to_hf_and_strict_raises(self) -> None:
+        from grad_trainer.errors import RecipeConfigError
+        from grad_trainer.sampler import HFSampler
+
+        eng = engine()
+        orig_batch = eng.sample_batch_tokens
+        sampler, log_file = self._attach_fake_vllm(eng, strict=False)
+        self.assertEqual(eng.sample_batch_tokens, 256 * 1024)
+        prompt = eng.prompt_tokens([{"role": "user", "content": "Hello"}])
+        with mock.patch.dict(
+            os.environ, {"FAKE_VLLM_LOG": str(log_file), "FAKE_VLLM_MODE": "fail_init"}
+        ), mock.patch("grad_trainer.sampler.logs.log") as mock_log:
+            out = eng.sample([prompt], num_samples=1, max_tokens=3, temperature=0.0, top_p=1.0, stop=[])
+        self.assertEqual(len(out[0][0]["tokens"]), 3)
+        self.assertIsInstance(sampler._fallback, HFSampler)
+        self.assertEqual(eng.sample_batch_tokens, orig_batch)
+        self.assertTrue(mock_log.called)
+        # Subsequent drop_snapshots / on_train_start delegate cleanly to fallback
+        eng.drop_snapshots([])
+        sampler.on_train_start()
+
+        # Strict mode (GRAD_SAMPLER=vllm) raises RecipeConfigError
+        eng2 = engine()
+        _, log_file2 = self._attach_fake_vllm(eng2, strict=True)
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_file2), "FAKE_VLLM_MODE": "fail_init"}):
+            with self.assertRaisesRegex(RecipeConfigError, "injected init failure"):
+                eng2.sample([prompt], num_samples=1, max_tokens=3, temperature=0.0, top_p=1.0, stop=[])
+
+    def test_sampling_stops_max_tokens_zero_env_isolation_and_seed_rng(self) -> None:
+        import torch
+
+        from grad_trainer.engine import SnapshotReleased
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.sampler import SampleItem
+
+        eng = engine()
+        sampler, log_file = self._attach_fake_vllm(eng)
+        prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+
+        # max_tokens=0 short-circuits locally without spawning worker, still validates weights
+        with self.assertRaises(SnapshotReleased):
+            eng.sample([prompt], num_samples=1, max_tokens=0, temperature=1.0, top_p=1.0, weights="snapshot:99")
+        with self.assertRaises(RecipeDataError):
+            eng.sample([prompt], num_samples=1, max_tokens=0, temperature=1.0, top_p=1.0, weights="invalid")
+        out0 = eng.sample([prompt], num_samples=2, max_tokens=0, temperature=1.0, top_p=1.0)
+        self.assertEqual(out0, [[{"tokens": [], "text": "", "logprobs": [], "finish_reason": "length"}] * 2])
+        self.assertIsNone(sampler._proc)
+
+        # Spawn with PYTORCH_CUDA_ALLOC_CONF set in parent env; verify child unsets it
+        with mock.patch.dict(
+            os.environ,
+            {"FAKE_VLLM_LOG": str(log_file), "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
+        ):
+            # Explicit seed must not touch trainer RNG
+            rng_before = torch.get_rng_state().clone()
+            res_default_stop = eng.sample([prompt], num_samples=2, max_tokens=4, temperature=0.7, top_p=0.9, seed=17)
+            self.assertTrue(torch.equal(torch.get_rng_state(), rng_before))
+            self.assertEqual(len(res_default_stop[0]), 2)
+            for s in res_default_stop[0]:
+                self.assertEqual(s["finish_reason"], "stop")
+                self.assertEqual(s["text"], eng.tokenizer.decode(s["tokens"], skip_special_tokens=True))
+                self.assertEqual(len(s["tokens"]), len(s["logprobs"]))
+
+            # stop=[] disables stops; stop=["END", 42] forwards both
+            res_no_stop = eng.sample([prompt], num_samples=1, max_tokens=4, temperature=0.7, top_p=1.0, stop=[], seed=5)
+            self.assertEqual((res_no_stop[0][0]["finish_reason"], len(res_no_stop[0][0]["tokens"])), ("length", 4))
+            res_mixed_stop = eng.sample(
+                [prompt], num_samples=1, max_tokens=4, temperature=0.7, top_p=1.0, stop=["END", 42], seed=5
+            )
+            self.assertEqual(res_mixed_stop[0][0]["finish_reason"], "stop")
+            self.assertEqual(res_mixed_stop[0][0]["tokens"][-1], 42)
+
+            # Mixed max_tokens=0 and max_tokens>0 in one sample_many preserves order
+            mixed = eng.sample_many(
+                [
+                    SampleItem(prompt, 1, 0, 1.0, 1.0, [], [], 1),
+                    SampleItem(prompt, 1, 3, 1.0, 1.0, [], [], 2),
+                ],
+                weights="base",
+            )
+            self.assertEqual(mixed[0][0]["tokens"], [])
+            self.assertEqual(len(mixed[1][0]["tokens"]), 3)
+
+            # weights="base" and weights="initial" on fresh LoRA both send lora=None
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1.0, top_p=1.0, stop=[], seed=1, weights="initial")
+
+            # Empty items and pre-aborted sample_many
+            self.assertEqual(eng.sample_many([], weights="base"), [])
+            from grad_trainer.engine import OpAborted
+
+            with self.assertRaises(OpAborted):
+                eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1.0, top_p=1.0, abort=lambda: True)
+
+            # seed=None advances RNG on success
+            rng_pre_unseeded = torch.get_rng_state().clone()
+            eng.sample([prompt], num_samples=1, max_tokens=3, temperature=1.0, top_p=1.0, stop=[], seed=None)
+            self.assertFalse(torch.equal(torch.get_rng_state(), rng_pre_unseeded))
+
+        events = _read_events(log_file)
+        boot = next(e for e in events if e["event"] == "boot")
+        self.assertIsNone(boot["alloc_conf"])
+        self.assertEqual((boot["v1_mp"], boot["no_usage"], boot["dnt"]), ("0", "1", "1"))
+        sample_cmds = [e["msg"] for e in events if e["event"] == "cmd" and e["msg"]["cmd"] == "sample"]
+        self.assertEqual(sample_cmds[0]["items"][0]["stop_ids"], eng.stop_ids())
+        self.assertEqual(sample_cmds[1]["items"][0]["stop_ids"], [])
+        self.assertEqual(sample_cmds[2]["items"][0]["stop_ids"], [42])
+        self.assertEqual(sample_cmds[2]["items"][0]["stop_strings"], ["END"])
+        self.assertIsNone(sample_cmds[3]["lora"])  # weights="base"
+        self.assertIsNone(sample_cmds[4]["lora"])  # weights="initial" on fresh LoRA
+
+    def test_lora_lifecycle_snapshots_current_initial_and_shm_fallback(self) -> None:
+        from safetensors.torch import load_file
+
+        from grad_trainer.engine import AdamW
+        from grad_trainer.losses import CrossEntropy
+
+        # First train and export an artifact so we also test weights="initial"
+        base_eng = engine()
+        datums = [base_eng.render(r["messages"])[0] for r in RECORDS[:2]]
+        base_eng.forward_backward(datums, CrossEntropy())
+        base_eng.optim_step(AdamW(lr=5e-2))
+        art_dir = self.tmpdir() / "init-art"
+        base_eng.export_peft(art_dir)
+
+        work_dir = self.tmpdir() / "job-work"
+        work_dir.mkdir()
+        eng = engine(adapter_dir=art_dir, work_dir=work_dir)
+        # Force /dev/shm low-space fallback via disk_usage mock
+        fake_shm = self.tmpdir() / "tiny-shm"
+        fake_shm.mkdir()
+        sampler, log_file = self._attach_fake_vllm(eng, shm_dir=fake_shm)
+        prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+        eng.take_snapshot(1)
+        eng.take_snapshot(2)
+
+        low_disk = shutil._ntuple_diskusage(total=64 * 1024**2, used=60 * 1024**2, free=4 * 1024**2)
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_file)}), mock.patch(
+            "shutil.disk_usage", return_value=low_disk
+        ):
+            # Snapshot 1 exported lazily to work_dir/vllm-lora in bf16, then reused
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="snapshot:1")
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="snapshot:1")
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="snapshot:2")
+
+            snap1_id, snap1_path = sampler._snapshot_loras[1]
+            self.assertTrue(str(snap1_path).startswith(str(work_dir / "vllm-lora")))
+            tensors = load_file(str(snap1_path / "adapter_model.safetensors"))
+            self.assertEqual({str(t.dtype) for t in tensors.values()}, {"torch.bfloat16"})
+
+            # drop_snapshots([2]) evicts snapshot 1 (remove_lora + rmtree)
+            eng.drop_snapshots([2])
+            self.assertNotIn(1, sampler._snapshot_loras)
+            self.assertFalse(snap1_path.exists())
+
+            # weights="current" exports v0, reuses v0, then optim_step bumps to v1 and evicts v0
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="current")
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="current")
+            assert sampler._current_lora is not None
+            v0, id0, path0 = sampler._current_lora
+            eng.forward_backward(datums, CrossEntropy())
+            eng.optim_step(AdamW(lr=5e-2))
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="current")
+            v1, id1, path1 = sampler._current_lora
+            self.assertGreater(v1, v0)
+            self.assertGreater(id1, id0)
+            self.assertFalse(path0.exists())
+            self.assertTrue(path1.exists())
+
+            # weights="initial" exports once and reuses
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="initial")
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[], weights="initial")
+            assert sampler._initial_lora is not None
+            self.assertTrue(sampler._initial_lora[1].exists())
+
+            lora_root = sampler._lora_root
+            assert lora_root is not None
+            eng.close()
+            self.assertFalse(lora_root.exists())
+
+        events = _read_events(log_file)
+        sample_loras = [e["msg"]["lora"] for e in events if e["event"] == "cmd" and e["msg"]["cmd"] == "sample"]
+        self.assertEqual(sample_loras[0]["id"], sample_loras[1]["id"])  # snap 1 reused
+        self.assertGreater(sample_loras[2]["id"], sample_loras[1]["id"])  # snap 2 monotonic
+        self.assertEqual(sample_loras[3]["id"], sample_loras[4]["id"])  # current v0 reused
+        self.assertGreater(sample_loras[5]["id"], sample_loras[4]["id"])  # current v1 monotonic
+        self.assertEqual(sample_loras[6]["id"], sample_loras[7]["id"])  # initial reused
+        removed = [e["msg"]["lora_int_id"] for e in events if e["event"] == "cmd" and e["msg"]["cmd"] == "remove_lora"]
+        self.assertIn(snap1_id, removed)
+        self.assertIn(id0, removed)
+
+    def test_sleep_swap_vs_coresident_transitions(self) -> None:
+        from grad_trainer.engine import AdamW
+        from grad_trainer.losses import CrossEntropy
+
+        # Co-resident: never sleeps
+        eng_co = engine()
+        _, log_co = self._attach_fake_vllm(eng_co, memory_mode="coresident")
+        prompt = eng_co.prompt_tokens([{"role": "user", "content": "Hi"}])
+        datums = [eng_co.render(r["messages"])[0] for r in RECORDS[:2]]
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_co)}):
+            eng_co.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[])
+            eng_co.forward_backward(datums, CrossEntropy())
+            eng_co.optim_step(AdamW(lr=1e-2))
+            eng_co.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[])
+        cmds_co = [e["msg"]["cmd"] for e in _read_events(log_co) if e["event"] == "cmd"]
+        self.assertNotIn("sleep", cmds_co)
+        self.assertNotIn("wake_up", cmds_co)
+
+        # Sleep-swap: stays awake across consecutive sample_many, sleeps once on train, wakes on sample
+        eng_sl = engine()
+        _, log_sl = self._attach_fake_vllm(eng_sl, memory_mode="sleep")
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_sl)}):
+            eng_sl.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[])
+            eng_sl.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[])
+            eng_sl.forward_backward(datums, CrossEntropy())
+            eng_sl.optim_step(AdamW(lr=1e-2))
+            eng_sl.forward(datums)
+            eng_sl.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[])
+        cmds_sl = [e["msg"]["cmd"] for e in _read_events(log_sl) if e["event"] == "cmd"]
+        # optim_step bumped _weights_version, so wake_up is followed by remove_lora(v0) then sample(v1).
+        self.assertEqual(cmds_sl, ["init", "sample", "sample", "sleep", "wake_up", "remove_lora", "sample"])
+
+    def test_mid_step_abort_restores_rng_and_keeps_worker_clean(self) -> None:
+        import torch
+
+        from grad_trainer.engine import OpAborted
+
+        eng = engine()
+        _, log_file = self._attach_fake_vllm(eng)
+        prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+        rng_before = torch.get_rng_state().clone()
+        started = time.monotonic()
+
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_file), "FAKE_VLLM_MODE": "slow_abortable"}):
+            with self.assertRaises(OpAborted):
+                eng.sample(
+                    [prompt],
+                    num_samples=1,
+                    max_tokens=4,
+                    temperature=1.0,
+                    top_p=1.0,
+                    stop=[],
+                    seed=None,
+                    abort=lambda: (time.monotonic() - started) > 0.05,
+                )
+            self.assertTrue(torch.equal(torch.get_rng_state(), rng_before))
+            # Worker recovered cleanly and serves next sample
+            out = eng.sample([prompt], num_samples=1, max_tokens=3, temperature=1.0, top_p=1.0, stop=[], seed=7)
+            self.assertEqual(len(out[0][0]["tokens"]), 3)
+
+    def test_clamped_continue_budgets_coalesce_into_one_vllm_rpc(self) -> None:
+        from grad_trainer.session import Session, decode, encode
+
+        eng = engine(max_seq_len=64)
+        _, log_file = self._attach_fake_vllm(eng)
+        session = Session(eng)
+        eng.take_snapshot(1)
+
+        im_end = eng.tokenizer.convert_tokens_to_ids("<|im_end|>")
+        user = [{"role": "user", "content": "Hi."}]
+        base_prompt = eng.prompt_tokens(user)
+        fill = eng.tokenizer("x", add_special_tokens=False)["input_ids"]
+        p1 = base_prompt + fill * 18 + [im_end]
+        p_full = base_prompt + fill * 55 + [im_end]
+        p2 = base_prompt + fill * 22 + [im_end]
+        m1 = [*user, {"role": "assistant", "content": "x" * 18}, {"role": "user", "content": "a"}]
+        m_full = [*user, {"role": "assistant", "content": "x" * 55}, {"role": "user", "content": "a"}]
+        m2 = [*user, {"role": "assistant", "content": "x" * 22}, {"role": "user", "content": "a"}]
+
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_file)}):
+            outcomes = session.sample_batch(
+                1,
+                [
+                    {
+                        "max_tokens": 40,
+                        "stop": [],
+                        "prompts": [
+                            {"continue": {"tokens": encode(p1, "int32"), "messages": m1}},
+                            {"continue": {"tokens": encode(p_full, "int32"), "messages": m_full}},
+                            {"continue": {"tokens": encode(p2, "int32"), "messages": m2}},
+                        ],
+                    }
+                ],
+            )
+        results = outcomes[0].result["results"]
+        self.assertEqual(results[0]["samples"][0]["finish_reason"], "length")
+        self.assertEqual(results[1]["samples"][0]["finish_reason"], "context_full")
+        self.assertEqual(results[2]["samples"][0]["finish_reason"], "length")
+        self.assertGreater(len(decode(results[0]["samples"][0]["tokens"])), len(decode(results[2]["samples"][0]["tokens"])))
+
+        sample_cmds = [e["msg"] for e in _read_events(log_file) if e["event"] == "cmd" and e["msg"]["cmd"] == "sample"]
+        self.assertEqual(len(sample_cmds), 1)
+        self.assertEqual(len(sample_cmds[0]["items"]), 2)
+        self.assertGreater(sample_cmds[0]["items"][0]["max_tokens"], sample_cmds[0]["items"][1]["max_tokens"])
+
+    def test_worker_crash_error_and_close_kill_cleanup(self) -> None:
+        import torch
+
+        eng = engine()
+        sampler, log_file = self._attach_fake_vllm(eng)
+        prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+
+        # Sample error restores trainer RNG
+        rng_before = torch.get_rng_state().clone()
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_file), "FAKE_VLLM_MODE": "error_on_sample"}):
+            with self.assertRaisesRegex(RuntimeError, "injected sample error"):
+                eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1.0, top_p=1.0, stop=[], seed=None)
+        self.assertTrue(torch.equal(torch.get_rng_state(), rng_before))
+        eng.close()
+
+        # Bad logprobs length raises RuntimeError
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_file), "FAKE_VLLM_MODE": "bad_logprob_len"}):
+            with self.assertRaisesRegex(RuntimeError, "logprobs"):
+                eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1.0, top_p=1.0, stop=[], seed=1)
+        eng.close()
+
+        # Child crash cleans up process and lora dir; next call recovers with fresh worker
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_file), "FAKE_VLLM_MODE": "crash_on_sample"}):
+            with self.assertRaisesRegex(RuntimeError, "exited unexpectedly"):
+                eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1.0, top_p=1.0, stop=[], seed=1)
+        self.assertIsNone(sampler._proc)
+        self.assertIsNone(sampler._lora_root)
+
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_file), "FAKE_VLLM_MODE": "normal"}):
+            recovered = eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1.0, top_p=1.0, stop=[], seed=1)
+            self.assertEqual(len(recovered[0][0]["tokens"]), 2)
+        eng.close()
+
+        # Child ignoring shutdown is killed cleanly by close()
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_file), "FAKE_VLLM_MODE": "hang_shutdown"}):
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1.0, top_p=1.0, stop=[], seed=1)
+            with mock.patch("grad_trainer.sampler._SHUTDOWN_WAIT_S", 0.1):
+                eng.close()
+        self.assertIsNone(sampler._proc)
+
+        # _select_lora_root tempdir fallback when shm unavailable and work_dir is None
+        import tempfile
+
+        from grad_trainer.sampler import _MAX_FRAME_BYTES, _recv_msg, _select_lora_root
+
+        root_dir = _select_lora_root(eng, shm_dir=self.tmpdir() / "missing-shm")
+        self.assertEqual(root_dir.parent, Path(tempfile.gettempdir()))
+
+        # Oversized IPC frame rejected
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            a.sendall((_MAX_FRAME_BYTES + 1).to_bytes(4, "big"))
+            with self.assertRaises(ValueError):
+                _recv_msg(b)
+        finally:
+            a.close()
+            b.close()
+
+        # on_train_start cleans up a dead worker without crashing training
+        eng_sleep = engine()
+        s_sleep, log_sleep = self._attach_fake_vllm(eng_sleep, memory_mode="sleep")
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log_sleep)}):
+            eng_sleep.sample([prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, stop=[])
+            assert s_sleep._proc is not None
+            s_sleep._proc.kill()
+            s_sleep._proc.wait(timeout=5.0)
+            s_sleep.on_train_start()
+        self.assertIsNone(s_sleep._proc)
+
+
+class VLLMWorkerUnitTests(unittest.TestCase):
+    def test_extract_logprobs_and_build_sampling_params(self) -> None:
+        from grad_trainer import _vllm_worker as w
+
+        @dataclass
+        class LP:
+            logprob: float
+
+        # Empty
+        self.assertEqual(w._extract_logprobs([], None), [])
+        # Flat floats
+        self.assertEqual(w._extract_logprobs([1, 2], [-0.5, -1.25]), [-0.5, -1.25])
+        # Direct Logprob objects
+        self.assertEqual(w._extract_logprobs([1, 2], [LP(-0.2), LP(-0.4)]), [-0.2, -0.4])
+        # Dicts of Logprob and dicts of float (like vLLM FlatLogprobs / standard logprobs)
+        self.assertEqual(w._extract_logprobs([5, 6], [{5: LP(-0.1), 9: LP(-2.0)}, {6: -0.3}]), [-0.1, -0.3])
+
+        # Error paths
+        with self.assertRaises(RuntimeError):
+            w._extract_logprobs([1], None)
+        with self.assertRaises(RuntimeError):
+            w._extract_logprobs([1, 2], [-0.5])
+        with self.assertRaises(RuntimeError):
+            w._extract_logprobs([7], [{99: LP(-0.1)}])
+
+        # SamplingParams with flat_logprobs + logprobs=0, TypeError fallback, and logprobs=0 ValueError -> 1
+        item = {
+            "prompt_tokens": [1, 2],
+            "num_samples": 2,
+            "max_tokens": 8,
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "stop_ids": [151645],
+            "stop_strings": ["END"],
+            "seed": 42,
+        }
+
+        class SPModern:
+            def __init__(self, **kw: Any) -> None:
+                self.kw = kw
+
+        sp = w._build_sampling_params(item, SPModern)
+        self.assertEqual(sp.kw["logprobs"], 0)
+        self.assertTrue(sp.kw["flat_logprobs"])
+        self.assertEqual(sp.kw["top_k"], -1)
+        self.assertEqual(sp.kw["min_p"], 0.0)
+        self.assertTrue(sp.kw["ignore_eos"])
+        self.assertTrue(sp.kw["include_stop_str_in_output"])
+        self.assertTrue(sp.kw["detokenize"])
+
+        class SPNeedsLogprobs1:
+            def __init__(self, *, logprobs: int, **kw: Any) -> None:
+                if "flat_logprobs" in kw:
+                    raise TypeError("no flat_logprobs")
+                if logprobs < 1:
+                    raise ValueError("logprobs must be >= 1")
+                self.kw = {"logprobs": logprobs, **kw}
+
+        sp2 = w._build_sampling_params({**item, "stop_strings": []}, SPNeedsLogprobs1)
+        self.assertEqual(sp2.kw["logprobs"], 1)
+        self.assertFalse(sp2.kw["detokenize"])
+        self.assertIsNone(sp2.kw["stop"])
+
+    def test_create_vllm_engine_passes_required_engine_args(self) -> None:
+        from grad_trainer import _vllm_worker as w
+
+        captured: dict[str, Any] = {}
+
+        @dataclass
+        class FakeEngineArgs:
+            model: str
+            dtype: str
+            lora_dtype: str
+            enable_lora: bool
+            max_loras: int
+            max_cpu_loras: int
+            max_lora_rank: int
+            max_model_len: int
+            enable_prefix_caching: bool
+            logprobs_mode: str
+            generation_config: str
+            enable_sleep_mode: bool
+            gpu_memory_utilization: float
+            compilation_config: dict[str, Any]
+            disable_log_stats: bool = False
+
+        class FakeLLMEngine:
+            @classmethod
+            def from_engine_args(cls, args: Any) -> Any:
+                captured["args"] = args
+                return "engine-obj"
+
+        vllm_mod = types.ModuleType("vllm")
+        vllm_mod.EngineArgs = FakeEngineArgs  # type: ignore[attr-defined]
+        vllm_mod.LLMEngine = FakeLLMEngine  # type: ignore[attr-defined]
+        vllm_mod.SamplingParams = object  # type: ignore[attr-defined]
+        inputs_mod = types.ModuleType("vllm.inputs")
+        inputs_mod.TokensPrompt = object  # type: ignore[attr-defined]
+        lora_mod = types.ModuleType("vllm.lora")
+        lora_req_mod = types.ModuleType("vllm.lora.request")
+        lora_req_mod.LoRARequest = object  # type: ignore[attr-defined]
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "vllm": vllm_mod,
+                "vllm.inputs": inputs_mod,
+                "vllm.lora": lora_mod,
+                "vllm.lora.request": lora_req_mod,
+            },
+        ):
+            eng, _, _, _ = w._create_vllm_engine(
+                {
+                    "model": "/models/qwen3",
+                    "max_lora_rank": 64,
+                    "max_model_len": 4096,
+                    "enable_sleep_mode": True,
+                    "gpu_memory_utilization": 0.5,
+                }
+            )
+        self.assertEqual(eng, "engine-obj")
+        a = captured["args"]
+        self.assertEqual((a.dtype, a.lora_dtype, a.enable_lora, a.max_loras, a.max_cpu_loras), ("bfloat16", "bfloat16", True, 2, 4))
+        self.assertEqual((a.logprobs_mode, a.generation_config, a.enable_prefix_caching), ("processed_logprobs", "vllm", True))
+        self.assertTrue(a.enable_sleep_mode)
+        self.assertEqual(a.compilation_config, {"cudagraph_capture_sizes": w.DEFAULT_CUDAGRAPH_CAPTURE_SIZES})
+
+    def test_serve_loop_step_abort_sleep_lora_and_errors(self) -> None:
+        from grad_trainer import _vllm_worker as w
+
+        @dataclass
+        class LP:
+            logprob: float
+
+        class FakeTokensPrompt:
+            def __init__(self, prompt_token_ids: list[int]) -> None:
+                self.prompt_token_ids = prompt_token_ids
+
+        class FakeLoRARequest:
+            def __init__(self, name: str, lora_int_id: int, path: str) -> None:
+                self.name, self.lora_int_id, self.path = name, lora_int_id, path
+
+        class FakeSP:
+            def __init__(self, **kw: Any) -> None:
+                self.kw = kw
+
+        class FakeEngine:
+            def __init__(self) -> None:
+                self.reqs: dict[str, tuple[Any, Any, Any, int]] = {}
+                self.aborted: list[str] = []
+                self.events: list[Any] = []
+                self.slow = False
+
+            def add_request(self, rid: str, prompt: Any, params: Any, lora_request: Any = None) -> None:
+                self.reqs[rid] = (prompt, params, lora_request, 0)
+                self.events.append(("add", rid, lora_request.lora_int_id if lora_request else None))
+
+            def has_unfinished_requests(self) -> bool:
+                return bool(self.reqs)
+
+            def abort_request(self, rid: str) -> None:
+                self.aborted.append(rid)
+                self.reqs.pop(rid, None)
+
+            def step(self) -> list[Any]:
+                if self.slow:
+                    time.sleep(0.03)
+                outs = []
+                for rid in list(self.reqs):
+                    prompt, params, lora_req, steps = self.reqs[rid]
+                    steps += 1
+                    if steps >= 2:
+                        self.reqs.pop(rid)
+                        # Emit outputs in reverse index order to verify sorting
+                        n = params.kw["n"]
+                        completions = [
+                            SimpleNamespace(
+                                index=i,
+                                token_ids=[100 + i, 101 + i],
+                                logprobs=[{100 + i: LP(-0.1)}, {101 + i: LP(-0.2)}],
+                                finish_reason="stop" if i == 0 else "length",
+                            )
+                            for i in reversed(range(n))
+                        ]
+                        outs.append(SimpleNamespace(request_id=rid, finished=True, outputs=completions))
+                    else:
+                        self.reqs[rid] = (prompt, params, lora_req, steps)
+                return outs
+
+            def sleep(self, level: int = 1) -> None:
+                self.events.append(("sleep", level))
+
+            def wake_up(self) -> None:
+                self.events.append(("wake_up",))
+
+            def remove_lora(self, lora_int_id: int) -> None:
+                self.events.append(("remove_lora", lora_int_id))
+
+        fake_engine = FakeEngine()
+
+        def create(_cfg: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
+            return fake_engine, FakeSP, FakeTokensPrompt, FakeLoRARequest
+
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        t = threading.Thread(target=w.serve_loop, args=(child,), kwargs={"create_engine": create}, daemon=True)
+        t.start()
+        try:
+            # Sample before init -> error
+            w.send_msg(parent, {"cmd": "sample", "req_seq": 0, "items": []})
+            self.assertFalse(w.recv_msg(parent)["ok"])
+
+            # Unknown cmd -> error
+            w.send_msg(parent, {"cmd": "bogus"})
+            self.assertFalse(w.recv_msg(parent)["ok"])
+
+            # Init + stale abort ignored
+            w.send_msg(parent, {"cmd": "init", "model": "/m"})
+            self.assertTrue(w.recv_msg(parent)["ok"])
+            w.send_msg(parent, {"cmd": "abort", "req_seq": 999})
+
+            # Normal multi-sample with LoRA (verifies output index ordering + logprob extraction)
+            item = {
+                "prompt_tokens": [1, 2, 3],
+                "num_samples": 2,
+                "max_tokens": 4,
+                "temperature": 0.8,
+                "top_p": 0.95,
+                "stop_ids": [],
+                "stop_strings": [],
+                "seed": 7,
+            }
+            w.send_msg(
+                parent,
+                {"cmd": "sample", "req_seq": 1, "items": [item], "lora": {"id": 3, "name": "snap-1", "path": "/p"}},
+            )
+            rep = w.recv_msg(parent)
+            self.assertTrue(rep["ok"])
+            self.assertEqual([o["tokens"] for o in rep["results"][0]], [[100, 101], [101, 102]])
+            self.assertEqual([o["finish_reason"] for o in rep["results"][0]], ["stop", "length"])
+
+            # Mid-step abort interrupts cleanly
+            fake_engine.slow = True
+            w.send_msg(parent, {"cmd": "sample", "req_seq": 2, "items": [item], "lora": None})
+            time.sleep(0.01)
+            w.send_msg(parent, {"cmd": "abort", "req_seq": 2})
+            rep_abort = w.recv_msg(parent)
+            self.assertTrue(rep_abort["aborted"])
+            self.assertEqual(fake_engine.aborted, ["r2-0"])
+            fake_engine.slow = False
+
+            # sleep / wake_up / remove_lora / shutdown
+            for cmd in ({"cmd": "sleep", "level": 1}, {"cmd": "wake_up"}, {"cmd": "remove_lora", "lora_int_id": 3}, {"cmd": "shutdown"}):
+                w.send_msg(parent, cmd)
+                self.assertTrue(w.recv_msg(parent)["ok"])
+        finally:
+            parent.close()
+            t.join(timeout=5.0)
+            child.close()
+        self.assertFalse(t.is_alive())
+        self.assertIn(("sleep", 1), fake_engine.events)
+        self.assertIn(("wake_up",), fake_engine.events)
+        self.assertIn(("remove_lora", 3), fake_engine.events)
+
+    def test_worker_framing_accepted_kwargs_direct_cudagraph_and_main(self) -> None:
+        from grad_trainer import _vllm_worker as w
+
+        # _accepted_kwargs for non-dataclass classes (with and without **kwargs)
+        class Fixed:
+            def __init__(self, model: str, cudagraph_capture_sizes: list[int] | None = None) -> None:
+                self.model = model
+                self.cudagraph_capture_sizes = cudagraph_capture_sizes
+
+        class Flexible:
+            def __init__(self, **kw: Any) -> None:
+                self.kw = kw
+
+        self.assertEqual(w._accepted_kwargs(Fixed), {"model", "cudagraph_capture_sizes"})
+        self.assertIsNone(w._accepted_kwargs(Flexible))
+
+        # Direct cudagraph_capture_sizes path in _create_vllm_engine
+        captured: dict[str, Any] = {}
+
+        class FakeLLM:
+            @classmethod
+            def from_engine_args(cls, args: Any) -> Any:
+                captured["args"] = args
+                return "ok"
+
+        vllm_mod = types.ModuleType("vllm")
+        vllm_mod.EngineArgs = Fixed  # type: ignore[attr-defined]
+        vllm_mod.LLMEngine = FakeLLM  # type: ignore[attr-defined]
+        vllm_mod.SamplingParams = object  # type: ignore[attr-defined]
+        inputs_mod = types.ModuleType("vllm.inputs")
+        inputs_mod.TokensPrompt = object  # type: ignore[attr-defined]
+        lora_mod = types.ModuleType("vllm.lora")
+        lora_req_mod = types.ModuleType("vllm.lora.request")
+        lora_req_mod.LoRARequest = object  # type: ignore[attr-defined]
+
+        with mock.patch.dict(
+            sys.modules,
+            {"vllm": vllm_mod, "vllm.inputs": inputs_mod, "vllm.lora": lora_mod, "vllm.lora.request": lora_req_mod},
+        ):
+            w._create_vllm_engine(
+                {"model": "/m", "max_lora_rank": 64, "max_model_len": 1024, "gpu_memory_utilization": 0.4}
+            )
+        self.assertEqual(captured["args"].cudagraph_capture_sizes, w.DEFAULT_CUDAGRAPH_CAPTURE_SIZES)
+
+        # Oversized frame error & EOF exit
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            a.sendall((w.MAX_FRAME_BYTES + 1).to_bytes(4, "big"))
+            with self.assertRaises(ValueError):
+                w.recv_msg(b)
+        finally:
+            a.close()
+            b.close()
+
+        # main() parses --ipc-fd, redirects stdout->stderr, runs serve_loop, closes socket on EOF
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        raw_fd = os.dup(child.fileno())
+        child.close()
+        parent.close()
+        with mock.patch("os.dup2") as mock_dup2:
+            rc = w.main(["--ipc-fd", str(raw_fd)])
+        self.assertEqual(rc, 0)
+        mock_dup2.assert_called_once_with(2, 1)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

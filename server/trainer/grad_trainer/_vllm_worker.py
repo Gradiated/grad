@@ -1,0 +1,294 @@
+"""Isolated vLLM sampling subprocess for ``VLLMSampler``.
+
+Standalone (stdlib + ``vllm`` only, no ``grad_trainer`` imports) so it runs identically
+under either the trainer's own Python (Path 1) or an isolated ``/opt/vllm-venv/bin/python``
+(Path 2). Communicates with the parent over a private ``AF_UNIX`` ``socketpair`` passed via
+``--ipc-fd`` (length-prefixed UTF-8 JSON); stdout is redirected to stderr so vLLM logs can
+never corrupt IPC or the parent's structured JSON stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import os
+import select
+import socket
+import struct
+import sys
+from typing import Any, Callable, Sequence
+
+MAX_FRAME_BYTES = 256 * 1024 * 1024
+DEFAULT_CUDAGRAPH_CAPTURE_SIZES = [1, 2, 4, 8, 16, 32, 64, 128]
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("IPC socket closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def send_msg(sock: socket.socket, obj: dict[str, Any]) -> None:
+    payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    sock.sendall(struct.pack("!I", len(payload)) + payload)
+
+
+def recv_msg(sock: socket.socket) -> dict[str, Any]:
+    (length,) = struct.unpack("!I", _recv_exact(sock, 4))
+    if length > MAX_FRAME_BYTES:
+        raise ValueError(f"IPC frame too large: {length} bytes")
+    data = _recv_exact(sock, length)
+    return json.loads(data.decode("utf-8"))
+
+
+def _extract_logprobs(token_ids: Sequence[int], raw_logprobs: Any) -> list[float]:
+    """Extract per-token log-probs across vLLM's flat and dict logprob representations."""
+    if not token_ids:
+        return []
+    if raw_logprobs is None:
+        raise RuntimeError("vLLM completion output is missing logprobs.")
+    if len(raw_logprobs) != len(token_ids):
+        raise RuntimeError(
+            f"vLLM returned {len(raw_logprobs)} logprobs for {len(token_ids)} tokens."
+        )
+    out: list[float] = []
+    for tok_id, entry in zip(token_ids, raw_logprobs):
+        tid = int(tok_id)
+        if isinstance(entry, (int, float)):
+            out.append(float(entry))
+        elif hasattr(entry, "logprob"):
+            out.append(float(entry.logprob))
+        else:
+            lp = entry.get(tid) if hasattr(entry, "get") else entry[tid]
+            if lp is None:
+                raise RuntimeError(f"vLLM logprobs missing sampled token id {tid}.")
+            out.append(float(lp.logprob if hasattr(lp, "logprob") else lp))
+    return out
+
+
+def _build_sampling_params(item: dict[str, Any], sampling_params_cls: Any) -> Any:
+    stop_strings = [s for s in (item.get("stop_strings") or []) if s]
+    stop_ids = [int(i) for i in (item.get("stop_ids") or [])]
+    base_kwargs: dict[str, Any] = {
+        "n": int(item["num_samples"]),
+        "max_tokens": int(item["max_tokens"]),
+        "temperature": float(item["temperature"]),
+        "top_p": float(item["top_p"]),
+        "top_k": -1,
+        "min_p": 0.0,
+        "repetition_penalty": 1.0,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
+        "ignore_eos": True,
+        "stop_token_ids": stop_ids,
+        "stop": stop_strings or None,
+        "include_stop_str_in_output": True,
+        "detokenize": bool(stop_strings),
+        "seed": item.get("seed"),
+    }
+    for lp_count in (0, 1):
+        try:
+            try:
+                return sampling_params_cls(**base_kwargs, logprobs=lp_count, flat_logprobs=True)
+            except TypeError:
+                return sampling_params_cls(**base_kwargs, logprobs=lp_count)
+        except ValueError:
+            if lp_count == 1:
+                raise
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _accepted_kwargs(cls: Any) -> set[str] | None:
+    """Return parameter/field names accepted by ``cls``, or None if it takes ``**kwargs``."""
+    fields = getattr(cls, "__dataclass_fields__", None)
+    if fields:
+        return set(fields)
+    sig = inspect.signature(cls)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return None
+    return set(sig.parameters)
+
+
+def _create_vllm_engine(cfg: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
+    """Construct ``(LLMEngine, SamplingParams, TokensPrompt, LoRARequest)`` from init config."""
+    from vllm import EngineArgs, LLMEngine, SamplingParams
+    from vllm.inputs import TokensPrompt
+    from vllm.lora.request import LoRARequest
+
+    capture_sizes = list(cfg.get("cudagraph_capture_sizes") or DEFAULT_CUDAGRAPH_CAPTURE_SIZES)
+    raw_kwargs: dict[str, Any] = {
+        "model": str(cfg["model"]),
+        "dtype": str(cfg.get("dtype", "bfloat16")),
+        "lora_dtype": str(cfg.get("lora_dtype", "bfloat16")),
+        "enable_lora": True,
+        "max_loras": int(cfg.get("max_loras", 2)),
+        "max_cpu_loras": int(cfg.get("max_cpu_loras", 4)),
+        "max_lora_rank": int(cfg["max_lora_rank"]),
+        "max_model_len": int(cfg["max_model_len"]),
+        "enable_prefix_caching": True,
+        "logprobs_mode": "processed_logprobs",
+        "generation_config": "vllm",
+        "enable_sleep_mode": bool(cfg.get("enable_sleep_mode", False)),
+        "gpu_memory_utilization": float(cfg["gpu_memory_utilization"]),
+    }
+    accepted = _accepted_kwargs(EngineArgs)
+    if accepted is None or "cudagraph_capture_sizes" in accepted:
+        raw_kwargs["cudagraph_capture_sizes"] = capture_sizes
+    elif "compilation_config" in accepted:
+        raw_kwargs["compilation_config"] = {"cudagraph_capture_sizes": capture_sizes}
+    if accepted is None or "disable_log_stats" in accepted:
+        raw_kwargs["disable_log_stats"] = True
+    if accepted is not None:
+        raw_kwargs = {k: v for k, v in raw_kwargs.items() if k in accepted}
+    args = EngineArgs(**raw_kwargs)
+    engine = LLMEngine.from_engine_args(args)
+    return engine, SamplingParams, TokensPrompt, LoRARequest
+
+
+def _poll_abort(sock: socket.socket, req_seq: int) -> bool:
+    """Non-blocking check for a matching ``abort`` command from the parent between steps."""
+    while True:
+        readable, _, _ = select.select([sock], [], [], 0.0)
+        if not readable:
+            return False
+        msg = recv_msg(sock)
+        if msg.get("cmd") == "abort":
+            target = msg.get("req_seq")
+            if target is None or int(target) == req_seq:
+                return True
+
+
+def _run_sample(
+    sock: socket.socket,
+    engine: Any,
+    sampling_params_cls: Any,
+    tokens_prompt_cls: Any,
+    lora_request_cls: Any,
+    msg: dict[str, Any],
+) -> dict[str, Any]:
+    req_seq = int(msg.get("req_seq", 0))
+    items: list[dict[str, Any]] = list(msg.get("items") or [])
+    lora = msg.get("lora")
+    lora_req = (
+        lora_request_cls(str(lora["name"]), int(lora["id"]), str(lora["path"]))
+        if lora is not None
+        else None
+    )
+
+    pending: dict[str, int] = {}
+    for idx, item in enumerate(items):
+        rid = f"r{req_seq}-{idx}"
+        prompt = tokens_prompt_cls(prompt_token_ids=[int(t) for t in item["prompt_tokens"]])
+        params = _build_sampling_params(item, sampling_params_cls)
+        engine.add_request(rid, prompt, params, lora_request=lora_req)
+        pending[rid] = idx
+
+    finished: list[list[dict[str, Any]] | None] = [None] * len(items)
+    while engine.has_unfinished_requests():
+        if _poll_abort(sock, req_seq):
+            for rid in list(pending):
+                engine.abort_request(rid)
+            if engine.has_unfinished_requests():
+                engine.step()
+            return {"ok": False, "aborted": True, "req_seq": req_seq}
+        for req_out in engine.step():
+            if getattr(req_out, "finished", False) and req_out.request_id in pending:
+                idx = pending.pop(req_out.request_id)
+                ordered = sorted(req_out.outputs, key=lambda o: getattr(o, "index", 0))
+                finished[idx] = [
+                    {
+                        "tokens": [int(t) for t in o.token_ids],
+                        "logprobs": _extract_logprobs(o.token_ids, o.logprobs),
+                        "finish_reason": "stop" if o.finish_reason == "stop" else "length",
+                    }
+                    for o in ordered
+                ]
+
+    if any(group is None for group in finished):
+        raise RuntimeError("vLLM engine finished with incomplete sample outputs.")
+    return {"ok": True, "req_seq": req_seq, "results": finished}
+
+
+def serve_loop(
+    sock: socket.socket,
+    *,
+    create_engine: Callable[[dict[str, Any]], tuple[Any, Any, Any, Any]] = _create_vllm_engine,
+) -> None:
+    """Main RPC loop over ``sock`` until ``shutdown`` or EOF."""
+    engine: Any = None
+    sampling_params_cls: Any = None
+    tokens_prompt_cls: Any = None
+    lora_request_cls: Any = None
+
+    while True:
+        try:
+            msg = recv_msg(sock)
+        except EOFError:
+            return
+        cmd = msg.get("cmd")
+        if cmd == "abort":
+            # Stale abort that arrived after the sample already completed.
+            continue
+        try:
+            if cmd == "init":
+                engine, sampling_params_cls, tokens_prompt_cls, lora_request_cls = create_engine(msg)
+                send_msg(sock, {"ok": True})
+            elif cmd == "sample":
+                if engine is None:
+                    raise RuntimeError("vLLM worker received sample before init.")
+                reply = _run_sample(
+                    sock, engine, sampling_params_cls, tokens_prompt_cls, lora_request_cls, msg
+                )
+                send_msg(sock, reply)
+            elif cmd == "sleep":
+                if engine is not None:
+                    engine.sleep(level=int(msg.get("level", 1)))
+                send_msg(sock, {"ok": True})
+            elif cmd == "wake_up":
+                if engine is not None:
+                    engine.wake_up()
+                send_msg(sock, {"ok": True})
+            elif cmd == "remove_lora":
+                if engine is not None and hasattr(engine, "remove_lora"):
+                    engine.remove_lora(int(msg["lora_int_id"]))
+                send_msg(sock, {"ok": True})
+            elif cmd == "shutdown":
+                send_msg(sock, {"ok": True})
+                return
+            else:
+                send_msg(sock, {"ok": False, "error": f"Unknown command: {cmd!r}"})
+        except Exception as exc:
+            try:
+                send_msg(
+                    sock,
+                    {
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "req_seq": msg.get("req_seq"),
+                    },
+                )
+            except (BrokenPipeError, OSError):
+                return
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Isolated vLLM sampler worker")
+    parser.add_argument("--ipc-fd", type=int, required=True)
+    args = parser.parse_args(argv)
+    # Route any vLLM stdout spam to stderr so the parent's JSON stdout stays clean.
+    os.dup2(2, 1)
+    sock = socket.socket(fileno=args.ipc_fd)
+    try:
+        serve_loop(sock)
+    finally:
+        sock.close()
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

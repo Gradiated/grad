@@ -3,17 +3,46 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
+import json
+import os
+import select
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
 
 import torch
 
+from . import logs
 from .backends import torch_common as tc
+from .errors import RecipeConfigError, RecipeDataError
 
 if TYPE_CHECKING:
     from .engine import LoraEngine
 
 Abort = Callable[[], bool] | None
+
+_MiB = 1024**2
+_GiB = 1024**3
+_MAX_FRAME_BYTES = 256 * _MiB
+_VLLM_LARGE_GPU_BYTES = 60 * _GiB
+_VLLM_LARGE_GPU_BATCH_TOKENS = 256 * 1024
+_ABORT_POLL_S = 0.02
+_SHUTDOWN_WAIT_S = 5.0
+
+DEFAULT_VLLM_ALLOW_ARCHS: frozenset[str] = frozenset(
+    {"Qwen3ForCausalLM", "Qwen2ForCausalLM", "LlamaForCausalLM"}
+)
+_FORWARD_WEIGHTS = ("current", "base", "initial")
+_SNAPSHOT_PREFIX = "snapshot:"
 
 
 @dataclass(frozen=True)
@@ -218,6 +247,656 @@ class HFSampler:
         return None
 
 
+# -- colocated vLLM sampler & planning ------------------------------------------------------
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("vLLM worker IPC socket closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _send_msg(sock: socket.socket, obj: dict[str, Any]) -> None:
+    payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    sock.sendall(struct.pack("!I", len(payload)) + payload)
+
+
+def _recv_msg(sock: socket.socket) -> dict[str, Any]:
+    (length,) = struct.unpack("!I", _recv_exact(sock, 4))
+    if length > _MAX_FRAME_BYTES:
+        raise ValueError(f"vLLM worker IPC frame too large: {length} bytes")
+    data = _recv_exact(sock, length)
+    return json.loads(data.decode("utf-8"))
+
+
+def _allowed_vllm_archs() -> frozenset[str]:
+    raw = os.environ.get("GRAD_VLLM_ALLOW_ARCHS", "").strip()
+    if not raw:
+        return DEFAULT_VLLM_ALLOW_ARCHS
+    return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+
+def _model_architectures(engine: LoraEngine) -> list[str]:
+    archs = list(getattr(engine.lm.config, "architectures", None) or [])
+    return [str(a) for a in archs] if archs else [type(engine.lm).__name__]
+
+
+def _vllm_importable(python_bin: str) -> bool:
+    if python_bin == sys.executable:
+        return importlib.util.find_spec("vllm") is not None
+    if not os.path.isfile(python_bin) or not os.access(python_bin, os.X_OK):
+        return False
+    try:
+        proc = subprocess.run(
+            [python_bin, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('vllm') else 1)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _available_host_ram_bytes(
+    *,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    meminfo_path: Path = Path("/proc/meminfo"),
+) -> int | None:
+    """Available host RAM in bytes, respecting cgroup v2/v1 memory limits."""
+    cgroup_avail: int | None = None
+    try:
+        raw_max = (cgroup_root / "memory.max").read_text().strip()
+        if raw_max.isdigit():
+            raw_cur = (cgroup_root / "memory.current").read_text().strip()
+            cgroup_avail = max(0, int(raw_max) - int(raw_cur))
+    except OSError:
+        try:
+            raw_lim = (cgroup_root / "memory" / "memory.limit_in_bytes").read_text().strip()
+            if raw_lim.isdigit() and int(raw_lim) < (1 << 60):
+                raw_use = (cgroup_root / "memory" / "memory.usage_in_bytes").read_text().strip()
+                cgroup_avail = max(0, int(raw_lim) - int(raw_use))
+        except OSError:
+            pass
+
+    meminfo_avail: int | None = None
+    try:
+        for line in meminfo_path.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                meminfo_avail = int(line.split()[1]) * 1024
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+
+    if cgroup_avail is not None and meminfo_avail is not None:
+        return min(cgroup_avail, meminfo_avail)
+    return cgroup_avail if cgroup_avail is not None else meminfo_avail
+
+
+def _cuda_memory_bytes(device: torch.device) -> tuple[int, int]:
+    if torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+    total = int(torch.cuda.get_device_properties(device).total_memory)
+    free, _ = torch.cuda.mem_get_info(device)
+    return total, int(free)
+
+
+def _estimate_base_bytes(engine: LoraEngine) -> int:
+    frozen = sum(p.numel() * 2 for p in engine.lm.parameters() if not p.requires_grad)
+    return frozen if frozen > 0 else sum(p.numel() * 2 for p in engine.lm.parameters())
+
+
+def _estimate_kv_bytes_per_token(config: Any) -> int:
+    text_cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
+    layers = int(getattr(text_cfg, "num_hidden_layers", 32) or 32)
+    attn_heads = int(getattr(text_cfg, "num_attention_heads", 16) or 16)
+    kv_heads = int(getattr(text_cfg, "num_key_value_heads", None) or attn_heads)
+    head_dim = getattr(text_cfg, "head_dim", None)
+    if not head_dim:
+        head_dim = int(getattr(text_cfg, "hidden_size", 2048) or 2048) // max(1, attn_heads)
+    return 2 * layers * kv_heads * int(head_dim) * 2
+
+
+def _select_memory_mode(
+    *,
+    total_vram: int,
+    free_vram: int,
+    base_bytes: int,
+    kv_per_tok: int,
+    avail_host_ram: int | None,
+) -> tuple[str | None, float, str]:
+    """Return ``(memory_mode, gpu_memory_utilization, reason)`` per §3.1 auto-policy."""
+    min_kv_bytes = max(4 * _GiB, min(8 * _GiB, 32768 * kv_per_tok))
+    min_vllm_bytes = base_bytes + 3 * _GiB + min_kv_bytes
+    train_delta_est = min(15 * _GiB, max(3 * _GiB, int(0.6 * base_bytes + 7 * _GiB)))
+    train_peak_est = base_bytes + train_delta_est
+
+    coresident_room = total_vram - train_peak_est - 6 * _GiB
+    coresident_free = free_vram - train_delta_est - 4 * _GiB
+    if total_vram > 0 and coresident_room >= min_vllm_bytes and coresident_free >= min_vllm_bytes:
+        util = min(0.45, coresident_free / total_vram)
+        if util * total_vram >= min_vllm_bytes:
+            return "coresident", round(util, 4), ""
+
+    if total_vram > 0 and free_vram - 4 * _GiB >= min_vllm_bytes:
+        need_ram = base_bytes + 8 * _GiB
+        if avail_host_ram is not None and avail_host_ram < need_ram:
+            return (
+                None,
+                0.0,
+                f"insufficient host/cgroup RAM for vLLM sleep-swap ({avail_host_ram / _GiB:.1f} GiB available < {need_ram / _GiB:.1f} GiB required)",
+            )
+        util = min(0.55, (free_vram - 4 * _GiB) / total_vram)
+        if util * total_vram >= min_vllm_bytes:
+            return "sleep", round(util, 4), ""
+
+    return (
+        None,
+        0.0,
+        f"insufficient GPU VRAM for colocated vLLM (total {total_vram / _GiB:.1f} GiB, free {free_vram / _GiB:.1f} GiB, min vLLM {min_vllm_bytes / _GiB:.1f} GiB)",
+    )
+
+
+@dataclass(frozen=True)
+class _VLLMPlan:
+    python_bin: str
+    memory_mode: str  # "coresident" | "sleep"
+    gpu_memory_utilization: float
+    total_vram: int
+
+
+def _plan_vllm(engine: LoraEngine) -> tuple[_VLLMPlan | None, str]:
+    if engine.device.type != "cuda":
+        return None, "device is not CUDA"
+
+    archs = _model_architectures(engine)
+    allowed = _allowed_vllm_archs()
+    if not any(a in allowed for a in archs):
+        return None, f"architecture {archs[0]!r} is not in the vLLM LoRA allowlist"
+
+    python_bin = os.environ.get("GRAD_VLLM_PYTHON", "").strip() or sys.executable
+    if not _vllm_importable(python_bin):
+        return None, f"vllm is not importable by {python_bin}"
+
+    try:
+        total_vram, free_vram = _cuda_memory_bytes(engine.device)
+    except Exception as exc:
+        return None, f"unable to query CUDA memory: {exc}"
+
+    base_bytes = _estimate_base_bytes(engine)
+    kv_per_tok = _estimate_kv_bytes_per_token(engine.lm.config)
+    avail_ram = _available_host_ram_bytes()
+    memory_mode, util, reason = _select_memory_mode(
+        total_vram=total_vram,
+        free_vram=free_vram,
+        base_bytes=base_bytes,
+        kv_per_tok=kv_per_tok,
+        avail_host_ram=avail_ram,
+    )
+    if memory_mode is None:
+        return None, reason
+
+    return _VLLMPlan(
+        python_bin=python_bin,
+        memory_mode=memory_mode,
+        gpu_memory_utilization=util,
+        total_vram=total_vram,
+    ), ""
+
+
+def _select_lora_root(engine: LoraEngine, *, shm_dir: Path = Path("/dev/shm")) -> Path:
+    adapter_bytes = sum(p.numel() * 2 for p in engine.params.values())
+    min_free = max(512 * _MiB, 4 * adapter_bytes)
+    leaf = f"grad-lora-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    if shm_dir.is_dir() and os.access(shm_dir, os.W_OK):
+        try:
+            if shutil.disk_usage(shm_dir).free >= min_free:
+                return shm_dir / leaf
+        except OSError:
+            pass
+    if engine.work_dir is not None:
+        return engine.work_dir / "vllm-lora" / leaf
+    return Path(tempfile.gettempdir()) / leaf
+
+
+class VLLMSampler:
+    """Colocated vLLM sampler running in an isolated child subprocess over ``AF_UNIX``."""
+
+    def __init__(
+        self,
+        engine: LoraEngine,
+        *,
+        python_bin: str,
+        memory_mode: str,
+        gpu_memory_utilization: float,
+        total_vram: int = 0,
+        strict: bool = False,
+        worker_script: Path | None = None,
+        shm_dir: Path = Path("/dev/shm"),
+    ) -> None:
+        self.engine = engine
+        self.python_bin = python_bin
+        self.memory_mode = memory_mode
+        self.gpu_memory_utilization = gpu_memory_utilization
+        self.strict = strict
+        self._worker_script = worker_script or Path(__file__).with_name("_vllm_worker.py")
+        self._shm_dir = shm_dir
+        self._hf_sample_batch_tokens = engine.sample_batch_tokens
+        if total_vram >= _VLLM_LARGE_GPU_BYTES:
+            engine.sample_batch_tokens = max(engine.sample_batch_tokens, _VLLM_LARGE_GPU_BATCH_TOKENS)
+
+        self._proc: subprocess.Popen[Any] | None = None
+        self._sock: socket.socket | None = None
+        self._asleep = False
+        self._fallback: HFSampler | None = None
+        self._req_seq = 0
+        self._next_lora_id = 0
+        self._lora_root: Path | None = None
+        self._snapshot_loras: dict[int, tuple[int, Path]] = {}
+        self._current_lora: tuple[int, int, Path] | None = None  # (weights_version, lora_id, path)
+        self._initial_lora: tuple[int, Path] | None = None
+
+    def _next_id(self) -> int:
+        self._next_lora_id += 1
+        return self._next_lora_id
+
+    def _ensure_lora_root(self) -> Path:
+        if self._lora_root is None:
+            self._lora_root = _select_lora_root(self.engine, shm_dir=self._shm_dir)
+            self._lora_root.mkdir(parents=True, exist_ok=True)
+        return self._lora_root
+
+    def _export_bf16(self, state_dict: dict[str, torch.Tensor], name: str) -> Path:
+        dest = self._ensure_lora_root() / name
+        shutil.rmtree(dest, ignore_errors=True)
+        bf16 = {n: t.detach().to(device="cpu", dtype=torch.bfloat16) for n, t in state_dict.items()}
+        tc.export_peft_adapter(self.engine.model, dest, self.engine.resolved, state_dict=bf16)
+        return dest
+
+    def _validate_weights(self, weights: str) -> None:
+        from .engine import SnapshotReleased
+
+        if weights.startswith(_SNAPSHOT_PREFIX):
+            try:
+                seq = int(weights[len(_SNAPSHOT_PREFIX) :])
+                if seq not in self.engine.snapshots:
+                    raise KeyError(seq)
+            except (KeyError, ValueError):
+                raise SnapshotReleased(
+                    f"Snapshot {weights[len(_SNAPSHOT_PREFIX):]!r} is not live on this trainer (released, or never taken)."
+                ) from None
+            return
+        if weights not in _FORWARD_WEIGHTS:
+            raise RecipeDataError(
+                f"weights must be one of {list(_FORWARD_WEIGHTS)} or snapshot:<seq>, not {weights!r}."
+            )
+
+    def _resolve_lora(self, weights: str) -> dict[str, Any] | None:
+        self._validate_weights(weights)
+        if weights == "base":
+            return None
+        if weights == "initial":
+            if self.engine.initial is None:
+                return None
+            if self._initial_lora is None:
+                lid = self._next_id()
+                path = self._export_bf16(self.engine.initial, f"initial-{lid}")
+                self._initial_lora = (lid, path)
+            lid, path = self._initial_lora
+            return {"id": lid, "name": f"initial-{lid}", "path": str(path)}
+        if weights == "current":
+            ver = self.engine._weights_version
+            if self._current_lora is not None and self._current_lora[0] == ver:
+                _, lid, path = self._current_lora
+                return {"id": lid, "name": f"current-v{ver}-{lid}", "path": str(path)}
+            old = self._current_lora
+            lid = self._next_id()
+            path = self._export_bf16(self.engine.params, f"current-v{ver}-{lid}")
+            self._current_lora = (ver, lid, path)
+            if old is not None:
+                _, old_id, old_path = old
+                self._best_effort_remove_lora(old_id)
+                shutil.rmtree(old_path, ignore_errors=True)
+            return {"id": lid, "name": f"current-v{ver}-{lid}", "path": str(path)}
+        # snapshot:<seq>
+        seq = int(weights[len(_SNAPSHOT_PREFIX) :])
+        cached = self._snapshot_loras.get(seq)
+        if cached is not None:
+            lid, path = cached
+            return {"id": lid, "name": f"snap-{seq}-{lid}", "path": str(path)}
+        lid = self._next_id()
+        path = self._export_bf16(self.engine.snapshots[seq], f"snap-{seq}-{lid}")
+        self._snapshot_loras[seq] = (lid, path)
+        return {"id": lid, "name": f"snap-{seq}-{lid}", "path": str(path)}
+
+    def _worker_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+        env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+        env["VLLM_NO_USAGE_STATS"] = "1"
+        env["DO_NOT_TRACK"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+        if (
+            self.engine.device.type == "cuda"
+            and self.engine.device.index is not None
+            and "CUDA_VISIBLE_DEVICES" not in env
+        ):
+            env["CUDA_VISIBLE_DEVICES"] = str(self.engine.device.index)
+        return env
+
+    def _cleanup_worker(self, *, graceful: bool) -> None:
+        proc, sock = self._proc, self._sock
+        self._proc = None
+        self._sock = None
+        self._asleep = False
+        if proc is not None:
+            if graceful and sock is not None and proc.poll() is None:
+                try:
+                    _send_msg(sock, {"cmd": "shutdown"})
+                    sock.settimeout(_SHUTDOWN_WAIT_S)
+                    _recv_msg(sock)
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=_SHUTDOWN_WAIT_S if graceful else 0.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=_SHUTDOWN_WAIT_S)
+                except subprocess.TimeoutExpired:  # pragma: no cover
+                    pass
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:  # pragma: no cover
+                pass
+        if self._lora_root is not None:
+            shutil.rmtree(self._lora_root, ignore_errors=True)
+            self._lora_root = None
+        self._snapshot_loras.clear()
+        self._current_lora = None
+        self._initial_lora = None
+
+    def _rpc(self, msg: dict[str, Any]) -> dict[str, Any]:
+        sock = self._sock
+        if sock is None:
+            raise RuntimeError("vLLM worker is not running.")
+        try:
+            _send_msg(sock, msg)
+            reply = _recv_msg(sock)
+        except (EOFError, BrokenPipeError, OSError) as exc:
+            rc = self._proc.poll() if self._proc is not None else None
+            self._cleanup_worker(graceful=False)
+            raise RuntimeError(f"vLLM worker exited unexpectedly (rc={rc}): {exc}") from exc
+        if not reply.get("ok"):
+            raise RuntimeError(str(reply.get("error") or "vLLM worker RPC failed"))
+        return reply
+
+    def _best_effort_remove_lora(self, lora_int_id: int) -> None:
+        if self._sock is None or self._proc is None or self._proc.poll() is not None:
+            return
+        try:
+            self._rpc({"cmd": "remove_lora", "lora_int_id": lora_int_id})
+        except Exception:
+            pass
+
+    def _start_worker(self) -> None:
+        if self._proc is not None and self._proc.poll() is None and self._sock is not None:
+            return
+        if self._proc is not None:
+            self._cleanup_worker(graceful=False)
+        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            child_fd = child_sock.fileno()
+            cmd = [self.python_bin, str(self._worker_script), "--ipc-fd", str(child_fd)]
+            proc = subprocess.Popen(
+                cmd,
+                pass_fds=(child_fd,),
+                env=self._worker_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=sys.stderr,
+                stderr=None,
+            )
+        except BaseException:
+            parent_sock.close()
+            child_sock.close()
+            raise
+        child_sock.close()
+        self._proc = proc
+        self._sock = parent_sock
+        try:
+            self._rpc(
+                {
+                    "cmd": "init",
+                    "model": str(self.engine.resolved.path),
+                    "dtype": "bfloat16",
+                    "lora_dtype": "bfloat16",
+                    "max_loras": 2,
+                    "max_cpu_loras": 4,
+                    "max_lora_rank": max(64, int(self.engine.lora["rank"])),
+                    "max_model_len": int(self.engine.max_len),
+                    "enable_sleep_mode": self.memory_mode == "sleep",
+                    "gpu_memory_utilization": self.gpu_memory_utilization,
+                }
+            )
+        except BaseException:
+            self._cleanup_worker(graceful=False)
+            raise
+
+    def _ensure_worker_or_fallback(self) -> bool:
+        """Start the worker lazily; returns False if ``auto`` mode fell back to ``HFSampler``."""
+        if self._fallback is not None:
+            return False
+        if self._proc is not None and self._proc.poll() is None and self._sock is not None:
+            return True
+        try:
+            self._start_worker()
+            return True
+        except Exception as exc:
+            if self.strict:
+                raise RecipeConfigError(f"vLLM sampler initialization failed: {exc}") from exc
+            logs.log(
+                "warn",
+                f"vLLM sampler initialization failed; falling back to HFSampler: {exc}",
+                sampler="vllm",
+                fallback="hf",
+                memory_mode=self.memory_mode,
+            )
+            self.engine.sample_batch_tokens = self._hf_sample_batch_tokens
+            self._fallback = HFSampler(self.engine)
+            return False
+
+    def _sample_rpc(self, payload: dict[str, Any], abort: Abort) -> dict[str, Any]:
+        from .engine import OpAborted
+
+        sock = self._sock
+        if sock is None:
+            raise RuntimeError("vLLM worker is not running.")
+        req_seq = int(payload["req_seq"])
+        try:
+            _send_msg(sock, payload)
+            abort_sent = False
+            abort_deadline: float | None = None
+            while True:
+                if abort is not None and not abort_sent and abort():
+                    _send_msg(sock, {"cmd": "abort", "req_seq": req_seq})
+                    abort_sent = True
+                    abort_deadline = time.monotonic() + _SHUTDOWN_WAIT_S
+                readable, _, _ = select.select([sock], [], [], _ABORT_POLL_S)
+                if readable:
+                    reply = _recv_msg(sock)
+                    if abort_sent or reply.get("aborted"):
+                        raise OpAborted()
+                    if not reply.get("ok"):
+                        raise RuntimeError(str(reply.get("error") or "vLLM sample failed"))
+                    return reply
+                if abort_deadline is not None and time.monotonic() >= abort_deadline:
+                    self._cleanup_worker(graceful=False)
+                    raise OpAborted()
+        except OpAborted:
+            raise
+        except (EOFError, BrokenPipeError, OSError) as exc:
+            rc = self._proc.poll() if self._proc is not None else None
+            self._cleanup_worker(graceful=False)
+            raise RuntimeError(f"vLLM worker exited unexpectedly during sample (rc={rc}): {exc}") from exc
+
+    def sample_many(
+        self,
+        items: Sequence[SampleItem],
+        *,
+        weights: str,
+        abort: Abort = None,
+    ) -> list[list[dict[str, Any]]]:
+        from .engine import OpAborted
+
+        if self._fallback is not None:
+            return self._fallback.sample_many(items, weights=weights, abort=abort)
+
+        self._validate_weights(weights)
+        if abort is not None and abort():
+            raise OpAborted()
+        if not items:
+            return []
+
+        results: list[list[dict[str, Any]]] = [[] for _ in items]
+        active_indices: list[int] = []
+        active_items: list[SampleItem] = []
+        for idx, item in enumerate(items):
+            if item.max_tokens == 0:
+                results[idx] = [
+                    {"tokens": [], "text": "", "logprobs": [], "finish_reason": "length"}
+                    for _ in range(item.num_samples)
+                ]
+            else:
+                active_indices.append(idx)
+                active_items.append(item)
+
+        if not active_items:
+            return results
+
+        if not self._ensure_worker_or_fallback():
+            assert self._fallback is not None
+            return self._fallback.sample_many(items, weights=weights, abort=abort)
+
+        if self.memory_mode == "sleep" and self._asleep:
+            if self.engine.device.type == "cuda" and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
+            self._rpc({"cmd": "wake_up"})
+            self._asleep = False
+
+        lora_spec = self._resolve_lora(weights)
+        any_unseeded = any(item.seed is None for item in active_items)
+        rng = tc.rng_state() if any_unseeded else None
+        try:
+            wire_items: list[dict[str, Any]] = []
+            for item in active_items:
+                seed = item.seed
+                if seed is None:
+                    seed = int(torch.randint(0, 2**31, (1,)).item())
+                wire_items.append(
+                    {
+                        "prompt_tokens": list(item.prompt_tokens),
+                        "num_samples": item.num_samples,
+                        "max_tokens": item.max_tokens,
+                        "temperature": item.temperature,
+                        "top_p": item.top_p,
+                        "stop_ids": list(item.stop_ids),
+                        "stop_strings": list(item.stop_strings),
+                        "seed": seed,
+                    }
+                )
+            self._req_seq += 1
+            reply = self._sample_rpc(
+                {
+                    "cmd": "sample",
+                    "req_seq": self._req_seq,
+                    "items": wire_items,
+                    "lora": lora_spec,
+                },
+                abort=abort,
+            )
+            raw_groups = reply["results"]
+            if len(raw_groups) != len(active_items):
+                raise RuntimeError(
+                    f"vLLM worker returned {len(raw_groups)} prompt groups for {len(active_items)} items."
+                )
+            for orig_idx, group in zip(active_indices, raw_groups):
+                decoded_group: list[dict[str, Any]] = []
+                for sample in group:
+                    tokens = [int(t) for t in sample["tokens"]]
+                    logprobs = [float(lp) for lp in sample["logprobs"]]
+                    if len(tokens) != len(logprobs):
+                        raise RuntimeError(
+                            f"vLLM sample returned {len(logprobs)} logprobs for {len(tokens)} tokens."
+                        )
+                    decoded_group.append(
+                        {
+                            "tokens": tokens,
+                            "text": self.engine.tokenizer.decode(tokens, skip_special_tokens=True),
+                            "logprobs": logprobs,
+                            "finish_reason": "stop" if sample.get("finish_reason") == "stop" else "length",
+                        }
+                    )
+                results[orig_idx] = decoded_group
+        except BaseException:
+            if rng is not None:
+                tc.set_rng_state(rng)
+            raise
+        return results
+
+    def on_train_start(self) -> None:
+        if self._fallback is not None or self._proc is None or self.memory_mode != "sleep" or self._asleep:
+            return
+        try:
+            self._rpc({"cmd": "sleep", "level": 1})
+            self._asleep = True
+        except Exception:
+            self._cleanup_worker(graceful=False)
+
+    def drop_snapshots(self, keep: set[int]) -> None:
+        if self._fallback is not None:
+            self._fallback.drop_snapshots(keep)
+            return
+        for seq in [s for s in self._snapshot_loras if s not in keep]:
+            lid, path = self._snapshot_loras.pop(seq)
+            self._best_effort_remove_lora(lid)
+            shutil.rmtree(path, ignore_errors=True)
+
+    def close(self) -> None:
+        self._cleanup_worker(graceful=True)
+        if self._fallback is not None:
+            self._fallback.close()
+
+
 def make_sampler(engine: LoraEngine) -> Sampler:
     """Construct the active ``Sampler`` backend for ``engine``."""
-    return HFSampler(engine)
+    mode = os.environ.get("GRAD_SAMPLER", "auto").strip().lower() or "auto"
+    if mode not in ("auto", "vllm", "hf"):
+        raise RecipeConfigError(f"GRAD_SAMPLER must be 'auto', 'vllm', or 'hf', not {mode!r}.")
+    if mode == "hf":
+        return HFSampler(engine)
+    plan, reason = _plan_vllm(engine)
+    if plan is None:
+        if mode == "vllm":
+            raise RecipeConfigError(f"GRAD_SAMPLER=vllm requested, but vLLM sampler is unavailable: {reason}.")
+        if engine.device.type == "cuda":
+            logs.log(
+                "warn",
+                f"vLLM sampler unavailable ({reason}); falling back to HFSampler",
+                sampler="hf",
+                reason=reason,
+            )
+        return HFSampler(engine)
+    return VLLMSampler(
+        engine,
+        python_bin=plan.python_bin,
+        memory_mode=plan.memory_mode,
+        gpu_memory_utilization=plan.gpu_memory_utilization,
+        total_vram=plan.total_vram,
+        strict=(mode == "vllm"),
+    )
