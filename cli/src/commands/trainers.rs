@@ -319,6 +319,13 @@ pub async fn trainers(ctx: &Ctx, action: TrainersCmd) -> CliResult {
             let t = c.trainers().close(&t.id, abort).await?;
             if !is_open(&t) {
                 out.line(format!("✓ Trainer {} is {}", t.id, t.status.as_str()));
+            } else if abort {
+                out.line(format!(
+                    "✓ Closing trainer {}: {} pending op{} failed (trainer_closed); it saves its final state and releases the GPU",
+                    t.id,
+                    pending,
+                    if pending == 1 { "" } else { "s" }
+                ));
             } else {
                 out.line(format!(
                     "✓ Closing trainer {}: {} pending op{} run{} first, then it saves its final state and releases the GPU",

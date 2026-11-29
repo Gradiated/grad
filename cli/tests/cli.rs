@@ -4293,7 +4293,7 @@ fn trainers_list_show_and_close() {
     );
     assert!(
         r.stdout
-            .contains("✓ Closing trainer trn_new: 2 pending ops run first"),
+            .contains("✓ Closing trainer trn_new: 2 pending ops failed (trainer_closed)"),
         "{}",
         r.stdout
     );
