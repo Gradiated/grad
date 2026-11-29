@@ -51,9 +51,10 @@ Each op POST returns an **Op** at once (the client's future) and the ops of a tr
 `Op`: `id` (`op_…`), `trainer_id`, `seq`, `type`, `status` (`queued | running | done | failed`), `result` (once done), `result_url` (a result over 256 KiB: a presigned GET of its JSON, valid 15 min; results are kept 24 h), `error {code, message}`, `usage {tokens, cost_usd}`, `created_at`, `started_at`, `finished_at`.
 
 - `GET /v1/trainers/{id}/ops/{op_id}?wait=<≤30>` long-polls one op.
-- `GET /v1/trainers/{id}/ops?after_seq=N&wait=30` returns the finished ops after `N` in order, waiting for the first: one long-poll resolves every outstanding future. Without `after_seq` it lists all ops, newest first.
+- `GET /v1/trainers/{id}/ops?after_seq=N&wait=30` returns the finished ops after `N` in order, waiting for the first: one long-poll resolves every outstanding future that has finished. Without `after_seq` it lists all ops, newest first.
+- The SDKs wait on the oldest outstanding future with that list long-poll. To read a later one they long-poll that op, then list once without waiting (ops finish in seq order), so reading the last of N queued ops is two requests, not N.
 
-**Seq.** Every op POST carries a client-assigned `seq`: the trainer's `next_seq`, then one more per op. A resend of the same seq with the same body returns the op it created (`200`, so retries are safe); any other seq is `409 seq_conflict` (its detail names the expected seq). That one field gives idempotency, submission order with concurrent senders, and safety for a custom loss's `forward` → `forward_backward` pair: an op from another sender in between makes the second POST fail instead of computing gradients on other weights. The SDKs assign seqs and send one POST at a time per trainer (POSTs return at once, so pipelining still works).
+**Seq.** Every op POST carries a client-assigned `seq`: the trainer's `next_seq`, then one more per op. A resend of the same seq with the same body returns the op it created (`200`, so retries are safe); any other seq is `409 seq_conflict` (its detail names the expected seq). That one field gives idempotency, submission order with concurrent senders, and safety for a custom loss's `forward` → `forward_backward` pair: an op from another sender in between makes the second POST fail instead of computing gradients on other weights. The SDKs assign seqs and send one POST at a time per trainer (POSTs return at once, so pipelining still works). After a POST whose outcome they don't know (a dropped connection, a `KeyboardInterrupt`) or a `seq_conflict`, the next op re-reads `next_seq` first. Two senders that POST the same body at the same seq get the same op: the server can't tell them apart.
 
 ### Data
 
@@ -66,18 +67,19 @@ Tensor = {dtype: "int32" | "float32", b64: <little-endian bytes, base64>}
 - Every per-token array has length T and index `i` means token `i`: `weights[i]` weights predicting `tokens[i]` from `tokens[:i]`, and `logprobs[i]` is that log-probability. Nothing predicts token 0, so `weights[0]` and `coefficients[0]` must be 0 and `logprobs[0]` is 0.
 - A messages datum is rendered on the worker with the base's pinned chat template (`templates.py`, with render parity tests) into tokens and weight 1 on the trained assistant tokens. `render` returns exactly those tokens and weights.
 - Per-token arrays are binary on the wire (4 bytes an element, base64): an RL batch of 32×8K tokens with weights is about 2.7 MB of JSON, where JSON numbers would be about 13 MB. grad-server checks lengths and dtypes from the base64 length and decodes nothing; the worker checks token ids against the vocabulary before any compute.
-- `sample` results train exactly with `prompt_tokens + tokens`: never re-render the messages (the SDK's `Datum.from_sample(result, sample)` builds it).
+- `sample` results train exactly with `prompt_tokens + tokens`: never re-render the messages (the SDK's `Datum.from_sample(out.results[i], sample)` builds it).
 
 ### Losses
 
 A loss is a weighted sum over tokens, additive over datums: `loss = scale · Σ w·term`.
 
-- `{type: "cross_entropy", scale?}`: `scale · Σ weights · (−logprob)`. `scale` defaults to `1/Σweights` of the call, the mean over trained tokens with 0/1 weights (SFTRecipe's `per_token`). To split one batch across several calls, pass `scale = 1/Σweights` of the whole batch to each.
+- `{type: "cross_entropy", scale?}`: `scale · Σ weights · (−logprob)`. `scale` defaults to `1/Σweights` of the call, the mean over trained tokens with 0/1 weights (SFTRecipe's `per_token`). To split one batch across several calls (gradient accumulation), pass `scale = 1/Σweights` of the whole batch to each; with the default, each call is its own mean, so the sum weights every call equally instead of every token. A chat's weights exist only once it is rendered: `render` the whole batch once up front and train on the returned token datums.
+- A call whose loss reads no token (all weights or coefficients 0) adds nothing and reports `trained_tokens: 0`.
 - `{type: "linear", scale?}`: `scale · Σ coefficients · logprob` (scale 1 by default). It reads token datums' `coefficients`.
 
 Every result reports `loss_sum` (`Σ w·term`), `weight_sum` (`Σ w`) and `loss`. Internally `cross_entropy` is `linear` with `coefficients = −weights`.
 
-**Custom losses** (Python, `grad-sdk[torch]`): a `losses.CustomLoss` subclass computes its loss in torch from the per-token log-probs. The SDK calls `forward`, runs `compute()` locally with autograd on the log-probs, and sends `forward_backward(loss=linear)` with the gradient as `coefficients`. No user code runs on GPU workers. The gradient is exact for any loss of the datum tokens' log-probs; it is not for losses of entropy, top-k or other vocabulary-wide outputs (a `linear` variant over other outputs can come later without a new method). A custom step costs a `forward` plus a `forward_backward` (about 1.25–1.33× the FLOPs of one `forward_backward` with gradient checkpointing; both are billed, see [Billing](#billing)) and a client round trip while the GPU waits.
+**Custom losses** (Python, `grad-sdk[torch]`): a `losses.CustomLoss` subclass computes its loss in torch from the per-token log-probs. The SDK calls `forward`, runs `compute()` locally with autograd on the log-probs, and sends `forward_backward(loss=linear)` with the gradient as `coefficients`. No user code runs on GPU workers. The gradient is exact for any loss of the datum tokens' log-probs; it is not for losses of entropy, top-k or other vocabulary-wide outputs (a `linear` variant over other outputs can come later without a new method). Its result's `loss` is your loss's value; `loss_sum` and `weight_sum` are the `linear` surrogate's. A custom step costs a `forward` plus a `forward_backward` (about 1.25–1.33× the FLOPs of one `forward_backward` with gradient checkpointing; both are billed, see [Billing](#billing)) and a client round trip while the GPU waits.
 
 ### Weights for `forward`
 
@@ -125,6 +127,9 @@ Open for Josh: sampled tokens and `forward` tokens bill at the train rate for no
 | `datum_too_long` | 422 | A datum or prompt is over `max_seq_len`. |
 | `invalid_datum` | 422 / op error | A datum lacks what its loss reads, a token id is outside the vocabulary, an index-0 weight isn't 0. |
 | `unknown_model`, `artifact_not_trainable`, `checkpoint_not_resumable` | 422 | Create: not a trainable causal LM, not a `peft_lora` artifact, not a trainer's checkpoint. |
+| `artifact_not_found`, `checkpoint_not_found` | 404 | Create: no such artifact or checkpoint in the workspace. |
+| `payload_too_large` | 413 | An op body over 16 MiB: split the batch. |
+| `validation_error` | 422 | A field out of range: more than 4096 datums, 1024 prompts or 64 samples, `max_tokens` over 8192, `idle_timeout_s` outside 30–900, a per-token array whose length isn't T. |
 | `trainer_lost` | op error | The worker was lost; resume from the checkpoint in the error. |
 | `op_failed` | op error | The op failed without changing the state (out of GPU memory: send a smaller batch). |
 | `result_expired` | op error | A large result was deleted 24 h after its op. |

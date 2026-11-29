@@ -191,6 +191,11 @@ class RenderedDatum(Datum):
         return Datum(self.tokens, self.weights, self.coefficients).to_dict()
 
 
+#: A dataset record's fields that say nothing about how its chat trains (``dataset.records()``
+#: yields them): dropped, so a record trains as its chat. Anything else unknown is refused.
+_RECORD_ENVELOPE = frozenset({"id", "session_id", "metadata", "scores", "metrics", "source", "timestamp", "group_id", "schema", "state", "expected_output"})
+
+
 def _datum(item: Any) -> dict[str, Any]:
     if isinstance(item, Datum):
         return item.to_dict()
@@ -205,7 +210,7 @@ def _datum(item: Any) -> dict[str, Any]:
         if "tokens" in item:
             return Datum(**item).to_dict()
         if "messages" in item:
-            return dict(item)
+            return {k: v for k, v in item.items() if k not in _RECORD_ENVELOPE}
         if "role" in item:
             raise TypeError("A chat is one datum: pass Record(messages=[...]) or {'messages': [...]}, not its messages one by one.")
     if isinstance(item, PreferencePair):
@@ -717,6 +722,8 @@ class Trainer(APIObject):
                 # A large result: a presigned GET, without the API key.
                 result = self._need_client()._transport.request("GET", str(op["result_url"]), auth=False)
             fut._resolve(fut._decode(result))
+            if fut.type == "optim_step":  # keep trainer.step current without a refresh()
+                self.step = max(self.step, int((result or {}).get("step") or 0))
         self._pending.pop(fut.seq, None)
 
     def _poll(self, wait: float, target: Future[Any] | None = None) -> None:

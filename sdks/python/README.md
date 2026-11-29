@@ -163,6 +163,12 @@ with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
   `grad_clip` (the global norm clip); a trainer needs a number for `lr`.
 - Errors raise at `.result()`: a failed op as `TrainerOpError` (its `code`, such as `trainer_lost` with
   the `checkpoint_id` to resume from), a refused op as the API error (`budget_exceeded`, `datum_too_long`).
+  Both are `grad.GradError`s with a `code`.
+- Gradient accumulation: `CrossEntropy()` is the mean of each call. For the exact mean over several calls,
+  render the chats once (`trainer.render(batch).result().data`) and pass
+  `losses.CrossEntropy(scale=1 / total_weight)` to each call.
+- Dataset records (`dataset.records()`) train as their chats; `sample` takes one prompt (a token array or
+  a chat) or a list of them.
 - Leaving the `with` block closes the trainer after the ops already sent and waits for its final
   checkpoint (`trainer.last_checkpoint`); an exception closes it with `abort=True`.
 

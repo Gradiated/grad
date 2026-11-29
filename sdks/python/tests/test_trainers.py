@@ -451,6 +451,21 @@ class Bodies(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "two chats"):
             trainer.forward_backward([grad.PreferencePair(prompt=[{"role": "user", "content": "q"}], chosen="a", rejected="b")])
 
+    def test_a_dataset_record_trains_as_its_chat(self) -> None:
+        # dataset.records() yields id/metadata/... with the chat: the trainer refused them (422 unknown_field).
+        trainer, _, sender = setup()
+        chat = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+        trainer.forward_backward([{"id": "r1", "session_id": "s", "metadata": {"k": 1}, "scores": {"x": 1.0}, "messages": chat, "train_on": "all_assistant"}])
+        self.assertEqual(op_posts(sender)[-1].json["data"], [{"messages": chat, "train_on": "all_assistant"}])
+        trainer.forward_backward([{"messages": chat, "trian_on": "all"}])  # a typo still reaches the server's 422
+        self.assertIn("trian_on", op_posts(sender)[-1].json["data"][0])
+
+    def test_trainer_step_follows_optim_step_results(self) -> None:
+        trainer, _, _ = setup()
+        self.assertEqual(trainer.step, 0)
+        trainer.optim_step(optim.AdamW(lr=1e-4)).result()
+        self.assertEqual(trainer.step, 1)
+
     def test_bad_data_raises_before_anything_is_sent(self) -> None:
         trainer, _, sender = setup()
         for bad in ([], [42], [Record(prompt="x")], [Datum(tokens=[1.5])], [{"text": "x"}]):
