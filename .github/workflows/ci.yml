@@ -157,6 +157,16 @@ jobs:
           /tmp/trainer-venv/bin/python -m coverage report
           /tmp/trainer-venv/bin/python -m coverage xml -o coverage.xml
 
+      # The Python SDK's Trainer with torch in the test Python: the CustomLoss unit tests and the
+      # live loop on the real CPU trainer worker (the SDK job has neither torch nor a torch worker).
+      - name: Python SDK trainer tests with torch (CustomLoss, live trainer loop)
+        env:
+          HF_HUB_OFFLINE: "1"
+          GRAD_TRAINER_PYTHON: /tmp/trainer-venv/bin/python
+        run: |
+          /tmp/trainer-venv/bin/pip install --no-cache-dir "httpx==0.29.0"
+          PYTHONPATH=sdks/python /tmp/trainer-venv/bin/python -m unittest discover -s sdks/python/tests -p "test_*trainer*.py" -v
+
       # Tokenless upload (OIDC); a failed upload never fails CI.
       - name: Upload trainer coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1

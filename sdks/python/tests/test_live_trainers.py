@@ -1,0 +1,141 @@
+"""The Trainer on the live stack with the real CPU trainer worker (``--worker torch``) and the tiny Qwen3.
+
+Needs ``GRAD_TRAINER_PYTHON`` (a Python with torch, transformers and peft) like the other torch
+live tests; the CustomLoss test also needs torch in the Python running the tests.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import math
+import re
+import unittest
+from pathlib import Path
+from typing import Any
+
+from test_live import LLM, SQL_RECORDS, _LiveCase
+
+import grad
+from grad import Datum, Grad, Record, losses, optim
+
+
+class NegativeCrossEntropy(losses.CustomLoss):
+    """``-CrossEntropy()``: its gradient cancels a cross-entropy one exactly."""
+
+    def compute(self, data: Any, out: Any) -> Any:
+        import torch
+
+        total = sum((lp * out.mask(i)).sum() for i, lp in enumerate(out.logprobs))
+        return total / torch.stack([w.sum() for w in out.weights]).sum()
+
+
+class TrainerLiveTests(_LiveCase):
+    worker = "torch"
+
+    def test_a_training_loop_samples_saves_exports_and_resumes(self) -> None:
+        # docs: TRAINER_API.md "Quick look" (the tiny model, a cap of $1)
+        client = Grad()
+        chats = [Record(messages=r["messages"]) for r in SQL_RECORDS]
+        with client.trainers.create(LLM, max_cost_usd=1, adapter=grad.adapters.LoRA(4, alpha=8), name="live-trainer") as trainer:
+            self.assertEqual((trainer.status, trainer.next_seq), ("queued", 1))
+            rendered = trainer.render(chats).result()
+            fb = trainer.forward_backward(chats, loss=losses.CrossEntropy())
+            step = trainer.optim_step(optim.AdamW(lr=5e-3))
+            first = fb.result()
+            self.assertTrue(math.isfinite(first.loss) and first.loss > 0)
+            self.assertEqual(first.weight_sum, sum(sum(grad.trainers._values(d.weights)) for d in rendered.data))
+            self.assertEqual(step.result().step, 1)
+            self.assertIsNotNone(step.result().grad_norm)
+            # The same chats score lower after the step (forward scores them as cross-entropy).
+            after = trainer.forward(rendered.data).result()
+            assert after.loss is not None
+            self.assertLess(after.loss, first.loss)
+            prompt = list(grad.trainers._values(rendered.data[0].tokens))[:8]
+            sampled = trainer.sample([prompt], max_tokens=4, seed=1, stop=[]).result()
+            sample = sampled.results[0].samples[0]
+            self.assertEqual(len(grad.trainers._values(sample.tokens)), 4)
+            self.assertEqual(sample.finish_reason, "length")
+            on_policy = trainer.forward_backward([Datum.from_sample(sampled.results[0], sample)])
+            trainer.optim_step(optim.AdamW(lr=5e-3))
+            self.assertEqual(on_policy.result().metrics.trained_tokens, 4)
+            saved = trainer.save_state("live-step-2").result()
+            self.assertEqual(saved.checkpoint.step, 2)
+            exported = trainer.export("live-lora").result()
+            assert exported.artifact is not None
+            self.assertEqual(exported.artifact.format, "peft_lora")
+            self.assertEqual(trainer.usage().tokens > 0, True)
+        self.assertEqual(trainer.status, "closed")
+        self.assertIsNotNone(trainer.last_checkpoint)
+        self.assertIn(trainer.id, [t.id for t in client.trainers.list(search="live-trainer")])
+
+        with client.trainers.resume(saved, max_cost_usd=1) as resumed:
+            self.assertEqual(resumed.step, 2)
+            self.assertTrue(resumed.optim_step(optim.AdamW(lr=5e-3)).result().skipped)  # nothing was pending
+            resumed.forward_backward(chats)
+            self.assertEqual(resumed.optim_step(optim.AdamW(lr=5e-3)).result().step, 3)
+        with client.trainers.create(exported, max_cost_usd=1) as stage2:
+            self.assertEqual(stage2.from_artifact, exported.artifact.id)
+            base = stage2.forward(rendered.data, weights="initial").result()
+            assert base.loss is not None
+            self.assertAlmostEqual(base.loss, stage2.forward(rendered.data).result().loss or 0, places=4)
+
+    def test_an_exception_aborts_the_trainer_and_errors_raise_at_result(self) -> None:
+        client = Grad()
+        with self.assertRaises(RuntimeError):
+            with client.trainers.create(LLM, max_cost_usd=1, adapter=grad.adapters.LoRA(4, alpha=8)) as trainer:
+                bad = trainer.forward_backward([Datum(tokens=[1, 2, 10**9], weights=[0, 1, 1])])
+                with self.assertRaises(grad.TrainerOpError) as ctx:
+                    bad.result()
+                self.assertEqual(ctx.exception.code, "invalid_datum")
+                over = trainer.sample([[1, 2]], max_tokens=8192)
+                with self.assertRaises(grad.GradAPIError) as refused:
+                    over.result()
+                self.assertEqual(refused.exception.code, "datum_too_long")
+                raise RuntimeError("stop")
+        # close(abort=True) returns at once; the trainer is closing and takes no more ops.
+        with self.assertRaises(grad.ConflictError) as closed:
+            trainer.save_state().result()
+        self.assertEqual(closed.exception.code, "trainer_closed")
+
+    def test_readme_trainer_snippets_run(self) -> None:
+        # The SDK README's Trainer blocks, run as written with the tiny model (the custom loss
+        # block needs torch in this Python).
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        blocks = [b.replace('"qwen/qwen3-8b"', f'"{LLM}"') for b in re.findall(r"```python\n(.*?)```", readme, flags=re.S)[3:]]
+        self.assertIn("client.trainers.create", blocks[0])
+        scope: dict[str, Any] = {"__name__": "readme"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            exec(compile(blocks[0], "README.md", "exec"), scope)
+        self.assertEqual(scope["trainer"].status, "closed")
+        self.assertEqual(scope["artifact"].format, "peft_lora")
+        self.assertTrue(scope["checkpoint"].id)
+        if importlib.util.find_spec("torch"):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                exec(compile(blocks[1], "README.md", "exec"), scope)
+            self.assertTrue(math.isfinite(float(out.getvalue().split()[-1])))
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed in this Python")
+    def test_a_custom_loss_sends_the_exact_gradient(self) -> None:
+        # A custom -CrossEntropy() plus losses.CrossEntropy() on the same batch: their
+        # gradients cancel, so the step's grad norm is ~0 (and the cross-entropy alone's is not).
+        client = Grad()
+        chats = [Record(messages=r["messages"]) for r in SQL_RECORDS]
+        with client.trainers.create(LLM, max_cost_usd=1, adapter=grad.adapters.LoRA(4, alpha=8)) as trainer:
+            # A first step so the LoRA B matrices are nonzero and every gradient flows.
+            trainer.forward_backward(chats)
+            trainer.optim_step(optim.AdamW(lr=5e-2)).result()
+            ce = trainer.forward_backward(chats).result()
+            custom = trainer.forward_backward(chats, loss=NegativeCrossEntropy()).result()
+            self.assertAlmostEqual(custom.loss, -ce.loss, places=4)
+            cancelled = trainer.optim_step(optim.AdamW(lr=1e-9)).result()
+            trainer.forward_backward(chats)
+            alone = trainer.optim_step(optim.AdamW(lr=1e-9)).result()
+            assert cancelled.grad_norm is not None and alone.grad_norm is not None
+            self.assertGreater(alone.grad_norm, 1e-3)
+            self.assertLess(cancelled.grad_norm, alone.grad_norm * 1e-3)
+
+
+if __name__ == "__main__":
+    unittest.main()
