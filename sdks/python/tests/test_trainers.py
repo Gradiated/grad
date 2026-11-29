@@ -1,0 +1,607 @@
+"""client.trainers against a fake trainer server: seqs, futures, retries, errors, tensors and CustomLoss."""
+
+from __future__ import annotations
+
+import base64
+import importlib.util
+import json
+import struct
+import unittest
+from typing import Any
+from unittest import mock
+
+from _fakes import Reply, Sent, json_reply, make_client, problem, reset
+
+import grad
+from grad import Datum, Record, TrainerOpError, losses, optim
+from grad import trainers as tr
+from grad.recipes import SFTRecipe
+
+HAS_NUMPY = importlib.util.find_spec("numpy") is not None
+HAS_TORCH = importlib.util.find_spec("torch") is not None
+TID = "trn_0123456789abcdef01234567"
+
+
+def f32(values: list[float]) -> dict[str, str]:
+    return {"dtype": "float32", "b64": base64.b64encode(struct.pack(f"<{len(values)}f", *values)).decode()}
+
+
+def i32(values: list[int]) -> dict[str, str]:
+    return {"dtype": "int32", "b64": base64.b64encode(struct.pack(f"<{len(values)}i", *values)).decode()}
+
+
+def unpack(tensor: dict[str, str]) -> list[float]:
+    raw = base64.b64decode(tensor["b64"])
+    return list(struct.unpack(f"<{len(raw) // 4}{'i' if tensor['dtype'] == 'int32' else 'f'}", raw))
+
+
+def trainer_json(**over: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": TID,
+        "name": "t",
+        "model": "test/tiny-qwen3",
+        "adapter": {"kind": "lora", "rank": 8, "alpha": 16},
+        "status": "ready",
+        "step": 0,
+        "next_seq": 1,
+        "pending_ops": 0,
+        "usage": {"tokens": 0, "cost_usd": 0},
+        "max_cost_usd": 5,
+        "reserved_cost_usd": 0,
+        "price_per_million_tokens": 0.5,
+        "idle_timeout_s": 300,
+        "max_seq_len": 8192,
+        "last_checkpoint": None,
+        "created_at": "2026-11-29T12:00:00.000Z",
+    }
+    out.update(over)
+    return out
+
+
+RESULTS: dict[str, Any] = {
+    "forward_backward": {"type": "forward_backward", "loss": 1.5, "loss_sum": 3.0, "weight_sum": 2.0, "metrics": {"tokens": 3, "trained_tokens": 2, "token_accuracy": 0.5}},
+    "optim_step": {"type": "optim_step", "step": 1, "grad_norm": 0.3, "skipped": False},
+    "sample": {"type": "sample", "results": [{"prompt_tokens": i32([5, 6]), "samples": [{"tokens": i32([7, 8]), "logprobs": f32([-0.5, -0.25]), "text": "hi", "finish_reason": "length"}]}]},
+    "save_state": {"type": "save_state", "checkpoint": {"id": "ckpt_1", "step": 1}},
+    "export": {"type": "export", "artifact": {"id": "art_1", "name": "my-lora", "version": "2026-11-29-1"}},
+    "render": {"type": "render", "data": [{"tokens": i32([5, 6, 7]), "weights": f32([0, 0, 1]), "truncated": False}]},
+}
+
+
+class FakeTrainerServer:
+    """A grad-server stand-in for one trainer: ops queue on POST and finish when ``finish`` says so."""
+
+    def __init__(self, client_clock: Any, next_seq: int = 1) -> None:
+        self.clock = client_clock
+        self.next_seq = next_seq
+        self.ops: dict[int, dict[str, Any]] = {}
+        self.bodies: dict[int, bytes] = {}
+        self.status = "ready"
+        self.auto = True  # finish every op when polled
+        self.finish_on_get = False  # finish an op on its per-op long-poll only
+        self.results: dict[str, Any] = dict(RESULTS)
+        self.post_faults: list[Any] = []  # replies (or exceptions) for the next op POSTs, before the real answer
+        self.forward_logprobs: list[dict[str, str]] = []
+        self.storage: dict[str, Any] = {}
+
+    def finish(self, seq: int, *, result: Any = None, error: dict[str, Any] | None = None, result_url: str | None = None) -> None:
+        op = self.ops[seq]
+        op["status"] = "failed" if error else "done"
+        op["error"] = error
+        op["result_url"] = result_url
+        if not error and result_url is None:
+            op["result"] = result if result is not None else self._result(op)
+
+    def _result(self, op: dict[str, Any]) -> Any:
+        if op["type"] == "forward":
+            return {"type": "forward", "logprobs": self.forward_logprobs, "loss": None, "loss_sum": None, "weight_sum": None, "metrics": None}
+        return self.results[op["type"]]
+
+    def __call__(self, sent: Sent) -> Reply | BaseException:
+        path = sent.path
+        if sent.url.startswith("https://storage.test/"):
+            return json_reply(self.storage[sent.url])
+        if sent.method == "POST" and path == "/v1/trainers":
+            return json_reply(trainer_json(next_seq=self.next_seq, status="queued"), 202)
+        if sent.method == "GET" and path == f"/v1/trainers/{TID}":
+            return json_reply(trainer_json(next_seq=self.next_seq, status=self.status))
+        if sent.method == "POST" and path == f"/v1/trainers/{TID}/close":
+            if not (sent.json or {}).get("abort"):
+                self.status = "closed"
+            return json_reply(trainer_json(next_seq=self.next_seq, status="ready"))
+        if sent.method == "GET" and path == f"/v1/trainers/{TID}/ops":
+            after = int(sent.query["after_seq"][0])
+            if self.auto:
+                for seq, op in self.ops.items():
+                    if seq > after and op["status"] == "queued":
+                        self.finish(seq)
+            done = [op for seq, op in sorted(self.ops.items()) if seq > after and op["status"] in ("done", "failed")]
+            if not done:
+                self.clock.now += float(sent.query["wait"][0])
+            return json_reply({"data": done, "next_cursor": None})
+        if sent.method == "GET" and path.startswith(f"/v1/trainers/{TID}/ops/"):
+            op_id = path.rsplit("/", 1)[1]
+            op = next(o for o in self.ops.values() if o["id"] == op_id)
+            if (self.auto or self.finish_on_get) and op["status"] == "queued":
+                self.finish(op["seq"])
+            return json_reply(op)
+        if sent.method == "POST" and path.startswith(f"/v1/trainers/{TID}/"):
+            op_type = path.rsplit("/", 1)[1]
+            body = sent.json
+            seq = body["seq"]
+            if self.post_faults:
+                fault = self.post_faults.pop(0)
+                if isinstance(fault, tuple):  # ("after", reply): create the op, then answer with the fault
+                    self._insert(op_type, seq, sent.body or b"")
+                    return fault[1]
+                return fault
+            if seq in self.ops:
+                if self.bodies[seq] != sent.body:
+                    return problem(409, "seq_conflict", f"Op seq {seq} already exists with a different body.")
+                return json_reply(self.ops[seq], 200)
+            if seq != self.next_seq:
+                return problem(409, "seq_conflict", f"the next op must carry seq {self.next_seq}.")
+            return json_reply(self._insert(op_type, seq, sent.body or b""), 202)
+        raise AssertionError(f"unexpected {sent.method} {sent.url}")
+
+    def _insert(self, op_type: str, seq: int, body: bytes) -> dict[str, Any]:
+        op = {"id": f"op_{seq:024d}", "trainer_id": TID, "seq": seq, "type": op_type, "status": "queued", "result_url": None, "error": None, "usage": {"tokens": 0, "cost_usd": 0}}
+        self.ops[seq] = op
+        self.bodies[seq] = body
+        self.next_seq = seq + 1
+        return dict(op)
+
+
+def setup(next_seq: int = 1, **kwargs: Any) -> tuple[grad.Trainer, FakeTrainerServer, Any]:
+    holder: dict[str, FakeTrainerServer] = {}
+    client, sender, clock = make_client(handler=lambda sent: holder["server"](sent), **kwargs)
+    server = FakeTrainerServer(clock, next_seq)
+    holder["server"] = server
+    trainer = client.trainers.create("test/tiny-qwen3", max_cost_usd=5)
+    return trainer, server, sender
+
+
+def op_posts(sender: Any) -> list[Sent]:
+    return [s for s in sender.sent if s.method == "POST" and s.path.rsplit("/", 1)[1] in RESULTS | {"forward": 0}]
+
+
+class SeqAndFutures(unittest.TestCase):
+    def test_seqs_start_at_next_seq_and_one_poll_resolves_every_future(self) -> None:
+        trainer, server, sender = setup(next_seq=5)
+        server.auto = False
+        fb = trainer.forward_backward([Datum(tokens=[1, 2, 3], weights=[0, 1, 1])])
+        step = trainer.optim_step(optim.AdamW(lr=5e-4))
+        sample = trainer.sample([[5, 6]], max_tokens=4)
+        self.assertEqual([s.json["seq"] for s in op_posts(sender)], [5, 6, 7])
+        self.assertEqual([fb.seq, step.seq, sample.seq], [5, 6, 7])
+        for seq in (5, 6, 7):
+            server.finish(seq)
+        polls_before = len(sender.sent)
+        self.assertEqual(fb.result().loss, 1.5)
+        self.assertEqual(len(sender.sent), polls_before + 1)
+        poll = sender.sent[-1]
+        self.assertEqual(poll.query, {"after_seq": ["4"], "wait": ["30.0"], "limit": ["200"]})
+        self.assertTrue(step.done() and sample.done())
+        self.assertEqual(len(sender.sent), polls_before + 1)  # resolved by that one poll
+        self.assertEqual(step.result().step, 1)
+        self.assertEqual(sample.result().samples[0].text, "hi")
+        self.assertEqual(repr(step), "Future(optim_step, seq=6, done)")
+        self.assertEqual(fb.op_id, "op_000000000000000000000005")
+
+    def test_done_asks_once_without_waiting(self) -> None:
+        trainer, server, sender = setup()
+        server.auto = False
+        fut = trainer.save_state("s")
+        self.assertFalse(fut.done())
+        self.assertEqual(sender.sent[-1].query["wait"], ["0"])
+        server.finish(1)
+        self.assertTrue(fut.done())
+        self.assertEqual(fut.result().checkpoint.id, "ckpt_1")
+
+    def test_a_timeout_raises_and_the_future_stays_usable(self) -> None:
+        trainer, server, _ = setup()
+        server.auto = False
+        fut = trainer.export()
+        with self.assertRaises(grad.WaitTimeoutError) as ctx:
+            fut.result(timeout=45)
+        self.assertIs(ctx.exception.resource, fut)
+        self.assertIn("seq 1", str(ctx.exception))
+        server.finish(1)
+        self.assertEqual(fut.result().artifact.ref, "my-lora@2026-11-29-1")
+        self.assertIsNone(fut.exception())
+
+    def test_a_later_op_finished_first_waits_on_the_lowest_by_id(self) -> None:
+        trainer, server, sender = setup()
+        server.auto = False
+        first = trainer.forward([Datum(tokens=[1, 2])])
+        second = trainer.optim_step(optim.AdamW(lr=1e-4))
+        server.finish(2, error={"code": "trainer_closed", "message": "aborted"})
+        server.forward_logprobs = [f32([0, -1])]
+        server.finish_on_get = True  # the per-op long-poll finishes it
+        self.assertEqual(list(first.result().logprobs[0]), [0.0, -1.0])
+        self.assertIn(f"GET /v1/trainers/{TID}/ops/op_000000000000000000000001", sender.paths())
+        self.assertIsInstance(second.exception(), TrainerOpError)
+
+    def test_an_op_that_was_already_done_on_a_resend_resolves_at_once(self) -> None:
+        trainer, server, _ = setup()
+        server.post_faults = [json_reply({"id": "op_x", "trainer_id": TID, "seq": 1, "type": "optim_step", "status": "done", "result": RESULTS["optim_step"], "result_url": None, "error": None}, 200)]
+        fut = trainer.optim_step(optim.AdamW(lr=1e-4))
+        self.assertTrue(fut._done)
+        self.assertEqual(fut.result().grad_norm, 0.3)
+
+
+class Retries(unittest.TestCase):
+    def test_a_retried_post_carries_the_same_seq_and_body(self) -> None:
+        trainer, server, sender = setup()
+        server.post_faults = [("after", problem(503, "unavailable"))]
+        fut = trainer.forward_backward([Datum(tokens=[1, 2, 3], weights=[0, 1, 1])], loss=losses.CrossEntropy(scale=0.5))
+        posts = op_posts(sender)
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(posts[0].body, posts[1].body)
+        self.assertEqual(posts[0].json["seq"], 1)
+        self.assertEqual(fut.result().weight_sum, 2.0)
+        trainer.optim_step(optim.AdamW(lr=1e-4))
+        self.assertEqual(op_posts(sender)[-1].json["seq"], 2)
+
+    def test_a_refused_post_fails_its_future_and_frees_the_seq(self) -> None:
+        trainer, server, sender = setup()
+        server.post_faults = [problem(409, "budget_exceeded", "over the cap")]
+        refused = trainer.sample([[5, 6]], max_tokens=4)
+        with self.assertRaises(grad.ConflictError) as ctx:
+            refused.result()
+        self.assertEqual(ctx.exception.code, "budget_exceeded")
+        self.assertTrue(refused.done())
+        nxt = trainer.save_state()
+        self.assertEqual(op_posts(sender)[-1].json["seq"], 1)
+        self.assertEqual(nxt.result().checkpoint.step, 1)
+
+    def test_an_unknown_post_outcome_that_created_the_op_is_resent_and_awaited(self) -> None:
+        trainer, server, sender = setup(max_retries=0)
+        server.post_faults = [("after", reset())]
+        fut = trainer.optim_step(optim.AdamW(lr=1e-4))
+        posts = op_posts(sender)
+        self.assertEqual([p.json["seq"] for p in posts], [1, 1])
+        self.assertEqual(fut.result().step, 1)
+        self.assertEqual(trainer.save_state()._trainer._seq, 3)
+
+    def test_an_unknown_post_outcome_that_created_nothing_fails_and_reuses_the_seq(self) -> None:
+        trainer, server, sender = setup(max_retries=0)
+        server.post_faults = [reset()]
+        fut = trainer.optim_step(optim.AdamW(lr=1e-4))
+        self.assertIsInstance(fut.exception(), grad.APIConnectionError)
+        trainer.optim_step(optim.AdamW(lr=1e-4))
+        self.assertEqual([p.json["seq"] for p in op_posts(sender)], [1, 1])
+
+    def test_when_even_the_trainer_read_fails_the_next_op_resyncs_its_seq(self) -> None:
+        trainer, server, sender = setup(max_retries=0)
+        calls = {"n": 0}
+        real = server.__call__
+
+        def flaky(sent: Sent) -> Any:
+            if sent.method == "GET" and sent.path == f"/v1/trainers/{TID}" and calls["n"] == 0:
+                calls["n"] += 1
+                return reset()
+            return real(sent)
+
+        sender.handler = flaky
+        server.post_faults = [("after", reset())]
+        lost = trainer.optim_step(optim.AdamW(lr=1e-4))
+        self.assertIsInstance(lost.exception(), grad.APIConnectionError)
+        self.assertIsNone(trainer._seq)
+        nxt = trainer.save_state()
+        self.assertEqual(nxt.seq, 2)  # the server had made op 1
+        self.assertEqual(nxt.result().checkpoint.id, "ckpt_1")
+
+    def test_a_seq_conflict_surfaces_on_the_future(self) -> None:
+        trainer, server, _ = setup()
+        server.next_seq = 9  # another client sent ops
+        fut = trainer.save_state()
+        with self.assertRaises(grad.ConflictError) as ctx:
+            fut.result()
+        self.assertEqual(ctx.exception.code, "seq_conflict")
+
+
+class Results(unittest.TestCase):
+    def test_a_large_result_is_fetched_from_its_url_without_the_api_key(self) -> None:
+        trainer, server, sender = setup()
+        server.auto = False
+        fut = trainer.render([Record(messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}])])
+        url = "https://storage.test/ws/trainers/ops/1-out.json?X-Amz-Signature=abc"
+        server.storage[url] = RESULTS["render"]
+        server.finish(1, result_url=url)
+        rendered = fut.result()
+        fetch = sender.sent[-1]
+        self.assertEqual(fetch.url, url)
+        self.assertIsNone(fetch.header("authorization"))
+        self.assertEqual(tr._values(rendered.data[0].tokens), [5, 6, 7])
+        self.assertFalse(rendered.data[0].truncated)
+        self.assertEqual(op_posts(sender)[0].json["data"], [{"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]}])
+
+    def test_a_failed_op_raises_a_trainer_op_error_with_its_code(self) -> None:
+        trainer, server, _ = setup()
+        server.auto = False
+        fut = trainer.forward_backward({"messages": [{"role": "user", "content": "x"}], "train_on": "all_assistant"})
+        server.finish(1, error={"code": "trainer_lost", "message": "worker lost", "checkpoint_id": "ckpt_9", "step": 3, "last_applied_seq": 0})
+        with self.assertRaises(TrainerOpError) as ctx:
+            fut.result()
+        err = ctx.exception
+        self.assertEqual((err.code, err.checkpoint_id, err.step, err.last_applied_seq), ("trainer_lost", "ckpt_9", 3, 0))
+        self.assertEqual(err.op["seq"], 1)
+        self.assertIn("[trainer_lost] forward_backward op seq 1", str(err))
+
+    def test_every_result_type_decodes(self) -> None:
+        trainer, _, _ = setup()
+        sample = trainer.sample([5, 6], max_tokens=4, num_samples=1, stop=["\n", 2], seed=1).result()
+        prompt = sample.results[0]
+        self.assertEqual(tr._values(prompt.prompt_tokens), [5, 6])
+        self.assertEqual(tr._values(prompt.samples[0].logprobs), [-0.5, -0.25])
+        datum = Datum.from_sample(prompt, prompt.samples[0])
+        self.assertEqual((datum.tokens, datum.weights), ([5, 6, 7, 8], [0.0, 0.0, 1.0, 1.0]))
+        self.assertEqual(Datum.from_sample([1], {"tokens": [2]}).weights, [0.0, 1.0])
+        self.assertEqual(trainer.export("x").result().artifact.name, "my-lora")
+        self.assertIn("ForwardBackwardResult(loss=1.5", repr(trainer.forward_backward([Datum(tokens=[1, 2])], loss=losses.Linear()).result()))
+
+
+class Bodies(unittest.TestCase):
+    def test_op_bodies(self) -> None:
+        trainer, _, sender = setup()
+        trainer.forward_backward([Datum(tokens=[5, 6, 7], weights=[0, 1, 0.5])], loss=losses.CrossEntropy(scale=0.5))
+        trainer.forward([{"tokens": [5, 6, 7]}], weights="base")
+        trainer.optim_step(optim.AdamW(lr=1e-4, betas=(0.9, 0.99), weight_decay=0.01, grad_clip=0.5))
+        trainer.optim_step({"lr": 1e-3})
+        trainer.sample([Datum(tokens=[5, 6]), {"messages": [{"role": "user", "content": "q"}], "thinking": "off"}], max_tokens=8)
+        trainer.sample([[{"role": "user", "content": "q"}]], max_tokens=2)
+        bodies = [s.json for s in op_posts(sender)]
+        self.assertEqual(bodies[0], {"seq": 1, "data": [{"tokens": i32([5, 6, 7]), "weights": f32([0, 1, 0.5])}], "loss": {"type": "cross_entropy", "scale": 0.5}})
+        self.assertEqual(bodies[1], {"seq": 2, "data": [{"tokens": i32([5, 6, 7])}], "weights": "base"})
+        self.assertEqual(bodies[2], {"seq": 3, "lr": 1e-4, "beta1": 0.9, "beta2": 0.99, "eps": 1e-8, "weight_decay": 0.01, "grad_clip_norm": 0.5})
+        self.assertEqual(bodies[3], {"seq": 4, "lr": 1e-3})
+        self.assertEqual(
+            bodies[4],
+            {"seq": 5, "prompts": [{"tokens": i32([5, 6])}, {"messages": [{"role": "user", "content": "q"}], "thinking": "off"}], "num_samples": 1, "max_tokens": 8, "temperature": 1.0, "top_p": 1.0},
+        )
+        self.assertEqual(bodies[5]["prompts"], [{"messages": [{"role": "user", "content": "q"}]}])
+
+    def test_trainer_losses_and_optimizers_refuse_recipe_settings(self) -> None:
+        trainer, _, sender = setup()
+        with self.assertRaisesRegex(ValueError, "reduction= is a recipe setting"):
+            trainer.forward_backward([Datum(tokens=[1])], loss=losses.CrossEntropy(reduction="per_token"))
+        with self.assertRaises(grad.NotAvailableInV0Error):
+            trainer.forward_backward([Datum(tokens=[1])], loss=losses.DPO())
+        with self.assertRaisesRegex(grad.NotAvailableInV0Error, "lr"):
+            trainer.optim_step(optim.AdamW())
+        with self.assertRaises(TypeError):
+            trainer.optim_step(0.1)
+        with self.assertRaises(ValueError):
+            losses.Linear(scale=0)
+        with self.assertRaises(ValueError):
+            optim.AdamW(lr=1e-4, eps=0)
+        with self.assertRaises(grad.NotAvailableInV0Error):
+            SFTRecipe(loss=losses.CrossEntropy(scale=0.5))
+        with self.assertRaises(grad.NotAvailableInV0Error):
+            SFTRecipe(optimizer=optim.AdamW(eps=1e-6))
+        self.assertEqual(op_posts(sender), [])
+
+    def test_bad_data_raises_before_anything_is_sent(self) -> None:
+        trainer, _, sender = setup()
+        for bad in ([], [42], [Record(prompt="x")], [Datum(tokens=[1.5])], [{"text": "x"}]):
+            with self.subTest(bad=bad), self.assertRaises((TypeError, ValueError)):
+                trainer.forward_backward(bad)
+        self.assertEqual(op_posts(sender), [])
+
+
+class Lifecycle(unittest.TestCase):
+    def test_a_clean_exit_closes_after_the_submitted_ops(self) -> None:
+        trainer, server, sender = setup()
+        with trainer:
+            fut = trainer.optim_step(optim.AdamW(lr=1e-4))
+        self.assertTrue(fut.done())
+        close = next(s for s in sender.sent if s.path.endswith("/close"))
+        self.assertEqual(close.json, {"abort": False})
+        self.assertEqual(trainer.status, "closed")
+        self.assertEqual(sender.paths()[-1], f"GET /v1/trainers/{TID}")
+
+    def test_an_exception_aborts_and_re_raises(self) -> None:
+        trainer, server, sender = setup()
+        server.auto = False
+        with self.assertRaises(KeyError):
+            with trainer:
+                trainer.save_state()
+                raise KeyError("boom")
+        close = next(s for s in sender.sent if s.path.endswith("/close"))
+        self.assertEqual(close.json, {"abort": True})
+        self.assertNotIn("/ops", " ".join(sender.paths()))
+
+    def test_close_times_out_when_the_trainer_never_closes(self) -> None:
+        trainer, server, sender = setup()
+        server.status = "ready"
+        real = server.__call__
+
+        def stuck(sent: Sent) -> Any:
+            reply = real(sent)
+            server.status = "ready"
+            return reply
+
+        sender.handler = stuck
+        with self.assertRaises(grad.WaitTimeoutError):
+            trainer.close(timeout=3)
+
+    def test_usage_refresh_get_list_and_create_bodies(self) -> None:
+        trainer, server, sender = setup()
+        self.assertEqual(trainer.usage(), {"tokens": 0, "cost_usd": 0})
+        client = trainer._client
+        self.assertEqual(client.trainers.get(TID).id, TID)
+        sender.handler = lambda sent: json_reply({"data": [trainer_json()], "next_cursor": None}) if sent.path == "/v1/trainers" and sent.method == "GET" else server(sent)
+        self.assertEqual([t.id for t in client.trainers.list(search="t", limit=5)], [TID])
+        self.assertEqual(sender.sent[-1].query, {"limit": ["5"], "q": ["t"]})
+        sender.handler = server
+        art = grad.Artifact.from_api({"id": "art_1", "name": "sft", "version": "2026-11-29-1"})
+        client.trainers.create(art, max_cost_usd=2, adapter=grad.adapters.LoRA(8, alpha=16), idle_timeout_s=60, autosave_every=5, name="n", idempotency_key="k")
+        create = sender.sent[-1]
+        self.assertEqual(create.json, {"from_artifact": "sft@2026-11-29-1", "max_cost_usd": 2, "adapter": {"kind": "lora", "rank": 8, "alpha": 16}, "idle_timeout_s": 60, "autosave_every": 5, "name": "n"})
+        self.assertEqual(create.header("idempotency-key"), "k")
+        client.trainers.create("sft@2026-11-29-1", max_cost_usd=1)
+        self.assertEqual(sender.sent[-1].json, {"from_artifact": "sft@2026-11-29-1", "max_cost_usd": 1})
+        exported = trainer.export()
+        client.trainers.create(exported, max_cost_usd=1)
+        self.assertEqual(sender.sent[-1].json["from_artifact"], "my-lora@2026-11-29-1")
+        saved = trainer.save_state()
+        client.trainers.resume(saved, max_cost_usd=3, name="r")
+        self.assertEqual(sender.sent[-1].json, {"from_checkpoint": "ckpt_1", "max_cost_usd": 3, "name": "r"})
+        client.trainers.resume("ckpt_2", max_cost_usd=3)
+        self.assertEqual(sender.sent[-1].json["from_checkpoint"], "ckpt_2")
+        for bad in (lambda: client.trainers.create(3, max_cost_usd=1), lambda: client.trainers.resume(None, max_cost_usd=1)):
+            with self.assertRaises(TypeError):
+                bad()
+        with self.assertRaises(ValueError):
+            client.trainers.create("m", max_cost_usd=1, adapter=grad.adapters.LoRA(merge_on_export=True))
+        with self.assertRaises(grad.NotAvailableInV0Error):
+            client.trainers.create("m", max_cost_usd=1, adapter=grad.adapters.PrefixKV())
+
+
+class Tensors(unittest.TestCase):
+    def test_lists_round_trip_without_numpy(self) -> None:
+        with mock.patch.object(tr, "_np", None):
+            wire = tr.encode_tensor([1, -2, 2**31 - 1], "int32")
+            self.assertEqual(wire, i32([1, -2, 2**31 - 1]))
+            self.assertEqual(tr.decode_tensor(wire), [1, -2, 2**31 - 1])
+            self.assertEqual(tr.decode_tensor(tr.encode_tensor([0.5, -1], "float32")), [0.5, -1.0])
+            import array
+
+            self.assertEqual(tr.encode_tensor(array.array("i", [3]), "int32"), i32([3]))
+            with self.assertRaises(TypeError):
+                tr.encode_tensor([0.5], "int32")
+            with self.assertRaises(OverflowError):
+                tr.encode_tensor([2**31], "int32")
+        with self.assertRaises(TypeError):
+            tr.encode_tensor({"dtype": "int32", "b64": ""}, "float32")
+        with self.assertRaises(ValueError):
+            tr.decode_tensor({"dtype": "int8", "b64": ""})
+        self.assertEqual(tr.encode_tensor(f32([1.0]), "float32"), f32([1.0]))
+
+    @unittest.skipUnless(HAS_NUMPY, "numpy is not installed")
+    def test_numpy_round_trip(self) -> None:
+        import numpy as np
+
+        out = tr.decode_tensor(tr.encode_tensor(np.array([1, 2, 3], dtype=np.int64), "int32"))
+        self.assertIsInstance(out, np.ndarray)
+        self.assertEqual(out.tolist(), [1, 2, 3])
+        out[0] = 9  # writable
+        self.assertEqual(tr.encode_tensor(np.array([0.5, 1.5]), "float32"), f32([0.5, 1.5]))
+        with self.assertRaises(TypeError):
+            tr.encode_tensor(np.array([0.5]), "int32")
+        with self.assertRaises(ValueError):
+            tr.encode_tensor(np.zeros((2, 2)), "float32")
+        with self.assertRaises(OverflowError):
+            tr.encode_tensor(np.array([2**40]), "int32")
+
+    @unittest.skipUnless(HAS_TORCH, "torch is not installed")
+    def test_torch_tensors_encode(self) -> None:
+        import torch
+
+        self.assertEqual(tr.encode_tensor(torch.tensor([5, 6]), "int32"), i32([5, 6]))
+        self.assertEqual(tr.encode_tensor(torch.tensor([0.25], requires_grad=True), "float32"), f32([0.25]))
+
+    def test_masked_mean(self) -> None:
+        class Vec(list):  # a tiny array type with the two operations masked_mean uses
+            def __mul__(self, other: Any) -> Vec:
+                return Vec(a * b for a, b in zip(self, other))
+
+            def sum(self) -> float:
+                return float(sum(self))
+
+        self.assertEqual(grad.masked_mean(Vec([1.0, 3.0, 5.0]), Vec([0.0, 1.0, 1.0])), 4.0)
+        self.assertEqual(grad.masked_mean(Vec([1.0]), Vec([0.0])), 0.0)
+
+
+class SimpleCE(losses.CustomLoss):
+    """Cross-entropy over the weights, written as a custom loss."""
+
+    def compute(self, data: Any, out: Any) -> Any:
+        import torch
+
+        total = sum(-(lp * out.mask(i)).sum() for i, lp in enumerate(out.logprobs))
+        return total / torch.stack([w.sum() for w in out.weights]).sum()
+
+
+@unittest.skipUnless(HAS_TORCH, "torch is not installed")
+class CustomLoss(unittest.TestCase):
+    def test_the_coefficients_are_the_losss_gradient(self) -> None:
+        import torch
+
+        trainer, server, sender = setup()
+        server.forward_logprobs = [f32([0.0, -1.0, -2.0]), f32([0.0, -0.5, -0.25, -4.0])]
+        server.results["render"] = {"type": "render", "data": [{"tokens": i32([5, 6, 7, 8]), "weights": f32([0, 0, 1, 1]), "truncated": False}]}
+        data = [Datum(tokens=[1, 2, 3], weights=[0, 1, 1]), Record(messages=[{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}])]
+        fut = trainer.forward_backward(data, loss=SimpleCE())
+        posts = op_posts(sender)
+        self.assertEqual([p.path.rsplit("/", 1)[1] for p in posts], ["render", "forward", "forward_backward"])
+        self.assertEqual([p.json["seq"] for p in posts], [1, 2, 3])
+        self.assertEqual(posts[1].json["data"][1], {"tokens": i32([5, 6, 7, 8]), "weights": f32([0, 0, 1, 1])})
+        fb = posts[2].json
+        self.assertEqual(fb["loss"], {"type": "linear"})
+        # d/dlp of -sum(w * lp) / sum(w) is -w / sum(w) = -w / 4
+        self.assertEqual([d["tokens"] for d in fb["data"]], [i32([1, 2, 3]), i32([5, 6, 7, 8])])
+        self.assertEqual([unpack(d["coefficients"]) for d in fb["data"]], [[0, -0.25, -0.25], [0, 0, -0.25, -0.25]])
+        # The reported loss is the custom loss's value: (1 + 2 + 0.25 + 4) / 4.
+        self.assertAlmostEqual(fut.result().loss, 7.25 / 4)
+        self.assertEqual(fut.result().weight_sum, 2.0)  # the server's other fields stay
+        del torch
+
+    def test_a_loss_of_other_tokens_gets_coefficient_zero_and_index_0_is_zeroed(self) -> None:
+        class FirstToken(losses.CustomLoss):
+            def compute(self, data: Any, out: Any) -> Any:
+                return out.logprobs[0][0] * 3 + out.logprobs[0][2] * 2
+
+        trainer, server, sender = setup()
+        server.forward_logprobs = [f32([0.0, -1.0, -2.0]), f32([0.0, -1.0])]
+        trainer.forward_backward([Datum(tokens=[1, 2, 3]), Datum(tokens=[4, 5])], loss=FirstToken()).result()
+        fb = op_posts(sender)[-1].json
+        self.assertEqual([unpack(d["coefficients"]) for d in fb["data"]], [[0, 0, 2], [0, 0]])
+
+    def test_a_failed_forward_fails_the_returned_future(self) -> None:
+        trainer, server, sender = setup()
+        server.auto = False
+        real = server.__call__
+
+        def fail_forward(sent: Sent) -> Any:
+            reply = real(sent)
+            if 1 in server.ops and server.ops[1]["status"] == "queued":
+                server.finish(1, error={"code": "op_failed", "message": "OOM"})
+            return reply
+
+        sender.handler = fail_forward
+        fut = trainer.forward_backward([Datum(tokens=[1, 2])], loss=SimpleCE())
+        self.assertEqual(fut.exception().code, "op_failed")  # type: ignore[union-attr]
+        self.assertEqual([p.path.rsplit("/", 1)[1] for p in op_posts(sender)], ["forward"])
+
+    def test_compute_must_return_a_scalar_of_the_logprobs(self) -> None:
+        import torch
+
+        class Bad(losses.CustomLoss):
+            def compute(self, data: Any, out: Any) -> Any:
+                return torch.tensor(1.0)
+
+        class Other(losses.CustomLoss):
+            outputs = ("topk_logprobs",)
+
+        trainer, server, _ = setup()
+        server.forward_logprobs = [f32([0.0, -1.0])]
+        with self.assertRaises(TypeError):
+            trainer.forward_backward([Datum(tokens=[1, 2])], loss=Bad())
+        with self.assertRaises(grad.NotAvailableInV0Error):
+            trainer.forward_backward([Datum(tokens=[1, 2])], loss=Other())
+        with self.assertRaises(NotImplementedError):
+            losses.CustomLoss().compute([], None)
+
+
+class NoTorch(unittest.TestCase):
+    def test_custom_loss_without_torch_says_how_to_install_it(self) -> None:
+        trainer, _, _ = setup()
+        with mock.patch.object(tr, "_optional", lambda name: None):
+            with self.assertRaisesRegex(ImportError, r"grad-sdk\[torch\]"):
+                trainer.forward_backward([Datum(tokens=[1, 2])], loss=SimpleCE())
+
+
+if __name__ == "__main__":
+    unittest.main()

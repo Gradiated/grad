@@ -106,15 +106,36 @@ class LossSpec(_Spec):
     clip_high: float | None = None
     mask_ratio: tuple[float, float] | None = None
     head: str | None = None
+    scale: float | None = None
+
+
+def _scale(scale: float | None) -> float | None:
+    if scale is not None and (isinstance(scale, bool) or not isinstance(scale, (int, float)) or not scale > 0):
+        raise ValueError(f"scale must be a positive number, got {scale!r}.")
+    return None if scale is None else float(scale)
 
 
 class losses:
     """Losses. Each recipe documents which ones it accepts; defaults are chosen for you."""
 
     @staticmethod
-    def CrossEntropy(reduction: Literal["per_example", "per_token"] | None = None) -> LossSpec:
-        """Token cross-entropy (SFT). ``reduction`` defaults to ``"per_example"``."""
-        return LossSpec(kind="cross_entropy", reduction=reduction)
+    def CrossEntropy(reduction: Literal["per_example", "per_token"] | None = None, *, scale: float | None = None) -> LossSpec:
+        """Token cross-entropy.
+
+        Recipes: ``reduction`` defaults to ``"per_example"``. Trainers: the loss is
+        ``scale * sum(weights * -logprob)`` and ``scale`` defaults to ``1 / sum(weights)`` of
+        the call (the mean over trained tokens); to split one batch across several calls,
+        pass ``scale=1 / sum(weights)`` of the whole batch to each. ``reduction`` is a recipe
+        setting and ``scale`` a trainer one.
+        """
+        return LossSpec(kind="cross_entropy", reduction=reduction, scale=_scale(scale))
+
+    @staticmethod
+    def Linear(scale: float | None = None) -> LossSpec:
+        """Trainers only: ``scale * sum(coefficients * logprob)`` over token datums' ``coefficients``
+        (``scale`` 1 by default). Its gradient per token is the coefficient: an exact gradient for
+        any loss of the tokens' log-probs (a :class:`losses.CustomLoss` sends it for you)."""
+        return LossSpec(kind="linear", scale=_scale(scale))
 
     @staticmethod
     def DPO(beta: float = 0.1) -> LossSpec:
@@ -158,18 +179,25 @@ class losses:
         return LossSpec(kind="ordinal_bce")
 
     class CustomLoss:
-        """Base class for custom losses (interactive ``Trainer`` API, Wave 2).
+        """A loss you write in PyTorch, for ``trainer.forward_backward(data, loss=MyLoss())``
+        (needs ``pip install 'grad-sdk[torch]'``).
 
-        Subclasses are typed today so code keeps importing; using one in a recipe
-        raises :class:`grad.NotAvailableInV0Error`.
+        Implement ``compute(data, out)`` and return a scalar torch tensor. ``data`` is the list
+        you passed; ``out.logprobs[i]`` is datum ``i``'s per-token log-probs (a float32 tensor of
+        length T with ``requires_grad``; ``[0]`` is 0), ``out.weights[i]`` (or ``out.mask(i)``)
+        its weights and ``out.tokens[i]`` its token ids. The SDK renders chats, runs a
+        ``forward`` on the current weights, calls ``compute`` locally with autograd and sends
+        ``forward_backward`` with a linear loss whose coefficients are d(loss)/d(logprob):
+        exactly your loss's gradient. Only losses of the datum tokens' log-probs (not entropy or
+        other vocabulary-wide outputs). Recipes don't take custom losses.
         """
 
         outputs: tuple[str, ...] = ("logprobs",)
         kind = "custom"
 
-        def compute(self, records: Any, out: Any) -> Any:  # pragma: no cover - user override
-            """Return the scalar loss tensor for ``records`` given model ``out``puts."""
-            raise NotImplementedError
+        def compute(self, data: Any, out: Any) -> Any:
+            """Return the scalar loss tensor for ``data`` given its log-probs in ``out``."""
+            raise NotImplementedError(f"{type(self).__name__}.compute(data, out) must return a scalar torch tensor.")
 
 
 # --------------------------------------------------------------------------------- optim
@@ -183,11 +211,12 @@ class AdamWSpec(_Spec):
     betas: tuple[float, float] = (0.9, 0.95)
     weight_decay: float = 0.0
     grad_clip: float = 1.0
+    eps: float = 1e-8
 
     @property
     def is_default(self) -> bool:
         """True when everything but ``lr`` is at the platform default."""
-        return self.betas == (0.9, 0.95) and self.weight_decay == 0.0 and self.grad_clip == 1.0
+        return self.betas == (0.9, 0.95) and self.weight_decay == 0.0 and self.grad_clip == 1.0 and self.eps == 1e-8
 
 
 class optim:
@@ -200,10 +229,15 @@ class optim:
         betas: tuple[float, float] = (0.9, 0.95),
         weight_decay: float = 0.0,
         grad_clip: float = 1.0,
+        eps: float = 1e-8,
         param_groups: Any = None,
         weight_anchor: Any = None,
     ) -> AdamWSpec:
-        """AdamW with ``betas=(0.9, 0.95)``, ``weight_decay=0.0`` and ``grad_clip=1.0`` by default."""
+        """AdamW with ``betas=(0.9, 0.95)``, ``weight_decay=0.0``, ``grad_clip=1.0`` and ``eps=1e-8`` by default.
+
+        ``grad_clip`` clips the global gradient norm. A trainer's ``optim_step`` needs a number
+        for ``lr`` (``"auto"`` is a recipe setting).
+        """
         if param_groups is not None or weight_anchor is not None:
             raise NotAvailableInV0Error(
                 "optim.AdamW(param_groups=/weight_anchor=)",
@@ -211,7 +245,9 @@ class optim:
             )
         if lr != "auto" and (isinstance(lr, bool) or not isinstance(lr, (int, float)) or lr <= 0):
             raise ValueError(f'lr must be "auto" or a positive number, got {lr!r}.')
-        return AdamWSpec(kind="adamw", lr=lr, betas=tuple(betas), weight_decay=weight_decay, grad_clip=grad_clip)  # type: ignore[arg-type]
+        if eps <= 0:
+            raise ValueError(f"eps must be positive, got {eps!r}.")
+        return AdamWSpec(kind="adamw", lr=lr, betas=tuple(betas), weight_decay=weight_decay, grad_clip=grad_clip, eps=eps)  # type: ignore[arg-type]
 
     @staticmethod
     def ParamGroup(target: Any = None, lr: float | None = None) -> Any:

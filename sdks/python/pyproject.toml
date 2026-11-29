@@ -34,6 +34,8 @@ Changelog = "https://github.com/Gradiated/grad/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["coverage>=7.6", "mypy>=1.13"]
+# losses.CustomLoss for trainers: your loss runs locally in PyTorch.
+torch = ["torch>=2.2"]
 
 [tool.setuptools.dynamic]
 version = { attr = "grad._version.__version__" }

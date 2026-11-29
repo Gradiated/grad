@@ -286,11 +286,15 @@ class Transport:
         json_body: Any = None,
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        auth: bool = True,
     ) -> Any:
-        """Send a JSON request and return the decoded JSON body (``None`` when empty)."""
+        """Send a JSON request and return the decoded JSON body (``None`` when empty).
+
+        ``auth=False`` sends no API key (a presigned URL is its own credential).
+        """
         url = self.url(path, query)
         body = None if json_body is None else json.dumps(json_body, separators=(",", ":"), allow_nan=False).encode()
-        hdrs = self._headers(accept="application/json", content_type="application/json" if body is not None else None, extra=headers, auth=True)
+        hdrs = self._headers(accept="application/json", content_type="application/json" if body is not None else None, extra=headers, auth=auth)
         resp = self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout, body=body)
         data = self._read(method, url, resp)
         if not data.strip() or resp.status_code in (204, 205):

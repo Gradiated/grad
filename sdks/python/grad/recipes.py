@@ -173,6 +173,8 @@ class Recipe:
                 )
             if not isinstance(opt, AdamWSpec) or opt.kind != "adamw":
                 raise _unsupported(name, "optimizer=", "v0 recipes train with AdamW.")
+            if opt.eps != 1e-8:
+                raise _unsupported(name, "optimizer=AdamW(eps=)", "recipes train with eps=1e-8 (eps is a trainer optim_step setting).")
             if opt.lr != "auto":
                 if self.lr is not None and self.lr != opt.lr:
                     raise ValueError(f"{name}: lr={self.lr!r} conflicts with optimizer=AdamW(lr={opt.lr!r}).")
@@ -247,6 +249,8 @@ class SFTRecipe(Recipe):
             loss = _dict_of(self.loss, "loss")
             if loss.get("kind") != "cross_entropy":
                 raise _unsupported("SFTRecipe", "loss=", f"SFT trains with cross-entropy, got {loss.get('kind')!r}.")
+            if loss.get("scale") is not None:
+                raise _unsupported("SFTRecipe", "loss=CrossEntropy(scale=)", "scale is a trainer setting; recipes normalize with reduction=.")
             if loss.get("reduction") is not None:
                 if self.reduction is not None and self.reduction != loss["reduction"]:
                     raise ValueError("SFTRecipe: reduction= conflicts with loss=CrossEntropy(reduction=...).")

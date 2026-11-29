@@ -210,6 +210,30 @@ class EvalFailedError(JobFailedError):
         return self.resource
 
 
+class TrainerOpError(GradError):
+    """A trainer op failed; raised where its result is read (``future.result()``).
+
+    ``code`` is the op error's code: ``trainer_lost`` (the worker was lost: resume from
+    ``checkpoint_id``, the last saved state at ``step``, which applied ops through
+    ``last_applied_seq``), ``trainer_closed`` (aborted by ``close(abort=True)``), ``op_failed``
+    (nothing changed, e.g. out of GPU memory: send a smaller batch), ``invalid_datum`` or
+    ``result_expired``. ``op`` is the failed op as the server sent it.
+    """
+
+    def __init__(self, op: Mapping[str, Any]) -> None:
+        error = dict(op.get("error") or {})
+        code = str(error.get("code") or "op_failed")
+        super().__init__(
+            f"[{code}] {op.get('type', 'trainer')} op seq {op.get('seq')} of trainer {op.get('trainer_id')} failed: {error.get('message') or 'no message'}",
+            code=code,
+        )
+        self.op = dict(op)
+        self.error = error
+        self.checkpoint_id: str | None = error.get("checkpoint_id")
+        self.step: int | None = error.get("step")
+        self.last_applied_seq: int | None = error.get("last_applied_seq")
+
+
 class WaitTimeoutError(GradError, TimeoutError):
     """``wait(timeout=...)`` elapsed before the job finished. The job keeps running server-side."""
 

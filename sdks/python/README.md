@@ -3,7 +3,7 @@
 The Python SDK for the Gradiated training platform: push datasets, preview and launch managed
 fine-tuning runs, evaluate models, download PEFT adapters, and upload or import weights trained elsewhere.
 
-- Python 3.11+, one dependency (`httpx`); a blocking `Grad` client (from asyncio, call it via `asyncio.to_thread`).
+- Python 3.11+, one dependency (`httpx`; `grad-sdk[torch]` adds PyTorch for custom losses); a blocking `Grad` client (from asyncio, call it via `asyncio.to_thread`).
 - Typed objects with a `.raw` escape hatch, `py.typed`, typed errors, retries with backoff.
 - Works against a self-hosted `grad-server`, and Gradiated Cloud once it opens.
 
@@ -132,6 +132,62 @@ dpo = client.runs.create(dataset="sql-prefs", name="sql-helper", recipe=DPORecip
 its retries); pass `idempotency_key=` to make a retry from another process return the first call's
 result instead of starting a second run.
 
+## Custom training loops (Trainer)
+
+A trainer is a LoRA on one GPU worker that you drive op by op ([docs/TRAINER_API.md](../../docs/TRAINER_API.md)).
+Every op returns a `Future` at once and the ops run in the order you send them, so queue the next op
+before you read a result:
+
+```python
+from grad import Datum, Grad, Record, losses, optim
+
+client = Grad()
+batch = [Record(messages=[{"role": "user", "content": "Count users."}, {"role": "assistant", "content": "SELECT count(*) FROM users;"}])]
+with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
+    fb = trainer.forward_backward(batch, loss=losses.CrossEntropy())  # queued
+    trainer.optim_step(optim.AdamW(lr=5e-4))                          # queued right behind it
+    print(fb.result().loss)                                           # one long-poll
+    out = trainer.sample([batch[0].messages[:1]], max_tokens=64).result()
+    prompt = out.results[0]
+    trainer.forward_backward([Datum.from_sample(prompt, prompt.samples[0])])  # train on what it sampled
+    checkpoint = trainer.save_state().result().checkpoint                    # resume with client.trainers.resume(...)
+    artifact = trainer.export("sql-lora").result().artifact
+```
+
+- Data: `Record(messages=...)` or `{"messages": ..., "train_on": ..., "thinking": ...}` (rendered on the
+  worker with the base's template; `trainer.render(...)` shows the tokens and weights), or token datums
+  `Datum(tokens=, weights=, coefficients=)` taking lists, numpy or torch arrays. Results decode
+  per-token arrays to numpy arrays when numpy is installed, else to lists.
+- Losses: `losses.CrossEntropy(scale=)` (default scale `1/sum(weights)` of the call) and
+  `losses.Linear(scale=)` (reads `coefficients`). `optim.AdamW` maps `betas`, `eps`, `weight_decay` and
+  `grad_clip` (the global norm clip); a trainer needs a number for `lr`.
+- Errors raise at `.result()`: a failed op as `TrainerOpError` (its `code`, such as `trainer_lost` with
+  the `checkpoint_id` to resume from), a refused op as the API error (`budget_exceeded`, `datum_too_long`).
+- Leaving the `with` block closes the trainer after the ops already sent and waits for its final
+  checkpoint (`trainer.last_checkpoint`); an exception closes it with `abort=True`.
+
+**Custom losses** (`pip install 'grad-sdk[torch]'`): subclass `losses.CustomLoss` and return a scalar
+torch tensor from the per-token log-probs. The SDK runs `forward`, calls `compute()` locally with
+autograd and sends `forward_backward` with a linear loss whose coefficients are your loss's gradient
+(exact for any loss of the datum tokens' log-probs). It blocks until the `forward` result is back.
+
+```python
+import grad
+from grad import Grad, losses, optim
+
+class MeanLogprob(losses.CustomLoss):
+    """Maximize each datum's mean log-prob over its trained tokens."""
+
+    def compute(self, data, out):
+        return -sum(grad.masked_mean(lp, out.mask(i)) for i, lp in enumerate(out.logprobs)) / len(out)
+
+client = Grad()
+with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
+    fb = trainer.forward_backward(batch, loss=MeanLogprob())  # forward, compute() here, forward_backward
+    trainer.optim_step(optim.AdamW(lr=5e-4))
+    print(fb.result().loss)                                    # the custom loss's value
+```
+
 ## Development
 
 ```bash
@@ -141,6 +197,6 @@ PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests
 Unit tests use a scripted fake `httpx` transport and the shared wire fixtures in `tests/fixtures/wire`.
 `test_live.py` runs these snippets against `tests/harness/stack.ts`; it skips unless
 `server/api/node_modules` exists (`pnpm -C server/api install --frozen-lockfile`), and the
-torch-worker tests (continued training, artifact uploads) also need `GRAD_TRAINER_PYTHON` (a Python with torch, transformers and peft). The
+torch-worker tests (continued training, artifact uploads, `test_live_trainers.py`) also need `GRAD_TRAINER_PYTHON` (a Python with torch, transformers and peft). The
 transport in `grad/_generated/client.py` is generated from `spec/openapi.yaml` by
 `node scripts/generate-sdks.mjs`.

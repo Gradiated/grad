@@ -41,6 +41,7 @@ from ._errors import (
     RunFailedError,
     ScorerError,
     ServerError,
+    TrainerOpError,
     UnexpectedRedirectError,
     UnsafeArchiveError,
     ValidationError,
@@ -110,10 +111,43 @@ from .recipes import (
 from .records import Context, PreferencePair, Record, Task, Trajectory, Triplet
 from .rubrics import Judge, Rubric, Scorer, StatefulScorer
 from . import sources
+from .trainers import (
+    CustomLossOutput,
+    Datum,
+    ExportResult,
+    ForwardBackwardResult,
+    ForwardResult,
+    Future,
+    OptimStepResult,
+    RenderedDatum,
+    RenderResult,
+    Sample,
+    SampledPrompt,
+    SampleResult,
+    SaveStateResult,
+    Trainer,
+    masked_mean,
+)
 from .specs import adapters, advantages, heads, loggers, losses, mergers, optim, pooling, splits
 from .recipes import EvalSpec
 
 __all__ = [
+    "CustomLossOutput",
+    "Datum",
+    "ExportResult",
+    "ForwardBackwardResult",
+    "ForwardResult",
+    "Future",
+    "OptimStepResult",
+    "RenderedDatum",
+    "RenderResult",
+    "Sample",
+    "SampledPrompt",
+    "SampleResult",
+    "SaveStateResult",
+    "Trainer",
+    "TrainerOpError",
+    "masked_mean",
     "APIConnectionError",
     "APITimeoutError",
     "Action",

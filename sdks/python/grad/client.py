@@ -12,6 +12,7 @@ from . import _resources as r
 from ._config import ResolvedConfig, resolve_config
 from ._generated.client import GeneratedApiClient
 from ._transport import Clock, RetryPolicy, Transport
+from .trainers import Trainers
 
 __all__ = ["Grad"]
 
@@ -74,6 +75,7 @@ class Grad:
         self.keys = r.Keys(self)
         self.secrets = r.Secrets(self)
         self.sources = r.Sources(self)
+        self.trainers = Trainers(self)
         self.usage = r.Usage(self)
 
     @property
