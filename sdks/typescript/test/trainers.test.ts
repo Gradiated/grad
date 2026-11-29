@@ -216,6 +216,104 @@ describe("Trainer", () => {
     expect((error as ConflictError).code).toBe("seq_conflict");
   });
 
+  it("after a seq_conflict the next op re-reads next_seq instead of conflicting forever", async () => {
+    const { fake, grad } = setup();
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    fake.nextSeq = 4; // another sender (or a cancelled POST that reached the server) took 1..3
+    await expect(trainer.forwardBackward([{ tokens: [1, 2] }]).result()).rejects.toMatchObject({ code: "seq_conflict" });
+    await trainer.optimStep(optim.adamW({ lr: 1e-4 })).result();
+    expect(fake.posts()).toEqual([1, 4]);
+  });
+
+  it("a POST with no answer whose seq another sender took fails, and the next op resyncs", async () => {
+    const { server, fake, grad } = setup();
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    let first = true;
+    server.on("POST", `${T}/forward_backward`, async (call) => {
+      if (!first) return (fake as unknown as { post(t: string, c: Call): Promise<Response> }).post("forward_backward", call);
+      first = false;
+      // Another sender's op lands at seq 1 and this POST's answer is lost (every retry too).
+      const other = { ...call, body: JSON.stringify({ seq: 1, data: [], loss: { type: "linear" } }) } as Call;
+      await (fake as unknown as { post(t: string, c: Call): Promise<Response> }).post("forward_backward", other);
+      throw new TypeError("fetch failed");
+    });
+    const mine = trainer.forwardBackward([{ tokens: [1, 2] }]);
+    const next = trainer.forwardBackward([{ tokens: [1, 2] }]);
+    await expect(mine.result()).rejects.toBeDefined();
+    expect((await next.result()).loss).toBe(1.25);
+    expect(fake.ops.map((o) => o.seq)).toEqual([1, 2]);
+  });
+
+  it("awaiting the last of many pipelined ops long-polls that op, not one listing per op", async () => {
+    const { server, fake, grad } = setup();
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const n = 10;
+    // Ops finish one per long-poll (a listing answers when the next op is done), or all the way
+    // to the op a by-id long-poll waits on; nothing finishes until all n are queued.
+    let gate = -1;
+    const waited = () => server.calls.slice(gate).filter((c) => c.method === "GET" && c.url.pathname.startsWith(`${T}/ops`) && c.url.searchParams.get("wait"));
+    fake.finish = (op) => {
+      if (gate < 0 && fake.ops.length === n) gate = server.calls.length;
+      if (gate < 0) return false;
+      const calls = waited();
+      const byId = calls.filter((c) => c.url.pathname !== `${T}/ops`).map((c) => Number(c.url.pathname.split("_").at(-1)));
+      return op.seq <= Math.max(calls.length - byId.length, ...byId);
+    };
+    const futures = Array.from({ length: n }, () => trainer.forwardBackward([{ tokens: [1, 2] }]));
+    await futures[n - 1]?.result();
+    expect(futures.every((f) => f.done)).toBe(true);
+    const gets = server.calls.slice(gate).filter((c) => c.method === "GET" && c.url.pathname.startsWith(`${T}/ops`));
+    expect(gets.length).toBeLessThanOrEqual(3);
+  });
+
+  it("takes one prompt as flat token ids and refuses weights that are not numbers", async () => {
+    const { server, grad } = setup();
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    await trainer.sample(new Int32Array([5, 6]), { maxTokens: 4 }).result();
+    await trainer.sample([5, 6], { maxTokens: 4 }).result();
+    const bodies = server.callsTo("POST", `${T}/sample`).map((c) => JSON.parse(c.body ?? "{}") as { prompts: unknown[] });
+    expect(bodies.map((b) => b.prompts)).toEqual([[{ tokens: int32Tensor([5, 6]) }], [{ tokens: int32Tensor([5, 6]) }]]);
+    await expect(trainer.forwardBackward([{ tokens: [1, 2], weights: [0, "1" as unknown as number] }]).result()).rejects.toThrow(/data\[0\]\.weights\[1\] is 1, not a number/);
+    await expect(trainer.sample([7 as unknown as number[], [1]], { maxTokens: 1 }).result()).rejects.toThrow(/prompts\[0\]/);
+  });
+
+  it("a dataset record trains as its chat (its envelope dropped, typos still refused); step follows optimStep", async () => {
+    const { server, grad } = setup();
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const record = { id: "r1", sessionId: "s1", metadata: { a: 1 }, scores: {}, messages: [{ role: "user" as const, content: "hi" }] };
+    await trainer.forwardBackward([record]).result();
+    expect(server.lastBody("POST", `${T}/forward_backward`)).toMatchObject({ data: [{ messages: record.messages }] });
+    expect(Object.keys((server.lastBody("POST", `${T}/forward_backward`) as { data: object[] }).data[0] ?? {})).toEqual(["messages"]);
+    await expect(trainer.forwardBackward([{ ...record, trainOnn: "last" } as never]).result()).rejects.toThrow(/trainOnn/);
+    const before = trainer.step;
+    const { step } = await trainer.optimStep(optim.adamW({ lr: 1e-4 })).result();
+    expect(trainer.step).toBe(Math.max(before, step));
+    expect(step).toBeGreaterThan(0);
+  });
+
+  it("resumes from a saveState() result and starts a stage from an export() result", async () => {
+    const { server, grad } = setup();
+    await grad.trainers.resume({ checkpoint: { id: "ckpt_1", step: 3 } }, { maxCostUsd: 1 });
+    expect(server.lastBody("POST", "/v1/trainers")).toMatchObject({ from_checkpoint: "ckpt_1" });
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const exported = await trainer.export().result();
+    await grad.trainers.create({ model: exported, maxCostUsd: 1 });
+    expect(server.lastBody("POST", "/v1/trainers")).toMatchObject({ from_artifact: `${exported.artifact.name}@${exported.artifact.version}` });
+  });
+
+  it("close waits until the trainer is closed (its final checkpoint saved); abort returns at once", async () => {
+    const { server, grad } = setup();
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    server.on("POST", `${T}/close`, () => json({ ...fx.trainer, status: "ready" }));
+    let reads = 0;
+    server.on("GET", T, () => json({ ...fx.trainer, status: ++reads < 3 ? "ready" : "closed", last_checkpoint: "ckpt_final" }));
+    await trainer.close();
+    expect([trainer.status, trainer.lastCheckpoint, reads]).toEqual(["closed", "ckpt_final", 3]);
+    const other = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    await other.close({ abort: true });
+    expect(other.status).toBe("ready");
+  });
+
   it("a failed op raises TrainerOpError with the op error's code and fields", async () => {
     const { server, grad } = setup();
     const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });

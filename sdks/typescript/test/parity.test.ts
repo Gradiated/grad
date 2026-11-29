@@ -347,7 +347,7 @@ describe("shared trainer parity fixture (tests/fixtures/wire/trainer-parity.json
   it("sends the fixture's session, in seq order", async () => {
     const server = new FakeServer();
     server.on("POST", "/v1/trainers", () => json(trainerParity.trainer, 202));
-    server.on("POST", `${T}/close`, () => json(trainerParity.trainer));
+    server.on("POST", `${T}/close`, () => json({ ...trainerParity.trainer, status: "closed" }));
     server.on("GET", `${T}/ops`, () => json({ data: [], next_cursor: null }));
     for (const type of ["forward_backward", "forward", "optim_step", "sample", "save_state", "export", "render"]) {
       server.on("POST", `${T}/${type}`, (call) => json({ ...trainerParity.ops.forward_backward, status: "queued", seq: (JSON.parse(call.body ?? "{}") as { seq: number }).seq }, 202));

@@ -52,10 +52,14 @@ export const int32Tensor = (values: TokenArray, field = "tokens"): Tensor => {
   return { dtype: "int32", b64: toBase64(new Uint8Array(view.buffer)) };
 };
 
-/** Little-endian float32 tensor. */
-export const float32Tensor = (values: FloatArray): Tensor => {
+/** Little-endian float32 tensor; refuses values that are not numbers (they would encode as NaN). */
+export const float32Tensor = (values: FloatArray, field = "weights"): Tensor => {
   const view = new DataView(new ArrayBuffer(values.length * 4));
-  for (let i = 0; i < values.length; i++) view.setFloat32(i * 4, values[i] as number, true);
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (typeof v !== "number") throw new GradUsageError(`${field}[${i}] is ${String(v)}, not a number.`, "invalid_datum");
+    view.setFloat32(i * 4, v, true);
+  }
   return { dtype: "float32", b64: toBase64(new Uint8Array(view.buffer)) };
 };
 
@@ -121,7 +125,14 @@ export const Datum = {
 
 const isMessages = (d: object): d is MessagesDatum => "messages" in d;
 
-const encodeMessages = (d: Partial<MessagesDatum>, allowed: readonly string[]) => {
+/**
+ * A dataset record's fields that say nothing about how its chat trains (`dataset.records()`
+ * yields them): dropped, so a record trains as its chat. Anything else unknown is refused.
+ */
+const RECORD_ENVELOPE = new Set(["id", "sessionId", "session_id", "metadata", "scores", "metrics", "source", "timestamp", "groupId", "group_id", "schema", "state", "expectedOutput", "expected_output"]);
+
+const encodeMessages = (given: Partial<MessagesDatum>, allowed: readonly string[]) => {
+  const d = Object.fromEntries(Object.entries(given).filter(([k]) => !RECORD_ENVELOPE.has(k)));
   const extra = Object.keys(d).filter((k) => !allowed.includes(k));
   if (extra.length > 0) throw new GradUsageError(`A chat datum does not take ${extra.map((k) => `'${k}'`).join(", ")}.`, "invalid_datum");
   return Object.fromEntries(Object.entries(d).filter(([, v]) => v !== undefined));
@@ -132,8 +143,8 @@ const encodeDatum = (d: DatumInput, i: number) => {
   if (!d || d.tokens === undefined) throw new GradUsageError(`data[${i}] needs tokens or messages.`, "invalid_datum");
   return {
     tokens: int32Tensor(d.tokens, `data[${i}].tokens`),
-    ...(d.weights !== undefined ? { weights: float32Tensor(d.weights) } : {}),
-    ...(d.coefficients !== undefined ? { coefficients: float32Tensor(d.coefficients) } : {}),
+    ...(d.weights !== undefined ? { weights: float32Tensor(d.weights, `data[${i}].weights`) } : {}),
+    ...(d.coefficients !== undefined ? { coefficients: float32Tensor(d.coefficients, `data[${i}].coefficients`) } : {}),
   };
 };
 
@@ -144,6 +155,7 @@ const encodeData = (data: readonly DatumInput[]) => {
 
 const encodePrompt = (p: PromptInput, i: number) => {
   if (Array.isArray(p) || ArrayBuffer.isView(p)) return { tokens: int32Tensor(p as TokenArray, `prompts[${i}]`) };
+  if (typeof p !== "object" || p === null) throw new GradUsageError(`prompts[${i}] is ${String(p)}: a prompt is token ids, { tokens } or { messages }.`, "invalid_datum");
   const prompt = p as { tokens: TokenArray } | Omit<MessagesDatum, "trainOn">;
   if ("tokens" in prompt) return { tokens: int32Tensor(prompt.tokens, `prompts[${i}].tokens`) };
   return encodeMessages(prompt, ["messages", "tools", "thinking"]);
@@ -238,8 +250,12 @@ export class OpFuture<T> {
 
   /** The op's result; throws TrainerOpError for a failed op and the request error if it was never queued. */
   result(): Promise<T> {
+    this._wanted = true;
     return this.#promise;
   }
+
+  /** @internal Someone awaits it: the long-poll waits on this op, not on the next one to finish. */
+  _wanted = false;
 
   /** @internal */
   _track(op: TrainerOp): void {
@@ -264,6 +280,8 @@ interface Entry {
 
 const FINISHED = new Set(["done", "failed"]);
 const LONG_POLL_S = 30;
+/** How often close() re-reads the trainer while the server finishes its ops and saves the state. */
+const CLOSE_POLL_MS = 1_000;
 /** Consecutive failed long-polls (each already retried by the transport) before the futures fail: about 3 minutes. */
 const MAX_POLL_FAILURES = 20;
 
@@ -319,13 +337,13 @@ export class Trainer {
 
   /** Samples from the current weights, in op order. Train a sample with `Datum.fromSample(result, sample)`. */
   sample(
-    prompts: readonly PromptInput[],
+    prompts: readonly PromptInput[] | TokenArray,
     options: { maxTokens: number; numSamples?: number; temperature?: number; topP?: number; stop?: (string | number)[]; seed?: number },
   ): OpFuture<SampleOutput> {
     return this.#submit(
       "sample",
       () => ({
-        prompts: prompts.map(encodePrompt),
+        prompts: onePrompt(prompts) ? [encodePrompt(prompts, 0)] : (prompts as readonly PromptInput[]).map(encodePrompt),
         numSamples: options.numSamples ?? 1,
         maxTokens: options.maxTokens,
         temperature: options.temperature ?? 1,
@@ -363,13 +381,18 @@ export class Trainer {
 
   /**
    * Closes the trainer once every op method called so far has been sent: the server runs them,
-   * saves the final state and releases the GPU (`abort: true` fails the unfinished ops instead).
-   * Idempotent. Pending futures still resolve.
+   * saves the final state (`lastCheckpoint`) and releases the GPU, and this waits until it has
+   * (`status` closed or failed; `signal` stops waiting, not closing). `abort: true` fails the
+   * unfinished ops instead and returns at once. Idempotent. Pending futures still resolve.
    */
   async close(options: { abort?: boolean } & RequestOptions = {}): Promise<this> {
     const { abort, ...request } = options;
     await this.#tail;
     Object.assign(this, await this.#core.api.closeTrainer(this.id, { abort: abort ?? false }, request));
+    while (!abort && this.status !== "closed" && this.status !== "failed") {
+      await this.#core.poll.sleep(CLOSE_POLL_MS, request.signal);
+      await this.refresh(request);
+    }
     return this;
   }
 
@@ -405,15 +428,19 @@ export class Trainer {
       this.#track(seq, entry, op);
     } catch (error) {
       if (isDefinite(error)) {
+        // Another sender took this seq: the next op re-reads next_seq instead of conflicting forever.
+        if (error instanceof APIError && error.code === "seq_conflict") this.#resync = true;
         entry.future._settle({ error });
         return;
       }
-      // No answer: the op may exist. The trainer's next_seq says whether it does.
+      // No answer: the op may exist. If next_seq moved past it, a resend of the same body returns
+      // it (another sender's op at this seq is a 409 instead, never mistaken for ours).
       try {
         const next = (await this.#core.api.getTrainer(this.id)).nextSeq;
         if (next > seq) {
+          const op = await this.#send(type, { seq, ...payload });
           this.#nextSeq = seq + 1;
-          this.#track(seq, entry, undefined);
+          this.#track(seq, entry, op);
           return;
         }
       } catch {
@@ -464,6 +491,8 @@ export class Trainer {
       const result = op.result ?? (op.resultUrl ? await this.#fetchResult(op) : undefined);
       if (result === undefined) throw new GradError(`Trainer op ${op.id} is done without a result; this is a server bug.`, { code: "missing_result" });
       entry.future._settle({ value: await entry.decode(result) });
+      // Keep trainer.step current without a refresh().
+      if (op.type === "optim_step") this.step = Math.max(this.step, (result as { step?: number }).step ?? 0);
     } catch (error) {
       entry.future._settle({ error });
     }
@@ -490,6 +519,11 @@ export class Trainer {
       while (this.#outstanding.size > 0) {
         const lowest = Math.min(...this.#outstanding.keys());
         try {
+          if (await this.#pollAwaited(lowest)) {
+            backoff = 500;
+            failures = 0;
+            continue;
+          }
           const page = await this.#core.api.listTrainerOps(this.id, { afterSeq: lowest - 1, wait: LONG_POLL_S, limit: 200 });
           for (const op of page.data) {
             const entry = this.#outstanding.get(op.seq);
@@ -527,6 +561,29 @@ export class Trainer {
     }
   }
 
+  /**
+   * Waits on the lowest awaited op when an earlier one is still outstanding: its own long-poll,
+   * then one listing (no wait) settles every op before it (they run in seq order). Waiting on the
+   * listing instead would cost one request per op that finishes first. False: nothing to do here.
+   */
+  async #pollAwaited(lowest: number): Promise<boolean> {
+    let target: number | undefined;
+    for (const [seq, entry] of this.#outstanding) if (entry.future._wanted && (target === undefined || seq < target)) target = seq;
+    const entry = target === undefined ? undefined : this.#outstanding.get(target);
+    const id = entry?.future.op?.id;
+    if (target === undefined || target === lowest || entry === undefined || id === undefined) return false;
+    const op = await this.#core.api.getTrainerOp(this.id, id, { wait: LONG_POLL_S });
+    if (!FINISHED.has(op.status)) return true;
+    const page = await this.#core.api.listTrainerOps(this.id, { afterSeq: lowest - 1, limit: 200 });
+    for (const done of [...page.data, op]) {
+      const pending = this.#outstanding.get(done.seq);
+      if (!pending || !FINISHED.has(done.status)) continue;
+      this.#outstanding.delete(done.seq);
+      await this.#settle(pending, done);
+    }
+    return true;
+  }
+
   toJSON(): TrainerData {
     return { ...this } as TrainerData;
   }
@@ -541,6 +598,10 @@ const strip = <R extends { type: string }>(result: R): Omit<R, "type"> => {
 };
 
 const named = (options: { name?: string }) => (options.name !== undefined ? { name: options.name } : {});
+
+/** `sample([5, 6], ...)`: one prompt's token ids, not a list of prompts. */
+const onePrompt = (prompts: readonly PromptInput[] | TokenArray): prompts is TokenArray =>
+  ArrayBuffer.isView(prompts) || (prompts.length > 0 && typeof prompts[0] === "number");
 
 // ---------------------------------------------------------------- resource
 
@@ -583,18 +644,19 @@ export class TrainersResource {
   /**
    * Starts a trainer (queued until a GPU worker loads it; ops can be sent right away). `model` is
    * a catalog id (`qwen/qwen3-8b`) or a `peft_lora` artifact (`name@version` or an Artifact) to
-   * keep training with a fresh optimizer.
+   * keep training with a fresh optimizer (an Artifact, or `export()`'s result).
    */
-  async create(params: { model: string | ArtifactRef } & TrainerOptions, options?: RequestOptions): Promise<Trainer> {
-    const { model, ...rest } = params;
+  async create(params: { model: string | ArtifactRef | ExportOutput } & TrainerOptions, options?: RequestOptions): Promise<Trainer> {
+    const { model: given, ...rest } = params;
+    const model = typeof given === "object" && "artifact" in given ? given.artifact : given;
     const ref = typeof model === "string" ? model : artifactRef(model);
     const source = typeof model !== "string" || ref.includes("@") ? { fromArtifact: ref } : { model: ref };
     return new Trainer(this.core, await this.core.api.createTrainer({ ...source, ...trainerBody(rest, true) }, options));
   }
 
   /** A new trainer from a saved state (`saveState()`, an autosave, or a lost trainer's checkpoint): weights, AdamW state, pending gradients and step. */
-  async resume(checkpoint: string | { id: string }, params: Omit<TrainerOptions, "adapter">, options?: RequestOptions): Promise<Trainer> {
-    const fromCheckpoint = typeof checkpoint === "string" ? checkpoint : checkpoint.id;
+  async resume(checkpoint: string | { id: string } | SaveStateOutput, params: Omit<TrainerOptions, "adapter">, options?: RequestOptions): Promise<Trainer> {
+    const fromCheckpoint = typeof checkpoint === "string" ? checkpoint : "checkpoint" in checkpoint ? checkpoint.checkpoint.id : checkpoint.id;
     return new Trainer(this.core, await this.core.api.createTrainer({ fromCheckpoint, ...trainerBody(params, false) }, options));
   }
 

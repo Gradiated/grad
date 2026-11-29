@@ -106,15 +106,19 @@ try {
   const { checkpoint } = await trainer.saveState().result(); // resume later: grad.trainers.resume(checkpoint, { maxCostUsd })
   const { artifact } = await trainer.export({ name: "my-lora" }).result();
 } finally {
-  await trainer.close(); // runs the ops already sent, saves the final state, frees the GPU
+  await trainer.close(); // runs the ops already sent, saves the final state (trainer.lastCheckpoint), frees the GPU
 }
 ```
 
 Token datums take `number[]` or typed arrays (`{ tokens, weights }` for
 `losses.crossEntropy({ scale })`, `{ tokens, coefficients }` for `losses.linear()`);
-results decode to `Int32Array`/`Float32Array`. A failed op throws `TrainerOpError`
-(`code`: `trainer_lost`, `invalid_datum`, ...) from `result()`, and so does a refused
-POST (`budget_exceeded`, `datum_too_long`: an `APIError`) without using up its seq.
+results decode to `Int32Array`/`Float32Array`; one prompt may be given flat
+(`trainer.sample([5, 6], ...)`). Errors throw from `result()`: a failed op as `TrainerOpError`
+(`code`: `trainer_lost` with `details.checkpoint_id`, `invalid_datum`, `op_failed`, ...), a
+refused POST as its `APIError` (`budget_exceeded`, `datum_too_long`, `seq_conflict`), which
+uses up no seq. `close()` waits until the trainer is closed (`{ abort: true }` returns at once
+and fails the unfinished ops). `grad.trainers.resume` takes a `saveState()` result or a
+checkpoint id, and `create({ model })` an `export()` result to start the next stage.
 `CustomLoss` (a loss written in PyTorch) is Python only: it needs torch on the client.
 Here, write the gradient yourself as `coefficients` of a `losses.linear()` call.
 
