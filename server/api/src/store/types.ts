@@ -1613,11 +1613,11 @@ export interface TrainerRepository {
     opId: string,
     attempt: number,
   ): Promise<boolean>;
-  /** Runnable sample-lane ops queued (live snapshot, deadline ahead) and their worst-case tokens. */
+  /** Runnable sample-lane ops queued (live snapshot, deadline ahead), their worst-case tokens, and whether the oldest is seeded. */
   runnableSamples(
     trainerId: string,
     now: Date,
-  ): Promise<{ count: number; tokens: number }>;
+  ): Promise<{ count: number; tokens: number; headSeeded: boolean }>;
   /**
    * Marks running for `attempt` the oldest runnable sample-lane op and the
    * queued ones batching with it (same snapshot and sample_key; a null key
@@ -1643,7 +1643,7 @@ export interface TrainerRepository {
   expireSamples(
     now: Date,
     limit: number,
-  ): Promise<{ trainerIds: string[]; keys: string[] }>;
+  ): Promise<{ expired: number; trainerIds: string[]; keys: string[] }>;
   /** Fails every pending op (both lanes), or those in `statuses`; returns their request objects' keys. */
   failPending(
     trainerId: string,

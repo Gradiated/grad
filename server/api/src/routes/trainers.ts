@@ -285,6 +285,7 @@ export const registerTrainerRoutes = (
           workspaceOf(c, "runs:read"),
           c.req.valid("param").id,
           c.req.valid("query"),
+          c.req.raw.signal,
         ),
         200,
       ),
@@ -312,6 +313,7 @@ export const registerTrainerRoutes = (
           id,
           op_id,
           c.req.valid("query").wait,
+          c.req.raw.signal,
         ),
         200,
       );
@@ -345,6 +347,7 @@ export const registerTrainerRoutes = (
             c.req.valid("param").id,
             body.ids,
             body.wait_s,
+            c.req.raw.signal,
           ),
         },
         200,
@@ -508,6 +511,7 @@ export const registerTrainerRoutes = (
           principal,
           trainerJob(c.req.valid("param").id),
           c.req.valid("json"),
+          c.req.raw.signal,
         ),
         200,
       );
@@ -633,6 +637,7 @@ export const registerTrainerRoutes = (
           principal,
           trainerJob(c.req.valid("param").id),
           c.req.valid("json"),
+          c.req.raw.signal,
         ),
         200,
       );

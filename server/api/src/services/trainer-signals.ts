@@ -29,12 +29,13 @@ interface Waiter {
 export interface TrainerSignals {
   /**
    * The first non-null answer of `check`, re-run on every notification for
-   * `trainerId`; null once `timeoutMs` passed without one.
+   * `trainerId`; null once `timeoutMs` passed without one or `signal` aborts.
    */
   waitFor<T>(
     trainerId: string,
     timeoutMs: number,
     check: () => Promise<T | null>,
+    signal?: AbortSignal,
   ): Promise<T | null>;
   /** Ends every wait (they answer null) and stops listening. */
   close(): Promise<void>;
@@ -81,15 +82,22 @@ export const createTrainerSignals = (
   };
 
   return {
-    waitFor: async (trainerId, timeoutMs, check) => {
+    waitFor: async (trainerId, timeoutMs, check, signal) => {
+      if (signal?.aborted) return null;
       if (timeoutMs > 0) await listen();
       const deadline = Date.now() + timeoutMs;
       for (;;) {
+        if (signal?.aborted) return null;
         let wake = () => undefined as void;
         const woken = new Promise<void>((resolve) => {
           wake = resolve;
         });
         const waiter: Waiter = { woke: false, wake: () => wake() };
+        const onAbort = () => {
+          waiter.woke = true;
+          waiter.wake();
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
         const set = waiters.get(trainerId) ?? new Set<Waiter>();
         set.add(waiter);
         waiters.set(trainerId, set);
@@ -98,7 +106,7 @@ export const createTrainerSignals = (
           const answer = await check();
           if (answer !== null) return answer;
           const left = deadline - Date.now();
-          if (left <= 0 || closed) return null;
+          if (left <= 0 || closed || signal?.aborted) return null;
           if (!waiter.woke) {
             let timer: NodeJS.Timeout | undefined;
             await Promise.race([
@@ -116,6 +124,7 @@ export const createTrainerSignals = (
             clearTimeout(timer);
           }
         } finally {
+          signal?.removeEventListener("abort", onAbort);
           set.delete(waiter);
           if (set.size === 0) waiters.delete(trainerId);
         }

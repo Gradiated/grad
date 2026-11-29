@@ -41,6 +41,7 @@ export interface Trainer {
   step: number;
   next_seq: number;
   pending_ops: number;
+  closing: boolean;
   usage: { tokens: number; cost_usd: number };
   reserved_cost_usd: number;
   last_checkpoint: string | null;

@@ -25,9 +25,11 @@ const TRAINERS_FROM = `grad_jobs JOIN grad_trainers USING (id)
   ) pending ON true`;
 
 /** A queued sample-lane op the worker may take now (its snapshot live, its deadline ahead). */
-const RUNNABLE = `o.lane = 'sample' AND o.status = 'queued' AND o.deadline_at > $2::timestamptz
+const runnable = (alias = "o") =>
+  `${alias}.lane = 'sample' AND ${alias}.status = 'queued' AND ${alias}.deadline_at > $2::timestamptz
   AND EXISTS (SELECT 1 FROM grad_trainer_snapshots s
-              WHERE s.trainer_id = o.trainer_id AND s.seq = o.snapshot_seq AND s.status = 'live')`;
+              WHERE s.trainer_id = ${alias}.trainer_id AND s.seq = ${alias}.snapshot_seq AND s.status = 'live')`;
+const RUNNABLE = runnable();
 
 const toTrainer = (r: Row): TrainerRecord => ({
   ...toJob(r),
@@ -385,13 +387,21 @@ export const createTrainerRepository = (
     runnableSamples: async (trainerId, now) => {
       const row = first(
         await db.query(
-          `SELECT count(*)::int AS count, COALESCE(sum(max_tokens), 0)::bigint AS tokens
+          `SELECT count(*)::int AS count,
+                  COALESCE(sum(max_tokens), 0)::bigint AS tokens,
+                  COALESCE((SELECT o2.sample_key IS NULL FROM grad_trainer_ops o2
+                            WHERE o2.trainer_id = $1 AND ${runnable("o2")}
+                            ORDER BY o2.queue_order LIMIT 1), false) AS head_seeded
            FROM grad_trainer_ops o WHERE o.trainer_id = $1 AND ${RUNNABLE}`,
           [trainerId, now.toISOString()],
         ),
       );
 
-      return { count: n(row?.count), tokens: n(row?.tokens) };
+      return {
+        count: n(row?.count),
+        tokens: n(row?.tokens),
+        headSeeded: row?.head_seeded === true,
+      };
     },
 
     claimSamples: async (trainerId, attempt, maxTokens, now) => {
@@ -406,6 +416,8 @@ export const createTrainerRepository = (
       if (!head) return [];
       // The batch: the head, then (unless it runs alone) the queued ops of the
       // same snapshot and generation config, oldest first, within the budget.
+      // Guard the UPDATE with status='queued' and deadline_at > now so a
+      // concurrent deadline sweep cannot be overwritten back to 'running'.
       const rows = await db.query(
         `WITH batch AS (
            SELECT o.id, o.queue_order, sum(o.max_tokens) OVER (ORDER BY o.queue_order) AS running_total
@@ -415,7 +427,9 @@ export const createTrainerRepository = (
          )
          UPDATE grad_trainer_ops t SET status = 'running', attempt = $6, started_at = $2::timestamptz
          FROM batch
-         WHERE t.trainer_id = $1 AND t.id = batch.id AND (t.id = $3 OR batch.running_total <= $7)
+         WHERE t.trainer_id = $1 AND t.id = batch.id
+           AND t.status = 'queued' AND t.deadline_at > $2::timestamptz
+           AND (t.id = $3 OR batch.running_total <= $7)
          RETURNING t.*, batch.queue_order AS claim_order`,
         [
           trainerId,
@@ -443,7 +457,7 @@ export const createTrainerRepository = (
                  WHERE trainer_id = $1 AND lane = 'sample' AND status = 'queued'
                    AND ${"expiredBefore" in where ? "deadline_at <= $4::timestamptz" : "snapshot_seq = $4"}
                  FOR UPDATE) old
-           WHERE o.trainer_id = $1 AND o.id = old.id
+           WHERE o.trainer_id = $1 AND o.id = old.id AND o.status = 'queued'
            RETURNING old.request_key`,
           [
             trainerId,
@@ -469,12 +483,13 @@ export const createTrainerRepository = (
          SET status = 'failed', finished_at = $1::timestamptz, request = NULL, request_key = NULL,
              error = jsonb_build_object('code', 'deadline_exceeded', 'message',
                'This sample was still queued at its deadline (deadline_s), so it did not run and is not billed.')
-         FROM old WHERE o.trainer_id = old.trainer_id AND o.id = old.id
+         FROM old WHERE o.trainer_id = old.trainer_id AND o.id = old.id AND o.status = 'queued'
          RETURNING old.trainer_id, old.request_key`,
         [now.toISOString(), limit],
       );
 
       return {
+        expired: rows.length,
         trainerIds: [...new Set(rows.map((r) => String(r.trainer_id)))],
         keys: rows
           .map((r) => sn(r.request_key))
@@ -546,16 +561,20 @@ export const createTrainerRepository = (
         await db.query(
           `WITH idle AS (
              SELECT s.trainer_id, s.seq FROM grad_trainer_snapshots s
+             JOIN grad_jobs j ON j.id = s.trainer_id
              JOIN grad_trainers t ON t.id = s.trainer_id
+             LEFT JOIN grad_trainer_ops snap_op
+               ON snap_op.trainer_id = s.trainer_id AND snap_op.seq = s.seq AND snap_op.lane = 'train'
              WHERE s.status = 'live'
                AND COALESCE(s.last_sample_at, s.created_at) < $1::timestamptz - make_interval(secs => t.snapshot_ttl_s)
+               AND COALESCE(s.last_sample_at, snap_op.finished_at, s.created_at) < $1::timestamptz - make_interval(secs => t.snapshot_ttl_s)
                AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o
                                WHERE o.trainer_id = s.trainer_id AND o.lane = 'sample'
                                  AND o.snapshot_seq = s.seq AND o.status IN ('queued', 'running'))
-             LIMIT $2 FOR UPDATE OF s SKIP LOCKED
+             LIMIT $2 FOR UPDATE OF j, t, s SKIP LOCKED
            )
            UPDATE grad_trainer_snapshots s SET status = 'released', released_at = $1::timestamptz
-           FROM idle WHERE s.trainer_id = idle.trainer_id AND s.seq = idle.seq
+           FROM idle WHERE s.trainer_id = idle.trainer_id AND s.seq = idle.seq AND s.status = 'live'
            RETURNING s.seq`,
           [now.toISOString(), limit],
         )

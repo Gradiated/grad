@@ -573,4 +573,274 @@ describe("trainer phase 2", () => {
     expect(full.headers.get("retry-after")).toBe("1");
     expect(code(full)).toBe("sample_queue_full");
   }, 60_000);
+
+  it("counts snapshot idle TTL from when the snapshot becomes live, not when it was enqueued", async () => {
+    const trainer = await c.create({ snapshot_ttl_s: 60 });
+    expect((await c.submit(trainer.id, "snapshot", { seq: 1 })).status).toBe(
+      202,
+    );
+    // Trainer waits queued for 120 s (longer than snapshot_ttl_s) before a worker runs the snapshot op.
+    t.clock.advanceSeconds(120);
+    const job = await c.claim();
+    expect((await next(job, 0)).body.op?.type).toBe("snapshot");
+    await c.result(job, 1, { result: { snapshot: { seq: 1, step: 0 } } });
+
+    // 1 second after becoming live, it must NOT be released yet.
+    t.clock.advanceSeconds(1);
+    expect(await t.services.trainers.releaseIdleSnapshots(t.clock.now())).toBe(
+      0,
+    );
+    expect((await snapshots(trainer.id)).map((x) => x.seq)).toEqual([1]);
+
+    // After a full snapshot_ttl_s (60 s) past becoming live, it is released.
+    t.clock.advanceSeconds(60);
+    expect(await t.services.trainers.releaseIdleSnapshots(t.clock.now())).toBe(
+      1,
+    );
+    expect(await snapshots(trainer.id)).toEqual([]);
+  });
+
+  it("returns exact expired sample count, closes a closing trainer when its last sample expires, and re-parks on snapshot release", async () => {
+    const { trainer, job } = await live({ max_snapshots: 2 });
+    // 3 inline samples expire on 1 trainer -> exact count is 3 (not keys.length + trainerIds.length = 1).
+    await sample(trainer.id, 1, "exp-1", { deadline_s: 1 });
+    await sample(trainer.id, 1, "exp-2", { deadline_s: 1 });
+    await sample(trainer.id, 1, "exp-3", { deadline_s: 1 });
+    t.clock.advanceSeconds(2);
+    expect(await t.services.trainers.expireSamples(t.clock.now())).toBe(3);
+
+    // Park trainer, wake it with a sample, then release that snapshot -> trainer returns to parked.
+    const ckpt = await c.saveState(job, 1);
+    expect((await c.park(job, ckpt)).body.parked).toBe(true);
+    expect((await c.getTrainer(trainer.id)).status).toBe("parked");
+    await sample(trainer.id, 1, "wake-and-release");
+    expect((await c.getTrainer(trainer.id)).status).toBe("queued");
+    expect(
+      (
+        await t.json(`/v1/trainers/${trainer.id}/snapshots/1`, {
+          method: "DELETE",
+        })
+      ).status,
+    ).toBe(200);
+    expect((await c.getTrainer(trainer.id)).status).toBe("parked");
+
+    // Take a fresh snapshot 2, park, wake with a sample, call close(), then let sample expire -> closed (not stuck parked!).
+    expect((await c.submit(trainer.id, "snapshot", { seq: 2 })).status).toBe(
+      202,
+    );
+    const job2 = await c.claim();
+    expect((await next(job2, 1)).body.op?.seq).toBe(2);
+    await c.result(job2, 2, { result: { snapshot: { seq: 2, step: 0 } } });
+    const ckpt2 = await c.saveState(job2, 2);
+    expect((await c.park(job2, ckpt2)).body.parked).toBe(true);
+    await sample(trainer.id, 2, "wake-then-close", { deadline_s: 1 });
+    expect((await c.getTrainer(trainer.id)).status).toBe("queued");
+    await t.json(`/v1/trainers/${trainer.id}/close`, {
+      method: "POST",
+      body: {},
+    });
+    expect((await c.getTrainer(trainer.id)).closing).toBe(true);
+    t.clock.advanceSeconds(2);
+    expect(await t.services.trainers.expireSamples(t.clock.now())).toBe(1);
+    expect((await c.getTrainer(trainer.id)).status).toBe("closed");
+    expect(await snapshots(trainer.id)).toEqual([]);
+  });
+
+  it("releases snapshots when closeIdle closes a parked trainer", async () => {
+    const { trainer, job } = await live({ snapshot_ttl_s: 86_400 });
+    const ckpt = await c.saveState(job, 1);
+    expect((await c.park(job, ckpt)).body.parked).toBe(true);
+    t.clock.advanceSeconds(8 * 86_400);
+    expect(await t.services.trainers.closeIdle(t.clock.now())).toBe(1);
+    expect((await c.getTrainer(trainer.id)).status).toBe("closed");
+    expect(await snapshots(trainer.id)).toEqual([]);
+  });
+
+  it("writes large sample-lane payloads to S3 before acquiring the trainer row lock and cleans up on rejection", async () => {
+    const { trainer } = await live({ max_cost_usd: 100 });
+    const bigTokens = tensor(ramp(70_000), "int32"); // > 256 KiB base64 JSON
+    const putKeys: string[] = [];
+    const origPut = t.deps.storage.put.bind(t.deps.storage);
+    let concurrentReadDoneDuringPut = false;
+    t.deps.storage.put = async (key, data) => {
+      putKeys.push(key);
+      // While S3 put is in flight, a write lock on the trainer must NOT be held yet.
+      await t.deps.store.transaction(async () => {
+        const locked = await t.deps.store.trainers.lock(trainer.id);
+        concurrentReadDoneDuringPut = locked !== null;
+      });
+      return origPut(key, data);
+    };
+    try {
+      // Rejected by datum_too_long? No, continue prompt clamps; use a released snapshot so DB rejects after S3 put.
+      await t.json(`/v1/trainers/${trainer.id}/snapshots/1`, {
+        method: "DELETE",
+      });
+      const res = await t.json(
+        `/v1/trainers/${trainer.id}/snapshots/1/sample`,
+        {
+          method: "POST",
+          body: {
+            prompts: [
+              {
+                continue: {
+                  tokens: bigTokens,
+                  messages: [
+                    { role: "user", content: "hi" },
+                    { role: "assistant", content: "ok" },
+                    { role: "tool", content: "1" },
+                  ],
+                },
+              },
+            ],
+            max_tokens: 4,
+            request_key: "big-sample-released",
+          },
+        },
+      );
+      expect(res.status).toBe(409);
+      expect(code(res)).toBe("snapshot_released");
+      expect(concurrentReadDoneDuringPut).toBe(true);
+      // Orphaned S3 payload must be cleaned up.
+      expect(putKeys.length).toBe(1);
+      expect(await t.deps.storage.head(putKeys[0]!)).toBeNull();
+    } finally {
+      t.deps.storage.put = origPut;
+    }
+  });
+
+  it("never leaves a queued sample on a released snapshot when submitSample races releaseIdleSnapshots", async () => {
+    const { trainer } = await live({ snapshot_ttl_s: 60 });
+    t.clock.advanceSeconds(61);
+    const [sub, rel] = await Promise.all([
+      sample(trainer.id, 1, "race-key"),
+      t.services.trainers.releaseIdleSnapshots(t.clock.now()),
+    ]);
+    const snap = await t.deps.store.trainers.getSnapshot(trainer.id, 1);
+    if (sub.status === 202) {
+      // If sample won, snapshot MUST still be live (not released!).
+      expect(snap?.status).toBe("live");
+      expect(rel).toBe(0);
+    } else {
+      // If sweep won, sample MUST have been rejected with snapshot_released.
+      expect(sub.status).toBe(409);
+      expect(code(sub)).toBe("snapshot_released");
+      expect(snap?.status).toBe("released");
+      expect(rel).toBe(1);
+    }
+  });
+
+  it("skips gather_ms wait when the oldest runnable sample is seeded (runs alone)", async () => {
+    const { trainer, job } = await live();
+    const seeded = await sample(trainer.id, 1, "seeded-head", { seed: 42 });
+    expect(seeded.status).toBe(202);
+    const started = Date.now();
+    const claimed = await c.worker.call<{ ops: { id: string }[] }>(
+      `/v1/trainer-jobs/${job.id}/samples/claim`,
+      { ...c.worker.ref(job), max_tokens: 1_000_000, gather_ms: 500 },
+    );
+    const elapsed = Date.now() - started;
+    expect(claimed.body.ops.map((o) => o.id)).toEqual([seeded.body.id]);
+    expect(elapsed).toBeLessThan(350);
+  });
+
+  it("enforces exact max_snapshots under concurrent snapshot submissions", async () => {
+    const trainer = await c.create({ max_snapshots: 1 });
+    const results = await Promise.all([
+      c.submit(trainer.id, "snapshot", { seq: 1 }),
+      c.submit(trainer.id, "snapshot", { seq: 2 }),
+    ]);
+    const statuses = results.map((r) => r.status).sort();
+    expect(statuses).toEqual([202, 409]);
+    expect(await snapshots(trainer.id)).toHaveLength(1);
+  });
+
+  it("handles concurrent request_key retries and conflicts without 500s", async () => {
+    const { trainer } = await live();
+    const [a, b] = await Promise.all([
+      sample(trainer.id, 1, "dup-key"),
+      sample(trainer.id, 1, "dup-key"),
+    ]);
+    expect([a.status, b.status].sort()).toEqual([200, 202]);
+    expect(a.body.id).toBe(b.body.id);
+
+    const [c1, c2] = await Promise.all([
+      sample(trainer.id, 1, "conflict-key", { max_tokens: 4 }),
+      sample(trainer.id, 1, "conflict-key", { max_tokens: 5 }),
+    ]);
+    expect([c1.status, c2.status].sort()).toEqual([202, 409]);
+  });
+
+  it("never zombifies a deadline-expired sample op back to running when claimSamples races expireSamples", async () => {
+    const { trainer, job } = await live();
+    const op = await sample(trainer.id, 1, "expiry-race", { deadline_s: 1 });
+    expect(op.status).toBe(202);
+    // Exact boundary: claimSamples sees deadline_at > now - 1ms while expireSamples sees deadline_at <= now + 1ms.
+    const almostExpired = new Date(t.clock.now().getTime() + 999);
+    const justExpired = new Date(t.clock.now().getTime() + 1001);
+    const [claimed, expired] = await Promise.all([
+      t.deps.store.transaction(async () => {
+        await t.deps.store.trainers.lock(trainer.id);
+        return t.deps.store.trainers.claimSamples(
+          trainer.id,
+          job.attempt,
+          1_000_000,
+          almostExpired,
+        );
+      }),
+      t.deps.store.trainers.expireSamples(justExpired, 50),
+    ]);
+    const row = await t.deps.store.trainers.getOp(trainer.id, op.body.id);
+    if (claimed.length === 1) {
+      expect(row?.status).toBe("running");
+      expect(row?.request).not.toBeNull();
+      expect(expired.expired).toBe(0);
+    } else {
+      expect(row?.status).toBe("failed");
+      expect(row?.error?.code).toBe("deadline_exceeded");
+      expect(expired.expired).toBe(1);
+    }
+  });
+
+  it("aborts ops/wait promptly when the caller's AbortSignal fires", async () => {
+    const { trainer } = await live();
+    const pending = await sample(trainer.id, 1, "never-finishes");
+    const ac = new AbortController();
+    const started = Date.now();
+    const timer = setTimeout(() => ac.abort(), 50);
+    try {
+      const done = await t.services.trainers.waitOps(
+        "ws_a",
+        trainer.id,
+        [pending.body.id],
+        10,
+        ac.signal,
+      );
+      expect(done).toEqual([]);
+      expect(Date.now() - started).toBeLessThan(1_000);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  it("clamps oversized compute_ms and guards against negative ready_s clock skew", async () => {
+    const { trainer, job } = await live();
+    // Move clock backwards before ready_at: ready_s must never go negative.
+    t.clock.advanceSeconds(-60);
+    const tr = (await c.getTrainer(trainer.id)) as unknown as {
+      utilization: { train_s: number; sample_s: number; ready_s: number };
+    };
+    expect(tr.utilization.ready_s).toBeGreaterThanOrEqual(0);
+    t.clock.advanceSeconds(60);
+
+    // Oversized compute_ms (> int4 max) must not 500 Postgres.
+    const s = await sample(trainer.id, 1, "big-ms");
+    const [claimed] = (await claimSamples(job)).body.ops;
+    expect(claimed?.id).toBe(s.body.id);
+    const res = await sampleResult(job, s.body.id, {
+      compute_ms: 9_999_999_999,
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.accepted).toBe(true);
+  });
 });

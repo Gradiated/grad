@@ -48,7 +48,7 @@ const TRAINER_BODY_SLOTS = 4;
 /** Trainer op requests and worker results: binary tensors, their own gate. */
 const isTrainerPayload = (path: string): boolean =>
   path.startsWith("/v1/trainers/") ||
-  /^\/v1\/trainer-jobs\/[^/]+\/ops\//.test(path);
+  /^\/v1\/trainer-jobs\/[^/]+\/(ops|samples)\//.test(path);
 /** Large bodies handled at once per replica (src/http-guards.ts). */
 const LARGE_BODY_SLOTS = 2;
 
