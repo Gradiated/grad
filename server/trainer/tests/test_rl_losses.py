@@ -151,6 +151,90 @@ class PolicyGradientTests(TorchCase):
                     eng.forward_backward([Datum(tokens=d.tokens, **fields)], loss)
         self.assertTrue(all(p.grad is None for p in eng.params.values()))
 
+    def test_extreme_log_ratios_never_produce_nan_grads_or_non_finite_stats(self) -> None:
+        """Extreme logprobs - sampling_logprobs (>88.7 overflows fp32 exp) must not yield NaN
+        gradients on clipped PPO tokens or zero-advantage tokens, and stats must remain JSON-finite."""
+        import json
+        import numpy as np
+        import torch
+
+        from grad_trainer.losses import PPO, Datum, ImportanceSampling
+
+        # Direct tensor check: clipped token with huge positive log-ratio + zero-advantage token
+        lp = torch.tensor([-1.0, -1.0, -1.0], dtype=torch.float32, requires_grad=True)
+        slp = torch.tensor([-101.0, -1.0, -101.0], dtype=torch.float32)  # diff = +100
+        adv = torch.tensor([1.0, 1.0, 0.0], dtype=torch.float32)
+        w = torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32)
+        ppo = PPO(clip_low=0.2, clip_high=0.2)
+        val = ppo.terms(lp, {"w": w, "slp": slp, "adv": adv})
+        self.assertTrue(torch.isfinite(val))
+        val.backward()
+        self.assertTrue(torch.isfinite(lp.grad).all(), lp.grad)
+        self.assertEqual(float(lp.grad[0]), 0.0)  # clipped
+        self.assertAlmostEqual(float(lp.grad[1]), -1.0, places=5)
+        self.assertEqual(float(lp.grad[2]), 0.0)  # adv == 0
+
+        # ImportanceSampling with extreme ratio + adv == 0 must also stay finite
+        lp_is = torch.tensor([-1.0, -1.0], dtype=torch.float32, requires_grad=True)
+        val_is = ImportanceSampling().terms(
+            lp_is,
+            {"w": torch.ones(2), "slp": torch.tensor([-101.0, -1.0]), "adv": torch.tensor([0.0, 1.0])},
+        )
+        self.assertTrue(torch.isfinite(val_is))
+        val_is.backward()
+        self.assertTrue(torch.isfinite(lp_is.grad).all(), lp_is.grad)
+        self.assertEqual(float(lp_is.grad[0]), 0.0)
+
+        # End-to-end engine pass with extreme delta = -120 (train lp - slp = +120)
+        eng = engine()
+        base = rl_datums(eng, advantages=(1.0, 0.0), delta=-120.0)
+        out = eng.forward_backward(base, PPO())
+        json.dumps(out, allow_nan=False)  # raises ValueError on inf/NaN
+        self.assertTrue(all(torch.isfinite(p.grad).all() for p in eng.params.values()))
+        self.assertTrue(all(float(p.grad.abs().max()) == 0.0 for p in eng.params.values()))
+        self.assertAlmostEqual(out["kl_sample_train"], -120.0, places=2)
+
+    def test_ppo_boundary_gradients_are_exact_on_unclipped_sides(self) -> None:
+        """At r == 1 + clip_high with A < 0, and r == 1 - clip_low with A > 0, the PPO objective
+        is smooth and linear in r (unclipped), so d(-min(r*A, clip(r)*A))/d(lp) must be exact -A*r,
+        not half from torch.minimum's tie-split."""
+        import torch
+
+        from grad_trainer.losses import PPO
+
+        ppo = PPO(clip_low=0.2, clip_high=0.2)
+        for target_r, a in ((1.2, -1.0), (0.8, 1.0), (1.2, 1.0), (0.8, -1.0)):
+            lp = torch.tensor([math.log(target_r)], dtype=torch.float64, requires_grad=True)
+            val = ppo.terms(
+                lp,
+                {"w": torch.tensor([1.0], dtype=torch.float64), "slp": torch.tensor([0.0], dtype=torch.float64), "adv": torch.tensor([a], dtype=torch.float64)},
+            )
+            val.backward()
+            self.assertAlmostEqual(float(lp.grad.item()), -a * target_r, places=6, msg=(target_r, a))
+
+    def test_all_zero_weight_rl_datum_and_non_finite_scale(self) -> None:
+        import numpy as np
+
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.losses import PPO, CrossEntropy, Datum, ImportanceSampling, Linear
+
+        eng = engine()
+        d = rl_datums(eng)[0]
+        zero = Datum(
+            tokens=d.tokens,
+            weights=np.zeros_like(d.weights),
+            sampling_logprobs=np.zeros_like(d.sampling_logprobs),
+            advantages=np.zeros_like(d.advantages),
+        )
+        for loss in (ImportanceSampling(), PPO()):
+            out = eng.forward_backward([zero], loss)
+            self.assertEqual((out["loss"], out["trained_tokens"], out["weight_sum"]), (0.0, 0.0, 0.0))
+            self.assertTrue(all(p.grad is None for p in eng.params.values()))
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            for cls in (Linear, CrossEntropy, ImportanceSampling, PPO):
+                with self.assertRaisesRegex(RecipeDataError, "scale"):
+                    cls(scale=bad)
+
 
 class TemperatureTests(TorchCase):
     def test_forward_at_a_temperature_is_the_log_softmax_of_the_logits_over_it(self) -> None:

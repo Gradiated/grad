@@ -310,7 +310,8 @@ class LoraEngine:
                 trained += int(out.logprobs.numel())
                 for name, (reduction, v) in (stats(out.logprobs, out.values) if stats else {}).items():
                     if reduction == "max":
-                        maxima[name] = max(maxima.get(name, 0.0), float(v))
+                        fv = float(v)
+                        maxima[name] = max(maxima[name], fv) if name in maxima else fv
                     else:
                         sums[name] = sums.get(name, 0.0) + float(v)
         except BaseException:

@@ -17,12 +17,17 @@ so index 0 of every per-token array must be 0.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Protocol, Sequence
 
 import numpy as np
 
 from .errors import RecipeDataError
+
+# Clamp log-ratio before exp() so extreme off-policy divergence never overflows fp32 to inf/NaN
+# (exp(20) ~= 4.85e8 is far beyond any PPO clip bound and stays finite under multiplication and JSON).
+MAX_LOG_RATIO = 20.0
 
 
 @dataclass(frozen=True)
@@ -84,6 +89,12 @@ def _field(datums: Sequence[Datum], name: str, loss: str) -> list[np.ndarray]:
     return out
 
 
+def _check_scale(scale: float | None) -> float | None:
+    if scale is not None and not math.isfinite(scale):
+        raise RecipeDataError(f"loss scale must be finite, not {scale}.")
+    return scale
+
+
 class Linear:
     """``scale * sum(coefficients * logprobs)``: the surrogate a client-side custom loss reduces
     to (its gradient with respect to the log-probs of the datum's tokens), and a loss in its
@@ -93,7 +104,9 @@ class Linear:
     name = "linear"
 
     def __init__(self, scale: float = 1.0) -> None:
-        self.scale = scale
+        checked = _check_scale(float(scale))
+        assert checked is not None
+        self.scale = checked
 
     def prepare(self, datums: Sequence[Datum]) -> Prepared:
         c = _field(datums, "coefficients", self.name)
@@ -112,7 +125,7 @@ class CrossEntropy(Linear):
     name = "cross_entropy"
 
     def __init__(self, scale: float | None = None) -> None:
-        self.scale = scale  # type: ignore[assignment]
+        self.scale = _check_scale(None if scale is None else float(scale))  # type: ignore[assignment]
 
     def prepare(self, datums: Sequence[Datum]) -> Prepared:
         w = _field(datums, "weights", self.name)
@@ -138,23 +151,26 @@ class _PolicyGradient(CrossEntropy):
     def ratio(self, logprobs: Any, values: dict[str, Any]) -> Any:
         import torch
 
-        return torch.exp(logprobs - values["slp"])
+        return torch.exp(torch.clamp(logprobs - values["slp"], -MAX_LOG_RATIO, MAX_LOG_RATIO))
 
-    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
+    def _base_stats(self, lp: Any, values: dict[str, Any], r: Any) -> Stats:
         """``kl_sample_train`` (k1: mean of sampling - train log-prob, which can cancel),
         ``kl_sample_train_v2`` (half the mean square), ``sample_train_max_diff`` and the ratio's
         mean and max, Tinker's definitions over the tokens the loss reads."""
-        lp = logprobs.detach()
-        d = values["slp"] - lp
-        r = self.ratio(lp, values)
+        d = (values["slp"] - lp).double()
+        r64 = r.double()
         empty = d.numel() == 0
         return {
             "kl_sample_train": ("mean", d.sum()),
             "kl_sample_train_v2": ("mean", 0.5 * (d * d).sum()),
             "sample_train_max_diff": ("max", d.new_zeros(()) if empty else d.abs().max()),
-            "ratio_mean": ("mean", r.sum()),
-            "ratio_max": ("max", r.new_zeros(()) if empty else r.max()),
+            "ratio_mean": ("mean", r64.sum()),
+            "ratio_max": ("max", r64.new_zeros(()) if empty else r64.max()),
         }
+
+    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
+        lp = logprobs.detach()
+        return self._base_stats(lp, values, self.ratio(lp, values))
 
 
 class ImportanceSampling(_PolicyGradient):
@@ -180,24 +196,25 @@ class PPO(_PolicyGradient):
         self.clip_low = clip_low
         self.clip_high = clip_high
 
-    def _clipped(self, r: Any) -> Any:
-        import torch
-
-        return torch.clamp(r, 1.0 - self.clip_low, 1.0 + self.clip_high)
+    def _is_clipped(self, r: Any, adv: Any) -> Any:
+        return ((adv > 0) & (r > 1.0 + self.clip_high)) | ((adv < 0) & (r < 1.0 - self.clip_low))
 
     def terms(self, logprobs: Any, values: dict[str, Any]) -> Any:
         import torch
 
         r = self.ratio(logprobs, values)
         adv = values["adv"]
-        return (values["w"] * -torch.minimum(r * adv, self._clipped(r) * adv)).sum()
+        lo, hi = 1.0 - self.clip_low, 1.0 + self.clip_high
+        clipped = self._is_clipped(r, adv)
+        bound = torch.where(adv > 0, hi * adv, lo * adv)
+        surrogate = torch.where(clipped, bound, r * adv)
+        return (values["w"] * -surrogate).sum()
 
     def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
-        r = self.ratio(logprobs.detach(), values)
-        adv = values["adv"]
-        # The clipped side is the smaller one: its gradient is 0.
-        clipped = (self._clipped(r) * adv < r * adv).float()
-        return {**super().stats(logprobs, values), "clip_fraction": ("mean", clipped.sum())}
+        lp = logprobs.detach()
+        r = self.ratio(lp, values)
+        clipped = self._is_clipped(r, values["adv"]).double()
+        return {**self._base_stats(lp, values, r), "clip_fraction": ("mean", clipped.sum())}
 
 
 def from_wire(loss: dict[str, Any]) -> Loss:
