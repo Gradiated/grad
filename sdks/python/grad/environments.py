@@ -27,11 +27,14 @@ from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
 from . import _aio
+from .compaction import ContextCompactor
+from .mcp import MCPClient, MCPTool
 from .records import Task, Trajectory
 from .rubrics import Rubric, Scorer, coerce_rubric
 
 __all__ = [
     "Action",
+    "ContextCompactor",
     "Environment",
     "Observation",
     "ToolCall",
@@ -121,6 +124,7 @@ class Environment(Generic[H]):
     max_turns: int = 1
     system_prompt: str | None = None
     version: str | None = None
+    compaction: ContextCompactor | None = None
 
     def __init__(
         self,
@@ -130,6 +134,7 @@ class Environment(Generic[H]):
         max_turns: int | None = None,
         system_prompt: str | None = None,
         version: str | None = None,
+        compaction: ContextCompactor | None = None,
     ) -> None:
         self.rubric: Rubric | None = None if rubric is None else coerce_rubric(rubric)
         self.tasks = tasks
@@ -141,6 +146,10 @@ class Environment(Generic[H]):
             self.system_prompt = system_prompt
         if version is not None:
             self.version = version
+        if compaction is not None:
+            if not isinstance(compaction, ContextCompactor):
+                raise TypeError(f"compaction must be a ContextCompactor or None, got {type(compaction).__name__}.")
+            self.compaction = compaction
 
     def tools(self) -> list[dict[str, Any]] | None:
         """OpenAI tool definitions offered to the model (``None`` for none)."""
@@ -179,11 +188,16 @@ class Environment(Generic[H]):
         """A hash of what makes two evals of this environment comparable: the tool schemas,
         the system prompt, ``max_turns``, the rubric's items and weights and ``version``."""
         rubric = None if self.rubric is None else [(i.name, i.weight, type(i).__name__) for i in self.rubric.items]
-        blob = json.dumps(
-            {"tools": self.tools(), "system": self.system_prompt, "max_turns": self.max_turns, "rubric": rubric, "version": self.version},
-            sort_keys=True,
-            default=str,
-        )
+        payload: dict[str, Any] = {
+            "tools": self.tools(),
+            "system": self.system_prompt,
+            "max_turns": self.max_turns,
+            "rubric": rubric,
+            "version": self.version,
+        }
+        if self.compaction is not None:
+            payload["compaction"] = self.compaction.config_summary()
+        blob = json.dumps(payload, sort_keys=True, default=str)
         return "sha256:" + hashlib.sha256(blob.encode()).hexdigest()[:32]
 
     def rollout_groups(self, policy: Any, tasks: Any = None, **options: Any) -> list[list[Trajectory]]:
@@ -264,7 +278,11 @@ def _json_type(annotation: Any) -> dict[str, Any]:
 
 def tool_schema(fn: Callable[..., Any], *, skip: Sequence[str] = ()) -> dict[str, Any]:
     """An OpenAI ``function`` tool definition from a typed Python function and its docstring
-    (parameters named in ``skip`` are left out)."""
+    (or an :class:`grad.MCPTool`, whose JSON Schema is preserved directly; parameters named in
+    ``skip`` are left out for Python functions)."""
+    to_openai = getattr(fn, "to_openai_schema", None)
+    if callable(to_openai):
+        return dict(to_openai())
     sig = inspect.signature(fn)
     try:
         hints = typing.get_type_hints(fn)
@@ -303,8 +321,10 @@ class ToolsEnvironment(Environment[Any]):
 
     def __init__(
         self,
-        tools: Sequence[Callable[..., Any]],
+        tools: Sequence[Callable[..., Any]] = (),
         *,
+        mcp: MCPClient | Sequence[MCPClient] | None = None,
+        compaction: ContextCompactor | None = None,
         setup: Callable[[Task], Any] | None = None,
         teardown: Callable[[Any], Any] | None = None,
         tasks: Any = None,
@@ -314,17 +334,50 @@ class ToolsEnvironment(Environment[Any]):
         requirements: Sequence[str] | None = None,
         version: str | None = None,
     ) -> None:
-        super().__init__(rubric, tasks=tasks, max_turns=max_turns if max_turns is not None else (10 if tools else 1), system_prompt=system_prompt, version=version)
-        self.functions = {fn.__name__: fn for fn in tools}
-        if len(self.functions) != len(tools):
-            raise ValueError("Tool function names must be unique.")
+        mcp_clients: list[MCPClient] = []
+        if mcp is not None:
+            if isinstance(mcp, MCPClient):
+                mcp_clients = [mcp]
+            elif isinstance(mcp, Sequence) and not isinstance(mcp, (str, bytes)):
+                for item in mcp:
+                    if not isinstance(item, MCPClient):
+                        raise TypeError(f"mcp entries must be MCPClient instances, got {type(item).__name__}.")
+                    mcp_clients.append(item)
+            else:
+                raise TypeError(f"mcp must be an MCPClient or sequence of MCPClient instances, got {type(mcp).__name__}.")
+
+        mcp_tools: list[MCPTool] = []
+        for client in mcp_clients:
+            mcp_tools.extend(client.as_tools())
+
+        all_tools: list[Callable[..., Any]] = [*tools, *mcp_tools]
+        super().__init__(
+            rubric,
+            tasks=tasks,
+            max_turns=max_turns if max_turns is not None else (10 if all_tools else 1),
+            system_prompt=system_prompt,
+            version=version,
+            compaction=compaction,
+        )
+        self.mcp_clients: list[MCPClient] = mcp_clients
+        self.functions: dict[str, Callable[..., Any]] = {}
+        for fn in all_tools:
+            name = fn.__name__
+            if name in self.functions:
+                hint = " Pass prefix= to MCP.stdio/MCP.http to disambiguate." if mcp_clients else ""
+                raise ValueError(f"Tool function names must be unique (duplicate: {name!r}).{hint}")
+            self.functions[name] = fn
         self.requirements = [str(r) for r in (requirements or [])]
         self._setup = setup
         self._teardown = teardown
-        self._stateful = {name for name, fn in self.functions.items() if "state" in inspect.signature(fn).parameters}
+        self._stateful = {
+            name
+            for name, fn in self.functions.items()
+            if not isinstance(fn, MCPTool) and "state" in inspect.signature(fn).parameters
+        }
         if self._stateful and setup is None:
             raise ValueError(f"Tools {sorted(self._stateful)} take state=, so pass setup= (a function of the task that returns the state).")
-        self._schemas = [tool_schema(fn, skip=("state",)) for fn in tools]
+        self._schemas = [tool_schema(fn, skip=("state",)) for fn in all_tools]
 
     def check_requirements(self) -> None:
         """Raise when a declared requirement (the tools' or the rubric's) is not installed."""

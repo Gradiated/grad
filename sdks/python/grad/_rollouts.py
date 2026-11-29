@@ -246,6 +246,17 @@ class _Runner:
         step_rewards: list[float] = []
         for turn in range(max_turns):
             self.check_stop(r)
+            compacted_reset = False
+            if turn > 0:
+                compactor = getattr(env, "compaction", None)
+                if compactor is not None:
+                    compacted = self.env_call(r, compactor.compact, messages)
+                    if compacted.compacted:
+                        messages = compacted.messages
+                        compacted_reset = segment is not None
+                        segment = None
+                        with r.lock:
+                            r.traj.metrics["compactions"] = r.traj.metrics.get("compactions", 0.0) + 1.0
             request = TurnRequest(
                 messages=[dict(m) for m in messages],
                 tools=self.tools,
@@ -271,7 +282,7 @@ class _Runner:
             except Exception as exc:
                 raise _Fatal(exc) from exc
             self.check_stop(r)
-            segment = self.add_turn(r, segment, result, turn)
+            segment = self.add_turn(r, segment, result, turn, force_reset=compacted_reset)
             message = dict(result.message) if result.parsed else {"role": "assistant", "content": result.text}
             messages.append(message)
             with r.lock:
@@ -301,7 +312,7 @@ class _Runner:
             traj.reward = combine(_rubric_items(env.rubric, scores), scores)
         self.finish(r, reason, None)
 
-    def add_turn(self, r: _Rollout, segment: TokenSegment | None, result: TurnResult, turn: int) -> TokenSegment | None:
+    def add_turn(self, r: _Rollout, segment: TokenSegment | None, result: TurnResult, turn: int, *, force_reset: bool = False) -> TokenSegment | None:
         usage = r.traj.usage
         for key in ("prompt_tokens", "completion_tokens"):
             usage[key] = int(usage.get(key, 0)) + int(result.usage.get(key) or 0)
@@ -312,7 +323,7 @@ class _Runner:
             return None  # a message-level policy (OpenAI): no tokens to train on
         prompt = list(result.prompt_tokens)
         if segment is None or result.reset:
-            if segment is not None:
+            if segment is not None or force_reset:
                 r.traj.metrics["resets"] = r.traj.metrics.get("resets", 0.0) + 1
             segment = TokenSegment()
             segment.add(prompt)

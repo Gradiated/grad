@@ -37,6 +37,51 @@ env = environments.Tools(
 - **Flaky tools:** exceptions raised inside a tool function are returned to the model as a tool error message so the model can recover or retry.
 - **Requirements:** pass `requirements=["sympy>=1.12"]` to fail fast before rollouts start when a dependency is missing.
 
+### MCP tool binding (`MCP.stdio` and `MCP.http`)
+
+Mount Model Context Protocol (MCP) servers directly in `ToolsEnvironment` with zero extra mandatory dependencies (stdlib subprocess + `httpx` JSON-RPC 2.0):
+
+```python
+from grad import MCP, Rubric, Scorer, ToolsEnvironment
+
+with (
+    MCP.stdio("python", ["fs_server.py"], prefix="fs_", deny=["delete_all"]) as fs_mcp,
+    MCP.http("https://tools.internal/mcp", headers={"Authorization": "Bearer ..."}, prefix="kb_") as kb_mcp,
+):
+    env = ToolsEnvironment(
+        [my_local_tool],
+        mcp=[fs_mcp, kb_mcp],
+        rubric=Rubric([Scorer("ok", fn=grade)]),
+        max_turns=8,
+    )
+    groups = env.rollout_groups(trainer, tasks, group_size=8)
+```
+
+- **Transports:** `MCP.stdio(command, args=(), *, env=None, cwd=None, timeout_s=30.0)` speaks newline-delimited JSON-RPC 2.0 over stdin/stdout, drains stderr on a background thread without deadlocking, supports concurrent thread-safe calls, and terminates (`terminate` → wait → `kill`) on `close()` / context exit. `MCP.http(url, *, headers=None, timeout_s=30.0)` speaks Streamable HTTP with `Mcp-Session-Id` negotiation and parses both `application/json` and `text/event-stream` (SSE) responses.
+- **Filtering & safety:** `allow`, `deny`, `prefix` (avoids tool-name collisions across servers), and `max_output_chars` (default `16_000`, truncating oversized tool outputs cleanly). Tool `isError` responses and MCP transport errors are returned to the model as structured `{"error": ...}` tool messages so RL rollouts never crash.
+- **Direct reuse:** `server.as_tools()` returns callable `MCPTool` objects preserving each MCP tool's JSON Schema, compatible with both `env.rollout_groups(...)` and `client.evals.create(env=...)`.
+
+### Context compaction (`ContextCompactor`)
+
+Long-horizon multi-turn rollouts can automatically compact older history before hitting the model's context window:
+
+```python
+from grad import ContextCompactor, ToolsEnvironment
+
+compactor = ContextCompactor(
+    max_context_tokens=8192,
+    compact_at=0.8,
+    keep_recent_turns=4,
+    max_tool_output_chars=1000,
+    strategy="truncate_tools",  # or "sliding_window" | "summarize"
+)
+env = ToolsEnvironment([search, read_file], compaction=compactor, rubric=rubric, max_turns=16)
+```
+
+- **Strategies:** `truncate_tools` (default; replaces verbose older `role="tool"` messages with concise previews while keeping system prompt, initial user prompt, and the last `keep_recent_turns` turns intact), `sliding_window` (collapses older middle turns into one compact history marker while preserving assistant/tool-call pairing), and `summarize` (calls `summarizer(older_messages)` with automatic fallback to `sliding_window` on failure).
+- **Exact RL alignment:** whenever compaction triggers before a turn, the rollout runner sends a fresh prompt render (`tokens=None`) instead of an invalid `continue` and opens a clean new `TokenSegment` (incrementing `traj.metrics["compactions"]` and `traj.metrics["resets"]`). Every generated segment keeps exact `sampling_logprobs` for `Datum.from_trajectory` and `PPO`.
+- **Runnable recipes:** see [`examples/README.md`](../examples/README.md) (including `rl_mcp_agent.py`, `rl_tools_calculator.py`, `rl_math.py`, and `proxy_coding_agent.py`).
+
 ### Custom `Environment[H]`
 
 Subclass `grad.Environment[H]` for arbitrary multi-turn interaction (browsers, terminals, simulated APIs):

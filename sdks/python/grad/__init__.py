@@ -90,11 +90,27 @@ from ._version import __version__
 from .client import Grad
 from .environments import (
     Action,
+    ContextCompactor,
     Environment,
     Observation,
     ToolCall,
     ToolsEnvironment,
     environments,
+)
+from .compaction import CompactionResult
+from .mcp import MCP, MCPClient, MCPError, MCPTool
+from . import distillation
+from .distillation import (
+    DistillStepResult,
+    OnPolicyDistiller,
+    OpenAITeacher,
+    PromptDistiller,
+    SelfDistiller,
+    SnapshotTeacher,
+    TeacherScorer,
+    TrainerTeacher,
+    distillation_advantages,
+    distillation_advantages_async,
 )
 from . import policies
 from ._rollouts import EnvironmentHung, rollout_metrics
@@ -139,15 +155,32 @@ from .recipes import EvalSpec
 
 __all__ = [
     "Batch",
+    "CompactionResult",
+    "ContextCompactor",
+    "DistillStepResult",
     "EnvironmentHung",
     "Gate",
     "GateResult",
     "KL",
+    "MCP",
+    "MCPClient",
+    "MCPError",
+    "MCPTool",
+    "OnPolicyDistiller",
+    "OpenAITeacher",
+    "PromptDistiller",
+    "SelfDistiller",
     "Snapshot",
     "SnapshotInfo",
     "SnapshotProxy",
+    "SnapshotTeacher",
+    "TeacherScorer",
     "TokenSegment",
+    "TrainerTeacher",
     "combine",
+    "distillation",
+    "distillation_advantages",
+    "distillation_advantages_async",
     "mean_reward",
     "policies",
     "recompute_logprobs",

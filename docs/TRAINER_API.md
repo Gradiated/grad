@@ -158,6 +158,26 @@ A datum whose weights (or coefficients) are all 0, such as an RL group whose adv
 
 `current` (the trained adapter), `base` (the LoRA disabled in place), `initial` (the adapter the trainer started from: a `from_artifact`'s, swapped in place under `no_grad`; a fresh LoRA's is the base), or `snapshot:<seq>` (a live snapshot's frozen adapter, e.g. for `grad.recompute_logprobs` to recompute exact PPO denominators with the trainer's own forward kernel). Reference log-probs need no second model on the GPU: in Python, `grad.with_advantages(groups, ..., kl=grad.KL(trainer, coef=0.05, weights="initial"))` calls `forward` once on the same trainer to add a zero-centered KL penalty to action-token advantages and record `kl_policy_ref` / `kl_policy_ref_v2` in `batch.metrics`. For an SFT→RL stage, `initial` is the SFT adapter, which is the right reference, where `base` would be the raw base model.
 
+### On-Policy Distillation (OPD), Prompt Distillation & Self-Distillation (SDFT)
+
+`grad.distillation` (re-exported at top-level `grad`) turns student rollouts into per-token KL-shaped RL batches without adding mandatory dependencies:
+
+- **Teacher scorers (`TeacherScorer` protocol):**
+  - `TrainerTeacher(trainer, weights="base" | "initial" | "current" | "snapshot:<seq>" | Snapshot)`: scores student completion tokens via `trainer.forward(...)` (zero extra GPU memory when sharing the student trainer, or using a separate teacher `Trainer`; enforces snapshot-trainer ownership like `grad.KL`).
+  - `SnapshotTeacher(snapshot)`: scores via `snapshot.sample(..., max_tokens=1, prompt_logprobs=True)`.
+  - `OpenAITeacher(base_url, model, *, api_key=None, timeout_s=60.0)`: scores against any OpenAI-compatible same-tokenizer endpoint (vLLM / SGLang `POST /v1/completions` with `echo=True, max_tokens=0, logprobs=1`) with strict token-length and logprob validation.
+- **Advantage computation (`distillation_advantages` / `distillation_advantages_async`):**
+  - `mode="reverse_kl"` (default OPD): `a_t = kl_coef * (teacher_lp_t - student_lp_t)`.
+  - `mode="forward_kl"`: `a_t = kl_coef * (exp(clamp(teacher_lp_t - student_lp_t, -20, 20)) - 1)`.
+  - `mode="jsd"`: `a_t = kl_coef * 0.5 * (log(2) - log(1 + exp(student_lp_t - teacher_lp_t)))`.
+  - Supports `clip_kl`, backward `discount`, `reward_weight` blending with external rewards/group advantages, and `teacher_tokens_fn` / `teacher_messages_fn` (scores `[P_teacher, C]` and slices the exact last `len(C)` completion logprobs to align 1-to-1 with student tokens, including multi-turn and multi-segment trajectories).
+- **High-level drivers:**
+  - `OnPolicyDistiller(student, teacher, ...)` with `.prepare_datums(trajectories)` and `.step(prompts, sample=..., optim=...)`.
+  - `PromptDistiller(student, system_prompt=..., teacher_weights="base")` — student rolls out without the long system prompt (or with a short `student_system_prompt`), teacher scores with `system_prompt` prepended to bake prompt instructions into the LoRA.
+  - `SelfDistiller(student, hint_fn=..., teacher_weights="initial")` — SDFT: student rolls out on bare prompts while the teacher scores conditioned on `hint_fn(prompt)` (solutions, demonstrations, or rubrics).
+
+See [`examples/on_policy_distillation.py`](../examples/on_policy_distillation.py) and [`examples/README.md`](../examples/README.md) for runnable recipes (including DPO on the Trainer API, RL math, multimodal VLM, and sampler-vs-trainer numerics checks).
+
 ## Lifecycle
 
 ```
