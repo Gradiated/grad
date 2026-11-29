@@ -54,6 +54,22 @@ Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Mig
   The reward is `grad.combine(rubric, scores)`, the server's `combineScores` exactly. **Removed:**
   `StepOutcome` and `Trajectory.append_env_tokens` (0.1 stubs); `StatefulScorer` now serialises as a local code
   item.
+- **External harness proxy & ecosystem integrations (Python):**
+  - **Live Snapshot OpenAI + Anthropic capturing proxy (`grad.proxy.SnapshotProxy`):** `with snap.proxy() as p:`
+    (and `trainer.proxy()`, plus `python -m grad.cli proxy --trainer <id> [--snapshot <seq>]`) runs a stdlib
+    loopback HTTP server exposing `GET /v1/models`, `POST /v1/chat/completions` (OpenAI JSON + SSE), and
+    `POST /v1/messages` (Anthropic JSON + SSE with `system`, `thinking`, `tool_use`, and `tool_result`
+    translation) at `p.openai_url` and `p.anthropic_url`. Automatically detects multi-turn message extensions per
+    `X-Grad-Session` / `X-Session-Id` header, sends `continue` prompts to `snap.sample(...)`, and captures
+    token-aligned `Trajectory` objects (`p.trajectories()`, `p.reset_trajectories()`) ready for
+    `Datum.from_trajectory` / `with_advantages` / `PPO`.
+  - **`inspect-ai` model provider (`grad.integrations.inspect_ai`, extra `grad-sdk[inspect]`):**
+    `GradInspectModel`, `grad_model(...)`, and `@modelapi(name="grad")` registration run `inspect eval` against a
+    live `Snapshot`, `Trainer`, or OpenAI-compatible `grad` endpoint without adding required dependencies.
+  - **Pinned `verifiers` v1 environment adapter (`grad.integrations.verifiers`, extra `grad-sdk[verifiers]`):**
+    `from_verifiers(vf_env)` wraps `verifiers.v1` environments (`verifiers>=0.4.0,<0.5.0`, rejecting legacy v0
+    `<0.4.0`) as native `grad.Environment` instances compatible with `rollout_groups`, `with_advantages`, `PPO`,
+    and `client.evals.create(env=...)`.
 - **Trainer phase 2 across all four SDKs (Python, TypeScript, Go, Rust):** `losses.ImportanceSampling`,
   `losses.PPO(clip_low, clip_high)`, `Datum` `sampling_logprobs`/`advantages`, `temperature` on
   `forward`/`forward_backward`, `forward(weights="snapshot:<seq>")`, `trainer.snapshot()` (`Snapshot` with

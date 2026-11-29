@@ -221,3 +221,59 @@ See [`examples/workflows/agent-eval.yml`](../examples/workflows/agent-eval.yml) 
 | `eval_incomplete` | 409 | Calling `/complete` before all `tasks × models × samples` outputs are posted. |
 | `baseline_mismatch` | 422 | `baseline_eval` differs in dataset, version, rubric hash, env fingerprint, `samples`, `max_turns`, or `temperature`. |
 | `insufficient_paired_tasks` | 422 | Gating on fewer than 30 paired tasks. |
+
+## External harnesses and ecosystem integrations
+
+### Live Snapshot OpenAI + Anthropic capturing proxy
+
+Run unmodified agent harnesses (Claude Code, Codex, OpenCode, OpenAI SDK, Anthropic SDK, LangGraph) against a live training `Snapshot` and automatically capture token-aligned RL `Trajectory` objects with exact `sampling_logprobs`:
+
+```python
+with trainer.snapshot() as snap, snap.proxy(thinking="auto", preserve_thinking=False) as proxy:
+    # OpenAI clients:   OPENAI_BASE_URL=proxy.openai_url     (http://127.0.0.1:<port>/v1)
+    # Anthropic clients: ANTHROPIC_BASE_URL=proxy.anthropic_url (http://127.0.0.1:<port>)
+    run_external_agent(base_url=proxy.anthropic_url, session_id="ep-1")
+
+    trajs = proxy.trajectories()
+    for t in trajs:
+        t.reward = grade(t)
+    batch = grad.with_advantages([trajs])
+    trainer.forward_backward(batch, loss=losses.PPO())
+```
+
+- **Endpoints:** `GET /v1/models`, `POST /v1/chat/completions` (OpenAI non-streaming + SSE streaming), and `POST /v1/messages` (Anthropic non-streaming + SSE streaming, translating `system`, `thinking`, `tool_use`, and `tool_result` blocks).
+- **Automatic `continue` alignment:** sessions are keyed by `X-Grad-Session` or `X-Session-Id` (default `"default"`). Whenever a request's messages extend the session's previous turn, the proxy sends a `continue` prompt with the prior token segment and appends exact `(prompt_tokens, tokens, logprobs)` into `Trajectory.segments` (starting a new segment on `reset=True`). Starting a non-extending conversation archives the previous trajectory in that session.
+- **Zero extra dependencies:** runs on stdlib `ThreadingHTTPServer` bound to `127.0.0.1` by default, with a 16 MiB request body limit and OpenAI/Anthropic error envelopes. `trainer.proxy(...)` takes a fresh snapshot and releases it on exit.
+- **CLI:** launch from a terminal with `python -m grad.cli proxy --trainer trn_... [--snapshot SEQ] [--port 0] [--json]`.
+
+### `inspect-ai` model provider (`grad-sdk[inspect]`)
+
+Run UK AISI `inspect-ai` evaluations against a live `Snapshot`, `Trainer`, or deployed `grad` endpoint:
+
+```python
+from inspect_ai import eval
+from grad.integrations.inspect_ai import grad_model
+
+with trainer.snapshot() as snap:
+    eval(my_task, model=grad_model(snap))
+```
+
+- Install the optional extra with `pip install 'grad-sdk[inspect]'` (`inspect-ai>=0.3.0`).
+- `GradInspectModel` also registers `@modelapi(name="grad")` when `inspect_ai` is installed and accepts a `Snapshot`, `Trainer`, `policies.OpenAI(...)`, `base_url=...`, or a trainer id (`trn_...`).
+
+### `verifiers` v1 environment adapter (`grad-sdk[verifiers]`)
+
+Wrap any Prime `verifiers.v1` environment (`Env`, `SingleTurnEnv`, `MultiTurnEnv`, `ToolEnv`, sync or `async def`) as a native `grad.Environment`:
+
+```python
+import verifiers.v1 as vf
+from grad.integrations.verifiers import from_verifiers
+
+env = from_verifiers(vf_env)
+groups = env.rollout_groups(trainer, group_size=8)
+batch = grad.with_advantages(groups)
+ev = client.evals.create(env=env, models=[trainer], samples=3).wait()
+```
+
+- Install the optional extra with `pip install 'grad-sdk[verifiers]'`, pinned to `verifiers>=0.4.0,<0.5.0` (the v1 API introduced when Prime removed the legacy v0 API in `0.4.0`). Legacy `verifiers<0.4.0` is rejected with a clear `RuntimeError`.
+
