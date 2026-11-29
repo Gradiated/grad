@@ -71,12 +71,52 @@ real `grad-server` started by `tests/harness/stack.ts`.
 | Recipes | `recipes.sft/dpo/router/decisionModel/cartridge/embedding/distill/rewardModel`, `rollouts`, `adapters`, `splits`, `Context` |
 | Artifacts | `grad.artifacts.get/list/stream/delete`, `artifact.download(dest)` (streams to disk, verifies SHA-256), `grad.artifacts.upload(path, { base }).wait()` and `grad.artifacts.fromHf("hf://owner/name@rev", { base }).wait()` (an `ArtifactImportFailedError`, `code` `invalid_artifact` and `status` 422, names the file that failed validation), `artifact.provenance` |
 | Evals | `grad.evals.plan/create/get/list`, `ev.wait()` (runs local scorers), `ev.summaryTable()`, `(await ev.failures()).toDataset(name)`; `Rubric`, `Scorer`, `Judge`, `validators` |
+| Trainers | `grad.trainers.create/resume/get/list/close`, `trainer.forwardBackward/forward/optimStep/sample/saveState/export/render/close` (each an `OpFuture`), `Datum.fromSample`, `losses.crossEntropy/linear`, `optim.adamW` |
 | Keys, models | `grad.keys.create/list/revoke`, `grad.models.list()` |
 | Low level | `grad.api`: one typed method per OpenAPI operation |
 
 List calls return a `Paginator`: `await` it for the first page, `for await`
 it for every item, or `.all()` (bounded, 100,000 items by default). A server
 that repeats a cursor stops the listing with `PaginationLoopError`.
+
+## Custom training loops (Trainer)
+
+A trainer is a LoRA on one GPU worker that you drive op by op
+([docs/TRAINER_API.md](../../docs/TRAINER_API.md)). Every op method returns an
+`OpFuture` at once (`await fb.result()`, `fb.done`); the SDK sends the ops one at
+a time in `seq` order (retries reuse the seq, so they never run twice) and resolves
+every outstanding future with one long-poll, so queue the next op before reading a
+result:
+
+```ts
+import { Datum, Grad, optim } from "@gradiated/grad";
+
+const grad = new Grad();
+const trainer = await grad.trainers.create({ model: "qwen/qwen3-8b", maxCostUsd: 20 });
+try {
+  const chat = { messages: [{ role: "user", content: "Hi" }, { role: "assistant", content: "Hello!" }] } as const;
+  const fb = trainer.forwardBackward([chat]); // cross-entropy on the assistant turn
+  trainer.optimStep(optim.adamW({ lr: 5e-4 })); // queued right behind it
+  console.log((await fb.result()).loss);
+
+  const { results } = await trainer.sample([{ messages: [{ role: "user", content: "Hi" }] }], { maxTokens: 64 }).result();
+  const sample = results[0]!.samples[0]!; // tokens: Int32Array, logprobs: Float32Array
+  trainer.forwardBackward([Datum.fromSample(results[0]!, sample)]); // trains exactly what was sampled
+
+  const { checkpoint } = await trainer.saveState().result(); // resume later: grad.trainers.resume(checkpoint, { maxCostUsd })
+  const { artifact } = await trainer.export({ name: "my-lora" }).result();
+} finally {
+  await trainer.close(); // runs the ops already sent, saves the final state, frees the GPU
+}
+```
+
+Token datums take `number[]` or typed arrays (`{ tokens, weights }` for
+`losses.crossEntropy({ scale })`, `{ tokens, coefficients }` for `losses.linear()`);
+results decode to `Int32Array`/`Float32Array`. A failed op throws `TrainerOpError`
+(`code`: `trainer_lost`, `invalid_datum`, ...) from `result()`, and so does a refused
+POST (`budget_exceeded`, `datum_too_long`: an `APIError`) without using up its seq.
+`CustomLoss` (a loss written in PyTorch) is Python only: it needs torch on the client.
+Here, write the gradient yourself as `coefficients` of a `losses.linear()` call.
 
 ## Errors, retries, timeouts
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { adapters, Context, Judge, loggers, losses, optim, pooling, recipes, rollouts, Scorer, SecretRef, sources, splits, validators, type Grad } from "../src/index.js";
+import { adapters, Context, Datum, Judge, loggers, losses, optim, pooling, recipes, rollouts, Scorer, SecretRef, sources, splits, TrainerOpError, validators, type Grad } from "../src/index.js";
 import type {
   Artifact as ArtifactData,
   ArtifactImport as ArtifactImportData,
@@ -293,5 +293,136 @@ describe("shared parity fixture (tests/fixtures/wire/sdk-parity.json)", () => {
       "run_events.data[24].status": at(24, "completed").status,
       "run_events.data[24].run.last_interruption.reason": at(24, "completed").run.lastInterruption?.reason,
     }).toEqual(parity.expect);
+  });
+});
+
+/** tests/fixtures/wire/trainer-parity.json: every SDK sends these trainer requests and decodes these results alike. */
+interface TrainerParity {
+  trainer: { id: string };
+  requests: { case: string; method: string; path: string; idempotency_key: string | null; body: unknown; query?: Record<string, string> }[];
+  session: { case: string; path: string; body: unknown }[];
+  ops: Record<string, Record<string, unknown>>;
+  expect: Record<string, unknown>;
+}
+const trainerParity = wire<TrainerParity>("trainer-parity.json");
+const chat = [
+  { role: "user" as const, content: "What is 2 plus 2?" },
+  { role: "assistant" as const, content: "It is 4." },
+];
+
+describe("shared trainer parity fixture (tests/fixtures/wire/trainer-parity.json)", () => {
+  const T = `/v1/trainers/${trainerParity.trainer.id}`;
+
+  it("sends the fixture's create, resume, list and close requests", async () => {
+    const server = new FakeServer();
+    server.on("POST", "/v1/trainers", () => json(trainerParity.trainer, 202));
+    server.on("GET", "/v1/trainers", () => json({ data: [], next_cursor: null }));
+    server.on("POST", `${T}/close`, () => json(trainerParity.trainer));
+    const { grad } = makeGrad(server);
+    const table: Record<string, () => Promise<unknown>> = {
+      create: () =>
+        grad.trainers.create(
+          { model: "test/tiny-qwen3", maxCostUsd: 5, adapter: adapters.lora({ rank: 8, alpha: 16 }), idleTimeoutS: 120, autosaveEvery: 10, name: "parity-trainer" },
+          { idempotencyKey: "parity-trainer-key" },
+        ),
+      create_from_artifact: () => grad.trainers.create({ model: { name: "support-sft", version: "2026-11-27-1" }, maxCostUsd: 2 }),
+      resume: () => grad.trainers.resume("ckpt_0123456789abcdef01234567", { maxCostUsd: 3, name: "resumed" }),
+      list: () => grad.trainers.list({ search: "parity", limit: 10 }).pages().next(),
+      close_abort: () => grad.trainers.close(trainerParity.trainer.id, { abort: true }),
+    };
+    expect(Object.keys(table).sort()).toEqual(trainerParity.requests.map((c) => c.case).sort());
+    for (const c of trainerParity.requests) {
+      const before = server.calls.length;
+      await table[c.case]?.();
+      const sent = server.calls.slice(before).find((call) => call.method === c.method && call.url.pathname === c.path);
+      expect(sent, c.case).toBeDefined();
+      expect(sent?.body === undefined ? null : JSON.parse(sent.body), c.case).toEqual(c.body);
+      const key = sent?.headers.get("idempotency-key");
+      if (c.method === "GET") {
+        expect(Object.fromEntries(sent?.url.searchParams ?? []), c.case).toEqual(c.query);
+      } else if (c.idempotency_key !== null) expect(key, c.case).toBe(c.idempotency_key);
+    }
+  });
+
+  it("sends the fixture's session, in seq order", async () => {
+    const server = new FakeServer();
+    server.on("POST", "/v1/trainers", () => json(trainerParity.trainer, 202));
+    server.on("POST", `${T}/close`, () => json(trainerParity.trainer));
+    server.on("GET", `${T}/ops`, () => json({ data: [], next_cursor: null }));
+    for (const type of ["forward_backward", "forward", "optim_step", "sample", "save_state", "export", "render"]) {
+      server.on("POST", `${T}/${type}`, (call) => json({ ...trainerParity.ops.forward_backward, status: "queued", seq: (JSON.parse(call.body ?? "{}") as { seq: number }).seq }, 202));
+    }
+    const { grad } = makeGrad(server, { sleep: () => new Promise((r) => setTimeout(r, 1)) });
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const sample = { tokens: new Int32Array([7, 8, 9]) };
+    const session: Record<string, () => unknown> = {
+      forward_backward_tokens: () => trainer.forwardBackward([{ tokens: [5, 6, 7], weights: [0, 1, 0.5] }], losses.crossEntropy({ scale: 0.5 })),
+      forward_backward_linear: () => trainer.forwardBackward([{ tokens: new Int32Array([5, 6, 7]), coefficients: new Float32Array([0, -0.5, 2.25]) }], losses.linear()),
+      forward_backward_messages: () => trainer.forwardBackward([{ messages: chat, trainOn: "all_assistant", thinking: "off" }]),
+      forward_base: () => trainer.forward([{ tokens: [5, 6, 7] }], { weights: "base" }),
+      optim_step: () => trainer.optimStep(optim.adamW({ lr: 0.0001, betas: [0.9, 0.99], weightDecay: 0.01, gradClip: 0.5 })),
+      optim_step_defaults: () => trainer.optimStep(optim.adamW({ lr: 0.0005 })),
+      sample: () =>
+        trainer.sample([[5, 6], { messages: chat.slice(0, 1) }], { numSamples: 2, maxTokens: 8, temperature: 0.7, topP: 0.9, stop: ["\n", 151645], seed: 3 }),
+      sample_defaults: () => trainer.sample([{ tokens: [5, 6] }], { maxTokens: 4 }),
+      save_state: () => trainer.saveState({ name: "step-1" }),
+      export: () => trainer.export(),
+      render: () => trainer.render([{ messages: chat, trainOn: "last" }]),
+      forward_backward_from_sample: () => trainer.forwardBackward([Datum.fromSample([5, 6], sample)]),
+      close: () => trainer.close(),
+    };
+    expect(Object.keys(session)).toEqual(trainerParity.session.map((c) => c.case));
+    for (const c of trainerParity.session) await session[c.case]?.();
+    const sent = server.calls.filter((call) => call.method === "POST" && call.url.pathname.startsWith(`${T}/`));
+    expect(sent.map((call) => [call.url.pathname, JSON.parse(call.body ?? "null")])).toEqual(trainerParity.session.map((c) => [c.path, c.body]));
+  });
+
+  it("decodes the fixture's op results", async () => {
+    const server = new FakeServer();
+    server.on("POST", "/v1/trainers", () => json(trainerParity.trainer, 202));
+    const ops = trainerParity.ops;
+    const posts: Record<string, Record<string, unknown> | undefined> = {
+      forward_backward: ops.forward_backward, forward: ops.forward, optim_step: ops.optim_step, sample: ops.sample,
+      save_state: ops.save_state, export: ops.export, render: ops.render,
+    };
+    for (const [type, op] of Object.entries(posts)) server.on("POST", `${T}/${type}`, () => json(op, 202));
+    const { grad } = makeGrad(server);
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const fb = await trainer.forwardBackward([{ tokens: [1] }]).result();
+    const fwd = await trainer.forward([{ tokens: [1] }]).result();
+    const step = await trainer.optimStep(optim.adamW({ lr: 1e-4 })).result();
+    const smp = await trainer.sample([[1]], { maxTokens: 1 }).result();
+    const save = await trainer.saveState().result();
+    const exp = await trainer.export().result();
+    const ren = await trainer.render([{ messages: chat }]).result();
+    server.on("POST", `${T}/forward_backward`, () => json(ops.failed, 202));
+    const failed = (await trainer.forwardBackward([{ tokens: [1] }]).result().catch((e: unknown) => e)) as TrainerOpError;
+    const s0 = smp.results[0];
+    expect({
+      "forward_backward.loss": fb.loss,
+      "forward_backward.loss_sum": fb.lossSum,
+      "forward_backward.weight_sum": fb.weightSum,
+      "forward_backward.metrics.trained_tokens": fb.metrics.trainedTokens,
+      "forward_backward.metrics.token_accuracy": fb.metrics.tokenAccuracy,
+      "forward.logprobs[0]": [...(fwd.logprobs[0] ?? [])],
+      "forward.loss": fwd.loss,
+      "optim_step.step": step.step,
+      "optim_step.grad_norm": step.gradNorm,
+      "optim_step.skipped": step.skipped,
+      "sample.results[0].prompt_tokens": [...(s0?.promptTokens ?? [])],
+      "sample.results[0].samples[0].tokens": [...(s0?.samples[0]?.tokens ?? [])],
+      "sample.results[0].samples[0].logprobs": [...(s0?.samples[0]?.logprobs ?? [])],
+      "sample.results[0].samples[0].text": s0?.samples[0]?.text,
+      "sample.results[0].samples[0].finish_reason": s0?.samples[0]?.finishReason,
+      "save_state.checkpoint.id": save.checkpoint.id,
+      "save_state.checkpoint.step": save.checkpoint.step,
+      "export.artifact.name": exp.artifact.name,
+      "export.artifact.version": exp.artifact.version,
+      "render.data[0].tokens": [...(ren.data[0]?.tokens ?? [])],
+      "render.data[0].weights": [...(ren.data[0]?.weights ?? [])],
+      "render.data[0].truncated": ren.data[0]?.truncated,
+      "failed.code": failed.code,
+      "failed.checkpoint_id": failed.details.checkpoint_id,
+    }).toEqual(trainerParity.expect);
   });
 });

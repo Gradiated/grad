@@ -55,6 +55,33 @@ export {
   type SourceProvider,
 } from "./resources/sources.js";
 export {
+  Datum,
+  decodeTensor,
+  float32Tensor,
+  int32Tensor,
+  OpFuture,
+  Trainer,
+  TrainerOpError,
+  TrainersResource,
+  type AdamWInput,
+  type DatumInput,
+  type ExportOutput,
+  type FloatArray,
+  type ForwardBackwardOutput,
+  type ForwardOutput,
+  type LossInput,
+  type MessagesDatum,
+  type OptimStepOutput,
+  type PromptInput,
+  type RenderOutput,
+  type Sample,
+  type SampleOutput,
+  type SaveStateOutput,
+  type TokenArray,
+  type TokenDatum,
+  type TrainerOptions,
+} from "./resources/trainers.js";
+export {
   Checkpoint,
   CheckpointsResource,
   Run,
@@ -82,6 +109,8 @@ export {
   LIST_RUN_CHECKPOINTS_LIMIT_MAX,
   LIST_RUN_METRICS_LIMIT_MAX,
   LIST_RUNS_LIMIT_MAX,
+  LIST_TRAINER_OPS_LIMIT_MAX,
+  LIST_TRAINERS_LIMIT_MAX,
   LIST_USAGE_LIMIT_MAX,
 } from "./generated/client.js";
 export { newIdempotencyKey, SDK_VERSION, type RawResponse, type RequestOptions, type ServerSentEvent, type SSEOptions, type StreamOptions } from "./transport.js";

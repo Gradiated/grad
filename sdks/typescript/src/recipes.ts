@@ -40,9 +40,12 @@ export const splits = {
   random: split("random"),
 };
 
-/** The loss each recipe trains with; only its parameters are tunable in v0. */
+/** The loss each recipe trains with (only its parameters are tunable), and a trainer's `forwardBackward` losses. */
 export const losses = {
-  crossEntropy: (options: { reduction?: "per_example" | "per_token" } = {}) => ({ kind: "cross_entropy" as const, ...options }),
+  /** `reduction` is a recipe option; `scale` (default 1 / the call's weight sum) a trainer's. */
+  crossEntropy: (options: { reduction?: "per_example" | "per_token"; scale?: number } = {}) => ({ kind: "cross_entropy" as const, ...options }),
+  /** A trainer loss: `scale * sum(coefficients * logprob)` over token datums' `coefficients` (scale 1 by default). */
+  linear: (options: { scale?: number } = {}) => ({ kind: "linear" as const, ...options }),
   dpo: (options: { beta?: number } = {}) => ({ kind: "dpo" as const, ...options }),
   infoNCE: (options: { temp?: number } = {}) => ({ kind: "infonce" as const, ...options }),
   topKKLDistill: (options: { topK?: number } = {}): LossSpec => ({ kind: "top_k_kl_distill", ...options }),
@@ -62,9 +65,9 @@ export const rollouts = {
   }),
 };
 
-/** AdamW settings (`lr` here is the same as the recipe's `lr`). */
+/** AdamW settings (`lr` here is the same as the recipe's `lr`; `eps` is a trainer's, 1e-8 by default). */
 export const optim = {
-  adamW: (options: { lr?: number; betas?: [number, number]; weightDecay?: number; gradClip?: number } = {}) => ({ kind: "adamw" as const, ...options }),
+  adamW: (options: { lr?: number; betas?: [number, number]; eps?: number; weightDecay?: number; gradClip?: number } = {}) => ({ kind: "adamw" as const, ...options }),
 };
 
 /** Embedding pooling. */
@@ -182,7 +185,8 @@ const common = (options: CommonRecipeOptions): Partial<RecipeSpec> => {
   if (options.evalEvery === "auto") delete out.evalEvery;
   if (options.evals !== undefined) out.evals = options.evals.map(checkpointEval);
   if (options.optimizer !== undefined) {
-    const { lr, kind, betas, weightDecay, gradClip } = options.optimizer;
+    const { lr, kind, betas, eps, weightDecay, gradClip } = options.optimizer;
+    if (eps !== undefined && eps !== 1e-8) throw usage("optim.adamW({ eps }) is a trainer setting; recipes train with eps 1e-8.");
     if (lr !== undefined) {
       if (options.lr !== undefined && options.lr !== lr) throw usage(`lr ${String(options.lr)} conflicts with optim.adamW({ lr: ${lr} }).`);
       out.lr = lr;
@@ -216,6 +220,7 @@ export const recipes = {
   sft: (options: CommonRecipeOptions & { mergeOnExport?: boolean; loss?: ReturnType<typeof losses.crossEntropy> } = {}): Recipe => {
     const fields = build("sft", options, ["mergeOnExport", "loss"]);
     const reduction = fromLoss("sft", "reduction", options.reduction, options.loss?.reduction);
+    if (options.loss?.scale !== undefined) throw usage("recipes.sft(): loss scale is a trainer setting; recipes use reduction.");
     if (options.mergeOnExport !== undefined) {
       const adapter = fields.adapter ?? { kind: "lora" };
       if (adapter.kind !== "lora") throw usage("mergeOnExport needs a LoRA adapter.");

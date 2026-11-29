@@ -22,6 +22,7 @@ import { EvalsResource } from "./resources/evals.js";
 import { KeysResource, ModelsResource, UsageResource } from "./resources/misc.js";
 import { CheckpointsResource, RunsResource } from "./resources/runs.js";
 import { SecretsResource, SourcesResource } from "./resources/sources.js";
+import { TrainersResource } from "./resources/trainers.js";
 
 export interface GradOptions {
   /** API key (default: the selected profile, GRADIATED_API_KEY, then the default profile). `""` talks to a server without authentication. */
@@ -158,6 +159,29 @@ class LazyTransport implements TransportLike {
     yield* (await this.ready()).sse(spec, options);
   }
 
+  /** A transport for presigned URLs on `target`'s origin: no API key, no default headers. */
+  private async keyless(url: string): Promise<{ transport: Transport; path: string }> {
+    const { config } = await this.resolve();
+    const target = new URL(url, `${config.baseURL.replace(/\/+$/, "")}/`);
+    const transport = new Transport({
+      baseURL: target.origin,
+      apiKey: undefined,
+      timeoutMs: this.options.timeoutMs,
+      maxRetries: this.options.maxRetries,
+      fetch: this.options.fetch,
+      userAgent: this.options.userAgent,
+      sleep: this.options.sleep,
+      random: this.options.random,
+    });
+    return { transport, path: `${target.pathname}${target.search}` };
+  }
+
+  /** GETs JSON from a presigned URL without the API key (large trainer op results). */
+  async presignedJson(url: string, options?: RequestOptions): Promise<unknown> {
+    const { transport, path } = await this.keyless(url);
+    return transport.json({ method: "GET", path }, options);
+  }
+
   /** PUTs to an upload URL without the API key (presigned S3 or the server's signed blob route). */
   async upload(url: string, headers: Record<string, string>, file: { path: string; sizeBytes: number }, options?: RequestOptions): Promise<RawResponse> {
     const { config } = await this.resolve();
@@ -203,6 +227,8 @@ export class Grad {
   readonly secrets: SecretsResource;
   readonly sources: SourcesResource;
   readonly usage: UsageResource;
+  /** Trainers: a LoRA on one GPU that you drive op by op (custom training loops). */
+  readonly trainers: TrainersResource;
   readonly #transport: LazyTransport;
   readonly #core: Core;
 
@@ -220,6 +246,7 @@ export class Grad {
       transport: this.#transport,
       poll,
       upload: (url, headers, file, request) => this.#transport.upload(url, headers, file, request),
+      presignedJson: (url, request) => this.#transport.presignedJson(url, request),
       baseURL: async () => (await this.#transport.resolve()).config.baseURL,
     };
     this.models = new ModelsResource(this.#core);
@@ -233,6 +260,7 @@ export class Grad {
     this.secrets = new SecretsResource(this.#core);
     this.sources = new SourcesResource(this.#core);
     this.usage = new UsageResource(this.#core);
+    this.trainers = new TrainersResource(this.#core);
   }
 
   /** The base URL and key source this client resolved (the key itself is never returned). */

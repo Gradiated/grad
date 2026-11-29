@@ -1,6 +1,6 @@
 // Type-level check that the documented TypeScript snippets compile (run by `tsc --noEmit`).
 // Deviations from the docs are commented inline.
-import { Context, Grad, Judge, Rubric, Scorer, Trajectory, recipes, validators } from "../src/index.js";
+import { Context, Datum, Grad, Judge, Rubric, Scorer, Trajectory, optim, recipes, validators } from "../src/index.js";
 
 export const quickstart = async () => {
   const grad = new Grad();
@@ -133,4 +133,26 @@ export const benchmarkRegression = async () => {
     .create({ name: "sql-agent-regressions", models: ["qwen/qwen3-8b", "sql-agent@latest"], dataset: gsm8k, baseline: "qwen/qwen3-8b" })
     .wait();
   console.log(ev.summaryTable());
+};
+
+// README "Custom training loops (Trainer)".
+export const trainerLoop = async () => {
+  const grad = new Grad();
+  const trainer = await grad.trainers.create({ model: "qwen/qwen3-8b", maxCostUsd: 20 });
+  try {
+    const chat = { messages: [{ role: "user", content: "Hi" }, { role: "assistant", content: "Hello!" }] } as const;
+    const fb = trainer.forwardBackward([chat]);
+    trainer.optimStep(optim.adamW({ lr: 5e-4 }));
+    console.log((await fb.result()).loss);
+
+    const { results } = await trainer.sample([{ messages: [{ role: "user", content: "Hi" }] }], { maxTokens: 64 }).result();
+    const sample = results[0]!.samples[0]!;
+    trainer.forwardBackward([Datum.fromSample(results[0]!, sample)]);
+
+    const { checkpoint } = await trainer.saveState().result();
+    const { artifact } = await trainer.export({ name: "my-lora" }).result();
+    return { checkpoint, artifact };
+  } finally {
+    await trainer.close();
+  }
 };
