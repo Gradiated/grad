@@ -310,6 +310,42 @@ class WorkerSchedulerTests(TorchCase):
         self.assertEqual(sample_results["smp_big"]["error"]["code"], "result_too_large")
         self.assertEqual(sample_results["smp_ok"]["status"], "done")
 
+    def test_ops_next_and_samples_claim_retry_transient_outages_via_until_answered(self) -> None:
+        from grad_trainer.worker import ServerError
+
+        ensure_tiny_models()
+        next_calls = 0
+        until_whats: list[str] = []
+
+        def handle(suffix: str, payload: dict[str, Any]) -> dict[str, Any]:
+            nonlocal next_calls
+            if suffix == "ready":
+                return {}
+            if suffix == "states":
+                return {"checkpoint_id": "ckpt_retry"}
+            if suffix == "ops/next":
+                next_calls += 1
+                if next_calls <= 2:
+                    raise ServerError(503, "database_unavailable", "http://srv/ops/next", "db restarting")
+                return {"op": None, "close": True, "samples": 0, "snapshots": []}
+            raise AssertionError(f"unexpected call {suffix}")
+
+        class _RetryingWorker(_FakeTrainerWorker):
+            def _until_answered(self, what: str, call: Any) -> Any:
+                until_whats.append(what)
+                while True:
+                    try:
+                        return call()
+                    except ServerError as exc:
+                        if exc.status < 500:
+                            raise
+
+        worker = _RetryingWorker(handle)
+        out = serve(worker, self._job(), _FakeState(), self.tmpdir())
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(next_calls, 3)
+        self.assertTrue(any(w.startswith("ops/next") for w in until_whats), until_whats)
+
 
 if __name__ == "__main__":
     unittest.main()

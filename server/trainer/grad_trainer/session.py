@@ -539,7 +539,12 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         return dict(op.get("request") or {})
 
     def take(after_seq: int, wait_s: float) -> dict[str, Any]:
-        out = worker._post(state, "ops/next", {"after_seq": after_seq, "wait_s": wait_s}, attempts=5)
+        def _next() -> dict[str, Any]:
+            if state.stop.is_set():
+                return {}
+            return worker._post(state, "ops/next", {"after_seq": after_seq, "wait_s": wait_s}, attempts=3)
+
+        out = worker._until_answered(f"ops/next after seq {after_seq}", _next)
         op = out.get("op")
         if op:
             req = _download_request(op, f"op-{op['seq']}")
@@ -628,12 +633,17 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
     def run_sample_batch() -> bool:
         """Claim and run one sample-lane batch; returns True if draining aborted it."""
         nonlocal fetcher, idle_since
-        claimed = worker._post(
-            state,
-            "samples/claim",
-            {"max_tokens": int(engine.sample_batch_tokens), "gather_ms": 50},
-            attempts=5,
-        )
+        def _claim_samples() -> dict[str, Any]:
+            if state.stop.is_set():
+                return {"ops": []}
+            return worker._post(
+                state,
+                "samples/claim",
+                {"max_tokens": int(engine.sample_batch_tokens), "gather_ms": 50},
+                attempts=3,
+            )
+
+        claimed = worker._until_answered("samples/claim", _claim_samples)
         sample_ops = list(claimed.get("ops") or [])
         if not sample_ops:
             return False
