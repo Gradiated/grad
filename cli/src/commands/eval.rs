@@ -281,12 +281,11 @@ fn print_summary(out: &Out, ev: &EvalRun) {
 }
 
 fn escape_md_inline(text: &str) -> String {
-    text.replace('\r', " ").replace('\n', " ").replace('`', "'")
+    text.replace(['\r', '\n'], " ").replace('`', "'")
 }
 
 fn escape_md_cell(text: &str) -> String {
-    text.replace('\r', " ")
-        .replace('\n', " ")
+    text.replace(['\r', '\n'], " ")
         .replace('|', r"\|")
         .replace('`', "'")
 }
