@@ -236,7 +236,7 @@ class LoraEngine:
         try:
             for out in self._micro(datums, prepared.arrays["mask"], values, grad=backward, abort=abort):
                 value = loss.terms(out.logprobs, out.values)
-                if backward:
+                if backward and value.requires_grad:  # a micro-batch the loss reads no token of adds nothing
                     (value * prepared.scale).backward()
                 loss_sum += float(value.detach())
                 correct += float(out.correct.sum())

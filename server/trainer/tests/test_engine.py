@@ -122,6 +122,29 @@ class LossTests(TorchCase):
         for name, param in whole.params.items():
             torch.testing.assert_close(param.grad, split.params[name].grad, rtol=1e-5, atol=1e-7)
 
+    def test_a_call_or_micro_batch_that_reads_no_token_adds_nothing_and_does_not_fail(self) -> None:
+        # All-zero weights (a chat cut before its answer), or a custom loss whose gradient is 0
+        # on a datum, used to crash the session ("element 0 of tensors does not require grad").
+        import numpy as np
+        import torch
+
+        from grad_trainer.losses import CrossEntropy, Datum, Linear
+
+        eng, ref = engine(), engine()
+        eng.micro_batch_tokens = ref.micro_batch_tokens = 32  # the zero datum gets a micro-batch of its own
+        datums = [eng.render(r["messages"])[0] for r in RECORDS[:2]]
+        zero = Datum(tokens=datums[0].tokens, weights=np.zeros(len(datums[0].tokens), np.float32))
+        nothing = eng.forward_backward([zero], CrossEntropy())
+        self.assertEqual((nothing["loss"], nothing["trained_tokens"], nothing["weight_sum"]), (0.0, 0.0, 0.0))
+        self.assertTrue(all(p.grad is None for p in eng.params.values()))
+        coefficients = Datum(tokens=zero.tokens, coefficients=zero.weights)
+        self.assertEqual(eng.forward_backward([coefficients], Linear())["trained_tokens"], 0.0)
+        scale = 1 / sum(float(d.weights.sum()) for d in datums)
+        eng.forward_backward([zero, *datums], CrossEntropy(scale))
+        ref.forward_backward(datums, CrossEntropy(scale))
+        for name, param in eng.params.items():
+            torch.testing.assert_close(param.grad, ref.params[name].grad, rtol=1e-5, atol=1e-7)
+
     def test_a_failed_or_aborted_call_leaves_the_pending_gradient_as_it_was(self) -> None:
         import numpy as np
         import torch
