@@ -11,6 +11,7 @@ dimensions; no download).
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shutil
@@ -35,11 +36,11 @@ _built: dict[str, Path] = {}
 
 def build(name: str) -> Path:
     """The tiny model of ``name`` (random weights, the dev Qwen3 tokenizer), built once."""
-    if name not in _built:
+    if name not in _built or not _built[name].is_dir():
         _built[name] = _build(name)
     # TorchCase re-registers the dev models in GRAD_MODEL_PATHS per class: add these each time.
     paths = json.loads(os.environ.get("GRAD_MODEL_PATHS", "{}"))
-    paths.update({ARCHS[n][0]: str(p) for n, p in _built.items()})
+    paths.update({ARCHS[n][0]: str(p) for n, p in _built.items() if p.is_dir()})
     os.environ["GRAD_MODEL_PATHS"] = json.dumps(paths)
     return _built[name]
 
@@ -62,16 +63,12 @@ def _build(name: str) -> Path:
     torch.manual_seed(0)
     model = getattr(transformers, raw["architectures"][0])(config)
     root = Path(tempfile.mkdtemp(prefix=f"grad-tiny-{name}-"))
+    atexit.register(shutil.rmtree, root, True)
     model.save_pretrained(str(root))
     for item in tokenizer_dir.iterdir():
         if item.name.startswith(("tokenizer", "special_tokens", "chat_template")):
             shutil.copy(item, root / item.name)
     return root
-
-
-def tearDownModule() -> None:
-    for path in _built.values():
-        shutil.rmtree(path, ignore_errors=True)
 
 
 def resolved(name: str):
