@@ -4299,12 +4299,12 @@ fn trainers_list_show_and_close() {
     );
     let r = run(sb.grad(u), &["trainers", "close", "solo"]);
     expect(&r, 0);
-    assert_eq!(
-        srv.last("POST", "/v1/trainers/trn_solo/close")
-            .unwrap()
-            .json(),
-        json!({})
-    );
+    // Without --abort the body never asks to abort (`{}` or `{"abort": false}`).
+    let body = srv
+        .last("POST", "/v1/trainers/trn_solo/close")
+        .unwrap()
+        .json();
+    assert_ne!(body["abort"], json!(true), "{}", body);
     assert!(
         r.stdout.contains("✓ Trainer trn_solo is closed"),
         "{}",

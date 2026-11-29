@@ -114,6 +114,9 @@ export const TrainersPage = () => {
   );
 };
 
+/** An op's run time: most take well under a second, so "0.18s" below 10 s. */
+const took = (ms: number): string => (ms >= 0 && ms < 10_000 ? `${(ms / 1000).toFixed(2)}s` : duration(ms));
+
 /** One line for an op's outcome: its error, or the result's headline number. */
 export const opOutcome = (op: TrainerOp): string => {
   if (op.error) return `${op.error.code}: ${op.error.message}`;
@@ -322,7 +325,7 @@ const Ops = ({ trainer, onChange }: { trainer: Trainer; onChange: () => void }) 
                 </td>
                 <td className="right num">{op.usage.tokens > 0 ? compact(op.usage.tokens) : "—"}</td>
                 <td className="muted num" title={op.startedAt ? `${dateTime(op.startedAt)} → ${dateTime(op.finishedAt)}` : `submitted ${dateTime(op.createdAt)}`}>
-                  {op.startedAt ? `${time(op.startedAt)} → ${op.finishedAt ? `${time(op.finishedAt)} (${duration(Date.parse(op.finishedAt) - Date.parse(op.startedAt))})` : "running"}` : "waiting"}
+                  {op.startedAt ? `${time(op.startedAt)} → ${op.finishedAt ? `${time(op.finishedAt)} (${took(Date.parse(op.finishedAt) - Date.parse(op.startedAt))})` : "running"}` : "waiting"}
                 </td>
               </tr>
             ))}

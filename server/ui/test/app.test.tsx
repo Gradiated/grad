@@ -1039,7 +1039,7 @@ describe("trainers", () => {
     expect(rows[0]).toMatch(/sample.*queued.*waiting/);
     expect(rows[1]).toContain("invalid_datum: weights[0] must be 0");
     expect(rows[2]).toContain("step 12 · grad_norm 0.8125");
-    expect(rows[3]).toMatch(/loss 2\.346 · 3\.8K trained tokens.*4\.1K.*\(2s\)/);
+    expect(rows[3]).toMatch(/loss 2\.346 · 3\.8K trained tokens.*4\.1K.*\(2\.00s\)/);
     expect(rows[4]).toContain("checkpoint ckpt_aaaabbbbccccddddeeeeffff");
     expect(byText(container, ".card tbody td", "invalid_datum")?.className).toContain("error-text");
   });
