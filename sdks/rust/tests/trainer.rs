@@ -45,6 +45,8 @@ enum Inject {
     Reply(u16, &'static str),
     /// Create the op, then lose the answer (502).
     Lose,
+    /// Create the op, then answer only after this long (the client may give up first).
+    Slow(Duration),
 }
 
 #[derive(Default)]
@@ -56,6 +58,9 @@ struct State {
     /// Seqs that stay queued until the client long-polls them by id; they then fail.
     hold: HashSet<i64>,
     ops_list_404: bool,
+    /// Ops stay queued; a waiting listing finishes the next one, a waiting by-id GET every one
+    /// up to its op (like grad-server's long-polls on a busy worker).
+    progressive: bool,
 }
 
 /// A trainer on the mock server: op POSTs check seq like grad-server (same seq and body: 200
@@ -103,6 +108,11 @@ fn handle(fx: &Value, base: &str, st: &mut State, r: &Recorded) -> Reply {
                 return Reply::problem(404, "not_found", "gone");
             }
             let after: i64 = r.query_map()["after_seq"].parse().unwrap();
+            if st.progressive && r.query_map().contains_key("wait") {
+                if let Some(op) = st.ops.iter_mut().find(|o| o["status"] == "queued") {
+                    op["status"] = json!("done");
+                }
+            }
             let data: Vec<Value> = st
                 .ops
                 .iter()
@@ -113,6 +123,21 @@ fn handle(fx: &Value, base: &str, st: &mut State, r: &Recorded) -> Reply {
         }
         ("GET", p) if p.starts_with(&format!("{base}/ops/")) => {
             let id = p.rsplit('/').next().unwrap();
+            if st.progressive {
+                let upto = st
+                    .ops
+                    .iter()
+                    .find(|o| o["id"] == id)
+                    .map(|o| o["seq"].as_i64().unwrap())
+                    .unwrap_or(0);
+                for op in st
+                    .ops
+                    .iter_mut()
+                    .filter(|o| o["seq"].as_i64().unwrap() <= upto)
+                {
+                    op["status"] = json!("done");
+                }
+            }
             let Some(op) = st.ops.iter_mut().find(|o| o["id"] == id) else {
                 return Reply::problem(404, "not_found", id);
             };
@@ -127,6 +152,11 @@ fn handle(fx: &Value, base: &str, st: &mut State, r: &Recorded) -> Reply {
             let lose = match st.inject.pop_front() {
                 Some(Inject::Reply(status, code)) => return Reply::problem(status, code, code),
                 Some(Inject::Lose) => true,
+                Some(Inject::Slow(delay)) => {
+                    let reply = post_op(fx, st, &kind, &r.body);
+                    std::thread::sleep(delay);
+                    return reply;
+                }
                 None => false,
             };
             let reply = post_op(fx, st, &kind, &r.body);
@@ -161,7 +191,7 @@ fn post_op(fx: &Value, st: &mut State, kind: &str, body: &[u8]) -> Reply {
     op["id"] = json!(format!("op_{seq:024}"));
     op["seq"] = json!(seq);
     op["result_url"] = Value::Null;
-    op["status"] = json!(if st.hold.contains(&seq) {
+    op["status"] = json!(if st.hold.contains(&seq) || st.progressive {
         "queued"
     } else {
         "done"
@@ -560,7 +590,9 @@ async fn shared_trainer_parity_fixture() {
             ("POST", "/v1/trainers") => Reply::json(202, fx2["trainer"].clone()),
             ("GET", "/v1/trainers") => Reply::json(200, json!({"data": [], "next_cursor": null})),
             ("POST", p) if p == format!("{base2}/close") => {
-                Reply::json(200, fx2["trainer"].clone())
+                let mut t = fx2["trainer"].clone();
+                t["status"] = json!("closed");
+                Reply::json(200, t)
             }
             ("POST", p) if p.starts_with(&format!("{base2}/")) => {
                 let kind = p.rsplit('/').next().unwrap();
@@ -845,4 +877,88 @@ async fn shared_trainer_parity_fixture() {
         "failed.checkpoint_id": failed_op.error.as_ref().unwrap().additional_properties["checkpoint_id"],
     });
     assert_eq!(norm(&got), norm(&fx["expect"]));
+}
+
+#[tokio::test]
+async fn a_seq_conflict_or_a_post_dropped_mid_flight_makes_the_next_op_resync() {
+    let f = Fake::start();
+    let c = client(&f.srv.url);
+    let s = c
+        .trainers()
+        .create("test/tiny-qwen3", &TrainerOptions::new(5.0))
+        .await
+        .unwrap();
+    // Another sender took 1..3: the conflict is this op's error, and the next op resyncs.
+    f.state.lock().unwrap().next_seq = 4;
+    let err = s
+        .forward_backward(&[Datum::tokens(vec![1, 2])], Loss::default())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "seq_conflict");
+    s.optim_step(AdamW::new(1e-4))
+        .await
+        .unwrap()
+        .result()
+        .await
+        .unwrap();
+    // A POST the caller gives up on (timeout, select!) after it landed on the server.
+    f.state
+        .lock()
+        .unwrap()
+        .inject
+        .push_back(Inject::Slow(Duration::from_millis(300)));
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(50),
+        s.forward_backward(&[Datum::tokens(vec![1, 2])], Loss::default()),
+    )
+    .await;
+    assert!(dropped.is_err(), "the POST outlives the timeout");
+    let next = s.optim_step(AdamW::new(1e-4)).await.unwrap();
+    assert_eq!(next.seq(), 6);
+    next.result().await.unwrap();
+    assert_eq!(f.post_seqs(), vec![1, 4, 5, 6]);
+}
+
+#[tokio::test]
+async fn awaiting_the_last_of_many_ops_long_polls_it_not_one_listing_per_op() {
+    let f = Fake::start();
+    let c = client(&f.srv.url);
+    let mut s = c
+        .trainers()
+        .create("test/tiny-qwen3", &TrainerOptions::new(5.0))
+        .await
+        .unwrap();
+    f.state.lock().unwrap().progressive = true;
+    let mut futures = Vec::new();
+    for _ in 0..9 {
+        futures.push(
+            s.forward_backward(&[Datum::tokens(vec![1, 2])], Loss::default())
+                .await
+                .unwrap(),
+        );
+    }
+    let last = s.optim_step(AdamW::new(1e-4)).await.unwrap();
+    let before = f.srv.requests().len();
+    assert_eq!(last.result().await.unwrap().step, 1);
+    let gets = f.srv.requests()[before..]
+        .iter()
+        .filter(|r| r.method == "GET" && r.path().starts_with(&format!("{}/ops", f.base)))
+        .count();
+    assert_eq!(
+        gets, 2,
+        "one long-poll of the last op, one listing for the rest"
+    );
+    assert!(futures.iter().all(|fut| fut.done()));
+    for fut in futures {
+        fut.result().await.unwrap();
+    }
+    assert_eq!(
+        s.step(),
+        1,
+        "step() follows the optim_step result without a refresh"
+    );
+    // close waits until the server reports the trainer closed.
+    s.close(false).await.unwrap();
+    assert_eq!(s.status, TrainerStatus::Closed);
 }

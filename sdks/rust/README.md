@@ -85,7 +85,7 @@ s.forward_backward(&[Datum::from_sample(&g.prompt_tokens, &g.samples[0])], Loss:
 
 let saved = s.save_state(None).await?.result().await?; // resume(&saved.checkpoint.id, ...)
 let exported = s.export(Some("my-lora")).await?.result().await?;
-s.close(false).await?; // runs the ops already sent, saves the final state, frees the GPU
+s.close(false).await?; // runs the ops already sent, saves the final state (last_checkpoint), frees the GPU; waits until closed
 # let _ = (saved, exported); Ok(()) }
 ```
 
@@ -94,7 +94,11 @@ Token datums are `Datum::tokens(vec).weights(w)` for `Loss::CrossEntropy { scale
 where every op method returns its future at once and a refused POST surfaces at `result()`,
 the op methods here are `async`: a refused POST (`budget_exceeded`, `datum_too_long`) is the
 method's own `Err`, without using up the seq, and a failed op is `Error::TrainerOp` from
-`result()` (`code()`: `trainer_lost`, `invalid_datum`, ...). The session type is
+`result()` (`code()`: `trainer_lost`, `invalid_datum`, ...). After a `seq_conflict`, a POST
+with no answer, or an op future dropped mid-POST (a timeout, `select!`), the next op re-reads
+the trainer's `next_seq`. `s.step()` follows each `optim_step` result read (`s.step` is the
+trainer as last read). Start the next stage with `create(&exported.artifact.reference(), ...)`
+(`name@version`). The session type is
 `TrainerSession` because `Trainer` is the wire model (`get`, `list`, `list_all`, `ops` and
 `close(id, abort)` return it; `grad trainers list|show|close` is built on them).
 `CustomLoss` (a loss written in PyTorch) is Python only: it needs torch on the client.

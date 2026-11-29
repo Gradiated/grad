@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -528,6 +529,8 @@ impl OpOutput for Vec<Rendered> {
 const LONG_POLL_S: u32 = 30;
 /// Failed long-polls in a row (each already retried by the transport) before a wait gives up.
 const MAX_POLL_FAILURES: u32 = 20;
+/// How often `close` re-reads the trainer while the server finishes its ops and saves it.
+const CLOSE_POLL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct Ops {
@@ -553,6 +556,8 @@ pub struct TrainerSession<'c> {
     seqs: tokio::sync::Mutex<Seqs>,
     poll: tokio::sync::Mutex<()>,
     ops: Mutex<Ops>,
+    /// The step after the latest optim_step result read (`step()`).
+    step: AtomicI64,
 }
 
 impl std::ops::Deref for TrainerSession<'_> {
@@ -598,14 +603,21 @@ impl<'c> TrainerSession<'c> {
         let next = trainer.next_seq.max(1);
         TrainerSession {
             c,
-            trainer,
             seqs: tokio::sync::Mutex::new(Seqs {
                 next,
                 resync: false,
             }),
             poll: tokio::sync::Mutex::new(()),
             ops: Mutex::default(),
+            step: AtomicI64::new(trainer.step),
+            trainer,
         }
+    }
+
+    /// Optimizer steps taken: the trainer's `step` as last read, or the latest `optim_step`
+    /// result read since, whichever is later (no `refresh` needed).
+    pub fn step(&self) -> i64 {
+        self.step.load(Ordering::Relaxed).max(self.trainer.step)
     }
 
     /// The trainer as last read.
@@ -696,12 +708,23 @@ impl<'c> TrainerSession<'c> {
         self.submit("render", json!({ "data": data })).await
     }
 
-    /// Closes the trainer: the server runs the ops already sent (`abort`: fails the unfinished
-    /// ones), saves the final state and releases the GPU. Idempotent; pending futures still resolve.
+    /// Closes the trainer: the server runs the ops already sent, saves the final state
+    /// (`last_checkpoint`) and releases the GPU, and this waits until it has (status `closed`
+    /// or `failed`). `abort` fails the unfinished ops instead and returns at once. Idempotent;
+    /// pending futures still resolve.
     pub async fn close(&mut self, abort: bool) -> Result<&Trainer> {
         // Every op already awaited was sent; wait for one being sent right now.
         drop(self.seqs.lock().await);
         self.trainer = self.c.trainers().close(&self.trainer.id, abort).await?;
+        while !abort
+            && !matches!(
+                self.trainer.status,
+                TrainerStatus::Closed | TrainerStatus::Failed
+            )
+        {
+            tokio::time::sleep(CLOSE_POLL).await;
+            self.trainer = self.c.trainers().get(&self.trainer.id).await?;
+        }
         Ok(&self.trainer)
     }
 
@@ -717,28 +740,41 @@ impl<'c> TrainerSession<'c> {
         }
         let seq = seqs.next;
         body["seq"] = json!(seq);
-        let sent: Result<TrainerOp> = self.c.t().json(Req::post(self.path(kind)).json(body)).await;
-        let id = match sent {
-            Ok(op) => {
-                let id = Some(op.id.clone());
-                self.track(seq, op);
-                id
-            }
-            // A definite refusal (4xx other than 408/429): not created, the seq is still free.
+        // Until the POST's outcome is known the seq is in doubt: if this future is dropped
+        // mid-POST (a timeout, a select!), the next op re-reads next_seq instead of conflicting
+        // with an op that may have landed.
+        seqs.resync = true;
+        let req = || Req::post(self.path(kind)).json(body.clone());
+        let sent: Result<TrainerOp> = self.c.t().json(req()).await;
+        let op = match sent {
+            Ok(op) => op,
+            // A definite refusal (4xx other than 408/429): not created, the seq is still free,
+            // unless another sender took it (seq_conflict: resync stays set).
             Err(e) if matches!(e.status(), 400..=499) && !matches!(e.status(), 408 | 429) => {
-                return Err(e)
+                seqs.resync = e.code() == "seq_conflict";
+                return Err(e);
             }
-            Err(e @ Error::InvalidInput(_)) => return Err(e),
+            Err(e @ Error::InvalidInput(_)) => {
+                seqs.resync = false;
+                return Err(e);
+            }
+            // No answer: if next_seq moved past the seq, a resend of the same body returns the
+            // op (another sender's op at this seq is a 409 instead, never mistaken for ours).
             Err(e) => match self.c.trainers().get(&self.trainer.id).await {
-                // No answer: next_seq says whether the op was created.
-                Ok(t) if t.next_seq > seq => None,
-                Ok(_) => return Err(e),
-                Err(_) => {
-                    seqs.resync = true;
+                Ok(t) if t.next_seq > seq => match self.c.t().json(req()).await {
+                    Ok(op) => op,
+                    Err(_) => return Err(e),
+                },
+                Ok(_) => {
+                    seqs.resync = false;
                     return Err(e);
                 }
+                Err(_) => return Err(e),
             },
         };
+        seqs.resync = false;
+        let id = Some(op.id.clone());
+        self.track(seq, op);
         seqs.next = seq + 1;
         let mut ops = self.ops.lock().unwrap();
         if !ops.finished.contains_key(&seq) {
@@ -783,7 +819,22 @@ impl<'c> TrainerSession<'c> {
                     }
                 }
             };
-            match self.poll_once(lowest, lowest_id).await {
+            let target_id = if lowest == seq {
+                None
+            } else {
+                self.ops
+                    .lock()
+                    .unwrap()
+                    .outstanding
+                    .get(&seq)
+                    .cloned()
+                    .flatten()
+            };
+            let polled = match target_id {
+                Some(id) => self.poll_target(lowest, &id).await,
+                None => self.poll_once(lowest, lowest_id).await,
+            };
+            match polled {
                 Ok(()) => {
                     failures = 0;
                     backoff = Duration::from_millis(500);
@@ -796,6 +847,39 @@ impl<'c> TrainerSession<'c> {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Waits on op `seq` itself when an earlier one is still outstanding: its own long-poll,
+    /// then one listing (no wait) brings every op before it (they run in seq order). Waiting on
+    /// the listing instead would cost one request per op that finishes first.
+    async fn poll_target(&self, lowest: i64, id: &str) -> Result<()> {
+        check_path_param("op id", id)?;
+        let op: TrainerOp = self
+            .c
+            .t()
+            .json(Req::get(self.path(&format!("ops/{}", seg(id)))).param("wait", LONG_POLL_S))
+            .await?;
+        if !matches!(op.status, TrainerOpStatus::Done | TrainerOpStatus::Failed) {
+            return Ok(());
+        }
+        let page: Page<TrainerOp> = self
+            .c
+            .t()
+            .json(
+                Req::get(self.path("ops"))
+                    .param("after_seq", lowest - 1)
+                    .param("limit", LIST_TRAINER_OPS_LIMIT_MAX),
+            )
+            .await?;
+        let mut ops = self.ops.lock().unwrap();
+        for done in page.data.into_iter().chain([op]) {
+            if matches!(done.status, TrainerOpStatus::Done | TrainerOpStatus::Failed)
+                && ops.outstanding.remove(&done.seq).is_some()
+            {
+                ops.finished.insert(done.seq, done);
+            }
+        }
+        Ok(())
     }
 
     async fn poll_once(&self, lowest: i64, lowest_id: Option<String>) -> Result<()> {
@@ -850,6 +934,16 @@ impl<'c> TrainerSession<'c> {
     async fn output<T: OpOutput>(&self, op: TrainerOp) -> Result<T> {
         if op.status == TrainerOpStatus::Failed {
             return Err(Error::TrainerOp(Box::new(op)));
+        }
+        if op.r#type == TrainerOpType::OptimStep {
+            if let Some(step) = op
+                .result
+                .as_ref()
+                .and_then(|r| serde_json::to_value(r).ok())
+                .and_then(|r| r["step"].as_i64())
+            {
+                self.step.fetch_max(step, Ordering::Relaxed);
+            }
         }
         let raw = match (&op.result, &op.result_url) {
             (Some(r), _) => serde_json::to_value(r).map_err(crate::enc)?,
