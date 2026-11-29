@@ -122,10 +122,10 @@ jobs:
         with:
           persist-credentials: false
 
-      # The CUDA torch image does not fit on a stock runner disk.
+      # The CUDA torch + vLLM image does not fit on a stock runner disk.
       - name: Free disk space
         if: matrix.target == 'gpu'
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /opt/az /usr/share/swift /usr/local/share/boost
 
       - name: Set up QEMU
         if: contains(matrix.platforms, 'arm64')

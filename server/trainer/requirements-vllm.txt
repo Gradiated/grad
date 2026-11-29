@@ -1,0 +1,4 @@
+# Isolated vLLM sampler environment for the GPU image (/opt/vllm-venv, GRAD_VLLM_PYTHON).
+# Kept separate from /opt/venv because vllm==0.34.0 pins torch==2.14.0, transformers<5.23,
+# numpy<2.5 (via numba) and pulls tilelang, which conflicts with fla-core==0.6.0 on Qwen3.5+.
+vllm==0.34.0

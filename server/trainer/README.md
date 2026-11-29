@@ -183,6 +183,34 @@ The last step and every eval step are always saved.
 `GRAD_TRAINER_BACKEND=reference` selects a stdlib-only **test double** that runs the same loop
 over a hashed bag-of-words model. Its artifacts are `format: reference`, `deployable: false`.
 
+## Colocated vLLM sampler
+
+Trainer sessions (`grad_trainer/sampler.py`, `grad_trainer/_vllm_worker.py`) default to
+`GRAD_SAMPLER=auto`: on CUDA they spawn a colocated vLLM subprocess on the same GPU to serve
+`sample` ops with hot-swapped LoRA adapters exported over `/dev/shm` (`VLLMSampler`), and fall
+back to in-process Hugging Face `generate` (`HFSampler`) on CPU or unsupported checkpoints.
+Set `GRAD_SAMPLER=vllm` to fail closed if vLLM is unavailable, or `GRAD_SAMPLER=hf` to force
+in-process sampling.
+
+- **Isolated interpreter (`GRAD_VLLM_PYTHON`):** `vllm==0.34.0` pins `torch==2.14.0`,
+  `transformers<5.23`, and `numpy<2.5`, and pulls `tilelang` + `nvidia-cu13` headers that break
+  `fla-core==0.6.0` on Qwen3.5+ CUDA training. The `--target gpu` image therefore installs vLLM in
+  a separate `/opt/vllm-venv` (`requirements-vllm.lock`) and sets
+  `GRAD_VLLM_PYTHON=/opt/vllm-venv/bin/python`, leaving `/opt/venv` (`requirements-gpu.lock`,
+  `torch==2.15.0`, `transformers==5.23.0`, `fla-core==0.6.0`) untouched.
+- **Memory modes:** `VLLMSampler` selects `coresident` (trainer and vLLM stay resident side by
+  side) when the GPU has room for both, and `sleep` (`sleep(level=1)` before training, `wake_up()`
+  before sampling) on tighter GPUs or larger models.
+- **Persistent compile caches:** `VLLM_CACHE_ROOT=/home/grad/.cache/vllm` and
+  `FLASHINFER_WORKSPACE_DIR=/home/grad/.cache/flashinfer` live under the `hf-cache` volume mount
+  (`/home/grad/.cache`), cutting warm vLLM `torch.compile` time from ~25 s to ~0.2 s. Telemetry is
+  disabled (`VLLM_NO_USAGE_STATS=1`, `DO_NOT_TRACK=1`).
+- **Measured H100 80 GB throughput:** on `qwen/qwen3-1.7b`, batch-128 sampling rises from
+  `1,520 tok/s` (`HFSampler`) to `17,880 tok/s` (`VLLMSampler`, `11.8×`), and a 30-step multi-turn
+  GSM8K + calculator sync PPO run drops from `2,269 s` (`75.6 s/step`, `528 tok/s` sampling) to
+  `455 s` (`15.2 s/step`, `5,257 tok/s` sampling, `4.98×` end-to-end speedup) at the same reward
+  gain (`+0.381` vs `+0.383`) and staleness-0 bf16 KL (`|kl_v1| = 7.6e-4`).
+
 ## Install and test
 
 ```bash
@@ -199,15 +227,16 @@ skip when torch is not installed, so `PYTHONPATH=server/trainer python3 -m unitt
 still runs the other tests anywhere `jsonschema` is installed. The split-parity test also runs `planner.ts` when
 `server/api/node_modules` is installed.
 
-Both locks are hash-pinned and resolve from PyPI only; installs use `--require-hashes`, so
+All three locks are hash-pinned and resolve from PyPI only; installs use `--require-hashes`, so
 a package with the same name and version on another index can't be substituted. The one
 exception, CPU torch, is pinned in `requirements-cpu-override.txt` to its exact x86_64 and
 aarch64 wheels on download.pytorch.org (and hashed like the rest); the CPU lock is universal,
 because the CPU image is built for linux/amd64 and linux/arm64. Regenerate the locks after changing
-`requirements.txt`:
+`requirements.txt` or `requirements-vllm.txt`:
 
 ```bash
 uv pip compile requirements-gpu.txt --python-version 3.12 --python-platform x86_64-manylinux_2_28 --no-header --annotation-style line --index-url https://pypi.org/simple --generate-hashes --emit-index-url -o requirements-gpu.lock
+uv pip compile requirements-vllm.txt --python-version 3.12 --python-platform x86_64-manylinux_2_28 --no-header --annotation-style line --index-url https://pypi.org/simple --generate-hashes --emit-index-url -o requirements-vllm.lock
 uv pip compile requirements.txt --universal --python-version 3.13 --no-header --annotation-style line --override requirements-cpu-override.txt --index-url https://pypi.org/simple --generate-hashes --emit-index-url -o requirements-cpu.lock
 ```
 
