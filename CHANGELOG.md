@@ -55,6 +55,11 @@ Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Mig
   `deadline_s`), `trainer.snapshots()`, `{"continue": {...}}` prompts, and `Sample.message`/`parsed`,
   `SampledPrompt.reset`. Outstanding snapshot samples resolve through `ops/wait`. `forward_backward(batch)`
   reports `staleness_mean`/`staleness_max` (optimizer steps between each rollout's snapshot and the call).
+- **Multi-turn rollouts on trainers:** a `continue` sample prompt (`{continue: {tokens, messages, ...}}`) extends a
+  trajectory with exactly the tokens a deployment would render after it (text-equality rule; `reset` when the
+  template rewrote history), clamps `max_tokens` to the room left (`finish_reason: context_full` with none), and
+  every sample carries `message` (reasoning and OpenAI-style tool calls, parsed per template family from the
+  tokens with special tokens kept) and `parsed`. Gemma 4's `<turn|>` and `<|tool_response>` are always stop ids.
 - **One engine for recipes and trainers** (`grad_trainer/engine.py`): SFTRecipe's forward, backward and
   optimizer steps moved onto it, and a parity test checks a hand-written loop gives SFTRecipe's losses.
 - **Fixed: batched generation on CUDA attended padding.** A model loaded for packed (varlen) training generated

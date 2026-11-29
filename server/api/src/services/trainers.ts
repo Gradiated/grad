@@ -114,6 +114,28 @@ const LOSS_READS: Record<string, readonly (typeof PER_TOKEN_FIELDS)[number][]> =
     ppo: ["weights", "sampling_logprobs", "advantages"],
   };
 
+type Wire = Record<string, unknown>;
+
+/**
+ * A sample prompt's tokens at most: its tokens, or a chat's bound. A continue
+ * is its trajectory plus the rest of the render, which is at most the whole
+ * conversation's bound (a reset renders it all).
+ */
+const promptBound = (p: Wire): number => {
+  if ("tokens" in p)
+    return tensorLength(p.tokens as { dtype: "int32"; b64: string });
+  if ("continue" in p) {
+    const c = p.continue as Wire & { messages: unknown[]; tools?: unknown };
+
+    return (
+      tensorLength(c.tokens as { dtype: "int32"; b64: string }) +
+      chatTokenBound(c)
+    );
+  }
+
+  return chatTokenBound(p as { messages: unknown[] });
+};
+
 const isTokens = (d: Datum): d is Extract<Datum, { tokens: unknown }> =>
   "tokens" in d;
 
@@ -602,10 +624,8 @@ export const createTrainerService = (
       }
       let total = 0;
       prompts.forEach((p, i) => {
-        const n =
-          "tokens" in p
-            ? tensorLength(p.tokens as { dtype: "int32"; b64: string })
-            : chatTokenBound(p as { messages: unknown[] });
+        const n = promptBound(p);
+        // A continue clamps max_tokens to the room left (the worker's check).
         if ("tokens" in p && n + maxTokens > t.max_seq_len) {
           throw tooLong(
             `prompts[${i}] with max_tokens ${maxTokens}`,

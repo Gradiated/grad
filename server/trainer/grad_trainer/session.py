@@ -28,6 +28,7 @@ import numpy as np
 from .engine import AdamW, LoraEngine, OpAborted
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import Datum, from_wire
+from .templates import InvalidContinuation, decode_raw, parse_assistant, render_continuation
 
 _DTYPES = {"int32": "<i4", "float32": "<f4"}
 PER_TOKEN_FIELDS = ("weights", "coefficients", "sampling_logprobs", "advantages")
@@ -65,6 +66,8 @@ def failed_op(op_type: str, exc: Exception, device: Any) -> dict[str, Any]:
     from .gpu import is_out_of_memory, release_gpu_memory
     from .worker import LeaseLost, ServerError, ServerUnreachable, _HandBack, _Unanswered
 
+    if isinstance(exc, InvalidContinuation):
+        return {"code": "invalid_continuation", "message": str(exc)[:2000]}
     if isinstance(exc, RecipeDataError):
         return {"code": "invalid_datum", "message": str(exc)[:2000]}
     if op_type == "optim_step" or isinstance(exc, (LeaseLost, ServerError, ServerUnreachable, _HandBack, _Unanswered)):
@@ -110,10 +113,77 @@ class Session:
             out.append(Datum(tokens=decode(d["tokens"]).astype(np.int64), **fields))
         return out, truncated
 
-    def prompt(self, p: dict[str, Any]) -> list[int]:
+    def prompt(self, p: dict[str, Any]) -> tuple[list[int], bool]:
+        """A wire prompt's tokens, and whether a ``continue`` reset (its template rewrote history)."""
         if "tokens" in p:
-            return decode(p["tokens"]).astype(np.int64).tolist()
-        return self.engine.prompt_tokens(p["messages"], tools=p.get("tools"), thinking=p.get("thinking", "auto"))
+            return decode(p["tokens"]).astype(np.int64).tolist(), False
+        if "continue" in p:
+            c = p["continue"]
+            return render_continuation(
+                self.engine.tokenizer,
+                decode(c["tokens"]).astype(np.int64).tolist(),
+                c["messages"],
+                template_revision=self.engine.template_revision,
+                tools=c.get("tools"),
+                thinking=c.get("thinking", "auto"),
+                preserve_thinking=bool(c.get("preserve_thinking", False)),
+            )
+        return self.engine.prompt_tokens(p["messages"], tools=p.get("tools"), thinking=p.get("thinking", "auto")), False
+
+    def sample(self, request: dict[str, Any], *, abort: Callable[[], bool] | None = None) -> Outcome:
+        """A ``sample`` request's result. A ``continue`` prompt's ``max_tokens`` is clamped to
+        the room left in ``max_seq_len`` (none left: ``context_full``, no tokens); other prompts
+        must fit. Every sample is parsed with the template (``message``, ``parsed``) from its
+        tokens decoded with the special tokens kept."""
+        e = self.engine
+        wire = request["prompts"]
+        prompts = [self.prompt(p) for p in wire]
+        n = int(request.get("num_samples", 1))
+        asked = int(request["max_tokens"])
+        budgets = [min(asked, e.max_len - len(tokens)) if "continue" in p else asked for p, (tokens, _) in zip(wire, prompts)]
+        groups: list[list[dict[str, Any]]] = [[] for _ in prompts]
+        for budget in sorted(set(budgets)):
+            index = [i for i, b in enumerate(budgets) if b == budget]
+            if budget <= 0:
+                empty = {"tokens": [], "logprobs": [], "text": "", "finish_reason": "context_full"}
+                for i in index:
+                    groups[i] = [dict(empty) for _ in range(n)]
+                continue
+            out = e.sample(
+                [prompts[i][0] for i in index],
+                num_samples=n,
+                max_tokens=budget,
+                temperature=float(request.get("temperature", 1.0)),
+                top_p=float(request.get("top_p", 1.0)),
+                stop=request.get("stop"),
+                seed=request.get("seed"),
+                abort=abort,
+            )
+            for i, samples in zip(index, out):
+                groups[i] = samples
+        results, tokens = [], 0
+        for p, (prompt, reset), samples in zip(wire, prompts, groups):
+            tools = (p.get("continue") or p).get("tools")
+            tokens += n * len(prompt) + sum(len(s["tokens"]) for s in samples)
+            parsed = [parse_assistant(decode_raw(e.tokenizer, s["tokens"]), e.template_revision, tools) for s in samples]
+            results.append(
+                {
+                    "prompt_tokens": encode(prompt, "int32"),
+                    "reset": reset,
+                    "samples": [
+                        {
+                            "tokens": encode(s["tokens"], "int32"),
+                            "logprobs": encode(s["logprobs"], "float32"),
+                            "text": s["text"],
+                            "finish_reason": s["finish_reason"],
+                            "message": message,
+                            "parsed": ok,
+                        }
+                        for s, (message, ok) in zip(samples, parsed)
+                    ],
+                }
+            )
+        return Outcome({"results": results}, tokens)
 
     def run(self, op_type: str, request: dict[str, Any], *, abort: Callable[[], bool] | None = None) -> Outcome:
         """Runs one op. A RecipeDataError (a bad datum) and OpAborted leave the state unchanged."""
@@ -156,36 +226,7 @@ class Session:
             )
             return Outcome({"step": e.step, "grad_norm": norm, "skipped": norm is None}, 0)
         if op_type == "sample":
-            prompts = [self.prompt(p) for p in request["prompts"]]
-            n = int(request.get("num_samples", 1))
-            groups = e.sample(
-                prompts,
-                num_samples=n,
-                max_tokens=int(request["max_tokens"]),
-                temperature=float(request.get("temperature", 1.0)),
-                top_p=float(request.get("top_p", 1.0)),
-                stop=request.get("stop"),
-                seed=request.get("seed"),
-                abort=abort,
-            )
-            results, tokens = [], 0
-            for prompt, samples in zip(prompts, groups):
-                tokens += n * len(prompt) + sum(len(s["tokens"]) for s in samples)
-                results.append(
-                    {
-                        "prompt_tokens": encode(prompt, "int32"),
-                        "samples": [
-                            {
-                                "tokens": encode(s["tokens"], "int32"),
-                                "logprobs": encode(s["logprobs"], "float32"),
-                                "text": s["text"],
-                                "finish_reason": s["finish_reason"],
-                            }
-                            for s in samples
-                        ],
-                    }
-                )
-            return Outcome({"results": results}, tokens)
+            return self.sample(request, abort=abort)
         if op_type == "render":
             out = []
             for i, d in enumerate(request["data"]):

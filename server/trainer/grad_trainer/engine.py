@@ -35,7 +35,7 @@ from .errors import RecipeConfigError, RecipeDataError
 from .losses import CrossEntropy, Datum, Loss
 from .models import ResolvedModel, describe_model, resolve_model
 from .telemetry import setup_step
-from .templates import render_chat, tokenize_rendered
+from .templates import end_of_turn_ids, render_chat, tokenize_rendered
 
 STATE_DIR = "trainer_state"
 STATE_FILE = "engine.json"
@@ -412,8 +412,10 @@ class LoraEngine:
         return norm
 
     def stop_ids(self) -> list[int]:
-        """The base's end-of-turn and end-of-text ids: where ``sample`` stops by default."""
-        ids: set[int] = set()
+        """The base's end-of-turn and end-of-text ids: where ``sample`` stops by default. The
+        template's own turn ends are always among them (Gemma 4 stops a tool-calling turn on
+        ``<|tool_response>``, which its generation_config may not list)."""
+        ids: set[int] = set(end_of_turn_ids(self.tokenizer, self.template_revision))
         for source in (getattr(self.lm, "generation_config", None), self.tokenizer):
             eos = getattr(source, "eos_token_id", None)
             ids.update([eos] if isinstance(eos, int) else list(eos or []))

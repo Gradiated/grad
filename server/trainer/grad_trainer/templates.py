@@ -713,3 +713,320 @@ def _tokenized(rendered: RenderedChat, token_ids: Sequence[int], offsets: Sequen
     if truncated:
         ids, trained = ids[:max_len].copy(), trained[:max_len].copy()
     return TokenizedExample(input_ids=ids, trained=trained, truncated=truncated)
+
+
+# -- sampling: end of turn, parsing a sampled reply, continuing a rollout ---------------------
+
+# The text of the tokens that end an assistant turn, per template family: Qwen's ChatML turn end,
+# and Gemma 4's turn end plus the tool-response opener a tool-calling turn stops on.
+_CHATML_END = ("<|im_end|>",)
+_GEMMA_END = ("<turn|>", "<|tool_response>")
+
+
+def end_of_turn_texts(template_revision: str) -> tuple[str, ...]:
+    """What an assistant turn of ``template_revision`` ends with (a single special token in the
+    real tokenizers): where ``sample`` stops by default and what a ``continue`` must end with."""
+    return _GEMMA_END if template_revision in GEMMA4_REVISIONS else _CHATML_END
+
+
+def end_of_turn_ids(tokenizer: Any, template_revision: str) -> list[int]:
+    """The ids of ``end_of_turn_texts`` that are one token in ``tokenizer``."""
+    ids = []
+    for text in end_of_turn_texts(template_revision):
+        encoded = tokenizer.encode(text, add_special_tokens=False)
+        if len(encoded) == 1:
+            ids.append(int(encoded[0]))
+    return ids
+
+
+def decode_raw(tokenizer: Any, ids: Sequence[int]) -> str:
+    """Token ids as text with the special tokens kept and no clean-up: byte-level BPE decodes a
+    non-canonical split of a text to the same text, so this is what the model saw."""
+    return tokenizer.decode(list(ids), skip_special_tokens=False, clean_up_tokenization_spaces=False)
+
+
+def _call(index: int, name: str, arguments: str) -> dict[str, Any]:
+    return {"id": f"call_{index}", "type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+def _message(content: str, reasoning: str = "", calls: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
+    out: dict[str, Any] = {"role": "assistant", "content": content}
+    if reasoning:
+        out["reasoning_content"] = reasoning
+    if calls:
+        out["tool_calls"] = list(calls)
+    return out
+
+
+def _strip_end(text: str, ends: Sequence[str]) -> str:
+    for end in (*ends, "<|endoftext|>", "<eos>"):
+        if text.endswith(end):
+            return text[: -len(end)]
+    return text
+
+
+def _schema_types(tools: Sequence[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    """``{function: {parameter: json-schema type}}`` from OpenAI-style tool definitions."""
+    out: dict[str, dict[str, Any]] = {}
+    for tool in tools or []:
+        fn = tool.get("function") or tool
+        props = ((fn.get("parameters") or {}).get("properties") or {}) if isinstance(fn, dict) else {}
+        out[str(fn.get("name", ""))] = {k: (v or {}).get("type") for k, v in props.items() if isinstance(v, dict)}
+    return out
+
+
+def _coerce(value: str, kind: Any) -> Any:
+    """An XML parameter's text as its schema type (vLLM's qwen3_coder parser does the same); a
+    string, or no schema, stays text."""
+    kinds = kind if isinstance(kind, list) else [kind]
+    if not kind or "string" in kinds:
+        return value
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
+
+
+def _parse_qwen3(text: str) -> tuple[dict[str, Any], bool]:
+    """Qwen3 (ChatML): ``<think>...</think>`` then content then JSON ``<tool_call>`` blocks."""
+    reasoning, rest = "", text
+    if "</think>" in rest:
+        head, rest = rest.split("</think>", 1)
+        reasoning = head.split("<think>", 1)[-1].strip("\n")
+        rest = rest.lstrip("\n")
+    if "<tool_call>" not in rest and "</tool_call>" not in rest:
+        return _message(rest, reasoning), True
+    first = rest.find("<tool_call>")
+    content = rest[:first]
+    content = content[:-1] if content.endswith("\n") else content
+    calls = []
+    pos = first
+    while pos < len(rest):
+        if not rest.startswith("<tool_call>\n", pos):
+            return _message(text), False
+        end = rest.find("\n</tool_call>", pos)
+        if end < 0:
+            return _message(text), False
+        body = rest[pos + len("<tool_call>\n") : end]
+        try:
+            call = json.loads(body)
+        except json.JSONDecodeError:
+            return _message(text), False
+        if not isinstance(call, dict) or not isinstance(call.get("name"), str) or "arguments" not in call:
+            return _message(text), False
+        # The arguments' own text when the call is laid out as the template renders it, so the
+        # history re-renders to exactly the sampled text.
+        head = '{"name": ' + json.dumps(call["name"], ensure_ascii=False) + ', "arguments": '
+        raw = body[len(head) : -1] if body.startswith(head) and body.endswith("}") else None
+        args = raw if raw is not None and _is_json(raw) else json.dumps(call["arguments"], ensure_ascii=False)
+        calls.append(_call(len(calls), call["name"], args))
+        pos = end + len("\n</tool_call>")
+        if rest.startswith("\n<tool_call>", pos):
+            pos += 1
+        elif pos != len(rest):
+            return _message(text), False
+    return _message(content, reasoning, calls), True
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+        return True
+    except json.JSONDecodeError:
+        return False
+
+
+def _parse_qwen35(text: str, tools: Sequence[dict[str, Any]] | None) -> tuple[dict[str, Any], bool]:
+    """Qwen3.5+: ``<think>...</think>``, trimmed content, then XML ``<function=...>`` calls whose
+    parameters are coerced with the tools' JSON schema."""
+    reasoning, rest = "", text
+    if "</think>" in rest:
+        head, rest = rest.split("</think>", 1)
+        reasoning = head.split("<think>", 1)[-1].strip()
+    if "<tool_call>" not in rest and "</tool_call>" not in rest:
+        return _message(rest.strip(), reasoning), True
+    types = _schema_types(tools)
+    first = rest.find("<tool_call>")
+    content = rest[:first].strip()
+    calls = []
+    for block in rest[first:].split("<tool_call>")[1:]:
+        inner, sep, after = block.partition("</tool_call>")
+        if not sep or after.strip() or not inner.startswith("\n<function=") or not inner.endswith("\n</function>\n"):
+            return _message(text), False
+        header, _, params = inner[len("\n<function=") :].partition(">\n")
+        name = header
+        args: dict[str, Any] = {}
+        body = params[: -len("</function>\n")]
+        while body:
+            if not body.startswith("<parameter="):
+                return _message(text), False
+            key, _, body = body[len("<parameter=") :].partition(">\n")
+            value, sep, body = body.partition("\n</parameter>\n")
+            if not sep:
+                return _message(text), False
+            args[key] = _coerce(value, types.get(name, {}).get(key))
+        calls.append(_call(len(calls), name, json.dumps(args, ensure_ascii=False)))
+    return _message(content, reasoning, calls), True
+
+
+class _GemmaValue:
+    """A parser for Gemma 4's tool-call argument syntax (``format_argument``): ``<|"|>`` quoted
+    strings, numbers, true/false/null, ``{key:value,...}`` with bare keys, ``[...]``."""
+
+    Q = '<|"|>'
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.pos = 0
+
+    def value(self) -> Any:
+        t, p = self.text, self.pos
+        if t.startswith(self.Q, p):
+            end = t.find(self.Q, p + len(self.Q))
+            if end < 0:
+                raise ValueError("unterminated string")
+            self.pos = end + len(self.Q)
+            return t[p + len(self.Q) : end]
+        if t.startswith("{", p):
+            return self.mapping()
+        if t.startswith("[", p):
+            self.pos += 1
+            out = []
+            while not t.startswith("]", self.pos):
+                out.append(self.value())
+                if t.startswith(",", self.pos):
+                    self.pos += 1
+                elif not t.startswith("]", self.pos):
+                    raise ValueError("bad list")
+            self.pos += 1
+            return out
+        end = p
+        while end < len(t) and t[end] not in ",}]":
+            end += 1
+        word = t[p:end]
+        self.pos = end
+        if word in ("true", "false", "null"):
+            return {"true": True, "false": False, "null": None}[word]
+        return json.loads(word)  # a number; anything else raises
+
+    def mapping(self) -> dict[str, Any]:
+        t = self.text
+        if not t.startswith("{", self.pos):
+            raise ValueError("expected {")
+        self.pos += 1
+        out: dict[str, Any] = {}
+        while not t.startswith("}", self.pos):
+            colon = t.find(":", self.pos)
+            if colon < 0:
+                raise ValueError("expected a key")
+            key = t[self.pos : colon]
+            if key.startswith(self.Q) and key.endswith(self.Q):
+                key = key[len(self.Q) : -len(self.Q)]
+            self.pos = colon + 1
+            out[key] = self.value()
+            if t.startswith(",", self.pos):
+                self.pos += 1
+            elif not t.startswith("}", self.pos):
+                raise ValueError("bad mapping")
+        self.pos += 1
+        return out
+
+
+def _parse_gemma4(text: str) -> tuple[dict[str, Any], bool]:
+    """Gemma 4: an optional ``<|channel>thought ... <channel|>``, ``<|tool_call>call:NAME{...}<tool_call|>``
+    blocks, and the content (which the template renders after the calls)."""
+    reasoning, rest = "", text
+    if rest.startswith("<|channel>") or "<channel|>" in rest.split("<|tool_call>", 1)[0]:
+        # After a tool response with thinking on, the generation prompt already opened the
+        # thought channel: the reply starts inside it.
+        head, sep, rest = rest.partition("<channel|>")
+        if not sep:
+            return _message(text), False
+        reasoning = head.removeprefix("<|channel>").removeprefix("thought").strip()
+    calls = []
+    while "<|tool_call>" in rest:
+        before, _, after = rest.partition("<|tool_call>")
+        body, sep, rest = after.partition("<tool_call|>")
+        if not sep or before.strip() or not body.startswith("call:") or "{" not in body:
+            return _message(text), False
+        name = body[len("call:") : body.index("{")]
+        try:
+            parser = _GemmaValue(body)
+            parser.pos = body.index("{")
+            args = parser.mapping()
+            if parser.pos != len(body):
+                raise ValueError("trailing text")
+        except (ValueError, json.JSONDecodeError):
+            return _message(text), False
+        calls.append(_call(len(calls), name, json.dumps(args, ensure_ascii=False)))
+    if "<tool_call|>" in rest:
+        return _message(text), False
+    return _message(rest.strip(), reasoning, calls), True
+
+
+def parse_assistant(
+    text: str, template_revision: str, tools: Sequence[dict[str, Any]] | None = None
+) -> tuple[dict[str, Any], bool]:
+    """A sampled reply (its tokens decoded with ``decode_raw``: special tokens kept) as an
+    OpenAI-style assistant message (``content``, ``reasoning_content``, ``tool_calls`` with JSON
+    string ``arguments``), and whether it parsed cleanly. A malformed tool call is not an error:
+    the whole reply is the ``content`` and ``parsed`` is False (an environment gets it as text).
+    The canonical text of a message re-renders to itself (``render(parse(text)) == text``)."""
+    body = _strip_end(text, end_of_turn_texts(template_revision))
+    if template_revision in QWEN35_REVISIONS:
+        return _parse_qwen35(body, tools)
+    if template_revision in GEMMA4_REVISIONS:
+        return _parse_gemma4(body)
+    return _parse_qwen3(body)
+
+
+class InvalidContinuation(RecipeDataError):
+    """A ``continue`` prompt that can't extend its trajectory (op error ``invalid_continuation``)."""
+
+
+def render_continuation(
+    tokenizer: Any,
+    prefix: Sequence[int],
+    messages: Sequence[dict[str, Any]],
+    *,
+    template_revision: str,
+    tools: Sequence[dict[str, Any]] | None = None,
+    thinking: str = "auto",
+    preserve_thinking: bool = False,
+) -> tuple[list[int], bool]:
+    """The next turn's prompt for a rollout whose tokens so far are ``prefix`` (ending with the
+    last sampled turn's end-of-turn token) and whose conversation is ``messages`` (ending with the
+    environment's new messages): ``(prompt_tokens, reset)``.
+
+    One rule (design p7 §14): render ``messages`` with the generation header and no trained turn
+    (so no training validation can fail mid-rollout); when it starts with ``prefix`` decoded
+    (special tokens kept), the prompt is ``prefix`` plus the rest tokenized. Sampled tokens are
+    never re-tokenized, and the history is byte for byte what a deployment renders. Otherwise
+    the template rewrote history (Qwen3 drops reasoning before a new user turn; with thinking
+    off, Qwen3 and Gemma 4 render the generation prompt's empty thinking differently once the
+    turn is history) and the prompt is the fresh render, ``reset`` True."""
+    if not prefix:
+        raise InvalidContinuation("continue.tokens is empty.")
+    ends = end_of_turn_texts(template_revision)
+    if decode_raw(tokenizer, prefix[-1:]) not in ends:
+        raise InvalidContinuation(
+            f"continue.tokens must end with the end-of-turn token ({' or '.join(ends)}): only a turn that ended there "
+            "is continued (a turn cut by max_tokens, a stop string or another end-of-text ends the rollout)."
+        )
+    if not messages or messages[-1].get("role") not in ("tool", "user"):
+        raise InvalidContinuation("continue.messages must end with the environment's new messages (tool or user).")
+    rendered = render_chat(
+        [{**m, "train": False} for m in messages],
+        record_id="continue",
+        tools=tools,
+        thinking=thinking,
+        preserve_thinking=preserve_thinking,
+        add_generation_prompt=True,
+        enable_thinking=thinking != "off",
+        template_revision=template_revision,
+    ).text
+    history = decode_raw(tokenizer, prefix)
+    if rendered.startswith(history):
+        delta = tokenizer(rendered[len(history) :], add_special_tokens=False)["input_ids"]
+        return [*map(int, prefix), *map(int, delta)], False
+    return list(map(int, tokenizer(rendered, add_special_tokens=False)["input_ids"])), True
