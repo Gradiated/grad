@@ -15,4 +15,5 @@ paths = [
 stopwords = ["0123456789"]
 # generic-api-key reads `secret="hf-token", idempotency_key="..."` as a key
 # assignment and reports the argument name itself as the secret.
-regexes = ['''^idempotency_key=?$''']
+# It also reads a test's `coefficients=-d.advantages` (a keyword argument) as one.
+regexes = ['''^idempotency_key=?$''', '''^coefficients=-d\.advantages$''']
