@@ -114,13 +114,18 @@ export const errorResponse = (
   path: string,
 ): Response => {
   if (error instanceof ApiError) {
-    return problemResponse(
+    const res = problemResponse(
       requestId,
       error.status,
       error.code,
       error.title,
       error.detail,
     );
+    if (error.retryAfterS !== undefined) {
+      res.headers.set("Retry-After", String(error.retryAfterS));
+    }
+
+    return res;
   }
 
   if (error instanceof HTTPException) {

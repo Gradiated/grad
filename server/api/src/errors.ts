@@ -23,6 +23,8 @@ export class ApiError extends Error {
     readonly code: string,
     readonly title: string,
     readonly detail: string,
+    /** Seconds for a Retry-After header (429s a client should simply retry). */
+    readonly retryAfterS?: number,
   ) {
     super(detail);
     this.name = "ApiError";

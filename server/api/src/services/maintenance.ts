@@ -52,6 +52,8 @@ interface MaintenanceReport {
   closedTrainers: number;
   /** Large trainer op results deleted 24 hours after their op. */
   expiredTrainerResults: number;
+  expiredTrainerSamples: number;
+  releasedTrainerSnapshots: number;
 }
 
 export interface Maintenance {
@@ -193,6 +195,12 @@ export const createMaintenance = (
       ),
       expiredTrainerResults: await step("gc_trainer_results", () =>
         services.trainers.expireResults(now),
+      ),
+      expiredTrainerSamples: await step("expire_trainer_samples", () =>
+        services.trainers.expireSamples(now),
+      ),
+      releasedTrainerSnapshots: await step("release_idle_snapshots", () =>
+        services.trainers.releaseIdleSnapshots(now),
       ),
       deletedCheckpoints: await step("gc_checkpoints", () =>
         services.checkpoints.collectExpired(now),

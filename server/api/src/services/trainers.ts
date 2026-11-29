@@ -18,13 +18,7 @@ import {
   type TRAINER_OP_TYPES,
 } from "../contracts/trainers.js";
 import type { AppDependencies } from "../deps.js";
-import {
-  conflict,
-  forbidden,
-  invalid,
-  notFound,
-  unavailable,
-} from "../errors.js";
+import { ApiError, conflict, forbidden, invalid, notFound } from "../errors.js";
 import { ObjectExistsError } from "../storage/types.js";
 import { createOnce, type Created } from "../idempotency.js";
 import { TRAINER_MAX_SEQ_LEN } from "../planner.js";
@@ -36,6 +30,7 @@ import type {
   TrainerOpError,
   TrainerOpRecord,
   TrainerRecord,
+  TrainerSnapshotRecord,
 } from "../store/types.js";
 import { holdBlob, toPublicArtifact } from "./artifacts.js";
 import {
@@ -83,6 +78,10 @@ const URL_SECONDS = 900;
  * post; more would fail the op after the GPU did the work.
  */
 export const MAX_SAMPLE_TOKENS = 1024 * 1024;
+/** Queued plus running sample-lane ops a trainer holds (429 sample_queue_full past it). */
+export const MAX_SAMPLE_QUEUE = 1024;
+/** How long a sample claim may wait for its batch to fill. */
+const MAX_GATHER_MS = 500;
 
 const BILLING_DENIED: TrainerOpError = {
   code: "billing_denied",
@@ -181,12 +180,32 @@ export const statusOf = (
   }
 };
 
-/** Phase 2 routes whose implementation lands right after the wire contract. */
-const notYet = () =>
-  unavailable(
-    "not_implemented",
-    "This trainer route is in the wire contract but not served by this build yet.",
-  );
+/** Sample-lane ops pending (queued or running). */
+const samplesPending = (t: TrainerRecord): number =>
+  t.sample_queued + t.sample_running;
+
+const SNAPSHOT_RELEASED: TrainerOpError = {
+  code: "snapshot_released",
+  message:
+    "The snapshot this sample was queued on was released before it ran (its context manager exited, DELETE, its TTL, or the trainer stopped); take a new snapshot.",
+};
+
+/** What one generate call shares (sample-lane batching): every field but the prompts. */
+const sampleKey = (request: Record<string, unknown>): string | null => {
+  if (request.seed !== undefined && request.seed !== null) return null; // a seeded op runs alone
+  const { prompts: _, ...config } = request;
+
+  return sha256(JSON.stringify(config, Object.keys(config).sort()));
+};
+
+const snapshotOf = (weights: unknown): number | null => {
+  const m = /^snapshot:(\d+)$/.exec(String(weights ?? ""));
+
+  return m ? Number(m[1]) : null;
+};
+
+const tooManyRequests = (code: string, detail: string): ApiError =>
+  new ApiError(429, code, "Too many requests", detail, 1);
 
 const isOpen = (t: TrainerRecord): boolean =>
   t.status !== "completed" && t.status !== "failed";
@@ -304,6 +323,7 @@ export interface TrainerService {
       checkpoint_id?: string | undefined;
       upload_id?: string | undefined;
       manifest?: Record<string, unknown> | undefined;
+      compute_ms: number;
     },
   ): Promise<{ accepted: boolean }>;
   claimSamples(
@@ -387,6 +407,10 @@ export interface TrainerService {
   closeIdle(now: Date): Promise<number>;
   /** Deletes large results RESULT_TTL_HOURS old; returns how many. */
   expireResults(now: Date): Promise<number>;
+  /** Fails queued samples past their deadline (and re-parks trainers they woke); returns how many. */
+  expireSamples(now: Date): Promise<number>;
+  /** Releases live snapshots idle past their trainer's snapshot_ttl_s; returns how many. */
+  releaseIdleSnapshots(now: Date): Promise<number>;
 }
 
 export const createTrainerService = (
@@ -430,10 +454,19 @@ export const createTrainerService = (
     next_seq: t.next_seq + 1,
     pending_ops: t.pending_ops,
     closing: t.close_seq !== null && isOpen(t),
-    max_snapshots: 4,
-    snapshot_ttl_s: 600,
-    sample_queue: { queued: 0, running: 0 },
-    utilization: { train_s: 0, sample_s: 0, ready_s: 0 },
+    max_snapshots: t.max_snapshots,
+    snapshot_ttl_s: t.snapshot_ttl_s,
+    sample_queue: { queued: t.sample_queued, running: t.sample_running },
+    utilization: {
+      train_s: t.train_ms / 1000,
+      sample_s: t.sample_ms / 1000,
+      ready_s:
+        (t.ready_ms +
+          (t.ready_at
+            ? Math.max(0, clock.now().getTime() - Date.parse(t.ready_at))
+            : 0)) /
+        1000,
+    },
     usage: { tokens: t.tokens, cost_usd: t.cost_usd },
     max_cost_usd: t.max_cost_usd,
     reserved_cost_usd: costForTokens(
@@ -492,9 +525,9 @@ export const createTrainerService = (
     id: op.id,
     trainer_id: op.trainer_id,
     seq: op.seq,
-    lane: "train",
-    snapshot_seq: null,
-    request_key: null,
+    lane: op.lane,
+    snapshot_seq: op.snapshot_seq,
+    request_key: op.client_key,
     type: op.type as OpType,
     status: op.status,
     ...(op.result
@@ -507,7 +540,7 @@ export const createTrainerService = (
       : null,
     error: op.error,
     usage: { tokens: op.tokens, cost_usd: op.cost_usd },
-    compute_ms: null,
+    compute_ms: op.compute_ms,
     created_at: op.created_at,
     started_at: op.started_at,
     finished_at: op.finished_at,
@@ -558,6 +591,7 @@ export const createTrainerService = (
       t.id,
       {
         ...RELEASE,
+        ...unloaded(t),
         status: "failed",
         error: message,
         finished_at: now,
@@ -567,7 +601,57 @@ export const createTrainerService = (
     );
     if (!updated) throw leaseLost(t.id);
     const keys = await store.trainers.failPending(t.id, opError);
+    await store.trainers.releaseSnapshots(t.id);
     await deleteQuietly(keys);
+  };
+
+  /** The patch that ends a loaded interval (utilization's ready time). */
+  const unloaded = (t: TrainerRecord) =>
+    t.ready_at
+      ? {
+          ready_ms:
+            t.ready_ms +
+            Math.max(0, clock.now().getTime() - Date.parse(t.ready_at)),
+          ready_at: null,
+        }
+      : {};
+
+  const publicSnapshot = (s: TrainerSnapshotRecord): Snapshot => ({
+    trainer_id: s.trainer_id,
+    seq: s.seq,
+    step: s.step,
+    status: s.status,
+    created_at: s.created_at,
+    last_sample_at: s.last_sample_at,
+    released_at: s.released_at,
+  });
+
+  /** Releases a snapshot and fails its queued samples (in the caller's transaction); returns their request keys. */
+  const release = async (trainerId: string, seq: number) => {
+    await store.trainers.updateSnapshot(trainerId, seq, {
+      status: "released",
+      released_at: clock.now().toISOString(),
+    });
+
+    return store.trainers.failSamples(
+      trainerId,
+      { snapshotSeq: seq },
+      SNAPSHOT_RELEASED,
+    );
+  };
+
+  /** A snapshot an op names, refused when it can't run (404 / 409 snapshot_released). */
+  const usableSnapshot = async (t: TrainerRecord, seq: number) => {
+    const snap = await store.trainers.getSnapshot(t.id, seq);
+    if (!snap) throw notFound("snapshot", `${t.id}@${seq}`);
+    if (snap.status === "released") {
+      throw conflict(
+        "snapshot_released",
+        `Snapshot ${seq} of trainer '${t.id}' was released${snap.released_at ? ` at ${snap.released_at}` : ""}; take a new one.`,
+      );
+    }
+
+    return snap;
   };
 
   /** The worst-case tokens of an op (its budget reservation), after checking its shape. */
@@ -639,6 +723,43 @@ export const createTrainerService = (
     }
 
     return 0;
+  };
+
+  /** One usage row per op that processed tokens (in the caller's transaction, under the lock). */
+  const recordUsage = (
+    t: TrainerRecord,
+    attempt: number,
+    tokens: number,
+    cost: number,
+  ) =>
+    store.usage.record({
+      idempotencyKey: `trainer-usage:${t.id}:${attempt}:${t.tokens + tokens}`,
+      workspaceId: t.workspace_id,
+      kind: "trainer",
+      refId: t.id,
+      attempt,
+      tokensFrom: t.tokens,
+      tokensThrough: t.tokens + tokens,
+      costUsd: cost,
+      amountNanoUsd: amountNanoUsd(tokens, nanoUsd(t.price_per_million_tokens)),
+      priceVersion: t.price_version ?? catalog.priceVersion,
+      sku: trainSku(t.model),
+    });
+
+  const DEADLINE_EXCEEDED: TrainerOpError = {
+    code: "deadline_exceeded",
+    message:
+      "This sample was still queued at its deadline (deadline_s), so it did not run and is not billed.",
+  };
+
+  /** Fails this trainer's queued samples past their deadline (unrun, unbilled). */
+  const expireOwnSamples = async (id: string) => {
+    const keys = await store.trainers.failSamples(
+      id,
+      { expiredBefore: clock.now() },
+      DEADLINE_EXCEEDED,
+    );
+    await deleteQuietly(keys);
   };
 
   const handler: JobKindHandler = {
@@ -917,6 +1038,8 @@ export const createTrainerService = (
             stateCheckpointId: state,
             step,
             minGpuMemoryGb: entry.min_gpu_memory_gb,
+            maxSnapshots: body.max_snapshots,
+            snapshotTtlS: body.snapshot_ttl_s,
           });
 
           return publicOne(created);
@@ -952,7 +1075,7 @@ export const createTrainerService = (
             })),
           );
         }
-        const pending = abort ? 0 : t.pending_ops;
+        const pending = abort ? 0 : t.pending_ops + samplesPending(t);
         const now = clock.now().toISOString();
         // No worker holds it: it closes now (its last saved state stays).
         if (t.status !== "running" && pending === 0) {
@@ -966,6 +1089,7 @@ export const createTrainerService = (
             },
             fenceOf(t, ["queued", "parked"]),
           );
+          await store.trainers.releaseSnapshots(t.id);
           return;
         }
         await store.trainers.update(t.id, {
@@ -1022,6 +1146,19 @@ export const createTrainerService = (
               `Op seq ${seq} is out of order: the next op must carry seq ${t.next_seq + 1}.`,
             );
           }
+          const reads = snapshotOf(body.weights);
+          if (type === "forward" && reads !== null) {
+            await usableSnapshot(t, reads);
+          }
+          if (type === "snapshot") {
+            const held = await store.trainers.listSnapshots(t.id);
+            if (held.length >= t.max_snapshots) {
+              throw conflict(
+                "too_many_snapshots",
+                `Trainer '${t.id}' holds ${held.length} snapshots (seqs ${held.map((x) => x.seq).join(", ")}), its max_snapshots; release one (DELETE /v1/trainers/${t.id}/snapshots/{seq}, or exit its context manager) first.`,
+              );
+            }
+          }
           if (maxTokens > 0) {
             const reserved = costForTokens(
               t.reserved_tokens,
@@ -1048,6 +1185,8 @@ export const createTrainerService = (
             requestHash: hash,
             maxTokens,
           });
+          if (type === "snapshot")
+            await store.trainers.insertSnapshot(t.id, seq);
           // A parked trainer resumes: its job is claimable again.
           if (t.status === "parked") {
             await store.trainers.update(
@@ -1118,12 +1257,148 @@ export const createTrainerService = (
       };
     },
 
-    waitOps: () => Promise.reject(notYet()),
-    listSnapshots: () => Promise.reject(notYet()),
-    releaseSnapshot: () => Promise.reject(notYet()),
-    submitSample: () => Promise.reject(notYet()),
-    claimSamples: () => Promise.reject(notYet()),
-    sampleResult: () => Promise.reject(notYet()),
+    waitOps: async (workspaceId, id, ids, waitS) => {
+      const t = await load(workspaceId, id);
+      const unique = [...new Set(ids)];
+      const finished =
+        (await signals.waitFor(t.id, waitS * 1000, async () => {
+          const rows = await store.trainers.listFinishedIn(t.id, unique);
+          return rows.length > 0 ? rows : null;
+        })) ?? [];
+
+      return Promise.all(finished.map(publicOp));
+    },
+
+    listSnapshots: async (workspaceId, id) => {
+      const t = await load(workspaceId, id);
+
+      return (await store.trainers.listSnapshots(t.id)).map(publicSnapshot);
+    },
+
+    releaseSnapshot: async (workspaceId, id, seq) => {
+      const t0 = await load(workspaceId, id);
+      const keys: string[] = [];
+      const snap = await store.transaction(async () => {
+        await lock(t0.id);
+        const found = await store.trainers.getSnapshot(t0.id, seq);
+        if (!found) throw notFound("snapshot", `${t0.id}@${seq}`);
+        if (found.status === "released") return found;
+        keys.push(...(await release(t0.id, seq)));
+
+        return (await store.trainers.getSnapshot(
+          t0.id,
+          seq,
+        )) as TrainerSnapshotRecord;
+      });
+      await deleteQuietly(keys);
+
+      return publicSnapshot(snap);
+    },
+
+    submitSample: async (workspaceId, id, snapshotSeq, body, raw) => {
+      const t0 = await load(workspaceId, id);
+      const {
+        request_key: clientKey,
+        deadline_s: deadlineS,
+        ...request
+      } = body;
+      const hash = sha256(raw);
+      const maxTokens = worstTokens(t0, "sample", request);
+      if ((await deps.billing.canContinue?.(workspaceId)) === false) {
+        throw forbidden(
+          "billing_denied",
+          "Insufficient balance: top up to run token ops.",
+        );
+      }
+      const big = Buffer.byteLength(raw, "utf8") > INLINE_PAYLOAD_BYTES;
+      let requestKey: string | null = null;
+      try {
+        return await store.transaction(async () => {
+          const t = await lock(t0.id);
+          const existing = await store.trainers.getOpByClientKey(
+            t.id,
+            clientKey,
+          );
+          if (existing) {
+            if (
+              existing.request_hash === hash &&
+              existing.snapshot_seq === snapshotSeq
+            ) {
+              return { op: await publicOp(existing), created: false };
+            }
+            throw conflict(
+              "request_key_conflict",
+              `request_key '${clientKey}' already made op '${existing.id}' with a different body; use a new key for a new sample.`,
+            );
+          }
+          if (!isOpen(t) || t.close_seq !== null) {
+            throw conflict(
+              t.status === "failed" ? "trainer_failed" : "trainer_closed",
+              t.status === "failed"
+                ? `Trainer '${t.id}' failed: ${t.error ?? "see its error"}.`
+                : `Trainer '${t.id}' is ${t.status === "completed" ? "closed" : "closing"}; it takes no more ops.`,
+            );
+          }
+          await usableSnapshot(t, snapshotSeq);
+          if (samplesPending(t) >= MAX_SAMPLE_QUEUE) {
+            throw tooManyRequests(
+              "sample_queue_full",
+              `Trainer '${t.id}' has ${samplesPending(t)} sample-lane ops queued or running, the most it takes (${MAX_SAMPLE_QUEUE}); retry once some finish.`,
+            );
+          }
+          const reserved = costForTokens(
+            t.reserved_tokens,
+            t.price_per_million_tokens,
+          );
+          const worst = costForTokens(maxTokens, t.price_per_million_tokens);
+          if (t.cost_usd + reserved + worst > t.max_cost_usd) {
+            throw conflict(
+              "budget_exceeded",
+              `This sample could cost $${worst.toFixed(4)} (${maxTokens} tokens at most); the trainer has spent $${t.cost_usd.toFixed(4)} and reserved $${reserved.toFixed(4)} of its $${t.max_cost_usd} cap.`,
+            );
+          }
+          if (big) {
+            requestKey = payloadKey(t, `sample-${hash}-in`);
+            await putOnce(storage, requestKey, JSON.stringify(request));
+          }
+          const now = clock.now();
+          const op = await store.trainers.insertSampleOp({
+            trainerId: t.id,
+            snapshotSeq,
+            clientKey,
+            sampleKey: sampleKey(request),
+            deadlineAt: new Date(
+              now.getTime() + deadlineS * 1000,
+            ).toISOString(),
+            request: requestKey ? null : request,
+            requestKey,
+            requestHash: hash,
+            maxTokens,
+          });
+          await store.trainers.updateSnapshot(t.id, snapshotSeq, {
+            last_sample_at: now.toISOString(),
+          });
+          if (t.status === "parked") {
+            await store.trainers.update(
+              t.id,
+              { status: "queued" },
+              fenceOf(t, ["parked"]),
+            );
+          }
+
+          return { op: await publicOp(op), created: true };
+        });
+      } catch (error) {
+        const key = requestKey as string | null;
+        if (key) {
+          const kept = await store.trainers
+            .getOpByClientKey(t0.id, clientKey)
+            .catch(() => null);
+          if (kept?.request_key !== key) await deleteQuietly([key]);
+        }
+        throw error;
+      }
+    },
 
     ready: async (principal, id, body) => {
       const job = leased(principal, id, await store.jobs.getById(id), body);
@@ -1132,6 +1407,8 @@ export const createTrainerService = (
         id,
         {
           ready_attempt: body.attempt,
+          ...unloaded(t0),
+          ready_at: clock.now().toISOString(),
           ...(body.max_seq_len !== undefined
             ? { max_seq_len: Math.min(body.max_seq_len, t0.max_seq_len) }
             : {}),
@@ -1148,48 +1425,175 @@ export const createTrainerService = (
 
     nextOp: async (principal, id, body) => {
       leased(principal, id, await store.jobs.getById(id), body);
+      await expireOwnSamples(id);
       const seq = body.after_seq + 1;
+      // Wakes on either lane: the next train op, or runnable samples to claim.
       const answer = await signals.waitFor(id, body.wait_s * 1000, async () => {
         const t = await loadById(id);
         if (!holdsLease(principal, t, body.worker_id, body.attempt))
           throw leaseLost(id);
         const op = await store.trainers.startOp(id, seq, body.attempt);
-        if (op) return { op, close: false };
+        const samples = (await store.trainers.runnableSamples(id, clock.now()))
+          .count;
+        if (op || samples > 0) return { op, close: false, samples };
         // Closing: once it has taken every op before the close, or none is
-        // left to take (close(abort) failed them, the running one too).
+        // left to take (close(abort) failed them, the running one too), and
+        // the sample lane has run dry.
         if (
           t.close_seq !== null &&
-          (body.after_seq >= t.close_seq || t.pending_ops === 0)
+          (body.after_seq >= t.close_seq || t.pending_ops === 0) &&
+          samplesPending(t) === 0
         ) {
-          return { op: null, close: true };
+          return { op: null, close: true, samples: 0 };
         }
 
         return null;
       });
-      if (!answer?.op) {
-        return {
-          op: null,
-          close: answer?.close ?? false,
-          samples: 0,
-          snapshots: [],
-        };
-      }
-      const op = answer.op;
+      const snapshots = (await store.trainers.listSnapshots(id)).map(
+        (x) => x.seq,
+      );
+      const op = answer?.op;
 
       return {
-        op: {
-          id: op.id,
-          seq: op.seq,
-          type: op.type as OpType,
-          request: op.request,
-          request_url: op.request_key
-            ? await uploads.downloadUrl(op.request_key, URL_SECONDS)
-            : null,
-        },
-        close: false,
-        samples: 0,
-        snapshots: [],
+        op: op
+          ? {
+              id: op.id,
+              seq: op.seq as number,
+              type: op.type as OpType,
+              request: op.request,
+              request_url: op.request_key
+                ? await uploads.downloadUrl(op.request_key, URL_SECONDS)
+                : null,
+            }
+          : null,
+        close: answer?.close ?? false,
+        samples: answer?.samples ?? 0,
+        snapshots,
       };
+    },
+
+    claimSamples: async (principal, id, body) => {
+      leased(principal, id, await store.jobs.getById(id), body);
+      await expireOwnSamples(id);
+      // Gather: wait briefly for the batch to fill (other rollouts' turns).
+      const gather = Math.min(body.gather_ms, MAX_GATHER_MS);
+      if (gather > 0) {
+        await signals.waitFor(id, gather, async () =>
+          (await store.trainers.runnableSamples(id, clock.now())).tokens >=
+          body.max_tokens
+            ? true
+            : null,
+        );
+      }
+      const ops = await store.transaction(async () => {
+        const t = await lock(id);
+        if (!holdsLease(principal, t, body.worker_id, body.attempt))
+          throw leaseLost(id);
+
+        return store.trainers.claimSamples(
+          id,
+          body.attempt,
+          body.max_tokens,
+          clock.now(),
+        );
+      });
+
+      return {
+        ops: await Promise.all(
+          ops.map(async (op) => ({
+            id: op.id,
+            snapshot_seq: op.snapshot_seq as number,
+            request: op.request,
+            request_url: op.request_key
+              ? await uploads.downloadUrl(op.request_key, URL_SECONDS)
+              : null,
+          })),
+        ),
+      };
+    },
+
+    sampleResult: async (principal, id, opId, body) => {
+      leased(principal, id, await store.jobs.getById(id), body);
+      const t0 = await loadById(id);
+      const op = await store.trainers.getOp(id, opId);
+      if (!op || op.lane !== "sample") throw notFound("trainer_op", opId);
+      if (op.status !== "running" || op.attempt !== body.attempt) {
+        return { accepted: false };
+      }
+      if (body.status === "requeue") {
+        return {
+          accepted: await store.trainers.requeueSampleOp(
+            id,
+            opId,
+            body.attempt,
+          ),
+        };
+      }
+      const result: Record<string, unknown> | null =
+        body.status === "done"
+          ? { ...(body.result ?? {}), type: "sample" }
+          : null;
+      const tokens = Math.min(body.tokens, op.max_tokens);
+      const resultText = result ? JSON.stringify(result) : "";
+      const resultKey =
+        Buffer.byteLength(resultText, "utf8") > INLINE_PAYLOAD_BYTES
+          ? payloadKey(t0, `${opId}-${sha256(resultText)}-out`)
+          : null;
+      if (resultKey) await putOnce(storage, resultKey, resultText);
+
+      const finished = await store.transaction(async () => {
+        const t = await lock(id);
+        if (!holdsLease(principal, t, body.worker_id, body.attempt)) {
+          throw leaseLost(id);
+        }
+        const cost = costForTokens(tokens, t.price_per_million_tokens);
+        const done = await store.trainers.finishSampleOp(
+          id,
+          opId,
+          body.attempt,
+          {
+            status: body.status === "done" ? "done" : "failed",
+            result: resultKey ? null : result,
+            resultKey,
+            error:
+              body.status === "failed"
+                ? (body.error ?? {
+                    code: "op_failed",
+                    message: "The op failed.",
+                  })
+                : null,
+            tokens,
+            costUsd: cost,
+            computeMs: body.compute_ms,
+          },
+        );
+        if (!done) return null;
+        const now = clock.now().toISOString();
+        await store.trainers.update(
+          id,
+          {
+            last_op_at: now,
+            sample_ms: t.sample_ms + body.compute_ms,
+            ...(tokens > 0
+              ? {
+                  tokens: t.tokens + tokens,
+                  cost_usd: Number((t.cost_usd + cost).toFixed(8)),
+                }
+              : {}),
+          },
+          fenceOf(t),
+        );
+        await store.trainers.updateSnapshot(id, op.snapshot_seq as number, {
+          last_sample_at: now,
+        });
+        if (tokens > 0) await recordUsage(t, body.attempt, tokens, cost);
+
+        return done;
+      });
+      if (!finished && resultKey) await deleteQuietly([resultKey]);
+      if (finished) await deleteQuietly([finished.request_key]);
+
+      return { accepted: finished !== null };
     },
 
     opResult: async (principal, id, seq, body) => {
@@ -1258,6 +1662,7 @@ export const createTrainerService = (
           : null;
       if (resultKey) await putOnce(storage, resultKey, resultText);
 
+      const sampleKeys: string[] = [];
       const finished = await store.transaction(async () => {
         const t = await lock(id);
         // Checked again under the lock: a drain or a lost lease since the
@@ -1290,16 +1695,17 @@ export const createTrainerService = (
           result = { type: "export", artifact: toPublicArtifact(artifact) };
         }
         const cost = costForTokens(tokens, t.price_per_million_tokens);
+        const failed = body.status !== "done";
         const done = await store.trainers.finishOp(id, seq, body.attempt, {
-          status: body.status === "done" ? "done" : "failed",
+          status: failed ? "failed" : "done",
           result: resultKey ? null : result,
           resultKey,
-          error:
-            body.status === "failed"
-              ? (body.error ?? { code: "op_failed", message: "The op failed." })
-              : null,
+          error: failed
+            ? (body.error ?? { code: "op_failed", message: "The op failed." })
+            : null,
           tokens,
           costUsd: cost,
+          computeMs: body.compute_ms,
         });
         if (!done) return null;
         const now = clock.now().toISOString();
@@ -1309,6 +1715,7 @@ export const createTrainerService = (
             step: body.step,
             applied_seq: seq,
             last_op_at: now,
+            train_ms: t.train_ms + body.compute_ms,
             ...(tokens > 0
               ? {
                   tokens: t.tokens + tokens,
@@ -1318,29 +1725,24 @@ export const createTrainerService = (
           },
           fenceOf(t),
         );
-        if (tokens > 0) {
-          await store.usage.record({
-            idempotencyKey: `trainer-usage:${id}:${body.attempt}:${t.tokens + tokens}`,
-            workspaceId: t.workspace_id,
-            kind: "trainer",
-            refId: id,
-            attempt: body.attempt,
-            tokensFrom: t.tokens,
-            tokensThrough: t.tokens + tokens,
-            costUsd: cost,
-            amountNanoUsd: amountNanoUsd(
-              tokens,
-              nanoUsd(t.price_per_million_tokens),
-            ),
-            priceVersion: t.price_version ?? catalog.priceVersion,
-            sku: trainSku(t.model),
-          });
+        if (op.type === "snapshot") {
+          // Live once its op ran (unless released meanwhile); its samples become runnable.
+          const snap = await store.trainers.getSnapshot(id, seq);
+          if (failed && snap?.status !== "released") {
+            sampleKeys.push(...(await release(id, seq)));
+          } else if (!failed && snap?.status === "pending") {
+            await store.trainers.updateSnapshot(id, seq, {
+              status: "live",
+              step: body.step,
+            });
+          }
         }
+        if (tokens > 0) await recordUsage(t, body.attempt, tokens, cost);
 
         return done;
       });
       if (!finished && resultKey) await deleteQuietly([resultKey]);
-      if (finished) await deleteQuietly([finished.request_key]);
+      if (finished) await deleteQuietly([finished.request_key, ...sampleKeys]);
 
       return { accepted: finished !== null };
     },
@@ -1380,27 +1782,29 @@ export const createTrainerService = (
       return { checkpoint_id: checkpoint.id, step: checkpoint.step };
     },
 
-    park: async (principal, id, body) =>
-      store.transaction(async () => {
+    park: async (principal, id, body) => {
+      await expireOwnSamples(id);
+
+      return store.transaction(async () => {
         const t = await lock(id);
         if (!holdsLease(principal, t, body.worker_id, body.attempt))
           throw leaseLost(id);
-        // Ops that arrived while the state was being saved: keep the GPU,
-        // unless the worker is going away (then they wait for the next one).
-        if (t.pending_ops > 0 && !body.draining) return { parked: false };
+        // Ops that arrived while the state was being saved (either lane):
+        // keep the GPU, unless the worker is going away (then they wait for
+        // the next one).
+        const pending = t.pending_ops + samplesPending(t);
+        if (pending > 0 && !body.draining) return { parked: false };
         const now = clock.now().toISOString();
-        const closing = t.close_seq !== null && t.pending_ops === 0;
+        const closing = t.close_seq !== null && pending === 0;
         // An op it had taken (prefetched) but not run waits for the next worker.
         await store.trainers.requeueRunning(id);
+        if (closing) await store.trainers.releaseSnapshots(id);
         await store.trainers.update(
           id,
           {
             ...RELEASE,
-            status: closing
-              ? "completed"
-              : t.pending_ops > 0
-                ? "queued"
-                : "parked",
+            ...unloaded(t),
+            status: closing ? "completed" : pending > 0 ? "queued" : "parked",
             state_checkpoint_id: body.checkpoint_id,
             ...(closing
               ? { closed_at: now, finished_at: now }
@@ -1410,7 +1814,8 @@ export const createTrainerService = (
         );
 
         return { parked: true };
-      }),
+      });
+    },
 
     complete: async (principal, id, body) => {
       await loadForWorker(store, principal, id);
@@ -1428,7 +1833,7 @@ export const createTrainerService = (
         }
         const now = clock.now().toISOString();
         if (body.status === "completed") {
-          if (t.close_seq === null || t.pending_ops > 0) {
+          if (t.close_seq === null || t.pending_ops + samplesPending(t) > 0) {
             throw invalid(
               "unsupported_completion",
               "A trainer attempt completes only after close, once every op before it ran.",
@@ -1438,12 +1843,14 @@ export const createTrainerService = (
             id,
             {
               ...RELEASE,
+              ...unloaded(t),
               status: "completed",
               closed_at: now,
               finished_at: now,
             },
             fenceOf(t),
           );
+          await store.trainers.releaseSnapshots(id);
           return;
         }
         if (body.status === "failed") {
@@ -1503,6 +1910,34 @@ export const createTrainerService = (
 
       return closed;
     },
+
+    expireSamples: async (now) => {
+      const { trainerIds, keys } = await store.trainers.expireSamples(now, 500);
+      await deleteQuietly(keys);
+      // A parked trainer that only expired samples made claimable goes back
+      // to parked: they never load it.
+      for (const id of trainerIds) {
+        await store.transaction(async () => {
+          const t = await lock(id);
+          if (
+            t.status === "queued" &&
+            t.parked_at !== null &&
+            t.pending_ops + samplesPending(t) === 0
+          ) {
+            await store.trainers.update(
+              id,
+              { status: "parked" },
+              fenceOf(t, ["queued"]),
+            );
+          }
+        });
+      }
+
+      return keys.length + trainerIds.length;
+    },
+
+    releaseIdleSnapshots: (now) =>
+      store.trainers.releaseIdleSnapshots(now, 500),
 
     expireResults: async (now) => {
       const keys = await store.trainers.expireResults(

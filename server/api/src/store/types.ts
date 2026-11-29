@@ -1354,9 +1354,28 @@ export interface TrainerRecord extends JobFields {
   last_op_at: string | null;
   parked_at: string | null;
   closed_at: string | null;
-  /** Queued and running ops, and the worst-case tokens they reserve. */
+  max_snapshots: number;
+  snapshot_ttl_s: number;
+  /** Worker compute per lane, and time loaded (closed intervals; ready_at is the open one). */
+  train_ms: number;
+  sample_ms: number;
+  ready_ms: number;
+  ready_at: string | null;
+  /** Queued and running train-lane ops; the sample lane's queued and running; every pending op's worst-case tokens. */
   pending_ops: number;
+  sample_queued: number;
+  sample_running: number;
   reserved_tokens: number;
+}
+
+export interface TrainerSnapshotRecord {
+  trainer_id: string;
+  seq: number;
+  step: number | null;
+  status: "pending" | "live" | "released";
+  created_at: string;
+  last_sample_at: string | null;
+  released_at: string | null;
 }
 
 export interface TrainerOpError {
@@ -1367,7 +1386,16 @@ export interface TrainerOpError {
 
 export interface TrainerOpRecord {
   trainer_id: string;
-  seq: number;
+  /** Null on the sample lane. */
+  seq: number | null;
+  lane: "train" | "sample";
+  snapshot_seq: number | null;
+  /** A sample-lane op's idempotency key (the wire's request_key). */
+  client_key: string | null;
+  /** Sample-lane ops with the same key batch into one generate (null: alone). */
+  sample_key: string | null;
+  deadline_at: string | null;
+  compute_ms: number | null;
   id: string;
   type: string;
   status: "queued" | "running" | "done" | "failed";
@@ -1403,8 +1431,23 @@ export type TrainerPatch = JobPatch &
       | "last_op_at"
       | "parked_at"
       | "closed_at"
+      | "train_ms"
+      | "sample_ms"
+      | "ready_ms"
+      | "ready_at"
     >
   >;
+
+/** A finished op's outcome (both lanes). */
+export interface TrainerOpFinish {
+  status: "done" | "failed";
+  result: Record<string, unknown> | null;
+  resultKey: string | null;
+  error: TrainerOpError | null;
+  tokens: number;
+  costUsd: number;
+  computeMs: number;
+}
 
 export interface TrainerRepository {
   create(
@@ -1423,6 +1466,8 @@ export interface TrainerRepository {
       stateCheckpointId: string | null;
       step: number;
       minGpuMemoryGb: number | null;
+      maxSnapshots: number;
+      snapshotTtlS: number;
     },
   ): Promise<TrainerRecord>;
   get(workspaceId: string, id: string): Promise<TrainerRecord | null>;
@@ -1449,9 +1494,27 @@ export interface TrainerRepository {
     requestHash: string;
     maxTokens: number;
   }): Promise<TrainerOpRecord>;
+  /** Appends a sample-lane op on snapshot `snapshotSeq`; call with the trainer locked. */
+  insertSampleOp(input: {
+    trainerId: string;
+    snapshotSeq: number;
+    clientKey: string;
+    sampleKey: string | null;
+    deadlineAt: string;
+    request: Record<string, unknown> | null;
+    requestKey: string | null;
+    requestHash: string;
+    maxTokens: number;
+  }): Promise<TrainerOpRecord>;
   getOp(trainerId: string, opId: string): Promise<TrainerOpRecord | null>;
   getOpBySeq(trainerId: string, seq: number): Promise<TrainerOpRecord | null>;
-  /** Newest first. */
+  getOpByClientKey(
+    trainerId: string,
+    clientKey: string,
+  ): Promise<TrainerOpRecord | null>;
+  /** The finished ones among `ids`. */
+  listFinishedIn(trainerId: string, ids: string[]): Promise<TrainerOpRecord[]>;
+  /** Train-lane ops, newest first. */
   listOps(trainerId: string, page: PageRequest): Promise<Page<TrainerOpRecord>>;
   /** Finished ops after `afterSeq`, in seq order (at most `limit`). */
   listFinishedAfter(
@@ -1476,17 +1539,78 @@ export interface TrainerRepository {
     trainerId: string,
     seq: number,
     attempt: number,
-    patch: {
-      status: "done" | "failed";
-      result: Record<string, unknown> | null;
-      resultKey: string | null;
-      error: TrainerOpError | null;
-      tokens: number;
-      costUsd: number;
-    },
+    patch: TrainerOpFinish,
   ): Promise<TrainerOpRecord | null>;
-  /** Fails every queued and running op; returns their request objects' keys. */
+  /** Finishes sample-lane op `opId` running for `attempt` (else null), like finishOp. */
+  finishSampleOp(
+    trainerId: string,
+    opId: string,
+    attempt: number,
+    patch: TrainerOpFinish,
+  ): Promise<TrainerOpRecord | null>;
+  /** A running sample-lane op back to queued. */
+  requeueSampleOp(
+    trainerId: string,
+    opId: string,
+    attempt: number,
+  ): Promise<boolean>;
+  /** Runnable sample-lane ops queued (live snapshot, deadline ahead) and their worst-case tokens. */
+  runnableSamples(
+    trainerId: string,
+    now: Date,
+  ): Promise<{ count: number; tokens: number }>;
+  /**
+   * Marks running for `attempt` the oldest runnable sample-lane op and the
+   * queued ones batching with it (same snapshot and sample_key; a null key
+   * runs alone), oldest first, while their worst-case tokens stay within
+   * `maxTokens` (the first is taken whatever its size). Call with the trainer locked.
+   */
+  claimSamples(
+    trainerId: string,
+    attempt: number,
+    maxTokens: number,
+    now: Date,
+  ): Promise<TrainerOpRecord[]>;
+  /**
+   * Fails queued sample-lane ops: `where` picks them (a trainer's past their
+   * deadline, or those of one snapshot). Returns their request objects' keys.
+   */
+  failSamples(
+    trainerId: string,
+    where: { expiredBefore: Date } | { snapshotSeq: number },
+    error: TrainerOpError,
+  ): Promise<string[]>;
+  /** Fails queued sample-lane ops past their deadline, across trainers (oldest first). */
+  expireSamples(
+    now: Date,
+    limit: number,
+  ): Promise<{ trainerIds: string[]; keys: string[] }>;
+  /** Fails every queued and running op (both lanes); returns their request objects' keys. */
   failPending(trainerId: string, error: TrainerOpError): Promise<string[]>;
+  insertSnapshot(trainerId: string, seq: number): Promise<void>;
+  getSnapshot(
+    trainerId: string,
+    seq: number,
+  ): Promise<TrainerSnapshotRecord | null>;
+  /** Pending and live snapshots, oldest first. */
+  listSnapshots(trainerId: string): Promise<TrainerSnapshotRecord[]>;
+  updateSnapshot(
+    trainerId: string,
+    seq: number,
+    patch: Partial<
+      Pick<
+        TrainerSnapshotRecord,
+        "status" | "step" | "last_sample_at" | "released_at"
+      >
+    >,
+  ): Promise<TrainerSnapshotRecord | null>;
+  /** Releases every pending and live snapshot of a trainer that has no worker any more. */
+  releaseSnapshots(trainerId: string): Promise<number>;
+  /**
+   * Releases live snapshots with no sample queued or running whose last
+   * sample (or creation) is older than their trainer's snapshot_ttl_s.
+   */
+  releaseIdleSnapshots(now: Date, limit: number): Promise<number>;
   /** Parked trainers whose last op is older than `cutoff` (oldest first). */
   listParkedBefore(cutoff: Date, limit: number): Promise<TrainerRecord[]>;
   /**
