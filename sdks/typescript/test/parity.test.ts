@@ -372,7 +372,10 @@ describe("shared trainer parity fixture (tests/fixtures/wire/trainer-parity.json
       close: () => trainer.close(),
     };
     expect(Object.keys(session)).toEqual(trainerParity.session.map((c) => c.case));
-    for (const c of trainerParity.session) await session[c.case]?.();
+    for (const c of trainerParity.session) {
+      const out = session[c.case]?.();
+      if (out instanceof Promise) await out; // close(); an OpFuture is awaitable, but awaiting one waits for its result
+    }
     const sent = server.calls.filter((call) => call.method === "POST" && call.url.pathname.startsWith(`${T}/`));
     expect(sent.map((call) => [call.url.pathname, JSON.parse(call.body ?? "null")])).toEqual(trainerParity.session.map((c) => [c.path, c.body]));
   });
