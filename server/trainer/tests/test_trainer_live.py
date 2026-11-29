@@ -286,3 +286,101 @@ class TrainerLiveTest(unittest.TestCase):
         # Nothing replays: no attempt 2 of a lost trainer.
         _, claim = call(self.base, "/v1/trainer-jobs/claim", {"worker_id": "poll", "kinds": ["trainer"]})
         self.assertIsNone(claim["job"])
+
+    def test_snapshots_sample_lane_drain_and_utilization(self) -> None:
+        """Design p7 §4.1 & §8: snapshot -> train steps -> sample-lane batching & ops/wait ->
+        drain mid-sample-batch requeues it and parks with the live snapshot -> resumed worker
+        reproduces the snapshot's seeded tokens bitwise, and utilization reports both lanes."""
+        from grad_trainer.session import decode
+
+        status, trainer = call(
+            self.base,
+            "/v1/trainers",
+            {"model": QWEN_ID, "max_cost_usd": 1, "adapter": {"rank": 4, "alpha": 8}, "name": "lanes"},
+        )
+        self.assertEqual(status, 202, trainer)
+        tid = trainer["id"]
+        w1 = self.worker("l1")
+
+        # Snapshot at step 0, then take a step so live weights diverge from snapshot 1.
+        snap_op = self.op(tid, "snapshot", {})
+        self.assertEqual(self.wait(tid, snap_op)["status"], "done")
+        data = [{"messages": chat} for chat in CHATS[:2]]
+        self.wait(tid, self.op(tid, "forward_backward", {"data": data, "loss": {"type": "cross_entropy"}}))
+        self.wait(tid, self.op(tid, "optim_step", {"lr": 5e-2}))
+
+        # Seeded reference sample from snapshot 1 before draining.
+        st, ref_op = call(
+            self.base,
+            f"/v1/trainers/{tid}/snapshots/1/sample",
+            {"prompts": [{"messages": CHATS[0][:1]}], "num_samples": 1, "max_tokens": 10, "seed": 7, "stop": [], "request_key": "ref-1"},
+        )
+        self.assertEqual(st, 202, ref_op)
+        # Two unseeded ops that batch together on the sample lane, waited on with ops/wait.
+        st1, b1 = call(
+            self.base,
+            f"/v1/trainers/{tid}/snapshots/1/sample",
+            {"prompts": [{"messages": CHATS[0][:1]}], "num_samples": 1, "max_tokens": 6, "request_key": "batch-1"},
+        )
+        st2, b2 = call(
+            self.base,
+            f"/v1/trainers/{tid}/snapshots/1/sample",
+            {"prompts": [{"messages": CHATS[1][:1]}], "num_samples": 1, "max_tokens": 6, "request_key": "batch-2"},
+        )
+        self.assertEqual((st1, st2), (202, 202))
+        ref_done = self.wait(tid, ref_op)
+        self.assertEqual(ref_done["status"], "done", ref_done)
+        ref_tokens = decode(ref_done["result"]["results"][0]["samples"][0]["tokens"]).tolist()
+
+        # ops/wait returns finished sample-lane ops.
+        done_ids: set[str] = set()
+        deadline = time.monotonic() + 60
+        while len(done_ids) < 2 and time.monotonic() < deadline:
+            ws, wbody = call(self.base, f"/v1/trainers/{tid}/ops/wait", {"ids": [b1["id"], b2["id"]], "wait_s": 5})
+            self.assertEqual(ws, 200, wbody)
+            for item in wbody["data"]:
+                self.assertEqual(item["status"], "done", item)
+                done_ids.add(item["id"])
+        self.assertEqual(done_ids, {b1["id"], b2["id"]})
+
+        # Start a long sample-lane op on snapshot 1, drain mid-batch -> requeued & parked with snapshot 1.
+        st_long, long_smp = call(
+            self.base,
+            f"/v1/trainers/{tid}/snapshots/1/sample",
+            {"prompts": [{"messages": CHATS[0][:1]}] * 8, "num_samples": 16, "max_tokens": 300, "stop": [], "request_key": "drain-long"},
+        )
+        self.assertEqual(st_long, 202, long_smp)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            _, cur = call(self.base, f"/v1/trainers/{tid}/ops/{long_smp['id']}")
+            if cur["status"] == "running":
+                break
+            time.sleep(0.05)
+        w1.request_shutdown(grace_s=60)
+        self.workers[-1].join(timeout=60)
+
+        _, after_drain = call(self.base, f"/v1/trainers/{tid}/ops/{long_smp['id']}")
+        self.assertEqual(after_drain["status"], "queued", after_drain)
+        _, snaps = call(self.base, f"/v1/trainers/{tid}/snapshots")
+        self.assertEqual([s["seq"] for s in snaps["data"]], [1])
+
+        # Resume on a second worker: snapshot 1 is restored from the park bundle and reproduces ref_tokens bitwise.
+        self.worker("l2")
+        st_after, after_op = call(
+            self.base,
+            f"/v1/trainers/{tid}/snapshots/1/sample",
+            {"prompts": [{"messages": CHATS[0][:1]}], "num_samples": 1, "max_tokens": 10, "seed": 7, "stop": [], "request_key": "ref-after"},
+        )
+        self.assertEqual(st_after, 202, after_op)
+        after_done = self.wait(tid, after_op, timeout=180)
+        self.assertEqual(after_done["status"], "done", after_done)
+        self.assertEqual(decode(after_done["result"]["results"][0]["samples"][0]["tokens"]).tolist(), ref_tokens)
+        long_done = self.wait(tid, long_smp, timeout=180)
+        self.assertEqual(long_done["status"], "done", long_done)
+
+        _, final = call(self.base, f"/v1/trainers/{tid}")
+        util = final["utilization"]
+        self.assertGreaterEqual(util["train_s"], 0.0)
+        self.assertGreater(util["sample_s"], 0.0)
+        self.assertGreater(util["ready_s"], 0.0)
+        call(self.base, f"/v1/trainers/{tid}/close", {"abort": True})

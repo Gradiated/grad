@@ -987,7 +987,7 @@ class TrainerWorker:
         except ServerError as exc:
             if exc.status in (404, 409) and (
                 suffix in ("progress", "parts", "complete", "uploads", "source-page", "ready", "states", "park")
-                or (suffix.startswith("ops/") and exc.code == "lease_lost")
+                or (suffix.startswith(("ops/", "samples/")) and exc.code == "lease_lost")
             ):
                 state.lease_lost = True
                 state.request_stop("lease_lost")

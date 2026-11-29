@@ -28,7 +28,7 @@ import numpy as np
 from .engine import AdamW, LoraEngine, OpAborted, SnapshotReleased
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import Datum, from_wire
-from .templates import InvalidContinuation, decode_raw, parse_assistant, render_continuation
+from .templates import InvalidContinuation, decode_raw, parse_assistant, render_chat, render_continuation, tokenize_rendered
 
 _DTYPES = {"int32": "<i4", "float32": "<f4"}
 PER_TOKEN_FIELDS = ("weights", "coefficients", "sampling_logprobs", "advantages")
@@ -94,20 +94,85 @@ def failed_op(op_type: str, exc: Exception, device: Any) -> dict[str, Any]:
     return {"code": "op_failed", "message": message[:2000]}
 
 
-class Session:
-    """One trainer's engine and the ops it runs. ``applied_seq`` is the last op applied (a
-    saved state records it, and a resume checks it)."""
+def _sync(device: Any) -> None:
+    if getattr(device, "type", None) == "cuda":
+        import torch
 
-    def __init__(self, engine: LoraEngine, *, applied_seq: int = 0) -> None:
-        self.engine = engine
-        self.applied_seq = applied_seq
+        torch.cuda.synchronize(device)
+
+
+def _elapsed_ms(started: float, device: Any) -> int:
+    _sync(device)
+    return max(0, int(round((time.monotonic() - started) * 1000)))
+
+
+class TokenizerRenderer:
+    """GPU-free chat/prompt/continuation renderer using only the tokenizer and template revision.
+
+    Used off the GPU critical path (in the worker's prefetch thread) and callable without
+    loading model weights; produces bitwise-identical tokens and weights to ``LoraEngine``.
+    """
+
+    def __init__(self, tokenizer: Any, template_revision: str, max_len: int) -> None:
+        self.tokenizer = tokenizer
+        self.template_revision = template_revision
+        self.max_len = max_len
+        self._lock = threading.Lock()
+
+    @classmethod
+    def for_model(
+        cls,
+        model_id: str,
+        *,
+        max_seq_len: int | None = None,
+        template_revision: str | None = None,
+    ) -> TokenizerRenderer:
+        """Load only the model config and tokenizer (no model weights, no GPU)."""
+        from transformers import AutoConfig
+
+        from .backends import torch_common as tc
+        from .models import resolve_model
+
+        resolved = resolve_model(model_id)
+        if resolved.family != "causal_lm":
+            raise RecipeConfigError(f"Model '{model_id}' is a {resolved.family} model; a trainer needs a causal LM.")
+        tokenizer = tc.load_tokenizer(resolved)
+        config = AutoConfig.from_pretrained(str(resolved.path), trust_remote_code=False)
+        text_cfg = getattr(config, "text_config", config)
+        limit = int(getattr(text_cfg, "max_position_embeddings", 8192) or 8192)
+        max_len = min(max_seq_len or min(limit, 8192), limit)
+        return cls(tokenizer, template_revision or resolved.template_revision, max_len)
+
+    def render(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        train_on: str = "last",
+        thinking: str = "auto",
+        preserve_thinking: bool = False,
+        record_id: str = "datum",
+    ) -> tuple[Datum, bool]:
+        rendered = render_chat(
+            messages,
+            record_id=record_id,
+            tools=tools,
+            train_on=train_on,
+            thinking=thinking,
+            preserve_thinking=preserve_thinking,
+            template_revision=self.template_revision,
+        )
+        with self._lock:
+            tok = tokenize_rendered(rendered, self.tokenizer, max_len=self.max_len)
+        weights = tok.trained.astype(np.float32)
+        weights[:1] = 0.0
+        return Datum(tokens=tok.input_ids, weights=weights), tok.truncated
 
     def datums(self, data: list[dict[str, Any]]) -> tuple[list[Datum], int]:
-        """Wire datums as engine datums (chats rendered); and how many were cut to max_seq_len."""
         out, truncated = [], 0
         for i, d in enumerate(data):
             if "messages" in d:
-                datum, cut = self.engine.render(
+                datum, cut = self.render(
                     d["messages"],
                     tools=d.get("tools"),
                     train_on=d.get("train_on", "last"),
@@ -122,21 +187,71 @@ class Session:
         return out, truncated
 
     def prompt(self, p: dict[str, Any]) -> tuple[list[int], bool]:
-        """A wire prompt's tokens, and whether a ``continue`` reset (its template rewrote history)."""
         if "tokens" in p:
             return decode(p["tokens"]).astype(np.int64).tolist(), False
         if "continue" in p:
             c = p["continue"]
-            return render_continuation(
-                self.engine.tokenizer,
-                decode(c["tokens"]).astype(np.int64).tolist(),
-                c["messages"],
-                template_revision=self.engine.template_revision,
-                tools=c.get("tools"),
-                thinking=c.get("thinking", "auto"),
-                preserve_thinking=bool(c.get("preserve_thinking", False)),
+            with self._lock:
+                return render_continuation(
+                    self.tokenizer,
+                    decode(c["tokens"]).astype(np.int64).tolist(),
+                    c["messages"],
+                    template_revision=self.template_revision,
+                    tools=c.get("tools"),
+                    thinking=c.get("thinking", "auto"),
+                    preserve_thinking=bool(c.get("preserve_thinking", False)),
+                )
+        rendered = render_chat(
+            p["messages"],
+            tools=p.get("tools"),
+            thinking=p.get("thinking", "auto"),
+            add_generation_prompt=True,
+            enable_thinking=p.get("thinking", "auto") != "off",
+            template_revision=self.template_revision,
+        )
+        with self._lock:
+            return tokenize_rendered(rendered, self.tokenizer).input_ids.tolist(), False
+
+    def render_op(self, request: dict[str, Any]) -> Outcome:
+        out = []
+        for i, d in enumerate(request["data"]):
+            datum, cut = self.render(
+                d["messages"],
+                tools=d.get("tools"),
+                train_on=d.get("train_on", "last"),
+                thinking=d.get("thinking", "auto"),
+                record_id=f"data[{i}]",
             )
-        return self.engine.prompt_tokens(p["messages"], tools=p.get("tools"), thinking=p.get("thinking", "auto")), False
+            out.append({"tokens": encode(datum.tokens, "int32"), "weights": encode(datum.weights, "float32"), "truncated": cut})
+        return Outcome({"data": out}, 0)
+
+    def prepare(self, op_type: str, request: dict[str, Any]) -> Any:
+        """Pre-render an op's chats/prompts off the GPU critical path."""
+        if op_type in ("forward_backward", "forward"):
+            return self.datums(request["data"])
+        if op_type == "sample":
+            return [self.prompt(p) for p in request["prompts"]]
+        if op_type == "render":
+            return self.render_op(request)
+        return None
+
+
+class Session:
+    """One trainer's engine and the ops it runs. ``applied_seq`` is the last op applied (a
+    saved state records it, and a resume checks it)."""
+
+    def __init__(self, engine: LoraEngine, *, applied_seq: int = 0) -> None:
+        self.engine = engine
+        self.applied_seq = applied_seq
+        self.renderer = TokenizerRenderer(engine.tokenizer, engine.template_revision, engine.max_len)
+
+    def datums(self, data: list[dict[str, Any]]) -> tuple[list[Datum], int]:
+        """Wire datums as engine datums (chats rendered); and how many were cut to max_seq_len."""
+        return self.renderer.datums(data)
+
+    def prompt(self, p: dict[str, Any]) -> tuple[list[int], bool]:
+        """A wire prompt's tokens, and whether a ``continue`` reset (its template rewrote history)."""
+        return self.renderer.prompt(p)
 
     def sample(
         self,
@@ -145,23 +260,36 @@ class Session:
         abort: Callable[[], bool] | None = None,
         weights: str = "current",
         seed: int | None = None,
+        pre_prompts: list[tuple[list[int], bool]] | None = None,
     ) -> Outcome:
         """A ``sample`` request's result. A ``continue`` prompt's ``max_tokens`` is clamped to
         the room left in ``max_seq_len`` (none left: ``context_full``, no tokens); other prompts
         must fit. Every sample is parsed with the template (``message``, ``parsed``) from its
         tokens decoded with the special tokens kept. ``weights`` and ``seed`` override the
         request's (the sample lane samples a snapshot with a lane-private seed)."""
-        results = self._sample(request, abort=abort, weights=weights, seed=request.get("seed") if seed is None else seed)
+        results = self._sample(
+            request,
+            abort=abort,
+            weights=weights,
+            seed=request.get("seed") if seed is None else seed,
+            pre_prompts=pre_prompts,
+        )
         return Outcome({"results": [r for r, _ in results]}, sum(t for _, t in results))
 
     def _sample(
-        self, request: dict[str, Any], *, abort: Callable[[], bool] | None, weights: str, seed: int | None
+        self,
+        request: dict[str, Any],
+        *,
+        abort: Callable[[], bool] | None,
+        weights: str,
+        seed: int | None,
+        pre_prompts: list[tuple[list[int], bool]] | None = None,
     ) -> list[tuple[dict[str, Any], int]]:
         """Per prompt: its wire result and the tokens it bills (``num_samples × prompt`` plus
         the generated tokens)."""
         e = self.engine
         wire = request["prompts"]
-        prompts = [self.prompt(p) for p in wire]
+        prompts = [self.prompt(p) for p in wire] if pre_prompts is None else pre_prompts
         n = int(request.get("num_samples", 1))
         asked = int(request["max_tokens"])
         budgets = [min(asked, e.max_len - len(tokens)) if "continue" in p else asked for p, (tokens, _) in zip(wire, prompts)]
@@ -189,7 +317,9 @@ class Session:
         results = []
         for p, (prompt, reset), samples in zip(wire, prompts, groups):
             tools = (p.get("continue") or p).get("tools")
-            parsed = [parse_assistant(decode_raw(e.tokenizer, s["tokens"]), e.template_revision, tools) for s in samples]
+            with self.renderer._lock:
+                raws = [decode_raw(e.tokenizer, s["tokens"]) for s in samples]
+            parsed = [parse_assistant(raw, e.template_revision, tools) for raw in raws]
             result = {
                 "prompt_tokens": encode(prompt, "int32"),
                 "reset": reset,
@@ -209,7 +339,12 @@ class Session:
         return results
 
     def sample_batch(
-        self, snapshot_seq: int, requests: list[dict[str, Any]], *, abort: Callable[[], bool] | None = None
+        self,
+        snapshot_seq: int,
+        requests: list[dict[str, Any]],
+        *,
+        abort: Callable[[], bool] | None = None,
+        pre_prompts: list[tuple[list[int], bool]] | None = None,
     ) -> list[Outcome]:
         """One ``generate`` for sample-lane ops of snapshot ``snapshot_seq`` that share a
         generation config (grad-server groups them; a seeded op comes alone): their prompts
@@ -226,7 +361,7 @@ class Session:
             raise RecipeDataError("A sample batch mixes generation configs.")
         seed = first["seed"] if len(requests) == 1 and first.get("seed") is not None else secrets.randbelow(2**31)
         merged = {**first, "prompts": [p for r in requests for p in r["prompts"]]}
-        results = self._sample(merged, abort=abort, weights=f"snapshot:{int(snapshot_seq)}", seed=seed)
+        results = self._sample(merged, abort=abort, weights=f"snapshot:{int(snapshot_seq)}", seed=seed, pre_prompts=pre_prompts)
         outcomes, at = [], 0
         for r in requests:
             mine = results[at : at + len(r["prompts"])]
@@ -235,7 +370,13 @@ class Session:
         return outcomes
 
     def run(
-        self, op_type: str, request: dict[str, Any], *, abort: Callable[[], bool] | None = None, seq: int | None = None
+        self,
+        op_type: str,
+        request: dict[str, Any],
+        *,
+        abort: Callable[[], bool] | None = None,
+        seq: int | None = None,
+        prepared: Any = None,
     ) -> Outcome:
         """Runs one op (``seq``: its place, which a snapshot is named by). A RecipeDataError (a
         bad datum) and OpAborted leave the state unchanged."""
@@ -246,7 +387,7 @@ class Session:
             e.take_snapshot(seq)
             return Outcome({"snapshot": {"seq": int(seq), "step": e.step}}, 0)
         if op_type == "forward_backward":
-            datums, truncated = self.datums(request["data"])
+            datums, truncated = self.datums(request["data"]) if prepared is None else prepared
             m = e.forward_backward(datums, from_wire(request["loss"]), abort=abort, temperature=float(request.get("temperature", 1.0)))
             metrics = {k: m[k] for k in (*METRICS, *RL_METRICS) if k in m}
             if truncated:
@@ -256,7 +397,7 @@ class Session:
                 int(m["tokens"]),
             )
         if op_type == "forward":
-            datums, _ = self.datums(request["data"])
+            datums, _ = self.datums(request["data"]) if prepared is None else prepared
             logprobs, m = e.forward(
                 datums, weights=request.get("weights", "current"), abort=abort, temperature=float(request.get("temperature", 1.0))
             )
@@ -283,19 +424,9 @@ class Session:
             )
             return Outcome({"step": e.step, "grad_norm": norm, "skipped": norm is None}, 0)
         if op_type == "sample":
-            return self.sample(request, abort=abort)
+            return self.sample(request, abort=abort, pre_prompts=prepared)
         if op_type == "render":
-            out = []
-            for i, d in enumerate(request["data"]):
-                datum, cut = e.render(
-                    d["messages"],
-                    tools=d.get("tools"),
-                    train_on=d.get("train_on", "last"),
-                    thinking=d.get("thinking", "auto"),
-                    record_id=f"data[{i}]",
-                )
-                out.append({"tokens": encode(datum.tokens, "int32"), "weights": encode(datum.weights, "float32"), "truncated": cut})
-            return Outcome({"data": out}, 0)
+            return self.renderer.render_op(request) if prepared is None else prepared
         raise RecipeDataError(f"Op type {op_type!r} is not run by Session.run.")
 
     def save(self, directory: Path) -> None:
@@ -399,18 +530,66 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
     results = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-op-result")
     posted: list[Future[Any]] = []
 
-    def take(after_seq: int, wait_s: float) -> dict[str, Any]:
-        out = worker._post(state, "ops/next", {"after_seq": after_seq, "wait_s": wait_s}, attempts=5)
-        op = out.get("op")
-        if op and op.get("request") is None and op.get("request_url"):
-            path = job_dir / f"op-{op['seq']}.json"
+    def _download_request(op: dict[str, Any], label: str) -> dict[str, Any]:
+        if op.get("request") is None and op.get("request_url"):
+            path = job_dir / f"{label}.json"
             worker.client.download(str(op["request_url"]), path)
             op["request"] = json.loads(path.read_text())
             path.unlink(missing_ok=True)
+        return dict(op.get("request") or {})
+
+    def take(after_seq: int, wait_s: float) -> dict[str, Any]:
+        out = worker._post(state, "ops/next", {"after_seq": after_seq, "wait_s": wait_s}, attempts=5)
+        op = out.get("op")
+        if op:
+            req = _download_request(op, f"op-{op['seq']}")
+            # Render chats and prompts on this prefetch thread, off the GPU critical path.
+            try:
+                op["_prepared"] = (session.renderer.prepare(str(op["type"]), req), None)
+            except Exception as exc:
+                op["_prepared"] = (None, exc)
         return out
 
     def post(seq: int, body: dict[str, Any]) -> None:
-        worker._until_answered(f"op {seq}'s result", lambda: worker._post(state, f"ops/{seq}/result", body, attempts=3))
+        from .worker import ServerError
+
+        try:
+            worker._until_answered(f"op {seq}'s result", lambda: worker._post(state, f"ops/{seq}/result", body, attempts=3))
+        except ServerError as exc:
+            if exc.status != 413 or body.get("status") != "done":
+                raise
+            fallback = {
+                "status": "failed",
+                "step": body.get("step", engine.step),
+                "tokens": body.get("tokens", 0),
+                "compute_ms": body.get("compute_ms", 0),
+                "error": {
+                    "code": "result_too_large",
+                    "message": f"The op's result exceeded the server's payload limit ({exc.detail or exc})."[:2000],
+                },
+            }
+            worker._until_answered(f"op {seq}'s 413 fallback", lambda: worker._post(state, f"ops/{seq}/result", fallback, attempts=3))
+
+    def post_sample(op_id: str, body: dict[str, Any]) -> None:
+        from .worker import ServerError
+
+        try:
+            worker._until_answered(f"sample {op_id}'s result", lambda: worker._post(state, f"samples/{op_id}/result", body, attempts=3))
+        except ServerError as exc:
+            if exc.status != 413 or body.get("status") != "done":
+                raise
+            fallback = {
+                "status": "failed",
+                "tokens": body.get("tokens", 0),
+                "compute_ms": body.get("compute_ms", 0),
+                "error": {
+                    "code": "result_too_large",
+                    "message": f"The op's result exceeded the server's payload limit ({exc.detail or exc})."[:2000],
+                },
+            }
+            worker._until_answered(
+                f"sample {op_id}'s 413 fallback", lambda: worker._post(state, f"samples/{op_id}/result", fallback, attempts=3)
+            )
 
     def settle() -> None:
         for future in posted:
@@ -446,6 +625,88 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         bundle.unlink(missing_ok=True)
         return upload_id, manifest
 
+    def run_sample_batch() -> bool:
+        """Claim and run one sample-lane batch; returns True if draining aborted it."""
+        nonlocal fetcher, idle_since
+        claimed = worker._post(
+            state,
+            "samples/claim",
+            {"max_tokens": int(engine.sample_batch_tokens), "gather_ms": 50},
+            attempts=5,
+        )
+        sample_ops = list(claimed.get("ops") or [])
+        if not sample_ops:
+            return False
+        # Prefetch the next train op (and fresh sample count) while this batch runs on GPU.
+        fetcher.prefetch(taken, 20.0)
+        worker._phase(state, "training")
+        state.last_step_at = time.monotonic()
+
+        # Download and render each op's prompts individually so one bad continue/prompt fails
+        # only that op and does not poison the rest of the batch.
+        valid_ops: list[dict[str, Any]] = []
+        valid_reqs: list[dict[str, Any]] = []
+        valid_prompts: list[tuple[list[int], bool]] = []
+        for sop in sample_ops:
+            op_id = str(sop["id"])
+            try:
+                req = _download_request(sop, f"sample-{op_id}")
+                rendered_prompts = [session.prompt(p) for p in req["prompts"]]
+            except Exception as exc:
+                posted.append(
+                    results.submit(
+                        post_sample,
+                        op_id,
+                        {"status": "failed", "tokens": 0, "compute_ms": 0, "error": failed_op("sample", exc, device)},
+                    )
+                )
+                continue
+            valid_ops.append(sop)
+            valid_reqs.append(req)
+            valid_prompts.extend(rendered_prompts)
+
+        if valid_ops:
+            snap_seq = int(valid_ops[0]["snapshot_seq"])
+            _sync(device)
+            started = time.monotonic()
+            try:
+                outcomes = session.sample_batch(snap_seq, valid_reqs, abort=state.stop.is_set, pre_prompts=valid_prompts)
+                batch_ms = _elapsed_ms(started, device)
+            except OpAborted:
+                fetcher.close()
+                settle()
+                for sop in valid_ops:
+                    post_sample(str(sop["id"]), {"status": "requeue", "tokens": 0, "compute_ms": 0})
+                fetcher = _Fetcher(take, state.stop)
+                return True
+            except Exception as exc:
+                batch_ms = _elapsed_ms(started, device)
+                err = failed_op("sample", exc, device)
+                k = len(valid_ops)
+                for i, sop in enumerate(valid_ops):
+                    share = batch_ms // k + (1 if i < batch_ms % k else 0)
+                    posted.append(
+                        results.submit(
+                            post_sample,
+                            str(sop["id"]),
+                            {"status": "failed", "tokens": 0, "compute_ms": share, "error": err},
+                        )
+                    )
+            else:
+                k = len(valid_ops)
+                for i, (sop, outcome) in enumerate(zip(valid_ops, outcomes)):
+                    share = batch_ms // k + (1 if i < batch_ms % k else 0)
+                    posted.append(
+                        results.submit(
+                            post_sample,
+                            str(sop["id"]),
+                            {"status": "done", "result": outcome.result, "tokens": outcome.tokens, "compute_ms": share},
+                        )
+                    )
+        worker._phase(state, "waiting")
+        idle_since = time.monotonic()
+        return False
+
     fetcher = _Fetcher(take, state.stop)
     idle_since = time.monotonic()
     taken = session.applied_seq
@@ -464,49 +725,77 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 idle_since = time.monotonic()  # ops arrived while it saved: keep serving
                 continue
             answer = fetcher.get(taken, min(20.0, max(idle_left, 0.0)))
+            if "snapshots" in answer:
+                engine.drop_snapshots(int(s) for s in answer["snapshots"])
             if answer.get("close"):
                 settle()
                 save("close")
                 return worker._complete(state, {"status": "completed", "tokens_processed": 0})
             op = answer.get("op")
-            if not op:
+            samples_waiting = int(answer.get("samples") or 0)
+            if not op and not samples_waiting:
                 continue
-            seq, op_type, request = int(op["seq"]), str(op["type"]), dict(op.get("request") or {})
-            taken = seq
-            fetcher.prefetch(taken, 20.0)
-            worker._phase(state, "training")
-            state.last_step_at = time.monotonic()
-            body: dict[str, Any] = {"status": "done", "step": engine.step}
-            try:
-                if op_type == "save_state":
+
+            if op:
+                seq, op_type, request = int(op["seq"]), str(op["type"]), dict(op.get("request") or {})
+                prepared_val, prepared_err = op.get("_prepared", (None, None))
+                taken = seq
+                # Prefetch the next op now unless a sample batch will claim right after this op
+                # (in which case run_sample_batch prefetches after claim) or this is a snapshot
+                # (whose result must land before the server marks it live for queued samples).
+                if not samples_waiting and op_type != "snapshot":
+                    fetcher.prefetch(taken, 20.0)
+                worker._phase(state, "training")
+                state.last_step_at = time.monotonic()
+                body: dict[str, Any] = {"status": "done", "step": engine.step}
+                _sync(device)
+                started = time.monotonic()
+                try:
+                    if prepared_err is not None:
+                        raise prepared_err
+                    if op_type == "save_state":
+                        settle()
+                        session.applied_seq = seq
+                        body["checkpoint_id"] = save("save_state", request.get("name"))
+                    elif op_type == "export":
+                        upload_id, manifest = export(seq)
+                        body.update(upload_id=upload_id, manifest=manifest)
+                    else:
+                        outcome = session.run(op_type, request, abort=state.stop.is_set, seq=seq, prepared=prepared_val)
+                        body.update(result=outcome.result, tokens=outcome.tokens, step=engine.step)
+                    body["compute_ms"] = _elapsed_ms(started, device)
+                except OpAborted:
+                    # Draining: it changed nothing; it runs again from the parked state.
+                    fetcher.close()
                     settle()
-                    session.applied_seq = seq
-                    body["checkpoint_id"] = save("save_state", request.get("name"))
-                elif op_type == "export":
-                    upload_id, manifest = export(seq)
-                    body.update(upload_id=upload_id, manifest=manifest)
+                    post(seq, {"status": "requeue", "step": engine.step, "compute_ms": 0})
+                    taken = seq - 1
+                    fetcher = _Fetcher(take, state.stop)
+                    continue
+                except Exception as exc:
+                    # Raises when the trainer must fail (worker._run_claimed hands it back).
+                    body = {
+                        "status": "failed",
+                        "step": engine.step,
+                        "compute_ms": _elapsed_ms(started, device),
+                        "error": failed_op(op_type, exc, device),
+                    }
+                session.applied_seq = seq
+                if op_type == "snapshot":
+                    settle()
+                    post(seq, body)
                 else:
-                    outcome = session.run(op_type, request, abort=state.stop.is_set)
-                    body.update(result=outcome.result, tokens=outcome.tokens, step=engine.step)
-            except OpAborted:
-                # Draining: it changed nothing; it runs again from the parked state.
-                fetcher.close()
-                settle()
-                post(seq, {"status": "requeue", "step": engine.step})
-                taken = seq - 1
-                fetcher = _Fetcher(take, state.stop)
-                continue
-            except Exception as exc:
-                # Raises when the trainer must fail (worker._run_claimed hands it back).
-                body = {"status": "failed", "step": engine.step, "error": failed_op(op_type, exc, device)}
-            session.applied_seq = seq
-            posted.append(results.submit(post, seq, body))
-            worker._phase(state, "waiting")
-            idle_since = time.monotonic()
-            if autosave_every and op_type == "optim_step" and body.get("result", {}).get("skipped") is False:
-                if engine.step % int(autosave_every) == 0:
-                    settle()
-                    save("autosave")
+                    posted.append(results.submit(post, seq, body))
+                worker._phase(state, "waiting")
+                idle_since = time.monotonic()
+                if autosave_every and op_type == "optim_step" and body.get("result", {}).get("skipped") is False:
+                    if engine.step % int(autosave_every) == 0:
+                        settle()
+                        save("autosave")
+
+            if samples_waiting and not state.stop.is_set():
+                if run_sample_batch():
+                    continue
     finally:
         fetcher.close()
         results.shutdown(wait=True)
