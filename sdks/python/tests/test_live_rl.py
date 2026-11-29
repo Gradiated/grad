@@ -6,8 +6,14 @@ Runs against the real grad-server + Postgres + SeaweedFS + PyTorch CPU trainer w
 
 from __future__ import annotations
 
+import http.server
+import json
 import math
+import os
+import re
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -23,7 +29,7 @@ if str(REPO / "tests" / "fixtures") not in sys.path:
 
 import calc_env  # noqa: E402
 import grad  # noqa: E402
-from grad import Action, Environment, Grad, Observation, Rubric, Scorer, Task, Trajectory, advantages, environments, losses, optim  # noqa: E402
+from grad import Action, Environment, Gate, Grad, Judge, Observation, Rubric, Scorer, Task, Trajectory, advantages, environments, losses, optim, policies  # noqa: E402
 
 
 class _MultiTurnCalcEnv(environments.Tools):
@@ -303,6 +309,281 @@ class RLLiveTests(_LiveCase):
                 self.assertEqual(sum(len(g) for g in bg), 12)
                 self.assertLessEqual(counts["peak"], 3)
                 self.assertEqual(counts["live"], 0)
+
+    def test_live_agent_eval_judge_ci_gate_and_crash_resume(self) -> None:
+        client = Grad()
+        records = [
+            {"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output, "metadata": t.metadata}
+            for t in calc_env.TASKS
+        ]
+        client.datasets.push("calc-live-32", records)
+
+        # Tiny local OpenAI-compatible server serving two deterministic agent policies:
+        # `calc-good` calls the calculator tool then answers with its result; `calc-bad` answers "0".
+        expr_re = re.compile(r"Compute\s+(\d+\s*\*\s*\d+)")
+        calls_by_model: dict[str, int] = {}
+        calls_lock = threading.Lock()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length))
+                model = str(body["model"])
+                with calls_lock:
+                    calls_by_model[model] = calls_by_model.get(model, 0) + 1
+                msgs = body["messages"]
+                last = msgs[-1]
+                if model == "calc-bad":
+                    msg: dict[str, Any] = {"role": "assistant", "content": "0"}
+                elif last["role"] == "tool":
+                    msg = {"role": "assistant", "content": f"The answer is {last['content']}"}
+                else:
+                    m = expr_re.search(str(last.get("content", "")))
+                    expr = m.group(1) if m else "1 * 1"
+                    msg = {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "call_1", "type": "function", "function": {"name": "calculator", "arguments": json.dumps({"expression": expr})}}
+                        ],
+                    }
+                payload = json.dumps(
+                    {
+                        "id": "cmpl_test",
+                        "object": "chat.completion",
+                        "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        local_inf_url = f"http://127.0.0.1:{port}/v1"
+
+        try:
+            # 1) Python agent eval with two policies (trainer snapshot + OpenAI policy) AND a server-side Judge.
+            judge_env = environments.Tools(
+                [calc_env.calculator],
+                rubric=Rubric(
+                    [
+                        Scorer("correct", fn=calc_env.score_answer, weight=1.0),
+                        Judge(model="anthropic/claude-sonnet-5-5", prompt="Is the answer correct?", weight=1.0),
+                    ]
+                ),
+                max_turns=4,
+                version="judge-v1",
+            )
+            with client.trainers.create(LLM, max_cost_usd=1, adapter=grad.adapters.LoRA(4, alpha=8), name="live-eval-snap") as trainer:
+                with trainer.snapshot() as snap:
+                    pol_openai = policies.OpenAI("calc-good", base_url=local_inf_url)
+                    try:
+                        ev_judge = client.evals.create(
+                            env=judge_env,
+                            dataset="calc-live-32",
+                            models=[snap, pol_openai],
+                            limit=2,
+                            samples=1,
+                            max_tokens=8,
+                            max_concurrency=2,
+                        ).wait(timeout=180)
+                    finally:
+                        pol_openai.close()
+            self.assertEqual(ev_judge.status, "completed")
+            self.assertEqual(ev_judge.raw.get("mode"), "env")
+            self.assertEqual(len(ev_judge.summary), 2)
+            # Judge calls were executed and billed by the eval worker.
+            self.assertGreater(ev_judge.total_cost_usd, 0.0)
+            by_model = {s.model: s for s in ev_judge.summary}
+            # calc-good scored 1.0 locally + 0.9 from fake judge -> 0.95 combined.
+            self.assertAlmostEqual(by_model["calc-good"].overall, 0.95, places=3)
+
+            # 2) Simulated CI runs with `grad eval --env` (or python -m grad.cli env-eval):
+            #    baseline on main -> PR pass (exit 0) -> PR regression (exit 8) -> error rate (exit 9).
+            cargo_target = os.environ.get("CARGO_TARGET_DIR")
+            grad_bin = Path(cargo_target) / "debug" / "grad" if cargo_target else REPO / "target" / "debug" / "grad"
+            use_rust_cli = grad_bin.is_file()
+
+            def run_ci_eval(cli_args: list[str], extra_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                env_map = dict(os.environ)
+                env_map["GRADIATED_BASE_URL"] = self.stack.base_url
+                env_map["GRADIATED_API_KEY"] = self.stack.api_key
+                env_map["GRAD_PYTHON"] = sys.executable
+                env_map["PYTHONPATH"] = f"{REPO / 'sdks' / 'python'}:{env_map.get('PYTHONPATH', '')}".rstrip(":")
+                env_map.update(extra_env)
+                cmd = [str(grad_bin), "eval", *cli_args] if use_rust_cli else [sys.executable, "-m", "grad.cli", "env-eval", *cli_args]
+                return subprocess.run(cmd, cwd=REPO, env=env_map, capture_output=True, text=True, timeout=180)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                # 2a) Record main baseline (32 tasks so the >=30 paired-task gate applies).
+                r_main = run_ci_eval(
+                    [
+                        "--name", "calc-main",
+                        "--env", "tests/fixtures/calc_env.py:env",
+                        "--dataset", "calc-live-32",
+                        "--models", "calc-good",
+                        "--inference-url", local_inf_url,
+                        "--samples", "1",
+                        "--max-concurrency", "8",
+                        "--wait",
+                        "--json",
+                    ],
+                    {},
+                )
+                self.assertEqual(r_main.returncode, 0, f"stdout={r_main.stdout}\nstderr={r_main.stderr}")
+
+                # 2b) PR gate PASS (exit 0) + $GITHUB_STEP_SUMMARY.
+                pass_md = Path(tmp) / "pass.md"
+                r_pass = run_ci_eval(
+                    [
+                        "--env", "tests/fixtures/calc_env.py:env",
+                        "--dataset", "calc-live-32",
+                        "--models", "calc-good",
+                        "--inference-url", local_inf_url,
+                        "--baseline-eval", "name:calc-main",
+                        "--max-drop", "0.02",
+                        "--samples", "1",
+                        "--max-concurrency", "8",
+                        "--wait",
+                        "--json",
+                    ],
+                    {"GITHUB_RUN_ID": "ci-pass-101", "GITHUB_STEP_SUMMARY": str(pass_md)},
+                )
+                self.assertEqual(r_pass.returncode, 0, f"stdout={r_pass.stdout}\nstderr={r_pass.stderr}")
+                pass_doc = json.loads(r_pass.stdout)
+                self.assertIs(pass_doc["gate"]["passed"], True)
+                self.assertEqual(pass_doc["gate"]["paired_tasks"], 32)
+                self.assertIn("Gate: passed", pass_md.read_text(encoding="utf-8"))
+
+                # 2c) PR gate REGRESSION (exit 8) + $GITHUB_STEP_SUMMARY.
+                fail_md = Path(tmp) / "fail.md"
+                r_fail = run_ci_eval(
+                    [
+                        "--env", "tests/fixtures/calc_env.py:env",
+                        "--dataset", "calc-live-32",
+                        "--models", "calc-bad",
+                        "--inference-url", local_inf_url,
+                        "--baseline-eval", "name:calc-main",
+                        "--max-drop", "0.02",
+                        "--samples", "1",
+                        "--max-concurrency", "8",
+                        "--wait",
+                        "--json",
+                    ],
+                    {"GITHUB_RUN_ID": "ci-fail-102", "GITHUB_STEP_SUMMARY": str(fail_md)},
+                )
+                self.assertEqual(r_fail.returncode, 8, f"stdout={r_fail.stdout}\nstderr={r_fail.stderr}")
+                fail_doc = json.loads(r_fail.stdout)
+                self.assertEqual(fail_doc["error"]["code"], "eval_regressed")
+                self.assertEqual(fail_doc["error"]["regressed"], ["calc-bad"])
+                fail_summary = fail_md.read_text(encoding="utf-8")
+                self.assertIn("**regressed**", fail_summary)
+                self.assertIn("calc-bad ✗", fail_summary)
+
+                # 2d) Error rate over --max-error-rate exits 9 (not 8).
+                broken_env_file = Path(tmp) / "broken_env.py"
+                broken_env_file.write_text(
+                    "import grad\n"
+                    "class FlakyEnv(grad.Environment):\n"
+                    "    def step(self, handle, action):\n"
+                    "        raise RuntimeError('sandbox crashed')\n"
+                    "    def evaluate(self, handle, traj):\n"
+                    "        return {'ok': 1.0}\n"
+                    "env = FlakyEnv(rubric=grad.Rubric([grad.Scorer('ok', fn=lambda _t: 1.0)]))\n",
+                    encoding="utf-8",
+                )
+                err_md = Path(tmp) / "err.md"
+                r_err = run_ci_eval(
+                    [
+                        "--env", f"{broken_env_file}:env",
+                        "--dataset", "calc-live-32",
+                        "--models", "calc-bad",
+                        "--inference-url", local_inf_url,
+                        "--limit", "4",
+                        "--samples", "1",
+                        "--max-error-rate", "0.05",
+                        "--wait",
+                        "--json",
+                    ],
+                    {"GITHUB_RUN_ID": "ci-err-103", "GITHUB_STEP_SUMMARY": str(err_md)},
+                )
+                self.assertEqual(r_err.returncode, 9, f"stdout={r_err.stdout}\nstderr={r_err.stderr}")
+                err_doc = json.loads(r_err.stdout)
+                self.assertEqual(err_doc["error"]["code"], "eval_error_rate")
+                self.assertIn("**too many failed rollouts**", err_md.read_text(encoding="utf-8"))
+
+            # 3) Crashed client mid-eval followed by Idempotency-Key resume on the live server.
+            pol_crash = policies.OpenAI("calc-good", base_url=local_inf_url)
+            try:
+                ev1 = client.evals.create(
+                    env=calc_env.env,
+                    dataset="calc-live-32",
+                    models=[pol_crash],
+                    limit=6,
+                    samples=1,
+                    idempotency_key="live-crash-resume-77",
+                )
+                self.assertEqual(ev1.status, "awaiting_outputs")
+                # Simulate half the cells posted before client died (no complete_eval call).
+                partial = [
+                    {
+                        "model": "calc-good",
+                        "task_index": i,
+                        "task_id": records[i]["id"],
+                        "sample_index": 0,
+                        "record": records[i],
+                        "input": [{"role": "user", "content": records[i]["prompt"]}],
+                        "output": str(records[i]["expected_output"]),
+                        "expected_output": records[i]["expected_output"],
+                        "scores": {"correct": 1.0},
+                        "error": None,
+                        "trajectory": {
+                            "messages": [
+                                {"role": "user", "content": records[i]["prompt"]},
+                                {"role": "assistant", "content": str(records[i]["expected_output"])},
+                            ],
+                            "turns": 1,
+                            "finish_reason": "done",
+                            "error": None,
+                        },
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "cost_usd": 0.0},
+                    }
+                    for i in range(3)
+                ]
+                client.wire.post_eval_outputs(ev1.id, {"outputs": partial})
+
+                with calls_lock:
+                    before_resume = calls_by_model.get("calc-good", 0)
+                ev2 = client.evals.create(
+                    env=calc_env.env,
+                    dataset="calc-live-32",
+                    models=[pol_crash],
+                    limit=6,
+                    samples=1,
+                    idempotency_key="live-crash-resume-77",
+                ).wait(timeout=120)
+                with calls_lock:
+                    after_resume = calls_by_model.get("calc-good", 0)
+            finally:
+                pol_crash.close()
+
+            self.assertEqual(ev2.id, ev1.id)
+            self.assertEqual(ev2.status, "completed")
+            # 3 remaining tasks * 2 turns (tool call + answer) = 6 calls; tasks 0..2 were NOT re-run.
+            self.assertEqual(after_resume - before_resume, 6)
+            self.assertAlmostEqual(ev2.summary[0].overall, 1.0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":
