@@ -36,6 +36,10 @@ Changelog = "https://github.com/Gradiated/grad/blob/main/CHANGELOG.md"
 dev = ["coverage>=7.6", "mypy>=1.13"]
 # losses.CustomLoss for trainers: your loss runs locally in PyTorch.
 torch = ["torch>=2.2"]
+# inspect-ai model provider adapter (grad.integrations.inspect_ai).
+inspect = ["inspect-ai>=0.3.0"]
+# Pinned verifiers v1 environment adapter (grad.integrations.verifiers).
+verifiers = ["verifiers>=0.4.0,<0.5.0"]
 
 [tool.setuptools.dynamic]
 version = { attr = "grad._version.__version__" }
