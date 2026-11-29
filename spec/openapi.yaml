@@ -1339,6 +1339,13 @@ components:
                 - mmlu
                 - mmlu_pro
                 - arc_challenge
+                - arc_easy
+                - hellaswag
+                - winogrande
+                - truthfulqa_mc1
+                - boolq
+                - openbookqa
+                - commonsense_qa
               description: A built-in benchmark, imported from Hugging Face at a pinned revision with fixed prompts; evals on the
                 dataset default to its answer check.
             limit:

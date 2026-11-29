@@ -9,10 +9,17 @@ import (
 
 // Built-in benchmarks for Datasets.FromBenchmark.
 const (
-	BenchmarkGSM8K        = generated.ImportSourceBenchmarkGsm8k
-	BenchmarkMMLU         = generated.ImportSourceBenchmarkMmlu
-	BenchmarkMMLUPro      = generated.ImportSourceBenchmarkMmluPro
-	BenchmarkARCChallenge = generated.ImportSourceBenchmarkArcChallenge
+	BenchmarkGSM8K         = generated.ImportSourceBenchmarkGsm8k
+	BenchmarkMMLU          = generated.ImportSourceBenchmarkMmlu
+	BenchmarkMMLUPro       = generated.ImportSourceBenchmarkMmluPro
+	BenchmarkARCChallenge  = generated.ImportSourceBenchmarkArcChallenge
+	BenchmarkARCEasy       = generated.ImportSourceBenchmarkArcEasy
+	BenchmarkHellaSwag     = generated.ImportSourceBenchmarkHellaswag
+	BenchmarkWinoGrande    = generated.ImportSourceBenchmarkWinogrande
+	BenchmarkTruthfulQAMC1 = generated.ImportSourceBenchmarkTruthfulqaMc1
+	BenchmarkBoolQ         = generated.ImportSourceBenchmarkBoolq
+	BenchmarkOpenBookQA    = generated.ImportSourceBenchmarkOpenbookqa
+	BenchmarkCommonsenseQA = generated.ImportSourceBenchmarkCommonsenseQa
 )
 
 // BenchmarkOptions configures a benchmark import.

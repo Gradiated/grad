@@ -1241,6 +1241,13 @@ string_enum! {
         Mmlu => "mmlu",
         MmluPro => "mmlu_pro",
         ArcChallenge => "arc_challenge",
+        ArcEasy => "arc_easy",
+        Hellaswag => "hellaswag",
+        Winogrande => "winogrande",
+        TruthfulqaMc1 => "truthfulqa_mc1",
+        Boolq => "boolq",
+        Openbookqa => "openbookqa",
+        CommonsenseQa => "commonsense_qa",
     }
 }
 

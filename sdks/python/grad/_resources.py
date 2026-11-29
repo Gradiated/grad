@@ -302,7 +302,9 @@ class Datasets(_Resource):
         wait: bool = True,
         timeout: float | None = None,
     ) -> Dataset:
-        """Import a built-in benchmark (``"gsm8k"``, ``"mmlu"``, ``"mmlu_pro"``, ``"arc_challenge"``)
+        """Import a built-in benchmark (``"gsm8k"``, ``"mmlu"``, ``"mmlu_pro"``,
+        ``"arc_challenge"``, ``"arc_easy"``, ``"hellaswag"``, ``"winogrande"``,
+        ``"truthfulqa_mc1"``, ``"boolq"``, ``"openbookqa"``, ``"commonsense_qa"``)
         from Hugging Face at a pinned revision, with fixed prompts and its answer check: an eval
         on the dataset without ``rubric=`` scores with it. ``limit`` takes the first N problems;
         the dataset is named ``<benchmark>-<limit>`` (or ``<benchmark>``) unless ``name`` is given.

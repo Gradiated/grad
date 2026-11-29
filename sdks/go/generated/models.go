@@ -1421,10 +1421,17 @@ type ImportSourceBenchmark string
 
 // Values of ImportSourceBenchmark.
 const (
-	ImportSourceBenchmarkGsm8k        ImportSourceBenchmark = "gsm8k"
-	ImportSourceBenchmarkMmlu         ImportSourceBenchmark = "mmlu"
-	ImportSourceBenchmarkMmluPro      ImportSourceBenchmark = "mmlu_pro"
-	ImportSourceBenchmarkArcChallenge ImportSourceBenchmark = "arc_challenge"
+	ImportSourceBenchmarkGsm8k         ImportSourceBenchmark = "gsm8k"
+	ImportSourceBenchmarkMmlu          ImportSourceBenchmark = "mmlu"
+	ImportSourceBenchmarkMmluPro       ImportSourceBenchmark = "mmlu_pro"
+	ImportSourceBenchmarkArcChallenge  ImportSourceBenchmark = "arc_challenge"
+	ImportSourceBenchmarkArcEasy       ImportSourceBenchmark = "arc_easy"
+	ImportSourceBenchmarkHellaswag     ImportSourceBenchmark = "hellaswag"
+	ImportSourceBenchmarkWinogrande    ImportSourceBenchmark = "winogrande"
+	ImportSourceBenchmarkTruthfulqaMc1 ImportSourceBenchmark = "truthfulqa_mc1"
+	ImportSourceBenchmarkBoolq         ImportSourceBenchmark = "boolq"
+	ImportSourceBenchmarkOpenbookqa    ImportSourceBenchmark = "openbookqa"
+	ImportSourceBenchmarkCommonsenseQa ImportSourceBenchmark = "commonsense_qa"
 )
 
 // ImportSourceFormat is an enumeration of allowed values.

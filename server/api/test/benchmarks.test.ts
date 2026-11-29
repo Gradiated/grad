@@ -47,8 +47,12 @@ describe("benchmark answer checks", () => {
   });
 
   it("pins every benchmark to a full commit", () => {
-    for (const b of Object.values(BENCHMARKS)) {
+    const entries = Object.entries(BENCHMARKS);
+    expect(entries.length).toBeGreaterThanOrEqual(10);
+    for (const [name, b] of entries) {
+      expect(name).toMatch(/^[a-z0-9_]+$/);
       expect(b.revision).toMatch(/^[0-9a-f]{40}$/);
+      expect(b.rows).toBeGreaterThan(0);
       expect(b.rubric[0]?.kind).toBe("validator");
     }
   });

@@ -454,7 +454,8 @@ impl Datasets<'_> {
         .await
     }
 
-    /// Import a built-in benchmark (`gsm8k`, `mmlu`, `mmlu_pro`, `arc_challenge`) at a
+    /// Import a built-in benchmark (`gsm8k`, `mmlu`, `mmlu_pro`, `arc_challenge`, `arc_easy`,
+    /// `hellaswag`, `winogrande`, `truthfulqa_mc1`, `boolq`, `openbookqa`, `commonsense_qa`) at a
     /// pinned revision; evals on the dataset without a rubric use its answer check.
     pub async fn import_benchmark(
         &self,

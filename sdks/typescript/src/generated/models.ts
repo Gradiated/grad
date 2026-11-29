@@ -827,7 +827,7 @@ export type ImportSource = {
 } | {
   kind: "benchmark";
   /** A built-in benchmark, imported from Hugging Face at a pinned revision with fixed prompts; evals on the dataset default to its answer check. */
-  benchmark: "gsm8k" | "mmlu" | "mmlu_pro" | "arc_challenge";
+  benchmark: "gsm8k" | "mmlu" | "mmlu_pro" | "arc_challenge" | "arc_easy" | "hellaswag" | "winogrande" | "truthfulqa_mc1" | "boolq" | "openbookqa" | "commonsense_qa";
   /** Import the first N problems (the same ones every time). */
   limit?: number | undefined;
 };

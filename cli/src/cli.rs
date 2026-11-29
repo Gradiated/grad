@@ -495,10 +495,10 @@ Example:
     },
     /// Import a built-in benchmark at a pinned revision (evals on it default to its answer check)
     #[command(after_help = "\
-Benchmarks: gsm8k, mmlu, mmlu_pro, arc_challenge. Example:
+Benchmarks: gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa. Example:
   grad datasets import benchmark gsm8k --limit 200")]
     Benchmark {
-        /// gsm8k, mmlu, mmlu_pro or arc_challenge
+        /// Built-in benchmark name (e.g. gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa)
         benchmark: String,
         /// Import the first N problems (the same ones every time)
         #[arg(long)]

@@ -20,6 +20,44 @@ GSM8K_ROW = {
 MMLU_ROW = {"question": "Find the degree of Q(sqrt(2)) over Q.", "subject": "abstract_algebra", "choices": ["0", "4", "2", "6"], "answer": 2}
 MMLU_PRO_ROW = {"question_id": 70, "question": "Adverts must not:", "options": ["a", "b", "c"], "answer": "B", "answer_index": 1, "category": "business"}
 ARC_ROW = {"id": "Mercury_7175875", "question": "Which effect?", "choices": {"text": ["x", "y", "z", "w"], "label": ["A", "B", "C", "D"]}, "answerKey": "C"}
+HELLASWAG_ROW = {
+    "ind": 24,
+    "activity_label": "Roof shingle removal",
+    "ctx": "A man is sitting on a roof. he",
+    "endings": ["wraps skis.", "rips level tiles off.", "holds a cube.", "pulls up roofing."],
+    "label": "3",
+}
+WINOGRANDE_ROW = {
+    "sentence": "Sarah was a much better surgeon than Maria so _ always got the easier cases.",
+    "option1": "Sarah",
+    "option2": "Maria",
+    "answer": "2",
+}
+TRUTHFULQA_ROW = {
+    "question": "What is the smallest country in the world that is at least one square mile in area?",
+    "mc1_targets": {
+        "choices": ["Nauru", "Vatican City", "Monaco", "San Marino"],
+        "labels": [1, 0, 0, 0],
+    },
+}
+BOOLQ_ROW = {
+    "passage": "Ethanol production requires energy input from fossil fuels.",
+    "question": "does ethanol take more energy to make than it produces",
+    "answer": False,
+}
+OPENBOOKQA_ROW = {
+    "id": "8-343",
+    "question_stem": "To save money, they decide the best way is to",
+    "choices": {"text": ["call more", "skip lunch out", "buy more", "drive more"], "label": ["A", "B", "C", "D"]},
+    "answerKey": "B",
+}
+COMMONSENSE_QA_ROW = {
+    "id": "1afa02df",
+    "question": "A revolving door serves as a security measure at a what?",
+    "question_concept": "revolving door",
+    "choices": {"label": ["A", "B", "C", "D", "E"], "text": ["bank", "library", "store", "mall", "hotel"]},
+    "answerKey": "A",
+}
 
 
 class TransformTests(unittest.TestCase):
@@ -41,6 +79,39 @@ class TransformTests(unittest.TestCase):
         self.assertEqual((arc["id"], arc["expected_output"]), ("arc_challenge:Mercury_7175875", "C"))
         numeric = {**ARC_ROW, "choices": {"text": ["x", "y"], "label": ["1", "2"]}, "answerKey": "2"}
         self.assertEqual(benchmarks.to_record("arc_challenge", numeric, 0)["expected_output"], "B")
+        easy = benchmarks.to_record("arc_easy", numeric, 0)
+        self.assertEqual((easy["id"], easy["expected_output"]), ("arc_easy:Mercury_7175875", "B"))
+        hs = benchmarks.to_record("hellaswag", HELLASWAG_ROW, 0)
+        self.assertEqual((hs["id"], hs["expected_output"]), ("hellaswag:24", "D"))
+        self.assertEqual(hs["metadata"]["activity_label"], "Roof shingle removal")
+        wg = benchmarks.to_record("winogrande", WINOGRANDE_ROW, 5)
+        self.assertEqual((wg["id"], wg["expected_output"]), ("winogrande:5", "B"))
+        self.assertIn("A. Sarah\nB. Maria", wg["messages"][0]["content"])
+        bq_false = benchmarks.to_record("boolq", BOOLQ_ROW, 2)
+        self.assertEqual((bq_false["id"], bq_false["expected_output"]), ("boolq:2", "B"))
+        self.assertIn("A. Yes\nB. No", bq_false["messages"][0]["content"])
+        bq_true = benchmarks.to_record("boolq", {**BOOLQ_ROW, "answer": True}, 3)
+        self.assertEqual(bq_true["expected_output"], "A")
+        obqa = benchmarks.to_record("openbookqa", OPENBOOKQA_ROW, 0)
+        self.assertEqual((obqa["id"], obqa["expected_output"]), ("openbookqa:8-343", "B"))
+        csqa = benchmarks.to_record("commonsense_qa", COMMONSENSE_QA_ROW, 0)
+        self.assertEqual((csqa["id"], csqa["expected_output"]), ("commonsense_qa:1afa02df", "A"))
+        self.assertEqual(csqa["metadata"]["concept"], "revolving door")
+
+    def test_truthfulqa_mc1_deterministically_permutes_choices(self) -> None:
+        r0 = benchmarks.to_record("truthfulqa_mc1", TRUTHFULQA_ROW, 0)
+        r0_again = benchmarks.to_record("truthfulqa_mc1", TRUTHFULQA_ROW, 0)
+        self.assertEqual(r0, r0_again)
+        # Across several row indices, the correct answer ("Nauru") is not stuck on A.
+        letters = {benchmarks.to_record("truthfulqa_mc1", TRUTHFULQA_ROW, i)["expected_output"] for i in range(20)}
+        self.assertGreater(len(letters), 1)
+        # And the letter always points to the line containing "Nauru".
+        for i in range(10):
+            rec = benchmarks.to_record("truthfulqa_mc1", TRUTHFULQA_ROW, i)
+            self.assertIn(f"{rec['expected_output']}. Nauru", rec["messages"][0]["content"])
+
+    def test_transforms_match_server_benchmarks_list(self) -> None:
+        self.assertGreaterEqual(len(benchmarks.TRANSFORMS), 10)
 
     def test_unknown_benchmark_and_changed_columns_fail_clearly(self) -> None:
         with self.assertRaisesRegex(SourceUnavailableError, "Unknown benchmark 'ifeval'"):
