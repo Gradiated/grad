@@ -4764,8 +4764,8 @@ components:
           description: Train-lane ops (the seq-ordered ones) submitted and not finished yet.
         closing:
           type: boolean
-          description: "`close` was called: the ops already submitted run (or failed, with abort), then it closes. It takes no new
-            op."
+          description: "`close` was called: the ops already submitted run (with abort, the ones the worker has not taken fail),
+            then it closes. It takes no new op."
         max_snapshots:
           type: integer
           minimum: 1
@@ -6186,7 +6186,8 @@ components:
         abort:
           type: boolean
           default: false
-          description: Fail the ops not finished yet (`trainer_closed`) instead of running them first.
+          description: Fail the ops the worker has not taken yet (`trainer_closed`) instead of running them; the ones it took (the
+            one running, and the next it prefetched) finish.
       additionalProperties: false
     TrainerOp:
       type: object

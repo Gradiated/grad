@@ -408,7 +408,7 @@ const (
 
 // CloseTrainerRequest is generated from the OpenAPI schema.
 type CloseTrainerRequest struct {
-	// Abort Fail the ops not finished yet (`trainer_closed`) instead of running them first.
+	// Abort Fail the ops the worker has not taken yet (`trainer_closed`) instead of running them; the ones it took (the one running, and the next it prefetched) finish.
 	Abort *bool `json:"abort,omitempty"`
 }
 
@@ -3255,7 +3255,7 @@ type Trainer struct {
 	NextSeq int `json:"next_seq"`
 	// PendingOps Train-lane ops (the seq-ordered ones) submitted and not finished yet.
 	PendingOps int `json:"pending_ops"`
-	// Closing `close` was called: the ops already submitted run (or failed, with abort), then it closes. It takes no new op.
+	// Closing `close` was called: the ops already submitted run (with abort, the ones the worker has not taken fail), then it closes. It takes no new op.
 	Closing      bool `json:"closing"`
 	MaxSnapshots int  `json:"max_snapshots"`
 	SnapshotTTLS int  `json:"snapshot_ttl_s"`

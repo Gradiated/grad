@@ -853,8 +853,8 @@ func (t *Trainer) Render(ctx context.Context, chats []Datum) *OpFuture[TrainerRe
 
 // Close closes the trainer once every op method called so far has been sent: the server runs
 // them, saves the final state (LastCheckpoint) and releases the GPU, and Close waits until it
-// has (Status closed or failed; ctx stops the wait, not the close). abort fails the unfinished
-// ops instead and returns at once. Idempotent; outstanding futures still resolve.
+// has (Status closed or failed; ctx stops the wait, not the close). abort fails the ops the
+// worker has not taken yet instead and returns at once (the ones it took finish). Idempotent; outstanding futures still resolve.
 func (t *Trainer) Close(ctx context.Context, abort bool) error {
 	t.mu.Lock()
 	for t.sending {

@@ -352,7 +352,7 @@ const CloseDialog = ({ trainer, onDone, onClose }: { trainer: Trainer; onDone: (
       confirm={abort ? "Abort and close" : "Close trainer"}
       body={
         <div className="form">
-          <p>{abort ? "Fails the ops not finished yet (trainer_closed), saves the final state as a checkpoint and releases the GPU." : "Runs the ops already submitted, saves the final state as a checkpoint and releases the GPU."} A closed trainer takes no more ops.</p>
+          <p>{abort ? "Fails the ops the worker has not started (trainer_closed); the one it is running finishes. Saves the final state as a checkpoint and releases the GPU." : "Runs the ops already submitted, saves the final state as a checkpoint and releases the GPU."} A closed trainer takes no more ops.</p>
           {trainer.pendingOps > 0 && (
             <label className="field-inline">
               <input type="checkbox" checked={abort} onChange={(e) => setAbort(e.target.checked)} />

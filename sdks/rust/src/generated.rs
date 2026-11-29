@@ -2419,7 +2419,7 @@ pub struct Trainer {
     pub next_seq: i64,
     /// Train-lane ops (the seq-ordered ones) submitted and not finished yet.
     pub pending_ops: i64,
-    /// `close` was called: the ops already submitted run (or failed, with abort), then it closes. It takes no new op.
+    /// `close` was called: the ops already submitted run (with abort, the ones the worker has not taken fail), then it closes. It takes no new op.
     pub closing: bool,
     pub max_snapshots: i64,
     pub snapshot_ttl_s: i64,

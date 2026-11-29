@@ -231,7 +231,7 @@ export interface CheckpointEvent {
 }
 
 export interface CloseTrainerRequest {
-  /** Fail the ops not finished yet (`trainer_closed`) instead of running them first. */
+  /** Fail the ops the worker has not taken yet (`trainer_closed`) instead of running them; the ones it took (the one running, and the next it prefetched) finish. */
   abort?: boolean | undefined;
 }
 
@@ -1658,7 +1658,7 @@ export interface Trainer {
   nextSeq: number;
   /** Train-lane ops (the seq-ordered ones) submitted and not finished yet. */
   pendingOps: number;
-  /** `close` was called: the ops already submitted run (or failed, with abort), then it closes. It takes no new op. */
+  /** `close` was called: the ops already submitted run (with abort, the ones the worker has not taken fail), then it closes. It takes no new op. */
   closing: boolean;
   maxSnapshots: number;
   snapshotTtlS: number;

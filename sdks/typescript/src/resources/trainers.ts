@@ -504,7 +504,7 @@ export class Trainer {
    * Closes the trainer once every op method called so far has been sent: the server runs them,
    * saves the final state (`lastCheckpoint`) and releases the GPU, and this waits until it has
    * (`status` closed or failed; `signal` stops waiting, not closing). `abort: true` fails the
-   * unfinished ops instead and returns at once. Idempotent. Pending futures still resolve.
+   * ops the worker has not taken yet instead and returns at once (the ones it took finish). Idempotent. Pending futures still resolve.
    */
   async close(options: { abort?: boolean } & RequestOptions = {}): Promise<this> {
     const { abort, ...request } = options;

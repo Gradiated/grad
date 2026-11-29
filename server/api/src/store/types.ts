@@ -1585,8 +1585,12 @@ export interface TrainerRepository {
     now: Date,
     limit: number,
   ): Promise<{ trainerIds: string[]; keys: string[] }>;
-  /** Fails every queued and running op (both lanes); returns their request objects' keys. */
-  failPending(trainerId: string, error: TrainerOpError): Promise<string[]>;
+  /** Fails every pending op (both lanes), or those in `statuses`; returns their request objects' keys. */
+  failPending(
+    trainerId: string,
+    error: TrainerOpError,
+    statuses?: readonly ("queued" | "running")[],
+  ): Promise<string[]>;
   insertSnapshot(trainerId: string, seq: number): Promise<void>;
   getSnapshot(
     trainerId: string,

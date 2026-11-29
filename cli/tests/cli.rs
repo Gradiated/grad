@@ -4141,7 +4141,12 @@ fn trainers_list_show_and_close() {
             let id = p.split('/').nth(3).unwrap();
             // A trainer with pending ops runs them first: it is still ready.
             let status = if id == "trn_solo" { "closed" } else { "ready" };
-            Reply::json(200, trainer_obj(id, "dup", status))
+            let mut t = trainer_obj(id, "dup", status);
+            // abort fails the queued op; the one its worker took still runs.
+            if r.json()["abort"] == json!(true) {
+                t["pending_ops"] = json!(1);
+            }
+            Reply::json(200, t)
         }
         _ => Reply::problem(404, "not_found", "no route"),
     });
@@ -4293,7 +4298,7 @@ fn trainers_list_show_and_close() {
     );
     assert!(
         r.stdout
-            .contains("✓ Closing trainer trn_new: 2 pending ops failed (trainer_closed)"),
+            .contains("✓ Closing trainer trn_new: 1 pending op failed (trainer_closed), the 1 its worker took finishes first"),
         "{}",
         r.stdout
     );

@@ -836,8 +836,9 @@ class Trainer(APIObject):
     def close(self, *, abort: bool = False, timeout: float | None = None) -> Trainer:
         """Close the trainer (idempotent). It runs the ops already submitted, saves the final
         state as a checkpoint (``last_checkpoint``) and releases the GPU; this waits for that
-        (``timeout`` seconds, default 24 h). ``abort=True`` fails the ops not finished yet
-        (``trainer_closed``) instead and returns at once.
+        (``timeout`` seconds, default 24 h). ``abort=True`` fails the ops the worker has not
+        taken yet (``trainer_closed``) instead and returns at once; the ones it took (the op it
+        runs and the next) finish, since the final state includes them.
         """
         client = self._need_client()
         self._update_from(Trainer.from_api(client.wire.close_trainer(self.id, {"abort": abort}), client))

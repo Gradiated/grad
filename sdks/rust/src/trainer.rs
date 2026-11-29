@@ -883,7 +883,7 @@ impl<'c> TrainerSession<'c> {
 
     /// Closes the trainer: the server runs the ops already sent, saves the final state
     /// (`last_checkpoint`) and releases the GPU, and this waits until it has (status `closed`
-    /// or `failed`). `abort` fails the unfinished ops instead and returns at once. Idempotent;
+    /// or `failed`). `abort` fails the ops the worker has not taken yet instead and returns at once (the ones it took finish). Idempotent;
     /// pending futures still resolve.
     pub async fn close(&mut self, abort: bool) -> Result<&Trainer> {
         // Every op already awaited was sent; wait for one being sent right now.

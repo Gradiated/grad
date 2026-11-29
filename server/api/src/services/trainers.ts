@@ -1068,13 +1068,23 @@ export const createTrainerService = (
         const t = await lock(t0.id);
         if (!isOpen(t)) return;
         if (abort) {
+          // The ops no worker has taken fail now. The ones it took (the op it
+          // runs and the one it prefetched) finish and report like any other:
+          // it applies them, so failing them would hide steps the final
+          // state has.
           keys.push(
-            ...(await store.trainers.failPending(t.id, {
-              code: "trainer_closed",
-              message: "The trainer was closed with abort before this op ran.",
-            })),
+            ...(await store.trainers.failPending(
+              t.id,
+              {
+                code: "trainer_closed",
+                message:
+                  "The trainer was closed with abort before this op ran.",
+              },
+              ["queued"],
+            )),
           );
         }
+        // Without a worker no op is running: abort leaves none pending.
         const pending = abort ? 0 : t.pending_ops + samplesPending(t);
         const now = clock.now().toISOString();
         // No worker holds it: it closes now (its last saved state stays).
@@ -1445,7 +1455,7 @@ export const createTrainerService = (
           .count;
         if (op || samples > 0) return { op, close: false, samples };
         // Closing: once it has taken every op before the close, or none is
-        // left to take (close(abort) failed them, the running one too), and
+        // left to take (close(abort) failed the ones it had not taken), and
         // the sample lane has run dry.
         if (
           t.close_seq !== null &&

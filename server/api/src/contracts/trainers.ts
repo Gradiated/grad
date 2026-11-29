@@ -165,7 +165,7 @@ export const TrainerSchema = z
     }),
     closing: z.boolean().openapi({
       description:
-        "`close` was called: the ops already submitted run (or failed, with abort), then it closes. It takes no new op.",
+        "`close` was called: the ops already submitted run (with abort, the ones the worker has not taken fail), then it closes. It takes no new op.",
     }),
     max_snapshots: z.number().int().min(1),
     snapshot_ttl_s: z.number().int().min(1),
@@ -607,7 +607,7 @@ export const CloseTrainerRequestSchema = z
   .strictObject({
     abort: z.boolean().default(false).openapi({
       description:
-        "Fail the ops not finished yet (`trainer_closed`) instead of running them first.",
+        "Fail the ops the worker has not taken yet (`trainer_closed`) instead of running them; the ones it took (the one running, and the next it prefetched) finish.",
     }),
   })
   .openapi("CloseTrainerRequest");

@@ -32,7 +32,7 @@ describe("trainer races", () => {
     await t.close();
   });
 
-  it("tells the worker to close at once after close(abort) fails the op it is running", async () => {
+  it("close(abort) fails the ops the worker has not taken, finishes the ones it has, then tells it to close", async () => {
     const c = await setup();
     const trainer = await c.create();
     for (const seq of [1, 2, 3]) {
@@ -46,10 +46,24 @@ describe("trainer races", () => {
       body: { abort: true },
     });
     expect(closed.status).toBe(200);
-    // Its running op's result is refused (it was aborted)...
-    expect((await c.result(job, 1, c.skipped)).body.accepted).toBe(false);
+    // Op 3 never reached the worker: it fails at once.
+    expect((await c.ops(trainer.id))[0]).toMatchObject({
+      seq: 3,
+      status: "failed",
+      error: { code: "trainer_closed" },
+    });
+    // The worker applies the ops it took, so they report as done (the final
+    // state has their steps), and the trainer's step matches that state.
+    expect(
+      (await c.result(job, 1, { step: 1, ...c.skipped })).body.accepted,
+    ).toBe(true);
+    expect((await c.next(job, 1)).body.op?.seq).toBe(2);
+    expect(
+      (await c.result(job, 2, { step: 2, ...c.skipped })).body.accepted,
+    ).toBe(true);
+    expect((await c.getTrainer(trainer.id)).step).toBe(2);
     // ...and the next poll says close, instead of idling out the GPU.
-    const answer = await c.next(job, 1);
+    const answer = await c.next(job, 2);
     expect(answer.body).toMatchObject({ op: null, close: true });
     const done = await c.worker.call(`/v1/trainer-jobs/${job.id}/complete`, {
       ...c.worker.ref(job),
@@ -343,10 +357,12 @@ describe("trainer races", () => {
 
     await t.services.workspaces.set(WORKSPACE_A, "deleted");
     expect((await c.getTrainer(queued.id)).status).toBe("closed");
+    // The op its worker had taken finishes; the one it had not fails.
     expect((await c.ops(running.id)).map((o) => o.error?.code)).toEqual([
       "trainer_closed",
-      "trainer_closed",
+      undefined,
     ]);
+    expect((await c.result(job, 1, c.skipped)).body.accepted).toBe(true);
     // Its worker is told to close at once.
     expect((await c.next(job, 1)).body.close).toBe(true);
   });

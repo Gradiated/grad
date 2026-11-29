@@ -320,11 +320,23 @@ pub async fn trainers(ctx: &Ctx, action: TrainersCmd) -> CliResult {
             if !is_open(&t) {
                 out.line(format!("✓ Trainer {} is {}", t.id, t.status.as_str()));
             } else if abort {
+                // The ops its worker already took finish (the final state includes them).
+                let taken = t.pending_ops;
+                let failed = pending.saturating_sub(taken);
                 out.line(format!(
-                    "✓ Closing trainer {}: {} pending op{} failed (trainer_closed); it saves its final state and releases the GPU",
+                    "✓ Closing trainer {}: {} pending op{} failed (trainer_closed){}; it saves its final state and releases the GPU",
                     t.id,
-                    pending,
-                    if pending == 1 { "" } else { "s" }
+                    failed,
+                    if failed == 1 { "" } else { "s" },
+                    if taken > 0 {
+                        format!(
+                            ", the {} its worker took finish{} first",
+                            taken,
+                            if taken == 1 { "es" } else { "" }
+                        )
+                    } else {
+                        String::new()
+                    }
                 ));
             } else {
                 out.line(format!(

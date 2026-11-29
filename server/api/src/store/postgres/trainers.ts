@@ -561,19 +561,19 @@ export const createTrainerRepository = (
         )
       ).length,
 
-    failPending: async (trainerId, error) =>
+    failPending: async (trainerId, error, statuses = ["queued", "running"]) =>
       (
         await db.query(
           `WITH failed AS (
              SELECT id, request_key FROM grad_trainer_ops
-             WHERE trainer_id = $1 AND status IN ('queued', 'running') FOR UPDATE
+             WHERE trainer_id = $1 AND status = ANY($4::text[]) FOR UPDATE
            )
            UPDATE grad_trainer_ops o
            SET status = 'failed', error = $2::jsonb, finished_at = $3::timestamptz,
                request = NULL, request_key = NULL
            FROM failed WHERE o.trainer_id = $1 AND o.id = failed.id
            RETURNING failed.request_key`,
-          [trainerId, JSON.stringify(error), nowIso(clock)],
+          [trainerId, JSON.stringify(error), nowIso(clock), statuses],
         )
       )
         .map((r) => sn(r.request_key))
