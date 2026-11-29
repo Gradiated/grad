@@ -1590,7 +1590,7 @@ def aws_termination_notice(timeout_s: float = 2.0) -> float | None:
 def worker_from_env(env: Mapping[str, str]) -> TrainerWorker:
     """The worker `grad-trainer` runs, configured from the environment.
 
-    GRAD_WORKER_KINDS (comma-separated, default ``train,import``) picks the jobs it claims:
+    GRAD_WORKER_KINDS (comma-separated, default ``train,import,trainer``) picks the jobs it claims:
     GPU pods take ``train``; CPU pods take ``import`` (imports and source syncs, the only
     jobs that carry workspace secrets). GRAD_WORKER_METRICS_PORT serves Prometheus
     metrics (``grad_trainer_*``) on that port.
