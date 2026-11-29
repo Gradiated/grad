@@ -5,9 +5,9 @@
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -15,8 +15,11 @@ use crate::error::{Error, Result};
 use crate::models::*;
 use crate::resources::Trainers;
 use crate::transport::Req;
-use crate::util::{check_path_param, encode_segment as seg};
+use crate::util::{check_path_param, encode_segment as seg, random_hex};
 use crate::Client;
+
+/// A snapshot as the server has it (`seq`, `step`, `status`, timestamps).
+pub type SnapshotInfo = crate::generated::Snapshot;
 
 // ---------------------------------------------------------------- tensors
 
@@ -114,14 +117,17 @@ pub fn decode_float32(t: &Tensor) -> Result<Vec<f32>> {
 
 // ---------------------------------------------------------------- data
 
-/// One example: token ids with per-token `weights` (cross-entropy) or `coefficients`
-/// (linear), index 0 of both 0; or a chat rendered on the worker with the base's chat
-/// template (weight 1 on the trained assistant turns).
+/// One example: token ids with per-token `weights` (cross-entropy; the RL losses' mask),
+/// `coefficients` (linear), `sampling_logprobs` and `advantages` (the RL losses), index 0 of
+/// each 0; or a chat rendered on the worker with the base's chat template (weight 1 on the
+/// trained assistant turns).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Datum {
     pub tokens: Option<Vec<i32>>,
     pub weights: Option<Vec<f32>>,
     pub coefficients: Option<Vec<f32>>,
+    pub sampling_logprobs: Option<Vec<f32>>,
+    pub advantages: Option<Vec<f32>>,
     pub messages: Option<Vec<ChatMessage>>,
     pub tools: Option<Vec<Value>>,
     /// `last` (the default) or `all_assistant`.
@@ -154,6 +160,17 @@ impl Datum {
 
     pub fn coefficients(mut self, c: Vec<f32>) -> Self {
         self.coefficients = Some(c);
+        self
+    }
+
+    /// Each token's log-prob when it was sampled (the RL losses' denominator).
+    pub fn sampling_logprobs(mut self, v: Vec<f32>) -> Self {
+        self.sampling_logprobs = Some(v);
+        self
+    }
+
+    pub fn advantages(mut self, v: Vec<f32>) -> Self {
+        self.advantages = Some(v);
         self
     }
 
@@ -206,8 +223,14 @@ impl Datum {
                 if let Some(w) = &self.weights {
                     m.insert("weights".into(), json!(float32_tensor(w)));
                 }
-                if let Some(c) = &self.coefficients {
-                    m.insert("coefficients".into(), json!(float32_tensor(c)));
+                for (key, values) in [
+                    ("coefficients", &self.coefficients),
+                    ("sampling_logprobs", &self.sampling_logprobs),
+                    ("advantages", &self.advantages),
+                ] {
+                    if let Some(v) = values {
+                        m.insert(key.into(), json!(float32_tensor(v)));
+                    }
                 }
                 Ok(Value::Object(m))
             }
@@ -222,7 +245,11 @@ fn wire_data(data: &[Datum]) -> Result<Vec<Value>> {
     data.iter().enumerate().map(|(i, d)| d.wire(i)).collect()
 }
 
-/// What `sample` continues: token ids, or a chat (rendered with its generation header).
+/// What `sample` continues: token ids, a chat (rendered with its generation header), or the
+/// `Continue` of a multi-turn rollout: the trajectory's `tokens` so far (ending with the last
+/// sampled turn) and the whole conversation, ending with the environment's new `tool` or `user`
+/// messages. A continue's `prompt_tokens` are `tokens` plus the rendered new turns (or a fresh
+/// render with `reset`), so sampled tokens are never re-tokenized.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Prompt {
     Tokens(Vec<i32>),
@@ -230,6 +257,13 @@ pub enum Prompt {
         messages: Vec<ChatMessage>,
         tools: Option<Vec<Value>>,
         thinking: Option<String>,
+    },
+    Continue {
+        tokens: Vec<i32>,
+        messages: Vec<ChatMessage>,
+        tools: Option<Vec<Value>>,
+        thinking: Option<String>,
+        preserve_thinking: bool,
     },
 }
 
@@ -258,6 +292,26 @@ impl Prompt {
                 };
                 d.chat_wire(&[])
             }
+            Prompt::Continue {
+                tokens,
+                messages,
+                tools,
+                thinking,
+                preserve_thinking,
+            } => {
+                let d = Datum {
+                    messages: Some(messages.clone()),
+                    tools: tools.clone(),
+                    thinking: thinking.clone(),
+                    ..Default::default()
+                };
+                let mut c = d.chat_wire(&[]);
+                c["tokens"] = json!(int32_tensor(tokens));
+                if *preserve_thinking {
+                    c["preserve_thinking"] = json!(true);
+                }
+                json!({ "continue": c })
+            }
         }
     }
 }
@@ -272,6 +326,15 @@ pub enum Loss {
     CrossEntropy { scale: Option<f64> },
     /// `scale * sum(coefficients * logprob)` over token datums' coefficients.
     Linear { scale: Option<f64> },
+    /// RL: `scale * sum(w * -ratio * advantage)`, `ratio = exp(logprob - sampling_logprob)`,
+    /// over token datums' weights, sampling_logprobs and advantages.
+    ImportanceSampling { scale: Option<f64> },
+    /// RL: PPO's clipped surrogate over the same fields (`None` clips: the server's 0.2).
+    Ppo {
+        scale: Option<f64>,
+        clip_low: Option<f64>,
+        clip_high: Option<f64>,
+    },
 }
 
 impl Default for Loss {
@@ -282,16 +345,59 @@ impl Default for Loss {
 
 impl Loss {
     fn wire(&self) -> Value {
-        let (kind, scale) = match self {
-            Loss::CrossEntropy { scale } => ("cross_entropy", scale),
-            Loss::Linear { scale } => ("linear", scale),
+        let (kind, scale, clips) = match self {
+            Loss::CrossEntropy { scale } => ("cross_entropy", scale, (&None, &None)),
+            Loss::Linear { scale } => ("linear", scale, (&None, &None)),
+            Loss::ImportanceSampling { scale } => ("importance_sampling", scale, (&None, &None)),
+            Loss::Ppo {
+                scale,
+                clip_low,
+                clip_high,
+            } => ("ppo", scale, (clip_low, clip_high)),
         };
         let mut m = Map::new();
         m.insert("type".into(), json!(kind));
-        if let Some(s) = scale {
-            m.insert("scale".into(), json!(s));
+        for (key, value) in [
+            ("scale", scale),
+            ("clip_low", clips.0),
+            ("clip_high", clips.1),
+        ] {
+            if let Some(v) = value {
+                m.insert(key.into(), json!(v));
+            }
         }
         Value::Object(m)
+    }
+
+    fn is_rl(&self) -> bool {
+        matches!(self, Loss::ImportanceSampling { .. } | Loss::Ppo { .. })
+    }
+}
+
+/// `forward_backward_with` and `forward_with` settings: `temperature` divides the logits before
+/// the log-softmax (the RL losses need the sampling temperature; they send 1 when it is `None`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OpOptions {
+    pub temperature: Option<f64>,
+}
+
+/// A snapshot sample's settings: the `sample` options plus its `request_key` (default: random;
+/// a resend with it returns the same op) and `deadline_s` (default 900: queued longer, the
+/// sample fails `deadline_exceeded`, unrun and unbilled).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotSampleOptions {
+    pub sample: SampleOptions,
+    pub request_key: Option<String>,
+    pub deadline_s: Option<u32>,
+}
+
+impl SnapshotSampleOptions {
+    pub fn new(max_tokens: u32) -> Self {
+        SnapshotSampleOptions {
+            sample: SampleOptions::new(max_tokens),
+            request_key: None,
+            deadline_s: None,
+        }
     }
 }
 
@@ -404,20 +510,43 @@ pub struct ForwardOutput {
     pub metrics: Option<TrainerLossMetrics>,
 }
 
-/// One generated continuation.
+/// One generated continuation: its tokens and log-probs, `text`, `finish_reason` (`stop`,
+/// `length` or `context_full`) and the parsed assistant `message` (`parsed` false: a malformed
+/// tool call, the raw text in `message.content`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub tokens: Vec<i32>,
     pub logprobs: Vec<f32>,
     pub text: String,
     pub finish_reason: String,
+    pub message: SampledAssistantMessage,
+    pub parsed: bool,
 }
 
-/// One prompt's tokens (as rendered) and its samples.
+/// One prompt's tokens (as rendered; train on them) and its samples. `reset`: a continue whose
+/// template rewrote history, so `prompt_tokens` are a fresh render.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampleGroup {
     pub prompt_tokens: Vec<i32>,
+    pub reset: bool,
     pub samples: Vec<Sample>,
+}
+
+/// A `snapshot` op's result: the snapshot's seq and the optimizer step it froze.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapshotOutput {
+    pub seq: i64,
+    pub step: i64,
+}
+
+impl OpOutput for SnapshotOutput {
+    fn decode(v: Value) -> Result<Self> {
+        let r: SnapshotResult = from_value(v)?;
+        Ok(SnapshotOutput {
+            seq: r.snapshot.seq,
+            step: r.snapshot.step,
+        })
+    }
 }
 
 /// Exactly what a chat datum trains.
@@ -490,6 +619,7 @@ impl OpOutput for Vec<SampleGroup> {
             .map(|g| {
                 Ok(SampleGroup {
                     prompt_tokens: decode_int32(&g.prompt_tokens)?,
+                    reset: g.reset,
                     samples: g
                         .samples
                         .iter()
@@ -499,6 +629,8 @@ impl OpOutput for Vec<SampleGroup> {
                                 logprobs: decode_float32(&s.logprobs)?,
                                 text: s.text.clone(),
                                 finish_reason: s.finish_reason.as_str().to_string(),
+                                message: s.message.clone(),
+                                parsed: s.parsed,
                             })
                         })
                         .collect::<Result<_>>()?,
@@ -527,6 +659,12 @@ impl OpOutput for Vec<Rendered> {
 // ---------------------------------------------------------------- session
 
 const LONG_POLL_S: u32 = 30;
+/// The ops/wait long-poll while snapshot samples are outstanding: short, because it covers only
+/// the ops known when it starts. One ops/wait takes at most `WAIT_IDS_MAX` ids.
+const LANE_POLL_S: f64 = 2.0;
+const WAIT_IDS_MAX: usize = 1024;
+/// A snapshot sample's default server deadline.
+const SAMPLE_DEADLINE_S: u32 = 900;
 /// Failed long-polls in a row (each already retried by the transport) before a wait gives up.
 const MAX_POLL_FAILURES: u32 = 20;
 /// How often `close` re-reads the trainer while the server finishes its ops and saves it.
@@ -538,6 +676,9 @@ struct Ops {
     outstanding: BTreeMap<i64, Option<String>>,
     /// Finished ops not read yet.
     finished: HashMap<i64, TrainerOp>,
+    /// Snapshot samples (no seq) by op id: sent and not known finished, and finished not read.
+    lane: HashSet<String>,
+    lane_finished: HashMap<String, TrainerOp>,
 }
 
 struct Seqs {
@@ -637,24 +778,66 @@ impl<'c> TrainerSession<'c> {
         data: &[Datum],
         loss: Loss,
     ) -> Result<OpFuture<'_, ForwardBackwardResult>> {
-        self.submit(
-            "forward_backward",
-            json!({ "data": wire_data(data)?, "loss": loss.wire() }),
-        )
-        .await
+        self.forward_backward_with(data, loss, OpOptions::default())
+            .await
     }
 
-    /// Per-token log-probs under `weights` (`current`, `base` or `initial`); nothing is trained.
+    /// [`forward_backward`](Self::forward_backward) with a `temperature`.
+    pub async fn forward_backward_with(
+        &self,
+        data: &[Datum],
+        loss: Loss,
+        o: OpOptions,
+    ) -> Result<OpFuture<'_, ForwardBackwardResult>> {
+        let mut body = json!({ "data": wire_data(data)?, "loss": loss.wire() });
+        if let Some(t) = o.temperature.or(loss.is_rl().then_some(1.0)) {
+            body["temperature"] = json!(t);
+        }
+        self.submit("forward_backward", body).await
+    }
+
+    /// Per-token log-probs under `weights` (`current`, `base`, `initial` or a live snapshot,
+    /// `snapshot:<seq>`: [`Snapshot::weights`]); nothing is trained.
     pub async fn forward(
         &self,
         data: &[Datum],
         weights: &str,
     ) -> Result<OpFuture<'_, ForwardOutput>> {
-        self.submit(
-            "forward",
-            json!({ "data": wire_data(data)?, "weights": weights }),
-        )
-        .await
+        self.forward_with(data, weights, OpOptions::default()).await
+    }
+
+    /// [`forward`](Self::forward) with a `temperature`.
+    pub async fn forward_with(
+        &self,
+        data: &[Datum],
+        weights: &str,
+        o: OpOptions,
+    ) -> Result<OpFuture<'_, ForwardOutput>> {
+        let mut body = json!({ "data": wire_data(data)?, "weights": weights });
+        if let Some(t) = o.temperature {
+            body["temperature"] = json!(t);
+        }
+        self.submit("forward", body).await
+    }
+
+    /// Freezes the adapter as it is after the ops sent so far: a [`Snapshot`] to sample from
+    /// while training goes on (its samples queue until it is applied). Release it when done; a
+    /// trainer holds `max_snapshots` (4) at most, and the server releases one unused for
+    /// `snapshot_ttl_s`.
+    pub async fn snapshot(&self) -> Result<Snapshot<'_>> {
+        let op: OpFuture<'_, SnapshotOutput> = self.submit("snapshot", json!({})).await?;
+        Ok(Snapshot {
+            session: self,
+            seq: op.seq,
+            step: Mutex::new(None),
+            released: AtomicBool::new(false),
+        })
+    }
+
+    /// The trainer's pending and live snapshots.
+    pub async fn snapshots(&self) -> Result<Vec<SnapshotInfo>> {
+        let page: Page<SnapshotInfo> = self.c.t().json(Req::get(self.path("snapshots"))).await?;
+        Ok(page.data)
     }
 
     /// One AdamW step on the pending gradients.
@@ -669,17 +852,7 @@ impl<'c> TrainerSession<'c> {
         prompts: &[Prompt],
         o: &SampleOptions,
     ) -> Result<OpFuture<'_, Vec<SampleGroup>>> {
-        let mut body = json!({
-            "prompts": prompts.iter().map(Prompt::wire).collect::<Vec<_>>(),
-            "num_samples": o.num_samples, "max_tokens": o.max_tokens, "temperature": o.temperature, "top_p": o.top_p,
-        });
-        if let Some(stop) = &o.stop {
-            body["stop"] = json!(stop);
-        }
-        if let Some(seed) = o.seed {
-            body["seed"] = json!(seed);
-        }
-        self.submit("sample", body).await
+        self.submit("sample", sample_body(prompts, o)).await
     }
 
     /// Saves the full state (weights, AdamW state, pending gradients, step) as a checkpoint
@@ -787,6 +960,107 @@ impl<'c> TrainerSession<'c> {
         })
     }
 
+    /// POSTs a snapshot sample (no seq; a resend after a lost answer carries the same request
+    /// key, so it returns the op it created).
+    async fn submit_lane(&self, snapshot: i64, body: Value) -> Result<SampleFuture<'_>> {
+        let req =
+            || Req::post(self.path(&format!("snapshots/{snapshot}/sample"))).json(body.clone());
+        let op: TrainerOp = match self.c.t().json(req()).await {
+            Ok(op) => op,
+            Err(e) if matches!(e.status(), 400..=499) && !matches!(e.status(), 408 | 429) => {
+                return Err(e)
+            }
+            Err(e @ Error::InvalidInput(_)) => return Err(e),
+            Err(_) => self.c.t().json(req()).await?,
+        };
+        let id = op.id.clone();
+        let mut ops = self.ops.lock().unwrap();
+        if matches!(op.status, TrainerOpStatus::Done | TrainerOpStatus::Failed) {
+            ops.lane_finished.insert(id.clone(), op);
+        } else {
+            ops.lane.insert(id.clone());
+        }
+        Ok(SampleFuture { session: self, id })
+    }
+
+    /// Waits until the snapshot sample `id` is finished.
+    async fn wait_lane(&self, id: &str) -> Result<TrainerOp> {
+        let mut failures = 0u32;
+        let mut backoff = Duration::from_millis(500);
+        loop {
+            if let Some(op) = self.ops.lock().unwrap().lane_finished.remove(id) {
+                return Ok(op);
+            }
+            let _turn = self.poll.lock().await;
+            {
+                let ops = self.ops.lock().unwrap();
+                if ops.lane_finished.contains_key(id) {
+                    continue;
+                }
+                if !ops.lane.contains(id) {
+                    return Err(Error::InvalidInput(format!(
+                        "snapshot sample {id} was already read"
+                    )));
+                }
+            }
+            match self.wait_ops().await {
+                Ok(()) => {
+                    failures = 0;
+                    backoff = Duration::from_millis(500);
+                }
+                Err(e) if e.is_transient() && failures + 1 < MAX_POLL_FAILURES => {
+                    failures += 1;
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// One ops/wait over every outstanding op of both lanes: it answers as soon as one finished.
+    async fn wait_ops(&self) -> Result<()> {
+        let ids: Vec<String> = {
+            let ops = self.ops.lock().unwrap();
+            ops.lane
+                .iter()
+                .cloned()
+                .chain(ops.outstanding.values().flatten().cloned())
+                .take(WAIT_IDS_MAX)
+                .collect()
+        };
+        #[derive(serde::Deserialize)]
+        struct Waited {
+            data: Vec<TrainerOp>,
+        }
+        let page: Waited = self
+            .c
+            .t()
+            .json(
+                Req::post(self.path("ops/wait")).json(json!({ "ids": ids, "wait_s": LANE_POLL_S })),
+            )
+            .await?;
+        let mut ops = self.ops.lock().unwrap();
+        for op in page.data {
+            if !matches!(op.status, TrainerOpStatus::Done | TrainerOpStatus::Failed) {
+                continue;
+            }
+            match op.seq {
+                None => {
+                    if ops.lane.remove(&op.id) {
+                        ops.lane_finished.insert(op.id.clone(), op);
+                    }
+                }
+                Some(seq) => {
+                    if ops.outstanding.remove(&seq).is_some() {
+                        ops.finished.insert(seq, op);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn track(&self, seq: i64, op: TrainerOp) {
         if matches!(op.status, TrainerOpStatus::Done | TrainerOpStatus::Failed) {
             let mut ops = self.ops.lock().unwrap();
@@ -830,7 +1104,9 @@ impl<'c> TrainerSession<'c> {
                     .cloned()
                     .flatten()
             };
+            let lane_work = !self.ops.lock().unwrap().lane.is_empty();
             let polled = match target_id {
+                _ if lane_work => self.wait_ops().await,
                 Some(id) => self.poll_target(lowest, &id).await,
                 None => self.poll_once(lowest, lowest_id).await,
             };
@@ -985,6 +1261,102 @@ impl<'c> TrainerSession<'c> {
             }
             e => e,
         })
+    }
+}
+
+fn sample_body(prompts: &[Prompt], o: &SampleOptions) -> Value {
+    let mut body = json!({
+        "prompts": prompts.iter().map(Prompt::wire).collect::<Vec<_>>(),
+        "num_samples": o.num_samples, "max_tokens": o.max_tokens, "temperature": o.temperature, "top_p": o.top_p,
+    });
+    if let Some(stop) = &o.stop {
+        body["stop"] = json!(stop);
+    }
+    if let Some(seed) = o.seed {
+        body["seed"] = json!(seed);
+    }
+    body
+}
+
+/// Frozen weights of a trainer ([`TrainerSession::snapshot`]): an exact copy of the adapter
+/// after the ops before it. [`sample`](Self::sample) runs on the trainer's sample lane (no seq;
+/// batched with other rollouts' turns, between training ops); multi-turn rollouts send
+/// [`Prompt::Continue`]. [`release`](Self::release) it when done.
+pub struct Snapshot<'s> {
+    session: &'s TrainerSession<'s>,
+    /// The snapshot op's seq: its id in the trainer.
+    pub seq: i64,
+    step: Mutex<Option<i64>>,
+    released: AtomicBool,
+}
+
+impl<'s> Snapshot<'s> {
+    /// The snapshot as `forward` weights (`snapshot:<seq>`).
+    pub fn weights(&self) -> String {
+        format!("snapshot:{}", self.seq)
+    }
+
+    /// The optimizer step it froze (waits until the snapshot is applied).
+    pub async fn step(&self) -> Result<i64> {
+        if let Some(step) = *self.step.lock().unwrap() {
+            return Ok(step);
+        }
+        let op = self.session.wait(self.seq).await?;
+        let out: SnapshotOutput = self.session.output(op).await?;
+        *self.step.lock().unwrap() = Some(out.step);
+        Ok(out.step)
+    }
+
+    /// Samples from the snapshot.
+    pub async fn sample(
+        &self,
+        prompts: &[Prompt],
+        o: &SnapshotSampleOptions,
+    ) -> Result<SampleFuture<'s>> {
+        if self.released.load(Ordering::Relaxed) {
+            return Err(Error::InvalidInput("this snapshot was released".into()));
+        }
+        let mut body = sample_body(prompts, &o.sample);
+        body["request_key"] = json!(o.request_key.clone().unwrap_or_else(|| random_hex(16)));
+        body["deadline_s"] = json!(o.deadline_s.unwrap_or(SAMPLE_DEADLINE_S));
+        self.session.submit_lane(self.seq, body).await
+    }
+
+    /// Releases it (idempotent): its queued samples fail `snapshot_released`.
+    pub async fn release(&self) -> Result<Option<SnapshotInfo>> {
+        if self.released.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let out: SnapshotInfo = self
+            .session
+            .c
+            .t()
+            .json(Req::new(
+                Method::DELETE,
+                self.session.path(&format!("snapshots/{}", self.seq)),
+            ))
+            .await?;
+        self.released.store(true, Ordering::Relaxed);
+        Ok(Some(out))
+    }
+}
+
+/// A queued snapshot sample: [`result`](Self::result) waits for it through `ops/wait`.
+pub struct SampleFuture<'s> {
+    session: &'s TrainerSession<'s>,
+    id: String,
+}
+
+impl SampleFuture<'_> {
+    /// The op's id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Waits for the sample and decodes it.
+    pub async fn result(self) -> Result<Vec<SampleGroup>> {
+        let op = self.session.wait_lane(&self.id).await?;
+        self.session.output(op).await
     }
 }
 

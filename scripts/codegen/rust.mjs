@@ -35,6 +35,7 @@ export const RUST_MODELS = [
   "Run",
   "RunCounts",
   "ScoreDatasetRequest",
+  "Snapshot",
   "TrainableModel",
   "Trainer",
   "TrainerOp",

@@ -2277,6 +2277,21 @@ pub struct ScoreDatasetRequest {
     pub limit: Option<i64>,
 }
 
+/// Generated from the OpenAPI schema `Snapshot`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Snapshot {
+    pub trainer_id: String,
+    /// The snapshot op's seq: its id within the trainer.
+    pub seq: i64,
+    /// The optimizer step it froze (null while pending).
+    pub step: Option<i64>,
+    pub status: SnapshotStatus,
+    pub created_at: String,
+    pub last_sample_at: Option<String>,
+    pub released_at: Option<String>,
+}
+
 /// Generated from the OpenAPI schema `SnapshotResult`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -2297,6 +2312,15 @@ string_enum! {
     /// Allowed values of `SnapshotResultType`.
     SnapshotResultType {
         Snapshot => "snapshot",
+    }
+}
+
+string_enum! {
+    /// pending: its op has not run yet (samples queue and run once it has); live: frozen weights on the worker; released: gone (its queued samples failed `snapshot_released`).
+    SnapshotStatus {
+        Pending => "pending",
+        Live => "live",
+        Released => "released",
     }
 }
 

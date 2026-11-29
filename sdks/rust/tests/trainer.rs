@@ -256,6 +256,8 @@ fn tensors_round_trip_little_endian() {
         logprobs: vec![],
         text: String::new(),
         finish_reason: "stop".into(),
+        message: SampledAssistantMessage::default(),
+        parsed: true,
     };
     let d = Datum::from_sample(&[5, 6], &s);
     assert_eq!(d.tokens.unwrap(), vec![5, 6, 7, 8, 9]);
@@ -768,6 +770,8 @@ async fn shared_trainer_parity_fixture() {
                     logprobs: vec![],
                     text: String::new(),
                     finish_reason: "stop".into(),
+                    message: SampledAssistantMessage::default(),
+                    parsed: true,
                 };
                 s.forward_backward(&[Datum::from_sample(&[5, 6], &sample)], Loss::default())
                     .await

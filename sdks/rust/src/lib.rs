@@ -30,7 +30,8 @@ pub use resources::*;
 pub use sse::{SseEvent, SseParser};
 pub use trainer::{
     decode_float32, decode_int32, float32_tensor, int32_tensor, AdamW, Datum, ForwardOutput, Loss,
-    OpFuture, OpOutput, Prompt, Rendered, Sample, SampleGroup, SampleOptions, TrainerOptions,
+    OpFuture, OpOptions, OpOutput, Prompt, Rendered, Sample, SampleFuture, SampleGroup,
+    SampleOptions, Snapshot, SnapshotInfo, SnapshotOutput, SnapshotSampleOptions, TrainerOptions,
     TrainerSession,
 };
 pub use usage::{UsageBound, UsageQuery, UsageSummaryQuery};
