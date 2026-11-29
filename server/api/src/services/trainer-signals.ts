@@ -6,12 +6,19 @@ import { log } from "../telemetry/log.js";
  * for an op's result). One LISTEN per replica on `grad_trainers` (migration
  * 0014's triggers NOTIFY the trainer id on every op insert or status change
  * and on close); a waiter re-runs its check on each notification for its
- * trainer, and every SAFETY_POLL_MS in case one was missed. Postgres stays
+ * trainer, and every few seconds in case one was missed. Postgres stays
  * the source of truth: the check reads it.
  */
 
 const CHANNEL = "grad_trainers";
-const SAFETY_POLL_MS = 1_000;
+/**
+ * Re-checks while LISTEN is up (a notification is never lost on a live
+ * connection; this only bounds a bug) and while it is down. Each idle
+ * trainer has a worker and usually a client waiting: at 1 s that was ~3
+ * queries/s per idle trainer, 3k/s for 1,000 of them.
+ */
+const SAFETY_POLL_MS = 5_000;
+const UNLISTENED_POLL_MS = 1_000;
 const RELISTEN_MS = 1_000;
 
 interface Waiter {
@@ -97,7 +104,13 @@ export const createTrainerSignals = (
             await Promise.race([
               woken,
               new Promise<void>((resolve) => {
-                timer = setTimeout(resolve, Math.min(left, SAFETY_POLL_MS));
+                timer = setTimeout(
+                  resolve,
+                  Math.min(
+                    left,
+                    unlisten ? SAFETY_POLL_MS : UNLISTENED_POLL_MS,
+                  ),
+                );
               }),
             ]);
             clearTimeout(timer);
