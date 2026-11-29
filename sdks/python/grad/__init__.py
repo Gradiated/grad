@@ -113,6 +113,7 @@ from .recipes import (
 from .records import Context, PreferencePair, Record, Task, TokenSegment, Trajectory, Triplet
 from .rubrics import GroupScorer, Judge, Rubric, Scorer, StatefulScorer, combine
 from . import sources
+from .proxy import SnapshotProxy
 from .trainers import (
     CustomLossOutput,
     Datum,
@@ -144,6 +145,7 @@ __all__ = [
     "KL",
     "Snapshot",
     "SnapshotInfo",
+    "SnapshotProxy",
     "TokenSegment",
     "combine",
     "mean_reward",

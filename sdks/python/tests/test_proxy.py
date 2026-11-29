@@ -50,6 +50,7 @@ class FakeProxySnapshot:
         num_samples: int = 1,
         temperature: float = 1.0,
         top_p: float = 1.0,
+        top_k: int | None = None,
         stop: Any = None,
         seed: int | None = None,
         request_key: str | None = None,
@@ -64,6 +65,7 @@ class FakeProxySnapshot:
                     "num_samples": num_samples,
                     "temperature": temperature,
                     "top_p": top_p,
+                    "top_k": top_k,
                     "stop": stop,
                     "seed": seed,
                 }
@@ -930,6 +932,303 @@ class ProxyErrorsAndWiringTests(unittest.TestCase):
             # Idempotent close
             proxy.close()
             proxy.close()
+
+    def test_http11_chunked_encoding_and_length_headers(self) -> None:
+        import socket
+
+        snap = FakeProxySnapshot()
+        with SnapshotProxy(snap, max_body_bytes=200) as proxy:  # type: ignore[arg-type]
+            host, port = proxy._bound_host, proxy._port
+
+            def raw_request(payload_bytes: bytes) -> tuple[int, dict[str, Any]]:
+                with socket.create_connection((host, port), timeout=2.0) as sock:
+                    sock.sendall(payload_bytes)
+                    chunks: list[bytes] = []
+                    while True:
+                        data = sock.recv(4096)
+                        if not data:
+                            break
+                        chunks.append(data)
+                raw = b"".join(chunks)
+                head, _, body = raw.partition(b"\r\n\r\n")
+                status = int(head.splitlines()[0].split()[1])
+                return status, json.loads(body.decode("utf-8"))
+
+            # Valid chunked request with chunk extension and trailer
+            body_bytes = json.dumps({"messages": [{"role": "user", "content": "chunked"}]}).encode("utf-8")
+            p1, p2 = body_bytes[:15], body_bytes[15:]
+            chunked_req = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"Content-Type: application/json\r\n\r\n"
+                f"{len(p1):x};ext=1\r\n"
+            ).encode() + p1 + f"\r\n{len(p2):x}\r\n".encode() + p2 + b"\r\n0\r\nX-Trailer: ok\r\n\r\n"
+            status, parsed = raw_request(chunked_req)
+            self.assertEqual(status, 200)
+            self.assertEqual(parsed["choices"][0]["message"]["content"], "reply-0-0")
+
+            # Oversized chunked body -> 413
+            big = json.dumps({"messages": [{"role": "user", "content": "x" * 300}]}).encode("utf-8")
+            big_req = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Transfer-Encoding: chunked\r\n\r\n"
+                f"{len(big):x}\r\n"
+            ).encode() + big + b"\r\n0\r\n\r\n"
+            status, _ = raw_request(big_req)
+            self.assertEqual(status, 413)
+
+            # Malformed chunk size -> 400
+            bad_chunk = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Transfer-Encoding: chunked\r\n\r\n"
+                f"ZZZ\r\nhello\r\n0\r\n\r\n"
+            ).encode()
+            status, _ = raw_request(bad_chunk)
+            self.assertEqual(status, 400)
+
+            # Missing both Content-Length and Transfer-Encoding -> 411 without hanging!
+            no_len = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Connection: keep-alive\r\n\r\n"
+            ).encode()
+            status, _ = raw_request(no_len)
+            self.assertEqual(status, 411)
+
+            # Conflicting Content-Length headers -> 400
+            dup_len = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Content-Length: 2\r\n"
+                f"Content-Length: 4\r\n\r\n{{}}"
+            ).encode()
+            status, _ = raw_request(dup_len)
+            self.assertEqual(status, 400)
+
+    def test_n_gt_1_captures_all_trajectories_and_branch_continuation(self) -> None:
+        snap = FakeProxySnapshot()
+        with SnapshotProxy(snap) as proxy:  # type: ignore[arg-type]
+            r1 = httpx.post(
+                f"{proxy.openai_url}/chat/completions",
+                headers={"X-Grad-Session": "multi"},
+                json={"messages": [{"role": "user", "content": "solve"}], "n": 3},
+            )
+            self.assertEqual(r1.status_code, 200)
+            choices = r1.json()["choices"]
+            self.assertEqual(len(choices), 3)
+
+            trajs = proxy.trajectories("multi")
+            self.assertEqual(len(trajs), 3)
+            self.assertEqual([t.text for t in trajs], ["reply-0-0", "reply-0-1", "reply-0-2"])
+            self.assertEqual([t.segments[0].tokens for t in trajs], [
+                [100, 101, 102, 10, 11, 999],
+                [100, 101, 102, 11, 12, 999],
+                [100, 101, 102, 12, 13, 999],
+            ])
+
+            # Continuing from choice index 1 (not index 0!) should still use `continue`!
+            r2 = httpx.post(
+                f"{proxy.openai_url}/chat/completions",
+                headers={"X-Grad-Session": "multi"},
+                json={
+                    "messages": [
+                        {"role": "user", "content": "solve"},
+                        {"role": "assistant", "content": "reply-0-1"},
+                        {"role": "user", "content": "follow up"},
+                    ]
+                },
+            )
+            self.assertEqual(r2.status_code, 200)
+            self.assertIn("continue", snap.calls[1]["prompts"])
+            self.assertEqual(snap.calls[1]["prompts"]["continue"]["tokens"], [100, 101, 102, 11, 12, 999])
+
+            trajs_after = proxy.trajectories("multi")
+            self.assertEqual(len(trajs_after), 3)
+            self.assertEqual(trajs_after[1].turns, 2)
+            self.assertEqual(trajs_after[1].segments[0].tokens, [100, 101, 102, 11, 12, 999, 200, 201, 10, 11, 999])
+
+    def test_anthropic_malformed_tool_args_preserve_continue_and_top_k_forwarding(self) -> None:
+        snap = FakeProxySnapshot()
+        snap.replies = [
+            SampleResult(
+                results=[
+                    SampledPrompt(
+                        prompt_tokens=[1, 2],
+                        reset=False,
+                        samples=[
+                            Sample(
+                                tokens=[5, 6],
+                                logprobs=[-0.2, -0.3],
+                                text="",
+                                finish_reason="stop",
+                                message={
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "toolu_bad",
+                                            "type": "function",
+                                            "function": {"name": "calc", "arguments": "{broken"},
+                                        }
+                                    ],
+                                },
+                                parsed=True,
+                            )
+                        ],
+                    )
+                ]
+            ),
+            SampleResult(
+                results=[
+                    SampledPrompt(
+                        prompt_tokens=[1, 2, 5, 6, 7],
+                        reset=False,
+                        samples=[
+                            Sample(
+                                tokens=[8],
+                                logprobs=[-0.1],
+                                text="recovered",
+                                finish_reason="stop",
+                                message={"role": "assistant", "content": "recovered"},
+                                parsed=True,
+                            )
+                        ],
+                    )
+                ]
+            ),
+        ]
+        tools = [{"name": "calc", "description": "calc", "input_schema": {"type": "object", "properties": {}}}]
+        with SnapshotProxy(snap) as proxy:  # type: ignore[arg-type]
+            r1 = httpx.post(
+                f"{proxy.anthropic_url}/v1/messages",
+                headers={"X-Grad-Session": "ant-malformed"},
+                json={
+                    "messages": [{"role": "user", "content": "compute"}],
+                    "tools": tools,
+                    "top_k": 40,
+                },
+            )
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(snap.calls[0]["top_k"], 40)
+            tool_block = r1.json()["content"][0]
+            self.assertEqual(tool_block["input"], {"_raw": "{broken"})
+
+            # Echo the tool_use block with {"_raw": "{broken"} back on turn 2 -> must still continue!
+            r2 = httpx.post(
+                f"{proxy.anthropic_url}/v1/messages",
+                headers={"X-Grad-Session": "ant-malformed"},
+                json={
+                    "messages": [
+                        {"role": "user", "content": "compute"},
+                        {"role": "assistant", "content": [tool_block]},
+                        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_bad", "content": [{"type": "text", "text": "parse error"}]}]},
+                    ],
+                    "tools": tools,
+                    "top_k": 50,
+                },
+            )
+            self.assertEqual(r2.status_code, 200)
+            self.assertIn("continue", snap.calls[1]["prompts"])
+            self.assertEqual(snap.calls[1]["top_k"], 50)
+            trajs = proxy.trajectories("ant-malformed")
+            self.assertEqual(len(trajs), 1)
+            self.assertEqual(trajs[0].turns, 2)
+            self.assertEqual(trajs[0].sampling.get("top_k"), 40)
+
+            # OpenAI top_k + non-bool stream validation
+            r3 = httpx.post(
+                f"{proxy.openai_url}/chat/completions",
+                json={"messages": [{"role": "user", "content": "hi"}], "top_k": 25},
+            )
+            self.assertEqual(r3.status_code, 200)
+            self.assertEqual(snap.calls[2]["top_k"], 25)
+            self.assertEqual(
+                httpx.post(
+                    f"{proxy.openai_url}/chat/completions",
+                    json={"messages": [{"role": "user", "content": "hi"}], "stream": "false"},
+                ).status_code,
+                400,
+            )
+            self.assertEqual(
+                httpx.post(
+                    f"{proxy.openai_url}/chat/completions",
+                    json={"messages": [{"role": "user", "content": "hi"}], "top_k": 0},
+                ).status_code,
+                400,
+            )
+
+    def test_non_loopback_warning_and_nonblocking_trajectories_and_export(self) -> None:
+        import warnings
+
+        self.assertIs(grad.SnapshotProxy, SnapshotProxy)
+        snap = FakeProxySnapshot()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with SnapshotProxy(snap, host="0.0.0.0") as proxy:  # type: ignore[arg-type]
+                self.assertTrue(any("non-loopback" in str(w.message).lower() for w in caught))
+                self.assertTrue(proxy.base_url.startswith("http://127.0.0.1:"))
+
+        # trajectories() must not block while a slow sample is in flight on a session
+        started = threading.Event()
+        release = threading.Event()
+
+        class SlowSnap(FakeProxySnapshot):
+            def sample(self, *args: Any, **kwargs: Any) -> Any:
+                fut = super().sample(*args, **kwargs)
+                orig_result = fut.result
+
+                def slow_result(*a: Any, **kw: Any) -> Any:
+                    started.set()
+                    release.wait(timeout=2.0)
+                    return orig_result(*a, **kw)
+
+                fut.result = slow_result
+                return fut
+
+        slow = SlowSnap()
+        with SnapshotProxy(slow) as proxy:  # type: ignore[arg-type]
+            done_resp: list[httpx.Response] = []
+            t = threading.Thread(
+                target=lambda: done_resp.append(
+                    httpx.post(
+                        f"{proxy.openai_url}/chat/completions",
+                        headers={"X-Grad-Session": "slow"},
+                        json={"messages": [{"role": "user", "content": "hi"}]},
+                    )
+                )
+            )
+            t.start()
+            self.assertTrue(started.wait(timeout=2.0))
+            t0 = __import__("time").monotonic()
+            _ = proxy.trajectories("slow")
+            elapsed = __import__("time").monotonic() - t0
+            self.assertLess(elapsed, 0.5)
+            release.set()
+            t.join(timeout=2.0)
+            self.assertEqual(done_resp[0].status_code, 200)
+
+    def test_cli_proxy_sigterm_releases_owned_snapshot(self) -> None:
+        import os
+        import signal
+
+        snap = FakeProxySnapshot(seq=11)
+        fake_trainer = mock.Mock(id="trn_sig", model="qwen/qwen3-8b")
+        fake_trainer.proxy.side_effect = lambda snapshot=None, **kw: SnapshotProxy(snap, own_snapshot=True, **kw)  # type: ignore[arg-type]
+        fake_client = mock.Mock()
+        fake_client.trainers.get.return_value = fake_trainer
+
+        def send_sigterm() -> None:
+            threading.Timer(0.05, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+            grad_cli._wait_forever()
+
+        buf = io.StringIO()
+        with mock.patch("grad.client.Grad", return_value=fake_client), contextlib.redirect_stdout(buf):
+            rc = grad_cli.proxy_cmd(["--trainer", "trn_sig", "--json"], wait=send_sigterm)
+        self.assertEqual(rc, 0)
+        self.assertTrue(snap.released)
 
 
 if __name__ == "__main__":

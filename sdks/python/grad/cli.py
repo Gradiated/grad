@@ -18,6 +18,7 @@ import importlib.util
 import json
 import math
 import os
+import signal
 import sys
 import threading
 from collections.abc import Callable, Sequence
@@ -322,12 +323,17 @@ def proxy_parser() -> argparse.ArgumentParser:
     return p
 
 
+_PROXY_STOP: threading.Event | None = None
+
+
 def _wait_forever() -> None:
-    threading.Event().wait()
+    (_PROXY_STOP or threading.Event()).wait()
 
 
 def proxy_cmd(argv: Sequence[str], *, wait: Callable[[], None] | None = None) -> int:
+    global _PROXY_STOP
     from .client import Grad
+    from .proxy import _is_loopback_host
     from .trainers import Snapshot
 
     args = proxy_parser().parse_args(argv)
@@ -337,6 +343,13 @@ def proxy_cmd(argv: Sequence[str], *, wait: Callable[[], None] | None = None) ->
         raise UsageError(f"--default-max-tokens must be at least 1, got {args.default_max_tokens}.")
     if args.snapshot is not None and args.snapshot < 1:
         raise UsageError(f"--snapshot must be at least 1, got {args.snapshot}.")
+
+    if not _is_loopback_host(args.host):
+        print(
+            f"warning: binding grad proxy to non-loopback host {args.host!r} without authentication",
+            file=sys.stderr,
+            flush=True,
+        )
 
     client = Grad()
     trainer = client.trainers.get(args.trainer)
@@ -348,39 +361,53 @@ def proxy_cmd(argv: Sequence[str], *, wait: Callable[[], None] | None = None) ->
             raise UsageError(f"Snapshot {args.snapshot} not found on trainer {trainer.id}.")
         snap = Snapshot._from_info(trainer, match)
 
-    with trainer.proxy(
-        snapshot=snap,
-        host=args.host,
-        port=args.port,
-        thinking=args.thinking,
-        preserve_thinking=args.preserve_thinking,
-        default_max_tokens=args.default_max_tokens,
-    ) as proxy:
-        if args.json:
-            print(
-                json.dumps(
-                    {
-                        "trainer_id": trainer.id,
-                        "snapshot_seq": proxy.snapshot.seq,
-                        "base_url": proxy.base_url,
-                        "openai_url": proxy.openai_url,
-                        "anthropic_url": proxy.anthropic_url,
-                    }
-                ),
-                flush=True,
-            )
-        else:
-            print(f"grad proxy listening for {proxy.snapshot.label}", flush=True)
-            print(f"  OPENAI_BASE_URL={proxy.openai_url}", flush=True)
-            print(f"  ANTHROPIC_BASE_URL={proxy.anthropic_url}", flush=True)
-            print("Press Ctrl-C to stop.", file=sys.stderr, flush=True)
-        try:
-            if wait is not None:
-                wait()
+    stop_event = threading.Event()
+    prev_stop = _PROXY_STOP
+    _PROXY_STOP = stop_event
+    prev_sigterm: Any = None
+    installed_sigterm = False
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, lambda _signum, _frame: stop_event.set())
+        installed_sigterm = True
+    try:
+        with trainer.proxy(
+            snapshot=snap,
+            host=args.host,
+            port=args.port,
+            thinking=args.thinking,
+            preserve_thinking=args.preserve_thinking,
+            default_max_tokens=args.default_max_tokens,
+        ) as proxy:
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "trainer_id": trainer.id,
+                            "snapshot_seq": proxy.snapshot.seq,
+                            "base_url": proxy.base_url,
+                            "openai_url": proxy.openai_url,
+                            "anthropic_url": proxy.anthropic_url,
+                        }
+                    ),
+                    flush=True,
+                )
             else:
-                _wait_forever()
-        except KeyboardInterrupt:
-            pass
+                print(f"grad proxy listening for {proxy.snapshot.label}", flush=True)
+                print(f"  OPENAI_BASE_URL={proxy.openai_url}", flush=True)
+                print(f"  ANTHROPIC_BASE_URL={proxy.anthropic_url}", flush=True)
+                print("Press Ctrl-C to stop.", file=sys.stderr, flush=True)
+            try:
+                if wait is not None:
+                    wait()
+                else:
+                    _wait_forever()
+            except KeyboardInterrupt:
+                pass
+    finally:
+        _PROXY_STOP = prev_stop
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
     return 0
 
 

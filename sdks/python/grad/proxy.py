@@ -16,12 +16,15 @@ from __future__ import annotations
 import copy
 import contextlib
 import http.server
+import ipaddress
 import json
 import math
+import socket
 import threading
 import time
 import urllib.parse
 import uuid
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -185,6 +188,29 @@ def _canonical_message(msg: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _tool_args_match(prev_args: Any, incoming_args: Any) -> bool:
+    if prev_args == incoming_args:
+        return True
+    # _parse_tool_input wraps malformed JSON strings as {"_raw": s} and non-object JSON as {"_value": v}
+    # for Anthropic tool_use blocks; treat those echoed wrappers as equivalent so continue stays aligned.
+    if isinstance(prev_args, str) and incoming_args == {"_raw": prev_args}:
+        return True
+    if not isinstance(prev_args, Mapping) and incoming_args == {"_value": prev_args}:
+        return True
+    return False
+
+
+def _tool_calls_match(prev_calls: Sequence[Mapping[str, Any]], incoming_calls: Sequence[Mapping[str, Any]]) -> bool:
+    if len(prev_calls) != len(incoming_calls):
+        return False
+    for p, i in zip(prev_calls, incoming_calls):
+        if p["id"] != i["id"] or p["name"] != i["name"]:
+            return False
+        if not _tool_args_match(p["arguments"], i["arguments"]):
+            return False
+    return True
+
+
 def _messages_extend(prev: Sequence[Mapping[str, Any]], incoming: Sequence[Mapping[str, Any]]) -> bool:
     """True when ``incoming`` is a strict extension of ``prev`` (matching prefix)."""
     if not prev or len(incoming) <= len(prev):
@@ -192,9 +218,11 @@ def _messages_extend(prev: Sequence[Mapping[str, Any]], incoming: Sequence[Mappi
     for p_raw, i_raw in zip(prev, incoming):
         p = _canonical_message(p_raw)
         i = _canonical_message(i_raw)
-        for key in ("role", "content", "name", "tool_call_id", "tool_calls"):
+        for key in ("role", "content", "name", "tool_call_id"):
             if p[key] != i[key]:
                 return False
+        if not _tool_calls_match(p["tool_calls"], i["tool_calls"]):
+            return False
         # Clients often omit reasoning_content/thinking when echoing prior assistant turns;
         # treat an omitted reasoning_content on incoming as compatible, but reject edits.
         if i["reasoning_content"] and p["reasoning_content"] != i["reasoning_content"]:
@@ -239,6 +267,7 @@ def _anthropic_to_openai_messages(body: Mapping[str, Any]) -> list[dict[str, Any
         if not isinstance(content, list):
             raise _ProxyHTTPError(400, "Message 'content' must be a string or a list of content blocks.")
         if role == "user":
+            before_len = len(messages)
             text_buf: list[str] = []
 
             def flush_text() -> None:
@@ -267,7 +296,7 @@ def _anthropic_to_openai_messages(body: Mapping[str, Any]) -> list[dict[str, Any
                     if isinstance(block.get("text"), str):
                         text_buf.append(block["text"])
             flush_text()
-            if not any(m["role"] in ("user", "tool") for m in messages[-1:]):
+            if len(messages) == before_len:
                 messages.append({"role": "user", "content": ""})
         else:
             thinking_parts: list[str] = []
@@ -448,14 +477,44 @@ def _parse_float(value: Any, name: str, default: float, *, low: float | None = N
     return out
 
 
-def _parse_int(value: Any, name: str, default: int | None, *, low: int | None = None) -> int | None:
+def _parse_int(value: Any, name: str, default: int | None, *, low: int | None = None, high: int | None = None) -> int | None:
     if value is None:
         return default
     if isinstance(value, bool) or not isinstance(value, int):
         raise _ProxyHTTPError(400, f"'{name}' must be an integer.")
     if low is not None and value < low:
         raise _ProxyHTTPError(400, f"'{name}' must be >= {low}.")
+    if high is not None and value > high:
+        raise _ProxyHTTPError(400, f"'{name}' must be <= {high}.")
     return value
+
+
+def _parse_bool(value: Any, name: str, default: bool) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise _ProxyHTTPError(400, f"'{name}' must be a boolean.")
+    return value
+
+
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().strip("[]").lower()
+    if cleaned == "localhost":
+        return True
+    if not cleaned:
+        return False
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_ipv6_host(host: str) -> bool:
+    cleaned = host.strip().strip("[]")
+    try:
+        return ipaddress.ip_address(cleaned).version == 6
+    except ValueError:
+        return False
 
 
 def _parse_stop(value: Any, name: str) -> list[str] | None:
@@ -510,14 +569,20 @@ def _copy_trajectory(traj: Trajectory) -> Trajectory:
 
 
 @dataclass
+class _BranchHead:
+    traj: Trajectory
+    current_segment: TokenSegment
+    last_messages: list[dict[str, Any]]
+    last_tools: list[dict[str, Any]] | None
+
+
+@dataclass
 class _SessionState:
     session_id: str
-    lock: threading.Lock = field(default_factory=threading.Lock)
-    active: Trajectory | None = None
-    current_segment: TokenSegment | None = None
-    last_messages: list[dict[str, Any]] = field(default_factory=list)
-    last_tools: list[dict[str, Any]] | None = None
-    completed: list[Trajectory] = field(default_factory=list)
+    turn_lock: threading.Lock = field(default_factory=threading.Lock)
+    data_lock: threading.Lock = field(default_factory=threading.Lock)
+    trajectories: list[Trajectory] = field(default_factory=list)
+    heads: list[_BranchHead] = field(default_factory=list)
 
 
 class _ProxyServer(http.server.ThreadingHTTPServer):
@@ -527,6 +592,8 @@ class _ProxyServer(http.server.ThreadingHTTPServer):
 
     def __init__(self, server_address: tuple[str, int], proxy: SnapshotProxy) -> None:
         self.proxy = proxy
+        if _is_ipv6_host(server_address[0]):
+            self.address_family = socket.AF_INET6
         super().__init__(server_address, _ProxyRequestHandler)
 
 
@@ -551,23 +618,76 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 return val.strip()
         return "default"
 
+    def _read_exact(self, length: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < length:
+            chunk = self.rfile.read(length - len(buf))
+            if not chunk:
+                raise _ProxyHTTPError(400, "Unexpected end of request body.")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_chunked_body(self, limit: int) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            line = self.rfile.readline(65536)
+            if not line or not line.endswith(b"\n"):
+                raise _ProxyHTTPError(400, "Malformed chunked request body.")
+            size_part = line.split(b";", 1)[0].strip()
+            if not size_part or any(c not in b"0123456789abcdefABCDEF" for c in size_part):
+                raise _ProxyHTTPError(400, "Invalid chunk size in Transfer-Encoding: chunked body.")
+            chunk_size = int(size_part, 16)
+            if chunk_size == 0:
+                while True:
+                    trailer = self.rfile.readline(65536)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                return b"".join(chunks)
+            total += chunk_size
+            if total > limit:
+                raise _ProxyHTTPError(413, f"Request body exceeds {limit} bytes.", error_type="request_too_large")
+            chunks.append(self._read_exact(chunk_size))
+            crlf = self.rfile.read(2)
+            if crlf != b"\r\n":
+                raise _ProxyHTTPError(400, "Malformed chunk terminator in Transfer-Encoding: chunked body.")
+
     def _read_json_body(self) -> dict[str, Any]:
         limit = self.server.proxy._max_body_bytes
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is not None:
-            try:
-                length = int(raw_len.strip())
-            except ValueError:
-                raise _ProxyHTTPError(400, "Invalid Content-Length header.") from None
-            if length < 0:
-                raise _ProxyHTTPError(400, "Invalid Content-Length header.")
+        raw_te = self.headers.get_all("Transfer-Encoding")
+        if raw_te:
+            codings = [part.strip().lower() for hdr in raw_te for part in hdr.split(",") if part.strip()]
+            if codings != ["chunked"]:
+                raise _ProxyHTTPError(
+                    501,
+                    f"Unsupported Transfer-Encoding: {', '.join(codings) or '(empty)'}.",
+                    error_type="not_implemented_error",
+                )
+            raw = self._read_chunked_body(limit)
+        else:
+            raw_lens = self.headers.get_all("Content-Length")
+            if not raw_lens:
+                raise _ProxyHTTPError(
+                    411,
+                    "Content-Length or Transfer-Encoding: chunked header is required.",
+                    error_type="length_required",
+                )
+            parsed_lens: set[int] = set()
+            for item in raw_lens:
+                for piece in item.split(","):
+                    try:
+                        val = int(piece.strip())
+                    except ValueError:
+                        raise _ProxyHTTPError(400, "Invalid Content-Length header.") from None
+                    if val < 0:
+                        raise _ProxyHTTPError(400, "Invalid Content-Length header.")
+                    parsed_lens.add(val)
+            if len(parsed_lens) != 1:
+                raise _ProxyHTTPError(400, "Conflicting Content-Length headers.")
+            length = next(iter(parsed_lens))
             if length > limit:
                 raise _ProxyHTTPError(413, f"Request body exceeds {limit} bytes.", error_type="request_too_large")
-            raw = self.rfile.read(length) if length else b""
-        else:
-            raw = self.rfile.read(limit + 1)
-            if len(raw) > limit:
-                raise _ProxyHTTPError(413, f"Request body exceeds {limit} bytes.", error_type="request_too_large")
+            raw = self._read_exact(length) if length else b""
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
@@ -602,6 +722,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(err.status, payload)
 
     def _start_sse(self) -> None:
+        self._sse_started = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -616,16 +737,21 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = self._clean_path()
-        if path == "/v1/models":
-            self._send_json(200, self.server.proxy._models_payload())
+        try:
+            if path == "/v1/models":
+                self._send_json(200, self.server.proxy._models_payload())
+                return
+            self._send_error(_ProxyHTTPError(404, f"Unknown endpoint GET {path}", error_type="not_found_error"), anthropic=False)
+        except (BrokenPipeError, ConnectionResetError):
             return
-        self._send_error(_ProxyHTTPError(404, f"Unknown endpoint GET {path}", error_type="not_found_error"), anthropic=False)
 
     def do_POST(self) -> None:  # noqa: N802
+        self._sse_started = False
         path = self._clean_path()
         is_anthropic = self._is_anthropic_route(path)
         if path not in ("/v1/chat/completions", "/v1/messages"):
-            self._send_error(_ProxyHTTPError(404, f"Unknown endpoint POST {path}", error_type="not_found_error"), anthropic=is_anthropic)
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self._send_error(_ProxyHTTPError(404, f"Unknown endpoint POST {path}", error_type="not_found_error"), anthropic=is_anthropic)
             return
         try:
             body = self._read_json_body()
@@ -634,15 +760,23 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._handle_anthropic_messages(session_id, body)
             else:
                 self._handle_openai_chat(session_id, body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
         except _ProxyHTTPError as err:
-            self._send_error(err, anthropic=is_anthropic)
+            if not self._sse_started:
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self._send_error(err, anthropic=is_anthropic)
         except GradError as exc:
-            self._send_error(_map_grad_error(exc), anthropic=is_anthropic)
+            if not self._sse_started:
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self._send_error(_map_grad_error(exc), anthropic=is_anthropic)
         except Exception as exc:
-            self._send_error(
-                _ProxyHTTPError(500, f"{type(exc).__name__}: {exc}", error_type="internal_error"),
-                anthropic=is_anthropic,
-            )
+            if not self._sse_started:
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self._send_error(
+                        _ProxyHTTPError(500, f"{type(exc).__name__}: {exc}", error_type="internal_error"),
+                        anthropic=is_anthropic,
+                    )
 
     def _handle_openai_chat(self, session_id: str, body: Mapping[str, Any]) -> None:
         raw_messages = body.get("messages")
@@ -659,11 +793,12 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         assert max_tokens is not None
         temperature = _parse_float(body.get("temperature"), "temperature", 1.0, low=0.0, high=2.0)
         top_p = _parse_float(body.get("top_p"), "top_p", 1.0, low=0.0, high=1.0)
+        top_k = _parse_int(body.get("top_k"), "top_k", None, low=1, high=1000)
         n = _parse_int(body.get("n"), "n", 1, low=1)
         assert n is not None
         seed = _parse_int(body.get("seed"), "seed", None)
         stop = _parse_stop(body.get("stop"), "stop")
-        stream = bool(body.get("stream", False))
+        stream = _parse_bool(body.get("stream"), "stream", False)
         thinking_raw = body.get("thinking")
         if thinking_raw is None:
             thinking_mode = self.server.proxy._thinking
@@ -673,11 +808,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 thinking_mode = str(tm) if tm is not None else None
             except ValueError as exc:
                 raise _ProxyHTTPError(400, str(exc)) from None
-        preserve_thinking = body.get("preserve_thinking")
-        if preserve_thinking is None:
-            preserve_thinking = self.server.proxy._preserve_thinking
-        elif not isinstance(preserve_thinking, bool):
-            raise _ProxyHTTPError(400, "'preserve_thinking' must be a boolean.")
+        preserve_thinking = _parse_bool(body.get("preserve_thinking"), "preserve_thinking", self.server.proxy._preserve_thinking)
 
         prompt_tokens, samples = self.server.proxy._sample_turn(
             session_id=session_id,
@@ -687,6 +818,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             num_samples=n,
             temperature=temperature,
             top_p=top_p,
+            top_k=top_k,
             stop=stop,
             seed=seed,
             thinking=thinking_mode,
@@ -790,9 +922,10 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         assert max_tokens is not None
         temperature = _parse_float(body.get("temperature"), "temperature", 1.0, low=0.0, high=2.0)
         top_p = _parse_float(body.get("top_p"), "top_p", 1.0, low=0.0, high=1.0)
+        top_k = _parse_int(body.get("top_k"), "top_k", None, low=1, high=1000)
         stop_sequences = _parse_stop(body.get("stop_sequences"), "stop_sequences")
         thinking_mode = _anthropic_thinking_mode(body.get("thinking"), self.server.proxy._thinking)
-        stream = bool(body.get("stream", False))
+        stream = _parse_bool(body.get("stream"), "stream", False)
 
         prompt_tokens, samples = self.server.proxy._sample_turn(
             session_id=session_id,
@@ -802,6 +935,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             num_samples=1,
             temperature=temperature,
             top_p=top_p,
+            top_k=top_k,
             stop=stop_sequences,
             seed=None,
             thinking=thinking_mode,
@@ -954,6 +1088,13 @@ class SnapshotProxy:
         self._sessions: dict[str, _SessionState] = {}
         self._closed = False
         self._close_lock = threading.Lock()
+        if not _is_loopback_host(host):
+            warnings.warn(
+                f"SnapshotProxy is bound to non-loopback host {host!r} without authentication; "
+                "any reachable client can sample from your snapshot and spend trainer budget.",
+                UserWarning,
+                stacklevel=2,
+            )
         self._server = _ProxyServer((host, port), self)
         bound_host, bound_port = self._server.server_address[:2]
         self._bound_host = str(bound_host)
@@ -969,7 +1110,12 @@ class SnapshotProxy:
     @property
     def base_url(self) -> str:
         """Proxy base URL (e.g. ``http://127.0.0.1:54321``)."""
-        host = "127.0.0.1" if self._bound_host in ("0.0.0.0", "") else self._bound_host
+        if self._bound_host in ("0.0.0.0", ""):
+            host = "127.0.0.1"
+        elif self._bound_host == "::":
+            host = "::1"
+        else:
+            host = self._bound_host
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
         return f"http://{host}:{self._port}"
@@ -1044,24 +1190,24 @@ class SnapshotProxy:
         num_samples: int,
         temperature: float,
         top_p: float,
+        top_k: int | None,
         stop: Sequence[str] | None,
         seed: int | None,
         thinking: str | None,
         preserve_thinking: bool,
     ) -> tuple[list[int], list[Sample]]:
         state = self._get_session(session_id)
-        with state.lock:
-            can_continue = (
-                state.active is not None
-                and state.current_segment is not None
-                and _messages_extend(state.last_messages, messages)
-                and state.last_tools == tools
-            )
+        with state.turn_lock:
+            matched: _BranchHead | None = None
+            with state.data_lock:
+                for head in state.heads:
+                    if head.last_tools == tools and _messages_extend(head.last_messages, messages):
+                        matched = head
+                        break
             prompt: dict[str, Any]
-            if can_continue:
-                assert state.current_segment is not None
+            if matched is not None:
                 cont: dict[str, Any] = {
-                    "tokens": list(state.current_segment.tokens),
+                    "tokens": list(matched.current_segment.tokens),
                     "messages": messages,
                     "preserve_thinking": preserve_thinking,
                 }
@@ -1071,80 +1217,104 @@ class SnapshotProxy:
                     cont["thinking"] = thinking
                 prompt = {"continue": cont}
             else:
-                if state.active is not None:
-                    state.completed.append(_copy_trajectory(state.active))
-                    state.active = None
-                    state.current_segment = None
-                    state.last_messages = []
-                    state.last_tools = None
                 prompt = {"messages": messages}
                 if tools:
                     prompt["tools"] = tools
                 if thinking is not None:
                     prompt["thinking"] = thinking
 
-            fut = self._snapshot.sample(
-                prompt,
-                max_tokens=max_tokens,
-                num_samples=num_samples,
-                temperature=temperature,
-                top_p=top_p,
-                stop=stop,
-                seed=seed,
-            )
+            sample_kwargs: dict[str, Any] = {
+                "max_tokens": max_tokens,
+                "num_samples": num_samples,
+                "temperature": temperature,
+                "top_p": top_p,
+                "stop": stop,
+                "seed": seed,
+            }
+            if top_k is not None:
+                sample_kwargs["top_k"] = top_k
+            fut = self._snapshot.sample(prompt, **sample_kwargs)
             out = fut.result(timeout=SAMPLE_DEADLINE_S + LONG_POLL_S)
             if not out.results or not out.results[0].samples:
                 raise GradError("Snapshot sample returned no results.", code="invalid_result")
             res = out.results[0]
             prompt_tokens = [int(t) for t in _values(res.prompt_tokens)]
             samples = list(res.samples)
-            smp = samples[0]
-            sampled_tokens = [int(t) for t in _values(smp.tokens)]
-            sampled_logprobs = [float(x) for x in _values(smp.logprobs)]
-            assistant_msg = _sample_message(smp)
             op_usage = (fut.op or {}).get("usage") or {}
+            per_sample_cost = float(op_usage.get("cost_usd") or 0.0) / max(1, len(samples))
 
-            if state.active is None:
-                state.active = Trajectory(
-                    messages=[dict(m) for m in messages],
-                    session_id=session_id,
-                    tools=copy.deepcopy(tools),
-                    policy=self._snapshot.info(),
-                    sampling={"temperature": temperature, "top_p": top_p, "max_tokens": max_tokens},
-                    usage={"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0},
-                    rollout_id=f"px_{uuid.uuid4().hex[:16]}",
-                )
-            traj = state.active
-            if not smp.parsed:
-                traj.metrics["parse_failures"] = traj.metrics.get("parse_failures", 0.0) + 1.0
-            traj.usage["prompt_tokens"] = int(traj.usage.get("prompt_tokens", 0)) + len(prompt_tokens)
-            traj.usage["completion_tokens"] = int(traj.usage.get("completion_tokens", 0)) + len(sampled_tokens)
-            traj.usage["cost_usd"] = float(traj.usage.get("cost_usd", 0.0)) + float(op_usage.get("cost_usd") or 0.0)
-
-            turn_idx = traj.turns
-            if state.current_segment is None or res.reset:
-                if state.current_segment is not None:
-                    traj.metrics["resets"] = traj.metrics.get("resets", 0.0) + 1.0
-                seg = TokenSegment()
-                seg.add(prompt_tokens)
-                traj.segments.append(seg)
-                state.current_segment = seg
-            else:
-                n_prev = len(state.current_segment.tokens)
-                if prompt_tokens[:n_prev] != state.current_segment.tokens:
+            if matched is not None and not res.reset:
+                n_prev = len(matched.current_segment.tokens)
+                if prompt_tokens[:n_prev] != matched.current_segment.tokens:
                     raise GradError(
-                        f"The policy's prompt_tokens for turn {turn_idx} do not extend the trajectory's tokens (and it did not say reset)."
+                        f"The policy's prompt_tokens for turn {matched.traj.turns} do not extend the trajectory's tokens (and it did not say reset)."
                     )
-                state.current_segment.add(prompt_tokens[n_prev:])
-            state.current_segment.add(sampled_tokens, turn_idx, sampled_logprobs)
 
-            traj.messages = [dict(m) for m in messages] + [dict(assistant_msg)]
-            traj.turns = turn_idx + 1
-            raw_reason = str(smp.finish_reason or "stop")
-            traj.finish_reason = "done" if raw_reason == "stop" else raw_reason
-            traj.policy = self._snapshot.info()
-            state.last_messages = copy.deepcopy(traj.messages)
-            state.last_tools = copy.deepcopy(tools)
+            sampling_info: dict[str, Any] = {"temperature": temperature, "top_p": top_p, "max_tokens": max_tokens}
+            if top_k is not None:
+                sampling_info["top_k"] = top_k
+            policy_info = self._snapshot.info()
+
+            with state.data_lock:
+                base_traj = _copy_trajectory(matched.traj) if (matched is not None and len(samples) > 1) else None
+                new_heads: list[_BranchHead] = []
+                for idx, smp in enumerate(samples):
+                    sampled_tokens = [int(t) for t in _values(smp.tokens)]
+                    sampled_logprobs = [float(x) for x in _values(smp.logprobs)]
+                    assistant_msg = _sample_message(smp)
+
+                    if matched is not None and idx == 0:
+                        traj = matched.traj
+                        seg: TokenSegment | None = matched.current_segment
+                    elif base_traj is not None:
+                        traj = _copy_trajectory(base_traj)
+                        traj.rollout_id = f"px_{uuid.uuid4().hex[:16]}"
+                        seg = traj.segments[-1] if traj.segments else None
+                        state.trajectories.append(traj)
+                    else:
+                        traj = Trajectory(
+                            messages=copy.deepcopy(messages),
+                            session_id=session_id,
+                            tools=copy.deepcopy(tools),
+                            policy=dict(policy_info),
+                            sampling=dict(sampling_info),
+                            usage={"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0},
+                            rollout_id=f"px_{uuid.uuid4().hex[:16]}",
+                        )
+                        seg = None
+                        state.trajectories.append(traj)
+
+                    if not smp.parsed:
+                        traj.metrics["parse_failures"] = traj.metrics.get("parse_failures", 0.0) + 1.0
+                    traj.usage["prompt_tokens"] = int(traj.usage.get("prompt_tokens", 0)) + len(prompt_tokens)
+                    traj.usage["completion_tokens"] = int(traj.usage.get("completion_tokens", 0)) + len(sampled_tokens)
+                    traj.usage["cost_usd"] = float(traj.usage.get("cost_usd", 0.0)) + per_sample_cost
+
+                    turn_idx = traj.turns
+                    if seg is None or res.reset:
+                        if seg is not None:
+                            traj.metrics["resets"] = traj.metrics.get("resets", 0.0) + 1.0
+                        seg = TokenSegment()
+                        seg.add(prompt_tokens)
+                        traj.segments.append(seg)
+                    else:
+                        seg.add(prompt_tokens[len(seg.tokens) :])
+                    seg.add(sampled_tokens, turn_idx, sampled_logprobs)
+
+                    traj.messages = copy.deepcopy(messages) + [copy.deepcopy(assistant_msg)]
+                    traj.turns = turn_idx + 1
+                    raw_reason = str(smp.finish_reason or "stop")
+                    traj.finish_reason = "done" if raw_reason == "stop" else raw_reason
+                    traj.policy = dict(policy_info)
+                    new_heads.append(
+                        _BranchHead(
+                            traj=traj,
+                            current_segment=seg,
+                            last_messages=copy.deepcopy(traj.messages),
+                            last_tools=copy.deepcopy(tools),
+                        )
+                    )
+                state.heads = new_heads
             return prompt_tokens, samples
 
     def trajectories(self, session_id: str | None = None) -> list[Trajectory]:
@@ -1157,11 +1327,9 @@ class SnapshotProxy:
                 states = list(self._sessions.values())
         out: list[Trajectory] = []
         for state in states:
-            with state.lock:
-                for completed in state.completed:
-                    out.append(_copy_trajectory(completed))
-                if state.active is not None:
-                    out.append(_copy_trajectory(state.active))
+            with state.data_lock:
+                for traj in state.trajectories:
+                    out.append(_copy_trajectory(traj))
         return out
 
     def reset_trajectories(self, session_id: str | None = None) -> None:
