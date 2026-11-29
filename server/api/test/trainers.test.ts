@@ -555,6 +555,53 @@ describe("trainers", () => {
     expect(stored?.result).toBeNull();
   });
 
+  it("closes a parked trainer 7 days after its last op, and deletes large results after 24 hours", async () => {
+    const trainer = await create();
+    await submit(trainer.id, "forward", {
+      seq: 1,
+      data: Array.from({ length: 64 }, () => datum(2000)),
+    });
+    const job = await claim();
+    await next(job, 0);
+    await result(job, 1, {
+      tokens: 128_000,
+      result: {
+        logprobs: Array.from({ length: 64 }, () =>
+          tensor(new Array(2000).fill(-1), "float32"),
+        ),
+        loss: null,
+        loss_sum: null,
+        weight_sum: null,
+        metrics: null,
+      },
+    });
+    const state = await saveState(job, 1);
+    await worker.call(`/v1/trainer-jobs/${job.id}/park`, {
+      ...worker.ref(job),
+      checkpoint_id: state,
+    });
+    const key = (await t.deps.store.trainers.getOpBySeq(trainer.id, 1))!
+      .result_key!;
+
+    t.clock.advanceDays(1.1);
+    expect(await t.services.trainers.expireResults(t.clock.now())).toBe(1);
+    expect(await t.deps.storage.head(key)).toBeNull();
+    const op = (await t.json<{ data: Op[] }>(`/v1/trainers/${trainer.id}/ops`))
+      .body.data[0]!;
+    expect([op.status, op.error?.code, op.result_url]).toEqual([
+      "done",
+      "result_expired",
+      null,
+    ]);
+    expect(await t.services.trainers.closeIdle(t.clock.now())).toBe(0);
+
+    t.clock.advanceDays(6);
+    expect(await t.services.trainers.closeIdle(t.clock.now())).toBe(1);
+    const closed = await getTrainer(trainer.id);
+    expect(closed.status).toBe("closed");
+    expect(closed.error).toContain(state);
+  });
+
   it("wakes a long-poll when the op finishes", async () => {
     const trainer = await create();
     const op = await submit(trainer.id, "optim_step", { seq: 1, lr: 1e-4 });
