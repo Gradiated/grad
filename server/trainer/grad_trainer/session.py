@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from .engine import AdamW, LoraEngine, OpAborted
+from .engine import AdamW, LoraEngine, OpAborted, SnapshotReleased
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import Datum, from_wire
 from .templates import InvalidContinuation, decode_raw, parse_assistant, render_continuation
@@ -56,6 +56,12 @@ class Outcome:
     tokens: int
 
 
+def _generation_key(request: dict[str, Any]) -> str:
+    """What one ``generate`` call shares: everything but the prompts (and the seed: a seeded
+    op runs alone)."""
+    return json.dumps({k: v for k, v in request.items() if k not in ("prompts", "seed", "request_key", "deadline_s")}, sort_keys=True)
+
+
 def failed_op(op_type: str, exc: Exception, device: Any) -> dict[str, Any]:
     """The op's ``error`` for an exception it raised: every op but ``optim_step`` changes
     nothing when it fails (forward_backward restores the pending gradient, forward the
@@ -66,6 +72,8 @@ def failed_op(op_type: str, exc: Exception, device: Any) -> dict[str, Any]:
     from .gpu import is_out_of_memory, release_gpu_memory
     from .worker import LeaseLost, ServerError, ServerUnreachable, _HandBack, _Unanswered
 
+    if isinstance(exc, SnapshotReleased):
+        return {"code": "snapshot_released", "message": str(exc)[:2000]}
     if isinstance(exc, InvalidContinuation):
         return {"code": "invalid_continuation", "message": str(exc)[:2000]}
     if isinstance(exc, RecipeDataError):
@@ -130,11 +138,27 @@ class Session:
             )
         return self.engine.prompt_tokens(p["messages"], tools=p.get("tools"), thinking=p.get("thinking", "auto")), False
 
-    def sample(self, request: dict[str, Any], *, abort: Callable[[], bool] | None = None) -> Outcome:
+    def sample(
+        self,
+        request: dict[str, Any],
+        *,
+        abort: Callable[[], bool] | None = None,
+        weights: str = "current",
+        seed: int | None = None,
+    ) -> Outcome:
         """A ``sample`` request's result. A ``continue`` prompt's ``max_tokens`` is clamped to
         the room left in ``max_seq_len`` (none left: ``context_full``, no tokens); other prompts
         must fit. Every sample is parsed with the template (``message``, ``parsed``) from its
-        tokens decoded with the special tokens kept."""
+        tokens decoded with the special tokens kept. ``weights`` and ``seed`` override the
+        request's (the sample lane samples a snapshot with a lane-private seed)."""
+        results = self._sample(request, abort=abort, weights=weights, seed=request.get("seed") if seed is None else seed)
+        return Outcome({"results": [r for r, _ in results]}, sum(t for _, t in results))
+
+    def _sample(
+        self, request: dict[str, Any], *, abort: Callable[[], bool] | None, weights: str, seed: int | None
+    ) -> list[tuple[dict[str, Any], int]]:
+        """Per prompt: its wire result and the tokens it bills (``num_samples × prompt`` plus
+        the generated tokens)."""
         e = self.engine
         wire = request["prompts"]
         prompts = [self.prompt(p) for p in wire]
@@ -156,38 +180,71 @@ class Session:
                 temperature=float(request.get("temperature", 1.0)),
                 top_p=float(request.get("top_p", 1.0)),
                 stop=request.get("stop"),
-                seed=request.get("seed"),
+                seed=seed,
                 abort=abort,
+                weights=weights,
             )
             for i, samples in zip(index, out):
                 groups[i] = samples
-        results, tokens = [], 0
+        results = []
         for p, (prompt, reset), samples in zip(wire, prompts, groups):
             tools = (p.get("continue") or p).get("tools")
-            tokens += n * len(prompt) + sum(len(s["tokens"]) for s in samples)
             parsed = [parse_assistant(decode_raw(e.tokenizer, s["tokens"]), e.template_revision, tools) for s in samples]
-            results.append(
-                {
-                    "prompt_tokens": encode(prompt, "int32"),
-                    "reset": reset,
-                    "samples": [
-                        {
-                            "tokens": encode(s["tokens"], "int32"),
-                            "logprobs": encode(s["logprobs"], "float32"),
-                            "text": s["text"],
-                            "finish_reason": s["finish_reason"],
-                            "message": message,
-                            "parsed": ok,
-                        }
-                        for s, (message, ok) in zip(samples, parsed)
-                    ],
-                }
-            )
-        return Outcome({"results": results}, tokens)
+            result = {
+                "prompt_tokens": encode(prompt, "int32"),
+                "reset": reset,
+                "samples": [
+                    {
+                        "tokens": encode(s["tokens"], "int32"),
+                        "logprobs": encode(s["logprobs"], "float32"),
+                        "text": s["text"],
+                        "finish_reason": s["finish_reason"],
+                        "message": message,
+                        "parsed": ok,
+                    }
+                    for s, (message, ok) in zip(samples, parsed)
+                ],
+            }
+            results.append((result, n * len(prompt) + sum(len(s["tokens"]) for s in samples)))
+        return results
 
-    def run(self, op_type: str, request: dict[str, Any], *, abort: Callable[[], bool] | None = None) -> Outcome:
-        """Runs one op. A RecipeDataError (a bad datum) and OpAborted leave the state unchanged."""
+    def sample_batch(
+        self, snapshot_seq: int, requests: list[dict[str, Any]], *, abort: Callable[[], bool] | None = None
+    ) -> list[Outcome]:
+        """One ``generate`` for sample-lane ops of snapshot ``snapshot_seq`` that share a
+        generation config (grad-server groups them; a seeded op comes alone): their prompts
+        are concatenated, sampled with the snapshot's weights, and split back per op. It never
+        touches the training RNG: an unseeded batch draws a seed of its own. HTTP-free, so an
+        in-process driver calls it too."""
+        import secrets
+
+        if not requests:
+            return []
+        first = requests[0]
+        key = _generation_key(first)
+        if any(_generation_key(r) != key for r in requests[1:]):
+            raise RecipeDataError("A sample batch mixes generation configs.")
+        seed = first["seed"] if len(requests) == 1 and first.get("seed") is not None else secrets.randbelow(2**31)
+        merged = {**first, "prompts": [p for r in requests for p in r["prompts"]]}
+        results = self._sample(merged, abort=abort, weights=f"snapshot:{int(snapshot_seq)}", seed=seed)
+        outcomes, at = [], 0
+        for r in requests:
+            mine = results[at : at + len(r["prompts"])]
+            at += len(r["prompts"])
+            outcomes.append(Outcome({"results": [x for x, _ in mine]}, sum(t for _, t in mine)))
+        return outcomes
+
+    def run(
+        self, op_type: str, request: dict[str, Any], *, abort: Callable[[], bool] | None = None, seq: int | None = None
+    ) -> Outcome:
+        """Runs one op (``seq``: its place, which a snapshot is named by). A RecipeDataError (a
+        bad datum) and OpAborted leave the state unchanged."""
         e = self.engine
+        if op_type == "snapshot":
+            if seq is None:
+                raise RecipeDataError("A snapshot op needs its seq.")
+            e.take_snapshot(seq)
+            return Outcome({"snapshot": {"seq": int(seq), "step": e.step}}, 0)
         if op_type == "forward_backward":
             datums, truncated = self.datums(request["data"])
             m = e.forward_backward(datums, from_wire(request["loss"]), abort=abort, temperature=float(request.get("temperature", 1.0)))

@@ -14,8 +14,10 @@ a hand-written ``forward_backward`` + ``optim_step`` give the same losses:
   none pending it is a no-op.
 - ``sample(...)`` is HF ``generate`` with a KV cache and the LoRA active, batched to a KV
   budget.
-- ``save_state`` / ``load_state`` keep the adapter, AdamW state, pending gradients, RNG, step
-  and the last op applied: one path for save_state, parks, autosaves and close.
+- ``take_snapshot(seq)`` keeps a frozen copy of the adapter on the device; ``forward`` and
+  ``sample`` take ``weights="snapshot:<seq>"`` (swapped in place, exactly, under no_grad).
+- ``save_state`` / ``load_state`` keep the adapter, AdamW state, pending gradients, RNG, step,
+  the last op applied and the live snapshots: one path for save_state, parks, autosaves and close.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ import contextlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import numpy as np
 import torch
@@ -40,6 +42,7 @@ from .templates import end_of_turn_ids, render_chat, tokenize_rendered
 STATE_DIR = "trainer_state"
 STATE_FILE = "engine.json"
 FORWARD_WEIGHTS = ("current", "base", "initial")
+SNAPSHOT_PREFIX = "snapshot:"
 
 
 @dataclass(frozen=True)
@@ -52,6 +55,11 @@ class AdamW:
     eps: float = 1e-8
     weight_decay: float = 0.0
     grad_clip_norm: float = 1.0
+
+
+class SnapshotReleased(RecipeDataError):
+    """The snapshot an op names is not on this worker (released, or never taken): op error
+    ``snapshot_released``."""
 
 
 class OpAborted(Exception):
@@ -136,6 +144,8 @@ class LoraEngine:
         self.pending_calls = 0
         # The adapter the trainer started from when it isn't a fresh LoRA (forward weights="initial").
         self.initial: dict[str, torch.Tensor] | None = None
+        # Frozen copies of the adapter by snapshot seq, on the device (weights="snapshot:<seq>").
+        self.snapshots: dict[int, dict[str, torch.Tensor]] = {}
 
     @classmethod
     def load(
@@ -325,24 +335,43 @@ class LoraEngine:
             **maxima,
         }
 
+    def take_snapshot(self, seq: int) -> None:
+        """Freezes the adapter as it is now as snapshot ``seq``: a copy of every trainable
+        parameter on the device (an adapter's size: about 350 MB in fp32 at 8B rank 32)."""
+        self.snapshots[int(seq)] = {n: p.detach().clone() for n, p in self.params.items()}
+
+    def drop_snapshots(self, keep: Iterable[int]) -> None:
+        """Frees every snapshot not in ``keep``."""
+        wanted = {int(s) for s in keep}
+        for seq in [s for s in self.snapshots if s not in wanted]:
+            del self.snapshots[seq]
+
     @contextlib.contextmanager
     def _weights(self, which: str) -> Iterator[None]:
         """``current``: the trained adapter; ``base``: the LoRA disabled; ``initial``: the
-        adapter the trainer started from (a fresh LoRA's is the base), swapped in place under
-        no_grad and back."""
-        if which not in FORWARD_WEIGHTS:
-            raise RecipeDataError(f"weights must be one of {list(FORWARD_WEIGHTS)}, not {which!r}.")
+        adapter the trainer started from (a fresh LoRA's is the base); ``snapshot:<seq>``: a
+        snapshot's frozen copy. The last two are swapped in place under no_grad and back
+        (same-dtype copies: exact), so pending gradients and the live weights are untouched."""
+        if which.startswith(SNAPSHOT_PREFIX):
+            try:
+                source: dict[str, torch.Tensor] | None = self.snapshots[int(which[len(SNAPSHOT_PREFIX) :])]
+            except (KeyError, ValueError):
+                raise SnapshotReleased(f"Snapshot {which[len(SNAPSHOT_PREFIX):]!r} is not live on this trainer (released, or never taken).") from None
+        elif which not in FORWARD_WEIGHTS:
+            raise RecipeDataError(f"weights must be one of {list(FORWARD_WEIGHTS)} or snapshot:<seq>, not {which!r}.")
+        else:
+            source = self.initial
         if which == "current":
             yield
             return
-        if which == "base" or self.initial is None:
+        if which == "base" or source is None:
             with self.model.disable_adapter():
                 yield
             return
         with torch.no_grad():
             saved = {n: p.detach().clone() for n, p in self.params.items()}
             for n, p in self.params.items():
-                p.copy_(self.initial[n].to(p.device, p.dtype))
+                p.copy_(source[n].to(p.device, p.dtype))
         try:
             yield
         finally:
@@ -432,6 +461,7 @@ class LoraEngine:
         stop: Sequence[str | int] | None = None,
         seed: int | None = None,
         abort: Abort = None,
+        weights: str = "current",
     ) -> list[list[dict[str, Any]]]:
         """``num_samples`` continuations of each prompt with the current weights, batched to
         ``sample_batch_tokens`` (longest first, so rows pad little): tokens (a stop token
@@ -443,7 +473,8 @@ class LoraEngine:
         adds nothing (``tc.generate``). ``stop`` None stops at ``stop_ids()``; a list of
         strings and token ids replaces them (``[]``: only ``max_tokens``). ``seed`` draws from
         its own generator; without one the trainer's RNG advances (a saved state keeps it), and
-        an aborted call puts it back."""
+        an aborted call puts it back. ``weights`` as for ``forward`` (a snapshot's for the
+        sample lane)."""
         from transformers import GenerationConfig, LogitsProcessorList, StoppingCriteria, StoppingCriteriaList
         from transformers.generation.stopping_criteria import StopStringCriteria
 
@@ -482,7 +513,7 @@ class LoraEngine:
         rng = tc.rng_state() if seed is None else None
         forked = torch.random.fork_rng(devices=[self.device] if self.device.type == "cuda" else [])
         try:
-            with forked if seed is not None else contextlib.nullcontext():
+            with forked if seed is not None else contextlib.nullcontext(), self._weights(weights):
                 if seed is not None:
                     torch.manual_seed(seed)
                 for chunk in tc.chunk_by_tokens(order, [len(p) + max_tokens for p in flat], self.sample_batch_tokens):
@@ -554,6 +585,8 @@ class LoraEngine:
         tc.save_state_dict(self.optimizer.state_dict(), tc.rng_state(), state, extra={"grads": grads})
         if self.initial is not None:
             tc.save_named(self.initial, state / "initial")
+        for seq, weights in self.snapshots.items():
+            tc.save_named(weights, state / "snapshots" / str(seq))
         meta = {
             "version": 1,
             "step": self.step,
@@ -565,9 +598,9 @@ class LoraEngine:
         (state / STATE_FILE).write_text(json.dumps(meta, sort_keys=True))
 
     def load_state(self, directory: Path) -> dict[str, Any]:
-        """Restores a saved state's AdamW state, pending gradients, RNG, step and starting adapter
-        (the adapter weights came with ``LoraEngine.load(adapter_dir=directory)``); returns its
-        metadata (``last_applied_seq``)."""
+        """Restores a saved state's AdamW state, pending gradients, RNG, step, starting adapter and
+        snapshots (the adapter weights came with ``LoraEngine.load(adapter_dir=directory)``);
+        returns its metadata (``last_applied_seq``)."""
         state = directory / STATE_DIR
         try:
             meta = json.loads((state / STATE_FILE).read_text())
@@ -583,6 +616,12 @@ class LoraEngine:
             param.grad = grad.to(param.device, param.dtype)
         initial = state / "initial" / "weights.safetensors"
         self.initial = load_file(str(initial)) if initial.is_file() else None
+        self.snapshots = {}
+        for path in sorted((state / "snapshots").glob("*/weights.safetensors")):
+            loaded = load_file(str(path))
+            if set(loaded) != set(self.params):
+                raise RecipeConfigError("A saved snapshot doesn't match this model's trainable parameters.")
+            self.snapshots[int(path.parent.name)] = {n: loaded[n].to(p.device, p.dtype) for n, p in self.params.items()}
         self.step = int(meta["step"])
         self.pending_calls = int(meta.get("pending_calls", 0))
         return meta
