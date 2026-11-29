@@ -235,7 +235,7 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
       {t.status === "parked" && <Banner tone="info">Parked after {t.idleTimeoutS % 60 === 0 ? `${t.idleTimeoutS / 60} min` : `${t.idleTimeoutS} s`} without an op: its state is saved and it holds no GPU or cost. The next op resumes it.</Banner>}
       {!ended && t.maxCostUsd > 0 && committed >= t.maxCostUsd * 0.85 && (
         <Banner tone="warn">
-          {usd(committed)} of the {usd(t.maxCostUsd)} cap is spent or reserved. At the cap, ops that process tokens are refused; optim_step, save_state, export and close still work.
+          {usd(committed)} of the {usd(t.maxCostUsd)} cap is spent or reserved. At the cap, ops that process tokens are refused; optim_step, save_state, export, render and close still work.
         </Banner>
       )}
 

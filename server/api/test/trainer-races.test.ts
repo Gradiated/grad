@@ -366,4 +366,80 @@ describe("trainer races", () => {
     // Its worker is told to close at once.
     expect((await c.next(job, 1)).body.close).toBe(true);
   });
+
+  it("refuses adapter with from_artifact and reports trainer_lost details on load or resume failure", async () => {
+    const c = await setup();
+    const bad = await t.json<{ code: string }>("/v1/trainers", {
+      body: {
+        from_artifact: "any@2026-11-29-1",
+        adapter: { kind: "lora", rank: 8, alpha: 8 },
+        max_cost_usd: 5,
+      },
+    });
+    expect(bad.status).toBe(422);
+    expect(bad.body.code).toBe("validation_error");
+
+    // Load failure completing `failed` marks pending ops trainer_lost with checkpoint fields.
+    const loading = await c.create();
+    await c.submit(loading.id, "optim_step", { seq: 1, lr: 1e-4 });
+    const job = await c.claim();
+    await c.worker.call(`/v1/trainer-jobs/${job.id}/complete`, {
+      ...c.worker.ref(job),
+      status: "failed",
+      error: "bad adapter weights",
+    });
+    expect((await c.ops(loading.id))[0]?.error).toMatchObject({
+      code: "trainer_lost",
+      message: "bad adapter weights",
+      checkpoint_id: null,
+      step: 0,
+      last_applied_seq: 0,
+    });
+
+    // Missing starting artifact at claim also reports trainer_lost with checkpoint fields.
+    const first = await c.create();
+    await c.submit(first.id, "export", { seq: 1, name: "ephemeral" });
+    const exporter = await c.claim();
+    await c.next(exporter, 0);
+    const uploadId = await c.worker.upload(exporter, "artifact", "lora-bytes");
+    await c.result(exporter, 1, {
+      upload_id: uploadId,
+      manifest: { adapter: { rank: 8, alpha: 16 } },
+      result: {},
+    });
+    const exported = (await c.ops(first.id))[0]!.result as {
+      artifact: { id: string };
+    };
+    await t.json(`/v1/trainers/${first.id}/close`, { body: {} });
+    await c.next(exporter, 1);
+    await c.worker.call(`/v1/trainer-jobs/${exporter.id}/complete`, {
+      ...c.worker.ref(exporter),
+      status: "completed",
+      tokens_processed: 0,
+    });
+    const staged = await c.create({
+      model: undefined,
+      from_artifact: exported.artifact.id,
+    });
+    await c.submit(staged.id, "optim_step", { seq: 1, lr: 1e-4 });
+    expect(
+      (
+        await t.request(`/v1/artifacts/${exported.artifact.id}`, {
+          method: "DELETE",
+        })
+      ).status,
+    ).toBe(204);
+    const claimRes = await c.worker.call<{ job: unknown }>(
+      "/v1/trainer-jobs/claim",
+      { worker_id: "w-1", kinds: ["trainer"] },
+    );
+    expect(claimRes.body.job).toBeNull();
+    expect((await c.getTrainer(staged.id)).status).toBe("failed");
+    expect((await c.ops(staged.id))[0]?.error).toMatchObject({
+      code: "trainer_lost",
+      checkpoint_id: null,
+      step: 0,
+      last_applied_seq: 0,
+    });
+  });
 });

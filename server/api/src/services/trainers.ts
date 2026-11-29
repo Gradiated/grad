@@ -813,13 +813,15 @@ export const createTrainerService = (
         (t.state_checkpoint_id && !state) ||
         (!state && t.from_artifact_id && !base)
       ) {
-        await store.transaction(() =>
+        const reason =
+          t.state_checkpoint_id && !state
+            ? `The trainer's saved state '${t.state_checkpoint_id}' expired or was deleted; it can't resume.`
+            : `The starting artifact '${t.from_artifact_id}' was deleted.`;
+        await store.transaction(async () =>
           fail(
             t,
-            t.state_checkpoint_id && !state
-              ? `The trainer's saved state '${t.state_checkpoint_id}' expired or was deleted; it can't resume.`
-              : `The starting artifact '${t.from_artifact_id}' was deleted.`,
-            { code: "trainer_lost", message: "The trainer can't resume." },
+            reason,
+            { ...(await lostError(t)), message: reason },
             fenceOf(job),
           ),
         );
@@ -1873,7 +1875,12 @@ export const createTrainerService = (
         }
         if (body.status === "failed") {
           const message = body.error ?? "The trainer failed.";
-          await fail(t, message, { code: "op_failed", message }, fenceOf(t));
+          await fail(
+            t,
+            message,
+            { ...(await lostError(t)), message },
+            fenceOf(t),
+          );
           return;
         }
         // An attempt handed back without a result: as loud as a lost lease.

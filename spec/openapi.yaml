@@ -7444,10 +7444,6 @@ components:
         manifest:
           type: object
           additionalProperties: {}
-        fatal:
-          type: boolean
-          default: false
-          description: "It failed after it may have changed the trainer's state: the trainer fails."
         compute_ms:
           type: integer
           minimum: 0

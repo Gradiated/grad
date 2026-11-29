@@ -28,9 +28,9 @@ Public routes need `runs:write` (writes) or `runs:read` (reads): a trainer is an
 
 | Route | What it does |
 | --- | --- |
-| `POST /v1/trainers` | Create. Exactly one of `model` (a trainable causal-LM catalog id), `from_artifact` (a `peft_lora` artifact: its weights, a fresh optimizer) or `from_checkpoint` (a trainer's saved state: weights, AdamW state, pending gradients, step). Also `adapter` (`{kind: "lora", rank: 32, alpha: 32}`), `max_cost_usd` (required, a hard cap), `idle_timeout_s` (300; 30 to 900), `autosave_every` (save the state every N optimizer steps), `name`, `Idempotency-Key`. Answers `202` with the trainer, `queued`. |
+| `POST /v1/trainers` | Create. Exactly one of `model` (a trainable causal-LM catalog id), `from_artifact` (a `peft_lora` artifact: its weights, a fresh optimizer) or `from_checkpoint` (a trainer's saved state: weights, AdamW state, pending gradients, step). Also `adapter` (`{kind: "lora", rank: 32, alpha: 32}`; refused with `from_artifact` or `from_checkpoint`), `max_cost_usd` (required, a hard cap), `idle_timeout_s` (300; 30 to 900), `autosave_every` (1 to 1,000,000; save the state every N optimizer steps), `name`, `Idempotency-Key`. Answers `202` with the trainer, `queued`. |
 | `GET /v1/trainers`, `GET /v1/trainers/{id}` | List (newest first, `?q=`) and get. |
-| `POST /v1/trainers/{id}/close` | Idempotent. Runs the ops already submitted, saves the final state as a checkpoint and releases the GPU. `{"abort": true}` fails the ops the worker has not taken yet (`trainer_closed`) instead; the ones it took (the op it runs and the one it prefetched) finish and report normally, since the final state includes them. |
+| `POST /v1/trainers/{id}/close` | Idempotent. Runs the ops already submitted, saves the final state as a checkpoint and releases the GPU (a queued or parked trainer with no pending ops closes at once without a new save, so one that never loaded has no checkpoint). `{"abort": true}` fails the ops the worker has not taken yet (`trainer_closed`) instead; the ones it took (the op it runs and the one it prefetched) finish and report normally, since the final state includes them. |
 
 `Trainer`: `id` (`trn_…`), `name`, `model`, `adapter`, `status` (`queued | loading | ready | parked | closed | failed`), `step` (optimizer steps), `next_seq` (the seq the next op must carry), `pending_ops`, `usage {tokens, cost_usd}`, `max_cost_usd`, `reserved_cost_usd` (the pending ops' worst case), `price_per_million_tokens`, `idle_timeout_s`, `max_seq_len`, `tokenizer {repo, revision}`, `template_revision` and `stop_token_ids` (once a worker has loaded it), `queue_message` (while queued), `from_artifact`, `from_checkpoint`, `last_checkpoint` (the latest saved state), `error`, `created_at`, `closed_at`.
 
@@ -40,10 +40,10 @@ Each op POST returns an **Op** at once (the client's future) and the ops of a tr
 
 | Route | Body (besides `seq`) | Result |
 | --- | --- | --- |
-| `forward_backward` | `data: Datum[]`, `loss`, `temperature 1` | `{loss, loss_sum, weight_sum, metrics: {tokens, trained_tokens, token_accuracy, …the RL losses' diagnostics}}` |
+| `forward_backward` | `data: Datum[]`, `loss`, `temperature 1` | `{loss, loss_sum, weight_sum, metrics: {tokens, trained_tokens, token_accuracy, truncated, …the RL losses' diagnostics}}` |
 | `forward` | `data`, `weights: current \| base \| initial \| snapshot:<seq>`, `temperature 1` | `{logprobs: Tensor[], loss, loss_sum, weight_sum, metrics}` (the loss fields when every datum has weights, else null) |
 | `optim_step` | `lr`, `beta1 0.9`, `beta2 0.95`, `eps 1e-8`, `weight_decay 0`, `grad_clip_norm 1.0` | `{step, grad_norm, skipped}` |
-| `sample` | `prompts` (`{tokens}`, `{messages, tools?, thinking?}` or `{continue: {tokens, messages, tools?, thinking?, preserve_thinking?}}`), `num_samples 1`, `max_tokens`, `temperature 1`, `top_p 1`, `stop?` (strings and token ids), `seed?` | `{results: [{prompt_tokens, reset, samples: [{tokens, logprobs, text, finish_reason, message, parsed}]}]}` |
+| `sample` | `prompts` (`{tokens}`, `{messages, tools?, thinking?}` or `{continue: {tokens, messages, tools?, thinking?, preserve_thinking?}}`), `num_samples 1`, `max_tokens`, `temperature 1`, `top_p 1`, `stop?` (up to 16 strings ≤64 chars or token ids), `seed?` | `{results: [{prompt_tokens, reset, samples: [{tokens, logprobs, text, finish_reason, message, parsed}]}]}` |
 | `save_state` | `name?` | `{checkpoint: {id, step}}` |
 | `export` | `name?` (default: the trainer's) | `{artifact}`: a `peft_lora` release |
 | `render` | `data: MessagesDatum[]` | `{data: [{tokens, weights, truncated}]}`: exactly what a messages datum trains |
@@ -76,7 +76,7 @@ A rollout's next turn is a `continue` prompt: `tokens` is the trajectory so far 
 
 - **When it resets.** Qwen3 drops reasoning from turns before a new user message (pass `preserve_thinking: true` to keep it). With thinking off, Qwen3 and Gemma 4 reset on every turn: the generation prompt's empty thinking block (Qwen3 `<think>\n\n</think>`, Gemma 4's empty thought channel) is not rendered once the turn is history. Gemma 4 also resets after a tool-calling turn with content, which its template moves after the tool's response. Qwen3.5/3.6/3.8 tool loops extend in both thinking modes. A reset costs a re-prefill of the whole conversation; the result's `reset` lets a runner report `reset_rate`.
 - **Only a turn that ended on its end-of-turn token continues** (`<|im_end|>`; Gemma 4's `<turn|>`, or `<|tool_response>` for a tool call): a turn cut by `max_tokens`, a stop string or another end of text ends the rollout, and continuing it is `invalid_continuation` (an op error). The template's turn ends are always among the default stop ids.
-- **No room left.** A `continue` clamps `max_tokens` to what fits `max_seq_len` (`finish_reason: length` at the clamp); with no room at all its samples are `context_full` with no tokens. Other prompt forms still answer 422 when they don't fit. The budget reserves the trajectory plus the conversation's bound plus `max_tokens`.
+- **No room left.** A `continue` clamps `max_tokens` to what fits `max_seq_len` (`finish_reason: length` at the clamp); with no room at all its samples are `context_full` with no tokens. Token prompts answer `422 datum_too_long` when they don't fit; oversized chat prompts fail with op error `invalid_datum`. The budget reserves the trajectory plus the conversation's bound plus `max_tokens`.
 - **Parsing.** Every sample has `message`, the reply parsed with the template from its tokens decoded with the special tokens kept (Gemma 4's tool-call and channel markers are special tokens): `content`, `reasoning_content`, and OpenAI-style `tool_calls` with JSON-string `arguments` (Qwen3's JSON calls keep the sampled argument text; Qwen3.5+'s XML parameters are typed with the tools' JSON schema, as vLLM's parser does; Gemma 4's argument syntax is parsed). A malformed call is `parsed: false` with the raw reply as `content`: give it to the environment as text and train on it (it is the policy's mistake). A clean reply's canonical text re-renders to itself, so appending `message` to `messages` extends the trajectory.
 
 ### Losses
@@ -131,7 +131,7 @@ Open for Josh: sampled tokens and `forward` tokens bill at the train rate for no
 ## Limits and errors
 
 - A trainer op's body is at most 16 MiB (`413 payload_too_large`: split the batch, passing the whole batch's loss `scale` to each call). Trainer op bodies and worker results wait on their own large-body gate (4 per replica), not the 2-slot one dataset pushes use.
-- A datum (and a sample's prompt plus `max_tokens`) is at most `max_seq_len` tokens: `min(the base's context, 8192)` (`422 datum_too_long`). At most 4096 datums an op, 1024 prompts a sample, 64 samples a prompt, and 1,048,576 generated tokens a sample (`prompts × num_samples × max_tokens`, `422 sample_too_large`: the result must fit what a worker can post back).
+- A token datum (and a token prompt plus `max_tokens`) is at most `max_seq_len` tokens: `min(the base's context, 8192)` (`422 datum_too_long`); chat datums truncate to `max_seq_len` and report `metrics.truncated`, and oversized chat sample prompts fail with op error `invalid_datum`. At most 4096 datums an op, 256 chats per `render`, 1024 prompts a sample, 64 samples a prompt, 16 `stop` entries (strings up to 64 characters), `autosave_every` 1 to 1,000,000, and 1,048,576 generated tokens a sample (`prompts × num_samples × max_tokens`, `422 sample_too_large`: the result must fit what a worker can post back).
 - Requests and results over 256 KiB are objects in storage (`ws/<ws>/trainers/<id>/ops/…`), never rows: the row keeps the key, and the worker or client fetches them through presigned URLs. A request object is written before the trainer's lock is taken (a slow store never blocks the trainer's other ops, results or close), deleted at once if the op is refused, and deleted when the op finishes; a result object 24 h later; the orphaned-blob sweep and the workspace purge catch the rest.
 
 | Code | Status | When |
@@ -140,17 +140,20 @@ Open for Josh: sampled tokens and `forward` tokens bill at the train rate for no
 | `budget_exceeded` | 409 | The op could pass `max_cost_usd`. |
 | `trainer_closed` | 409 | The trainer is closed or closing (an op error too: aborted by `close`). |
 | `trainer_failed` | 409 | The trainer failed; see its `error`. |
-| `datum_too_long` | 422 | A datum or prompt is over `max_seq_len`. |
-| `invalid_datum` | 422 / op error | A datum lacks what its loss reads, a token id is outside the vocabulary, an index-0 weight isn't 0. |
+| `datum_too_long` | 422 | A token datum or token prompt (+ `max_tokens`) is over `max_seq_len`. |
+| `invalid_datum` | 422 / op error | A datum lacks what its loss reads, a token id is outside the vocabulary, an index-0 weight isn't 0, or a chat sample prompt exceeds `max_seq_len`. |
+| `unknown_field` | 422 | An unrecognized key on a strict request body. |
 | `unknown_model`, `artifact_not_trainable`, `checkpoint_not_resumable` | 422 | Create: not a trainable causal LM, not a `peft_lora` artifact, not a trainer's checkpoint. |
-| `artifact_not_found`, `checkpoint_not_found` | 404 | Create: no such artifact or checkpoint in the workspace. |
+| `trainer_not_found`, `trainer_op_not_found`, `artifact_not_found`, `checkpoint_not_found` | 404 | No such trainer, op, artifact or checkpoint in the workspace. |
+| `queue_limit` | 429 | Create: the workspace's queued-job limit is reached. |
 | `payload_too_large` | 413 | An op body over 16 MiB: split the batch. |
-| `validation_error` | 422 | A field out of range: more than 4096 datums, 1024 prompts or 64 samples, `max_tokens` over 8192, `idle_timeout_s` outside 30–900, a per-token array whose length isn't T. |
+| `validation_error` | 422 | A field out of range: more than 4096 datums, 256 render chats, 1024 prompts, 64 samples or 16 stop entries, `max_tokens` over 8192, `idle_timeout_s` outside 30–900, `autosave_every` outside 1–1,000,000, a per-token array whose length isn't T, or `adapter` with `from_artifact`/`from_checkpoint`. |
 | `sample_too_large` | 422 | A sample asks for more than 1,048,576 generated tokens (`prompts × num_samples × max_tokens`). |
 | `billing_denied` | 403 / op error | Cloud: the workspace is out of balance (a queued op fails with it when no worker may load the trainer). |
-| `trainer_lost` | op error | The worker was lost; resume from the checkpoint in the error. |
+| `invalid_result`, `unsupported_completion` | 422 | Worker routes: invalid op result payload or completing a trainer before close / with pending ops. |
+| `trainer_lost` | op error | The worker was lost or failed to load/resume; resume from the checkpoint in the error (if any). |
 | `op_failed` | op error | The op failed without changing the state (out of GPU memory: send a smaller batch). |
-| `result_expired` | op error | A large result was deleted 24 h after its op. |
+| `result_expired` | op error | A per-token (`forward`, `sample`, `render`) or large (>256 KiB) result was deleted 24 h after its op (the op keeps `status: "done"` and its usage, and carries `error`). |
 
 ## Worker protocol
 

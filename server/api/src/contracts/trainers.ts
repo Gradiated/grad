@@ -124,10 +124,14 @@ export const CreateTrainerRequestSchema = z
         path: ["model"],
       });
     }
-    if (body.adapter && body.from_checkpoint !== undefined) {
+    if (
+      body.adapter &&
+      (body.from_checkpoint !== undefined || body.from_artifact !== undefined)
+    ) {
       ctx.addIssue({
         code: "custom",
-        message: "A trainer resumed from a checkpoint keeps its adapter.",
+        message:
+          "A trainer started from an artifact or checkpoint keeps its adapter.",
         path: ["adapter"],
       });
     }
@@ -985,10 +989,6 @@ export const OpResultRequestSchema = z
       description: "export: the uploaded artifact bundle.",
     }),
     manifest: z.record(z.string(), z.unknown()).optional(),
-    fatal: z.boolean().default(false).openapi({
-      description:
-        "It failed after it may have changed the trainer's state: the trainer fails.",
-    }),
     compute_ms: z.number().int().min(0).default(0),
   })
   .openapi("TrainerOpResultRequest");

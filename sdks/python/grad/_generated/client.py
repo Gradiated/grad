@@ -1798,7 +1798,6 @@ TrainerOpResultRequest = TypedDict(
         "checkpoint_id": "NotRequired[str]",
         "upload_id": "NotRequired[str]",
         "manifest": "NotRequired[dict[str, Any]]",
-        "fatal": "NotRequired[bool]",
         "compute_ms": "NotRequired[int]",
     },
 )
@@ -2352,7 +2351,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrainerNextOpResponse": frozenset({"close", "op", "samples", "snapshots"}),
     "TrainerOp": frozenset({"compute_ms", "created_at", "error", "finished_at", "id", "lane", "request_key", "result", "result_url", "seq", "snapshot_seq", "started_at", "status", "trainer_id", "type", "usage"}),
     "TrainerOpError": frozenset({"code", "message"}),
-    "TrainerOpResultRequest": frozenset({"attempt", "checkpoint_id", "compute_ms", "error", "fatal", "manifest", "result", "status", "step", "tokens", "upload_id", "worker_id"}),
+    "TrainerOpResultRequest": frozenset({"attempt", "checkpoint_id", "compute_ms", "error", "manifest", "result", "status", "step", "tokens", "upload_id", "worker_id"}),
     "TrainerOpResultResponse": frozenset({"accepted"}),
     "TrainerParkRequest": frozenset({"attempt", "checkpoint_id", "draining", "worker_id"}),
     "TrainerParkResponse": frozenset({"parked"}),
