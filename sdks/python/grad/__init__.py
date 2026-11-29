@@ -98,6 +98,7 @@ from .environments import (
 )
 from . import policies
 from ._rollouts import EnvironmentHung, rollout_metrics
+from ._env_evals import Gate, GateResult
 from .recipes import (
     CartridgeRecipe,
     DecisionModelRecipe,
@@ -138,6 +139,8 @@ from .recipes import EvalSpec
 __all__ = [
     "Batch",
     "EnvironmentHung",
+    "Gate",
+    "GateResult",
     "Snapshot",
     "SnapshotInfo",
     "TokenSegment",

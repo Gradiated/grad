@@ -1247,25 +1247,94 @@ class Evals(_Resource):
         pass_threshold: float | None = None,
         dataset_version: int | None = None,
         idempotency_key: str | None = None,
+        gate: Any = None,
+        baseline_eval: Any = None,
+        env: Any = None,
+        tasks: Any = None,
+        max_turns: int | None = None,
+        max_concurrency: int = 16,
+        timeout_s: float = 600.0,
+        seed: int | None = None,
     ) -> Eval:
         """Queue an eval; chain ``.wait()`` (which also runs local ``Scorer`` functions).
 
         Local scorers are dry-run once on a sample record first, so a broken function fails
         before any model is called. The eval is billed (``ev.total_cost_usd``); ``evals.plan``
         estimates the cost at $0.
+
+        ``gate=grad.Gate(max_drop=0.02)`` fails the eval's gate when a model regresses against
+        ``baseline`` (a model of this eval) or ``baseline_eval`` (``(eval_id, model)`` of a
+        completed eval on the same dataset and rubric).
+
+        **Agent evals:** ``env=`` (an :class:`grad.Environment`) makes ``models`` policies
+        (``policies.OpenAI(...)``, a Trainer, a snapshot) whose rollouts run here, on
+        ``dataset`` or ``tasks``. ``wait()`` runs them with ``max_concurrency`` across all models
+        (``timeout_s`` of environment time per rollout), posts outputs and trajectories, and
+        waits for the judges and the summary. A resend with the same ``idempotency_key`` (CI:
+        ``$GITHUB_RUN_ID``) returns the same eval, and ``wait()`` then runs only the missing cells.
         """
+        if env is not None:
+            from ._env_evals import create_env_eval
+
+            if rubric is not None:
+                raise ValueError("An agent eval scores with its environment's rubric: pass rubric= to the environment, not to evals.create.")
+            if pass_threshold is not None:
+                raise ValueError("pass_threshold is not supported for agent evals yet.")
+            return create_env_eval(
+                self._client, env=env, models=models, dataset=dataset, tasks=tasks, name=name, baseline=baseline, baseline_eval=baseline_eval,
+                gate=gate, samples=samples, temperature=temperature, max_tokens=max_tokens, max_turns=max_turns, limit=limit,
+                dataset_version=dataset_version, max_concurrency=max_concurrency, timeout_s=timeout_s, seed=seed, idempotency_key=idempotency_key,
+            )
+        if tasks is not None:
+            raise ValueError("tasks= is for agent evals (env=); a single-turn eval runs on dataset=.")
         body, local = h.eval_body(**_eval_kwargs(locals()))
+        if gate is not None:
+            if baseline is None and baseline_eval is None:
+                raise ValueError("A gate compares against a baseline: pass baseline= (one of the models) or baseline_eval=.")
+            body["gate"] = gate.to_wire()
+        if baseline_eval is not None:
+            from ._env_evals import _baseline_eval
+
+            body["baseline_eval"] = _baseline_eval(self._client, baseline_eval)
         if local is not None and local.local_scorers and dataset is not None:
             sample = next(iter(self._client.datasets.records(dataset, limit=1)), None)
             if sample is not None:
                 local.dry_run(sample)
         ev = Eval.from_api(self._wire.create_eval(body, idempotency_key=idempotency_key), self._client)
         ev._local_rubric = local
+        ev._gate = gate
         return ev
 
     def get(self, eval_id: str) -> Eval:
         """An eval by id."""
         return Eval.from_api(self._wire.get_eval(eval_id), self._client)
+
+    def resume(
+        self,
+        eval_id: str,
+        *,
+        env: Any,
+        models: Sequence[Any],
+        gate: Any = None,
+        max_turns: int | None = None,
+        max_concurrency: int = 16,
+        timeout_s: float = 600.0,
+        seed: int | None = None,
+    ) -> Eval:
+        """Resume an agent eval by id; ``.wait()`` runs only the cells it has no output for."""
+        from ._env_evals import resume_env_eval
+
+        return resume_env_eval(
+            self._client,
+            eval_id,
+            env=env,
+            models=models,
+            gate=gate,
+            max_turns=max_turns,
+            max_concurrency=max_concurrency,
+            timeout_s=timeout_s,
+            seed=seed,
+        )
 
     def list(
         self, *, status: str | Iterable[str] | None = None, search: str | None = None, limit: int | None = None

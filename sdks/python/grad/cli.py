@@ -1,0 +1,245 @@
+"""``python -m grad.cli env-eval``: the agent-eval runner behind ``grad eval --env``.
+
+    grad eval --env agent/env.py:env --dataset agent-evals --models base,calc-agent@3 \\
+        --inference-url "$INFERENCE_URL" --inference-key-env INFERENCE_KEY --baseline base --max-drop 0.02 --wait
+
+The Rust ``grad`` CLI execs this module (``${GRAD_PYTHON:-python3} -m grad.cli env-eval ...``)
+because the environment is your Python code and runs in this process. Exit codes: 0 passed
+(or nothing gated), 8 a model regressed, 9 more rollouts failed than ``--max-error-rate``,
+1 an error, 2 a usage error. In GitHub Actions it appends a summary to ``$GITHUB_STEP_SUMMARY``
+and uses ``$GITHUB_RUN_ID`` as the idempotency key, so a re-run job resumes the same eval.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import importlib.util
+import json
+import os
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from ._env_evals import EXIT_ERROR_RATE, EXIT_REGRESSION, Gate
+from ._errors import GradError
+
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+
+
+class UsageError(Exception):
+    """A bad argument: exit 2."""
+
+
+def load_env(ref: str) -> Any:
+    """``module:attr`` or ``path/to/file.py:attr``; ``attr`` is an Environment or a function returning one."""
+    from .environments import Environment
+
+    target, sep, attr = ref.rpartition(":")
+    if not sep or not target or not attr:
+        raise UsageError(f"--env {ref!r}: expected module:attr or path/to/env.py:attr.")
+    if target.endswith(".py") or os.sep in target or "/" in target:
+        path = Path(target)
+        if not path.is_file():
+            raise UsageError(f"--env {ref!r}: {path} is not a file.")
+        sys.path.insert(0, str(path.resolve().parent))
+        spec = importlib.util.spec_from_file_location(path.stem, path)
+        if spec is None or spec.loader is None:
+            raise UsageError(f"--env {ref!r}: cannot load {path}.")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[path.stem] = module
+        spec.loader.exec_module(module)
+    else:
+        sys.path.insert(0, os.getcwd())
+        module = importlib.import_module(target)
+    if not hasattr(module, attr):
+        raise UsageError(f"--env {ref!r}: {target} has no attribute {attr!r}.")
+    env = getattr(module, attr)
+    if not isinstance(env, Environment) and callable(env):
+        env = env()
+    if not isinstance(env, Environment):
+        raise UsageError(f"--env {ref!r} is a {type(env).__name__}, not a grad.Environment.")
+    return env
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="grad eval --env", description="Run an agent eval: rollouts of your environment here, scored and gated by grad.")
+    p.add_argument("--env", required=True, help="module:attr or path/to/env.py:attr (an Environment, or a function returning one)")
+    p.add_argument("--models", required=True, help="Models to evaluate, comma-separated: names served at --inference-url")
+    p.add_argument("--dataset", help="Dataset of tasks (default: the environment's tasks, pushed as <name>-tasks)")
+    p.add_argument("--dataset-version", type=int)
+    p.add_argument("--inference-url", help="OpenAI-compatible endpoint serving the models (ends in /v1)")
+    p.add_argument("--inference-key-env", help="Environment variable holding the endpoint's API key")
+    p.add_argument("--name", help="Eval name")
+    p.add_argument("--baseline", help="One of --models to compare the others against")
+    p.add_argument("--baseline-eval", help="A completed eval to compare against: ID[@MODEL] or name:NAME[@MODEL] (newest completed eval with that name)")
+    p.add_argument("--max-drop", type=float, help="Gate: fail (exit 8) when a model drops more than this against the baseline")
+    p.add_argument("--gate-rule", choices=("significant", "delta"), default="significant", help="significant: the paired 95%% CI's upper bound is below -max-drop (default); delta: the point estimate is")
+    p.add_argument("--max-error-rate", type=float, default=0.05, help="Exit 9 when more rollouts than this share fail (environment errors, timeouts, endpoint errors); default 0.05")
+    p.add_argument("--samples", type=int)
+    p.add_argument("--max-turns", type=int)
+    p.add_argument("--max-tokens", type=int)
+    p.add_argument("--temperature", type=float)
+    p.add_argument("--limit", type=int, help="Evaluate the first N tasks")
+    p.add_argument("--max-concurrency", type=int, default=16)
+    p.add_argument("--timeout-s", type=float, default=600.0, help="Environment time per rollout (waiting for the model does not count)")
+    p.add_argument("--seed", type=int)
+    p.add_argument("--resume", metavar="EVAL_ID", help="Resume an existing agent eval by id (runs only missing cells)")
+    p.add_argument("--idempotency-key", help="Re-running with the same key resumes the same eval (default in GitHub Actions: $GITHUB_RUN_ID)")
+    p.add_argument("--wait", action="store_true", help="Accepted for symmetry with grad eval: an agent eval always runs to the end here")
+    p.add_argument("--json", action="store_true", help="Print one JSON document")
+    return p
+
+
+def _baseline_eval(client: Any, ref: str, models: Sequence[str]) -> tuple[str, str]:
+    eval_id, _, model = ref.partition("@")
+    if model:
+        return eval_id, model
+    from ._env_evals import _baseline_eval as resolve
+
+    found = resolve(client, (eval_id, "-"))
+    base = client.evals.get(found["id"])
+    if len(base.models) != 1:
+        raise UsageError(f"--baseline-eval {ref}: that eval has models {base.models}; say which with {ref}@MODEL.")
+    return found["id"], base.models[0]
+
+
+def step_summary(ev: Any, gate: Any) -> str:
+    """Markdown for ``$GITHUB_STEP_SUMMARY``."""
+    lines = [f"### Agent eval `{ev.name}` ({ev.id})", ""]
+    if gate.passed is None and gate.exit_code == 0:
+        lines.append(f"Gate: none (max error rate {gate.max_error_rate:.0%})")
+    else:
+        verdict = {0: "passed", EXIT_REGRESSION: "**regressed**", EXIT_ERROR_RATE: "**too many failed rollouts**"}[gate.exit_code]
+        rule = f"{gate.rule}, max drop {gate.max_drop:g}"
+        lines.append(
+            f"Gate: {verdict} ({rule}; paired tasks {gate.paired_tasks if gate.paired_tasks is not None else '-'}; "
+            f"min detectable drop {f'{gate.min_detectable_drop:.3f}' if gate.min_detectable_drop is not None else '-'})"
+        )
+    lines += ["", "| model | overall | 95% CI | vs baseline | tasks | error rate |", "| --- | --- | --- | --- | --- | --- |"]
+    for s in ev.summary:
+        vs = "-" if not s.vs_baseline else f"{s.vs_baseline['delta'] * 100:+.1f}% [{s.vs_baseline['ci_low'] * 100:+.1f}, {s.vs_baseline['ci_high'] * 100:+.1f}]"
+        rate = gate.error_rates.get(s.model, 0.0)
+        flag = " ⚠" if s.model in gate.errored else (" ✗" if s.model in gate.regressed else "")
+        lines.append(f"| {s.model}{flag} | {s.overall * 100:.1f}% | {s.ci_low * 100:.1f}–{s.ci_high * 100:.1f} | {vs} | {s.tasks} | {rate * 100:.1f}% |")
+    return "\n".join(lines) + "\n"
+
+
+def env_eval(argv: Sequence[str]) -> int:
+    from . import policies
+    from .client import Grad
+
+    args = parser().parse_args(argv)
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    if not models:
+        raise UsageError("--models needs at least one model.")
+    if not args.inference_url:
+        raise UsageError("--inference-url is required: the CLI evaluates models served at an OpenAI-compatible endpoint (use the Python API for trainers).")
+    if args.max_drop is not None and args.baseline is None and args.baseline_eval is None:
+        raise UsageError("--max-drop gates against a baseline: pass --baseline MODEL or --baseline-eval ID.")
+    if args.baseline is not None and args.baseline not in models:
+        raise UsageError(f"--baseline {args.baseline} is not one of --models.")
+    api_key = None
+    if args.inference_key_env:
+        api_key = os.environ.get(args.inference_key_env)
+        if not api_key:
+            raise UsageError(f"--inference-key-env {args.inference_key_env}: that environment variable is not set.")
+    env = load_env(args.env)
+    client = Grad()
+    gate = Gate(max_drop=args.max_drop, rule=args.gate_rule, max_error_rate=args.max_error_rate) if args.max_drop is not None else None
+    baseline_eval = _baseline_eval(client, args.baseline_eval, models) if args.baseline_eval else None
+    key = args.idempotency_key or os.environ.get("GITHUB_RUN_ID")
+    pols = [policies.OpenAI(m, base_url=args.inference_url, api_key=api_key) for m in models]
+
+    def progress(done: int, total: int) -> None:
+        if not args.json and (done == total or done % 10 == 0):
+            print(f"  {done}/{total} rollouts", file=sys.stderr)
+
+    if args.resume:
+        ev = client.evals.resume(
+            args.resume,
+            env=env,
+            models=pols,
+            gate=gate,
+            max_turns=args.max_turns,
+            max_concurrency=args.max_concurrency,
+            timeout_s=args.timeout_s,
+            seed=args.seed,
+        )
+    else:
+        ev = client.evals.create(
+            env=env,
+            models=pols,
+            dataset=args.dataset,
+            dataset_version=args.dataset_version,
+            name=args.name,
+            baseline=args.baseline,
+            baseline_eval=baseline_eval,
+            gate=gate,
+            samples=args.samples,
+            temperature=args.temperature,
+            max_tokens=args.max_tokens,
+            max_turns=args.max_turns,
+            limit=args.limit,
+            max_concurrency=args.max_concurrency,
+            timeout_s=args.timeout_s,
+            seed=args.seed,
+            idempotency_key=key,
+        )
+    if not args.json:
+        print(f"Eval {ev.id} ({ev.name}): running {len(models)} model(s) here", file=sys.stderr)
+    ev.wait(on_progress=progress)
+    if ev._gate is None:  # nothing gated: the error rate still counts
+        ev._gate = Gate(max_error_rate=args.max_error_rate)
+    result = ev.gate
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write(step_summary(ev, result))
+    if args.json:
+        doc: dict[str, Any] = {"eval": ev.raw, "gate": {**result.__dict__, "exit_code": result.exit_code}}
+        if result.exit_code == EXIT_REGRESSION:
+            doc["error"] = {"code": "eval_regressed", "regressed": result.regressed}
+        elif result.exit_code == EXIT_ERROR_RATE:
+            doc["error"] = {"code": "eval_error_rate", "errored": result.errored, "error_rates": result.error_rates}
+        print(json.dumps(doc, default=str))
+    else:
+        print(ev.summary_table())
+        if result.exit_code == EXIT_REGRESSION:
+            print(f"✗ Regressed against the baseline: {', '.join(result.regressed)}", file=sys.stderr)
+        elif result.exit_code == EXIT_ERROR_RATE:
+            print(f"✗ Too many failed rollouts (over {result.max_error_rate:.0%}): {', '.join(result.errored)}", file=sys.stderr)
+        elif gate is not None:
+            print("✓ Gate passed", file=sys.stderr)
+    return result.exit_code
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] != "env-eval":
+        print("usage: python -m grad.cli env-eval --env MODULE:ATTR --models A,B --inference-url URL ...", file=sys.stderr)
+        return EXIT_USAGE
+    json_mode = "--json" in argv
+    try:
+        return env_eval(argv[1:])
+    except UsageError as exc:
+        if json_mode:
+            print(json.dumps({"ok": False, "error": {"code": "usage_error", "message": str(exc), "exit_code": EXIT_USAGE}}), file=sys.stderr)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except GradError as exc:
+        if json_mode:
+            print(json.dumps({"ok": False, "error": {"code": getattr(exc, "code", None) or "grad_error", "message": str(exc), "exit_code": EXIT_ERROR}}), file=sys.stderr)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except KeyboardInterrupt:
+        print("interrupted: re-run with the same --idempotency-key to resume", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

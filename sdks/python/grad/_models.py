@@ -12,11 +12,14 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
-from typing import Any, ClassVar, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from ._errors import NotAvailableInV0Error, PaginationLoopError, RunFailedError
 from ._format import format_eval_plan, format_eval_summary, format_plan, format_render, format_usage_summary
 from .records import Trajectory
+
+if TYPE_CHECKING:
+    from ._env_evals import GateResult
 
 T = TypeVar("T")
 A = TypeVar("A", bound="APIObject")
@@ -1220,6 +1223,16 @@ class Eval(APIObject):
     _repr_fields = ("id", "name", "status")
     _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {"summary": _summaries}
     _local_rubric: Any = None
+    _env_run: Any = None
+    _gate: Any = None
+
+    @property
+    def gate(self) -> GateResult:
+        """The gate's outcome (:class:`grad.GateResult`): ``passed``, ``regressed``, ``paired_tasks``,
+        ``min_detectable_drop``, the client-side ``error_rates`` / ``errored`` and the CLI's ``exit_code``."""
+        from ._env_evals import GateResult
+
+        return GateResult.of(self, self._gate)
 
     @property
     def done(self) -> bool:
@@ -1240,10 +1253,11 @@ class Eval(APIObject):
         return self.summary_table()
 
     def _update_from(self, other: APIObject) -> None:
-        rubric = self._local_rubric
+        kept = (self._local_rubric, self._env_run, self._gate)
         super()._update_from(other)
-        if rubric is not None and getattr(other, "_local_rubric", None) is None:
-            self._local_rubric = rubric
+        for name, value in zip(("_local_rubric", "_env_run", "_gate"), kept):
+            if value is not None and getattr(other, name, None) is None:
+                setattr(self, name, value)
 
 
     def refresh(self) -> Eval:
@@ -1251,8 +1265,16 @@ class Eval(APIObject):
         self._update_from(self._need_client().evals.get(self.id))
         return self
 
-    def wait(self, *, timeout: float | None = None, rubric: Any = None, raise_on_failure: bool = True) -> Eval:
-        """Block until the eval completes, scoring local ``Scorer`` functions when it awaits them."""
+    def wait(self, *, timeout: float | None = None, rubric: Any = None, raise_on_failure: bool = True, on_progress: Any = None) -> Eval:
+        """Block until the eval completes, scoring local ``Scorer`` functions when it awaits them.
+        An agent eval (``evals.create(env=...)``) first runs its missing rollouts here
+        (``on_progress(done, total)`` after each) and completes."""
+        if self._env_run is not None:
+            try:
+                self.refresh()
+                self._env_run.run(self, on_progress=on_progress)
+            finally:
+                self._env_run.release()
         final = self._need_client().evals.wait(self.id, timeout=timeout, rubric=rubric or self._local_rubric, raise_on_failure=raise_on_failure)
         self._update_from(final)
         return self
