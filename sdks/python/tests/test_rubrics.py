@@ -237,10 +237,23 @@ class RubricTests(unittest.TestCase):
         self.assertEqual(grad.combine([{"name": "a", "weight": 1}], {"a": 0.00005}), 0.0001)  # 5.0000000000000002396e-05
         self.assertEqual(grad.combine([{"name": "a", "weight": 3}, {"name": "b", "weight": 1}], {"a": 1.0}), 0.75)
         self.assertEqual(grad.combine([{"name": "a", "weight": 1}, {"name": "b", "weight": 2}], {"a": 1.0, "c": 1.0}), 0.3333)
+        self.assertEqual(grad.combine([{"name": "a", "weight": 1}, {"name": "b", "weight": 1}], {"a": 1.0, "b": None}), 0.5)
         self.assertEqual(grad.combine([], {"a": 1.0}), 0.0)
         rubric = Rubric([Scorer("a", fn=lambda t: 1.0, weight=1), Scorer("b", fn=lambda t: 1.0, weight=2)])
         self.assertEqual(grad.combine(rubric, {"a": 1.0, "b": 0.5}), rubric.overall({"a": 1.0, "b": 0.5}))
         self.assertEqual(rubric.overall({"a": 1.0, "b": 0.5}), 0.6667)
+
+    def test_combine_matches_golden_wire_fixture(self) -> None:
+        from _fakes import WIRE, fixture
+
+        if not (WIRE / "combine-scores.json").exists():
+            self.skipTest("tests/fixtures/wire/combine-scores.json not landed yet")
+        data = fixture("combine-scores.json")
+        self.assertTrue(data["cases"])
+        for case in data["cases"]:
+            with self.subTest(case=case["name"]):
+                got = grad.combine(case["rubric"], case["scores"])
+                self.assertEqual(got, case["combined"])
 
     def test_coerce(self) -> None:
         r = Rubric([validators.JSON()])

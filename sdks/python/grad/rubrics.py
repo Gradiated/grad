@@ -365,11 +365,11 @@ def coerce_rubric(rubric: Any) -> Rubric:
 _FOUR_PLACES = decimal.Decimal("0.0001")
 
 
-def combine(rubric: Any, scores: Mapping[str, float]) -> float:
-    """The one score of a rubric: the weighted mean of ``scores`` over its items, a missing score
-    counting as 0, rounded to 4 decimals. It equals the server's ``combineScores`` bit for bit
-    (JavaScript's ``toFixed(4)``: the exact binary value rounded half away from zero), so a
-    rollout's training reward is the number an eval of the same scores aggregates.
+def combine(rubric: Any, scores: Mapping[str, float | None]) -> float:
+    """The one score of a rubric: the weighted mean of ``scores`` over its items, a missing or
+    ``None`` score counting as 0, rounded to 4 decimals. It equals the server's ``combineScores``
+    bit for bit (JavaScript's ``toFixed(4)``: the exact binary value rounded half away from zero),
+    so a rollout's training reward is the number an eval of the same scores aggregates.
 
     ``rubric`` is a :class:`Rubric`, its items, or wire items (``{"name", "weight"}`` dicts).
     """
@@ -377,8 +377,13 @@ def combine(rubric: Any, scores: Mapping[str, float]) -> float:
     weighted = 0.0
     total = 0.0
     for item in items:
-        name, weight = (item["name"], item["weight"]) if isinstance(item, Mapping) else (item.name, item.weight)
-        weighted += float(scores.get(name, 0.0)) * float(weight)
+        if isinstance(item, Mapping):
+            name = item["name"]
+            weight = item.get("weight", 1.0)
+        else:
+            name, weight = item.name, item.weight
+        raw = scores.get(name)
+        weighted += float(0.0 if raw is None else raw) * float(weight)
         total += float(weight)
     if not total > 0:
         return 0.0
