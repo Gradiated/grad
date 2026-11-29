@@ -186,7 +186,8 @@ export const createArtifactRepository = (
     const deleted = await db.query<{ storage_key: string }>(
       `DELETE FROM grad_artifacts WHERE (workspace_id, id) IN (
          SELECT workspace_id, id FROM grad_artifacts
-         WHERE kind = 'checkpoint' AND expires_at IS NOT NULL AND expires_at <= $1::timestamptz
+         WHERE kind = 'checkpoint' AND trainer_id IS NULL
+           AND expires_at IS NOT NULL AND expires_at <= $1::timestamptz
          ORDER BY expires_at LIMIT $2)
        RETURNING storage_key`,
       [now.toISOString(), limit],
@@ -197,7 +198,35 @@ export const createArtifactRepository = (
     const shared = new Set(
       (
         await db.query<{ storage_key: string }>(
-          "SELECT DISTINCT storage_key FROM grad_artifacts WHERE storage_key = ANY($1::text[])",
+          "SELECT DISTINCT storage_key FROM grad_artifacts WHERE storage_key = ANY($1::text[]) AND expired_at IS NULL",
+          [keys],
+        )
+      ).map((r) => r.storage_key),
+    );
+
+    return keys.filter((key) => !shared.has(key));
+  },
+  expireTrainerCheckpoints: async (now, limit) => {
+    const expired = await db.query<{ storage_key: string }>(
+      `UPDATE grad_artifacts
+       SET expired_at = $1::timestamptz
+       WHERE (workspace_id, id) IN (
+         SELECT workspace_id, id FROM grad_artifacts
+         WHERE kind = 'checkpoint'
+           AND trainer_id IS NOT NULL
+           AND expires_at IS NOT NULL
+           AND expires_at <= $1::timestamptz
+           AND expired_at IS NULL
+         ORDER BY expires_at LIMIT $2)
+       RETURNING storage_key`,
+      [now.toISOString(), limit],
+    );
+    const keys = [...new Set(expired.map((r) => r.storage_key))];
+    if (keys.length === 0) return [];
+    const shared = new Set(
+      (
+        await db.query<{ storage_key: string }>(
+          "SELECT DISTINCT storage_key FROM grad_artifacts WHERE storage_key = ANY($1::text[]) AND expired_at IS NULL",
           [keys],
         )
       ).map((r) => r.storage_key),
@@ -350,7 +379,7 @@ export const createArtifactRepository = (
         [workspaceId, id],
       );
       const shared = await db.query(
-        "SELECT 1 FROM grad_artifacts WHERE storage_key = $1 LIMIT 1",
+        "SELECT 1 FROM grad_artifacts WHERE storage_key = $1 AND expired_at IS NULL LIMIT 1",
         [row.storage_key],
       );
 

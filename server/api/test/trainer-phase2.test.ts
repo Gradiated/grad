@@ -1163,4 +1163,179 @@ describe("trainer phase 2", () => {
     const batch3 = (await claimSamples(job)).body.ops;
     expect(batch3.map((o) => o.id)).toEqual([c1.body.id]);
   });
+
+  it("supports checkpoint_ttl_s, save_state(ttl_s, metadata), S3 expiry sweep, permanent close checkpoints, and 410 checkpoint_expired", async () => {
+    // Out-of-range checkpoint_ttl_s rejected with 422
+    const badCreate = await t.json("/v1/trainers", {
+      body: {
+        model: "qwen/qwen3-1.7b",
+        max_cost_usd: 5,
+        checkpoint_ttl_s: 60,
+      },
+    });
+    expect(badCreate.status).toBe(422);
+
+    const tr = await c.create({
+      model: "qwen/qwen3-1.7b",
+      checkpoint_ttl_s: 600,
+    });
+    expect(
+      (tr as unknown as { checkpoint_ttl_s: number | null }).checkpoint_ttl_s,
+    ).toBe(600);
+
+    // Oversized metadata (> 16 KiB) rejected with 422
+    const huge = await c.submit(tr.id, "save_state", {
+      seq: 1,
+      metadata: { blob: "x".repeat(17 * 1024) },
+    });
+    expect(huge.status).toBe(422);
+
+    // 1) Explicit save_state with ttl_s=300 and user metadata (including a key named "model" to prove isolation)
+    const opTtl = await c.submit(tr.id, "save_state", {
+      seq: 1,
+      name: "ephemeral",
+      ttl_s: 300,
+      metadata: { eval_score: 0.91, model: "user_override_ignored" },
+    });
+    expect(opTtl.status).toBe(202);
+    // 2) Explicit save_state without ttl_s -> permanent (expires_at = null)
+    const opPerm = await c.submit(tr.id, "save_state", {
+      seq: 2,
+      name: "permanent",
+      metadata: { stage: "final_eval" },
+    });
+    expect(opPerm.status).toBe(202);
+
+    const job = await c.claim();
+    const pulled1 = await c.next(job, 0);
+    expect(pulled1.body.op?.seq).toBe(1);
+    const up1 = await c.worker.upload(job, "checkpoint", "state-ttl-1");
+    const st1 = await c.worker.call<{
+      checkpoint_id: string;
+      step: number;
+      expires_at: string | null;
+      metadata: Record<string, unknown>;
+    }>(`/v1/trainer-jobs/${job.id}/states`, {
+      ...c.worker.ref(job),
+      seq: 1,
+      step: 1,
+      upload_id: up1,
+      reason: "save_state",
+      name: "ephemeral",
+      ttl_s: 300,
+      metadata: { eval_score: 0.91, model: "user_override_ignored" },
+    });
+    expect(st1.status).toBe(200);
+    expect(st1.body.expires_at).not.toBeNull();
+    expect(st1.body.metadata).toEqual({
+      eval_score: 0.91,
+      model: "user_override_ignored",
+    });
+    await c.result(job, 1, { step: 1, checkpoint_id: st1.body.checkpoint_id });
+
+    // SaveStateResult exposes expires_at and user metadata
+    const got1 = await t.json<{
+      result: {
+        checkpoint: {
+          id: string;
+          step: number;
+          expires_at: string | null;
+          metadata: Record<string, unknown>;
+        };
+      };
+    }>(`/v1/trainers/${tr.id}/ops/${opTtl.body.id}`);
+    expect(got1.body.result.checkpoint).toEqual({
+      id: st1.body.checkpoint_id,
+      step: 1,
+      expires_at: st1.body.expires_at,
+      metadata: { eval_score: 0.91, model: "user_override_ignored" },
+    });
+
+    // Resume BEFORE expiry works AND preserves real base model (not user metadata's "model")
+    const resumedBefore = await t.json<{ id: string; model: string }>(
+      "/v1/trainers",
+      {
+        body: { from_checkpoint: st1.body.checkpoint_id, max_cost_usd: 5 },
+      },
+    );
+    expect(resumedBefore.status).toBe(202);
+    expect(resumedBefore.body.model).toBe("qwen/qwen3-1.7b");
+
+    // Permanent save_state (no ttl_s)
+    const pulled2 = await c.next(job, 1);
+    expect(pulled2.body.op?.seq).toBe(2);
+    const ckptPerm = await c.saveState(job, 2, "save_state", 2);
+    await c.result(job, 2, { step: 2, checkpoint_id: ckptPerm });
+    const rowPerm = await t.deps.store.artifacts.getCheckpoint(
+      "ws_a",
+      ckptPerm,
+    );
+    expect(rowPerm?.expires_at).toBeNull();
+
+    // Autosave inherits trainer's checkpoint_ttl_s (600s); close checkpoint is always permanent
+    const ckptAuto = await c.saveState(job, 3, "autosave", 3);
+    const rowAuto = await t.deps.store.artifacts.getCheckpoint(
+      "ws_a",
+      ckptAuto,
+    );
+    expect(rowAuto?.expires_at).not.toBeNull();
+    const ckptClose = await c.saveState(job, 4, "close", 4);
+    const rowClose = await t.deps.store.artifacts.getCheckpoint(
+      "ws_a",
+      ckptClose,
+    );
+    expect(rowClose?.expires_at).toBeNull();
+
+    // Verify S3 blob exists for ephemeral checkpoint before expiry
+    const rowTtlBefore = await t.deps.store.artifacts.getCheckpoint(
+      "ws_a",
+      st1.body.checkpoint_id,
+    );
+    expect(rowTtlBefore).not.toBeNull();
+    expect(await t.deps.storage.head(rowTtlBefore!.storage_key)).not.toBeNull();
+
+    // Advance past 300s (past ephemeral save_state, before 600s autosave) and run maintenance sweep
+    t.clock.advanceSeconds(350);
+    const report = await t.services.maintenance.tick();
+    expect(report.deletedCheckpoints).toBeGreaterThanOrEqual(1);
+
+    // Ephemeral checkpoint S3 blob is gone, tombstone row remains with expired_at set
+    expect(await t.deps.storage.head(rowTtlBefore!.storage_key)).toBeNull();
+    const rowTtlAfter = await t.deps.store.artifacts.getCheckpoint(
+      "ws_a",
+      st1.body.checkpoint_id,
+    );
+    expect(rowTtlAfter?.expired_at).not.toBeNull();
+
+    // Resuming expired checkpoint returns 410 checkpoint_expired (not 404!)
+    const resumedExpired = await t.json<{ code: string }>("/v1/trainers", {
+      body: { from_checkpoint: st1.body.checkpoint_id, max_cost_usd: 5 },
+    });
+    expect(resumedExpired.status).toBe(410);
+    expect(resumedExpired.body.code).toBe("checkpoint_expired");
+
+    // Permanent save_state and close checkpoints survive even after 100 days
+    t.clock.advanceSeconds(100 * 86_400);
+    await t.services.maintenance.tick();
+    const rowPermAfter = await t.deps.store.artifacts.getCheckpoint(
+      "ws_a",
+      ckptPerm,
+    );
+    const rowCloseAfter = await t.deps.store.artifacts.getCheckpoint(
+      "ws_a",
+      ckptClose,
+    );
+    expect(rowPermAfter?.expired_at).toBeNull();
+    expect(rowCloseAfter?.expired_at).toBeNull();
+    expect(await t.deps.storage.head(rowPermAfter!.storage_key)).not.toBeNull();
+    expect(
+      await t.deps.storage.head(rowCloseAfter!.storage_key),
+    ).not.toBeNull();
+    // Autosave (600s TTL) is now expired and returns 410
+    const resumedAutoExpired = await t.json<{ code: string }>("/v1/trainers", {
+      body: { from_checkpoint: ckptAuto, max_cost_usd: 5 },
+    });
+    expect(resumedAutoExpired.status).toBe(410);
+    expect(resumedAutoExpired.body.code).toBe("checkpoint_expired");
+  });
 });

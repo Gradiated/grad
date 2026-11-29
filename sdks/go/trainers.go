@@ -839,11 +839,28 @@ func (t *Trainer) postLane(ctx context.Context, s *Snapshot, req *generated.Snap
 	}
 }
 
+// SaveStateOptions configure optional TTL and user metadata for Trainer.SaveState.
+type SaveStateOptions struct {
+	// TTLS sets checkpoint expiry in seconds (300 to 7776000); nil keeps the checkpoint permanent.
+	TTLS *int
+	// Metadata is an optional user JSON object (at most 16 KiB serialized UTF-8).
+	Metadata map[string]any
+}
+
 // SaveState saves the full state (weights, AdamW state, pending gradients, step) as a
 // checkpoint to resume from with Trainers.Resume; name may be "".
-func (t *Trainer) SaveState(ctx context.Context, name string) *OpFuture[SaveStateResult] {
+func (t *Trainer) SaveState(ctx context.Context, name string, opts ...SaveStateOptions) *OpFuture[SaveStateResult] {
 	return submit(ctx, t, "save_state", func(seq int) (any, error) {
-		return &generated.SaveStateRequest{Seq: seq, Name: optString(name)}, nil
+		req := &generated.SaveStateRequest{Seq: seq, Name: optString(name)}
+		for _, o := range opts {
+			if o.TTLS != nil {
+				req.TTLS = o.TTLS
+			}
+			if o.Metadata != nil {
+				req.Metadata = o.Metadata
+			}
+		}
+		return req, nil
 	}, decodeAs[SaveStateResult])
 }
 
@@ -1353,7 +1370,9 @@ type TrainerParams struct {
 	MaxSnapshots int
 	// SnapshotTTLS releases an idle snapshot after this many seconds without a sample (30 to 86400; default 600).
 	SnapshotTTLS int
-	Name         string
+	// CheckpointTTLS sets the TTL in seconds (300 to 7776000) for automatic autosave and park checkpoints.
+	CheckpointTTLS int
+	Name           string
 	// IdempotencyKey makes a retried Create (even from another process) return the same trainer.
 	IdempotencyKey string
 }
@@ -1364,7 +1383,7 @@ func (p TrainerParams) wire(withAdapter bool) (*generated.CreateTrainerRequest, 
 	}
 	req := &generated.CreateTrainerRequest{MaxCostUSD: p.MaxCostUSD, IdleTimeoutS: optInt(p.IdleTimeoutS),
 		AutosaveEvery: optInt(p.AutosaveEvery), MaxSnapshots: optInt(p.MaxSnapshots),
-		SnapshotTTLS: optInt(p.SnapshotTTLS), Name: optString(p.Name)}
+		SnapshotTTLS: optInt(p.SnapshotTTLS), CheckpointTTLS: optInt(p.CheckpointTTLS), Name: optString(p.Name)}
 	if p.Adapter != nil {
 		if !withAdapter {
 			return nil, newError("invalid_request", "a resumed trainer keeps its checkpoint's adapter; Adapter is refused")

@@ -371,6 +371,7 @@ CreateTrainerRequest = TypedDict(
         "autosave_every": "NotRequired[int]",
         "max_snapshots": "NotRequired[int]",
         "snapshot_ttl_s": "NotRequired[int]",
+        "checkpoint_ttl_s": "NotRequired[int]",
     },
 )
 
@@ -1495,6 +1496,8 @@ SaveStateRequest = TypedDict(
     {
         "seq": "int",
         "name": "NotRequired[str]",
+        "ttl_s": "NotRequired[int | None]",
+        "metadata": "NotRequired[dict[str, Any]]",
     },
 )
 
@@ -1717,6 +1720,7 @@ Trainer = TypedDict(
         "closing": "bool",
         "max_snapshots": "int",
         "snapshot_ttl_s": "int",
+        "checkpoint_ttl_s": "NotRequired[int | None]",
         "sample_queue": "dict[str, Any]",
         "utilization": "dict[str, Any]",
         "usage": "TrainerUsage",
@@ -1758,6 +1762,8 @@ TrainerCheckpointRequest = TypedDict(
         "upload_id": "str",
         "reason": "Literal['save_state', 'autosave', 'park', 'close']",
         "name": "NotRequired[str]",
+        "ttl_s": "NotRequired[int | None]",
+        "metadata": "NotRequired[dict[str, Any]]",
     },
 )
 
@@ -1766,6 +1772,8 @@ TrainerCheckpointResponse = TypedDict(
     {
         "checkpoint_id": "str",
         "step": "int",
+        "expires_at": "NotRequired[str | None]",
+        "metadata": "NotRequired[dict[str, Any]]",
     },
 )
 
@@ -2445,7 +2453,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateDatasetRequest": frozenset({"metadata", "name"}),
     "CreateImportRequest": frozenset({"connector", "source"}),
     "CreateSourceRequest": frozenset({"max_records_per_day", "max_records_per_sync", "provider", "sample_rate", "schedule", "version_interval"}),
-    "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "model", "name", "snapshot_ttl_s"}),
+    "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "checkpoint_ttl_s", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "model", "name", "snapshot_ttl_s"}),
     "CreateUploadRequest": frozenset({"filename", "purpose", "sha256", "size_bytes"}),
     "CreatedApiKey": frozenset({"key", "secret"}),
     "CrossEntropyLoss": frozenset({"scale", "type"}),
@@ -2527,7 +2535,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "SampleRequest": frozenset({"max_tokens", "num_samples", "prompt_logprobs", "prompts", "seed", "seq", "stop", "temperature", "top_k", "top_logprobs", "top_p"}),
     "SampleResult": frozenset({"results", "type"}),
     "SampledAssistantMessage": frozenset({"content", "reasoning_content", "role", "tool_calls"}),
-    "SaveStateRequest": frozenset({"name", "seq"}),
+    "SaveStateRequest": frozenset({"metadata", "name", "seq", "ttl_s"}),
     "SaveStateResult": frozenset({"checkpoint", "type"}),
     "ScoreDatasetRequest": frozenset({"limit", "name", "rubric", "version"}),
     "Secret": frozenset({"allowed_hosts", "created_at", "name", "updated_at", "workspace_id"}),
@@ -2546,10 +2554,10 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "Tensor": frozenset({"b64", "dtype"}),
     "TopLogprob": frozenset({"logprob", "token_id"}),
     "TrainableModel": frozenset({"adapters", "calibrated_lrs", "default_for", "family", "hf_repo", "id", "max_context_tokens", "min_gpu_memory_gb", "price_per_million_tokens_usd", "recipes", "template_revision"}),
-    "Trainer": frozenset({"adapter", "calibrated_lrs", "closed_at", "closing", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "max_cost_usd", "max_seq_len", "max_snapshots", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "usage", "utilization"}),
+    "Trainer": frozenset({"adapter", "calibrated_lrs", "checkpoint_ttl_s", "closed_at", "closing", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "max_cost_usd", "max_seq_len", "max_snapshots", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "usage", "utilization"}),
     "TrainerAdapter": frozenset({"alpha", "kind", "rank"}),
-    "TrainerCheckpointRequest": frozenset({"attempt", "name", "reason", "seq", "step", "upload_id", "worker_id"}),
-    "TrainerCheckpointResponse": frozenset({"checkpoint_id", "step"}),
+    "TrainerCheckpointRequest": frozenset({"attempt", "metadata", "name", "reason", "seq", "step", "ttl_s", "upload_id", "worker_id"}),
+    "TrainerCheckpointResponse": frozenset({"checkpoint_id", "expires_at", "metadata", "step"}),
     "TrainerEvalCallCounts": frozenset({"judge_error", "judge_errors", "judge_ok", "model_error", "model_errors", "model_ok"}),
     "TrainerEvalErrorCounts": frozenset({"capacity_unavailable", "malformed", "rate_limited", "rejected", "server_error", "timeout", "unreachable"}),
     "TrainerEvalOutput": frozenset({"completion_tokens", "error", "expected_output", "input", "judge_tokens", "model", "output", "prompt_tokens", "record", "sample_index", "scores", "task_id", "task_index"}),

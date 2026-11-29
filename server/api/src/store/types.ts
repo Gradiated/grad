@@ -682,6 +682,7 @@ export interface RunRepository {
 
 export interface CheckpointRecord extends Checkpoint {
   storage_key: string;
+  expired_at: string | null;
 }
 
 export interface ArtifactRecord extends Artifact {
@@ -723,7 +724,7 @@ export interface ArtifactRepository {
     sha256: string;
     sizeBytes: number;
     metadata: Record<string, unknown>;
-    expiresAt: string;
+    expiresAt: string | null;
   }): Promise<{ checkpoint: CheckpointRecord; created: boolean }>;
   getCheckpoint(
     workspaceId: string,
@@ -749,10 +750,16 @@ export interface ArtifactRepository {
     input: { bestId: string | null; finalId: string | null },
   ): Promise<void>;
   /**
-   * Deletes up to `limit` checkpoints past their expiry; returns the storage
-   * keys no remaining row references (the caller deletes those objects).
+   * Deletes up to `limit` run checkpoints past their expiry; returns the
+   * storage keys no remaining active row references (the caller deletes those objects).
    */
   deleteExpiredCheckpoints(now: Date, limit: number): Promise<string[]>;
+  /**
+   * Marks up to `limit` expired trainer checkpoints with `expired_at = now`
+   * (keeping tombstone rows so resuming returns `410 checkpoint_expired`) and
+   * returns the storage keys no remaining active row references.
+   */
+  expireTrainerCheckpoints(now: Date, limit: number): Promise<string[]>;
 
   /** Allocates `name@YYYY-MM-DD-n` (UTC day of `now`) atomically. */
   createRelease(input: {
@@ -1415,6 +1422,7 @@ export interface TrainerRecord extends JobFields {
   closed_at: string | null;
   max_snapshots: number;
   snapshot_ttl_s: number;
+  checkpoint_ttl_s: number | null;
   /** Worker compute per lane, and time loaded (closed intervals; ready_at is the open one). */
   train_ms: number;
   sample_ms: number;
@@ -1527,6 +1535,7 @@ export interface TrainerRepository {
       minGpuMemoryGb: number | null;
       maxSnapshots: number;
       snapshotTtlS: number;
+      checkpointTtlS: number | null;
     },
   ): Promise<TrainerRecord>;
   get(workspaceId: string, id: string): Promise<TrainerRecord | null>;

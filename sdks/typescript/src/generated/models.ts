@@ -337,6 +337,8 @@ export interface CreateTrainerRequest {
   maxSnapshots?: number | undefined;
   /** A snapshot with no sample queued or running for this long is released (a crashed client's snapshots don't hold the slots). */
   snapshotTtlS?: number | undefined;
+  /** TTL in seconds (300 to 7776000) for automatic `autosave` and `park` checkpoints. Explicit `save_state` (without `ttl_s`) and final `close` checkpoints stay permanent. */
+  checkpointTtlS?: number | undefined;
 }
 
 export interface CreateUploadRequest {
@@ -1565,6 +1567,10 @@ export interface SaveStateRequest {
   /** This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`. */
   seq: number;
   name?: string | undefined;
+  /** Optional TTL in seconds (300 to 7776000). Omitted or null keeps this checkpoint permanent. */
+  ttlS?: number | null | undefined;
+  /** Optional user metadata JSON object (at most 16 KiB serialized UTF-8) stored on the checkpoint. */
+  metadata?: Record<string, unknown> | undefined;
 }
 
 export interface SaveStateResult {
@@ -1572,6 +1578,8 @@ export interface SaveStateResult {
   checkpoint: {
     id: string;
     step: number;
+    expiresAt?: string | null | undefined;
+    metadata?: Record<string, unknown> | undefined;
   };
 }
 
@@ -1790,6 +1798,8 @@ export interface Trainer {
   closing: boolean;
   maxSnapshots: number;
   snapshotTtlS: number;
+  /** Configured TTL in seconds for automatic `autosave`/`park` checkpoints (null: server default retention). */
+  checkpointTtlS?: number | null | undefined;
   /** Sample-lane ops (snapshot samples) waiting and running. At most 1024 together (`429 sample_queue_full`). */
   sampleQueue: {
     queued: number;

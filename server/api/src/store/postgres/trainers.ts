@@ -58,6 +58,7 @@ const toTrainer = (r: Row): TrainerRecord => ({
   closed_at: isoN(r.closed_at),
   max_snapshots: n(r.max_snapshots),
   snapshot_ttl_s: n(r.snapshot_ttl_s),
+  checkpoint_ttl_s: nn(r.checkpoint_ttl_s),
   train_ms: n(r.train_ms),
   sample_ms: n(r.sample_ms),
   ready_ms: n(r.ready_ms),
@@ -221,6 +222,7 @@ export const createTrainerRepository = (
           state_checkpoint_id: input.stateCheckpointId,
           max_snapshots: input.maxSnapshots,
           snapshot_ttl_s: input.snapshotTtlS,
+          checkpoint_ttl_s: input.checkpointTtlS,
         },
       ),
 

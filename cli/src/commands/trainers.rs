@@ -107,6 +107,12 @@ fn print_trainer(out: &Out, t: &Trainer) {
                 .as_ref()
                 .map(|k| format!("checkpoint {}", k))
         });
+    let checkpoint = match (&t.last_checkpoint, t.checkpoint_ttl_s) {
+        (Some(id), Some(ttl)) => format!("{id} (auto TTL {})", super::train::fmt_duration(ttl)),
+        (Some(id), None) => id.clone(),
+        (None, Some(ttl)) => format!("- (auto TTL {})", super::train::fmt_duration(ttl)),
+        (None, None) => "-".into(),
+    };
     out.kv(&[
         ("id", t.id.clone()),
         ("name", t.name.clone()),
@@ -144,7 +150,7 @@ fn print_trainer(out: &Out, t: &Trainer) {
                 reserved
             ),
         ),
-        ("checkpoint", opt(&t.last_checkpoint)),
+        ("checkpoint", checkpoint),
         ("error", opt(&t.error)),
         ("created", when(&t.created_at)),
         (
@@ -190,7 +196,22 @@ pub(crate) fn op_outcome(op: &TrainerOp) -> String {
         "save_state" => r
             .checkpoint
             .as_ref()
-            .map(|k| format!("checkpoint {}", k.id))
+            .map(|k| {
+                let mut parts = vec![format!("checkpoint {}", k.id)];
+                if let Some(exp) = &k.expires_at {
+                    parts.push(format!("expires {}", when(exp)));
+                }
+                if let Some(meta) = &k.metadata {
+                    if !meta.is_empty() {
+                        parts.push(format!(
+                            "{} metadata key{}",
+                            meta.len(),
+                            if meta.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+                parts.join(", ")
+            })
             .unwrap_or_else(|| "-".into()),
         "export" => r
             .artifact
@@ -398,6 +419,10 @@ mod tests {
             (
                 json!({"type": "save_state", "status": "done", "result": {"type": "save_state", "checkpoint": {"id": "ckpt_1", "step": 3}}}),
                 "checkpoint ckpt_1",
+            ),
+            (
+                json!({"type": "save_state", "status": "done", "result": {"type": "save_state", "checkpoint": {"id": "ckpt_2", "step": 4, "expires_at": "2026-11-30T00:00:00Z", "metadata": {"score": 0.9}}}}),
+                "checkpoint ckpt_2, expires 2026-11-30 00:00, 1 metadata key",
             ),
             (
                 json!({"type": "export", "status": "done", "result": {"type": "export", "artifact": {"id": "a@1", "name": "a", "version": "1"}}}),

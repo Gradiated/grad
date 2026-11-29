@@ -525,9 +525,21 @@ pub struct TrainerOptions {
     pub max_snapshots: Option<u32>,
     /// Release an idle snapshot after this many seconds without a sample (30 to 86400; default 600).
     pub snapshot_ttl_s: Option<u32>,
+    /// TTL in seconds (300 to 7776000) for automatic `autosave` and `park` checkpoints.
+    pub checkpoint_ttl_s: Option<u32>,
     pub name: Option<String>,
     /// Your own `Idempotency-Key`, to retry the create across processes.
     pub idempotency_key: Option<String>,
+}
+
+/// Optional settings for [`TrainerSession::save_state_with`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SaveStateOptions {
+    pub name: Option<String>,
+    /// Optional TTL in seconds (300 to 7776000); `None` keeps this checkpoint permanent.
+    pub ttl_s: Option<u32>,
+    /// Optional user metadata JSON object (at most 16 KiB serialized UTF-8).
+    pub metadata: Option<Map<String, Value>>,
 }
 
 impl TrainerOptions {
@@ -557,6 +569,9 @@ impl TrainerOptions {
         }
         if let Some(v) = self.snapshot_ttl_s {
             body.insert("snapshot_ttl_s".into(), json!(v));
+        }
+        if let Some(v) = self.checkpoint_ttl_s {
+            body.insert("checkpoint_ttl_s".into(), json!(v));
         }
         if let Some(v) = &self.name {
             body.insert("name".into(), json!(v));
@@ -951,6 +966,24 @@ impl<'c> TrainerSession<'c> {
     /// to [`Trainers::resume`] from.
     pub async fn save_state(&self, name: Option<&str>) -> Result<OpFuture<'_, SaveStateResult>> {
         self.submit("save_state", named(name)).await
+    }
+
+    /// Saves the full state with optional `name`, `ttl_s`, and `metadata`.
+    pub async fn save_state_with(
+        &self,
+        o: &SaveStateOptions,
+    ) -> Result<OpFuture<'_, SaveStateResult>> {
+        let mut body = Map::new();
+        if let Some(name) = &o.name {
+            body.insert("name".into(), json!(name));
+        }
+        if let Some(ttl_s) = o.ttl_s {
+            body.insert("ttl_s".into(), json!(ttl_s));
+        }
+        if let Some(metadata) = &o.metadata {
+            body.insert("metadata".into(), Value::Object(metadata.clone()));
+        }
+        self.submit("save_state", Value::Object(body)).await
     }
 
     /// Exports the current adapter as a `peft_lora` artifact (`None`: the trainer's name).

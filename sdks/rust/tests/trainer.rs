@@ -248,6 +248,7 @@ fn tensors_round_trip_little_endian() {
     let s = Sample {
         tokens: vec![7, 8, 9],
         logprobs: vec![],
+        top_logprobs: None,
         text: String::new(),
         finish_reason: "stop".into(),
         message: SampledAssistantMessage::default(),
@@ -763,6 +764,7 @@ async fn shared_trainer_parity_fixture() {
                 let sample = Sample {
                     tokens: vec![7, 8, 9],
                     logprobs: vec![],
+                    top_logprobs: None,
                     text: String::new(),
                     finish_reason: "stop".into(),
                     message: SampledAssistantMessage::default(),

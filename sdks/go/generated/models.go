@@ -564,6 +564,8 @@ type CreateTrainerRequest struct {
 	MaxSnapshots *int `json:"max_snapshots,omitempty"`
 	// SnapshotTTLS A snapshot with no sample queued or running for this long is released (a crashed client's snapshots don't hold the slots).
 	SnapshotTTLS *int `json:"snapshot_ttl_s,omitempty"`
+	// CheckpointTTLS TTL in seconds (300 to 7776000) for automatic `autosave` and `park` checkpoints. Explicit `save_state` (without `ttl_s`) and final `close` checkpoints stay permanent.
+	CheckpointTTLS *int `json:"checkpoint_ttl_s,omitempty"`
 }
 
 // CreateUploadRequest is generated from the OpenAPI schema.
@@ -3107,6 +3109,10 @@ type SaveStateRequest struct {
 	// Seq This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`.
 	Seq  int     `json:"seq"`
 	Name *string `json:"name,omitempty"`
+	// TTLS Optional TTL in seconds (300 to 7776000). Omitted or null keeps this checkpoint permanent.
+	TTLS *int `json:"ttl_s,omitempty"`
+	// Metadata Optional user metadata JSON object (at most 16 KiB serialized UTF-8) stored on the checkpoint.
+	Metadata map[string]any `json:"metadata,omitempty"`
 }
 
 // SaveStateResult is generated from the OpenAPI schema.
@@ -3117,8 +3123,10 @@ type SaveStateResult struct {
 
 // SaveStateResultCheckpoint is generated from the OpenAPI schema.
 type SaveStateResultCheckpoint struct {
-	ID   string `json:"id"`
-	Step int    `json:"step"`
+	ID        string         `json:"id"`
+	Step      int            `json:"step"`
+	ExpiresAt *string        `json:"expires_at,omitempty"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
 // SaveStateResultType is an enumeration of allowed values.
@@ -3443,6 +3451,8 @@ type Trainer struct {
 	Closing      bool `json:"closing"`
 	MaxSnapshots int  `json:"max_snapshots"`
 	SnapshotTTLS int  `json:"snapshot_ttl_s"`
+	// CheckpointTTLS Configured TTL in seconds for automatic `autosave`/`park` checkpoints (null: server default retention).
+	CheckpointTTLS *int `json:"checkpoint_ttl_s,omitempty"`
 	// SampleQueue Sample-lane ops (snapshot samples) waiting and running. At most 1024 together (`429 sample_queue_full`).
 	SampleQueue TrainerSampleQueue `json:"sample_queue"`
 	// Utilization Cumulative worker compute time per lane (`train_s`: train-lane ops, `sample_s`: sample-lane batches) and wall time spent loaded (`ready_s`). The GPU's busy fraction over an interval is the change in `train_s + sample_s` over the change in `ready_s`.
@@ -3650,8 +3660,10 @@ type TrainerOpResult struct {
 
 // TrainerOpResultCheckpoint is generated from the OpenAPI schema.
 type TrainerOpResultCheckpoint struct {
-	ID   string `json:"id"`
-	Step int    `json:"step"`
+	ID        string         `json:"id"`
+	Step      int            `json:"step"`
+	ExpiresAt *string        `json:"expires_at,omitempty"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
 // TrainerOpResultResultsItem is generated from the OpenAPI schema.

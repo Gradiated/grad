@@ -515,8 +515,16 @@ export class Trainer {
   }
 
   /** Saves the full state (weights, AdamW state, pending gradients, step) as a checkpoint to resume from. */
-  saveState(options: { name?: string } = {}): OpFuture<SaveStateOutput> {
-    return this.#submit("save_state", () => named(options), (r) => strip(r as SaveStateResult));
+  saveState(options: { name?: string; ttlS?: number | null; metadata?: Record<string, unknown> } = {}): OpFuture<SaveStateOutput> {
+    return this.#submit(
+      "save_state",
+      () => ({
+        ...(options.name !== undefined ? { name: options.name } : {}),
+        ...(options.ttlS !== undefined ? { ttlS: options.ttlS } : {}),
+        ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
+      }),
+      (r) => strip(r as SaveStateResult),
+    );
   }
 
   /** Exports the current adapter as a `peft_lora` artifact (default name: the trainer's). */
@@ -950,11 +958,13 @@ export interface TrainerOptions {
   maxSnapshots?: number | undefined;
   /** Release an idle snapshot after this many seconds without a sample (30 to 86400; default 600). */
   snapshotTtlS?: number | undefined;
+  /** TTL in seconds (300 to 7776000) for automatic `autosave` and `park` checkpoints. */
+  checkpointTtlS?: number | undefined;
   name?: string | undefined;
 }
 
 const trainerBody = (options: TrainerOptions, withAdapter: boolean) => {
-  const { maxCostUsd, adapter, idleTimeoutS, autosaveEvery, maxSnapshots, snapshotTtlS, name, ...rest } = options as TrainerOptions & Record<string, unknown>;
+  const { maxCostUsd, adapter, idleTimeoutS, autosaveEvery, maxSnapshots, snapshotTtlS, checkpointTtlS, name, ...rest } = options as TrainerOptions & Record<string, unknown>;
   const unknown = Object.keys(rest).filter((k) => rest[k] !== undefined);
   if (unknown.length > 0) throw new GradUsageError(`trainers do not take ${unknown.map((k) => `'${k}'`).join(", ")}.`, "invalid_trainer");
   let wireAdapter: { kind: "lora"; rank?: number; alpha?: number } | undefined;
@@ -972,6 +982,7 @@ const trainerBody = (options: TrainerOptions, withAdapter: boolean) => {
     ...(autosaveEvery !== undefined ? { autosaveEvery } : {}),
     ...(maxSnapshots !== undefined ? { maxSnapshots } : {}),
     ...(snapshotTtlS !== undefined ? { snapshotTtlS } : {}),
+    ...(checkpointTtlS !== undefined ? { checkpointTtlS } : {}),
     ...(name !== undefined ? { name } : {}),
   };
 };

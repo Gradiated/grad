@@ -66,6 +66,28 @@ export type TrainerAdapter = z.infer<typeof TrainerAdapterSchema>;
 const MAX_IDLE_TIMEOUT_S = 900;
 /** Live or pending snapshots a trainer may hold (create's `max_snapshots`). */
 export const MAX_SNAPSHOTS = 8;
+/** Bounds for checkpoint TTLs: 5 minutes to 90 days. */
+export const MIN_CHECKPOINT_TTL_S = 300;
+export const MAX_CHECKPOINT_TTL_S = 7_776_000;
+/** Max serialized UTF-8 JSON size for user checkpoint metadata (16 KiB). */
+export const MAX_CHECKPOINT_METADATA_BYTES = 16 * 1024;
+
+export const CheckpointTtlSchema = z
+  .number()
+  .int()
+  .min(MIN_CHECKPOINT_TTL_S)
+  .max(MAX_CHECKPOINT_TTL_S);
+
+export const CheckpointMetadataSchema = z
+  .record(z.string(), z.unknown())
+  .refine(
+    (m) =>
+      Buffer.byteLength(JSON.stringify(m), "utf8") <=
+      MAX_CHECKPOINT_METADATA_BYTES,
+    {
+      message: "Checkpoint metadata must be at most 16 KiB serialized JSON.",
+    },
+  );
 
 export const CreateTrainerRequestSchema = z
   .strictObject({
@@ -113,6 +135,10 @@ export const CreateTrainerRequestSchema = z
     snapshot_ttl_s: z.number().int().min(30).max(86_400).default(600).openapi({
       description:
         "A snapshot with no sample queued or running for this long is released (a crashed client's snapshots don't hold the slots).",
+    }),
+    checkpoint_ttl_s: CheckpointTtlSchema.optional().openapi({
+      description:
+        "TTL in seconds (300 to 7776000) for automatic `autosave` and `park` checkpoints. Explicit `save_state` (without `ttl_s`) and final `close` checkpoints stay permanent.",
     }),
   })
   .superRefine((body, ctx) => {
@@ -173,6 +199,10 @@ export const TrainerSchema = z
     }),
     max_snapshots: z.number().int().min(1),
     snapshot_ttl_s: z.number().int().min(1),
+    checkpoint_ttl_s: nullable(CheckpointTtlSchema).optional().openapi({
+      description:
+        "Configured TTL in seconds for automatic `autosave`/`park` checkpoints (null: server default retention).",
+    }),
     sample_queue: z
       .object({
         queued: z.number().int().min(0),
@@ -642,7 +672,18 @@ export const WaitOpsRequestSchema = z
   });
 
 export const SaveStateRequestSchema = z
-  .strictObject({ ...SeqShape, name: z.string().min(1).max(128).optional() })
+  .strictObject({
+    ...SeqShape,
+    name: z.string().min(1).max(128).optional(),
+    ttl_s: nullable(CheckpointTtlSchema).optional().openapi({
+      description:
+        "Optional TTL in seconds (300 to 7776000). Omitted or null keeps this checkpoint permanent.",
+    }),
+    metadata: CheckpointMetadataSchema.optional().openapi({
+      description:
+        "Optional user metadata JSON object (at most 16 KiB serialized UTF-8) stored on the checkpoint.",
+    }),
+  })
   .openapi("SaveStateRequest");
 
 export const ExportRequestSchema = z
@@ -832,6 +873,8 @@ export const TrainerOpResultSchema = z
         checkpoint: z.object({
           id: z.string().min(1),
           step: z.number().int().min(0),
+          expires_at: nullable(IsoTimestampSchema).optional(),
+          metadata: z.record(z.string(), z.unknown()).optional(),
         }),
       })
       .openapi("SaveStateResult"),
@@ -1078,11 +1121,18 @@ export const TrainerCheckpointRequestSchema = z
     upload_id: z.string().min(1).max(160),
     reason: z.enum(["save_state", "autosave", "park", "close"]),
     name: z.string().min(1).max(128).optional(),
+    ttl_s: nullable(CheckpointTtlSchema).optional(),
+    metadata: CheckpointMetadataSchema.optional(),
   })
   .openapi("TrainerCheckpointRequest");
 
 export const TrainerCheckpointResponseSchema = z
-  .object({ checkpoint_id: z.string().min(1), step: z.number().int().min(0) })
+  .object({
+    checkpoint_id: z.string().min(1),
+    step: z.number().int().min(0),
+    expires_at: nullable(IsoTimestampSchema).optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+  })
   .openapi("TrainerCheckpointResponse");
 
 export const ParkRequestSchema = z

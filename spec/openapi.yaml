@@ -5065,6 +5065,13 @@ components:
         snapshot_ttl_s:
           type: integer
           minimum: 1
+        checkpoint_ttl_s:
+          anyOf:
+            - type: integer
+              minimum: 300
+              maximum: 7776000
+            - type: "null"
+          description: "Configured TTL in seconds for automatic `autosave`/`park` checkpoints (null: server default retention)."
         sample_queue:
           type: object
           properties:
@@ -6586,6 +6593,12 @@ components:
           default: 600
           description: A snapshot with no sample queued or running for this long is released (a crashed client's snapshots don't
             hold the slots).
+        checkpoint_ttl_s:
+          type: integer
+          minimum: 300
+          maximum: 7776000
+          description: TTL in seconds (300 to 7776000) for automatic `autosave` and `park` checkpoints. Explicit `save_state`
+            (without `ttl_s`) and final `close` checkpoints stay permanent.
       required:
         - max_cost_usd
       additionalProperties: false
@@ -7046,6 +7059,14 @@ components:
             step:
               type: integer
               minimum: 0
+            expires_at:
+              anyOf:
+                - type: string
+                  format: date-time
+                - type: "null"
+            metadata:
+              type: object
+              additionalProperties: {}
           required:
             - id
             - step
@@ -7606,6 +7627,17 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        ttl_s:
+          anyOf:
+            - type: integer
+              minimum: 300
+              maximum: 7776000
+            - type: "null"
+          description: Optional TTL in seconds (300 to 7776000). Omitted or null keeps this checkpoint permanent.
+        metadata:
+          type: object
+          additionalProperties: {}
+          description: Optional user metadata JSON object (at most 16 KiB serialized UTF-8) stored on the checkpoint.
       required:
         - seq
       additionalProperties: false
@@ -8020,6 +8052,14 @@ components:
         step:
           type: integer
           minimum: 0
+        expires_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        metadata:
+          type: object
+          additionalProperties: {}
       required:
         - checkpoint_id
         - step
@@ -8055,6 +8095,15 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        ttl_s:
+          anyOf:
+            - type: integer
+              minimum: 300
+              maximum: 7776000
+            - type: "null"
+        metadata:
+          type: object
+          additionalProperties: {}
       required:
         - worker_id
         - attempt

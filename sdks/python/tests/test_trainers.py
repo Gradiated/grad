@@ -1173,6 +1173,34 @@ class ResultAndPollResilience(unittest.TestCase):
             [[{"token_id": 9, "logprob": -0.2}, {"token_id": 4, "logprob": -1.5}]],
         )
 
+    def test_checkpoint_ttl_and_save_state_metadata(self) -> None:
+        trainer, server, sender = setup()
+        client = trainer._need_client()
+        tr = client.trainers.create("test/tiny-qwen3", max_cost_usd=5.0, checkpoint_ttl_s=3600)
+        create_body = [s for s in sender.sent if s.method == "POST" and s.path == "/v1/trainers"][-1].json
+        self.assertEqual(create_body["checkpoint_ttl_s"], 3600)
+
+        server.auto = False
+        fut = tr.save_state("best", ttl_s=600, metadata={"score": 0.95})
+        save_body = [s for s in sender.sent if s.method == "POST" and s.path.endswith("/save_state")][-1].json
+        self.assertEqual(save_body, {"seq": 1, "name": "best", "ttl_s": 600, "metadata": {"score": 0.95}})
+        server.finish(
+            1,
+            result={
+                "type": "save_state",
+                "checkpoint": {
+                    "id": "ckpt_meta",
+                    "step": 5,
+                    "expires_at": "2026-11-30T00:00:00Z",
+                    "metadata": {"score": 0.95},
+                },
+            },
+        )
+        res = fut.result()
+        self.assertEqual(res.checkpoint.id, "ckpt_meta")
+        self.assertEqual(res.checkpoint.expires_at, "2026-11-30T00:00:00Z")
+        self.assertEqual(res.checkpoint.metadata, {"score": 0.95})
+
 
 if __name__ == "__main__":
     unittest.main()

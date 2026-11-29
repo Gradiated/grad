@@ -195,6 +195,7 @@ export const toCheckpoint = (r: Row): CheckpointRecord => ({
   best: r.best === true,
   final: r.final === true,
   expires_at: isoN(r.expires_at),
+  expired_at: isoN(r.expired_at),
   created_at: iso(r.created_at),
 });
 

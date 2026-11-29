@@ -933,3 +933,54 @@ func TestTrainerSampleTopKTopLogprobsAndPromptLogprobs(t *testing.T) {
 		t.Fatalf("top_logprobs = %+v", out.Results[0].Samples[0].TopLogprobs)
 	}
 }
+
+func TestTrainerCheckpointTTLAndSaveStateMetadata(t *testing.T) {
+	ctx := context.Background()
+	ft := newFakeTrainer(t)
+	ft.f.routes["POST "+ft.base+"/save_state"] = jsonValue(202, map[string]any{
+		"id":         "op_000000000000000000000001",
+		"trainer_id": ft.fx.Trainer["id"],
+		"seq":        1,
+		"type":       "save_state",
+		"status":     "done",
+		"result_url": nil,
+		"error":      nil,
+		"result": map[string]any{
+			"type": "save_state",
+			"checkpoint": map[string]any{
+				"id":         "ckpt_meta",
+				"step":       2,
+				"expires_at": "2026-11-30T00:00:00Z",
+				"metadata":   map[string]any{"score": 0.95},
+			},
+		},
+	})
+	tr, err := ft.client(t).Trainers.Create(ctx, grad.TrainerParams{
+		Model:          "test/tiny-qwen3",
+		MaxCostUSD:     5,
+		CheckpointTTLS: 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var createBody map[string]any
+	_ = json.Unmarshal(ft.f.last("POST", "/v1/trainers").Body, &createBody)
+	if createBody["checkpoint_ttl_s"] != 3600.0 {
+		t.Fatalf("create body = %v", createBody)
+	}
+	res, err := tr.SaveState(ctx, "best", grad.SaveStateOptions{
+		TTLS:     grad.Int(600),
+		Metadata: map[string]any{"score": 0.95},
+	}).Result(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saveBody map[string]any
+	_ = json.Unmarshal(ft.f.last("POST", ft.base+"/save_state").Body, &saveBody)
+	if saveBody["ttl_s"] != 600.0 || saveBody["metadata"].(map[string]any)["score"] != 0.95 {
+		t.Fatalf("save_state body = %v", saveBody)
+	}
+	if res.Checkpoint.ID != "ckpt_meta" || res.Checkpoint.ExpiresAt == nil || *res.Checkpoint.ExpiresAt != "2026-11-30T00:00:00Z" {
+		t.Fatalf("checkpoint = %+v", res.Checkpoint)
+	}
+}

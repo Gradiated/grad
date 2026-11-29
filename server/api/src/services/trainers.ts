@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import type { AuthPrincipal } from "../adapters.js";
 import { costForTokens, nanoUsd, trainSku } from "../catalog.js";
-import { addDays } from "../clock.js";
+import { addDays, addSeconds } from "../clock.js";
 import type {
   CreateTrainerRequest,
   Datum,
@@ -25,6 +25,7 @@ import { createOnce, type Created } from "../idempotency.js";
 import { TRAINER_MAX_SEQ_LEN } from "../planner.js";
 import { log } from "../telemetry/log.js";
 import type {
+  CheckpointRecord,
   IdempotencyInput,
   JobRow,
   Page,
@@ -382,8 +383,15 @@ export interface TrainerService {
       upload_id: string;
       reason: "save_state" | "autosave" | "park" | "close";
       name?: string | undefined;
+      ttl_s?: number | null | undefined;
+      metadata?: Record<string, unknown> | undefined;
     },
-  ): Promise<{ checkpoint_id: string; step: number }>;
+  ): Promise<{
+    checkpoint_id: string;
+    step: number;
+    expires_at: string | null;
+    metadata: Record<string, unknown>;
+  }>;
   park(
     principal: AuthPrincipal,
     id: string,
@@ -470,6 +478,7 @@ export const createTrainerService = (
     closing: t.close_seq !== null && isOpen(t),
     max_snapshots: t.max_snapshots,
     snapshot_ttl_s: t.snapshot_ttl_s,
+    checkpoint_ttl_s: t.checkpoint_ttl_s,
     sample_queue: { queued: t.sample_queued, running: t.sample_running },
     utilization: {
       train_s: t.train_ms / 1000,
@@ -504,6 +513,20 @@ export const createTrainerService = (
     created_at: t.created_at,
     closed_at: t.closed_at,
   });
+
+  const isCheckpointExpired = (
+    ckpt: CheckpointRecord,
+    nowMs: number,
+  ): boolean =>
+    ckpt.expired_at !== null ||
+    (ckpt.expires_at !== null && Date.parse(ckpt.expires_at) <= nowMs);
+
+  const userMetadataOf = (ckpt: CheckpointRecord): Record<string, unknown> => {
+    const raw = ckpt.metadata.user_metadata;
+    return raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  };
 
   /** Public trainers, with the queue's view for the queued ones. */
   const publicAll = async (
@@ -837,12 +860,16 @@ export const createTrainerService = (
         }
         await store.trainers.update(t.id, { parked_at: null }, fenceOf(job));
       }
-      const state = t.state_checkpoint_id
+      const rawState = t.state_checkpoint_id
         ? await store.artifacts.getCheckpoint(
             t.workspace_id,
             t.state_checkpoint_id,
           )
         : null;
+      const state =
+        rawState && !isCheckpointExpired(rawState, clock.now().getTime())
+          ? rawState
+          : null;
       // A saved state carries the starting adapter (forward weights="initial"):
       // the artifact is loaded only by a trainer that has none yet.
       const base =
@@ -1017,12 +1044,16 @@ export const createTrainerService = (
               workspaceId,
               body.from_checkpoint,
             );
-            const now = clock.now().getTime();
-            if (
-              !ckpt ||
-              (ckpt.expires_at && Date.parse(ckpt.expires_at) <= now)
-            ) {
+            if (!ckpt) {
               throw notFound("checkpoint", body.from_checkpoint);
+            }
+            if (isCheckpointExpired(ckpt, clock.now().getTime())) {
+              throw new ApiError(
+                410,
+                "checkpoint_expired",
+                "Checkpoint expired",
+                `Checkpoint '${ckpt.id}' expired at ${ckpt.expires_at ?? ckpt.expired_at} and its saved state is no longer available.`,
+              );
             }
             if (!ckpt.trainer_id) {
               throw invalid(
@@ -1082,6 +1113,7 @@ export const createTrainerService = (
             minGpuMemoryGb: entry.min_gpu_memory_gb,
             maxSnapshots: body.max_snapshots,
             snapshotTtlS: body.snapshot_ttl_s,
+            checkpointTtlS: body.checkpoint_ttl_s ?? null,
           });
 
           return publicOne(created);
@@ -1750,7 +1782,12 @@ export const createTrainerService = (
         }
         result = {
           type: "save_state",
-          checkpoint: { id: ckpt.id, step: ckpt.step },
+          checkpoint: {
+            id: ckpt.id,
+            step: ckpt.step,
+            expires_at: ckpt.expires_at,
+            metadata: userMetadataOf(ckpt),
+          },
         };
       }
       // An export's bundle, checked here; its release is created with the
@@ -1876,6 +1913,46 @@ export const createTrainerService = (
       const blob = await uploads.commit(body.upload_id, (sha) =>
         jobBlobKey(job, body.attempt, sha),
       );
+      let reqTtl = body.ttl_s;
+      let reqMeta = body.metadata;
+      if (
+        body.reason === "save_state" &&
+        reqTtl === undefined &&
+        reqMeta === undefined
+      ) {
+        const op = await store.trainers.getOpBySeq(id, body.seq);
+        if (op?.type === "save_state" && op.request) {
+          if (
+            typeof op.request.ttl_s === "number" ||
+            op.request.ttl_s === null
+          ) {
+            reqTtl = op.request.ttl_s;
+          }
+          if (
+            op.request.metadata &&
+            typeof op.request.metadata === "object" &&
+            !Array.isArray(op.request.metadata)
+          ) {
+            reqMeta = op.request.metadata as Record<string, unknown>;
+          }
+        }
+      }
+      const now = clock.now();
+      let expiresAt: string | null;
+      if (body.reason === "save_state") {
+        expiresAt =
+          typeof reqTtl === "number"
+            ? addSeconds(now, reqTtl).toISOString()
+            : null;
+      } else if (body.reason === "close") {
+        expiresAt = null;
+      } else {
+        expiresAt =
+          t.checkpoint_ttl_s !== null
+            ? addSeconds(now, t.checkpoint_ttl_s).toISOString()
+            : addDays(now, CHECKPOINT_TTL_DAYS).toISOString();
+      }
+      const userMetadata = reqMeta ?? {};
       const { checkpoint } = await store.artifacts.insertTrainerCheckpoint({
         workspaceId: t.workspace_id,
         trainerId: id,
@@ -1893,8 +1970,9 @@ export const createTrainerService = (
           adapter: t.adapter,
           seq: body.seq,
           format: "peft_lora",
+          user_metadata: userMetadata,
         },
-        expiresAt: addDays(clock.now(), CHECKPOINT_TTL_DAYS).toISOString(),
+        expiresAt,
       });
       await store.trainers.update(
         id,
@@ -1902,7 +1980,12 @@ export const createTrainerService = (
         fenceOf(job),
       );
 
-      return { checkpoint_id: checkpoint.id, step: checkpoint.step };
+      return {
+        checkpoint_id: checkpoint.id,
+        step: checkpoint.step,
+        expires_at: checkpoint.expires_at,
+        metadata: userMetadataOf(checkpoint),
+      };
     },
 
     park: async (principal, id, body) => {

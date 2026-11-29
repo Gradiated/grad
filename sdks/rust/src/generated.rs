@@ -2349,6 +2349,10 @@ pub struct SaveStateResult {
 pub struct SaveStateResultCheckpoint {
     pub id: String,
     pub step: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, Value>>,
 }
 
 string_enum! {
@@ -2527,6 +2531,9 @@ pub struct Trainer {
     pub closing: bool,
     pub max_snapshots: i64,
     pub snapshot_ttl_s: i64,
+    /// Configured TTL in seconds for automatic `autosave`/`park` checkpoints (null: server default retention).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_ttl_s: Option<i64>,
     /// Sample-lane ops (snapshot samples) waiting and running. At most 1024 together (`429 sample_queue_full`).
     pub sample_queue: TrainerSampleQueue,
     /// Cumulative worker compute time per lane (`train_s`: train-lane ops, `sample_s`: sample-lane batches) and wall time spent loaded (`ready_s`). The GPU's busy fraction over an interval is the change in `train_s + sample_s` over the change in `ready_s`.
@@ -2696,6 +2703,10 @@ pub struct TrainerOpResult {
 pub struct TrainerOpResultCheckpoint {
     pub id: String,
     pub step: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, Value>>,
 }
 
 /// Generated from the OpenAPI schema `TrainerOpResultResultsItem`.

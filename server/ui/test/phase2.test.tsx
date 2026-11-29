@@ -623,4 +623,49 @@ describe("trainer phase 2 UI: utilization, snapshots, release, closing and op la
     expect(busyStat.textContent).not.toContain("Infinity");
     expect(busyStat.textContent).toContain("train 0s · sample 0s · ready 0s");
   });
+
+  it("displays checkpoint_ttl_s and save_state expiry/metadata summary on trainer detail", async () => {
+    const withTtl = {
+      ...TRAINER_P2,
+      id: "trn_ttl_1",
+      checkpoint_ttl_s: 3600,
+    };
+    const saveOp = {
+      id: "op_save_1",
+      trainer_id: "trn_ttl_1",
+      lane: "train",
+      seq: 9,
+      snapshot_seq: null,
+      type: "save_state",
+      status: "done",
+      result: {
+        type: "save_state",
+        checkpoint: {
+          id: "ckpt_9",
+          step: 24,
+          expires_at: "2026-11-30T00:00:00Z",
+          metadata: { score: 0.92, split: "val" },
+        },
+      },
+      result_url: null,
+      error: null,
+      usage: { tokens: 0, cost_usd: 0 },
+      compute_ms: 80,
+      created_at: "2026-11-29T10:00:00Z",
+      started_at: "2026-11-29T10:00:00Z",
+      finished_at: "2026-11-29T10:00:01Z",
+    };
+    const { container } = await boot(
+      {
+        "GET /v1/trainers/trn_ttl_1": withTtl,
+        "GET /v1/trainers/trn_ttl_1/snapshots": { data: [] },
+        "GET /v1/trainers/trn_ttl_1/ops": { data: [saveOp], next_cursor: null },
+      },
+      "/trainers/trn_ttl_1",
+    );
+
+    await waitFor(() => expect(container.textContent).toContain("ckpt_9"));
+    expect(container.textContent).toContain("auto TTL 60 min");
+    expect(container.textContent).toContain("2 metadata keys");
+  });
 });

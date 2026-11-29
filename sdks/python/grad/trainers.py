@@ -893,6 +893,7 @@ class Trainer(APIObject):
     closing: bool = False
     max_snapshots: int = 4
     snapshot_ttl_s: int = 600
+    checkpoint_ttl_s: int | None = None
     sample_queue: AttrDict = field(default_factory=AttrDict)
     utilization: AttrDict = field(default_factory=AttrDict)
     max_cost_usd: float = 0.0
@@ -1080,9 +1081,26 @@ class Trainer(APIObject):
         )
         return self._submit("sample", body, self._decoder(SampleResult))
 
-    def save_state(self, name: str | None = None) -> Future[SaveStateResult]:
-        """Save the weights, optimizer, pending gradients and step as a checkpoint."""
-        return self._submit("save_state", {} if name is None else {"name": name}, self._decoder(SaveStateResult))
+    def save_state(
+        self,
+        name: str | None = None,
+        *,
+        ttl_s: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Future[SaveStateResult]:
+        """Save the weights, optimizer, pending gradients and step as a checkpoint.
+
+        ``ttl_s`` (300–7776000 s) expires the checkpoint after that duration; omitted or ``None``
+        keeps it permanent. ``metadata`` is an optional JSON object (up to 16 KiB serialized).
+        """
+        body: dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
+        if ttl_s is not None:
+            body["ttl_s"] = ttl_s
+        if metadata is not None:
+            body["metadata"] = dict(metadata)
+        return self._submit("save_state", body, self._decoder(SaveStateResult))
 
     def export(self, name: str | None = None) -> Future[ExportResult]:
         """Release the current adapter as a ``peft_lora`` artifact (``name`` defaults to the trainer's)."""
@@ -1542,6 +1560,7 @@ class Trainers(_Resource):
         autosave_every: int | None = None,
         max_snapshots: int | None = None,
         snapshot_ttl_s: int | None = None,
+        checkpoint_ttl_s: int | None = None,
         name: str | None = None,
         idempotency_key: str | None = None,
     ) -> Trainer:
@@ -1550,13 +1569,14 @@ class Trainers(_Resource):
         with a fresh optimizer). ``max_cost_usd`` is a hard cap. ``adapter`` defaults to
         ``adapters.LoRA(32, alpha=32)``; ``idle_timeout_s`` (300) parks an idle trainer;
         ``autosave_every`` saves the state every N optimizer steps; ``max_snapshots`` (1–8,
-        default 4) caps concurrent snapshots and ``snapshot_ttl_s`` (30–86400, default 600)
-        releases an unused one.
+        default 4) caps concurrent snapshots; ``snapshot_ttl_s`` (30–86400, default 600)
+        releases an unused one; ``checkpoint_ttl_s`` (300–7776000) sets TTL for automatic
+        ``autosave`` and ``park`` checkpoints.
         """
         body: dict[str, Any] = {**_start(model), "max_cost_usd": max_cost_usd}
         if adapter is not None:
             body["adapter"] = _adapter(adapter)
-        return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, name, idempotency_key)
+        return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, checkpoint_ttl_s, name, idempotency_key)
 
     def resume(
         self,
@@ -1567,6 +1587,7 @@ class Trainers(_Resource):
         autosave_every: int | None = None,
         max_snapshots: int | None = None,
         snapshot_ttl_s: int | None = None,
+        checkpoint_ttl_s: int | None = None,
         name: str | None = None,
         idempotency_key: str | None = None,
     ) -> Trainer:
@@ -1574,7 +1595,7 @@ class Trainers(_Resource):
         step): a ``save_state()`` result or future, or a checkpoint id such as a failed
         trainer's ``last_checkpoint``."""
         body: dict[str, Any] = {"from_checkpoint": _checkpoint_id(checkpoint), "max_cost_usd": max_cost_usd}
-        return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, name, idempotency_key)
+        return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, checkpoint_ttl_s, name, idempotency_key)
 
     def _create(
         self,
@@ -1583,6 +1604,7 @@ class Trainers(_Resource):
         autosave_every: int | None,
         max_snapshots: int | None,
         snapshot_ttl_s: int | None,
+        checkpoint_ttl_s: int | None,
         name: str | None,
         key: str | None,
     ) -> Trainer:
@@ -1591,6 +1613,7 @@ class Trainers(_Resource):
             ("autosave_every", autosave_every),
             ("max_snapshots", max_snapshots),
             ("snapshot_ttl_s", snapshot_ttl_s),
+            ("checkpoint_ttl_s", checkpoint_ttl_s),
             ("name", name),
         ):
             if value is not None:

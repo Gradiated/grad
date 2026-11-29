@@ -67,6 +67,7 @@ const bestCheckpoint = (
 
 export const toPublicCheckpoint = ({
   storage_key: _key,
+  expired_at: _expiredAt,
   ...checkpoint
 }: CheckpointRecord): Checkpoint => checkpoint;
 
@@ -149,6 +150,7 @@ export const createCheckpointService = (
       const now = clock.now();
       if (
         !checkpoint ||
+        checkpoint.expired_at !== null ||
         (checkpoint.expires_at !== null &&
           Date.parse(checkpoint.expires_at) <= now.getTime())
       ) {
@@ -218,7 +220,12 @@ export const createCheckpointService = (
     },
 
     collectExpired: async (now) => {
-      const keys = await store.artifacts.deleteExpiredCheckpoints(now, 100);
+      const runKeys = await store.artifacts.deleteExpiredCheckpoints(now, 100);
+      const trainerKeys = await store.artifacts.expireTrainerCheckpoints(
+        now,
+        100,
+      );
+      const keys = [...new Set([...runKeys, ...trainerKeys])];
       for (const key of keys) await storage.delete(key);
 
       return keys.length;

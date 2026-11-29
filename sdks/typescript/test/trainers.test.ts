@@ -612,4 +612,37 @@ describe("Trainer phase 2", () => {
       ],
     ]);
   });
+
+  it("sends checkpointTtlS on create and ttlS + metadata on saveState", async () => {
+    const { server, grad } = setup();
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5, checkpointTtlS: 3600 });
+    expect(server.lastBody<{ checkpoint_ttl_s: number }>("POST", "/v1/trainers").checkpoint_ttl_s).toBe(3600);
+    server.on("POST", `${T}/save_state`, () =>
+      json(
+        {
+          id: "op_000000000000000000000001",
+          trainer_id: fx.trainer.id,
+          lane: "train",
+          seq: 1,
+          type: "save_state",
+          status: "done",
+          result_url: null,
+          error: null,
+          result: {
+            type: "save_state",
+            checkpoint: { id: "ckpt_meta", step: 2, expires_at: "2026-11-30T00:00:00Z", metadata: { score: 0.95 } },
+          },
+        },
+        202,
+      ),
+    );
+    const out = await trainer.saveState({ name: "best", ttlS: 600, metadata: { score: 0.95 } });
+    expect(server.lastBody<Record<string, unknown>>("POST", `${T}/save_state`)).toEqual({
+      seq: 1,
+      name: "best",
+      ttl_s: 600,
+      metadata: { score: 0.95 },
+    });
+    expect(out.checkpoint).toMatchObject({ id: "ckpt_meta", step: 2, expiresAt: "2026-11-30T00:00:00Z", metadata: { score: 0.95 } });
+  });
 });

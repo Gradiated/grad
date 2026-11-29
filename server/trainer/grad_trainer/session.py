@@ -687,7 +687,13 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         settle(wait=False)
         posted.append(results.submit(fn, *args))
 
-    def save(reason: str, name: str | None = None) -> str:
+    def save(
+        reason: str,
+        name: str | None = None,
+        *,
+        ttl_s: int | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> str:
         """The state as a checkpoint (one per applied seq); returns its id."""
         directory = job_dir / f"state-{session.applied_seq}-{reason}"
         shutil.rmtree(directory, ignore_errors=True)
@@ -697,11 +703,19 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         shutil.rmtree(directory, ignore_errors=True)
         upload_id = worker._upload(state, "checkpoint", bundle, info.sha256, info.size_bytes)
         bundle.unlink(missing_ok=True)
-        out = worker._post(
-            state,
-            "states",
-            {"seq": session.applied_seq, "step": engine.step, "upload_id": upload_id, "reason": reason, **({"name": name} if name else {})},
-        )
+        payload: dict[str, Any] = {
+            "seq": session.applied_seq,
+            "step": engine.step,
+            "upload_id": upload_id,
+            "reason": reason,
+        }
+        if name:
+            payload["name"] = name
+        if ttl_s is not None:
+            payload["ttl_s"] = int(ttl_s)
+        if metadata is not None:
+            payload["metadata"] = metadata
+        out = worker._post(state, "states", payload)
         return str(out["checkpoint_id"])
 
     def export(seq: int) -> tuple[str, dict[str, Any]]:
@@ -854,7 +868,12 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     if op_type == "save_state":
                         settle()
                         session.applied_seq = seq
-                        body["checkpoint_id"] = save("save_state", request.get("name"))
+                        body["checkpoint_id"] = save(
+                            "save_state",
+                            request.get("name"),
+                            ttl_s=request.get("ttl_s"),
+                            metadata=request.get("metadata"),
+                        )
                     elif op_type == "export":
                         upload_id, manifest = export(seq)
                         body.update(upload_id=upload_id, manifest=manifest)

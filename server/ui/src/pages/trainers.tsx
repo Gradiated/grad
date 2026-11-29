@@ -177,8 +177,13 @@ export const opOutcome = (op: TrainerOp): string => {
       return r.skipped ? `step ${int(r.step)} · skipped (no gradients)` : `step ${int(r.step)} · grad_norm ${num(r.gradNorm)}`;
     case "sample":
       return `${int(r.results.reduce((n, p) => n + p.samples.length, 0))} samples`;
-    case "save_state":
-      return `checkpoint ${r.checkpoint.id}`;
+    case "save_state": {
+      const parts = [`checkpoint ${r.checkpoint.id}`];
+      if (r.checkpoint.expiresAt) parts.push(`expires ${dateTime(r.checkpoint.expiresAt)}`);
+      const metaCount = r.checkpoint.metadata ? Object.keys(r.checkpoint.metadata).length : 0;
+      if (metaCount > 0) parts.push(`${int(metaCount)} metadata key${metaCount === 1 ? "" : "s"}`);
+      return parts.join(" · ");
+    }
     case "export":
       return `artifact ${r.artifact.name}@${r.artifact.version}`;
     case "render":
@@ -324,8 +329,11 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
             t.lastCheckpoint ? (
               <span className="group">
                 resume with from_checkpoint
+                {t.checkpointTtlS ? ` · auto TTL ${formatTtl(t.checkpointTtlS)}` : ""}
                 <CopyButton text={t.lastCheckpoint} label="Copy checkpoint id" />
               </span>
+            ) : t.checkpointTtlS ? (
+              `auto TTL ${formatTtl(t.checkpointTtlS)}`
             ) : (
               "none saved yet"
             )

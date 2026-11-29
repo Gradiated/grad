@@ -423,3 +423,34 @@ async fn snapshot_sample_sends_top_k_top_logprobs_and_prompt_logprobs() {
     assert_eq!(body["top_logprobs"], json!(2));
     assert_eq!(body["prompt_logprobs"], json!(true));
 }
+
+#[tokio::test]
+async fn create_checkpoint_ttl_and_save_state_with_metadata() {
+    let (srv, _) = start();
+    let c = client(&srv.url);
+    let mut opts = TrainerOptions::new(5.0);
+    opts.checkpoint_ttl_s = Some(3600);
+    let t = c
+        .trainers()
+        .create("test/tiny-qwen3", &opts)
+        .await
+        .unwrap();
+    let create_req = srv.last("POST", "/v1/trainers").unwrap();
+    let create_body: serde_json::Value = serde_json::from_slice(&create_req.body).unwrap();
+    assert_eq!(create_body["checkpoint_ttl_s"], json!(3600));
+
+    let mut meta = serde_json::Map::new();
+    meta.insert("score".into(), json!(0.95));
+    let _ = t
+        .save_state_with(&SaveStateOptions {
+            name: Some("best".into()),
+            ttl_s: Some(600),
+            metadata: Some(meta),
+        })
+        .await;
+    let save_req = srv.last("POST", &format!("/v1/trainers/{TID}/save_state")).unwrap();
+    let save_body: serde_json::Value = serde_json::from_slice(&save_req.body).unwrap();
+    assert_eq!(save_body["name"], json!("best"));
+    assert_eq!(save_body["ttl_s"], json!(600));
+    assert_eq!(save_body["metadata"], json!({"score": 0.95}));
+}

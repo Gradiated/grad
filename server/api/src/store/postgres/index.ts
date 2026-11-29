@@ -146,7 +146,7 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
         : (
             await db.query<{ key: string }>(
               `SELECT k.key FROM unnest($1::text[]) AS k(key)
-               WHERE NOT EXISTS (SELECT 1 FROM grad_artifacts a WHERE a.storage_key = k.key)
+               WHERE NOT EXISTS (SELECT 1 FROM grad_artifacts a WHERE a.storage_key = k.key AND a.expired_at IS NULL)
                  AND NOT EXISTS (SELECT 1 FROM grad_dataset_parts p WHERE p.key = k.key)
                  AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o WHERE o.request_key = k.key)
                  AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o WHERE o.result_key = k.key)
