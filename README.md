@@ -311,7 +311,7 @@ The CLI is built for scripts and coding agents: `--json` on any command prints o
 
 Every endpoint, with its fields, an example request and response and the SDK call that sends it, is in the [API reference](https://gradiated.com/docs/reference/training-api/), generated from `spec/openapi.yaml`. Every error `code` is explained in [Errors](https://gradiated.com/docs/training/errors/); each problem's `type` URL (`https://gradiated.com/problems/<code>`) links to its entry. What changed in each release is in [CHANGELOG.md](CHANGELOG.md).
 
-On a terminal, `grad train --wait` and `grad runs watch RUN` follow the run full-screen: phase and attempt, step and cost bars, a loss chart, checkpoints and an event log. `q` detaches and leaves the run going. See [docs/CLI_TUI.md](docs/CLI_TUI.md) for a capture.
+On a terminal, `grad train --wait` and `grad runs watch RUN` follow the run full-screen: phase and attempt, step and cost bars, a loss chart, checkpoints and an event log. `q` detaches and leaves the run going. See [docs/CLI_TUI.md](docs/CLI_TUI.md) for a capture. `grad trainers list|show|close` inspects and closes [trainers](docs/TRAINER_API.md) (custom training loops an SDK drives op by op).
 
 <details>
 <summary><b>Repository layout</b></summary>

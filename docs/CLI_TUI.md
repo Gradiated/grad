@@ -74,3 +74,37 @@ Attaching to a run that's already going (`grad runs watch`, or `grad train --wai
 When the run ends, the view closes and the usual summary prints on the normal screen: time, tokens and cost, the eval report, the artifact, and the download command. `--json`, `--plain` or `GRAD_NO_TUI=1`, and any non-terminal output (CI logs, pipes), keep the plain line readout.
 
 The view is `cli/src/tui.rs`. Its render tests replay `cli/tests/fixtures/tui/sft-reference-run.json` (a recording of the run events stream) into the wide, standard (80x24), narrow, waiting, interrupted and finished layouts, plus a 1,691-step run attached at step 845 (`attached`); `GRAD_UPDATE_SNAPSHOTS=1 cargo test -p grad-cli tui` rewrites the snapshots and the two captures on this page.
+
+## Trainers
+
+A [trainer](TRAINER_API.md) is driven from an SDK op by op, so it has no full-screen view: `grad trainers show TRAINER` prints a snapshot of it and its latest ops (`--ops N`, 20 by default, at most 200; `--json` for `{trainer, ops}`), and `grad ui trn_…` opens its page in the web UI, which refreshes while it has ops pending. `grad trainers list` lists them newest first (`--search`, `--limit`, `--cursor`), and `grad trainers close TRAINER` runs the pending ops, saves the final state as a checkpoint and releases the GPU (`--abort` fails the pending ops instead). A name several trainers share shows the newest; `close` takes a name only when exactly one open trainer has it.
+
+```text
+$ grad trainers show grpo-math --ops 6
+id          trn_7c2e4a91b03d5f6e8a1c2b3d
+name        grpo-math
+status      ready
+model       qwen/qwen3-8b
+adapter     lora rank 32 alpha 32
+from        artifact math-sft@2026-11-28-1
+step        42
+ops         2 pending, next seq 133
+tokens      2,614,000 at $1.20 / M
+cost        $3.14 of $20.00 cap, $0.08 reserved
+checkpoint  ckpt_7c2e4a910000000000000040
+error       -
+created     2026-11-29 09:14
+closed      -
+
+Last 6 ops (newest first):
+SEQ  TYPE              STATUS   RESULT                                    TOKENS  TOOK
+132  forward_backward  queued   -                                         -       queued
+131  sample            running  -                                         -       running
+130  optim_step        done     grad_norm 0.6057                          -       0.18s
+129  forward_backward  done     loss 0.8555                               32.8k   2.45s
+128  sample            done     32 samples                                28.8k   10s
+127  save_state        done     checkpoint ckpt_7c2e4a910000000000000040  -       4.30s
+more: grad trainers show trn_7c2e4a91b03d5f6e8a1c2b3d --ops 12
+```
+
+The result column is an op's headline: the loss of a `forward_backward` (or a `forward` with weights), an `optim_step`'s grad norm, the number of samples, the checkpoint a `save_state` wrote, the artifact an `export` made, or a failed op's `code: message`. A result over 256 KiB lives behind its `result_url`; fetch it with an SDK.

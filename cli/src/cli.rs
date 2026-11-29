@@ -170,6 +170,24 @@ Examples:
         action: RunsCmd,
     },
 
+    /// List, inspect and close trainers (LoRAs an SDK drives op by op)
+    #[command(after_help = "\
+Examples:
+  grad trainers list
+  grad trainers show grpo-math              # the trainer and its last 20 ops
+  grad trainers show trn_7c2e4a91b03d5f6e8a1c2b3d --ops 100 --json
+  grad trainers close grpo-math             # runs the pending ops first
+  grad trainers close trn_7c2e4a91b03d5f6e8a1c2b3d --abort
+
+Create trainers and send their ops from an SDK (client.trainers.create(...));
+see docs/TRAINER_API.md. A trainer idle for its idle_timeout_s parks (its state
+saved, no GPU held) and resumes on its next op; close ends it and keeps its
+final state as a checkpoint.")]
+    Trainers {
+        #[command(subcommand)]
+        action: TrainersCmd,
+    },
+
     /// Run an evaluation (or plan it with --dry-run); see subcommands for results
     #[command(
         args_conflicts_with_subcommands = true,
@@ -213,7 +231,7 @@ Examples:
 
 Periods are UTC. --from is inclusive; --to YYYY-MM-DD covers that whole day, and
 an ISO 8601 timestamp (2026-11-01T09:30:00Z) is exclusive. The default period is
-the current calendar month. Kinds: training (runs), eval, scoring
+the current calendar month. Kinds: training (runs), trainer (trainers' ops), eval, scoring
 (datasets score), labeling (a router run's labeling eval) and teacher (an
 off-policy distill run's teacher answers)."
     )]
@@ -266,6 +284,7 @@ key) resumes it.")]
 Examples:
   grad ui                         # runs list on the configured server
   grad ui run_01J9X               # one run's page
+  grad ui trn_7c2e4a91b03d5f6e8a1c2b3d  # one trainer's page
   grad --profile local ui         # the stack from `grad local up`
   grad ui --no-open               # print the URL (without the key)
 
@@ -294,7 +313,7 @@ Examples:
 
 #[derive(Args, Debug)]
 pub struct UiArgs {
-    /// Open this run's page instead of the runs list
+    /// Open this run's (or trainer's) page instead of the runs list
     #[arg(value_name = "RUN_ID")]
     pub run: Option<String>,
 
@@ -780,6 +799,35 @@ Use --plain or GRAD_NO_TUI=1 for line output.")]
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum TrainersCmd {
+    /// List trainers (newest first)
+    List {
+        /// Only names containing this text (any case), or this exact id
+        #[arg(long, value_name = "TEXT")]
+        search: Option<String>,
+        #[command(flatten)]
+        page: PageArgs,
+    },
+    /// Show a trainer and its latest ops (newest first)
+    #[command(visible_alias = "get")]
+    Show {
+        /// Trainer id or name (a name several trainers share shows the newest)
+        trainer: String,
+        /// How many of the latest ops to list (0 for none; at most 200)
+        #[arg(long, value_name = "N", default_value_t = 20, value_parser = clap::value_parser!(u32).range(0..=200))]
+        ops: u32,
+    },
+    /// Close a trainer: run its pending ops, save the final state as a checkpoint, release the GPU
+    Close {
+        /// Trainer id or name (a name must match one open trainer)
+        trainer: String,
+        /// Fail the pending ops (trainer_closed) instead of running them
+        #[arg(long)]
+        abort: bool,
+    },
+}
+
 #[derive(Args, Debug)]
 pub struct UsageTop {
     #[command(subcommand)]
@@ -834,7 +882,7 @@ pub struct UsageListArgs {
     #[arg(long)]
     pub eval: Option<String>,
     /// Only this kind
-    #[arg(long, value_parser = ["training", "eval", "scoring", "labeling", "teacher"])]
+    #[arg(long, value_parser = ["training", "trainer", "eval", "scoring", "labeling", "teacher"])]
     pub kind: Option<String>,
     #[command(flatten)]
     pub page: PageArgs,

@@ -24,10 +24,12 @@ fn encode(s: &str) -> String {
         .collect()
 }
 
-/// The page URL for `base` (optionally a run's page), without the key.
+/// The page URL for `base` (optionally a run's page, or a trainer's for a
+/// `trn_` id), without the key.
 pub fn page_url(base: &str, run: Option<&str>) -> String {
     let root = base.trim_end_matches('/');
     match run {
+        Some(id) if id.starts_with("trn_") => format!("{}/trainers/{}", root, encode(id)),
         Some(id) => format!("{}/runs/{}", root, encode(id)),
         None => format!("{}/", root),
     }
@@ -125,6 +127,10 @@ mod tests {
         assert_eq!(
             page_url("http://h:1/", Some("run_1")),
             "http://h:1/runs/run_1"
+        );
+        assert_eq!(
+            page_url("http://h", Some("trn_1")),
+            "http://h/trainers/trn_1"
         );
         assert_eq!(
             page_url("http://h", Some("a b/c")),

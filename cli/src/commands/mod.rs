@@ -6,6 +6,7 @@ pub mod data;
 pub mod eval;
 pub mod sources;
 pub mod train;
+pub mod trainers;
 pub mod ui;
 pub mod usage;
 

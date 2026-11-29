@@ -4086,3 +4086,234 @@ fn parity_requests_match_the_shared_fixture() {
         }
     }
 }
+
+fn trainer_obj(id: &str, name: &str, status: &str) -> Value {
+    json!({
+        "id": id, "name": name, "model": "test/tiny-qwen3",
+        "adapter": {"kind": "lora", "rank": 32, "alpha": 16}, "status": status, "step": 12,
+        "next_seq": 6, "pending_ops": if status == "ready" { 2 } else { 0 },
+        "usage": {"tokens": 48000, "cost_usd": 0.43}, "max_cost_usd": 20, "reserved_cost_usd": 0.02,
+        "price_per_million_tokens": 9, "idle_timeout_s": 300, "max_seq_len": 8192,
+        "queue_message": if status == "queued" { json!("Waiting for a GPU worker") } else { Value::Null },
+        "from_artifact": "math-sft@1", "from_checkpoint": null, "last_checkpoint": "ckpt_9",
+        "error": null, "created_at": "2026-11-29T10:00:00.000Z",
+        "closed_at": if status == "closed" { json!("2026-11-29T11:00:00.000Z") } else { Value::Null }
+    })
+}
+
+#[test]
+fn trainers_list_show_and_close() {
+    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        // Two pages: the four trainers, then an empty last page.
+        ("GET", "/v1/trainers") if r.query().contains("cursor=c2") => {
+            Reply::json(200, json!({"data": [], "next_cursor": null}))
+        }
+        ("GET", "/v1/trainers") => Reply::json(
+            200,
+            json!({"data": [
+                trainer_obj("trn_new", "dup", "ready"),
+                trainer_obj("trn_old", "dup", "parked"),
+                trainer_obj("trn_done", "dup", "closed"),
+                trainer_obj("trn_solo", "solo", "ready"),
+            ], "next_cursor": "c2"}),
+        ),
+        ("GET", "/v1/trainers/trn_new/ops") => Reply::json(
+            200,
+            json!({"data": [
+                {"id": "op_3", "trainer_id": "trn_new", "seq": 3, "type": "sample", "status": "running",
+                 "usage": {"tokens": 0, "cost_usd": 0}, "created_at": "t", "started_at": "2026-11-29T10:00:05Z"},
+                {"id": "op_2", "trainer_id": "trn_new", "seq": 2, "type": "optim_step", "status": "done",
+                 "result": {"type": "optim_step", "step": 12, "grad_norm": 0.8125, "skipped": false},
+                 "usage": {"tokens": 0, "cost_usd": 0}, "created_at": "t",
+                 "started_at": "2026-11-29T10:00:04.100Z", "finished_at": "2026-11-29T10:00:04.280Z"},
+                {"id": "op_1", "trainer_id": "trn_new", "seq": 1, "type": "forward_backward", "status": "failed",
+                 "error": {"code": "invalid_datum", "message": "weights[0] must be 0"},
+                 "usage": {"tokens": 4096, "cost_usd": 0.04}, "created_at": "t",
+                 "started_at": "2026-11-29T10:00:01Z", "finished_at": "2026-11-29T10:00:03.400Z"}
+            ], "next_cursor": "o2"}),
+        ),
+        ("GET", p) if p.starts_with("/v1/trainers/trn_") => {
+            let id = p.trim_start_matches("/v1/trainers/");
+            Reply::json(200, trainer_obj(id, "x", "ready"))
+        }
+        ("GET", _) => Reply::problem(404, "trainer_not_found", "Trainer 'trn_zzz' not found."),
+        ("POST", p) if p.ends_with("/close") => {
+            let id = p.split('/').nth(3).unwrap();
+            // A trainer with pending ops runs them first: it is still ready.
+            let status = if id == "trn_solo" { "closed" } else { "ready" };
+            Reply::json(200, trainer_obj(id, "dup", status))
+        }
+        _ => Reply::problem(404, "not_found", "no route"),
+    });
+    let sb = Sandbox::new("trainers");
+    let u = Some(srv.url.as_str());
+
+    let r = run(
+        sb.grad(u),
+        &["trainers", "list", "--search", "du", "--limit", "4"],
+    );
+    expect(&r, 0);
+    let lines: Vec<&str> = r.stdout.lines().collect();
+    assert_eq!(
+        lines[0].split_whitespace().collect::<Vec<_>>(),
+        ["ID", "NAME", "MODEL", "STATUS", "STEP", "COST", "CREATED"]
+    );
+    assert_eq!(
+        lines[1].split_whitespace().collect::<Vec<_>>(),
+        [
+            "trn_new",
+            "dup",
+            "test/tiny-qwen3",
+            "ready",
+            "12",
+            "$0.43",
+            "2026-11-29",
+            "10:00"
+        ]
+    );
+    assert!(r.stderr.contains("more: --cursor c2"), "{}", r.stderr);
+    assert_eq!(
+        srv.last("GET", "/v1/trainers").unwrap().query(),
+        "q=du&limit=4"
+    );
+    let r = run(sb.grad(u), &["--json", "trainers", "list"]);
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["data"][3]["id"], "trn_solo");
+
+    // A name several trainers share shows the newest, and says so.
+    let r = run(sb.grad(u), &["trainers", "show", "dup", "--ops", "3"]);
+    expect(&r, 0);
+    assert!(
+        r.stderr
+            .contains("3 trainers match 'dup'; showing the newest (trn_new)"),
+        "{}",
+        r.stderr
+    );
+    for want in [
+        "status      ready",
+        "adapter     lora rank 32 alpha 16",
+        "from        artifact math-sft@1",
+        "ops         2 pending, next seq 6",
+        "tokens      48,000 at $9.00 / M",
+        "cost        $0.43 of $20.00 cap, $0.02 reserved",
+        "checkpoint  ckpt_9",
+        "Last 3 ops (newest first):",
+    ] {
+        assert!(r.stdout.contains(want), "lacks {:?}:\n{}", want, r.stdout);
+    }
+    let ops: Vec<Vec<&str>> = r
+        .stdout
+        .lines()
+        .skip_while(|l| !l.starts_with("SEQ"))
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        ops[0],
+        ["SEQ", "TYPE", "STATUS", "RESULT", "TOKENS", "TOOK"]
+    );
+    assert_eq!(ops[1], ["3", "sample", "running", "-", "-", "running"]);
+    assert_eq!(
+        ops[2],
+        [
+            "2",
+            "optim_step",
+            "done",
+            "grad_norm",
+            "0.8125",
+            "-",
+            "0.18s"
+        ]
+    );
+    assert_eq!(
+        ops[3],
+        [
+            "1",
+            "forward_backward",
+            "failed",
+            "invalid_datum:",
+            "weights[0]",
+            "must",
+            "be",
+            "0",
+            "4.1k",
+            "2.40s"
+        ]
+    );
+    assert!(
+        r.stderr
+            .contains("more: grad trainers show trn_new --ops 6"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(
+        srv.last("GET", "/v1/trainers/trn_new/ops").unwrap().query(),
+        "limit=3"
+    );
+
+    let r = run(sb.grad(u), &["--json", "trainers", "get", "trn_new"]);
+    expect(&r, 0);
+    let v = r.json();
+    assert_eq!(v["data"]["trainer"]["id"], "trn_new");
+    assert_eq!(v["data"]["ops"][1]["result"]["grad_norm"], 0.8125);
+    assert_eq!(v["data"]["ops"][2]["error"]["code"], "invalid_datum");
+    let r = run(
+        sb.grad(u),
+        &["--json", "trainers", "show", "trn_x", "--ops", "0"],
+    );
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["ops"], json!([]));
+    expect(
+        &run(sb.grad(u), &["trainers", "show", "trn_x", "--ops", "201"]),
+        2,
+    );
+    let r = run(sb.grad(u), &["--json", "trainers", "show", "nobody"]);
+    expect(&r, 4);
+    assert_eq!(r.err_json()["error"]["code"], "trainer_not_found");
+
+    // Close never picks one of several open trainers by name.
+    let r = run(sb.grad(u), &["--json", "trainers", "close", "dup"]);
+    expect(&r, 5);
+    let e = r.err_json();
+    assert_eq!(e["error"]["code"], "ambiguous_trainer_name");
+    let msg = e["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("trn_new") && msg.contains("trn_old") && !msg.contains("trn_done"),
+        "{}",
+        msg
+    );
+    assert!(srv.last("POST", "/v1/trainers/trn_new/close").is_none());
+
+    let r = run(sb.grad(u), &["trainers", "close", "trn_new", "--abort"]);
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("POST", "/v1/trainers/trn_new/close")
+            .unwrap()
+            .json(),
+        json!({"abort": true})
+    );
+    assert!(
+        r.stdout
+            .contains("✓ Closing trainer trn_new: 2 pending ops run first"),
+        "{}",
+        r.stdout
+    );
+    let r = run(sb.grad(u), &["trainers", "close", "solo"]);
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("POST", "/v1/trainers/trn_solo/close")
+            .unwrap()
+            .json(),
+        json!({})
+    );
+    assert!(
+        r.stdout.contains("✓ Trainer trn_solo is closed"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout
+            .contains("checkpoint ckpt_9 (resume with from_checkpoint)"),
+        "{}",
+        r.stdout
+    );
+}
