@@ -8,8 +8,11 @@
 Every op method POSTs the op and returns a :class:`Future` at once. A trainer sends its op
 POSTs one at a time in ``seq`` order (the server answers at once, so ops still pipeline), and
 a retried POST carries the same seq and body, which the server answers with the op it already
-made. ``.result()`` long-polls ``GET /v1/trainers/{id}/ops?after_seq=``: one request resolves
-every future that finished. Errors (the op's, or a refused POST's) raise at ``.result()``.
+made. ``.result()`` long-polls (the op itself, or ``GET /v1/trainers/{id}/ops?after_seq=`` for
+the oldest outstanding one) and one request resolves every future that finished, so reading the
+last of many queued ops costs two requests. Errors (the op's, or a refused POST's) raise at
+``.result()``. An interrupted POST (KeyboardInterrupt) or a ``seq_conflict`` makes the next op
+re-read the trainer's ``next_seq``.
 
 Per-token arrays (tokens, weights, coefficients, log-probs) go in as lists, ``array.array``,
 numpy or torch arrays and come back as numpy arrays when numpy is installed, else as lists.
@@ -22,6 +25,7 @@ import base64
 import builtins
 import contextlib
 import importlib
+import numbers
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -31,7 +35,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 from ._errors import APIConnectionError, GradAPIError, GradError, NotAvailableInV0Error, TrainerOpError, WaitTimeoutError
 from ._models import APIObject, Artifact, AttrDict, Page, _attrdict
 from ._resources import DEFAULT_WAIT_TIMEOUT, _Resource
-from .records import Record
+from .records import PreferencePair, Record
 from .specs import AdamWSpec, AdapterSpec, losses
 
 if TYPE_CHECKING:
@@ -91,6 +95,8 @@ def encode_tensor(values: Any, dtype: Literal["int32", "float32"]) -> dict[str, 
         return {"dtype": dtype, "b64": values["b64"]}
     if hasattr(values, "detach"):  # a torch tensor
         values = values.detach().cpu()
+        if values.is_floating_point() and dtype == "float32":
+            values = values.float()  # bf16 / fp16: numpy has no bfloat16
         values = values.numpy() if _np is not None else values.tolist()
     if _np is not None and isinstance(values, _np.ndarray):
         if values.ndim != 1:
@@ -200,6 +206,13 @@ def _datum(item: Any) -> dict[str, Any]:
             return Datum(**item).to_dict()
         if "messages" in item:
             return dict(item)
+        if "role" in item:
+            raise TypeError("A chat is one datum: pass Record(messages=[...]) or {'messages': [...]}, not its messages one by one.")
+    if isinstance(item, PreferencePair):
+        raise TypeError(
+            "A PreferencePair is two chats: pass Record(messages=prompt + [chosen]) and Record(messages=prompt + [rejected]) "
+            "and pair them in your CustomLoss (out.logprobs[2k], out.logprobs[2k + 1])."
+        )
     raise TypeError(
         "A datum is grad.Datum(tokens=..., weights=...), Record(messages=...) or a dict with tokens or messages, "
         f"got {type(item).__name__}."
@@ -213,6 +226,18 @@ def _items(data: Any) -> builtins.list[Any]:
     if not items:
         raise ValueError("Pass at least one datum.")
     return items
+
+
+def _one_prompt(prompts: Any) -> bool:
+    """True when ``sample``'s ``prompts`` is one prompt (a datum, a 1-D token array or one chat), not a list of them."""
+    if isinstance(prompts, (Datum, Record, Mapping, array.array)):
+        return True
+    if getattr(prompts, "ndim", None) == 1:  # a numpy or torch 1-D array
+        return True
+    if isinstance(prompts, (list, tuple)) and prompts:
+        first = prompts[0]
+        return isinstance(first, numbers.Integral) or (isinstance(first, Mapping) and "role" in first)
+    return False
 
 
 def _prompt(item: Any) -> dict[str, Any]:
@@ -551,7 +576,7 @@ class Trainer(APIObject):
             return self
         clock = client._transport.clock
         deadline = clock.monotonic() + (DEFAULT_WAIT_TIMEOUT if timeout is None else timeout)
-        for fut in sorted(self._pending.values(), key=lambda f: f.seq):
+        for fut in sorted(self._pending.values(), key=lambda f: f.seq, reverse=True):  # the last one settles the rest
             with contextlib.suppress(TrainerOpError, GradAPIError):
                 fut.result(max(0.0, deadline - clock.monotonic()))
         while self.status not in _CLOSED:
@@ -595,13 +620,16 @@ class Trainer(APIObject):
         stop: Sequence[str | int] | None = None,
         seed: int | None = None,
     ) -> Future[SampleResult]:
-        """Sample from the current weights, in op order. Each prompt is a token array, a
-        ``Datum`` or a chat (a list of messages, ``Record(messages=...)`` or ``{"messages": ...}``). ``stop`` (strings
-        and token ids) replaces the base's stop tokens. Each result's ``prompt_tokens`` are what
+        """Sample from the current weights, in op order. ``prompts`` is one prompt or a list of
+        them; a prompt is a token array (list, numpy or torch), a ``Datum`` or a chat (a list of
+        messages, ``Record(messages=...)`` or ``{"messages": ...}``). ``stop`` (strings and token
+        ids) replaces the base's stop tokens. Each result's ``prompt_tokens`` are what
         to train on (``Datum.from_sample``)."""
-        items = [prompts] if isinstance(prompts, (Datum, Record, Mapping)) else list(prompts)
-        if items and isinstance(items[0], int):  # one prompt given as a flat token list
-            items = [items]
+        if isinstance(prompts, (str, bytes)):
+            raise TypeError("sample takes token arrays or chats, not text: pass [{'role': 'user', 'content': ...}].")
+        items = [prompts] if _one_prompt(prompts) else list(prompts)
+        if not items:
+            raise ValueError("Pass at least one prompt.")
         body: dict[str, Any] = {
             "prompts": [_prompt(p) for p in items],
             "num_samples": num_samples,
@@ -651,6 +679,8 @@ class Trainer(APIObject):
                 op = send(self.id, payload)
             except (GradAPIError, APIConnectionError) as exc:
                 if _definite(exc):  # refused: nothing was created and the seq is still free
+                    if getattr(exc, "code", None) == "seq_conflict":
+                        self._seq = None  # another sender (or a lost POST) moved next_seq: re-read it next time
                     fut._fail(exc)
                     return fut
                 # Unknown (connection, 5xx, 429 after the transport's retries): the op exists
@@ -664,6 +694,11 @@ class Trainer(APIObject):
                 if op is None:
                     fut._fail(exc)
                     return fut
+            except BaseException:
+                # KeyboardInterrupt (a notebook's interrupt) or another error mid-POST: the op may
+                # exist, so the next op re-reads next_seq instead of reusing this seq forever.
+                self._seq = None
+                raise
             self._seq = seq + 1
             fut.op = dict(op)
             if op.get("status") in _FINISHED:
@@ -684,14 +719,23 @@ class Trainer(APIObject):
             fut._resolve(fut._decode(result))
         self._pending.pop(fut.seq, None)
 
-    def _poll(self, wait: float) -> None:
-        """One long-poll: resolve every outstanding future whose op finished."""
+    def _poll(self, wait: float, target: Future[Any] | None = None) -> None:
+        """Resolve every outstanding future whose op finished, waiting up to ``wait`` seconds for
+        ``target`` (default: the lowest outstanding one). For the lowest that is one list long-poll;
+        for a later one it long-polls that op, then lists once without waiting (ops finish in seq
+        order, so every earlier one has finished too): two requests however many ops are queued."""
         with self._poll_lock:
             if not self._pending:
                 return
             wire = self._need_client().wire
             timeout = wait + self._need_client()._transport.timeout
             low = min(self._pending)
+            if target is not None and target.seq > low and target.op_id and target.seq in self._pending:
+                op = wire.get_trainer_op(self.id, target.op_id, wait=wait, timeout=timeout)
+                if op.get("status") not in _FINISHED:
+                    return
+                self._settle(target, op)
+                wait = 0
             page = wire.list_trainer_ops(self.id, after_seq=low - 1, wait=wait, limit=OPS_PAGE_LIMIT, timeout=timeout)
             finished = [op for op in page.get("data") or [] if op.get("status") in _FINISHED]
             for op in finished:
@@ -717,7 +761,7 @@ class Trainer(APIObject):
                     "it keeps running (call result() again).",
                     resource=fut,
                 )
-            self._poll(min(LONG_POLL_S, remaining))
+            self._poll(min(LONG_POLL_S, remaining), fut)
 
 
 # -------------------------------------------------------------------------- custom loss

@@ -188,6 +188,24 @@ class SeqAndFutures(unittest.TestCase):
         self.assertEqual(repr(step), "Future(optim_step, seq=6, done)")
         self.assertEqual(fb.op_id, "op_000000000000000000000005")
 
+    def test_waiting_on_the_last_of_many_queued_ops_takes_two_requests(self) -> None:
+        # One list long-poll returns as soon as the lowest op finishes, so waiting on the last of
+        # 20 queued ops took 20 polls (measured on the live stack). It long-polls that op instead,
+        # then one list without waiting settles every earlier future.
+        trainer, server, sender = setup()
+        server.auto = False
+        server.finish_on_get = True
+        futs = [trainer.forward_backward([Datum(tokens=[1, 2], weights=[0, 1])]) for _ in range(20)]
+        before = len(sender.sent)
+        for seq in range(1, 20):  # ops finish in seq order: the earlier ones are done by then
+            server.finish(seq)
+        self.assertEqual(futs[-1].result().loss, 1.5)
+        polls = sender.sent[before:]
+        self.assertEqual([p.path.rsplit("/", 2)[-2:] for p in polls], [["ops", "op_000000000000000000000020"], [TID, "ops"]])
+        self.assertEqual(polls[1].query["wait"], ["0"])
+        self.assertTrue(all(f.done() for f in futs))
+        self.assertEqual(len(sender.sent), before + 2)
+
     def test_done_asks_once_without_waiting(self) -> None:
         trainer, server, sender = setup()
         server.auto = False
@@ -292,6 +310,25 @@ class Retries(unittest.TestCase):
         self.assertEqual(nxt.seq, 2)  # the server had made op 1
         self.assertEqual(nxt.result().checkpoint.id, "ckpt_1")
 
+    def test_an_interrupt_after_the_post_reached_the_server_does_not_wedge_the_seq(self) -> None:
+        # A KeyboardInterrupt (a notebook interrupt) after the server made the op left the seq
+        # behind, so every later op was 409 seq_conflict for good (measured on the live stack).
+        trainer, server, sender = setup()
+        server.post_faults = [("after", KeyboardInterrupt())]
+        with self.assertRaises(KeyboardInterrupt):
+            trainer.forward_backward([Datum(tokens=[1, 2], weights=[0, 1])])
+        nxt = trainer.optim_step(optim.AdamW(lr=1e-4))
+        self.assertEqual(nxt.seq, 2)
+        self.assertEqual(nxt.result().step, 1)
+
+    def test_after_a_seq_conflict_the_next_op_takes_the_servers_next_seq(self) -> None:
+        trainer, server, _ = setup()
+        server.next_seq = 9  # another client sent ops
+        self.assertEqual(trainer.save_state().exception().code, "seq_conflict")
+        nxt = trainer.save_state()
+        self.assertEqual(nxt.seq, 9)
+        self.assertEqual(nxt.result().checkpoint.id, "ckpt_1")
+
     def test_a_seq_conflict_surfaces_on_the_future(self) -> None:
         trainer, server, _ = setup()
         server.next_seq = 9  # another client sent ops
@@ -381,6 +418,38 @@ class Bodies(unittest.TestCase):
         with self.assertRaises(grad.NotAvailableInV0Error):
             SFTRecipe(optimizer=optim.AdamW(eps=1e-6))
         self.assertEqual(op_posts(sender), [])
+
+    def test_sample_takes_one_prompt_as_a_token_array_or_a_chat(self) -> None:
+        trainer, _, sender = setup()
+        chat = [{"role": "user", "content": "hi"}]
+        cases: list[tuple[Any, list[Any]]] = [
+            ([5, 6], [{"tokens": i32([5, 6])}]),
+            ([[5, 6], [7]], [{"tokens": i32([5, 6])}, {"tokens": i32([7])}]),
+            (chat, [{"messages": chat}]),
+            ([chat, chat], [{"messages": chat}, {"messages": chat}]),
+            (Record(messages=chat), [{"messages": chat}]),
+        ]
+        if HAS_NUMPY:
+            import numpy as np
+
+            cases += [(np.array([5, 6]), [{"tokens": i32([5, 6])}]), (np.array([[5, 6]]), [{"tokens": i32([5, 6])}]), ([np.int64(5)], [{"tokens": i32([5])}])]
+        if HAS_TORCH:
+            import torch
+
+            cases += [(torch.tensor([5, 6]), [{"tokens": i32([5, 6])}]), (torch.tensor([[5, 6]]), [{"tokens": i32([5, 6])}])]
+        for prompts, wire in cases:
+            with self.subTest(prompts=prompts):
+                trainer.sample(prompts, max_tokens=2).result()
+                self.assertEqual(op_posts(sender)[-1].json["prompts"], wire)
+        with self.assertRaisesRegex(TypeError, "not text"):
+            trainer.sample("hello", max_tokens=2)
+
+    def test_messages_or_a_preference_pair_as_datums_say_what_to_pass(self) -> None:
+        trainer, _, _ = setup()
+        with self.assertRaisesRegex(TypeError, "A chat is one datum"):
+            trainer.forward_backward([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}])
+        with self.assertRaisesRegex(TypeError, "two chats"):
+            trainer.forward_backward([grad.PreferencePair(prompt=[{"role": "user", "content": "q"}], chosen="a", rejected="b")])
 
     def test_bad_data_raises_before_anything_is_sent(self) -> None:
         trainer, _, sender = setup()
@@ -501,6 +570,11 @@ class Tensors(unittest.TestCase):
 
         self.assertEqual(tr.encode_tensor(torch.tensor([5, 6]), "int32"), i32([5, 6]))
         self.assertEqual(tr.encode_tensor(torch.tensor([0.25], requires_grad=True), "float32"), f32([0.25]))
+        # numpy has no bfloat16: half-precision weights used to fail with "unsupported ScalarType"
+        self.assertEqual(tr.encode_tensor(torch.tensor([0.25, 1.0], dtype=torch.bfloat16), "float32"), f32([0.25, 1.0]))
+        self.assertEqual(tr.encode_tensor(torch.tensor([0.5], dtype=torch.float16), "float32"), f32([0.5]))
+        with self.assertRaisesRegex(TypeError, "integers"):
+            tr.encode_tensor(torch.tensor([1.0]), "int32")
 
     def test_masked_mean(self) -> None:
         class Vec(list):  # a tiny array type with the two operations masked_mean uses
