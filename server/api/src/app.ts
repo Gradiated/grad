@@ -42,6 +42,8 @@ const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 export const MAX_JSON_BODY_BYTES = 32 * 1024 * 1024;
 /** A trainer op's body (an RL batch or multimodal batch with base64 media). */
 export const MAX_TRAINER_BODY_BYTES = 32 * 1024 * 1024;
+/** An env-eval outputs batch body. */
+export const MAX_EVAL_OUTPUTS_BODY_BYTES = 16 * 1024 * 1024;
 /** Large trainer op bodies handled at once per replica. */
 const TRAINER_BODY_SLOTS = 4;
 
@@ -192,14 +194,14 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
   app.use(
     "/v1/evals/*/outputs",
     bodyLimit({
-      maxSize: MAX_TRAINER_BODY_BYTES,
+      maxSize: MAX_EVAL_OUTPUTS_BODY_BYTES,
       onError: (c) =>
         problemResponse(
           c,
           413,
           "payload_too_large",
           "Request payload too large",
-          `Env-eval output batches are limited to ${MAX_TRAINER_BODY_BYTES / (1024 * 1024)} MiB; send fewer outputs per request.`,
+          `Env-eval output batches are limited to ${MAX_EVAL_OUTPUTS_BODY_BYTES / (1024 * 1024)} MiB; send fewer outputs per request.`,
         ),
     }),
   );
