@@ -2,11 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, ty
 
 import type { Artifact, ChatMessage, Checkpoint, SampleResult, Tensor, TopLogprob, TrainableModel, Trainer, TrainerSample } from "@sdk/generated/models.js";
 
-import { IconChevron, IconClose, IconPaperclip, IconPlay, IconPlayground, IconStop } from "../components/icons.js";
+import { IconCheck, IconChevron, IconClose, IconCopy, IconPaperclip, IconPlay, IconPlayground, IconStop } from "../components/icons.js";
 import { Badge, Banner, Card, Empty, ErrorBanner, Segmented, StatusBadge, useToast } from "../components/ui.js";
 import { CODEC, convertKeys, errorMessage, useApi } from "../lib/api.js";
 import { bytes, compact, int, usd } from "../lib/format.js";
-import { useLocation } from "../lib/router.js";
+import { safeUrl, useLocation } from "../lib/router.js";
 
 // ------------------------------------------------------------ pure helpers
 
@@ -271,6 +271,96 @@ export const buildMessages = (
 
 const formatTokenDisplay = (text: string): string => text.replace(/\n/g, "↵\n");
 
+export interface PlaygroundExample {
+  label: string;
+  prompt: string;
+  compare?: boolean;
+}
+
+export const PLAYGROUND_EXAMPLES: readonly PlaygroundExample[] = [
+  {
+    label: "Reasoning / Math",
+    prompt: "Solve step by step: A train travels 180 km in 2.5 hours, then 120 km in 1.5 hours. What is its average speed?",
+  },
+  {
+    label: "JSON Output",
+    prompt: "Extract name, role, and skills as valid JSON only from: 'Maya Chen is a Staff ML Engineer specializing in PyTorch, Triton, and RLHF.'",
+  },
+  {
+    label: "Explain Code",
+    prompt:
+      "Explain what this Python decorator does and list one edge case:\ndef once(fn):\n    done, val = False, None\n    def wrap(*a, **kw):\n        nonlocal done, val\n        if not done:\n            done, val = True, fn(*a, **kw)\n        return val\n    return wrap",
+  },
+  {
+    label: "Compare A vs B",
+    prompt: "Summarize the trade-offs between LoRA rank 8 and rank 64 in 3 concise bullet points.",
+    compare: true,
+  },
+];
+
+export interface PythonSnippetInput {
+  target: PlaygroundTarget;
+  systemPrompt: string;
+  turns: ChatTurn[];
+  draft: string;
+  temperature: number;
+  topP: number;
+  topK: string;
+  maxTokens: number;
+  topLogprobs: number;
+  maxCostUsd: number;
+  idleTimeoutS: number;
+}
+
+/** Builds a runnable Python snippet for the current Playground state; never embeds session credentials. */
+export const buildPythonSnippet = (input: PythonSnippetInput): string => {
+  const targetId = input.target.id.trim() || "qwen/qwen3-8b";
+  const targetArg = input.target.kind === "checkpoint" ? `checkpoint=${JSON.stringify(targetId)}` : JSON.stringify(targetId);
+
+  const messages: Array<{ role: string; content: string }> = [];
+  if (input.systemPrompt.trim()) {
+    messages.push({ role: "system", content: input.systemPrompt.trim() });
+  }
+  for (const t of input.turns) {
+    const reply = t.replies.A;
+    if (!reply || reply.loading || reply.error) continue;
+    messages.push({ role: "user", content: t.userText || "(multimodal message)" });
+    messages.push({ role: "assistant", content: reply.content });
+  }
+  if (input.draft.trim() || messages.every((m) => m.role !== "user")) {
+    messages.push({ role: "user", content: input.draft.trim() || "Hello!" });
+  }
+
+  const sampleArgs = [
+    `max_tokens=${Math.max(1, Math.min(8192, Math.round(input.maxTokens)))}`,
+    `temperature=${Number(input.temperature.toFixed(2))}`,
+    `top_p=${Number(input.topP.toFixed(2))}`,
+  ];
+  const parsedTopK = input.topK.trim() ? Math.max(1, Math.min(1000, Math.round(Number(input.topK)))) : undefined;
+  if (parsedTopK !== undefined && Number.isFinite(parsedTopK)) {
+    sampleArgs.push(`top_k=${parsedTopK}`);
+  }
+  if (input.topLogprobs > 0) {
+    sampleArgs.push(`top_logprobs=${input.topLogprobs}`);
+  }
+
+  const formattedMessages = messages.map((m) => `    {"role": ${JSON.stringify(m.role)}, "content": ${JSON.stringify(m.content)}},`).join("\n");
+
+  return [
+    "# Uses GRADIATED_API_KEY (or `grad login` credentials) — never hardcode secrets.",
+    "import grad",
+    "",
+    "messages = [",
+    formattedMessages,
+    "]",
+    "",
+    "with grad.Grad() as client:",
+    `    with client.open_sampler(${targetArg}, max_cost_usd=${Math.max(0.01, input.maxCostUsd)}, idle_timeout_s=${Math.min(900, Math.max(30, Math.round(input.idleTimeoutS)))}) as sampler:`,
+    `        out = sampler.sample([{"messages": messages}], ${sampleArgs.join(", ")}).result()`,
+    "        print(out.results[0].samples[0].text)",
+  ].join("\n");
+};
+
 const targetLabel = (t: PlaygroundTarget): string => `${t.kind}: ${t.id}`;
 
 const isSessionActive = (trainer: Trainer | null): boolean => Boolean(trainer && trainer.status !== "closed" && trainer.status !== "failed");
@@ -353,7 +443,10 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
   const [attachments, setAttachments] = useState<PlaygroundAttachment[]>([]);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [copiedSnippet, setCopiedSnippet] = useState(false);
 
+  const promptRef = useRef<HTMLTextAreaElement>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const abortRef = useRef<AbortController | null>(null);
   const seqRef = useRef<{ A: number; B: number }>({ A: 1, B: 1 });
   const genRef = useRef<{ A: number; B: number }>({ A: 0, B: 0 });
@@ -366,6 +459,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     return () => {
+      clearTimeout(copyTimerRef.current);
       ctrl.abort();
       genRef.current.A += 1;
       genRef.current.B += 1;
@@ -377,6 +471,16 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       }
     };
   }, [api]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (slotRef.current.A.pendingSwitch) setSlotA((s) => ({ ...s, pendingSwitch: null }));
+      if (slotRef.current.B.pendingSwitch) setSlotB((s) => ({ ...s, pendingSwitch: null }));
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, []);
 
   // Load models, peft_lora artifacts, and unexpired checkpoints (trainer + recent runs).
   useEffect(() => {
@@ -674,8 +778,9 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
         }
 
         let sampleResult: SampleResult | undefined = op.result?.type === "sample" ? op.result : undefined;
-        if (!sampleResult && op.resultUrl) {
-          const res = await fetch(op.resultUrl, { credentials: "omit", signal: signal ?? null });
+        const safeResultUrl = safeUrl(op.resultUrl);
+        if (!sampleResult && safeResultUrl) {
+          const res = await fetch(safeResultUrl, { credentials: "omit", signal: signal ?? null });
           if (res.ok) {
             sampleResult = convertKeys(CODEC, "SampleResult", await res.json(), "decode") as SampleResult;
           }
@@ -785,6 +890,37 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
     });
   }, [closeSession]);
 
+  const copyPython = useCallback(async () => {
+    const snippet = buildPythonSnippet({
+      target: slotA.target,
+      systemPrompt,
+      turns,
+      draft,
+      temperature,
+      topP,
+      topK,
+      maxTokens,
+      topLogprobs,
+      maxCostUsd,
+      idleTimeoutS,
+    });
+    try {
+      await navigator.clipboard.writeText(snippet);
+      setCopiedSnippet(true);
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedSnippet(false), 1500);
+      toast("Copied Python snippet");
+    } catch {
+      toast("Copy failed: clipboard unavailable");
+    }
+  }, [draft, idleTimeoutS, maxCostUsd, maxTokens, slotA.target, systemPrompt, temperature, toast, topK, topLogprobs, topP, turns]);
+
+  const applyExample = useCallback((example: PlaygroundExample) => {
+    if (example.compare) setCompare(true);
+    setDraft(example.prompt);
+    promptRef.current?.focus();
+  }, []);
+
   return (
     <div className="page">
       <div className="page-header">
@@ -796,6 +932,10 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
           <div className="page-sub">Chat with checkpoints, promoted LoRA artifacts, or base catalog models, compare A/B side-by-side, and inspect per-token logprobs.</div>
         </div>
         <div className="actions">
+          <button type="button" className="btn" aria-label="Copy as Python" onClick={() => void copyPython()}>
+            {copiedSnippet ? <IconCheck /> : <IconCopy />}
+            {copiedSnippet ? "Copied Python" : "Copy as Python"}
+          </button>
           <button
             type="button"
             className={`btn${compare ? " primary" : ""}`}
@@ -955,7 +1095,16 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
         <div className="pg-chat">
           {turns.length === 0 ? (
             <Empty title="Start a conversation" icon={<IconPlayground />}>
-              Pick a checkpoint, artifact, or base model above and send a prompt. Starting a session opens a <code>mode: &quot;sample&quot;</code> trainer.
+              <div>
+                Pick a checkpoint, artifact, or base model above and send a prompt. Starting a session opens a <code>mode: &quot;sample&quot;</code> trainer.
+              </div>
+              <div className="pg-starters" role="group" aria-label="Quick-start prompts">
+                {PLAYGROUND_EXAMPLES.map((ex) => (
+                  <button key={ex.label} type="button" className="btn sm" onClick={() => applyExample(ex)}>
+                    {ex.label}
+                  </button>
+                ))}
+              </div>
             </Empty>
           ) : (
             <div className="pg-turns">
@@ -1030,6 +1179,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
               Message
             </label>
             <textarea
+              ref={promptRef}
               id="pg-prompt"
               className="input textarea"
               rows={3}
@@ -1254,6 +1404,15 @@ const AssistantBubble = ({ label, reply }: { label: string; reply: SlotReply }) 
   const [showLogprobs, setShowLogprobs] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const selected = selectedIdx !== null ? (reply.tokens[selectedIdx] ?? null) : null;
+
+  useEffect(() => {
+    if (selectedIdx === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSelectedIdx(null);
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [selectedIdx]);
 
   return (
     <div className="pg-bubble pg-assistant">

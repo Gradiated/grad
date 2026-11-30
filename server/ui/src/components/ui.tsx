@@ -3,7 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { APIError, errorMessage } from "../lib/api.js";
 import { humanize } from "../lib/format.js";
 import type { PagedList } from "../lib/hooks.js";
-import { Link, navigate } from "../lib/router.js";
+import { Link, navigate, safeUrl } from "../lib/router.js";
 import { IconAlert, IconCheck, IconCopy, IconInbox, IconInfo, IconLink, IconRefresh, IconSearch } from "./icons.js";
 
 // ------------------------------------------------------------ status
@@ -210,16 +210,17 @@ export const SearchBox = ({ value, onChange, placeholder, label }: { value: stri
  * title is a real link (`RowTitle`), so keyboards and screen readers get one.
  */
 export const rowLink = (href: string) => {
+  const safe = safeUrl(href);
   const away = (e: ReactMouseEvent<HTMLTableRowElement>) => (e.target as HTMLElement).closest("a, button, input, label") !== null || (globalThis.getSelection?.()?.toString() ?? "") !== "";
   return {
     className: "clickable",
     onClick: (e: ReactMouseEvent<HTMLTableRowElement>) => {
-      if (away(e)) return;
-      if (e.metaKey || e.ctrlKey) open(href, "_blank", "noopener");
-      else navigate(href);
+      if (!safe || away(e)) return;
+      if (e.metaKey || e.ctrlKey) open(safe, "_blank", "noopener");
+      else navigate(safe);
     },
     onAuxClick: (e: ReactMouseEvent<HTMLTableRowElement>) => {
-      if (e.button === 1 && !away(e)) open(href, "_blank", "noopener");
+      if (safe && e.button === 1 && !away(e)) open(safe, "_blank", "noopener");
     },
   };
 };
@@ -255,10 +256,11 @@ export const CopyButton = ({ text, label = "Copy" }: { text: string; label?: str
 export const CopyLinkButton = ({ url, label = "Copy link" }: { url: string | null | undefined; label?: string }) => {
   const [done, setDone] = useState(false);
   const toast = useToast();
-  if (!url) return null;
+  const safe = safeUrl(url);
+  if (!safe) return null;
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(url);
+      await navigator.clipboard.writeText(safe);
       setDone(true);
       setTimeout(() => setDone(false), 1200);
     } catch {
@@ -266,7 +268,7 @@ export const CopyLinkButton = ({ url, label = "Copy link" }: { url: string | nul
     }
   };
   return (
-    <button type="button" className="btn ghost sm" onClick={() => void copy()} aria-label={label} title={url}>
+    <button type="button" className="btn ghost sm" onClick={() => void copy()} aria-label={label} title={safe}>
       {done ? <IconCheck /> : <IconLink />}
       {done ? "Copied" : label}
     </button>

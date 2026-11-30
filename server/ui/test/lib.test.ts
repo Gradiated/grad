@@ -10,7 +10,7 @@ import { applyEvents, decodeEvent, emptyStream, foldCheckpoints, type RunEvent, 
 import { ago, bytes, compact, dateTime, duration, int, num, pct, plural, toYaml, usd } from "../src/lib/format.js";
 import { guardLocale } from "../src/lib/locale.js";
 import { renderReport } from "../src/lib/report.js";
-import { match } from "../src/lib/router.js";
+import { match, safeUrl } from "../src/lib/router.js";
 import { savedTheme } from "../src/lib/theme.js";
 import { passLabel } from "../src/pages/evals.js";
 import { importPool, poolState, trainPool } from "../src/pages/health.js";
@@ -467,5 +467,29 @@ describe("run comparison", () => {
     expect(countOf(counts, "active")).toBe(3);
     expect(countOf(counts, "stopped")).toBe(2);
     expect(countOf(undefined, "failed")).toBeUndefined();
+  });
+});
+
+describe("safeUrl XSS guard", () => {
+  it("allows relative paths and http(s) URLs and rejects unsafe schemes", () => {
+    expect(safeUrl("/runs/run_1")).toBe("/runs/run_1");
+    expect(safeUrl("https://console.gradiated.com/runs/1")).toBe("https://console.gradiated.com/runs/1");
+    expect(safeUrl("http://127.0.0.1:18787/runs")).toBe("http://127.0.0.1:18787/runs");
+    for (const bad of [
+      null,
+      undefined,
+      "",
+      "   ",
+      "javascript:alert(1)",
+      "JAVASCRIPT:alert(1)",
+      "vbscript:msgbox(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "//evil.example/phish",
+      "/runs/1\nSet-Cookie: a=b",
+      "ftp://example.com/file",
+      "not a url",
+    ]) {
+      expect(safeUrl(bad)).toBeNull();
+    }
   });
 });

@@ -2426,6 +2426,14 @@ details.disclosure:not([open]) > summary.card-header {
   gap: 16px;
 }
 
+.pg-starters {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
 .pg-turns {
   display: grid;
   gap: 14px;

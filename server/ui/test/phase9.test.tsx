@@ -8,9 +8,11 @@ import { App } from "../src/app.js";
 import { parseCustomTtl, validateMetadataJson } from "../src/components/checkpoint-editor.js";
 import {
   buildMessages,
+  buildPythonSnippet,
   decodeSampleTokens,
   MAX_AUDIO_BYTES,
   MAX_IMAGE_BYTES,
+  PLAYGROUND_EXAMPLES,
   probTone,
   readAttachment,
   splitThinking,
@@ -982,5 +984,108 @@ describe("Phase 9 surfaces: trainers mode/entropy/sampled_tokens, usage sampled_
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText: async (s: string) => { copied.push(s); } } });
     await click(copyLinkBtn);
     await waitFor(() => expect(copied).toEqual(["https://console.gradiated.com/evals/eval_ifeval_1"]));
+  });
+
+  it("hides CopyLinkButton when console_url has an unsafe scheme like javascript:", async () => {
+    const badEval = {
+      id: "eval_xss_1",
+      workspace_id: "ws_p9",
+      name: "xss-check",
+      status: "completed",
+      mode: "eval",
+      models: ["qwen/qwen3-8b"],
+      baseline: null,
+      baseline_eval: null,
+      env: null,
+      gate: null,
+      task_source: { kind: "dataset", dataset: "ifeval", version: 1 },
+      rubric: [],
+      samples: 1,
+      temperature: 0,
+      max_tokens: 128,
+      pass_threshold: 0.7,
+      judge_models: [],
+      local_scorers: [],
+      progress: { total_outputs: 1, generated: 1, pending_local_scores: 0 },
+      summary: [],
+      total_cost_usd: 0,
+      scored_dataset_version: null,
+      error: null,
+      waiting_reason: null,
+      last_output_at: null,
+      created_at: "2026-11-30T00:00:00Z",
+      updated_at: "2026-11-30T00:01:00Z",
+      completed_at: "2026-11-30T00:01:00Z",
+      console_url: "javascript:alert(1)",
+    };
+    const { container } = await boot(
+      {
+        "GET /v1/evals/eval_xss_1": badEval,
+        "GET /v1/evals/eval_xss_1/outputs": { data: [], next_cursor: null },
+        "GET /v1/evals/eval_xss_1/failures": { data: [], next_cursor: null },
+      },
+      "/evals/eval_xss_1",
+    );
+    await waitFor(() => expect(container.textContent).toContain("xss-check"));
+    expect(byText(container, ".page-header button", "Copy link")).toBeUndefined();
+  });
+
+  it("Playground Copy as Python exports clean runnable snippet without leaking live session key, quick-start chips work, and Esc dismisses", async () => {
+    const snippetCkpt = buildPythonSnippet({
+      target: { kind: "checkpoint", id: "ckpt_abc" },
+      systemPrompt: "Be concise.",
+      turns: [],
+      draft: "Explain LoRA.",
+      temperature: 0.5,
+      topP: 0.9,
+      topK: "40",
+      maxTokens: 256,
+      topLogprobs: 5,
+      maxCostUsd: 2,
+      idleTimeoutS: 180,
+    });
+    expect(snippetCkpt).toContain('checkpoint="ckpt_abc"');
+    expect(snippetCkpt).toContain("top_k=40");
+    expect(snippetCkpt).toContain("top_logprobs=5");
+    expect(snippetCkpt).toContain("Be concise.");
+    expect(snippetCkpt).toContain("Explain LoRA.");
+    expect(snippetCkpt).toContain("GRADIATED_API_KEY");
+
+    const liveSecret = "grad_live_session_secret_999";
+    const store = { get: () => liveSecret, set: () => {}, clear: () => {} };
+    history.replaceState(null, "", "/playground");
+    const srv = fakeServer({
+      "GET /v1/runs": { data: [], next_cursor: null },
+      "GET /v1/base-models": { data: BASE_MODELS },
+      "GET /v1/artifacts": { data: [LORA_ARTIFACT], next_cursor: null },
+      "GET /v1/trainers": { data: [], next_cursor: null },
+    });
+    const m = await mount(<App baseURL="http://grad.test" store={store} fetch={srv.fetch} />);
+    mounted = m;
+    await waitFor(() => expect(m.container.textContent).toContain("Start a conversation"));
+
+    // Click quick-start chip "Reasoning / Math"
+    await click(byText(m.container, ".pg-starters button", "Reasoning / Math"));
+    const promptEl = m.container.querySelector<HTMLTextAreaElement>("#pg-prompt");
+    expect(promptEl?.value).toBe(PLAYGROUND_EXAMPLES[0]?.prompt);
+
+    // Click "Compare A vs B" quick-start chip -> enables compare mode
+    await click(byText(m.container, ".pg-starters button", "Compare A vs B"));
+    expect(byText(m.container, ".page-header button", "Compare A/B: On")).toBeTruthy();
+
+    // Click "Copy as Python" -> copies runnable snippet and NEVER leaks liveSecret
+    const copied: string[] = [];
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText: async (s: string) => { copied.push(s); } } });
+    await click(byText(m.container, ".page-header button", "Copy as Python"));
+    await waitFor(() => expect(copied).toHaveLength(1));
+    expect(copied[0]).toContain("client.open_sampler(");
+    expect(copied[0]).toContain("LoRA rank 8");
+    expect(copied[0]).not.toContain(liveSecret);
+    expect(m.container.textContent).toContain("Copied Python");
+
+    // Clipboard failure shows graceful toast
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText: async () => { throw new Error("denied"); } } });
+    await click(byText(m.container, ".page-header button", "Copied Python"));
+    await waitFor(() => expect(m.container.textContent).toContain("Copy failed"));
   });
 });

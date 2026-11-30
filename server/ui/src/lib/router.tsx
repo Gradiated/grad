@@ -11,9 +11,25 @@ const current = (): Location => ({ path: location.pathname.replace(/\/+$/, "") |
 
 const RouterContext = createContext<Location>({ path: "/", query: new URLSearchParams() });
 
+/** Returns a safe relative (`/…`) or `http(s):` URL; rejects `javascript:`, `vbscript:`, `data:`, protocol-relative `//`, and control characters. */
+export const safeUrl = (url: string | null | undefined): string | null => {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (trimmed.startsWith("/")) return trimmed.startsWith("//") ? null : trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? trimmed : null;
+  } catch {
+    return null;
+  }
+};
+
 export const navigate = (to: string, opts: { replace?: boolean } = {}): void => {
-  if (opts.replace) history.replaceState(null, "", to);
-  else history.pushState(null, "", to);
+  const safe = safeUrl(to);
+  if (!safe) return;
+  if (opts.replace) history.replaceState(null, "", safe);
+  else history.pushState(null, "", safe);
   dispatchEvent(new PopStateEvent("popstate"));
 };
 
@@ -72,14 +88,19 @@ export const setQuery = (updates: Record<string, string | undefined>, opts: { re
 };
 
 export const Link = ({ href, children, ...rest }: AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) => {
+  const safe = safeUrl(href);
   const onClick = (e: MouseEvent<HTMLAnchorElement>) => {
     rest.onClick?.(e);
+    if (!safe) {
+      e.preventDefault();
+      return;
+    }
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
-    navigate(href);
+    navigate(safe);
   };
   return (
-    <a {...rest} href={href} onClick={onClick}>
+    <a {...rest} href={safe ?? "#"} onClick={onClick}>
       {children}
     </a>
   );
