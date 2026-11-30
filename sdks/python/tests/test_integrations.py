@@ -461,8 +461,13 @@ class VerifiersIntegrationTests(unittest.TestCase):
             self.assertIn("0.3.9", str(ctx2.exception))
             self.assertIn("verifiers.v1", str(ctx2.exception))
 
-        # Future 0.5.0 -> RuntimeError
+        # Future 0.5.0 with verifiers.v1 warns & works; without verifiers.v1 -> RuntimeError
         with stub_verifiers(version="0.5.0", include_v1=True):
+            with self.assertWarns(UserWarning) as warn_ctx:
+                env05 = from_verifiers(dummy)
+            self.assertIsInstance(env05, VerifiersEnvironment)
+            self.assertIn("0.5.0", str(warn_ctx.warning))
+        with stub_verifiers(version="0.5.0", include_v1=False):
             with self.assertRaises(RuntimeError) as ctx3:
                 from_verifiers(dummy)
             self.assertIn("0.5.0", str(ctx3.exception))
@@ -768,11 +773,15 @@ class VerifiersIntegrationTests(unittest.TestCase):
         class DummyEnv:
             pass
 
-        # Prereleases of 0.4.0 (< 0.4.0), 0.5.0 prereleases, and unparseable versions must be rejected.
-        for bad_ver in ("0.4.0a1", "0.4.0rc1", "0.4.0.dev0", "0.5.0a1", "0.5.0.dev0", "not-a-version"):
+        # Prereleases of 0.4.0 (< 0.4.0) and unparseable versions must be rejected; 0.5.0 prereleases with v1 warn & work.
+        for bad_ver in ("0.4.0a1", "0.4.0rc1", "0.4.0.dev0", "not-a-version"):
             with self.subTest(bad_ver=bad_ver), stub_verifiers(version=bad_ver):
                 with self.assertRaises(RuntimeError):
                     from_verifiers(DummyEnv())
+        for newer_ver in ("0.5.0a1", "0.5.0.dev0"):
+            with self.subTest(newer_ver=newer_ver), stub_verifiers(version=newer_ver):
+                with self.assertWarns(UserWarning):
+                    self.assertIsInstance(from_verifiers(DummyEnv()), VerifiersEnvironment)
 
         # Post/prereleases strictly inside >=0.4.0,<0.5.0 are accepted.
         for ok_ver in ("0.4.0", "0.4.1rc1", "0.4.2.dev0", "0.4.1.post1"):

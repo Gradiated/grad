@@ -84,10 +84,17 @@ Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Mig
   - **`inspect-ai` model provider (`grad.integrations.inspect_ai`, extra `grad-sdk[inspect]`):**
     `GradInspectModel`, `grad_model(...)`, and `@modelapi(name="grad")` registration run `inspect eval` against a
     live `Snapshot`, `Trainer`, or OpenAI-compatible `grad` endpoint without adding required dependencies.
-  - **Pinned `verifiers` v1 environment adapter (`grad.integrations.verifiers`, extra `grad-sdk[verifiers]`):**
-    `from_verifiers(vf_env)` wraps `verifiers.v1` environments (`verifiers>=0.4.0,<0.5.0`, rejecting legacy v0
-    `<0.4.0`) as native `grad.Environment` instances compatible with `rollout_groups`, `with_advantages`, `PPO`,
-    and `client.evals.create(env=...)`.
+  - **`verifiers` v1 environment adapter (`grad.integrations.verifiers`, extra `grad-sdk[verifiers]`):**
+    `from_verifiers(vf_env)` wraps `verifiers.v1` environments as native `grad.Environment` instances compatible
+    with `rollout_groups`, `with_advantages`, `PPO`, and `client.evals.create(env=...)`, automatically exposing
+    group-level `score_group` methods and plural-argument group rubric functions as `grad.GroupScorer` items on
+    `env.rubric` (and `env.group_scorer()`). Added `run_verifiers_via_proxy(...)`, `VerifiersProxyRunner`, and
+    `VerifiersEnvironment.run_via_proxy(...)` to run custom `vf_env.rollout()` / `a_rollout()` loops through a
+    loopback `SnapshotProxy` (using `openai.AsyncOpenAI`/`openai.OpenAI` when installed or a zero-dependency
+    `httpx` OpenAI-compatible shim otherwise) with automatic `continue` token alignment and full per-rollout +
+    group rubric scoring. Replaced the rigid `<0.5.0` hard crash with a forward-compatible structural
+    `verifiers.v1` guard (hard-rejecting legacy `<0.4.0` and missing/incompatible `verifiers.v1`, warning and
+    proceeding on `>=0.5.0` when `verifiers.v1` is compatible).
 - **Trainer phase 2 across all four SDKs (Python, TypeScript, Go, Rust):** `losses.ImportanceSampling`,
   `losses.PPO(clip_low, clip_high)`, `Datum` `sampling_logprobs`/`advantages`, `temperature` on
   `forward`/`forward_backward`, `forward(weights="snapshot:<seq>")`, `trainer.snapshot()` (`Snapshot` with

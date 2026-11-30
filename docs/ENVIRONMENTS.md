@@ -312,13 +312,22 @@ Wrap any Prime `verifiers.v1` environment (`Env`, `SingleTurnEnv`, `MultiTurnEnv
 
 ```python
 import verifiers.v1 as vf
-from grad.integrations.verifiers import from_verifiers
+from grad.integrations.verifiers import from_verifiers, run_verifiers_via_proxy
 
 env = from_verifiers(vf_env)
 groups = env.rollout_groups(trainer, group_size=8)
 batch = grad.with_advantages(groups)
 ev = client.evals.create(env=env, models=[trainer], samples=3).wait()
+
+# For custom vf_env.rollout() / a_rollout() loops that drive their own OpenAI client:
+proxy_groups = run_verifiers_via_proxy(vf_env, trainer, group_size=8)
+# (or env.run_via_proxy(trainer, group_size=8))
+batch = grad.with_advantages(proxy_groups)
+trainer.forward_backward(batch, loss=losses.PPO())
 ```
 
-- Install the optional extra with `pip install 'grad-sdk[verifiers]'`, pinned to `verifiers>=0.4.0,<0.5.0` (the v1 API introduced when Prime removed the legacy v0 API in `0.4.0`). Legacy `verifiers<0.4.0` is rejected with a clear `RuntimeError`.
+- **Group-level rubrics (`score_group` → `grad.GroupScorer`):** when a `verifiers.v1` rubric defines a custom `score_group(...)` method or group-scoped rubric functions taking plural arguments (`completions`, `states`, `answers`, `infos`, `prompts`, `tasks`), `VerifiersEnvironment` automatically exposes them as `GroupScorer` items on `env.rubric` (and `env.group_scorer()`), scoring entire groups natively in both `env.rollout_groups(...)` and `client.evals.create(env=...)` while preserving 100% backward compatibility with single-rollout `score_rollout` / `funcs` rubrics.
+- **Custom `rollout()` / `a_rollout()` proxy runner:** `run_verifiers_via_proxy(vf_env, snapshot, tasks=..., group_size=...)` (and `VerifiersProxyRunner` / `env.run_via_proxy(...)`) opens a loopback `SnapshotProxy`, isolates each rollout with its own `X-Grad-Session`, passes `openai.AsyncOpenAI`/`openai.OpenAI` when installed (or a zero-dependency `httpx` OpenAI-compatible client shim otherwise), captures exact `continue`-aligned `Trajectory` objects with `sampling_logprobs`, and attaches both per-rollout and group-level rubric scores.
+- **Structural `verifiers.v1` guard:** install the optional extra with `pip install 'grad-sdk[verifiers]'`. Legacy `verifiers<0.4.0` (removed v0 API) and missing/incompatible `verifiers.v1` modules are rejected with a clear `RuntimeError`; newer `verifiers>=0.5.0` releases that expose a compatible `verifiers.v1` interface emit a `UserWarning` and proceed without crashing.
+
 
