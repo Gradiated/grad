@@ -1,52 +1,39 @@
-# Cloud mode
+# Cloud Mode
 
-How grad-server runs as Gradiated Cloud's training plane. Everything here is
-off unless `AUTH_MODE=cloud`, `BILLING_MODE=cloud` or one of the `GRAD_CLOUD_*`
-settings is set; a self-hosted server never reads them. Cloud plugs in through
-the adapters in `server/api/src/cloud/`; the Postgres queue, the pull workers
-and the public API are the same code as self-hosted.
-
-The product side of every contract below is implemented in the Gradiated
-product repo; `server/api/test/fixtures/fake-cloud-api.ts` is a working fake of
-all of it, used by the server tests and by `tests/harness/stack.ts --cloud`.
+Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. Everything described here is inactive unless `AUTH_MODE=cloud`, `BILLING_MODE=cloud`, or a `GRAD_CLOUD_*` variable is set — self-hosted deployments never read these settings.
 
 ## Settings
 
-| Setting | Needed for | What it is |
+| Setting | Needed for | What it does |
 | --- | --- | --- |
-| `AUTH_MODE=cloud` | auth | API keys from the product's auth view, console JWTs. `/v1/keys` is not used. |
-| `GRAD_CLOUD_AUTH_DATABASE_URL` | `AUTH_MODE=cloud` | Read-only Postgres URL of the product database (role `grad_auth_reader`, `SELECT` on `auth_principals_v1` only). With `PGSSLROOTCERT` (Helm `database.caBundle`) it is verified like `DATABASE_URL` ([Postgres TLS](SELF_HOSTING.md#postgres-tls)). |
-| `GRAD_CLOUD_JWKS_URL` | `AUTH_MODE=cloud` | The control plane's JWKS, e.g. `https://cloud.example.com/.well-known/jwks.json`. |
-| `GRAD_CLOUD_JWT_ISSUER` | `AUTH_MODE=cloud` | The tokens' `iss`, e.g. `https://cloud.example.com`. |
-| `BILLING_MODE=cloud` | billing | Balance checks, usage push, the price list. |
-| `GRAD_CLOUD_BILLING_URL` | `BILLING_MODE=cloud` | Billing's base URL on the product's internal API, e.g. `https://cloud.example.internal/billing`; grad calls `/check` and `/usage-events` under it. |
-| `GRAD_CLOUD_PRICES_URL` | `BILLING_MODE=cloud` | The price list's full URL, e.g. `https://cloud.example.internal/billing/prices?product=training`. |
-| `CLOUD_SERVICE_TOKEN` | `BILLING_MODE=cloud`, gateway evals | grad's bearer token for the product's internal API. |
-| `CLOUD_INTERNAL_API_URL` | gateway evals, the `gradiated` source | The product's internal API, e.g. `https://cloud.example.internal`; grad calls the `/api/internal/v1/training/...` paths below under it. |
-| `GRAD_CLOUD_TRACES_ENABLED` | the `gradiated` source | Default `false`: the product's trace pull (`{CLOUD_INTERNAL_API_URL}/api/internal/v1/training/traces:pull`) isn't shipped yet, so the `gradiated` source answers `501 source_unavailable` ("coming soon on Gradiated Cloud") at create and sync instead of failing at sync time. Set `true` once the product serves it. |
-| `GRAD_CLOUD_GATEWAY_URL` | evals | The inference gateway's OpenAI-compatible base URL. On the API: evals are allowed (no `GRAD_INFERENCE_BASE_URL`; with `BILLING_MODE=cloud` that one is refused). On eval workers: where they call. |
-| `GRAD_CLOUD_GATEWAY_TOKEN` | eval workers | The gateway service credential. Only eval workers hold it. |
-| `INTERNAL_PORT` | workspace hooks, pins | The internal listener (ClusterIP only). With `AUTH_MODE=cloud` it serves the product's routes below; lease-token minting is mounted too only with `lease` worker auth and `GRAD_ORCHESTRATOR_KEYS_JSON`. Helm: `api.internalPort`, served by the ClusterIP Service `<fullname>-internal`. |
-| `GRAD_WORKSPACE_PURGE_DELAY_SECONDS` | | Delay between a workspace delete and its purge (default 7 days). |
-| `GRAD_CORS_ORIGINS` | the console | Comma-separated browser origins allowed on `/v1` (exact `https://host[:port]`; `http` only for localhost). Default: CORS off. |
-| `GRAD_SECRETS_KMS_KEY_ID` | secrets | An AWS KMS key id, ARN or alias: workspace secrets use envelope encryption. Credentials and region come from the AWS chain (Pod Identity); `AWS_ENDPOINT_URL_KMS` overrides the endpoint. |
+| `AUTH_MODE=cloud` | auth | Validates API keys via the Cloud auth view and console JWTs via JWKS. Disables `/v1/keys`. |
+| `GRAD_CLOUD_AUTH_DATABASE_URL` | `AUTH_MODE=cloud` | Read-only Postgres URL for the product database (`SELECT` on `auth_principals_v1` only). Verified by `PGSSLROOTCERT` like `DATABASE_URL` ([Postgres TLS](SELF_HOSTING.md#postgres-tls)). |
+| `GRAD_CLOUD_JWKS_URL` | `AUTH_MODE=cloud` | Control plane JWKS URL (e.g. `https://cloud.example.com/.well-known/jwks.json`). |
+| `GRAD_CLOUD_JWT_ISSUER` | `AUTH_MODE=cloud` | Expected `iss` claim for console and service JWTs. |
+| `BILLING_MODE=cloud` | billing | Enables balance checks, price list sync, and usage event export. |
+| `GRAD_CLOUD_BILLING_URL` | `BILLING_MODE=cloud` | Internal billing API base URL (`POST /check` and `POST /usage-events`). |
+| `GRAD_CLOUD_PRICES_URL` | `BILLING_MODE=cloud` | Full URL for the training/inference price list JSON. |
+| `CLOUD_SERVICE_TOKEN` | `BILLING_MODE=cloud`, gateway evals | Bearer token authenticating `grad-server` to the product's internal API. |
+| `CLOUD_INTERNAL_API_URL` | gateway evals, the `gradiated` source | Product internal API base URL (`/api/internal/v1/training/...`). |
+| `GRAD_CLOUD_TRACES_ENABLED` | the `gradiated` source | Default `false` (`gradiated` sources return `501 source_unavailable`). Set `true` when the product trace-pull endpoint is live. |
+| `GRAD_CLOUD_GATEWAY_URL` | evals | OpenAI-compatible inference gateway URL. Required on both API and eval workers (mutually exclusive with `GRAD_INFERENCE_BASE_URL` in Cloud billing mode). |
+| `GRAD_CLOUD_GATEWAY_TOKEN` | eval workers | Service credential for the inference gateway (provided to eval workers only). |
+| `INTERNAL_PORT` | workspace hooks, pins | ClusterIP-only internal listener port (Helm: `api.internalPort`, Service `<fullname>-internal`). Serves Cloud internal routes and/or lease-token minting. |
+| `GRAD_WORKSPACE_PURGE_DELAY_SECONDS` | | Grace period before purging a deleted workspace (default 7 days). |
+| `GRAD_CORS_ORIGINS` | the console | Comma-separated allowed browser origins on `/v1` (`https://host[:port]`; `http` for localhost only). Off by default. |
+| `GRAD_SECRETS_KMS_KEY_ID` | secrets | AWS KMS key ID, ARN, or alias for envelope-encrypting workspace secrets (uses AWS credential chain / Pod Identity; `AWS_ENDPOINT_URL_KMS` overrides endpoint). |
 
-Plain `http://` Cloud URLs are allowed only to loopback and to in-cluster
-Services (`*.svc`, `*.svc.cluster.local`); anything else must be `https://`.
-In Helm these are the `cloud.*` values and the `cloud-auth-database-url`,
-`cloud-service-token` and `cloud-gateway-token` keys of the grad Secret.
+Plain `http://` Cloud URLs are permitted only for loopback and in-cluster Services (`*.svc`, `*.svc.cluster.local`); all other URLs must use `https://`. In Helm, configure these under `cloud.*` and store credentials in the `grad` Secret (`cloud-auth-database-url`, `cloud-service-token`, `cloud-gateway-token`).
 
-## Auth
+## Authentication
 
-`server/api/src/cloud/auth.ts`. A bearer token is, in order:
+Bearer tokens on `/v1` are resolved in order:
 
-1. a worker credential (static key, Kubernetes service account or lease
-   token, as self-hosted). A JWT whose `iss` is `GRAD_CLOUD_JWT_ISSUER` skips
-   this step, so console requests never cause a TokenReview;
-2. a JWT, verified locally against the JWKS;
-3. otherwise a `grad_` API key, looked up in the auth view.
+1. **Worker credentials** (`static`, `kubernetes`, or `lease`). JWTs matching `GRAD_CLOUD_JWT_ISSUER` bypass worker auth so console traffic never triggers a Kubernetes TokenReview.
+2. **Console JWTs** verified locally against `GRAD_CLOUD_JWKS_URL`.
+3. **`grad_` API keys** looked up against `auth_principals_v1`.
 
-### API keys: `auth_principals_v1`
+### API keys (`auth_principals_v1`)
 
 ```sql
 SELECT api_key_id::text, org_id::text, org_slug, workspace_id::text,
@@ -54,275 +41,103 @@ SELECT api_key_id::text, org_id::text, org_slug, workspace_id::text,
   FROM auth_principals_v1 WHERE key_hash = $1   -- sha256(token), bytea
 ```
 
-- No row, or `expires_at <= now()`: 401. `status <> 'active'` (organization
-  suspended, workspace archived, creator no longer an active member): 403
-  `workspace_suspended`.
-- Answers are cached in-process by token hash: 5 s when found, 5 s when not
-  (and for 403), at most 10,000 entries (least recently used goes). Revocation
-  therefore takes effect within 5 s. There is no LISTEN/NOTIFY or Redis.
-  Concurrent requests with the same key share one query.
-- The view's pool: 4 connections per replica, 2 s connect and statement
-  timeouts. The database unreachable (a failover, a network blip): each
-  key's last answer, found or refused, stands in for up to 5 minutes, never
-  past the key's own `expires_at`; a revocation made meanwhile applies on the
-  first lookup after the view is back. A key with no answer in the last 5
-  minutes: 503 `auth_unavailable` (auth fails closed). Lookups are counted on
-  `grad_cloud_auth_lookups_total{result}` (`stale` when a last answer was
-  reused).
+- Missing or expired rows return `401`; non-`active` status returns `403 workspace_suspended`.
+- Lookups cache for 5 s per replica (revocations apply within 5 s). During an auth DB outage, previously seen keys reuse their last answer for up to 5 min (never past `expires_at`); unseen keys fail closed with `503 auth_unavailable`.
 
-### Console JWTs
+### Console JWTs and roles
 
-Issued by the product's control plane and sent as `Authorization: Bearer`
-(never cookies).
+- Sent via `Authorization: Bearer` (never cookies). Requires `alg` in `EdDSA`/`ES256`/`RS256` (≥ 2048-bit), `kid`, `iss = GRAD_CLOUD_JWT_ISSUER`, `aud` containing `training`, `sub = user:<id>`, `ws`, `org`, `role` (`admin` \| `member`), and `exp` at most 1 hour ahead. Service JWTs (`sub = service:<name>`) are rejected on the public API.
+- JWKS refreshes in the background every 10 min and on unknown `kid` (throttled to 30 s).
 
-- Header: `alg` EdDSA, ES256 or RS256 (≥ 2048-bit), and the JWK's key type
-  must be that algorithm's; `kid` required; `crit` refused.
-- Claims: `iss` = `GRAD_CLOUD_JWT_ISSUER`, `aud` contains `training`, `exp`
-  and `nbf` with 60 s of skew, `sub` = `user:<id>`, `ws` (the workspace),
-  `org`, `role` (`admin` | `member`), optional `scopes` (narrowing). The
-  product issues them for 10 minutes; an `exp` more than an hour ahead is
-  refused (console and service tokens alike).
-- The JWKS is fetched once, cached, re-fetched every 10 minutes in the
-  background (a slow or failing JWKS never delays a request the cached keys
-  can answer, and a failure keeps them) and on an unknown `kid` (at most once
-  per 30 s, counted apart from the periodic refresh, so a key rotated in just
-  after one verifies at once). If it can't be fetched and none is cached: 503
-  `auth_unavailable`.
-- `sub = service:<name>` tokens (below) are refused on the public API.
-
-### Roles
-
-| Role | grad scopes |
+| Role | Effective scopes |
 | --- | --- |
-| `admin` | `admin` (every workspace scope) |
-| `member` | `datasets:read/write`, `runs:read/write` (evals included), `artifacts:read/write`, `sources:read` |
+| `admin` | Full workspace access (`admin`), including secrets and trace sources |
+| `member` | `datasets:read/write`, `runs:read/write` (including evals and trainers), `artifacts:read/write`, `sources:read` |
 
-Secrets and source writes are admin-only. A key's or token's non-empty
-`scopes` are intersected with its role's.
+Non-empty `scopes` on a key or JWT further narrow the role's permissions.
 
 ## Billing
 
-`server/api/src/cloud/billing.ts`, `prices.ts`, and the exporter in
-`services/usage.ts`.
-
 ### Price list
 
-`GET GRAD_CLOUD_PRICES_URL` (bearer `CLOUD_SERVICE_TOKEN`) →
-`{price_version, skus: [{sku, unit, price_nano_usd_per_mtok}]}`, with an
-`ETag`. grad fetches it at boot and from the maintenance tick every 5 minutes
-with `If-None-Match`; a failure backs off (30 s, doubling to 5 min) and keeps
-the last good list. After 24 h without a good answer, new runs and evals get
-503 `billing_unavailable`. The list lives in each replica's memory: a replica
-that boots while the endpoint is down has none, so its model lookups (plans,
-creates, `/v1/base-models`) answer 503 `billing_unavailable` and it retries
-every 30 s until it gets one. Running work is unaffected: runs bill at the
-price they were created with.
+`grad-server` polls `GRAD_CLOUD_PRICES_URL` (with `ETag`) every 5 minutes and keeps the last valid list in memory for up to 24 hours on outage (after 24 h or on a cold boot during an outage, plans, creates, and `/v1/base-models` return `503 billing_unavailable`).
 
-- A model trains at `train:<catalog id>`; on Cloud only models with that SKU
-  are offered (`/v1/base-models`), and plans and costs use its price.
-- Judges and eval targets are estimated at `inference:<model>`; a judge
-  without one is refused (422 `unknown_judge_model`).
-- A run records the `price_version` it was created with, and its usage rows
-  bill at that version and price whatever the list says later.
+- Only catalog models with a `train:<id>` SKU appear in `/v1/base-models`.
+- Eval targets and judges price via `inference:<model>` (missing judge SKUs fail `422 unknown_judge_model`).
+- Each run and trainer pins its creation `price_version` and bills at that price for its lifetime.
 
-### Balance check and stop on balance
+### Balance checks
 
-`POST {GRAD_CLOUD_BILLING_URL}/check {workspace_id, estimated_amount_nano_usd}`
-→ `{allowed}` or `{allowed: false, reason: insufficient_balance | suspended}`.
+`POST {GRAD_CLOUD_BILLING_URL}/check` (`{workspace_id, estimated_amount_nano_usd}`) runs:
+- On run, eval, trainer, and resume creation (`403 billing_denied` if refused, `503 billing_unavailable` if unreachable).
+- On running heartbeats (cached 30 s per workspace): an exhausted balance checkpoints and stops the run as `stopped_balance` (or parks an active trainer), resumable after top-up. Billing outages never stop active runs.
 
-- At run, eval and resume create: refused → 403 `billing_denied`; unknown
-  workspace (404) is refused too; billing down → 503 `billing_unavailable`.
-- At every heartbeat of a running run (estimate 0, cached 30 s per
-  workspace): refused → `should_stop: insufficient_balance` → the run
-  checkpoints and ends `stopped_balance`, resumable once the workspace can pay.
-  A billing outage never stops running work. Each replica asks at most once
-  per workspace at a time, so a slow billing service sees one call per
-  workspace, not one per heartbeat.
+### Usage export
 
-### Usage push
+Training and trainer rows in `grad_usage` export in batches of up to 500 to `POST {GRAD_CLOUD_BILLING_URL}/usage-events`, deduplicated by `event_id` (`amount_nano_usd = (quantity × price_nano_usd_per_mtok + 500000) / 1000000`, capped at `max_cost_usd`).
 
-Every `grad_usage` row grad bills (`billed_by = grad`: training) becomes one
-usage event. A run's rows never add up to more than its `max_cost_usd`: the
-step that carries a run past its cap is billed only up to the cap, though the
-run's `tokens_processed` and `cost_usd` count the whole step.
+- On transient failures (5xx/timeouts), rows remain safely in Postgres and retry indefinitely with backoff (15 s–5 min). Monitor `grad_usage_export_lag_seconds`, `grad_usage_export_pending_rows`, and `grad_usage_export_failures_total`.
+- On permanent per-row refusals (`422` / `409`), the offending row is parked (`parked_code`, `parked_at`) so the rest of the stream continues exporting, triggering `GradUsageRowsParked`.
 
-```json
-{"event_id": "training:run-usage:<run_id>:<attempt>:<tokens_through>",
- "workspace_id": "…", "product": "training", "sku": "train:qwen/qwen3-8b",
- "quantity": 1048576, "amount_nano_usd": 2097152000, "price_version": "pv_…",
- "occurred_at": "…", "subject_id": "run_…", "tags": {"attempt": "1", "recipe_kind": "sft"}}
-```
+### Parked usage rows
 
-`amount_nano_usd = (quantity × price_nano_usd_per_mtok + 500000) / 1000000`
-(integer, half up), the same formula billing checks. Events go in batches of
-up to 500 to `POST {GRAD_CLOUD_BILLING_URL}/usage-events`; billing deduplicates
-by `event_id`, so a replay is free.
-
-- The exporter runs in the maintenance tick of every replica. Its cursor
-  (`grad_usage_export`, a `(txid, seq)` pair) is locked `FOR UPDATE SKIP
-  LOCKED`, so one replica pushes at a time, and it reads only rows from
-  transactions older than every open one, so a late commit is never skipped.
-  A transaction left open anywhere on the Postgres cluster therefore delays
-  the export until it ends.
-- Ingest down or failing (5xx, timeouts, anything but 422/409): training
-  goes on, the rows stay in the ledger, and the push retries forever with
-  backoff (15 s doubling to 5 min). Nothing is dropped. Watch
-  `grad_usage_export_lag_seconds` (age of the oldest unpushed row) and
-  `grad_usage_export_pending_rows`; `grad_usage_export_failures_total` counts
-  failed pushes. Starting runs against a balance that lags the backlog is the
-  accepted risk (the balance check sees only pushed usage).
-- Ingest refusing a row for good (422, e.g. `price_mismatch` or
-  `unknown_workspace`; 409 `event_conflict`): the exporter parks the row the
-  refusal names (`event_id`; a refusal that names none is narrowed down by
-  pushing the batch one row at a time) and pushes the rest at once, with no
-  backoff. More than 20 single-row refusals naming no `event_id` in one tick
-  mean billing is refusing the envelope, not rows: the export stops
-  narrowing, parks nothing from that batch, logs an error, counts a failure
-  on `grad_usage_export_failures_total` and backs off like an ingest outage
-  (`GradUsagePushLagging` fires if it lasts). A parked row keeps its place in `grad_usage` with `parked_code`
-  (the refusal code) and `parked_at`, is never deleted and never pushed again
-  by itself. `grad_usage_parked_rows` counts them, and the `GradUsageRowsParked`
-  alert (`warning`) fires while any exist.
-
-#### Parked usage rows
-
-List them, fix the cause on the billing side (a price version or SKU it
-lacks, a workspace it doesn't know), then retry by hand. Re-stamping `txid`
-puts a row ahead of the export cursor again, so the next maintenance tick
-pushes it like a new row; if billing refuses it again it is parked again.
+Inspect parked rows, resolve the billing-side mismatch (such as a missing SKU or price version), then re-stamp `txid` to re-enqueue them for export:
 
 ```sql
 SELECT seq, idempotency_key, workspace_id, sku, price_version, parked_code, parked_at
   FROM grad_usage WHERE parked_at IS NOT NULL ORDER BY seq;
 
--- Retry all of them (or add AND seq IN (...)):
+-- Re-enqueue all parked rows (or filter with AND seq IN (...)):
 UPDATE grad_usage SET parked_code = NULL, parked_at = NULL, txid = pg_current_xact_id()
  WHERE parked_at IS NOT NULL;
 ```
 
-## Evals
+## Gateway evals
 
-Evals run on eval workers (`grad-server worker --kinds eval`). Without
-`GRAD_CLOUD_GATEWAY_URL` on a `BILLING_MODE=cloud` server, eval plans and
-creates answer `501 inference_unavailable` ("Evals aren't available on
-Gradiated Cloud yet"), naming no server setting. With it set they call the
-gateway:
+With `GRAD_CLOUD_GATEWAY_URL` set, eval workers send completions to `{GRAD_CLOUD_GATEWAY_URL}/chat/completions` with `Authorization: Bearer <GRAD_CLOUD_GATEWAY_TOKEN>`, `X-Gradiated-Workspace`, `X-Gradiated-Source: eval`, and `X-Gradiated-Eval-Id`.
 
-```
-POST {GRAD_CLOUD_GATEWAY_URL}/chat/completions
-Authorization: Bearer <GRAD_CLOUD_GATEWAY_TOKEN>
-X-Gradiated-Workspace: <workspace id>
-X-Gradiated-Source: eval
-X-Gradiated-Eval-Id: ev_…
-```
-
-- The gateway authorizes and bills the call as that workspace in its
-  low-priority eval lane (its own per-workspace limit, shed first with `429
-  eval_lane_limited`). The worker retries 408, 425, 429 and 5xx six times
-  with backoff from 1 s (at least the response's `Retry-After`, up to 60 s).
-  None of what follows is stored as an output error or a zero judge score,
-  and the worker keeps its lease throughout:
-  - Cold pool: a call that finds its model's pool at zero is held by the
-    gateway for up to 90 s while the pool wakes (grad's gateway timeout is
-    120 s), then answered `503 capacity_unavailable` with `Retry-After`. The
-    client never retries that itself: the call sleeps the `Retry-After` (at
-    most 5 min) and tries again.
-  - Full lane: a call still refused with 429 after the client's retries
-    sleeps the `Retry-After` and tries again.
-  - Both wait for up to `GRAD_EVAL_CAPACITY_WAIT_SECONDS` (eval worker,
-    default 720) per call without spending an attempt; `GET /v1/evals/{id}`
-    shows `waiting_reason: "capacity_unavailable"` or `"rate_limited"`
-    meanwhile. Past the wait the eval fails once with that as its error.
-  - Outage (5xx or unreachable past the client's retries): the call retries
-    in place (2 s doubling to 30 s; `waiting_reason: "inference_unavailable"`).
-    After 10 minutes down the worker hands the attempt back (`abandoned`,
-    counted against `MAX_ATTEMPTS`); the next attempt resumes after the
-    outputs already stored, and an eval whose gateway stays down through
-    every attempt fails with the outage as its error.
-- Models: the gateway matches ids exactly, so grad sends each catalog
-  model's canonical-case serving id: its `serving_id` in
-  `GRAD_EXTRA_MODELS_JSON`, else its Hugging Face repo, else its id as
-  configured (`qwen/qwen3-8b` is called as `Qwen/Qwen3-8B`; judges such as
-  `anthropic/claude-sonnet-5-5` as `GRAD_JUDGE_MODELS_JSON` spells them, or
-  lowercase when only the price list knows them). grad's own ids, price
-  lookups and SKUs (`inference:qwen/qwen3-8b`) stay lowercase. An artifact target (`name@version`) is
-  published as an eval-only Version when the eval is created:
-  `POST {CLOUD_INTERNAL_API_URL}/api/internal/v1/training/eval-versions
-  {workspace_id, artifact_id}` → `{model: "<org_slug>/<name>/<version>"}`,
-  and the eval calls that name. The product copies the whole bundle on an
-  artifact's first call, so grad allows it 10 minutes (an eval create of a
-  large artifact can take that long once) and retries a 5xx or unreachable
-  answer (the call is idempotent per workspace and artifact, and so is a
-  retried create with the same Idempotency-Key). 404/409/422 there → 422
-  `artifact_not_servable`; still unreachable → 503 `inference_unavailable`.
-- Checkpoint evals during training (`recipe.evals`) aren't supported on
-  Cloud: a checkpoint has no eval-only Version, so creating or planning
-  such a run answers `422 checkpoint_evals_unsupported_on_cloud`, with or
-  without the gateway. Evaluate
-  the run's artifact after training instead.
-- The gateway bills these tokens. grad records the eval's usage rows with
-  `billed_by: gateway` (shown in `/v1/usage`) and never pushes them.
+- **Artifact targets:** creating an eval against an artifact calls `POST {CLOUD_INTERNAL_API_URL}/api/internal/v1/training/eval-versions` to publish an eval-only version (up to 10 min timeout for first-time bundle copy; idempotent per workspace and artifact).
+- **Cold pools and rate limits:** workers sleep `Retry-After` and wait in place up to `GRAD_EVAL_CAPACITY_WAIT_SECONDS` (default 720 s), surfacing `waiting_reason` (`capacity_unavailable`, `rate_limited`, or `inference_unavailable`) without storing error outputs or burning attempts.
+- **Checkpoint evals:** `recipe.evals` during training is unsupported in Cloud mode (`422 checkpoint_evals_unsupported_on_cloud`); evaluate the final or promoted artifact instead.
+- **Billing:** gateway-billed eval rows appear in `/v1/usage` with `billed_by: "gateway"` and are not re-exported by `grad`.
 
 ## The internal listener
 
-The product calls grad on `INTERNAL_PORT` (never on the public port; Helm:
-`api.internalPort`, served by the ClusterIP Service `<fullname>-internal`
-and kept out of the Ingress; `networkPolicy.internalIngressFrom` names who
-may reach it). The listener mounts each route group only when it is
-configured: these Cloud routes with `AUTH_MODE=cloud`, the lease-token
-routes with `lease` worker auth plus an orchestrator key; anything else is
-404. grad refuses to start with `INTERNAL_PORT` set and neither group
-configured. The Cloud routes need no lease worker auth. Callers send
-**service JWTs** from the same key set as console tokens: `sub =
-service:<name>`, `aud = training`, `ws` = the workspace in the path, and the
-route's scope in `scopes`.
+`INTERNAL_PORT` (Helm: `api.internalPort`, Service `<fullname>-internal`, kept off Ingress and restricted by `networkPolicy.internalIngressFrom`) serves internal product routes authenticated by service JWTs (`sub = service:<name>`, `aud = training`, `ws` matching the path workspace):
 
-| Route | Scope | What it does |
+| Route | Scope | Behavior |
 | --- | --- | --- |
-| `GET /internal/v1/workspaces/{ws}/artifacts/{id}` | `artifacts:read` (or legacy `artifacts:pin`) | Serving's resolve: `{artifact, object, download_url, expires_at}`: the artifact (format, `sha256`, `size_bytes`, base model, manifest, provenance); `object` = `{key, sha256, checksum_sha256, checksum_type: "FULL_OBJECT", size_bytes}`, the bundle's key under `artifacts/` and its full-object SHA-256 (hex, and base64 as S3 returns `x-amz-checksum-sha256` on a `ChecksumMode=ENABLED` HEAD or GET), equal to the recorded `sha256` and checked against the store on every resolve; and a presigned GET of the bundle valid 15 minutes. 404 when the workspace has no such release; 409 `artifact_not_servable` for a `reference` bundle, 409 `artifact_checksum_mismatch` when the stored object's checksum isn't the recorded one. |
-
-Released artifacts are immutable (there is no artifact delete or pin/unpin API), so serving can rely on any released artifact remaining available for the life of the workspace. Both `artifacts:read` and legacy `artifacts:pin` service JWT scopes are accepted on resolve for rolling-upgrade compatibility. Workspace access control is enforced directly by the auth view (`auth_principals_v1` `status='active'`) and console JWTs rather than a workspace-state push endpoint.
+| `GET /internal/v1/workspaces/{ws}/artifacts/{id}` | `artifacts:read` (or `artifacts:pin`) | Resolves a released artifact for serving: returns `{artifact, object, download_url, expires_at}` (15-min presigned GET), verifying the stored bundle's full-object SHA-256 on every call (`409 artifact_not_servable` for `reference` bundles, `409 artifact_checksum_mismatch` on mismatch). |
 
 ## Secrets on KMS
 
-With `GRAD_SECRETS_KMS_KEY_ID`, each secret value is sealed (AES-256-GCM, AAD
-= workspace and name) under its own data key from KMS `GenerateDataKey`, with
-the encryption context `{grad_workspace, grad_secret}`; only the wrapped data
-key is stored (`grad_secrets.wrapped_key`, `key_id = kms:<key id>`).
+With `GRAD_SECRETS_KMS_KEY_ID`, each workspace secret is envelope-encrypted (AES-256-GCM) under a unique KMS data key (`GenerateDataKey` with encryption context `{grad_workspace, grad_secret}`).
 
-- Rotation: KMS's automatic rotation needs nothing. To move to another key,
-  change `GRAD_SECRETS_KMS_KEY_ID`; the maintenance tick re-wraps each data key
-  with `ReEncrypt` (100 per tick), leaving the ciphertext alone.
-- Migration from `GRAD_SECRETS_KEY`: keep the old key in
-  `GRAD_SECRETS_KEYS_OLD` (or `GRAD_SECRETS_KEY`) while setting
-  `GRAD_SECRETS_KMS_KEY_ID`; values stay readable, and the tick re-seals them
-  onto KMS. Remove the local key once no `grad_secrets.key_id` is local.
-- The server role needs `kms:GenerateDataKey`, `kms:Decrypt` and
-  `kms:ReEncrypt*` on the key(s).
+- **Key rotation:** KMS automatic rotation works transparently. To migrate to a different KMS key, update `GRAD_SECRETS_KMS_KEY_ID` — background maintenance re-wraps data keys with `ReEncrypt` without re-encrypting ciphertext.
+- **Migrating from `GRAD_SECRETS_KEY`:** keep the local key in `GRAD_SECRETS_KEYS_OLD` while setting `GRAD_SECRETS_KMS_KEY_ID`. Existing secrets stay readable and re-seal onto KMS automatically; remove `GRAD_SECRETS_KEYS_OLD` once no rows reference a local key ID.
+- **Required IAM permissions:** `kms:GenerateDataKey`, `kms:Decrypt`, and `kms:ReEncrypt*`.
 
 ## Browsers (the console)
 
-`GRAD_CORS_ORIGINS` allows the console's origin on `/v1`: requests may send
-`Authorization`, `Content-Type`, `Idempotency-Key`, `Last-Event-ID` and
-`X-Request-Id`, and read `x-request-id`, `Retry-After`, `X-Artifact-Sha256`
-and `Content-Disposition`. No credentials mode (bearer tokens only). SSE
-streams (`/v1/runs/{id}/events`) carry the same headers; read them with
-`fetch`, since `EventSource` can't send `Authorization`.
+`GRAD_CORS_ORIGINS` enables cross-origin `/v1` calls from the browser console using bearer tokens (no cookies). For SSE streams (`/v1/runs/{id}/events`), use `fetch` since `EventSource` cannot attach `Authorization` headers.
 
-Downloads: `GET /v1/artifacts/{id}/download-url` (`artifacts:read`) returns
-`{url, expires_at, sha256, size_bytes, filename}`, a presigned GET valid 15
-minutes, so a browser downloads the bundle from storage (`<a href>`) instead of
-through the API; every SDK has it (`artifacts.downloadUrl`, `download_url`,
-`DownloadURL`) and the CLI prints it with `grad artifacts download REF --url`.
-
-Uploads go straight from the browser to S3 with the presigned PUT a ticket
-returns, sending the ticket's `headers` (a browser drops `content-length`
-and sets the same value itself). The bucket needs a CORS rule for the console origin:
+- **Direct downloads:** `GET /v1/artifacts/{id}/download-url` returns a 15-minute presigned GET URL (`artifacts.download_url` / `downloadUrl` / `grad artifacts download REF --url`).
+- **Direct uploads:** browsers PUT directly to the presigned upload URL using the ticket's headers. Configure S3 bucket CORS for the console origin:
 
 ```json
-[{"AllowedOrigins": ["https://console.example.com"],
-  "AllowedMethods": ["PUT", "GET", "HEAD"],
-  "AllowedHeaders": ["content-type", "content-length", "x-amz-checksum-sha256",
-                     "x-amz-sdk-checksum-algorithm", "x-amz-tagging"],
-  "ExposeHeaders": ["ETag"], "MaxAgeSeconds": 600}]
+[
+  {
+    "AllowedOrigins": ["https://console.example.com"],
+    "AllowedMethods": ["PUT", "GET", "HEAD"],
+    "AllowedHeaders": [
+      "content-type",
+      "content-length",
+      "x-amz-checksum-sha256",
+      "x-amz-sdk-checksum-algorithm",
+      "x-amz-tagging"
+    ],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 600
+  }
+]
 ```

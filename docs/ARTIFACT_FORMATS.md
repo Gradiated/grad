@@ -1,81 +1,59 @@
-# Artifact bundle formats
+# Artifact Bundle Formats
 
-Every grad training run produces one artifact bundle: a `.grad.tar.gz` file holding the trained weights, the config needed to serve them, and a manifest. Weights trained elsewhere become the same bundles through `grad artifacts upload` and `grad artifacts import` (see [Uploads and imports](#uploads-and-imports)). This document specifies the bundle envelope (`grad.artifact/1`) and the seven formats inside it, so a serving stack can load any artifact without reading the trainer's code.
+Every `grad` training run, trainer export, upload, or Hugging Face import produces an immutable `.grad.tar.gz` bundle containing trained weights, serving configuration, and a verified manifest. This specification covers the bundle envelope (`grad.artifact/1`), all seven weight formats, standalone Python reference loaders, and validation rules for external uploads.
 
-- JSON Schemas: [`spec/artifacts/`](../spec/artifacts/). [`manifest.schema.json`](../spec/artifacts/manifest.schema.json) covers `manifest.json`, and `<format>.schema.json` covers each format's config file. The trainer checks every bundle it writes against them (`grad_trainer/artifact_formats.py`) and refuses to upload one that fails.
-- Reference loaders: the Python blocks marked `# loader: <name>` below are the reference loaders. `server/trainer/tests/test_artifact_formats.py` runs them exactly as written. They use only the files this document lists, plus `torch`, `transformers`, `peft` and `safetensors`. They never import the trainer. The tests compare their outputs with the trainer's own inference code for every recipe.
+- **JSON Schemas:** [`spec/artifacts/manifest.schema.json`](../spec/artifacts/manifest.schema.json) validates `manifest.json`; `<format>.schema.json` validates each format's config file.
+- **Standalone reference loaders:** the Python blocks below use only `torch`, `transformers`, `peft`, and `safetensors` — zero `grad` runtime dependencies.
 
-| `format` | Recipe (`recipe_kind`) | Config file | Needs the base model | Gradiated Cloud serving |
-| --- | --- | --- | --- | --- |
-| [`peft_lora`](#peft_lora) | `sft`, `dpo`, `distill` | `adapter_config.json` | yes | first |
-| [`merged_safetensors`](#merged_safetensors) | `sft` or `distill` with `merge_on_export` | `config.json` | no | download only |
-| [`cartridge`](#cartridge) | `cartridge` | `cartridge.safetensors` header | yes | first |
-| [`encoder_safetensors`](#encoder_safetensors) | `embedding` | `grad_embedding.json` | no | planned |
-| [`router_bundle`](#router_bundle) | `router` | `router_config.json` | yes | planned |
-| [`decision_bundle`](#decision_bundle) | `decision` | `decision_config.json` | yes | planned |
-| [`reward_bundle`](#reward_bundle) | `reward` | `reward_config.json` | yes | planned |
-| [`reference`](#reference-test-only) | any | none | no | never (test double) |
-
-Gradiated Cloud serving of published artifacts starts with `peft_lora` adapters and cartridges ("first"); the other bundle formats follow ("planned"). Every format downloads and serves on your own stack with the reference loaders below.
+| Format | Produced by | Config file | Requires base model |
+| --- | --- | --- | --- |
+| [`peft_lora`](#peft_lora) | `sft`, `dpo`, `distill`, trainer `export` | `adapter_config.json` | Yes |
+| [`merged_safetensors`](#merged_safetensors) | `sft` or `distill` with `merge_on_export=True` | `config.json` | No |
+| [`cartridge`](#cartridge) | `cartridge` | `cartridge.safetensors` header | Yes |
+| [`encoder_safetensors`](#encoder_safetensors) | `embedding` | `grad_embedding.json` | No |
+| [`router_bundle`](#router_bundle) | `router` | `router_config.json` | Yes |
+| [`decision_bundle`](#decision_bundle) | `decision` | `decision_config.json` | Yes |
+| [`reward_bundle`](#reward_bundle) | `reward` | `reward_config.json` | Yes |
 
 ## Versioning
 
-- `schema: "grad.artifact/1"` versions the envelope: the tar layout, `manifest.json` and checksums.
-- `format_version` (an integer, currently `2` for every format) versions one format's files and config. Version 2 made `provenance` a required field of final manifests; the files and configs did not change, so readers accept `1` and `2` and read a version 1 manifest as a run's (`source: run`).
-- Additive changes keep the version: a new optional config field, a new informational manifest field, or a new file a loader can ignore.
-- Any change an existing loader would misread bumps `format_version`. That covers renamed or removed fields or files, changed tensor names, dtypes or shapes, and changed input rendering or calibration math.
-- Readers must reject a `format_version` they don't know. The trainer only ever writes the current version of each format.
+- `schema: "grad.artifact/1"` versions the tar layout, `manifest.json`, and checksum rules.
+- `format_version` (currently `2`) versions each format's payload files and config. Readers accept `1` and `2` (version 2 adds required `provenance` to final manifests; version 1 manifests imply `source: "run"`) and must reject unknown versions.
+- Additive fields keep the same `format_version`; breaking changes to filenames, tensor names/shapes, or inference math increment it.
 
-## The bundle: `grad.artifact/1`
+## Bundle envelope (`grad.artifact/1`)
 
-A bundle is a gzip-compressed tar of regular files. `manifest.json` sits at the root, and `eval_report.json` is there when the run produced an evaluation report. Every other file is payload, at the paths the format sections give. Bundles are reproducible: the same inputs give the same bytes, because entries are sorted, `mtime` is 0, uid and gid are 0, and owner names are empty. grad writes them uncompressed inside the gzip stream (deflate level 0): weights and optimizer state shrink only 7% (fp32) to 20% (bf16) at level 1, which runs at about 30 MB/s on one core, so compressing kept the GPU waiting on every export. Any gzip reader opens either.
+A bundle is a deterministic `.tar.gz` archive (max 5 GiB) with `manifest.json` at the root, an optional `eval_report.json`, and payload files at the paths listed below.
 
-Read bundles with a hardened reader. grad's own reader (`server/trainer/grad_trainer/bundles.py`) follows these rules:
-
-- Accept regular files only. Reject symlinks, hard links, devices and directories as entries.
-- Accept only relative POSIX paths: no leading `/`, no `.` or `..` segments, no empty segments, no `\` and no NUL.
-- Reject duplicate entries. Cap the member count (1024) and the declared and actually-read bytes. A bundle grad-server stores is at most 5 GiB (one upload).
-- Check every payload file against `manifest.files`. A missing file, an undeclared file or a checksum mismatch fails the whole bundle.
-- When `eval_report.json` is present, its SHA-256 must equal `eval_report_sha256`. When `eval_report_sha256` is set, the file must be present.
-
-Checksums give integrity, not authenticity. The API reports each artifact's bundle `sha256` and `size_bytes`; check both after downloading.
+When unpacking untrusted bundles in your own serving stack:
+- Accept regular files only (reject symlinks, hard links, devices, and directory entries).
+- Accept relative POSIX paths only (no leading `/`, `.`, `..`, `\`, or NUL bytes) and reject duplicate entries (max 1,024 members).
+- Verify the bundle's overall SHA-256 and `size_bytes` from the API, then verify every file against `manifest.files` (and `eval_report.json` against `eval_report_sha256` when present).
 
 ### `manifest.json`
-
-The stable fields are below. [`manifest.schema.json`](../spec/artifacts/manifest.schema.json) requires them and enforces, per format, the files and `recipe_kind` values a bundle must have.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `schema` | `"grad.artifact/1"` | Envelope version. |
-| `kind` | `"final"` \| `"checkpoint"` | `final` is a run's exported artifact. `checkpoint` is an intermediate checkpoint, which may later be promoted to an artifact. |
-| `step` | integer | Checkpoints only: the optimizer step. |
-| `format` | string | One of the formats in the table above. |
-| `format_version` | integer | Version of that format (see [Versioning](#versioning)). |
-| `recipe_kind` | string | `sft`, `dpo`, `router`, `decision`, `cartridge`, `embedding`, `distill` or `reward`. |
-| `base_model` | string | The grad catalog id the run trained on, such as `qwen/qwen3-8b`. |
-| `base_model_repo` | string | The Hugging Face repo (or local path) to load the base weights from, such as `Qwen/Qwen3-8B`. Only `reference` bundles have `null`. |
-| `base_model_revision` | string \| null | The 40-hex Hugging Face commit of those weights. It is `null` when the trainer loaded weights from a path or mirror with no revision marker (`.grad_revision`). Cloud serving requires it to equal the pool's revision, so it refuses `null`. |
-| `deployable` | boolean | `false` only for `reference` bundles, which hold no trained weights. Which formats Cloud serves is in the table above, not here. |
-| `created_by` | `{"name": "grad-trainer", "version": "0.2.0-alpha.7"}` (for example) | The trainer version that wrote the bundle. |
-| `provenance` | object | Where the artifact came from (required in final manifests from `format_version` 2). `source` is `run` (with `run_id`), `trainer` (with `trainer_id`: a trainer's `export`, see [TRAINER_API.md](TRAINER_API.md); its `recipe_kind` is `sft`, like an uploaded LoRA), `upload` (with `uploader`, the API key that uploaded it) or `import` (with `uri`, `hf://owner/name@<40-hex commit>`). |
-| `files` | object | Maps each payload path to its lowercase hex SHA-256. It never lists `manifest.json` or `eval_report.json`. |
-| `eval_report_sha256` | string | SHA-256 of `eval_report.json`, when the bundle has one. |
+| `kind` | `"final"` \| `"checkpoint"` | Exported release or intermediate checkpoint. |
+| `step` | integer | Checkpoints only: optimizer step. |
+| `format` | string | Format name from the table above. |
+| `format_version` | integer | Format version (`1` or `2`). |
+| `recipe_kind` | string | `sft`, `dpo`, `router`, `decision`, `cartridge`, `embedding`, `distill`, or `reward`. |
+| `base_model` | string | `grad` catalog ID (e.g. `qwen/qwen3-8b`). |
+| `base_model_repo` | string | Hugging Face repo or local path (e.g. `Qwen/Qwen3-8B`). |
+| `base_model_revision` | string \| null | 40-hex Hugging Face commit SHA (`null` if loaded from a local path without `.grad_revision`). |
+| `deployable` | boolean | `true` for all real weight bundles (`false` only for `reference` test doubles). |
+| `created_by` | object | Producer name and version. |
+| `provenance` | object | Origin: `run` (`run_id`), `trainer` (`trainer_id`), `upload` (`uploader`), or `import` (`uri` with pinned commit). |
+| `files` | object | Map of payload path → lowercase hex SHA-256 (excludes `manifest.json` and `eval_report.json`). |
+| `eval_report_sha256` | string | SHA-256 of `eval_report.json`, when present. |
 
-Every other field is informational training metadata, which may change without a version bump. Examples are `test_only` (`true` for a run on the `--dev-models` test models), `lr`, `seed`, `select`, `selected_step`, `steps_completed`, `tokens_total`, `status`, `template_revision`, `thinking`, `train_on`, `adapter`, `versions` (torch, transformers and peft) and per-recipe summaries such as `candidates` or `questions`. Serving must take its runtime config from the format's config file, not from these fields.
+Additional training metadata (`lr`, `seed`, `steps_completed`, `thinking`, `train_on`, `test_only`, etc.) is informational. Serving stacks should read runtime behavior from each format's config file.
 
-grad-server stores the final bundle's manifest as the artifact's `manifest` and adds `run_id`, `attempt`, `dataset`, `dataset_version` and `resolved_config` (an upload or import adds `import_id`). For a promoted checkpoint, the API manifest is the checkpoint's training metadata instead. Either way, the `manifest.json` inside the bundle is authoritative. The API also returns `provenance` on every artifact, read from the manifest (`source: run` for a release whose manifest has none).
+Checkpoints include an extra `trainer_state/` directory for resuming runs; serving loaders ignore it. Router and decision checkpoints are uncalibrated (`calibrated: false`, `temperature: 1.0`, `threshold: null`) until the run finishes.
 
-Released bundles are stored under one content-addressed prefix, `artifacts/<workspace>/<sha256>`, which is the only prefix serving needs to read. Checkpoints stay under their job's prefix and are never served until promoted; promoting copies the checkpoint bundle into `artifacts/`.
-
-### `eval_report.json`
-
-`eval_report.json` holds the held-out evaluation report, which the API serves as the artifact's `eval_report`. It has `metric_name`, `selected_step`, `best_step`, `final_step`, `train_records`, `eval_records` and `warnings`, plus the recipe's metrics: `eval_loss` for SFT and off-policy distillation, `preference_accuracy` for DPO and reward models, `eval_kl` and `base_kl` for on-policy distillation, `pareto_summary` for the router, per-question `heads` for decision models, `recall_at_k` and `mrr` for embeddings, and `eval_kl` for cartridges. Serving doesn't need it. It is there to show users and to gate promotion.
-
-### Checkpoint bundles
-
-A checkpoint bundle (`kind: "checkpoint"`) has the same format files as a final bundle, exported at that step, plus `trainer_state/`. That directory holds the training weights, optimizer state and loop state used to resume a run, and loaders ignore it. Calibration happens once, at the end of a run. A router or decision checkpoint therefore has `calibrated: false`, `temperature` 1.0 and, for a router, `threshold: null`, so it never offloads.
-
-### Opening a bundle
+### Opening a bundle (common loader)
 
 ```python
 # loader: common
@@ -148,43 +126,22 @@ def load_base(config, dtype):
     return tokenizer, model.eval()
 ```
 
-The loaders below take the extracted directory (`dest`). `load_base` accepts the manifest or any config file that carries `base_model_repo` and `base_model_revision`.
-
 ## Prompts and chat templates
 
-The causal-LM formats (`peft_lora`, `cartridge`, `router_bundle`, `decision_bundle` and `reward_bundle`) were trained on prompts rendered with the base model's chat template. grad's pinned renderers reproduce each base's Hugging Face `chat_template` byte for byte, and tests check them against the published templates: `qwen3@3` (Qwen3), `qwen3.5@1`, `qwen3.6@1` and `qwen3.8@1` (Qwen3.5, 3.6 and 3.8), `gemma4@1` (Gemma 4 12B, 26B-A4B and 31B) and `gemma4-e@1` (Gemma 4 E2B and E4B). Serving therefore renders with the base model's tokenizer (`apply_chat_template`) and tokenizes the result with `add_special_tokens=False`. `thinking` and `preserve_thinking` in the manifest record how the run handled reasoning:
+Causal-LM bundles are trained using each base model's exact Hugging Face `chat_template` (`qwen3@3`, `qwen3.5@1`, `qwen3.6@1`, `qwen3.8@1`, `gemma4@1`, `gemma4-e@1`). Render prompts at serving time with `tokenizer.apply_chat_template(...)` and tokenize with `add_special_tokens=False`.
 
-- `thinking: "off"` trains answers behind the empty `<think>\n\n</think>\n\n` block, which is what Qwen3's generation prompt contains with `enable_thinking=False`.
-- `preserve_thinking: true` kept the reasoning of earlier assistant turns, which the stock template drops. Serve such an artifact with conversations whose earlier reasoning is removed, or accept a small train/serve mismatch. (Qwen3.6 serves it with `chat_template_kwargs={"preserve_thinking": true}`; Qwen3.8 keeps earlier reasoning by default, and grad renders it so whatever the flag.)
-- On every template, reasoning is read from `reasoning_content` (or `reasoning`) or a leading `<think>...</think>` in the content, and a trained final answer starts the way the served generation prompt does: with thinking on when it has reasoning, off when it has none. Concretely, a Qwen3.8 answer with reasoning trains under the template's default "Reasoning effort is set to xhigh" system line (the served default), and a Gemma 4 12B/26B/31B answer without reasoning trains after the empty `<|channel>thought\n<channel|>` that the thinking-off generation prompt opens. Gemma 4 trains a tool-calling turn up to and including `<|tool_response>`, the token the model stops on; the tool's result is not trained.
+Check `thinking` and `preserve_thinking` in `manifest.json` to match serving kwargs:
+- `thinking: "off"` matches `enable_thinking=False` (empty `<think>\n\n</think>\n\n` on Qwen3, empty thought channel on Gemma 4).
+- `preserve_thinking: true` kept reasoning from prior turns (on Qwen3.6, pass `chat_template_kwargs={"preserve_thinking": true}`; Qwen3.8 keeps prior reasoning by default).
 
 ## `peft_lora`
 
-A standard [PEFT](https://github.com/huggingface/peft) LoRA adapter for the base causal LM. It is what vLLM, SGLang and Gradiated Cloud's LoRA pools load.
-
-Files:
+Standard [PEFT](https://github.com/huggingface/peft) LoRA adapter compatible with vLLM, SGLang, and `PeftModel.from_pretrained`.
 
 | File | Contents |
 | --- | --- |
-| `adapter_config.json` | The PEFT config ([`peft_lora.schema.json`](../spec/artifacts/peft_lora.schema.json)). |
-| `adapter_model.safetensors` | The LoRA weights. |
-
-Tensors in `adapter_model.safetensors`, for every layer `i` and every target module:
-
-| Name | Dtype | Shape |
-| --- | --- | --- |
-| `base_model.model.model.layers.{i}.self_attn.{q,k,v,o}_proj.lora_A.weight` | F32 | `[r, in_features]` |
-| `base_model.model.model.layers.{i}.self_attn.{q,k,v,o}_proj.lora_B.weight` | F32 | `[out_features, r]` |
-| `base_model.model.model.layers.{i}.mlp.{gate,up,down}_proj.lora_{A,B}.weight` | F32 | same pattern |
-
-The weights stay F32 even when the base model trains in BF16, because PEFT keeps adapter weights in full precision. Serving may cast them to the base dtype.
-
-Runtime config, from `adapter_config.json`:
-
-- `r` is the rank (default 32) and `lora_alpha` is alpha (default 32). The update is `B @ A * lora_alpha / r`: no rsLoRA, no DoRA, `bias: "none"`, `lora_dropout: 0`.
-- `target_modules` defaults to all seven projections: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj` and `down_proj`.
-- `base_model_name_or_path` equals the manifest's `base_model_repo`, and `revision` equals `base_model_revision`.
-- `task_type` is `"CAUSAL_LM"` and `peft_type` is `"LORA"`. PEFT also writes its other keys, at their defaults.
+| `adapter_config.json` | PEFT config ([`peft_lora.schema.json`](../spec/artifacts/peft_lora.schema.json)): `r` (default 32), `lora_alpha` (default 32), `bias: "none"`, `lora_dropout: 0`, `task_type: "CAUSAL_LM"`, `target_modules` (default all 7 attention + MLP projections), `base_model_name_or_path`, and `revision`. |
+| `adapter_model.safetensors` | F32 LoRA `lora_A` (`[r, in_features]`) and `lora_B` (`[out_features, r]`) weights per target module (may be cast to base dtype at inference). |
 
 ```python
 # loader: peft_lora
@@ -198,27 +155,22 @@ def load_lora(bundle_dir, dtype=torch.bfloat16):
     return tokenizer, PeftModel.from_pretrained(base, str(bundle_dir)).eval()
 ```
 
-The adapter is also ready for vLLM or SGLang as is (for a Qwen3.5+ or Gemma 4 base, the adapter holds the language model only; vLLM loads it on the multimodal checkpoint):
+Serve directly with vLLM:
 
 ```bash
 vllm serve Qwen/Qwen3-8B --revision <base_model_revision> --enable-lora --max-lora-rank 32 \
   --lora-modules fast-diff-merge=./fast-diff-merge
 ```
 
-A distillation run (`recipe_kind: "distill"`) exports the same adapter for the student, with `teacher`, `rollout` and `loss` in the manifest as training metadata. SFT and DPO runs can continue from a `peft_lora` artifact. The new run loads this adapter onto the same `base_model_repo` with the same rank and alpha.
-
 ## `merged_safetensors`
 
-The LoRA merged into the base weights: a standalone Hugging Face causal LM for download. Cloud does not serve it. Use `peft_lora` for that.
-
-A bundle is at most 5 GiB, so only bases up to about 2B parameters (in the catalog, `qwen/qwen3-0.6b` and `qwen/qwen3-1.7b`) can export merged. For a larger catalog base, `runs.plan` and `runs.create` refuse `merge_on_export=true` (422 `merged_export_too_large`; a base outside the catalog's measured profiles fails before its first step instead): train the adapter and merge it locally with `PeftModel.from_pretrained(base, adapter_dir).merge_and_unload()`.
+Standalone Hugging Face causal LM with LoRA weights merged into the base model. Supported for bases up to ~2B parameters (`qwen/qwen3-0.6b`, `qwen/qwen3-1.7b`) within the 5 GiB bundle limit; for larger models, export `peft_lora` and merge locally with `PeftModel.from_pretrained(base, adapter_dir).merge_and_unload()`.
 
 | File | Contents |
 | --- | --- |
-| `config.json` | transformers model config ([`merged_safetensors.schema.json`](../spec/artifacts/merged_safetensors.schema.json)). |
-| `generation_config.json` | Generation defaults from the base model. |
-| `model.safetensors`, or `model-0000k-of-0000n.safetensors` plus `model.safetensors.index.json` | All weights, with the base model's tensor names (`model.embed_tokens.weight`, `model.layers.{i}...`, `lm_head.weight`). Shards are at most 5 GB. The dtype is the base config's dtype (BF16 for Qwen3), or F32 when the config declares none. |
-| `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja` | The base tokenizer and chat template. |
+| `config.json`, `generation_config.json` | Model and generation config ([`merged_safetensors.schema.json`](../spec/artifacts/merged_safetensors.schema.json)). |
+| `model.safetensors` (or sharded `model-*-of-*.safetensors` + index) | Merged base weights in base dtype (BF16 for Qwen3, or F32). |
+| `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja` | Base tokenizer and chat template. |
 
 ```python
 # loader: merged_safetensors
@@ -231,39 +183,17 @@ def load_merged(bundle_dir, dtype=torch.bfloat16):
     return tokenizer, AutoModelForCausalLM.from_pretrained(bundle_dir, dtype=dtype).eval()
 ```
 
-`vllm serve ./merged-dir` serves it the same way.
+Serve directly with `vllm serve ./merged-dir`.
 
 ## `cartridge`
 
-A Context Cartridge is `K` learned input embeddings. At inference they replace `K` reserved slot tokens at the start of the system prompt. After prefill the cartridge is ordinary KV cache: a learned, cacheable prefix that stands in for a long context. The file format is `gradiated.cartridge/1`, the same one Gradiated Cloud's cartridge upload accepts.
+A Context Cartridge (`gradiated.cartridge/1`) stores `K` learned input embeddings that replace `K` reserved slot tokens at the start of the system prompt, forming a reusable KV-cache prefix.
 
 | File | Contents |
 | --- | --- |
-| `cartridge.safetensors` | Two tensors plus text metadata. [`cartridge.schema.json`](../spec/artifacts/cartridge.schema.json) validates its safetensors header. |
+| `cartridge.safetensors` | Tensors: `embeddings` (BF16 `[K, hidden_size]`), `slot_token_ids` (I64 `[K]`). Metadata ([`cartridge.schema.json`](../spec/artifacts/cartridge.schema.json)): `format`, `placement` (`system_prompt_start`), `separator`, `slot_token`, `num_tokens`, `hidden_size`, `base_model`. |
 
-| Tensor | Dtype | Shape |
-| --- | --- | --- |
-| `embeddings` | BF16 | `[K, hidden_size]` |
-| `slot_token_ids` | I64 | `[K]`, every entry the slot token's id |
-
-Safetensors metadata (all values are strings):
-
-| Key | Example | Meaning |
-| --- | --- | --- |
-| `format` | `gradiated.cartridge/1` | File format. |
-| `placement` | `system_prompt_start` | The only placement. |
-| `separator` | `"\n\n"` | Text between the slot tokens and the original system prompt (at most 64 characters). |
-| `slot_token` | `<|vision_pad|>` | A reserved special token that tokenizes to exactly one id. It is the first of `<|vision_pad|>`, `<|image_pad|>`, `<|video_pad|>` and `<|fim_pad|>` that the tokenizer has, unless the run set `slot_token`. |
-| `num_tokens` | `"256"` | `K`. |
-| `hidden_size` | `"4096"` | The base model's embedding width. |
-| `base_model` | `Qwen/Qwen3-8B` | The base repo (also `base_model_repo` in the manifest). |
-
-Serving a cartridge:
-
-1. Build the system message as `slot_token * K + separator + <original system prompt>`. With no system message, insert one with the content `slot_token * K + separator`.
-2. Render with the chat template, `add_generation_prompt=True` and `enable_thinking = (manifest["thinking"] != "off")`, as the run did.
-3. If the rendered prompt holds the slot token anywhere else (more than `K` times in all), refuse the request. Look up the token embeddings, and at the `K` slot positions use `embeddings` instead, cast to the model dtype. Generated tokens are never replaced, even when the model emits the slot token.
-4. Run the model on `inputs_embeds`. The resulting KV cache for the prefix can be reused across requests.
+To serve: prepend `slot_token * K + separator` to the system message, render with the chat template, reject prompts containing extra occurrences of `slot_token`, substitute `embeddings` at the `K` slot positions, and run on `inputs_embeds`.
 
 ```python
 # loader: cartridge
@@ -321,28 +251,15 @@ class Cartridge:
         return self.tokenizer.decode(out[0], skip_special_tokens=True)
 ```
 
-The manifest also records `slot_token_id`, `teacher`, `loss` and `max_new_tokens`. These are informational.
-
 ## `encoder_safetensors`
 
-A fully fine-tuned encoder (`bge-small` class). The bundle is a complete transformers model directory, so it doesn't need the base model.
+Standalone fine-tuned embedding encoder (no base download needed).
 
 | File | Contents |
 | --- | --- |
-| `config.json`, `model.safetensors` | The encoder (for example `BertModel`), all weights F32, with standard transformers names. |
-| `tokenizer.json`, `tokenizer_config.json` | The tokenizer. |
-| `grad_embedding.json` | Runtime config ([`encoder_safetensors.schema.json`](../spec/artifacts/encoder_safetensors.schema.json)). |
-| `modules.json`, `sentence_bert_config.json`, `1_Pooling/config.json`, `2_Normalize/.keep` | The sentence-transformers layout of the same pooling and normalization. Informational: the reference loader below doesn't read them, and CI doesn't run sentence-transformers. |
-
-Runtime config, from `grad_embedding.json`:
-
-- `pooling` is `"mean"` (the mean of the last hidden states over non-padding tokens) or `"cls"` (the first token's last hidden state).
-- `normalize` is always `true`: vectors are L2-normalized, so the dot product is the cosine similarity.
-- `dimensions` is the embedding width (the encoder's `hidden_size`).
-- `max_seq_length` is where inputs are cut. Tokenize with the tokenizer's special tokens (`[CLS] … [SEP]`) and truncate on the right.
-- Queries and documents use the same encoder with no instruction prefix.
-- `temp` is the InfoNCE temperature used in training. It is informational.
-- The config also carries `base_model`, `base_model_repo` and `base_model_revision`.
+| `config.json`, `model.safetensors`, `tokenizer*.json` | Standard Hugging Face encoder weights (F32) and tokenizer. |
+| `grad_embedding.json` | Runtime config ([`encoder_safetensors.schema.json`](../spec/artifacts/encoder_safetensors.schema.json)): `pooling` (`mean` \| `cls`), `normalize` (`true`), `dimensions`, `max_seq_length`. |
+| `modules.json`, `sentence_bert_config.json`, `1_Pooling/config.json`, `2_Normalize/.keep` | Sentence-Transformers compatibility metadata. |
 
 ```python
 # loader: encoder_safetensors
@@ -374,19 +291,7 @@ class Encoder:
 
 ## Router and decision backbones
 
-`router_bundle`, `decision_bundle` and `reward_bundle` share one backbone: the base causal LM, with a LoRA adapter when `adapter.kind` is `"lora"` or frozen when it is `"frozen_head"`. The feature is the final hidden state of the prompt's last token, taken from the base transformer's `last_hidden_state` (after the final norm, before the LM head). Small float32 linear heads map that feature to scores. Both configs carry the backbone fields:
-
-| Field | Meaning |
-| --- | --- |
-| `adapter` | `{"kind": "lora", "rank", "alpha", "target_modules"}` or `{"kind": "frozen_head"}`. With `lora`, the bundle also has `adapter_config.json` and `adapter_model.safetensors`, exactly as in [`peft_lora`](#peft_lora). |
-| `base_model`, `base_model_repo`, `base_model_revision` | The base model to load. |
-| `chat_template_kwargs` | `{"add_generation_prompt": true, "enable_thinking": true}`: arguments for `apply_chat_template`. The prompt ends with the assistant generation header `<|im_start|>assistant\n`. A `reward_bundle` reads the whole conversation instead, answer included, so its `add_generation_prompt` is `false`. |
-| `truncation_side` | `"left"`: when the rendered prompt is longer than `max_seq_len` tokens, keep the last `max_seq_len`. The generation header carries the pooled state. |
-| `max_seq_len` | The token limit described above. |
-| `pooling` | `"last_token"`. |
-| `hidden_size` | The width of the feature. |
-| `head_file` | The safetensors file holding the heads. |
-| `template_revision`, `thinking`, `train_on`, `preserve_thinking`, `versions`, `input_format` | Informational (see [Prompts and chat templates](#prompts-and-chat-templates)). |
+`router_bundle`, `decision_bundle`, and `reward_bundle` share one backbone: the base causal LM (with optional LoRA when `adapter.kind == "lora"`), pooling the final hidden state of the prompt's last token (left-truncated to `max_seq_len`) into float32 linear heads.
 
 ```python
 # loader: backbone
@@ -417,33 +322,10 @@ def pooled_state(tokenizer, backbone, config, messages):
 
 ## `router_bundle`
 
-A router predicts each candidate model's chance of a good answer for a prompt. It then sends the prompt to the cheapest candidate predicted to succeed, and otherwise to the fallback model.
+Predicts each candidate model's calibrated success probability (`sigmoid((weight @ h + bias) / temperature)`) and selects the first model in `route_order` (cheapest first) with `p >= threshold`, falling back to `fallback_model`.
 
-| File | Contents |
-| --- | --- |
-| `router_config.json` | Runtime config ([`router_bundle.schema.json`](../spec/artifacts/router_bundle.schema.json)). |
-| `router_head.safetensors` | `weight` F32 `[C, hidden_size]` and `bias` F32 `[C]`. Row `i` scores `candidates[i]`. |
-| `adapter_config.json`, `adapter_model.safetensors` | Only when `adapter.kind` is `"lora"`. |
-
-Runtime config, from `router_config.json`, in addition to the backbone fields:
-
-| Field | Meaning |
-| --- | --- |
-| `candidates` | Candidate model ids as they appeared in the training data, lowercased (at least two). Serving maps them to its own model names. |
-| `fallback_model` | The model used when no cheaper candidate qualifies. It is one of `candidates`. |
-| `route_order` | The other candidates, cheapest first by `pricing`. Without prices they are in candidate order. |
-| `pricing` | USD per request for each candidate (from the run's `pricing` or the logs' `metrics.cost_usd`), or `null` when some candidate had no price. |
-| `threshold` | The calibrated success probability a candidate needs. `null` means never offload: always use `fallback_model`. |
-| `temperature` | Calibration temperature, fitted on a held-out fold. |
-| `calibrated` | `false` when no held-out data was available (`temperature` 1.0), and in checkpoints. |
-| `max_quality_drop` | The quality-drop budget the threshold was chosen for. It is informational, and so is `rule`. |
-
-Routing a request:
-
-1. Take the conversation up to and including the last non-assistant turn, dropping any trailing assistant turns.
-2. Compute the feature `h` as in [Router and decision backbones](#router-and-decision-backbones), then `logits = weight @ h + bias`.
-3. Compute `p[c] = sigmoid(logits[c] / temperature)`.
-4. Route to the first model in `route_order` with `p >= threshold`, or to `fallback_model` if none qualifies or `threshold` is `null`.
+- **Files:** `router_config.json` ([`router_bundle.schema.json`](../spec/artifacts/router_bundle.schema.json)), `router_head.safetensors` (`weight` F32 `[C, hidden_size]`, `bias` F32 `[C]`), plus optional LoRA files.
+- **Input:** conversation up to the last non-assistant turn (drop trailing assistant turns).
 
 ```python
 # loader: router_bundle
@@ -477,25 +359,10 @@ class Router:
 
 ## `decision_bundle`
 
-A decision model answers a fixed set of questions about a state, with one head per question on the shared backbone.
+Multi-head calibrated classifier over a shared backbone, with one head per named question (`choice`, `noul`, or ordinal `score`).
 
-| File | Contents |
-| --- | --- |
-| `decision_config.json` | Runtime config ([`decision_bundle.schema.json`](../spec/artifacts/decision_bundle.schema.json)). |
-| `decision_head.safetensors` | The heads (all F32), named by question (see below). |
-| `adapter_config.json`, `adapter_model.safetensors` | Only when `adapter.kind` is `"lora"`. |
-
-`questions` maps each question name (no `.` allowed) to `{"type", "options"}`. The head tensors depend on the type. `n` is the number of options, `H` is `hidden_size` and `T` is `temperatures[name]`.
-
-| `type` | `options` | Tensors | Output |
-| --- | --- | --- | --- |
-| `choice` | at least 2 labels | `{name}.weight [n, H]`, `{name}.bias [n]` | `softmax((W h + b) / T)` over `options`. The answer is the most likely option. |
-| `noul` | `[]` | `{name}.weight [1, H]`, `{name}.bias [1]` | `p = sigmoid((W h + b) / T)`, the probability of yes. The answer is `p >= 0.5`. |
-| `score` | at least 2 ordered levels, lowest first | `{name}.score.weight [1, H]`, `{name}.thresholds [n-1]` (no bias) | An ordinal head. `P(y > k) = sigmoid((w·h + thresholds[k]) / T)`. `P(y = k) = max(0, P(y > k-1) - P(y > k))`, with `P(y > -1) = 1` and `P(y > n-1) = 0`, renormalized to sum to 1. The answer is the most likely level. |
-
-The other fields are `temperatures` (one per question, fitted on a held-out fold), `calibrated` (`false` when they were not fitted), and the backbone fields. `losses` and `input_format` are informational.
-
-Input: the decision model reads a state as one user message. A string state is used as is. Any other state is JSON with sorted keys: `json.dumps(state, sort_keys=True, ensure_ascii=False)`, with the default separators `", "` and `": "`. A chat transcript (`messages`) is used as is, with trailing assistant turns dropped. The prompt is rendered as described in [Router and decision backbones](#router-and-decision-backbones).
+- **Files:** `decision_config.json` ([`decision_bundle.schema.json`](../spec/artifacts/decision_bundle.schema.json)), `decision_head.safetensors` (per-question F32 weights/biases/thresholds), plus optional LoRA files.
+- **Input:** string state as a single user message, structured state serialized with `json.dumps(state, sort_keys=True, ensure_ascii=False)`, or chat `messages` (trailing assistant turns dropped).
 
 ```python
 # loader: decision_bundle
@@ -545,24 +412,10 @@ class DecisionModel:
 
 ## `reward_bundle`
 
-A reward model scores an answer to a conversation with a single number in `[0, 1]`, higher is better. It is trained Bradley-Terry on chosen/rejected pairs and, optionally, pointwise on scores in `[0, 1]`, on the shared backbone.
+Scores a conversation ending in an assistant turn as a scalar in `[0, 1]` (`sigmoid(weight @ h + bias)`).
 
-| File | Contents |
-| --- | --- |
-| `reward_config.json` | Runtime config ([`reward_bundle.schema.json`](../spec/artifacts/reward_bundle.schema.json)). |
-| `reward_head.safetensors` | `weight` F32 `[1, hidden_size]` and `bias` F32 `[1]`. |
-| `adapter_config.json`, `adapter_model.safetensors` | Only when `adapter.kind` is `"lora"`. |
-
-Runtime config, from `reward_config.json`, in addition to the backbone fields:
-
-| Field | Meaning |
-| --- | --- |
-| `score` | `"sigmoid"`: the score is `sigmoid(weight @ h + bias)`. |
-| `objectives` | `["pairwise"]`, `["pointwise"]` or both: what the head was trained on. With pairs only, scores rank answers to the same prompt; they are not calibrated probabilities. |
-| `score_name` | The record score trained pointwise, or `null` (informational). |
-| `chat_template_kwargs` | `{"add_generation_prompt": false, "enable_thinking": true}`. |
-
-Scoring an answer: render the whole conversation, ending with the assistant turn to score, as described in [Router and decision backbones](#router-and-decision-backbones) (with this bundle's `chat_template_kwargs`, so there is no generation header and the last token is the newline after the answer's `<|im_end|>`). Then compute the feature `h` and the score.
+- **Files:** `reward_config.json` ([`reward_bundle.schema.json`](../spec/artifacts/reward_bundle.schema.json)), `reward_head.safetensors` (`weight` F32 `[1, hidden_size]`, `bias` F32 `[1]`), plus optional LoRA files.
+- **Input:** full conversation ending with the assistant turn to score (`add_generation_prompt: false`).
 
 ```python
 # loader: reward_bundle
@@ -586,16 +439,16 @@ class RewardModel:
 
 ## Uploads and imports
 
-`grad artifacts upload PATH --base MODEL [--format F] [--name N]` and `grad artifacts import hf://owner/name[@revision] --base MODEL ...` (and `artifacts.upload` / `from_hf` in the SDKs) turn files trained elsewhere into a bundle. An import worker extracts the upload (a tar, optionally gzip, of at most 1,024 entries and 10 GiB uncompressed; links, sparse and special files and unsafe paths are refused, and a single top-level directory is stripped) or downloads the repo's files at the commit the revision resolves to, keeps the files the format lists, and checks them against this spec and the base model's `config.json` (read on its own; the base weights are never downloaded). Every check that fails names the file:
+Register externally trained weights with `grad artifacts upload PATH --base MODEL` or `grad artifacts import hf://owner/name[@revision] --base MODEL` (and `artifacts.upload` / `from_hf` in the SDKs).
 
-- **All formats:** the format's files sit at the paths it lists (a nested copy such as `sub/model.safetensors` is dropped, and a bundle's `head_file` is the format's own head file); JSON configs are at most 16 MiB; the format's config file validates against its schema; every `.safetensors` file has a valid header whose tensor offsets and sizes match its bytes. Pickle weights (`adapter_model.bin`, `.pt`, `.pth`, `.ckpt`) are refused.
-- **`peft_lora`** (and the adapter of a LoRA-backed router, decision or reward bundle): `peft_type` `LORA` and `task_type` `CAUSAL_LM`; `base_model_name_or_path` is the base's repo or catalog id; a non-null `revision` equals the base's pinned revision; no DoRA, rsLoRA, `modules_to_save`, per-module ranks or biases; `target_modules` is a list of linear layers the base decoder has (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` for Qwen3, Qwen2, Llama and Mistral layouts; importing a LoRA for a Qwen3.5+ or Gemma 4 base is refused for now, while adapters grad trains on them work everywhere); every tensor is a `lora_A` or `lora_B` of a target module in a layer the base has, F32, F16 or BF16, shaped `[r, in_features]` or `[out_features, r]` from the base's hidden size, head counts and intermediate size, with both halves present. grad rewrites `base_model_name_or_path` and `revision` to the base's repo and pinned revision, so serving and continued training load the same base.
-- **`cartridge`:** `embeddings` is `[K, hidden_size]` of the base, `slot_token_ids` is `[K]`, and the metadata agrees (`num_tokens`, `hidden_size`, `base_model`). The manifest records `thinking: "auto"`.
-- **`merged_safetensors`, `encoder_safetensors`:** `config.json` has the base's `model_type`, `hidden_size` and `num_hidden_layers`; for an encoder, `grad_embedding.json`'s `dimensions` is the base's hidden size.
-- **`router_bundle`, `decision_bundle`, `reward_bundle`:** the config's `hidden_size` is the base's, every two-dimensional head tensor is `[n, hidden_size]`, and a LoRA backbone passes the `peft_lora` checks with the config's rank and alpha.
+An import worker validates every file against this spec and the base model's `config.json` (max 1,024 tar entries, 10 GiB uncompressed, 16 MiB JSON configs) before publishing an immutable artifact:
 
-The manifest gets the format's own `recipe_kind` (`sft` for `peft_lora` and `merged_safetensors`, so an uploaded LoRA continues like a trained SFT adapter), `deployable: true`, the base's repo and revision, the format's `adapter` for LoRAs, and `provenance` (`upload` with the uploader, or `import` with the pinned `uri`).
+- **Safe formats only:** pickle weights (`.bin`, `.pt`, `.pth`, `.ckpt`), symlinks, and unsafe paths are rejected. Every `.safetensors` header is verified against its byte length.
+- **`peft_lora` (and LoRA backbones):** validates `peft_type: "LORA"`, `task_type: "CAUSAL_LM"`, no DoRA/rsLoRA/biases/`modules_to_save`, matching `base_model_name_or_path`/revision, valid decoder `target_modules`, and exact `lora_A`/`lora_B` shapes (F32/F16/BF16) against the base model's dimensions. Rewrites `base_model_name_or_path` and `revision` to the base's pinned values. *(Note: importing external LoRAs for Qwen3.5+ and Gemma 4 bases is not yet supported; adapters trained by `grad` on those bases work everywhere.)*
+- **`cartridge`, `merged_safetensors`, `encoder_safetensors`, `router_bundle`, `decision_bundle`, `reward_bundle`:** validates tensor shapes, `hidden_size`, `model_type`, and schema compliance against the base model.
+
+Any validation failure returns `422 invalid_artifact` naming the offending file.
 
 ## `reference` (test only)
 
-The trainer's stdlib test backend (`GRAD_TRAINER_BACKEND=reference`) writes `reference_model.json`: a bag-of-words logistic model that does not touch the base model. Its manifest has `deployable: false` and `base_model_repo: null`. Serving must refuse it.
+Local test runs using `GRAD_TRAINER_BACKEND=reference` produce `reference_model.json` with `deployable: false` and `base_model_repo: null`. Serving stacks must reject `reference` bundles.
