@@ -5,7 +5,7 @@ and ``input_audio`` content parts for multimodal models (such as Gemma 4 or Qwen
 
 Usage:
     python examples/vlm_multimodal.py --dry-run
-    GRADIATED_API_KEY=... python examples/vlm_multimodal.py --model google/gemma-4-12b-it
+    GRADIATED_API_KEY=... python examples/vlm_multimodal.py --model google/gemma-4-e4b-it
 """
 
 from __future__ import annotations
@@ -121,13 +121,24 @@ def run_dry_run() -> dict[str, float]:
     return summary
 
 
+def _has_audio(record: Record) -> bool:
+    return any(
+        isinstance(part, dict) and part.get("type") == "input_audio"
+        for msg in (record.messages or [])
+        if isinstance(msg.get("content"), list)
+        for part in msg["content"]
+    )
+
+
 def run_live(args: argparse.Namespace) -> None:
     client = Grad()
-    records = build_multimodal_sft_records()
+    all_records = build_multimodal_sft_records()
     with client.trainers.create(model=args.model, name="vlm-multimodal", max_cost_usd=args.max_cost_usd) as trainer:
+        modalities = set(getattr(trainer, "modalities", None) or ("text", "image"))
+        records = all_records if "audio" in modalities else [r for r in all_records if not _has_audio(r)]
         fb = trainer.forward_backward(records, loss=losses.CrossEntropy()).result()
         opt = trainer.optim_step(optim.AdamW(lr="auto", objective="sft")).result()
-        print(f"SFT warmup step={opt.step} loss={fb.loss:.4f}")
+        print(f"SFT warmup step={opt.step} loss={fb.loss:.4f} (modalities={sorted(modalities)})")
 
         env: Environment[None] = Environment(
             rubric=Rubric([Scorer("exact", fn=lambda t: t.text.strip() == str(t.expected_output))]),
@@ -145,7 +156,7 @@ def run_live(args: argparse.Namespace) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Multimodal SFT & RL template using image_url / input_audio parts.")
     parser.add_argument("--dry-run", action="store_true", help="Run an offline smoke test.")
-    parser.add_argument("--model", default="google/gemma-4-12b-it")
+    parser.add_argument("--model", default="google/gemma-4-e4b-it")
     parser.add_argument("--max-cost-usd", type=float, default=10.0)
     return parser.parse_args(argv)
 

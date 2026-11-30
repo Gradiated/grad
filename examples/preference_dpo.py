@@ -70,7 +70,10 @@ def dpo_step(
         chats.extend([chosen_chat, rejected_chat])
 
     rendered = trainer.render(chats).result().data
-    base_datums = [Datum(tokens=list(_values(r.tokens)), weights=list(_values(r.weights))) for r in rendered]
+    base_datums = [
+        Datum(tokens=list(_values(r.tokens)), weights=list(_values(r.weights)), media=list(r.media) if r.media else None)
+        for r in rendered
+    ]
 
     ref_lps = trainer.forward(base_datums, weights=ref_weights).result().logprobs
     pol_lps = trainer.forward(base_datums, weights="current").result().logprobs
@@ -100,8 +103,8 @@ def dpo_step(
         w_coeffs[0] = 0.0
         l_coeffs[0] = 0.0
 
-        linear_datums.append(Datum(tokens=w_toks, coefficients=w_coeffs))
-        linear_datums.append(Datum(tokens=l_toks, coefficients=l_coeffs))
+        linear_datums.append(Datum(tokens=w_toks, coefficients=w_coeffs, media=base_datums[w_idx].media))
+        linear_datums.append(Datum(tokens=l_toks, coefficients=l_coeffs, media=base_datums[l_idx].media))
         losses_out.append(dpo_loss)
         margins.append(margin)
 

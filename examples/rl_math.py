@@ -1,4 +1,4 @@
-"""GSM8K / MATH-500 style multi-step RL loop with PPO, GroupStd advantages, and GroupScorer.
+"""GSM8K / MATH-500 style multi-step RL loop with StableReinforce/PPO, GroupStd advantages, and GroupScorer.
 
 Usage:
     python examples/rl_math.py --dry-run
@@ -113,10 +113,17 @@ def run_dry_run() -> dict[str, float]:
     return summary
 
 
+def _build_loss(name: str) -> Any:
+    if name == "ppo":
+        return losses.PPO(clip_low=0.2, clip_high=0.2)
+    return losses.StableReinforce(clip_low=0.2, clip_high=0.28)
+
+
 def run_live(args: argparse.Namespace) -> None:
     """Run the multi-step RL loop against a live grad trainer."""
     client = Grad()
     env = build_environment()
+    loss_spec = _build_loss(args.loss)
     with client.trainers.create(model=args.model, name="rl-math", max_cost_usd=args.max_cost_usd) as trainer:
         for step in range(1, args.steps + 1):
             groups = env.rollout_groups(
@@ -131,7 +138,7 @@ def run_live(args: argparse.Namespace) -> None:
             if not batch:
                 print(f"step={step} skipped (all groups had zero reward variance)")
                 continue
-            fb = trainer.forward_backward(batch, loss=losses.PPO(clip_low=0.2, clip_high=0.2))
+            fb = trainer.forward_backward(batch, loss=loss_spec)
             opt = trainer.optim_step(optim.AdamW(lr="auto", objective="rl"))
             fb_res, opt_res = fb.result(), opt.result()
             print(
@@ -144,6 +151,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="GSM8K / MATH-500 RL loop on grad.")
     parser.add_argument("--dry-run", action="store_true", help="Run an offline smoke test with a fake policy.")
     parser.add_argument("--model", default="qwen/qwen3-8b", help="Base model id for live training.")
+    parser.add_argument("--loss", choices=["stable_reinforce", "ppo"], default="stable_reinforce", help="RL loss function.")
     parser.add_argument("--steps", type=int, default=10, help="Number of RL optimizer steps.")
     parser.add_argument("--group-size", type=int, default=8, help="Rollouts per task.")
     parser.add_argument("--max-tokens", type=int, default=512, help="Max completion tokens per turn.")
