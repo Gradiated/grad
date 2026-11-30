@@ -20,7 +20,10 @@ import {
   unavailable,
 } from "../errors.js";
 import { createOnce, type Created } from "../idempotency.js";
-import { PROVIDER_DEFAULT_HOSTS } from "../secret-hosts.js";
+import {
+  assertSafeExternalUrl,
+  PROVIDER_DEFAULT_HOSTS,
+} from "../secret-hosts.js";
 import type {
   IdempotencyInput,
   ImportJobRecord,
@@ -441,11 +444,8 @@ export const createSourceService = (
     }
 
     const host = provider.host ?? null;
-    if (host !== null && !/^https?:\/\//i.test(host)) {
-      throw invalid(
-        "source_host_invalid",
-        `The source host must be an http(s) URL, got '${host}'.`,
-      );
+    if (host !== null) {
+      assertSafeExternalUrl(host, "source_host_invalid", "The source host");
     }
     if (kind === "phoenix" && host === null) {
       throw invalid(

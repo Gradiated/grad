@@ -40,11 +40,22 @@ const logContext = (): LogContext & { trace_id?: string } => {
 
 const SECRETS: Array<[RegExp, string]> = [
   [/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1***"],
-  // Workspace keys (grad_ + 48 hex) and lease tokens (gradwt_ + 43 base64url).
+  [/(Basic\s+)[A-Za-z0-9+/=]{8,}/gi, "$1***"],
+  [
+    /("(?:cookie|set-cookie|authorization|x-api-key|proxy-authorization)"\s*:\s*")[^"]+"/gi,
+    '$1***"',
+  ],
+  // Workspace keys (grad_ + 48 hex), lease tokens (gradwt_ + 43 base64url), JWTs.
   [/\bgrad_[0-9a-f]{48}\b/g, "grad_***"],
   [/\bgradwt_[A-Za-z0-9_-]{40,}/g, "gradwt_***"],
+  [
+    /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+    "jwt_***",
+  ],
   [/(X-Amz-(?:Signature|Credential|Security-Token)=)[^&"\s\\]+/gi, "$1***"],
   [/\bsk-[A-Za-z0-9_-]{16,}/g, "sk-***"],
+  [/\bhf_[A-Za-z0-9]{16,}\b/g, "hf_***"],
+  [/((?:https?|postgres(?:ql)?):\/\/)[^/\s@"'`\\]+:[^/\s@"'`\\]+@/gi, "$1***@"],
 ];
 
 /** `text` with credential-shaped substrings masked. */

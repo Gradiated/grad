@@ -1,7 +1,8 @@
 import { createPublicKey, verify, type KeyObject } from "node:crypto";
 
 import type { Clock } from "../clock.js";
-import { ApiError, errorMessage } from "../errors.js";
+import { ApiError } from "../errors.js";
+import { log } from "../telemetry/log.js";
 import { cloudRequest, isOk } from "./http.js";
 
 /**
@@ -190,8 +191,9 @@ export const createJwtVerifier = (options: JwtVerifierOptions): JwtVerifier => {
       await inFlight;
     } catch (error) {
       if (!keys) {
+        log("warn", "cloud jwks fetch failed", { error });
         throw authUnavailable(
-          `Could not fetch the Gradiated Cloud signing keys: ${errorMessage(error)}`,
+          "Could not fetch the Gradiated Cloud signing keys; retry shortly.",
         );
       }
     }

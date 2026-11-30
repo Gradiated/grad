@@ -10,18 +10,36 @@ export const encodeCursor = (values: readonly CursorValue[]): string =>
 const malformed = () =>
   invalid("invalid_cursor", "The pagination cursor is malformed.");
 
-/** A cursor field: an integer, a string, or an ISO timestamp (a string). */
-type CursorField = "int" | "text" | "time";
+/** A cursor field: PG int4 (`int`), PG bigint (`bigint`), UTF-8 text, or ISO-8601 timestamp. */
+type CursorField = "int" | "bigint" | "text" | "time";
 
 type Decoded<F extends readonly CursorField[]> = {
-  [K in keyof F]: F[K] extends "int" ? number : string;
+  [K in keyof F]: F[K] extends "int" | "bigint" ? number : string;
 };
 
-const fits = (field: CursorField, value: unknown): boolean =>
-  field === "int"
-    ? Number.isSafeInteger(value)
-    : typeof value === "string" &&
-      (field === "text" || !Number.isNaN(Date.parse(value)));
+const PG_INT32_MIN = -2_147_483_648;
+const PG_INT32_MAX = 2_147_483_647;
+const MAX_CURSOR_LENGTH = 4096;
+const ISO_TIME_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+
+const fits = (field: CursorField, value: unknown): boolean => {
+  if (field === "int") {
+    return (
+      typeof value === "number" &&
+      Number.isInteger(value) &&
+      value >= PG_INT32_MIN &&
+      value <= PG_INT32_MAX
+    );
+  }
+  if (field === "bigint") {
+    return typeof value === "number" && Number.isSafeInteger(value);
+  }
+  if (typeof value !== "string" || value.includes("\0")) return false;
+  if (field === "text") return true;
+
+  return ISO_TIME_RE.test(value) && !Number.isNaN(Date.parse(value));
+};
 
 /**
  * The sort key a cursor holds, one value per `fields` entry. A cursor that
@@ -33,6 +51,7 @@ export const decodeCursor = <const F extends readonly CursorField[]>(
   fields: F,
 ): Decoded<F> | null => {
   if (cursor === undefined) return null;
+  if (cursor.length > MAX_CURSOR_LENGTH) throw malformed();
 
   let parsed: unknown;
   try {
@@ -54,7 +73,7 @@ export const decodeCursor = <const F extends readonly CursorField[]>(
 
 /** A cursor holding one non-negative integer (an offset or an event seq); 0 without one. */
 export const decodeIntCursor = (cursor: string | undefined): number => {
-  const value = decodeCursor(cursor, ["int"])?.[0] ?? 0;
+  const value = decodeCursor(cursor, ["bigint"])?.[0] ?? 0;
   if (value < 0) throw malformed();
 
   return value;

@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 
 import type { AuthAdapter, AuthPrincipal } from "../adapters.js";
 import type { Clock } from "../clock.js";
-import { ApiError, errorMessage } from "../errors.js";
+import { ApiError } from "../errors.js";
+import { log } from "../telemetry/log.js";
 import { metrics } from "../telemetry/metrics.js";
 import type { AuthView, AuthViewRow } from "./auth-view.js";
 import {
@@ -143,8 +144,9 @@ export const createCloudAuth = (options: CloudAuthOptions): AuthAdapter => {
       row = await view.find(digest);
     } catch (error) {
       metrics.cloudAuthLookups.inc({ result: "error" });
+      log("warn", "cloud auth lookup failed", { error });
       throw authUnavailable(
-        `Could not check the API key with Gradiated Cloud: ${errorMessage(error)}`,
+        "Could not check the API key with Gradiated Cloud; retry shortly.",
       );
     }
     if (row && row.status !== "active") {

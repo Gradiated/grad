@@ -5,7 +5,7 @@ import {
 } from "../adapters.js";
 import { nanoUsd } from "../catalog.js";
 import type { Clock } from "../clock.js";
-import { errorMessage } from "../errors.js";
+import { log } from "../telemetry/log.js";
 import { metrics } from "../telemetry/metrics.js";
 import { cloudRequest, detailOf, isOk, type CloudResponse } from "./http.js";
 import {
@@ -83,7 +83,10 @@ export const createCloudBilling = (
         res = await check(workspaceId, estimatedCostUsd);
       } catch (error) {
         counted("start", "error");
-        throw billingUnavailable(errorMessage(error));
+        log("warn", "cloud billing check failed", { error });
+        throw billingUnavailable(
+          "Could not reach Gradiated Cloud billing; retry shortly.",
+        );
       }
       if (res.status === 404) {
         counted("start", "refused");

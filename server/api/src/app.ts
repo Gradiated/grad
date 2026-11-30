@@ -16,6 +16,7 @@ import {
   errorResponse,
   problemResponse as problemJson,
   requireScope,
+  securityHeaders,
   type AppEnv,
 } from "./routes/helpers.js";
 import { registerModelsAndKeysRoutes } from "./routes/keys.js";
@@ -126,6 +127,8 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
     c.header("x-request-id", requestId);
     await next();
   });
+
+  app.use("*", securityHeaders("/v1/"));
 
   app.use("*", httpTelemetry());
 
@@ -350,6 +353,7 @@ export const createMetricsApp = (
   services: Services,
 ): Hono => {
   const app = new Hono();
+  app.use("*", securityHeaders());
   registerMetricsEndpoints(app, {
     token: deps.settings.metrics?.token,
     sampler: services.telemetry,

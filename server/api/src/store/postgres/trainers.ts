@@ -315,7 +315,7 @@ export const createTrainerRepository = (
       ),
 
     listOps: async (trainerId, page) => {
-      const after = decodeCursor(page.cursor, ["int"]);
+      const after = decodeCursor(page.cursor, ["bigint"]);
       const rows = await db.query(
         `SELECT * FROM grad_trainer_ops
          WHERE trainer_id = $1 AND ($2::bigint IS NULL OR queue_order < $2)

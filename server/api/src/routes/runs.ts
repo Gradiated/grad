@@ -136,14 +136,16 @@ export const registerRunRoutes = (
         ...defaultErrors,
       },
     }),
-    async (c) =>
-      c.json(
-        await services.runs.plan(
-          workspaceOf(c, "runs:read"),
-          c.req.valid("json"),
-        ),
-        200,
-      ),
+    async (c) => {
+      const workspaceId = workspaceOf(c, "runs:read");
+      const body = c.req.valid("json");
+      requireSecretUse(
+        c,
+        (body.recipe.loggers ?? []).map((logger) => logger.secret),
+      );
+
+      return c.json(await services.runs.plan(workspaceId, body), 200);
+    },
   );
 
   app.openapi(

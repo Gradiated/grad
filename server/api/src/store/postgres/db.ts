@@ -145,6 +145,14 @@ export const isDatabaseUnavailable = (error: unknown): boolean => {
   );
 };
 
+/** Postgres rejected a NUL byte (\u0000) in UTF-8 text (22021) or JSONB (22P05). */
+export const isInvalidTextEncoding = (error: unknown): boolean => {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+
+  return code === "22021" || code === "22P05";
+};
+
 /** Placeholder allocator for building parameterized SQL. */
 export class Params {
   readonly values: unknown[] = [];

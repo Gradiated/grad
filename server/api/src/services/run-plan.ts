@@ -9,7 +9,11 @@ import {
 import type { AppDependencies } from "../deps.js";
 import { invalid, unavailable } from "../errors.js";
 import { planRun } from "../planner.js";
-import { assertSecretHost, loggerUrl } from "../secret-hosts.js";
+import {
+  assertSafeExternalUrl,
+  assertSecretHost,
+  loggerUrl,
+} from "../secret-hosts.js";
 import type { RunRecord } from "../store/types.js";
 import { toPublicArtifact } from "./artifacts.js";
 import type { DatasetService } from "./datasets.js";
@@ -207,6 +211,12 @@ export const createRunPlanner = (
   ): Promise<string[]> => {
     const warnings: string[] = [];
     for (const logger of request.recipe.loggers ?? []) {
+      const url = loggerUrl(logger);
+      assertSafeExternalUrl(
+        url,
+        "logger_url_invalid",
+        `Logger '${logger.kind}' URL`,
+      );
       if (logger.secret === undefined) continue;
       const secret = deps.secrets
         ? await store.secrets.get(workspaceId, logger.secret)
@@ -220,7 +230,7 @@ export const createRunPlanner = (
           `Logger '${logger.kind}': no secret named '${logger.secret}' (store it with 'grad secrets set ${logger.secret}'); the run trains without it.`,
         );
       } else {
-        assertSecretHost(secret, loggerUrl(logger), `${logger.kind} logger`);
+        assertSecretHost(secret, url, `${logger.kind} logger`);
       }
     }
 

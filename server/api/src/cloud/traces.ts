@@ -1,7 +1,8 @@
 import { z } from "zod";
 
 import type { TracesAdapter } from "../adapters.js";
-import { ApiError, errorMessage } from "../errors.js";
+import { ApiError } from "../errors.js";
+import { log } from "../telemetry/log.js";
 import {
   cloudRequest,
   cloudUrl,
@@ -40,11 +41,12 @@ export const createCloudTracesAdapter = (options: {
           timeoutMs: options.timeoutMs ?? 15_000,
         });
       } catch (error) {
+        log("warn", "cloud traces pull failed", { error });
         throw new ApiError(
           503,
           "source_upstream_unavailable",
           "Gradiated Cloud traces unavailable",
-          errorMessage(error),
+          "Could not reach Gradiated Cloud traces; retry shortly.",
         );
       }
       if (!isOk(res.status)) {

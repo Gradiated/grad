@@ -1,4 +1,4 @@
-import type { Context } from "hono";
+import type { Context, MiddlewareHandler } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "@hono/zod-openapi";
 
@@ -9,7 +9,10 @@ import {
   ObjectNotFoundError,
   StorageUnavailableError,
 } from "../storage/types.js";
-import { isDatabaseUnavailable } from "../store/postgres/db.js";
+import {
+  isDatabaseUnavailable,
+  isInvalidTextEncoding,
+} from "../store/postgres/db.js";
 import { log } from "../telemetry/log.js";
 import { metrics } from "../telemetry/metrics.js";
 
@@ -83,7 +86,30 @@ const problemBody = (
   };
 };
 
-/** A problem+json response (with `x-request-id`). */
+const SECURITY_HEADERS: ReadonlyArray<readonly [string, string]> = [
+  ["X-Content-Type-Options", "nosniff"],
+  ["X-Frame-Options", "DENY"],
+  ["Referrer-Policy", "no-referrer"],
+];
+
+/** Sets baseline security headers (and `Cache-Control: no-store` under `noStorePrefix`). */
+export const securityHeaders =
+  (noStorePrefix?: string): MiddlewareHandler =>
+  async (c, next) => {
+    await next();
+    for (const [name, value] of SECURITY_HEADERS) {
+      if (!c.res.headers.has(name)) c.res.headers.set(name, value);
+    }
+    if (
+      noStorePrefix &&
+      c.req.path.startsWith(noStorePrefix) &&
+      !c.res.headers.has("Cache-Control")
+    ) {
+      c.res.headers.set("Cache-Control", "no-store");
+    }
+  };
+
+/** A problem+json response (with `x-request-id` and security headers). */
 export const problemResponse = (
   requestId: string,
   status: number,
@@ -98,6 +124,10 @@ export const problemResponse = (
       headers: {
         "Content-Type": "application/problem+json",
         "x-request-id": requestId,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
       },
     },
   );
@@ -130,6 +160,22 @@ export const errorResponse = (
 
   if (error instanceof HTTPException) {
     const status = error.status;
+    if (status >= 500) {
+      log("error", "unhandled HTTP exception", {
+        request_id: requestId,
+        path,
+        status,
+        error,
+      });
+
+      return problemResponse(
+        requestId,
+        status,
+        "internal_error",
+        "Internal server error",
+        "An unexpected error occurred. Quote the request_id when reporting it.",
+      );
+    }
     const malformed = status === 400;
 
     return problemResponse(
@@ -174,6 +220,16 @@ export const errorResponse = (
       "storage_object_missing",
       "Stored data missing",
       "Data this request needs is missing from object storage (lost, or restored from a backup older than the database). Quote the request_id when reporting it.",
+    );
+  }
+
+  if (isInvalidTextEncoding(error)) {
+    return problemResponse(
+      requestId,
+      422,
+      "validation_error",
+      "Validation failed",
+      "Request contains unsupported characters (such as NUL bytes) that cannot be stored.",
     );
   }
 

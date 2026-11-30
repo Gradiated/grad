@@ -33,7 +33,12 @@ import {
   MAX_LEASE_TOKEN_SECONDS,
   newLeaseToken,
 } from "../worker-auth/lease.js";
-import { errorResponse, problemResponse, readJson } from "./helpers.js";
+import {
+  errorResponse,
+  problemResponse,
+  readJson,
+  securityHeaders,
+} from "./helpers.js";
 import {
   createCloudInternalRoutes,
   type CloudInternalDeps,
@@ -95,6 +100,7 @@ export const createInternalApp = (deps: {
     c.set("requestId", `req_${randomUUID()}`);
     await next();
   });
+  app.use("*", securityHeaders("/internal/"));
   app.get("/health/live", (c) => c.json({ status: "ok" }, 200));
   app.use(
     "/internal/*",

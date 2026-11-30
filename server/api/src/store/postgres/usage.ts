@@ -149,7 +149,7 @@ export const createUsageRepository = (
       outer.push(`run_id = ${run}`);
     }
     if (filter.kind) outer.push(`usage_kind = ${params.add(filter.kind)}`);
-    const after = decodeCursor(page.cursor, ["int"]);
+    const after = decodeCursor(page.cursor, ["bigint"]);
     if (after) inner.push(`u.seq < ${params.add(after[0])}::bigint`);
 
     const rows = await db.query(
