@@ -8,6 +8,7 @@ import {
   MAX_CHECKPOINT_METADATA_BYTES,
   MAX_CHECKPOINT_TTL_S,
   MIN_CHECKPOINT_TTL_S,
+  ModalitySchema,
   ModelIdSchema,
   nullable,
 } from "./common.js";
@@ -179,6 +180,10 @@ export const TrainerSchema = z
     id: z.string().min(1).openapi({ description: "`trn_` and 24 hex." }),
     name: z.string().min(1),
     model: z.string().min(1).openapi({ description: "The base model." }),
+    modalities: z.array(ModalitySchema).min(1).openapi({
+      description:
+        "Input modalities accepted by this trainer's base model (`text`, `image`, `audio`).",
+    }),
     mode: TrainerModeSchema,
     adapter: z.object({
       kind: z.literal("lora"),
@@ -316,6 +321,43 @@ const checkDtype = (
   }
 };
 
+export const MAX_MEDIA_ITEMS_PER_DATUM = 8;
+
+export const MediaItemSchema = z
+  .strictObject({
+    kind: z.enum(["image", "audio"]),
+    mime: z.enum(["image/png", "image/jpeg", "image/webp", "audio/wav"]),
+    data: z
+      .string()
+      .min(4)
+      .regex(/^[A-Za-z0-9+/]+={0,2}$/, "Must be standard base64.")
+      .refine(
+        (v) => v.length % 4 === 0,
+        "Base64 length must be a multiple of 4.",
+      ),
+  })
+  .superRefine((m, ctx) => {
+    if (m.kind === "image" && !m.mime.startsWith("image/")) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["mime"],
+        message: "Image media requires an image/* mime type.",
+      });
+    }
+    if (m.kind === "audio" && m.mime !== "audio/wav") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["mime"],
+        message: "Audio media requires mime 'audio/wav'.",
+      });
+    }
+  })
+  .openapi("MediaItem", {
+    description:
+      "Inline base64-encoded image (`image/png`, `image/jpeg`, `image/webp`) or WAV audio (`audio/wav`) payload aligned with expanded media placeholder tokens in `tokens`.",
+  });
+export type MediaItem = z.infer<typeof MediaItemSchema>;
+
 /** The per-token float32 fields of a token datum (each of length T). */
 export const PER_TOKEN_FIELDS = [
   "weights",
@@ -331,6 +373,14 @@ export const TokensDatumSchema = z
     coefficients: TensorSchema.optional(),
     sampling_logprobs: TensorSchema.optional(),
     advantages: TensorSchema.optional(),
+    media: z
+      .array(MediaItemSchema)
+      .max(MAX_MEDIA_ITEMS_PER_DATUM)
+      .optional()
+      .openapi({
+        description:
+          "Multimodal payloads aligned in left-to-right appearance order with expanded media placeholder tokens in `tokens`.",
+      }),
   })
   .superRefine((d, ctx) => {
     checkDtype(ctx, d.tokens, "int32", "tokens");
@@ -587,7 +637,13 @@ export const ContinuationSchema = z
 export const SamplePromptSchema = z
   .union([
     z
-      .strictObject({ tokens: TensorSchema })
+      .strictObject({
+        tokens: TensorSchema,
+        media: z
+          .array(MediaItemSchema)
+          .max(MAX_MEDIA_ITEMS_PER_DATUM)
+          .optional(),
+      })
       .refine((p) => p.tokens.dtype === "int32", "tokens must be int32."),
     z.strictObject({
       messages: z.array(ChatMessageSchema).min(1),
@@ -834,6 +890,7 @@ const RenderedSchema = z
     tokens: TensorSchema,
     weights: TensorSchema,
     truncated: z.boolean(),
+    media: z.array(MediaItemSchema).optional(),
   })
   .openapi("RenderedDatum");
 

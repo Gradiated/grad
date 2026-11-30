@@ -203,6 +203,7 @@ export const pricedCatalog = (
 
       return nano === undefined ? undefined : usdOf(nano);
     },
+    judgeModalities: (id) => catalog.judgeModalities(id),
     judgeModels: () =>
       [...(prices.current()?.skus.keys() ?? [])]
         .filter((s) => s.startsWith("inference:"))

@@ -40,8 +40,8 @@ export const API_VERSION = "0.2.0-alpha.9";
 const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 /** SDKs push records in 8-16 MiB batches; bigger files go through upload tickets. */
 export const MAX_JSON_BODY_BYTES = 32 * 1024 * 1024;
-/** A trainer op's body (an RL batch of 32 x 8K tokens is about 6 MiB). */
-export const MAX_TRAINER_BODY_BYTES = 16 * 1024 * 1024;
+/** A trainer op's body (an RL batch or multimodal batch with base64 media). */
+export const MAX_TRAINER_BODY_BYTES = 32 * 1024 * 1024;
 /** Large trainer op bodies handled at once per replica. */
 const TRAINER_BODY_SLOTS = 4;
 

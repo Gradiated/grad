@@ -573,6 +573,16 @@ export const createEvalService = (
           { inference_model: t.inference_model },
         ]),
       );
+    const judgeTargetsWire = (targets: EvalRecord["judge_targets"]) =>
+      Object.fromEntries(
+        Object.entries(targets).map(([ref, t]) => [
+          ref,
+          {
+            inference_model: t.inference_model,
+            ...(t.modalities ? { modalities: t.modalities } : {}),
+          },
+        ]),
+      );
     const resolved = await datasets.resolve(
       row.workspace_id,
       row.dataset_name,
@@ -594,7 +604,7 @@ export const createEvalService = (
         mode: row.mode,
         models: row.models,
         model_targets: inferenceModels(row.model_targets),
-        judge_targets: inferenceModels(row.judge_targets),
+        judge_targets: judgeTargetsWire(row.judge_targets),
         rubric: row.rubric,
         samples: row.samples,
         temperature: row.temperature,

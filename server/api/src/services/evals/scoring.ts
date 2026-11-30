@@ -1,10 +1,11 @@
-import {
-  messageText,
-  type ChatMessage,
-  type EvalRubricItem,
-  type EvalTrajectory,
+import type {
+  ChatMessage,
+  EvalRubricItem,
+  EvalTrajectory,
+  Modality,
 } from "../../contracts.js";
 import { errorMessage } from "../../errors.js";
+import { extractPromptMediaParts, summarizeContent } from "../../media.js";
 import {
   choiceMatches,
   finalNumberMatches,
@@ -20,12 +21,7 @@ const TRANSCRIPT_ELLIPSIS = "\n... [truncated] ...\n";
 const formatTrajectoryMessage = (m: Record<string, unknown>): string => {
   const role = typeof m.role === "string" ? m.role : "unknown";
   const parts: string[] = [];
-  const content =
-    typeof m.content === "string"
-      ? m.content
-      : m.content !== undefined && m.content !== null
-        ? JSON.stringify(m.content)
-        : "";
+  const content = summarizeContent(m.content);
   if (content) parts.push(content);
   if (Array.isArray(m.tool_calls)) {
     for (const call of m.tool_calls) {
@@ -143,7 +139,12 @@ export interface ScoringContext {
   workspace: string;
   evalId?: string | undefined;
   /** Judge ref → the model name the endpoint serves it under (resolved at plan). */
-  judgeTargets: Readonly<Record<string, { inference_model: string }>>;
+  judgeTargets: Readonly<
+    Record<
+      string,
+      { inference_model: string; modalities?: readonly Modality[] | undefined }
+    >
+  >;
 }
 
 const JUDGE_SYSTEM_PROMPT =
@@ -155,21 +156,27 @@ const DEFAULT_CRITERIA =
 export const buildJudgeMessages = (
   item: EvalRubricItem,
   input: ScoringInput,
+  judgeModalities: readonly Modality[] = ["text"],
 ): ChatMessage[] => {
   const conversation = input.prompt
-    .map((m) => `${m.role}: ${messageText(m)}`)
+    .map((m) => `${m.role}: ${summarizeContent(m.content)}`)
     .join("\n");
+  const promptText = [
+    `Criteria:\n${item.prompt ?? DEFAULT_CRITERIA}`,
+    `Conversation:\n${conversation}`,
+    `Response:\n${input.output.slice(0, MAX_SCORED_CHARS)}`,
+    `Reference answer:\n${input.reference ?? "(none)"}`,
+  ].join("\n\n");
+  const mediaParts = extractPromptMediaParts(input.prompt, judgeModalities);
 
   return [
     { role: "system", content: JUDGE_SYSTEM_PROMPT },
     {
       role: "user",
-      content: [
-        `Criteria:\n${item.prompt ?? DEFAULT_CRITERIA}`,
-        `Conversation:\n${conversation}`,
-        `Response:\n${input.output.slice(0, MAX_SCORED_CHARS)}`,
-        `Reference answer:\n${input.reference ?? "(none)"}`,
-      ].join("\n\n"),
+      content:
+        mediaParts.length > 0
+          ? [{ type: "text", text: promptText }, ...mediaParts]
+          : promptText,
     },
   ];
 };
@@ -286,7 +293,11 @@ export const scoreOutput = async (
         model: ctx.judgeTargets[item.model]?.inference_model ?? item.model,
         workspace: ctx.workspace,
         evalId: ctx.evalId,
-        messages: buildJudgeMessages(item, input),
+        messages: buildJudgeMessages(
+          item,
+          input,
+          ctx.judgeTargets[item.model]?.modalities ?? ["text"],
+        ),
         temperature: 0,
         max_tokens: 256,
       });

@@ -5,6 +5,10 @@ import {
 } from "./contracts.js";
 import { DEFAULT_CHARS_PER_TOKEN } from "./catalog.js";
 import { invalid } from "./errors.js";
+import {
+  ESTIMATED_TOKENS_PER_AUDIO,
+  ESTIMATED_TOKENS_PER_IMAGE,
+} from "./media.js";
 import { recordConversation } from "./records.js";
 
 /**
@@ -261,6 +265,63 @@ const QWEN38_REASONING =
 const isToolResponse = (text: string): boolean =>
   text.startsWith("<tool_response>") && text.endsWith("</tool_response>");
 
+const renderQwen35Content = (message: ChatMessage): string => {
+  const { content } = message;
+  if (typeof content === "string") return pyStrip(content);
+  if (!Array.isArray(content)) return "";
+  const out = content
+    .map((part) => {
+      if (!isRecord(part)) return "";
+      if (part.type === "image_url") {
+        return "<|vision_start|><|image_pad|><|vision_end|>";
+      }
+
+      return typeof part.text === "string" ? part.text : "";
+    })
+    .join("");
+
+  return pyStrip(out);
+};
+
+const renderGemma4UserContent = (
+  message: ChatMessage,
+  small: boolean,
+): string => {
+  const { content } = message;
+  if (typeof content === "string") return pyStrip(content);
+  if (!Array.isArray(content)) return "";
+
+  return content
+    .map((part) => {
+      if (!isRecord(part)) return "";
+      if (part.type === "text") {
+        return pyStrip(typeof part.text === "string" ? part.text : "");
+      }
+      if (part.type === "image_url") return "<|image|>";
+      if (part.type === "input_audio" && small) return "<|audio|>";
+
+      return "";
+    })
+    .join("");
+};
+
+const renderGemma4ToolMedia = (
+  message: ChatMessage,
+  small: boolean,
+): string => {
+  if (!Array.isArray(message.content)) return "";
+
+  return message.content
+    .map((part) => {
+      if (!isRecord(part)) return "";
+      if (part.type === "image_url") return "<|image|>";
+      if (part.type === "input_audio" && small) return "<|audio|>";
+
+      return "";
+    })
+    .join("");
+};
+
 /** templates.py `_render_qwen35`: Qwen3.5 / 3.6 / 3.8's chat_template.jinja. */
 const renderQwen35 = (
   recordId: string,
@@ -271,7 +332,7 @@ const renderQwen35 = (
   tools?: ReadonlyArray<Record<string, unknown>>,
 ): void => {
   const turns = assistantTurns(recordId, messages, options);
-  const text = messages.map((m) => pyStrip(messageText(m)));
+  const text = messages.map((m) => renderQwen35Content(m));
   const instructions =
     version >= 38 && enableThinking(turns, options) ? QWEN38_REASONING : "";
   const firstIsSystem = messages[0]?.role === "system";
@@ -581,7 +642,7 @@ const renderGemma4 = (
         }
         emit("<|tool_response>", trained);
         emit(
-          `response:${name}{value:${gemmaArg(messageText(follow), false)}}<tool_response|>`,
+          `response:${name}{value:${gemmaArg(messageText(follow), false)}}<tool_response|>${renderGemma4ToolMedia(follow, small)}`,
         );
         answered = true;
         prevType = "tool_response";
@@ -589,7 +650,7 @@ const renderGemma4 = (
     }
     const content = turn
       ? gemmaStripThinking(turn.content)
-      : pyStrip(messageText(message));
+      : renderGemma4UserContent(message, small);
     const nextRole =
       loop.slice(k + 1).find(({ message: m }) => m.role !== "tool")?.message
         .role ?? null;
@@ -655,8 +716,18 @@ export const renderMessages = (
   const small = GEMMA4_REVISIONS[options.templateRevision];
   if (version !== undefined || small !== undefined) {
     const estimated: Emit = (text, trained = false) => {
-      const specials = text.match(SPECIAL_TOKEN)?.length ?? 0;
-      emit(text, specials + estimate(text.replace(SPECIAL_TOKEN, "")), trained);
+      const imageHits = text.match(/<\|image_pad\|>|<\|image\|>/g)?.length ?? 0;
+      const audioHits = text.match(/<\|audio\|>/g)?.length ?? 0;
+      const specials =
+        (text.match(SPECIAL_TOKEN)?.length ?? 0) - imageHits - audioHits;
+      emit(
+        text,
+        specials +
+          imageHits * ESTIMATED_TOKENS_PER_IMAGE +
+          audioHits * ESTIMATED_TOKENS_PER_AUDIO +
+          estimate(text.replace(SPECIAL_TOKEN, "")),
+        trained,
+      );
     };
     if (version !== undefined) {
       renderQwen35(recordId, messages, options, version, estimated, tools);

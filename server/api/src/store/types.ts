@@ -22,6 +22,7 @@ import type {
   ImportJob,
   ImportStatus,
   MetricPoint,
+  Modality,
   RecipeKind,
   ResolvedRunConfig,
   RunStatus,
@@ -883,10 +884,14 @@ export interface EvalDomain {
   limit: number | null;
   pass_threshold: number;
   judge_models: string[];
-  /** judge ref → inference model name and price (resolved at create; always priced). */
+  /** judge ref → inference model name, price and optional modalities (resolved at create; always priced). */
   judge_targets: Record<
     string,
-    { inference_model: string; price_per_million_tokens: number }
+    {
+      inference_model: string;
+      price_per_million_tokens: number;
+      modalities?: Modality[] | undefined;
+    }
   >;
   local_scorers: string[];
   total_outputs: number;

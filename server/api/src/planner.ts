@@ -17,6 +17,7 @@ import {
   type TrainableModel,
 } from "./contracts.js";
 import { closest, invalid } from "./errors.js";
+import { assertModalitiesSupported, validateRecordsMedia } from "./media.js";
 import {
   assertFitsOneGpu,
   assertMergedExportFits,
@@ -582,6 +583,17 @@ export const planRun = (
       "empty_dataset",
       `Dataset '${request.dataset}' has zero records.`,
     );
+  }
+
+  const observedModalities = validateRecordsMedia(records);
+  if (observedModalities.has("image") || observedModalities.has("audio")) {
+    if (recipe.kind !== "sft") {
+      throw invalid(
+        "unsupported_modality",
+        `Recipe '${recipe.kind}' only supports text records; use 'sft' or the Trainer API for multimodal data.`,
+      );
+    }
+    assertModalitiesSupported(model.id, model.modalities, observedModalities);
   }
 
   // A big version is planned from a spread sample; counts scale up.

@@ -20,6 +20,7 @@ import {
 } from "../contracts/trainers.js";
 import { consoleUrlField, type AppDependencies } from "../deps.js";
 import { ApiError, conflict, forbidden, invalid, notFound } from "../errors.js";
+import { chatMediaAwareTokenBound, validateTrainerOpMedia } from "../media.js";
 import { ObjectExistsError } from "../storage/types.js";
 import { createOnce, type Created } from "../idempotency.js";
 import { TRAINER_MAX_SEQ_LEN } from "../planner.js";
@@ -91,20 +92,7 @@ const BILLING_DENIED: TrainerOpError = {
     "The workspace is out of balance, so this op did not run; top up and send it again.",
 };
 
-const utf8 = (value: unknown): number =>
-  Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
-
-/**
- * An upper bound on a chat's tokens before the trainer tokenizes it: a token
- * is at least one byte of rendered text, and the template adds under 64 bytes
- * a message (1 KiB for the system and tools header). It errs high (bytes,
- * not tokens), so a budget check never lets an op pass the cap.
- */
-const chatTokenBound = (d: { messages: unknown[]; tools?: unknown }): number =>
-  utf8(d.messages) +
-  (d.tools === undefined ? 0 : utf8(d.tools)) +
-  64 * d.messages.length +
-  1024;
+const chatTokenBound = chatMediaAwareTokenBound;
 
 /** The per-token fields each loss reads (a token datum without one is refused). */
 const LOSS_READS: Record<string, readonly (typeof PER_TOKEN_FIELDS)[number][]> =
@@ -486,6 +474,7 @@ export const createTrainerService = (
     id: t.id,
     name: t.name,
     model: t.model,
+    modalities: [...(catalog.find(t.model)?.modalities ?? ["text"])],
     mode: t.mode,
     adapter: t.adapter,
     status: statusOf(t),
@@ -1240,6 +1229,12 @@ export const createTrainerService = (
         );
       }
       const hash = sha256(raw);
+      validateTrainerOpMedia(
+        t0.model,
+        catalog.find(t0.model)?.modalities ?? ["text"],
+        type,
+        body,
+      );
       const maxTokens = worstTokens(t0, type, body);
       if (
         maxTokens > 0 &&
@@ -1484,6 +1479,12 @@ export const createTrainerService = (
         ...request
       } = body;
       const hash = sha256(raw);
+      validateTrainerOpMedia(
+        t0.model,
+        catalog.find(t0.model)?.modalities ?? ["text"],
+        "sample",
+        request,
+      );
       const maxTokens = worstTokens(t0, "sample", request);
       if ((await deps.billing.canContinue?.(workspaceId)) === false) {
         throw forbidden(

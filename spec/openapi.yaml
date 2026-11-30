@@ -30,6 +30,12 @@ components:
           enum:
             - llm
             - encoder
+        modalities:
+          type: array
+          items:
+            $ref: "#/components/schemas/Modality"
+          minItems: 1
+          description: Input modalities the model accepts (`text`, `image`, `audio`).
         adapters:
           type: array
           items:
@@ -73,6 +79,7 @@ components:
         - id
         - hf_repo
         - family
+        - modalities
         - adapters
         - recipes
         - default_for
@@ -81,6 +88,13 @@ components:
         - template_revision
         - calibrated_lrs
         - min_gpu_memory_gb
+    Modality:
+      type: string
+      enum:
+        - text
+        - image
+        - audio
+      description: Input modality supported by a model (`text`, `image`, `audio`).
     RecipeKind:
       type: string
       enum:
@@ -4020,6 +4034,11 @@ components:
                   inference_model:
                     type: string
                     minLength: 1
+                  modalities:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Modality"
+                    minItems: 1
                 required:
                   - inference_model
             rubric:
@@ -5068,6 +5087,12 @@ components:
           type: string
           minLength: 1
           description: The base model.
+        modalities:
+          type: array
+          items:
+            $ref: "#/components/schemas/Modality"
+          minItems: 1
+          description: Input modalities accepted by this trainer's base model (`text`, `image`, `audio`).
         mode:
           $ref: "#/components/schemas/TrainerMode"
         adapter:
@@ -5246,6 +5271,7 @@ components:
         - id
         - name
         - model
+        - modalities
         - mode
         - adapter
         - status
@@ -7185,10 +7211,40 @@ components:
           $ref: "#/components/schemas/Tensor"
         truncated:
           type: boolean
+        media:
+          type: array
+          items:
+            $ref: "#/components/schemas/MediaItem"
       required:
         - tokens
         - weights
         - truncated
+    MediaItem:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum:
+            - image
+            - audio
+        mime:
+          type: string
+          enum:
+            - image/png
+            - image/jpeg
+            - image/webp
+            - audio/wav
+        data:
+          type: string
+          minLength: 4
+          pattern: ^[A-Za-z0-9+/]+={0,2}$
+      required:
+        - kind
+        - mime
+        - data
+      additionalProperties: false
+      description: Inline base64-encoded image (`image/png`, `image/jpeg`, `image/webp`) or WAV audio (`audio/wav`) payload
+        aligned with expanded media placeholder tokens in `tokens`.
     SnapshotResult:
       type: object
       properties:
@@ -7268,6 +7324,13 @@ components:
               $ref: "#/components/schemas/Tensor"
             advantages:
               $ref: "#/components/schemas/Tensor"
+            media:
+              type: array
+              items:
+                $ref: "#/components/schemas/MediaItem"
+              maxItems: 8
+              description: Multimodal payloads aligned in left-to-right appearance order with expanded media placeholder tokens in
+                `tokens`.
           required:
             - tokens
           additionalProperties: false
@@ -7654,6 +7717,11 @@ components:
           properties:
             tokens:
               $ref: "#/components/schemas/Tensor"
+            media:
+              type: array
+              items:
+                $ref: "#/components/schemas/MediaItem"
+              maxItems: 8
           required:
             - tokens
           additionalProperties: false

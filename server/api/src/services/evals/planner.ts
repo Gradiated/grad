@@ -11,6 +11,7 @@ import {
   type DatasetRecord,
   type EvalMode,
   type EvalRubricItem,
+  type Modality,
   type PlanEvalRequest,
   type PlanEvalResponse,
 } from "../../contracts.js";
@@ -23,6 +24,12 @@ import {
   unavailable,
   validationFailed,
 } from "../../errors.js";
+import {
+  assertModalitiesSupported,
+  ESTIMATED_TOKENS_PER_AUDIO,
+  ESTIMATED_TOKENS_PER_IMAGE,
+  validateMessagesMedia,
+} from "../../media.js";
 import {
   recordPromptAndReference,
   recordPromptAndResponse,
@@ -81,13 +88,17 @@ export const resolvePassThreshold = (
     : 0.5;
 };
 
-/** Resolves catalog ids and workspace artifact refs to inference model names and prices. */
+/** Resolves catalog ids and workspace artifact refs to inference model names, prices, and modalities. */
 const resolveModelTargets = async (
   deps: Pick<AppDependencies, "catalog" | "store">,
   workspaceId: string,
   models: readonly string[],
-): Promise<ModelTargets> => {
+): Promise<{
+  targets: ModelTargets;
+  modalities: Record<string, readonly Modality[]>;
+}> => {
   const targets: ModelTargets = {};
+  const modalities: Record<string, readonly Modality[]> = {};
 
   for (const ref of models) {
     if (targets[ref]) continue;
@@ -98,6 +109,7 @@ const resolveModelTargets = async (
         inference_model: catalogModel.id,
         price_per_million_tokens: catalogModel.price_per_million_tokens_usd,
       };
+      modalities[ref] = catalogModel.modalities;
       continue;
     }
 
@@ -122,9 +134,12 @@ const resolveModelTargets = async (
       price_per_million_tokens:
         deps.catalog.priceFor(artifact.base_model) ?? null,
     };
+    modalities[ref] = deps.catalog.find(artifact.base_model)?.modalities ?? [
+      "text",
+    ];
   }
 
-  return targets;
+  return { targets, modalities };
 };
 
 /**
@@ -147,6 +162,7 @@ const resolveJudgeTargets = async (
       targets[ref] = {
         inference_model: ref.trim().toLowerCase(),
         price_per_million_tokens: price,
+        modalities: [...deps.catalog.judgeModalities(ref)],
       };
       continue;
     }
@@ -169,6 +185,9 @@ const resolveJudgeTargets = async (
     targets[ref] = {
       inference_model: artifact.id,
       price_per_million_tokens: base,
+      modalities: [
+        ...(deps.catalog.find(artifact.base_model)?.modalities ?? ["text"]),
+      ],
     };
   }
 
@@ -181,6 +200,7 @@ interface BuiltTasks {
   alreadyScored: number;
   promptTokens: number;
   referenceTokens: number;
+  modalities: Set<Modality>;
 }
 
 /**
@@ -190,7 +210,14 @@ interface BuiltTasks {
 const scoreTask = (
   record: DatasetRecord,
   names: readonly string[],
-): { prompt: string; reference: string } | "skip" | "scored" => {
+):
+  | {
+      prompt: string;
+      reference: string;
+      promptMessages: DatasetRecord["messages"];
+    }
+  | "skip"
+  | "scored" => {
   const parts = recordPromptAndResponse(record);
   if (!record.id || !parts || parts.response === null) return "skip";
   if (names.every((name) => record.scores?.[name] !== undefined)) {
@@ -200,6 +227,7 @@ const scoreTask = (
   return {
     prompt: parts.prompt.map(messageText).join("\n"),
     reference: parts.response,
+    promptMessages: parts.prompt,
   };
 };
 
@@ -208,6 +236,7 @@ const addTask = (
   built: BuiltTasks,
   record: DatasetRecord,
   score: readonly string[] | null,
+  validateMedia = false,
 ): EvalTask | null => {
   const index = built.count;
   if (score) {
@@ -216,8 +245,20 @@ const addTask = (
     if (task === "scored") built.alreadyScored += 1;
     if (typeof task === "string") return null;
 
+    let mediaTokens = 0;
+    if (validateMedia && task.promptMessages) {
+      const summary = validateMessagesMedia(
+        task.promptMessages,
+        `records[${record.id ?? index}]`,
+      );
+      for (const m of summary.modalities) built.modalities.add(m);
+      mediaTokens =
+        summary.images * ESTIMATED_TOKENS_PER_IMAGE +
+        summary.audios * ESTIMATED_TOKENS_PER_AUDIO;
+    }
+
     built.count += 1;
-    built.promptTokens += estimateTextTokens(task.prompt);
+    built.promptTokens += estimateTextTokens(task.prompt) + mediaTokens;
     built.referenceTokens += estimateTextTokens(task.reference);
     return { task_index: index, task_id: record.id as string, record };
   }
@@ -228,10 +269,21 @@ const addTask = (
     return null;
   }
 
+  let mediaTokens = 0;
+  if (validateMedia) {
+    const summary = validateMessagesMedia(
+      pr.prompt,
+      `records[${record.id ?? index}]`,
+    );
+    for (const m of summary.modalities) built.modalities.add(m);
+    mediaTokens =
+      summary.images * ESTIMATED_TOKENS_PER_IMAGE +
+      summary.audios * ESTIMATED_TOKENS_PER_AUDIO;
+  }
+
   built.count += 1;
-  built.promptTokens += estimateTextTokens(
-    pr.prompt.map(messageText).join("\n"),
-  );
+  built.promptTokens +=
+    estimateTextTokens(pr.prompt.map(messageText).join("\n")) + mediaTokens;
   built.referenceTokens +=
     pr.reference === null ? 256 : estimateTextTokens(pr.reference);
   return {
@@ -247,6 +299,7 @@ const noTasks = (): BuiltTasks => ({
   alreadyScored: 0,
   promptTokens: 0,
   referenceTokens: 0,
+  modalities: new Set<Modality>(["text"]),
 });
 
 /**
@@ -258,10 +311,11 @@ export async function* evalTasks(
   limit: number | undefined,
   score: readonly string[] | null,
   built: BuiltTasks = noTasks(),
+  validateMedia = false,
 ): AsyncGenerator<EvalTask> {
   for await (const record of records) {
     if (limit !== undefined && built.count >= limit) return;
-    const task = addTask(built, record, score);
+    const task = addTask(built, record, score, validateMedia);
     if (task) yield task;
   }
 }
@@ -277,12 +331,21 @@ const countTasks = async (
   if (envMode) {
     for await (const record of records) {
       if (limit !== undefined && built.count >= limit) break;
+      const idx = built.count;
       built.count += 1;
       const pr = recordPromptAndReference(record);
       if (pr) {
-        built.promptTokens += estimateTextTokens(
-          pr.prompt.map(messageText).join("\n"),
+        const summary = validateMessagesMedia(
+          pr.prompt,
+          `records[${record.id ?? idx}]`,
         );
+        for (const m of summary.modalities) built.modalities.add(m);
+        const mediaTokens =
+          summary.images * ESTIMATED_TOKENS_PER_IMAGE +
+          summary.audios * ESTIMATED_TOKENS_PER_AUDIO;
+        built.promptTokens +=
+          estimateTextTokens(pr.prompt.map(messageText).join("\n")) +
+          mediaTokens;
         built.referenceTokens +=
           pr.reference === null ? 256 : estimateTextTokens(pr.reference);
       } else {
@@ -292,7 +355,7 @@ const countTasks = async (
     }
     return built;
   }
-  for await (const _ of evalTasks(records, limit, score, built));
+  for await (const _ of evalTasks(records, limit, score, built, true));
 
   return built;
 };
@@ -494,17 +557,28 @@ export const planEvalRequest = async (
     workspaceId,
     judgeModels,
   );
-  const targets: ModelTargets = scoring
-    ? {
-        [RECORD_MODEL]: {
-          inference_model: RECORD_MODEL,
-          price_per_million_tokens: 0,
-        },
-      }
-    : envMode
-      ? {}
-      : (fixedTargets ??
-        (await resolveModelTargets(deps, workspaceId, request.models)));
+  let targetModalities: Record<string, readonly Modality[]> = {};
+  let targets: ModelTargets;
+  if (scoring) {
+    targets = {
+      [RECORD_MODEL]: {
+        inference_model: RECORD_MODEL,
+        price_per_million_tokens: 0,
+      },
+    };
+  } else if (envMode) {
+    targets = {};
+  } else if (fixedTargets) {
+    targets = fixedTargets;
+  } else {
+    const resolved = await resolveModelTargets(
+      deps,
+      workspaceId,
+      request.models,
+    );
+    targets = resolved.targets;
+    targetModalities = resolved.modalities;
+  }
   const built = await countTasks(
     datasets.records(dataset.version),
     request.limit,
@@ -512,6 +586,18 @@ export const planEvalRequest = async (
     envMode,
   );
   const taskCount = built.count;
+
+  const hasMedia =
+    built.modalities.has("image") || built.modalities.has("audio");
+  if (hasMedia && !scoring && !envMode && !fixedTargets) {
+    for (const model of request.models) {
+      assertModalitiesSupported(
+        model,
+        targetModalities[model] ?? ["text"],
+        built.modalities,
+      );
+    }
+  }
 
   if (request.gate) {
     const pairable =
@@ -600,6 +686,23 @@ export const planEvalRequest = async (
     warnings.push(
       `No catalog price for ${unpriced.join(", ")}; their cost is not included.`,
     );
+  }
+  if (hasMedia) {
+    for (const judgeRef of judgeModels) {
+      const mods = judgeTargets[judgeRef]?.modalities ?? ["text"];
+      const missing = [...built.modalities].filter((m) => !mods.includes(m));
+      if (missing.length > 0) {
+        if (mods.every((m) => m === "text")) {
+          warnings.push(
+            `Judge model '${judgeRef}' is text-only; image/audio parts will be omitted from judge prompts.`,
+          );
+        } else {
+          warnings.push(
+            `Judge model '${judgeRef}' does not support ${missing.join("/")}; those parts will be omitted from judge prompts.`,
+          );
+        }
+      }
+    }
   }
 
   return {

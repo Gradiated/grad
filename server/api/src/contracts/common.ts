@@ -70,6 +70,15 @@ z.config({
   },
 });
 
+export const MODALITIES = ["text", "image", "audio"] as const;
+
+export const ModalitySchema = z.enum(MODALITIES).openapi("Modality", {
+  description:
+    "Input modality supported by a model (`text`, `image`, `audio`).",
+});
+
+export type Modality = z.infer<typeof ModalitySchema>;
+
 export const SlugSchema = z
   .string()
   .min(1)

@@ -2,7 +2,12 @@ import { z } from "@hono/zod-openapi";
 
 import { ArtifactImportSchema } from "./artifacts.js";
 import { TrainerJobSpecSchema, TrainerSchema } from "./trainers.js";
-import { IsoTimestampSchema, nullable, Sha256HexSchema } from "./common.js";
+import {
+  IsoTimestampSchema,
+  ModalitySchema,
+  nullable,
+  Sha256HexSchema,
+} from "./common.js";
 import { EvalReportSchema } from "./eval-report.js";
 import {
   EvalModeSchema,
@@ -153,7 +158,10 @@ export const TrainerJobSchema = z
         ),
         judge_targets: z.record(
           z.string(),
-          z.object({ inference_model: z.string().min(1) }),
+          z.object({
+            inference_model: z.string().min(1),
+            modalities: z.array(ModalitySchema).min(1).optional(),
+          }),
         ),
         rubric: z.array(EvalRubricItemSchema),
         samples: z.number().int().min(1),

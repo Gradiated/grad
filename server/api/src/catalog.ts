@@ -4,7 +4,9 @@ import { z } from "zod";
 
 import {
   ALL_RECIPE_KINDS,
+  ModalitySchema,
   TrainableModelSchema,
+  type Modality,
   type RecipeKind,
   type TrainableModel,
 } from "./contracts.js";
@@ -82,6 +84,7 @@ const qwen = (
   id,
   hf_repo: hfRepo,
   family: "llm",
+  modalities: ["text"],
   adapters,
   default_for: defaultFor,
   price_per_million_tokens_usd: price,
@@ -111,10 +114,12 @@ const base = (
   minGpuMemoryGb: number,
   lrs: Partial<Record<RecipeKind | "rl", number>>,
   charsPerToken: number,
+  modalities: Modality[],
 ): CatalogEntry => ({
   id,
   hf_repo: hfRepo,
   family: "llm",
+  modalities,
   adapters: ["lora"],
   default_for: [],
   price_per_million_tokens_usd: price,
@@ -150,22 +155,23 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
   qwen("qwen/qwen3-32b", "Qwen/Qwen3-32B", 1.2, 96, ["lora", "prefix_kv"], []),
   // prettier-ignore
   ...[
-    base("qwen/qwen3.5-0.8b", "Qwen/Qwen3.5-0.8B", "qwen3.5@1", 262_144, 0.15, 12, { sft: 8e-4, rl: 5e-5, dpo: 3e-5 }, 4.5),
-    base("qwen/qwen3.5-2b", "Qwen/Qwen3.5-2B", "qwen3.5@1", 262_144, 0.22, 16, { sft: 7e-4, rl: 4e-5, dpo: 3e-5 }, 4.5),
-    base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.3, 28, { sft: 6e-4, rl: 3e-5, dpo: 2.5e-5 }, 4.5),
-    base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 0.45, 40, { sft: 5e-4, rl: 2.5e-5, dpo: 2e-5 }, 4.5),
-    base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 1.0, 76, { sft: 3e-4, rl: 1.5e-5, dpo: 1e-5 }, 4.5),
-    base("qwen/qwen3.6-35b-a3b", "Qwen/Qwen3.6-35B-A3B", "qwen3.6@1", 262_144, 1.2, 76, { sft: 3e-4, rl: 1.5e-5, dpo: 1e-5 }, 4.5),
-    base("google/gemma-4-e2b-it", "google/gemma-4-E2B-it", "gemma4-e@1", 131_072, 0.22, 24, { sft: 1e-3, rl: 4e-5, dpo: 3e-5 }, 4.5),
-    base("google/gemma-4-e4b-it", "google/gemma-4-E4B-it", "gemma4-e@1", 131_072, 0.3, 32, { sft: 9e-4, rl: 3e-5, dpo: 2.5e-5 }, 4.5),
-    base("google/gemma-4-12b-it", "google/gemma-4-12B-it", "gemma4@1", 262_144, 0.6, 48, { sft: 6e-4, rl: 2e-5, dpo: 1.5e-5 }, 4.5),
-    base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 0.9, 68, { sft: 4.5e-4, rl: 1.5e-5, dpo: 1e-5 }, 4.5),
-    base("google/gemma-4-31b-it", "google/gemma-4-31B-it", "gemma4@1", 262_144, 1.2, 96, {}, 4.5),
+    base("qwen/qwen3.5-0.8b", "Qwen/Qwen3.5-0.8B", "qwen3.5@1", 262_144, 0.15, 12, { sft: 8e-4, rl: 5e-5, dpo: 3e-5 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.5-2b", "Qwen/Qwen3.5-2B", "qwen3.5@1", 262_144, 0.22, 16, { sft: 7e-4, rl: 4e-5, dpo: 3e-5 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.3, 28, { sft: 6e-4, rl: 3e-5, dpo: 2.5e-5 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 0.45, 40, { sft: 5e-4, rl: 2.5e-5, dpo: 2e-5 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 1.0, 76, { sft: 3e-4, rl: 1.5e-5, dpo: 1e-5 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.6-35b-a3b", "Qwen/Qwen3.6-35B-A3B", "qwen3.6@1", 262_144, 1.2, 76, { sft: 3e-4, rl: 1.5e-5, dpo: 1e-5 }, 4.5, ["text", "image"]),
+    base("google/gemma-4-e2b-it", "google/gemma-4-E2B-it", "gemma4-e@1", 131_072, 0.22, 24, { sft: 1e-3, rl: 4e-5, dpo: 3e-5 }, 4.5, ["text", "image", "audio"]),
+    base("google/gemma-4-e4b-it", "google/gemma-4-E4B-it", "gemma4-e@1", 131_072, 0.3, 32, { sft: 9e-4, rl: 3e-5, dpo: 2.5e-5 }, 4.5, ["text", "image", "audio"]),
+    base("google/gemma-4-12b-it", "google/gemma-4-12B-it", "gemma4@1", 262_144, 0.6, 48, { sft: 6e-4, rl: 2e-5, dpo: 1.5e-5 }, 4.5, ["text", "image"]),
+    base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 0.9, 68, { sft: 4.5e-4, rl: 1.5e-5, dpo: 1e-5 }, 4.5, ["text", "image"]),
+    base("google/gemma-4-31b-it", "google/gemma-4-31B-it", "gemma4@1", 262_144, 1.2, 96, {}, 4.5, ["text", "image"]),
   ],
   {
     id: "gradiated/linden-1",
     hf_repo: null,
     family: "llm",
+    modalities: ["text"],
     adapters: ["lora", "frozen_head"],
     default_for: ["decision"],
     price_per_million_tokens_usd: 0.2,
@@ -178,6 +184,7 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     id: "baai/bge-small-en-v1.5",
     hf_repo: "BAAI/bge-small-en-v1.5",
     family: "encoder",
+    modalities: ["text"],
     adapters: ["encoder_full"],
     default_for: ["embedding"],
     price_per_million_tokens_usd: 0.08,
@@ -198,6 +205,7 @@ const ExtraModelSchema = TrainableModelSchema.omit({ recipes: true }).extend({
     .transform((v) => v.trim()),
   serving_id: z.string().min(1).max(200).optional(),
   hf_repo: z.string().min(1).max(200).nullable().default(null),
+  modalities: TrainableModelSchema.shape.modalities.default(["text"]),
   default_for: TrainableModelSchema.shape.default_for.default([]),
   template_revision: z.string().min(1).default("qwen3@3"),
   max_context_tokens: z.number().int().positive().default(32_768),
@@ -216,6 +224,8 @@ export interface ModelCatalog {
    * Undefined for a model nobody priced: such judges are refused.
    */
   judgePriceFor(modelId: string): number | undefined;
+  /** Input modalities supported by a judge model (defaults to `["text"]`). */
+  judgeModalities(modelId: string): readonly Modality[];
   /** The ids `judgePriceFor` knows, for error messages. */
   judgeModels(): readonly string[];
   /** The tokenizer's characters per token that plan estimates use (default 4). */
@@ -253,6 +263,7 @@ const JudgeModelSchema = z
       .max(160)
       .transform((v) => v.trim()),
     price_per_million_tokens_usd: z.number().positive(),
+    modalities: z.array(ModalitySchema).min(1).default(["text"]),
   })
   .strict();
 
@@ -300,6 +311,9 @@ export const createModelCatalog = (
   const judges = new Map(
     judgeList.map((j) => [j.id.toLowerCase(), j.price_per_million_tokens_usd]),
   );
+  const judgeMods = new Map<string, readonly Modality[]>(
+    judgeList.map((j) => [j.id.toLowerCase(), j.modalities]),
+  );
 
   const byId = new Map<string, TrainableModel>();
   const density = new Map<string, number>();
@@ -336,6 +350,11 @@ export const createModelCatalog = (
       const id = modelId.trim().toLowerCase();
 
       return judges.get(id) ?? byId.get(id)?.price_per_million_tokens_usd;
+    },
+    judgeModalities: (modelId) => {
+      const id = modelId.trim().toLowerCase();
+
+      return judgeMods.get(id) ?? byId.get(id)?.modalities ?? ["text"];
     },
     judgeModels: () => [...new Set([...judges.keys(), ...byId.keys()])].sort(),
     charsPerToken: (modelId) =>

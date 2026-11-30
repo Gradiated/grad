@@ -1,6 +1,6 @@
 import { z } from "@hono/zod-openapi";
 
-import { IsoTimestampSchema, SlugSchema } from "./common.js";
+import { IsoTimestampSchema, ModalitySchema, SlugSchema } from "./common.js";
 import { RecipeKindSchema } from "./runs.js";
 
 export const WORKSPACE_SCOPES = [
@@ -86,6 +86,10 @@ export const TrainableModelSchema = z
     id: z.string().min(1).max(160),
     hf_repo: z.string().min(1).max(200).nullable(),
     family: z.enum(["llm", "encoder"]),
+    modalities: z.array(ModalitySchema).min(1).openapi({
+      description:
+        "Input modalities the model accepts (`text`, `image`, `audio`).",
+    }),
     adapters: z.array(
       z.enum(["lora", "prefix_kv", "frozen_head", "encoder_full"]),
     ),
