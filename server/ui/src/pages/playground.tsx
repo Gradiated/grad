@@ -408,6 +408,13 @@ export const targetWeights = (target: PlaygroundTarget): string => {
 
 const isSessionActive = (trainer: Trainer | null): boolean => Boolean(trainer && trainer.status !== "closed" && trainer.status !== "failed");
 
+/** Clamps `maxTokens` below the trainer's `maxSeqLen` when known so small-context models (e.g. 512) always leave room for the prompt. */
+export const clampPlaygroundMaxTokens = (requested: number, maxSeqLen?: number | null): number => {
+  const bounded = Math.max(1, Math.min(8192, Math.round(requested)));
+  if (!maxSeqLen || maxSeqLen <= 1 || bounded < maxSeqLen) return bounded;
+  return Math.max(1, Math.min(8192, Math.floor(maxSeqLen / 2)));
+};
+
 /** True when `target` differs from the warm session's initially loaded weights (requires `weights` hot-swap). */
 export const isHotSwappedTarget = (target: PlaygroundTarget, trainer: Trainer | null): boolean => {
   if (!trainer || !isSessionActive(trainer)) return false;
@@ -958,6 +965,23 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
     () => canShareWarmSession(compare, slotA.target, slotB.target, artifacts, checkpoints, slotA.trainer) && !isSessionActive(slotB.trainer),
     [artifacts, checkpoints, compare, slotA.target, slotA.trainer, slotB.target, slotB.trainer],
   );
+  const activeMaxSeqLen = useMemo(() => {
+    const lens: number[] = [];
+    if (isSessionActive(slotA.trainer) && slotA.trainer && slotA.trainer.maxSeqLen > 0) {
+      lens.push(slotA.trainer.maxSeqLen);
+    }
+    if (compare && !sharedSession && isSessionActive(slotB.trainer) && slotB.trainer && slotB.trainer.maxSeqLen > 0) {
+      lens.push(slotB.trainer.maxSeqLen);
+    }
+    return lens.length > 0 ? Math.min(...lens) : null;
+  }, [compare, sharedSession, slotA.trainer, slotB.trainer]);
+  const maxTokensCap = activeMaxSeqLen && activeMaxSeqLen > 1 ? Math.min(8192, activeMaxSeqLen - 1) : 8192;
+
+  useEffect(() => {
+    if (!activeMaxSeqLen || activeMaxSeqLen <= 1) return;
+    setMaxTokens((cur) => clampPlaygroundMaxTokens(cur, activeMaxSeqLen));
+  }, [activeMaxSeqLen]);
+
   const hotSwapA = isSessionActive(slotA.trainer) && (slotA.hotSwapped || isHotSwappedTarget(slotA.target, slotA.trainer));
   const hotSwapB = !sharedSession && isSessionActive(slotB.trainer) && (slotB.hotSwapped || isHotSwappedTarget(slotB.target, slotB.trainer));
 
@@ -993,7 +1017,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
             seq,
             prompts: [{ messages }],
             numSamples: 1,
-            maxTokens: Math.max(1, Math.min(8192, Math.round(maxTokens))),
+            maxTokens: clampPlaygroundMaxTokens(maxTokens, trainer.maxSeqLen),
             temperature,
             topP,
             stream: true,
@@ -1557,9 +1581,9 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
                 className="input num"
                 type="number"
                 min={1}
-                max={8192}
+                max={maxTokensCap}
                 value={maxTokens}
-                onChange={(e) => setMaxTokens(Math.min(8192, Math.max(1, Number(e.target.value) || 1)))}
+                onChange={(e) => setMaxTokens(Math.min(maxTokensCap, Math.max(1, Number(e.target.value) || 1)))}
               />
             </label>
             <div className="field">

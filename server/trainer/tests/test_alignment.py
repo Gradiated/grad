@@ -586,6 +586,40 @@ class SessionContinueTests(TorchCase):
         with self.assertRaisesRegex(RecipeDataError, "over this trainer"):
             s.run("sample", {"prompts": [{"tokens": encode(prompt * 3, "int32")}], "max_tokens": 50})
 
+    def test_messages_prompt_clamps_max_tokens_to_remaining_context(self) -> None:
+        """Chat prompts cannot know rendered token count upfront: clamp max_tokens to
+        max_seq_len - len(prompt_tokens) instead of failing when len(tokens) < max_seq_len,
+        and fail clearly only when the prompt itself fills or exceeds max_seq_len."""
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.session import decode
+
+        s = self.session(max_seq_len=64)
+        e = s.engine
+        out = s.run(
+            "sample",
+            {
+                "prompts": [{"messages": [{"role": "user", "content": "hi there"}]}],
+                "max_tokens": 64,
+                "stop": [],
+                "seed": 1,
+            },
+        )
+        r = out.result["results"][0]
+        prompt_len = len(decode(r["prompt_tokens"]))
+        self.assertLess(prompt_len, e.max_len)
+        sample = r["samples"][0]
+        self.assertEqual(sample["finish_reason"], "length")
+        self.assertEqual(len(decode(sample["tokens"])), e.max_len - prompt_len)
+
+        with self.assertRaisesRegex(RecipeDataError, "leaving no room to generate"):
+            s.run(
+                "sample",
+                {
+                    "prompts": [{"messages": [{"role": "user", "content": "word " * 80}]}],
+                    "max_tokens": 16,
+                },
+            )
+
     def test_every_sample_carries_its_parsed_message(self) -> None:
         from grad_trainer.session import encode
 

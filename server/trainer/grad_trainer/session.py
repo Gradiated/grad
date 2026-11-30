@@ -380,11 +380,14 @@ class Session:
         media_resolver: MediaResolver | None = None,
         on_chunk: StreamCallback = None,
     ) -> Outcome:
-        """A ``sample`` request's result. A ``continue`` prompt's ``max_tokens`` is clamped to
-        the room left in ``max_seq_len`` (none left: ``context_full``, no tokens); other prompts
-        must fit. Every sample is parsed with the template (``message``, ``parsed``) from its
-        tokens decoded with the special tokens kept. ``weights`` and ``seed`` override the
-        request's (the sample lane samples a snapshot with a lane-private seed)."""
+        """A ``sample`` request's result. ``continue`` and ``messages`` prompts clamp
+        ``max_tokens`` to the room left in ``max_seq_len`` (a ``continue`` with no room left
+        returns ``context_full`` with no tokens; a ``messages`` prompt already at or over
+        ``max_seq_len`` fails with ``invalid_datum``; raw ``tokens`` prompts must fit
+        ``len(tokens) + max_tokens <= max_seq_len``). Every sample is parsed with the template
+        (``message``, ``parsed``) from its tokens decoded with the special tokens kept.
+        ``weights`` and ``seed`` override the request's (the sample lane samples a snapshot with
+        a lane-private seed)."""
         resolved_weights = str(request.get("weights") or "current") if weights is None else weights
         results = self._sample(
             request,
@@ -430,7 +433,15 @@ class Session:
         check_op_media_bytes((media for _, _, media in prompts), where="sample")
         e.check_tokens([tokens for tokens, _, _ in prompts], "prompts", check_max_len=False)
         for i, (p, (tokens, _, _)) in enumerate(zip(wire, prompts)):
-            if "continue" not in p and len(tokens) + asked > e.max_len:
+            if "continue" in p:
+                continue
+            if "messages" in p:
+                if len(tokens) >= e.max_len:
+                    raise RecipeDataError(
+                        f"prompts[{i}] has {len(tokens)} tokens; this trainer's max_seq_len is {e.max_len}, leaving no room to generate."
+                    )
+                continue
+            if len(tokens) + asked > e.max_len:
                 raise RecipeDataError(
                     f"prompts[{i}] has {len(tokens)} tokens; with max_tokens {asked} that is over this trainer's {e.max_len}."
                 )
@@ -467,7 +478,7 @@ class Session:
         want_stream = bool(request.get("stream", False)) and on_chunk is not None
         stop_ids, stop_strings = e.resolve_stops(request.get("stop"))
         budgets = [
-            min(asked, e.max_len - len(tokens)) if "continue" in p else asked
+            min(asked, e.max_len - len(tokens)) if ("continue" in p or "messages" in p) else asked
             for p, (tokens, _, _) in zip(wire, prompts)
         ]
         budget_rank = {b: idx for idx, b in enumerate(sorted(set(budgets)))}

@@ -836,4 +836,30 @@ describe("Phase 11 Playground E2E flows: live SSE streaming, warm hot-swap, sing
     // Seq 1 conflicted -> resynced to 5 for A, then 6 for B!
     expect(submittedSeqs.slice(1).map((s) => s.seq)).toEqual([1, 5, 6]);
   });
+
+  it("clamps default max_tokens below trainer.maxSeqLen for small-context models (e.g. 512)", async () => {
+    const sentMaxTokens: number[] = [];
+    const { container } = await boot(
+      {
+        "POST /v1/trainers": () => json(SAMPLE_TRAINER("trn_tiny_512", { status: "ready", max_seq_len: 512, from_artifact: LORA_ARTIFACT.id }), 202),
+        "GET /v1/trainers/trn_tiny_512": () => json(SAMPLE_TRAINER("trn_tiny_512", { status: "ready", max_seq_len: 512, from_artifact: LORA_ARTIFACT.id })),
+        "POST /v1/trainers/trn_tiny_512/sample": ({ body }: { body?: string }) => {
+          const parsed = JSON.parse(body ?? "{}") as { seq: number; max_tokens: number };
+          sentMaxTokens.push(parsed.max_tokens);
+          return json(makeDoneOp("trn_tiny_512", "op_tiny_1", parsed.seq, "Hello from tiny!"), 202);
+        },
+        "POST /v1/trainers/trn_tiny_512/close": () => json(SAMPLE_TRAINER("trn_tiny_512", { status: "closed", max_seq_len: 512 })),
+      },
+      `/playground?artifact=${encodeURIComponent(LORA_ARTIFACT.id)}`,
+    );
+
+    await waitFor(() => expect(container.querySelector<HTMLInputElement>("#pg-max-tokens")?.value).toBe("512"));
+    await typeField(container.querySelector("#pg-prompt"), "hi there");
+    await click(byText(container, "button", /^Send$/));
+
+    await waitFor(() => expect(container.textContent).toContain("Hello from tiny!"));
+    expect(sentMaxTokens).toEqual([256]);
+    await waitFor(() => expect(container.querySelector<HTMLInputElement>("#pg-max-tokens")?.value).toBe("256"));
+    expect(container.querySelector<HTMLInputElement>("#pg-max-tokens")?.max).toBe("511");
+  });
 });
