@@ -25,6 +25,13 @@ __all__ = [
 CompactionStrategy = Literal["truncate_tools", "sliding_window", "summarize"]
 _VALID_STRATEGIES = frozenset({"truncate_tools", "sliding_window", "summarize"})
 _MEDIA_PART_TOKENS = 256
+_COMPACTED_TOOL_PREFIX = "[compacted tool output: "
+_COMPACTED_SUMMARY_PREFIXES = ("[Conversation summary]\n", "[Conversation history compacted:")
+
+
+def _is_compaction_marker(msg: Mapping[str, Any]) -> bool:
+    content = msg.get("content")
+    return msg.get("role") == "user" and isinstance(content, str) and content.startswith(_COMPACTED_SUMMARY_PREFIXES)
 
 
 def _part_text_length(content: Any) -> tuple[int, int]:
@@ -217,6 +224,15 @@ class ContextCompactor:
                 strategy="truncate_tools",
             )
 
+        if len(middle) == 1 and _is_compaction_marker(middle[0]):
+            return CompactionResult(
+                messages=msg_list,
+                compacted=False,
+                tokens_before=tokens_before,
+                tokens_after=tokens_before,
+                strategy=self.strategy,
+            )
+
         if self.strategy == "summarize":
             summary_text = self._run_summarizer(middle)
             if summary_text:
@@ -270,14 +286,19 @@ class ContextCompactor:
             if msg.get("role") == "tool":
                 raw = msg.get("content")
                 text = raw if isinstance(raw, str) else json.dumps(raw, default=str)
+                if text.startswith(_COMPACTED_TOOL_PREFIX):
+                    out.append(msg)
+                    continue
                 if len(text) > limit:
                     head = text[:limit]
                     omitted = len(text) - limit
-                    compact_msg = dict(msg)
-                    compact_msg["content"] = f"[compacted tool output: {head} ... ({omitted} chars omitted)]"
-                    out.append(compact_msg)
-                    changed = True
-                    continue
+                    compact_text = f"{_COMPACTED_TOOL_PREFIX}{head} ... ({omitted} chars omitted)]"
+                    if len(compact_text) < len(text):
+                        compact_msg = dict(msg)
+                        compact_msg["content"] = compact_text
+                        out.append(compact_msg)
+                        changed = True
+                        continue
             out.append(msg)
         return out, changed
 

@@ -129,7 +129,7 @@ def _parse_sse_json_messages(payload: str) -> list[dict[str, Any]]:
         if line.startswith(":"):
             continue
         if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip(" "))
+            data_lines.append(line[6:] if line.startswith("data: ") else line[5:])
     flush()
     return messages
 
@@ -165,7 +165,7 @@ class MCPTool:
 
     def __call__(self, **kwargs: Any) -> str:
         """Invoke this tool on its backing :class:`MCPClient`."""
-        return self.client.call_tool(self.raw_name, kwargs)
+        return self.client._call_raw_tool(self.raw_name, kwargs)
 
 
 class MCPClient:
@@ -193,6 +193,7 @@ class MCPClient:
         self._initialized = False
         self._closed = False
         self.server_info: dict[str, Any] = {}
+        self._known_raw_tools: set[str] = set()
 
     def __enter__(self) -> MCPClient:
         self._ensure_initialized()
@@ -224,21 +225,28 @@ class MCPClient:
             if self._initialized:
                 return
             self._connect()
-            result = self._request(
-                "initialize",
-                {
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {"name": "grad-sdk", "version": __version__},
-                },
-            )
-            if isinstance(result, Mapping):
-                self.server_info = dict(result)
-            self._notify("notifications/initialized", {})
+            try:
+                result = self._request(
+                    "initialize",
+                    {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "capabilities": {},
+                        "clientInfo": {"name": "grad-sdk", "version": __version__},
+                    },
+                )
+                if isinstance(result, Mapping):
+                    self.server_info = dict(result)
+                self._notify("notifications/initialized", {})
+            except BaseException:
+                self._cleanup_failed_connect()
+                raise
             self._initialized = True
 
     def _connect(self) -> None:
         """Transport-specific setup called once under ``_init_lock``."""
+
+    def _cleanup_failed_connect(self) -> None:
+        """Release transport resources if ``_ensure_initialized`` fails mid-handshake."""
 
     def _request(self, method: str, params: Mapping[str, Any] | None = None) -> Any:
         raise NotImplementedError
@@ -270,6 +278,7 @@ class MCPClient:
                 raw_name = str(item.get("name") or "")
                 if not raw_name or not self._is_allowed(raw_name):
                     continue
+                self._known_raw_tools.add(raw_name)
                 schema = item.get("inputSchema")
                 input_schema = dict(schema) if isinstance(schema, Mapping) else {"type": "object", "properties": {}}
                 tools.append(
@@ -292,16 +301,32 @@ class MCPClient:
         """Return discovered MCP tools as callable :class:`MCPTool` objects."""
         return self.list_tools()
 
-    def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> str:
-        """Call ``name`` (raw or prefixed) on the MCP server and return its formatted output."""
+    def _call_raw_tool(self, raw_name: str, arguments: Mapping[str, Any] | None = None) -> str:
         self._ensure_initialized()
-        raw_name = name[len(self.prefix) :] if self.prefix and name.startswith(self.prefix) else name
         if not self._is_allowed(raw_name):
             raise MCPError(f"MCP tool {raw_name!r} is disallowed by allow/deny policy.")
         res = self._request("tools/call", {"name": raw_name, "arguments": dict(arguments or {})})
         if not isinstance(res, Mapping):
             raise MCPError(f"tools/call for {raw_name!r} returned unexpected payload type {type(res).__name__}.")
         return _format_mcp_result(res, max_output_chars=self.max_output_chars)
+
+    def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> str:
+        """Call ``name`` (raw or prefixed) on the MCP server and return its formatted output."""
+        raw_name = name
+        if self.prefix and name.startswith(self.prefix):
+            stripped = name[len(self.prefix) :]
+            if stripped:
+                if stripped in self._known_raw_tools:
+                    raw_name = stripped
+                elif name in self._known_raw_tools:
+                    raw_name = name
+                elif self._is_allowed(stripped):
+                    raw_name = stripped
+                elif self._is_allowed(name):
+                    raw_name = name
+                else:
+                    raw_name = stripped
+        return self._call_raw_tool(raw_name, arguments)
 
 
 @dataclass
@@ -404,10 +429,10 @@ class StdioMCPClient(MCPClient):
                     msg = json.loads(line)
                 except ValueError:
                     continue
-                if not isinstance(msg, dict) or "id" not in msg:
+                if not isinstance(msg, dict) or "id" not in msg or "method" in msg:
                     continue
                 req_id = msg.get("id")
-                if not isinstance(req_id, int):
+                if isinstance(req_id, bool) or not isinstance(req_id, int):
                     continue
                 with self._pending_lock:
                     box = self._pending.pop(req_id, None)
@@ -421,6 +446,8 @@ class StdioMCPClient(MCPClient):
                 else:
                     box.result = msg.get("result")
                 box.event.set()
+        except (OSError, ValueError):  # pragma: no cover - closed pipe during teardown
+            pass
         finally:
             rc = proc.poll()
             tail = " | ".join(list(self._stderr_lines)[-5:])
@@ -476,12 +503,7 @@ class StdioMCPClient(MCPClient):
             payload["params"] = dict(params)
         self._write_message(payload)
 
-    def close(self) -> None:
-        """Terminate the MCP server subprocess cleanly (terminate -> wait -> kill)."""
-        if self._closed:
-            return
-        self._closed = True
-        self._fail_all_pending(MCPError("MCP stdio client closed."))
+    def _shutdown_process(self) -> None:
         proc = self._proc
         self._proc = None
         if proc is None:
@@ -506,6 +528,20 @@ class StdioMCPClient(MCPClient):
         for t in (self._stdout_thread, self._stderr_thread):
             if t is not None and t.is_alive():
                 t.join(timeout=1.0)
+        self._stdout_thread = None
+        self._stderr_thread = None
+
+    def _cleanup_failed_connect(self) -> None:
+        self._fail_all_pending(MCPError("MCP stdio initialization failed."))
+        self._shutdown_process()
+
+    def close(self) -> None:
+        """Terminate the MCP server subprocess cleanly (terminate -> wait -> kill)."""
+        if self._closed:
+            return
+        self._closed = True
+        self._fail_all_pending(MCPError("MCP stdio client closed."))
+        self._shutdown_process()
 
 
 class HttpMCPClient(MCPClient):
@@ -564,10 +600,14 @@ class HttpMCPClient(MCPClient):
         except httpx.HTTPError as exc:
             raise MCPError(f"MCP HTTP transport error for {self.url}: {exc}") from exc
         self._record_session(resp)
-        if resp.status_code >= 400:
+        if not (200 <= resp.status_code < 300):
             body = resp.text[:400]
             raise MCPError(f"MCP HTTP server returned status {resp.status_code}: {body}")
         return resp
+
+    def _cleanup_failed_connect(self) -> None:
+        with self._session_lock:
+            self._session_id = None
 
     def _extract_response(self, resp: httpx.Response, req_id: int) -> Any:
         ctype = (resp.headers.get("content-type") or "").lower()
@@ -588,7 +628,10 @@ class HttpMCPClient(MCPClient):
 
         matched: dict[str, Any] | None = None
         for msg in messages:
-            if msg.get("id") == req_id:
+            if "method" in msg:
+                continue
+            msg_id = msg.get("id")
+            if not isinstance(msg_id, bool) and msg_id == req_id:
                 matched = msg
                 break
         if matched is None:

@@ -449,6 +449,80 @@ class MCPTests(unittest.TestCase):
             datums = grad.Datum.from_trajectory(traj, advantage=1.0)
             self.assertEqual(len(datums), 1)
 
+    def test_stdio_cleanup_on_failed_init_prefix_collision_and_server_requests(self) -> None:
+        # 1. Hanging server during initialize inside `with` must clean up subprocess (no leak/zombie)
+        hang_code = "import time; time.sleep(60)"
+        client = MCP.stdio(sys.executable, ["-c", hang_code], timeout_s=0.15)
+        with self.assertRaises(MCPError):
+            with client:
+                pass
+        self.assertIsNone(client._proc)
+
+        # 2. Prefix collision (prefix="fs_" with raw tool name "fs_read") + interleaved server request with id=1 & bool id
+        tricky_server = """
+import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        # Emit an interleaved server-to-client request with same id and a bool id before the real response
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": "ping"}) + "\\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": True, "result": {"wrong": True}}) + "\\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"serverInfo": {"name": "tricky"}}}) + "\\n")
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"tools": [
+            {"name": "fs_read", "description": "read", "inputSchema": {"type": "object", "properties": {"p": {"type": "string"}}}}
+        ]}}) + "\\n")
+    elif method == "tools/call":
+        name = (msg.get("params") or {}).get("name")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"called:{name}"}]}}) + "\\n")
+    sys.stdout.flush()
+"""
+        with MCP.stdio(sys.executable, ["-c", tricky_server], prefix="fs_", allow=["fs_read"]) as c:
+            self.assertEqual(c.server_info.get("serverInfo"), {"name": "tricky"})
+            tools = c.list_tools()
+            self.assertEqual(len(tools), 1)
+            self.assertEqual(tools[0].name, "fs_fs_read")
+            self.assertEqual(tools[0].raw_name, "fs_read")
+            # MCPTool.__call__ must NOT double-strip "fs_"
+            self.assertEqual(tools[0](p="a.txt"), "called:fs_read")
+            # Direct call_tool works with both prefixed and raw name
+            self.assertEqual(c.call_tool("fs_fs_read", {"p": "a.txt"}), "called:fs_read")
+            self.assertEqual(c.call_tool("fs_read", {"p": "a.txt"}), "called:fs_read")
+
+    def test_http_rejects_non_2xx_and_ignores_server_requests_and_bool_ids(self) -> None:
+        # 302 redirect -> MCPError with status 302
+        with httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(302, text="redirect"))) as hc:
+            with self.assertRaises(MCPError) as ctx:
+                MCP.http("http://mcp.local/mcp", client=hc).list_tools()
+            self.assertIn("302", str(ctx.exception))
+
+        # SSE response containing interleaved server request with id=1 and bool id=True before real response
+        def sse_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            if "id" not in body:
+                return httpx.Response(202)
+            rid = body["id"]
+            if body["method"] == "initialize":
+                sse = (
+                    f'data: {json.dumps({"jsonrpc": "2.0", "id": rid, "method": "roots/list"})}\n\n'
+                    f'data: {json.dumps({"jsonrpc": "2.0", "id": True, "result": {"wrong": 1}})}\n\n'
+                    f'data: {json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"serverInfo": {"name": "sse-ok"}}})}\n\n'
+                )
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream", "Mcp-Session-Id": "sid-1"}, text=sse)
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": rid, "result": {"tools": []}})
+
+        with httpx.Client(transport=httpx.MockTransport(sse_handler)) as hc:
+            with MCP.http("http://mcp.local/mcp", client=hc) as c:
+                self.assertEqual(c.server_info.get("serverInfo"), {"name": "sse-ok"})
+                self.assertEqual(c.list_tools(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

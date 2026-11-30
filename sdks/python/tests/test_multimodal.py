@@ -371,6 +371,56 @@ class MultimodalTrainerPlumbingTests(unittest.TestCase):
         finally:
             proxy.close()
 
+    def test_rl_kl_and_recompute_logprobs_preserve_media(self) -> None:
+        import grad
+        from grad.trainers import ForwardResult
+
+        want_item = Image.from_bytes(PNG_BYTES).to_media_item()
+
+        def make_traj(reward: float) -> Trajectory:
+            seg = TokenSegment()
+            seg.add([1, 2])
+            seg.add([3, 4], turn=0, logprobs=[-0.5, -0.4])
+            seg.media = [want_item]
+            return Trajectory(
+                messages=[{"role": "user", "content": [image_part(PNG_BYTES)]}, {"role": "assistant", "content": "ok"}],
+                segments=[seg],
+                reward=reward,
+                finish_reason="done",
+                sampling={"temperature": 1.0, "top_p": 1.0},
+                policy={"trainer_id": "trn_mm", "snapshot_seq": 1},
+                turns=1,
+                rollout_id=f"ro_{reward}",
+            )
+
+        class _Resolved:
+            def __init__(self, v: Any) -> None:
+                self._v = v
+
+            def result(self) -> Any:
+                return self._v
+
+        class _FakeTrainer:
+            id = "trn_mm"
+
+            def __init__(self) -> None:
+                self.seen_media: list[Any] = []
+
+            def forward(self, data: Any, weights: Any = "current", *, temperature: float | None = None) -> _Resolved:
+                self.seen_media.append([d.media for d in data])
+                return _Resolved(ForwardResult(logprobs=[[0.0, 0.0, -0.3, -0.2] for _ in data]))
+
+        ft: Any = _FakeTrainer()
+        batch = grad.with_advantages([[make_traj(1.0), make_traj(0.0)]], kl=grad.KL(ft, coef=0.1, weights="base"))
+        self.assertEqual(len(batch), 2)
+        self.assertEqual(batch[0].media, [want_item])
+        self.assertEqual(batch[1].media, [want_item])
+        self.assertEqual(ft.seen_media[0], [[want_item], [want_item]])
+
+        recomputed = grad.recompute_logprobs(ft, batch, weights="current")
+        self.assertEqual(recomputed[0].media, [want_item])
+        self.assertEqual(recomputed[1].media, [want_item])
+
 
 if __name__ == "__main__":
     unittest.main()

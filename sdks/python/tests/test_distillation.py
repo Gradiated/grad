@@ -219,15 +219,91 @@ class DistillationTests(unittest.TestCase):
         b_ext_fwd = distillation_advantages([extreme], _ExtremeTeacher(), mode="forward_kl")
         self.assertTrue(all(math.isfinite(x) for x in b_ext_fwd[0].advantages))
 
-        # jsd: 0.5 * (log(2) - log(1 + exp(student_lp - teacher_lp)))
+        # jsd: exact score-function gradient of -D_JS(p || q) = 0.5 * (log(1 + exp(teacher_lp - student_lp)) - log(2))
         b_jsd = distillation_advantages([traj], teacher, kl_coef=1.0, mode="jsd")
-        expected_2 = 0.5 * (math.log(2.0) - math.log1p(math.exp(-1.0 - (-0.2))))
-        expected_3 = 0.5 * (math.log(2.0) - math.log1p(math.exp(-0.5 - (-0.8))))
+        expected_2 = 0.5 * (math.log1p(math.exp(-0.2 - (-1.0))) - math.log(2.0))
+        expected_3 = 0.5 * (math.log1p(math.exp(-0.8 - (-0.5))) - math.log(2.0))
         self.assertAlmostEqual(b_jsd[0].advantages[2], expected_2, places=6)
         self.assertAlmostEqual(b_jsd[0].advantages[3], expected_3, places=6)
         b_ext_jsd = distillation_advantages([extreme], _ExtremeTeacher(), mode="jsd")
         self.assertTrue(all(math.isfinite(x) for x in b_ext_jsd[0].advantages))
-        self.assertAlmostEqual(b_ext_jsd[0].advantages[2], 0.5 * math.log(2.0), places=6)
+        # teacher=0, student=-100 => diff=+100 => 0.5*(100 - log 2); teacher=-100, student=0 => diff=-100 => -0.5*log 2
+        self.assertAlmostEqual(b_ext_jsd[0].advantages[2], 0.5 * (100.0 - math.log(2.0)), places=6)
+        self.assertAlmostEqual(b_ext_jsd[0].advantages[3], -0.5 * math.log(2.0), places=6)
+
+    def test_distillation_exact_policy_gradients_against_finite_differences(self) -> None:
+        # Verify E_{y~p}[grad_theta log p(y) * A(y)] == grad_theta(-D(p || q)) on an asymmetric 3-class distribution.
+        logits = [0.7, -0.4, 0.1]
+        q_probs = [0.15, 0.55, 0.30]
+
+        def softmax(zs: list[float]) -> list[float]:
+            m = max(zs)
+            exps = [math.exp(z - m) for z in zs]
+            s = sum(exps)
+            return [e / s for e in exps]
+
+        def divergence(mode: str, ps: list[float]) -> float:
+            if mode == "reverse_kl":
+                return sum(p * math.log(p / q) for p, q in zip(ps, q_probs))
+            if mode == "forward_kl":
+                return sum(q * math.log(q / p) for p, q in zip(ps, q_probs))
+            ms = [0.5 * (p + q) for p, q in zip(ps, q_probs)]
+            return 0.5 * sum(p * math.log(p / m) + q * math.log(q / m) for p, q, m in zip(ps, q_probs, ms))
+
+        p_probs = softmax(logits)
+        p_lps = [math.log(p) for p in p_probs]
+        q_lps = [math.log(q) for q in q_probs]
+
+        class _ExactTeacher:
+            def score_logprobs(self, pairs: Any) -> list[list[float]]:
+                return [[q_lps[c[0]]] for _p, c in pairs]
+
+        trajs = [_make_traj([1], [k], [p_lps[k]]) for k in range(3)]
+        eps = 1e-6
+        for mode in ("reverse_kl", "forward_kl", "jsd"):
+            batch = distillation_advantages(trajs, _ExactTeacher(), mode=mode)
+            advs = [batch[k].advantages[1] for k in range(3)]
+            # Policy gradient wrt logit j: sum_k p_k * (delta_{kj} - p_j) * A_k
+            for j in range(3):
+                pg_j = sum(p_probs[k] * ((1.0 if k == j else 0.0) - p_probs[j]) * advs[k] for k in range(3))
+                z_plus = list(logits)
+                z_minus = list(logits)
+                z_plus[j] += eps
+                z_minus[j] -= eps
+                fd_j = (-divergence(mode, softmax(z_plus)) - (-divergence(mode, softmax(z_minus)))) / (2 * eps)
+                self.assertAlmostEqual(pg_j, fd_j, places=6, msg=f"mode={mode}, logit={j}")
+
+    def test_thinking_on_render_placeholder_student_sample_and_media_propagation(self) -> None:
+        from grad.media import MediaItem
+
+        trainer: Any = _FakeTrainer()
+        pd = PromptDistiller(trainer, system_prompt="Think carefully.", thinking="on")
+        pd.step(["Solve 3+4"], sample={"max_tokens": 32}, optim=optim.AdamW(lr=5e-5))
+        # Student sample received per-prompt thinking="on"
+        self.assertEqual(trainer.sample_calls[-1]["prompts"][0]["thinking"], "on")
+        # Teacher render placeholder includes reasoning_content so thinking="on" templates do not 422
+        render_item = trainer.render_calls[-1][0]
+        self.assertEqual(render_item["thinking"], "on")
+        self.assertEqual(render_item["messages"][-1].get("reasoning_content"), ".")
+
+        # Media attached to TokenSegment or SampledPrompt is preserved onto output Datums
+        media_item = MediaItem(kind="image", mime="image/png", data="AAAA")
+        traj = _make_traj([1, 2], [10, 11], [-0.5, -0.5])
+        traj.segments[0].media = [media_item]
+        batch = distillation_advantages([traj], TrainerTeacher(trainer, weights="base"))
+        self.assertEqual(batch[0].media, [media_item])
+
+        class _MediaSampleTrainer(_FakeTrainer):
+            def sample(self, prompts: Any, **kwargs: Any) -> _Resolved:
+                res = super().sample(prompts, **kwargs).result()
+                for sp in res.results:
+                    sp.media = [media_item]
+                return _Resolved(res)
+
+        mt: Any = _MediaSampleTrainer()
+        opd_res = OnPolicyDistiller(mt, TrainerTeacher(mt, weights="base")).step(["describe"], optim=optim.AdamW(lr=5e-5))
+        self.assertEqual(opd_res.trajectories[0].segments[0].media, [media_item])
+        self.assertEqual(opd_res.batch[0].media, [media_item])
 
     def test_reward_blending_grouped_and_flat(self) -> None:
         t1 = _make_traj([1, 2], [10, 11], [-0.5, -0.5], reward=1.0)

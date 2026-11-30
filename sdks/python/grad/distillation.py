@@ -547,9 +547,12 @@ def _build_render_payload(
     thinking: str | None,
 ) -> list[dict[str, Any]]:
     payload: list[dict[str, Any]] = []
+    placeholder: dict[str, Any] = {"role": "assistant", "content": "."}
+    if thinking == "on":
+        placeholder["reasoning_content"] = "."
     for prefix_msgs, tools in requests:
         item: dict[str, Any] = {
-            "messages": [*prefix_msgs, {"role": "assistant", "content": "."}],
+            "messages": [*prefix_msgs, dict(placeholder)],
             "train_on": "last",
         }
         if tools:
@@ -608,8 +611,8 @@ def _token_signal(mode: DistillMode, teacher_lp: float, student_lp: float, clip_
     elif mode == "forward_kl":
         clamped = max(-_FORWARD_KL_EXP_CLAMP, min(_FORWARD_KL_EXP_CLAMP, diff))
         val = math.exp(clamped) - 1.0
-    else:  # jsd
-        val = 0.5 * (_LOG2 - _softplus(student_lp - teacher_lp))
+    else:  # jsd: exact score-function gradient of -D_JS(p || q) = 0.5 * log(m / p) = 0.5 * (softplus(diff) - log(2))
+        val = 0.5 * (_softplus(diff) - _LOG2)
     if clip_kl is not None:
         val = max(-clip_kl, min(clip_kl, val))
     return val
@@ -804,6 +807,7 @@ def _assemble_batch(
                 weights=list(seg.weights),
                 sampling_logprobs=list(seg.sampling_logprobs),
                 advantages=advs,
+                media=list(seg.media) if seg.media else None,
             )
         )
         sources.append((s.traj.policy.get("trainer_id"), s.traj.policy.get("snapshot_seq")))
@@ -870,7 +874,7 @@ def distillation_advantages(
 
     * ``"reverse_kl"`` (default OPD): ``a_t = kl_coef * (teacher_lp_t - student_lp_t)``.
     * ``"forward_kl"``: ``a_t = kl_coef * (exp(clamp(d_t, -20, 20)) - 1)``.
-    * ``"jsd"``: ``a_t = kl_coef * 0.5 * (log(2) - log(1 + exp(student_lp_t - teacher_lp_t)))``.
+    * ``"jsd"``: ``a_t = kl_coef * 0.5 * (log(1 + exp(teacher_lp_t - student_lp_t)) - log(2))``.
 
     Pass ``teacher_tokens_fn`` or ``teacher_messages_fn`` for Prompt Distillation / SDFT:
     the teacher scores ``P_teacher + C`` and slices the exact last ``len(C)`` completion-token
@@ -1089,9 +1093,15 @@ class OnPolicyDistiller:
         top_p = float(sample_opts.get("top_p", 1.0))
         stop = sample_opts.get("stop")
         seed = sample_opts.get("seed")
+        sample_thinking = sample_opts.get("thinking", self.thinking)
 
+        sample_prompts: list[Any] = (
+            [{"messages": msgs, "thinking": sample_thinking} for msgs in chats]
+            if sample_thinking is not None
+            else chats
+        )
         sample_res = self.student.sample(
-            chats,
+            sample_prompts,
             max_tokens=max_tokens,
             num_samples=num_samples,
             temperature=temperature,
@@ -1103,12 +1113,15 @@ class OnPolicyDistiller:
         trajectories: list[Trajectory] = []
         for p_idx, (msgs, raw, sampled_prompt) in enumerate(zip(chats, raw_prompts, sample_res.results)):
             prompt_tokens = [int(t) for t in _values(sampled_prompt.prompt_tokens)]
+            prompt_media = list(getattr(sampled_prompt, "media", None) or [])
             for s_idx, smp in enumerate(sampled_prompt.samples):
                 comp_tokens = [int(t) for t in _values(smp.tokens)]
                 comp_lps = [float(x) for x in _values(smp.logprobs)]
                 seg = TokenSegment()
                 seg.add(prompt_tokens)
                 seg.add(comp_tokens, turn=0, logprobs=comp_lps)
+                if prompt_media:
+                    seg.media = list(prompt_media)
                 asst_msg = dict(smp.message) if smp.message else {"role": "assistant", "content": smp.text}
                 trajectories.append(
                     Trajectory(

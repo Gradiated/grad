@@ -104,6 +104,7 @@ def _apply_kl(datums: list[Datum], temperature: float, kl: KL) -> tuple[list[Dat
                 weights=list(ws),
                 sampling_logprobs=list(slps),
                 advantages=new_adv,
+                media=list(d.media) if d.media else None,
             )
         )
     return shaped, {"kl_policy_ref": avg_diff, "kl_policy_ref_v2": kl_v2}
@@ -215,5 +216,13 @@ def recompute_logprobs(trainer: Any, batch: Batch, weights: Any = "current") -> 
     for d, lp in zip(batch, out.logprobs):
         values = _values(lp)
         w = _values(d.weights)
-        fresh.append(Datum(tokens=d.tokens, weights=d.weights, sampling_logprobs=[v if wi else 0.0 for v, wi in zip(values, w)], advantages=d.advantages))
+        fresh.append(
+            Datum(
+                tokens=d.tokens,
+                weights=d.weights,
+                sampling_logprobs=[v if wi else 0.0 for v, wi in zip(values, w)],
+                advantages=d.advantages,
+                media=list(d.media) if d.media else None,
+            )
+        )
     return Batch(fresh, temperature=batch.temperature, sources=batch.sources, metrics=batch.metrics)

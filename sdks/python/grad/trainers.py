@@ -1551,7 +1551,10 @@ def _custom_forward_backward(trainer: Trainer, data: Any, loss: Any) -> Future[F
         for d, lp in zip(datums, out.logprobs):
             grad = lp.grad.detach().clone() if lp.grad is not None else torch.zeros_like(lp)
             grad[0] = 0.0  # nothing predicts token 0
-            body.append({"tokens": d["tokens"], "coefficients": encode_tensor(grad, "float32")})
+            entry: dict[str, Any] = {"tokens": d["tokens"], "coefficients": encode_tensor(grad, "float32")}
+            if d.get("media"):
+                entry["media"] = d["media"]
+            body.append(entry)
         local = float(value.detach())
 
         def reported(result: Any) -> ForwardBackwardResult:

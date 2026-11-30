@@ -285,6 +285,48 @@ class CompactionTests(unittest.TestCase):
         self.assertTrue(all(r.tokens is None for r in turn2_reqs))
         self.assertTrue(any("[compacted tool output:" in str(m.get("content", "")) for m in turn2_reqs[0].messages))
 
+    def test_compaction_idempotency_no_rewrap_or_length_inflation(self) -> None:
+        # truncate_tools must not re-wrap already compacted messages or inflate near-limit tool outputs
+        compactor = ContextCompactor(
+            max_context_tokens=50,
+            compact_at=0.5,
+            keep_recent_turns=1,
+            max_tool_output_chars=100,
+            strategy="truncate_tools",
+        )
+        msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "r", "arguments": "{}"}}]},
+            {"role": "tool", "content": "X" * 300, "tool_call_id": "c1"},
+            {"role": "tool", "content": "Y" * 105, "tool_call_id": "c2"},  # barely above 100: wrapping would inflate length
+            {"role": "assistant", "content": "recent"},
+        ]
+        first = compactor.compact(msgs, force=True)
+        self.assertTrue(first.compacted)
+        self.assertTrue(first.messages[3]["content"].startswith("[compacted tool output: "))
+        # Near-limit message was NOT inflated
+        self.assertEqual(first.messages[4]["content"], "Y" * 105)
+        # Second pass on already-compacted history is a no-op (no double-wrapping, no spurious reset!)
+        second = compactor.compact(first.messages, force=True)
+        self.assertFalse(second.compacted)
+        self.assertEqual(second.messages[3]["content"], first.messages[3]["content"])
+
+        # sliding_window and summarize are idempotent when middle is already a single compaction marker
+        for strat in ("sliding_window", "summarize"):
+            sw = ContextCompactor(
+                max_context_tokens=30,
+                compact_at=0.5,
+                keep_recent_turns=1,
+                strategy=strat,
+                summarizer=lambda _m: "Summary text.",
+            )
+            r1 = sw.compact(msgs, force=True)
+            self.assertTrue(r1.compacted)
+            r2 = sw.compact(r1.messages, force=True)
+            self.assertFalse(r2.compacted)
+            self.assertEqual(r2.messages, r1.messages)
+
 
 if __name__ == "__main__":
     unittest.main()
