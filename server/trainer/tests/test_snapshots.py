@@ -194,9 +194,40 @@ class SampleBatchTests(TorchCase):
         outcomes = session.sample_batch(1, [req_a, req_b])
         self.assertEqual(len(outcomes), 2)
 
-        # Multiple ops with any seed must be refused instead of silently dropping the seed.
-        with self.assertRaisesRegex(RecipeDataError, "seed"):
-            session.sample_batch(1, [{**req_a, "seed": 7}, req_b])
+        # Multiple seeded ops batch cleanly: on HFSampler fallback they serialize for bitwise
+        # reproducibility, while on per-item seeded samplers (colocated vLLM) they run in one batch.
+        seeded_a = {**req_a, "seed": 7, "temperature": 1.0, "stop": []}
+        seeded_b = {**req_b, "seed": 19, "temperature": 1.0, "stop": []}
+        solo_a = session.sample_batch(1, [seeded_a])[0].result["results"][0]["samples"]
+        solo_b = session.sample_batch(1, [seeded_b])[0].result["results"][0]["samples"]
+        hf_batched = session.sample_batch(1, [seeded_a, seeded_b, req_a])
+        self.assertEqual(len(hf_batched), 3)
+        self.assertEqual(hf_batched[0].result["results"][0]["samples"][0]["tokens"], solo_a[0]["tokens"])
+        self.assertEqual(hf_batched[1].result["results"][0]["samples"][0]["tokens"], solo_b[0]["tokens"])
+
+        # With a per-item seeded sampler (vLLM path: _uses_shared_rng() is False), seeded ops
+        # execute in ONE sample_many() call carrying their distinct per-item seeds.
+        vllm_calls: list[list[int | None]] = []
+        orig_sample_many_v = eng.sample_many
+        orig_shared_rng = eng._uses_shared_rng
+
+        def spy_vllm(items, *args, **kwargs):
+            vllm_calls.append([item.seed for item in items])
+            return orig_sample_many_v(items, *args, **kwargs)
+
+        eng._uses_shared_rng = lambda: False  # type: ignore[method-assign]
+        eng.sample_many = spy_vllm  # type: ignore[method-assign]
+        try:
+            vllm_batched = session.sample_batch(1, [seeded_a, seeded_b])
+        finally:
+            eng._uses_shared_rng = orig_shared_rng  # type: ignore[method-assign]
+            eng.sample_many = orig_sample_many_v  # type: ignore[method-assign]
+        self.assertEqual(len(vllm_batched), 2)
+        self.assertEqual(vllm_calls, [[7, 19]])
+
+        # Explicit weights override supports mode="sample" hot-swap batches without a snapshot.
+        base_batch = session.sample_batch(0, [seeded_a, seeded_b], weights="base")
+        self.assertEqual(len(base_batch), 2)
 
         # Two continue prompts with different clamped budgets must not share the exact same RNG seed.
         im_end = eng.tokenizer.convert_tokens_to_ids("<|im_end|>")

@@ -22,6 +22,7 @@ import {
   type ObjectStore,
   type PresignUploadInput,
   type PresignedUpload,
+  type PutObjectOptions,
   type StoredObject,
 } from "./types.js";
 
@@ -159,6 +160,7 @@ export class S3ObjectStore implements ObjectStore {
     body: Uint8Array,
     sha256: string,
     sizeBytes: number,
+    options?: PutObjectOptions,
   ): Promise<void> => {
     try {
       await this.send(
@@ -167,6 +169,7 @@ export class S3ObjectStore implements ObjectStore {
           Key: key,
           Body: body,
           ContentLength: sizeBytes,
+          ...(options?.contentType ? { ContentType: options.contentType } : {}),
           ChecksumSHA256: hexToBase64(sha256),
           IfNoneMatch: "*",
         }),
@@ -183,10 +186,14 @@ export class S3ObjectStore implements ObjectStore {
     }
   };
 
-  put = async (key: string, data: Uint8Array): Promise<StoredObject> => {
+  put = async (
+    key: string,
+    data: Uint8Array,
+    options?: PutObjectOptions,
+  ): Promise<StoredObject> => {
     const clean = validateObjectKey(key);
     const sha256 = createHash("sha256").update(data).digest("hex");
-    await this.sendPut(clean, data, sha256, data.byteLength);
+    await this.sendPut(clean, data, sha256, data.byteLength, options);
 
     return { key: clean, sha256, sizeBytes: data.byteLength };
   };

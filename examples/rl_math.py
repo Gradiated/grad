@@ -131,7 +131,6 @@ def run_live(args: argparse.Namespace) -> None:
                 group_size=args.group_size,
                 max_tokens=args.max_tokens,
                 temperature=1.0,
-                seed=step * 100,
             )
             kl = KL(trainer, coef=args.kl_coef, weights="base") if args.kl_coef > 0 else None
             batch = grad.with_advantages(groups, advantages.GroupStd(), kl=kl)

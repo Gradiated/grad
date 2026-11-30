@@ -459,7 +459,7 @@ def _render_qwen3(
                 )
             emit("<|im_start|>assistant\n")
             show_think = index > last_query and (index == n - 1 or bool(reasoning))
-            if preserve_thinking and has_reasoning:
+            if preserve_thinking and (has_reasoning or thinking == "off" or not enable_thinking):
                 show_think = True
             if show_think:
                 think = "<think>\n" + reasoning.strip("\n") + "\n</think>\n\n"

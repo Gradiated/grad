@@ -55,12 +55,20 @@ export interface PresignUploadInput {
   forClient?: boolean;
 }
 
+export interface PutObjectOptions {
+  contentType?: string | undefined;
+}
+
 /**
  * Immutable S3-compatible object storage. Server writes never overwrite an
  * existing object (writes to an existing key throw ObjectExistsError).
  */
 export interface ObjectStore {
-  put(key: string, data: Uint8Array): Promise<StoredObject>;
+  put(
+    key: string,
+    data: Uint8Array,
+    options?: PutObjectOptions,
+  ): Promise<StoredObject>;
   /** Throws ObjectNotFoundError. */
   get(key: string): Promise<Uint8Array>;
   /** Throws ObjectNotFoundError. */

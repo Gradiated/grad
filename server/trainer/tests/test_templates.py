@@ -109,6 +109,66 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(message_text(None), "")
         self.assertEqual(message_text(5), "5")
 
+    def test_qwen3_preserve_thinking_keeps_empty_think_block_under_thinking_off(self) -> None:
+        from grad_trainer.templates import render_continuation
+
+        msgs = [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "q2"},
+        ]
+        rendered = render_chat(
+            [{**m, "train": False} for m in msgs],
+            thinking="off",
+            preserve_thinking=True,
+            add_generation_prompt=True,
+            enable_thinking=False,
+            template_revision="qwen3@3",
+        )
+        self.assertIn("<|im_start|>assistant\n<think>\n\n</think>\n\na1<|im_end|>\n", rendered.text)
+
+        # Turn-2 continuation under thinking='off' + preserve_thinking=True stays single-segment (reset=False)
+        from transformers import AutoTokenizer
+
+        from fixtures.tiny_models import QWEN_ID, ensure_tiny_models
+
+        tok = AutoTokenizer.from_pretrained(str(ensure_tiny_models()[QWEN_ID]))
+        turn1_prompt = render_chat(
+            [{"role": "user", "content": "q1"}],
+            thinking="off",
+            add_generation_prompt=True,
+            enable_thinking=False,
+            template_revision="qwen3@3",
+        ).text
+        prefix = tok(turn1_prompt + "a1<|im_end|>", add_special_tokens=False)["input_ids"]
+        cont_tokens, reset = render_continuation(
+            tok, prefix, msgs, template_revision="qwen3@3", thinking="off", preserve_thinking=True
+        )
+        self.assertFalse(reset)
+        self.assertEqual(cont_tokens[: len(prefix)], prefix)
+
+    def test_sampling_prompt_under_thinking_on_allows_unclosed_or_stripped_history(self) -> None:
+        from grad_trainer.session import TokenizerRenderer
+        from test_engine import engine
+
+        eng = engine()
+        renderer = TokenizerRenderer(eng.tokenizer, eng.template_revision, eng.max_len, processor=eng.processor)
+        # Turn 1 hit max_tokens mid-<think> (no </think>) or client stripped historical reasoning_content.
+        for turn1_assistant in (
+            {"role": "assistant", "content": "<think>\npartial reasoning cut off by max_tokens"},
+            {"role": "assistant", "content": "plain answer with stripped thinking"},
+        ):
+            msgs = [
+                {"role": "user", "content": "Turn 1"},
+                turn1_assistant,
+                {"role": "user", "content": "Turn 2"},
+            ]
+            toks_engine = eng.prompt_tokens(msgs, thinking="on")
+            toks_session, reset, _ = renderer.prompt({"messages": msgs, "thinking": "on"})
+            self.assertFalse(reset)
+            self.assertEqual(toks_engine, toks_session)
+            self.assertGreater(len(toks_engine), 0)
+
 
 PARITY_CASES = [
     (MULTI_TURN, None, False),

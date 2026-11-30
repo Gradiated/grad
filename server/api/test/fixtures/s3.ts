@@ -32,7 +32,10 @@ export const prefixedStore = (
   const k = (key: string): string => `${prefix}/${key}`;
 
   return {
-    put: async (key, data) => ({ ...(await store.put(k(key), data)), key }),
+    put: async (key, data, options) => ({
+      ...(await store.put(k(key), data, options)),
+      key,
+    }),
     get: (key) => store.get(k(key)),
     getStream: (key) => store.getStream(k(key)),
     head: (key) => store.head(k(key)),

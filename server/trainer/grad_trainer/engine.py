@@ -228,7 +228,7 @@ class LoraEngine:
     ) -> list[int]:
         """``messages`` and the assistant generation header: what ``sample`` continues."""
         rendered = render_chat(
-            messages,
+            [{**m, "train": False} if isinstance(m, dict) else m for m in messages],
             tools=tools,
             thinking=thinking,
             add_generation_prompt=True,
@@ -485,10 +485,13 @@ class LoraEngine:
         *,
         media: Sequence[tuple[MediaItem, ...]] | None = None,
         abort: Abort = None,
+        temperature: float = 1.0,
     ) -> list[np.ndarray]:
         """Per-token log-probs ``[T]`` for each prompt under the currently active weights (index 0
-        is 0: nothing predicts it), matching ``forward`` at ``temperature=1.0``."""
+        is 0: nothing predicts it), matching ``forward`` at ``temperature`` (``temperature=0``
+        reports plain ``1.0`` log-probs)."""
         self._sampler.on_train_start()
+        eff_temp = 1.0 if temperature == 0.0 else float(temperature)
         media_seq = media if media is not None else [() for _ in prompts]
         datums = [
             Datum(tokens=np.asarray(p, dtype=np.int64), media=m)
@@ -500,7 +503,7 @@ class LoraEngine:
             m[:1] = 0.0
             mask.append(m)
         logprobs = [np.zeros(len(d.tokens), dtype=np.float32) for d in datums]
-        for out in self._micro(datums, mask, {}, grad=False, abort=abort, temperature=1.0):
+        for out in self._micro(datums, mask, {}, grad=False, abort=abort, temperature=eff_temp):
             seg = out.segment.cpu().numpy()
             pos = out.position.cpu().numpy()
             lp = out.logprobs.float().cpu().numpy()
@@ -618,6 +621,13 @@ class LoraEngine:
         if max_tokens < 0:
             raise RecipeDataError(f"max_tokens must be >= 0, not {max_tokens}.")
 
+    def _uses_shared_rng(self) -> bool:
+        """True when sampling uses HFSampler (shared global torch RNG); False for per-item seeded backends like vLLM."""
+        from .sampler import HFSampler
+
+        sampler = self._sampler
+        return isinstance(sampler, HFSampler) or getattr(sampler, "_fallback", None) is not None
+
     def sample_many(
         self,
         items: Sequence[SampleItem],
@@ -643,7 +653,37 @@ class LoraEngine:
                 )
         if items:
             self.check_tokens([item.prompt_tokens for item in items], "prompts")
-        return self._sampler.sample_many(items, weights=weights, abort=abort, on_chunk=on_chunk)
+        scaled_plp_indices = [
+            i for i, item in enumerate(items) if item.prompt_logprobs and item.temperature not in (0.0, 1.0)
+        ]
+        sampler_items: Sequence[SampleItem] = (
+            [
+                replace(item, prompt_logprobs=False)
+                if item.prompt_logprobs and item.temperature not in (0.0, 1.0)
+                else item
+                for item in items
+            ]
+            if scaled_plp_indices
+            else items
+        )
+        results = self._sampler.sample_many(sampler_items, weights=weights, abort=abort, on_chunk=on_chunk)
+        if scaled_plp_indices:
+            by_temp: dict[float, list[int]] = {}
+            for i in scaled_plp_indices:
+                by_temp.setdefault(float(items[i].temperature), []).append(i)
+            with self._weights(weights):
+                for temp, idxs in by_temp.items():
+                    plps = self._prompt_logprobs(
+                        [items[i].prompt_tokens for i in idxs],
+                        media=[items[i].media for i in idxs],
+                        abort=abort,
+                        temperature=temp,
+                    )
+                    for i, plp in zip(idxs, plps):
+                        plp_list = plp.tolist()
+                        for s in results[i]:
+                            s["prompt_logprobs"] = plp_list
+        return results
 
     def sample(
         self,

@@ -25,7 +25,7 @@ from grad import Grad, SnapshotProxy, advantages, losses, optim
 def run_agent_episode(openai_url: str, session_id: str, prompt: str) -> str:
     """Simulate an external OpenAI-SDK agent making a 2-turn request through the proxy."""
     headers = {"X-Grad-Session": session_id, "Authorization": "Bearer local-proxy"}
-    with httpx.Client(timeout=30.0) as http:
+    with httpx.Client(timeout=180.0) as http:
         r1 = http.post(
             f"{openai_url}/chat/completions",
             headers=headers,

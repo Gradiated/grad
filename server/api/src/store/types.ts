@@ -1636,6 +1636,7 @@ export interface TrainerRepository {
     trainerId: string;
     seq: number;
     type: string;
+    sampleKey?: string | null | undefined;
     request: Record<string, unknown> | null;
     requestKey: string | null;
     requestHash: string;
