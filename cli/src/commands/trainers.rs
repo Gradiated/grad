@@ -308,7 +308,7 @@ fn op_rows(ops: &[TrainerOp]) -> Vec<Vec<String>> {
 }
 
 pub async fn trainers(ctx: &Ctx, action: TrainersCmd) -> CliResult {
-    let c = ctx.client()?;
+    let c = ctx.client().await?;
     let out = &ctx.out;
     match action {
         TrainersCmd::List { search, page: p } => {

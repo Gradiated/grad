@@ -1,13 +1,15 @@
 //! `grad login`, `grad logout`, `grad config`, `grad keys`.
 
-use grad_sdk::config::{self, ConfigFile, Profile, DEFAULT_BASE_URL, DEFAULT_PROFILE};
+use grad_sdk::config::{self, ConfigFile, Profile, Source, DEFAULT_BASE_URL, DEFAULT_PROFILE};
 use grad_sdk::{Client, Error as SdkError};
 use serde_json::json;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use super::{page, Ctx};
 use crate::cli::{ConfigCmd, KeysCmd, LoginArgs};
+use crate::oauth::{self, DiscoveryResult, OAuthFlow};
 use crate::output::{join, mask, when, CliError, CliResult, EXIT_AUTH};
 
 pub fn config_path() -> CliResult<PathBuf> {
@@ -87,8 +89,14 @@ fn read_key(args: &LoginArgs, ctx: &Ctx, base_url: &str) -> CliResult<String> {
 }
 
 pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
+    if ctx.global.api_key.is_some() && (args.oauth || args.device) {
+        return Err(CliError::usage(
+            "cannot combine --api-key with --oauth or --device",
+        ));
+    }
+
     let path = config_path()?;
-    let mut file = ConfigFile::load(&path)?;
+    let file = ConfigFile::load(&path)?;
     let name = profile_name(ctx);
     let existing = file.profiles.get(&name).cloned().unwrap_or_default();
     let base_url = config::normalize_base_url(
@@ -104,6 +112,67 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
     );
     config::validate_base_url(&base_url)?;
+
+    if ctx.global.api_key.is_some() || args.api_key_stdin {
+        return login_api_key(ctx, args, path, file, name, existing, base_url).await;
+    }
+
+    match oauth::discover(&base_url).await {
+        DiscoveryResult::Supported(metadata) => {
+            login_oauth(ctx, args, path, file, name, existing, base_url, metadata).await
+        }
+        DiscoveryResult::Unavailable(reason) => {
+            if args.oauth || args.device {
+                return Err(CliError::general(
+                    "oauth_not_supported",
+                    format!("{} does not advertise OAuth metadata ({})", base_url, reason),
+                )
+                .hint("Self-hosted grad-server uses API keys: run `grad login --api-key KEY` or `grad login` without --oauth/--device."));
+            }
+            login_api_key(ctx, args, path, file, name, existing, base_url).await
+        }
+    }
+}
+
+async fn verify_bearer(base_url: &str, token: &str, label: &str) -> CliResult<()> {
+    let client = Client::builder()
+        .ignore_env(true)
+        .ignore_config_file(true)
+        .base_url(base_url)
+        .api_key(token)
+        .build()?;
+    match client.models().list().await {
+        Ok(_) => Ok(()),
+        Err(e @ (SdkError::Authentication(_) | SdkError::PermissionDenied(_))) => {
+            let mut err = CliError::from(e);
+            err.exit = EXIT_AUTH;
+            err.message = format!("{} rejected the {}: {}", base_url, label, err.message);
+            if let Some((text, _)) = err.human.as_mut() {
+                *text = format!("{} rejected the {}: {}", base_url, label, text);
+            }
+            Err(err.hint(format!(
+                "Check the {}, or create a new one; nothing was saved.",
+                label
+            )))
+        }
+        Err(e) if e.code() == "cloud_training_unavailable" => {
+            Err(CliError::from(e).hint("Nothing was saved."))
+        }
+        Err(e) => Err(CliError::from(e).hint(
+            "Nothing was saved. Pass --no-verify to save the credentials without checking them.",
+        )),
+    }
+}
+
+async fn login_api_key(
+    ctx: &Ctx,
+    args: LoginArgs,
+    path: PathBuf,
+    mut file: ConfigFile,
+    name: String,
+    existing: Profile,
+    base_url: String,
+) -> CliResult {
     let key = read_key(&args, ctx, &base_url)?;
     if key.is_empty() {
         return Err(CliError::usage("no API key given").hint(
@@ -117,35 +186,12 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
     }
     let mut verified = false;
     if !args.no_verify {
-        let client = Client::builder()
-            .ignore_env(true)
-            .ignore_config_file(true)
-            .base_url(&base_url)
-            .api_key(&key)
-            .build()?;
-        match client.models().list().await {
-            Ok(_) => verified = true,
-            Err(e @ (SdkError::Authentication(_) | SdkError::PermissionDenied(_))) => {
-                let mut err = CliError::from(e);
-                err.exit = EXIT_AUTH;
-                err.message = format!("{} rejected the API key: {}", base_url, err.message);
-                if let Some((text, _)) = err.human.as_mut() {
-                    *text = format!("{} rejected the API key: {}", base_url, text);
-                }
-                return Err(err.hint("Check the key, or create a new one; nothing was saved."));
-            }
-            Err(e) if e.code() == "cloud_training_unavailable" => {
-                return Err(CliError::from(e).hint("Nothing was saved."));
-            }
-            Err(e) => {
-                return Err(CliError::from(e).hint(
-                    "Nothing was saved. Pass --no-verify to save the key without checking it.",
-                ));
-            }
-        }
+        verify_bearer(&base_url, &key, "API key").await?;
+        verified = true;
     }
     let mut profile = existing;
     profile.base_url = Some(base_url.clone());
+    profile.clear_oauth();
     profile.api_key = Some(key.clone());
     file.profiles.insert(name.clone(), profile);
     file.save(&path)?;
@@ -159,7 +205,10 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
         if verified { "" } else { ", not verified" }
     ));
     out.line(format!("  Saved to {}", path.display()));
-    if std::env::var_os(config::ENV_API_KEY).is_some() && name == DEFAULT_PROFILE {
+    if (std::env::var_os(config::ENV_API_KEY).is_some()
+        || std::env::var_os(config::ENV_API_KEY_ALT).is_some())
+        && name == DEFAULT_PROFILE
+    {
         out.note(
             "note: GRADIATED_API_KEY is set in this shell and takes precedence over the saved key.",
         );
@@ -173,19 +222,163 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
     out.done(&json!({
         "profile": name,
         "base_url": base_url,
+        "auth_method": "api_key",
         "config_path": path,
         "verified": verified,
         "key": mask(&key),
     }))
 }
 
-pub fn logout(ctx: &Ctx) -> CliResult {
+#[allow(clippy::too_many_arguments)]
+async fn login_oauth(
+    ctx: &Ctx,
+    args: LoginArgs,
+    path: PathBuf,
+    mut file: ConfigFile,
+    name: String,
+    existing: Profile,
+    base_url: String,
+    metadata: oauth::OAuthMetadata,
+) -> CliResult {
+    let flow = oauth::select_flow(&args, &metadata, oauth::is_headless())?;
+    let scope = oauth::resolve_scope(args.scope.as_deref(), &metadata);
+    let outcome = match flow {
+        OAuthFlow::PkceLoopback { open_browser } => {
+            oauth::run_pkce_flow(
+                &metadata,
+                &base_url,
+                &scope,
+                args.client_id.as_deref(),
+                open_browser,
+            )
+            .await?
+        }
+        OAuthFlow::DeviceCode => {
+            oauth::run_device_flow(&metadata, &base_url, &scope, args.client_id.as_deref()).await?
+        }
+    };
+
+    let mut verified = false;
+    if !args.no_verify {
+        verify_bearer(&base_url, &outcome.tokens.access_token, "OAuth token").await?;
+        verified = true;
+    }
+
+    let saved_scope = outcome
+        .tokens
+        .scope
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| Some(outcome.scope.clone()));
+    let masked_token = mask(&outcome.tokens.access_token);
+    let has_refresh = outcome
+        .tokens
+        .refresh_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let mut profile = existing;
+    profile.base_url = Some(base_url.clone());
+    profile.api_key = None;
+    profile.access_token = Some(outcome.tokens.access_token);
+    profile.refresh_token = outcome.tokens.refresh_token;
+    profile.expires_at = outcome.expires_at.clone();
+    profile.token_endpoint = Some(metadata.token_endpoint);
+    profile.revocation_endpoint = metadata.revocation_endpoint;
+    profile.oauth_client_id = Some(outcome.client_id);
+    profile.oauth_resource = Some(outcome.resource);
+    profile.oauth_scope = saved_scope.clone();
+    file.profiles.insert(name.clone(), profile);
+    file.save(&path)?;
+    tighten_config_dir(&path);
+
+    let out = &ctx.out;
+    out.line(format!(
+        "✓ Logged in to {} as profile '{}' via OAuth (token {}{})",
+        base_url,
+        name,
+        masked_token,
+        if verified { "" } else { ", not verified" }
+    ));
+    out.line(format!("  Saved to {}", path.display()));
+    if std::env::var_os(config::ENV_API_KEY).is_some()
+        || std::env::var_os(config::ENV_API_KEY_ALT).is_some()
+    {
+        out.note(
+            "note: GRADIATED_API_KEY/GRAD_API_KEY is set in this shell and takes precedence over saved OAuth tokens.",
+        );
+    }
+    if name != DEFAULT_PROFILE {
+        out.line(format!(
+            "  Use it with --profile {} or export GRADIATED_PROFILE={}",
+            name, name
+        ));
+    }
+    out.done(&json!({
+        "profile": name,
+        "base_url": base_url,
+        "auth_method": "oauth",
+        "config_path": path,
+        "verified": verified,
+        "token": masked_token,
+        "expires_at": outcome.expires_at,
+        "has_refresh_token": has_refresh,
+        "scope": saved_scope,
+    }))
+}
+
+pub async fn logout(ctx: &Ctx) -> CliResult {
     let path = config_path()?;
     let mut file = ConfigFile::load(&path)?;
     let name = profile_name(ctx);
+    let mut revoked = false;
+    let mut was_oauth = false;
+
+    if let Some(p) = file.profiles.get(&name) {
+        if p.has_oauth() {
+            was_oauth = true;
+            if let Some(rev_ep) = p
+                .revocation_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let cid = p
+                    .oauth_client_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(oauth::DEFAULT_CLIENT_ID);
+                let token_and_hint = p
+                    .refresh_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| (t, "refresh_token"))
+                    .or_else(|| {
+                        p.access_token
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|t| (t, "access_token"))
+                    });
+                if let Some((tok, hint)) = token_and_hint {
+                    match oauth::revoke_token(rev_ep, tok, hint, cid).await {
+                        Ok(()) => revoked = true,
+                        Err(e) => ctx.out.warn(format!(
+                            "could not revoke OAuth token at server ({}); removing local credentials anyway",
+                            e
+                        )),
+                    }
+                }
+            }
+        }
+    }
+
     let removed = match file.profiles.get_mut(&name) {
-        Some(p) if p.api_key.is_some() => {
+        Some(p) if p.has_credentials() => {
             p.api_key = None;
+            p.clear_oauth();
             true
         }
         _ => false,
@@ -194,19 +387,31 @@ pub fn logout(ctx: &Ctx) -> CliResult {
         let empty = file
             .profiles
             .get(&name)
-            .map(|p| p.extra.is_empty() && p.api_key.is_none())
+            .map(|p| p.extra.is_empty() && !p.has_credentials())
             .unwrap_or(true);
         if empty {
             file.profiles.remove(&name);
         }
         file.save(&path)?;
-        ctx.out
-            .line(format!("✓ Removed the saved key of profile '{}'", name));
+        if was_oauth {
+            ctx.out.line(format!(
+                "✓ Logged out of profile '{}'{}",
+                name,
+                if revoked {
+                    " (OAuth session revoked)"
+                } else {
+                    ""
+                }
+            ));
+        } else {
+            ctx.out
+                .line(format!("✓ Removed the saved key of profile '{}'", name));
+        }
     } else {
         ctx.out.line(format!("Profile '{}' has no saved key", name));
     }
     ctx.out
-        .done(&json!({ "profile": name, "removed": removed }))
+        .done(&json!({ "profile": name, "removed": removed, "revoked": revoked }))
 }
 
 pub fn config(ctx: &Ctx, action: ConfigCmd) -> CliResult {
@@ -217,51 +422,107 @@ pub fn config(ctx: &Ctx, action: ConfigCmd) -> CliResult {
             ctx.out.done(&json!({ "config_path": p }))
         }
         ConfigCmd::Show => {
-            let client = ctx.client()?;
+            let client = ctx.client_sync()?;
             let r = client.resolved_config();
             let key = r.api_key.as_deref().map(mask);
-            ctx.out.kv(&[
-                (
-                    "base_url",
-                    format!("{}  ({})", r.base_url, r.base_url_source),
-                ),
-                (
+
+            // Detect whether the resolved credential is an OAuth session from the profile.
+            let oauth_profile: Option<Profile> = match &r.api_key_source {
+                Source::Profile(pname) => r
+                    .config_path
+                    .as_deref()
+                    .and_then(|p| ConfigFile::load(p).ok())
+                    .and_then(|f| f.profiles.get(pname).cloned())
+                    .filter(|p| p.api_key.is_none() && p.has_oauth()),
+                Source::Unset => r
+                    .config_path
+                    .as_deref()
+                    .and_then(|p| ConfigFile::load(p).ok())
+                    .and_then(|f| f.profiles.get(&r.profile).cloned())
+                    .filter(|p| {
+                        let owner = config::normalize_base_url(
+                            p.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL),
+                        );
+                        p.api_key.is_none() && p.has_oauth() && owner == r.base_url
+                    }),
+                _ => None,
+            };
+
+            let auth_method = if oauth_profile.is_some() {
+                "oauth"
+            } else if r.api_key.is_some() {
+                "api_key"
+            } else {
+                "none"
+            };
+
+            let mut pairs = vec![(
+                "base_url",
+                format!("{}  ({})", r.base_url, r.base_url_source),
+            )];
+            if let Some(ref p) = oauth_profile {
+                pairs.push(("auth", format!("oauth  ({})", r.api_key_source)));
+                pairs.push((
+                    "token",
+                    key.clone().unwrap_or_else(|| "none (will refresh)".into()),
+                ));
+                pairs.push(("expires_at", oauth::expiry_summary(p, SystemTime::now())));
+                if let Some(sc) = &p.oauth_scope {
+                    pairs.push(("scope", sc.clone()));
+                }
+            } else {
+                pairs.push((
                     "api_key",
                     match &key {
                         Some(k) => format!("{}  ({})", k, r.api_key_source),
                         None => "not set (run `grad login` or set GRADIATED_API_KEY)".into(),
                     },
-                ),
-                ("profile", r.profile.clone()),
-                (
-                    "config_file",
-                    r.config_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "-".into()),
-                ),
-            ]);
+                ));
+            }
+            pairs.push(("profile", r.profile.clone()));
+            pairs.push((
+                "config_file",
+                r.config_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "-".into()),
+            ));
+            ctx.out.kv(&pairs);
+
             if let Some(n) = &r.note {
                 ctx.out.note(format!("note: {}", n));
             }
             if let Some(w) = r.config_path.as_deref().and_then(config_perm_warning) {
                 ctx.out.warn(w);
             }
-            ctx.out.done(&json!({
+
+            let mut payload = json!({
                 "base_url": r.base_url,
                 "base_url_source": r.base_url_source.to_string(),
+                "auth_method": auth_method,
                 "api_key": key,
                 "api_key_source": r.api_key_source.to_string(),
                 "profile": r.profile,
                 "config_path": r.config_path,
                 "note": r.note,
-            }))
+            });
+            if let Some(ref p) = oauth_profile {
+                let expired = oauth::needs_refresh(p, SystemTime::now());
+                payload["oauth"] = json!({
+                    "token": key,
+                    "expires_at": p.expires_at,
+                    "expired": expired,
+                    "has_refresh_token": p.refresh_token.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    "scope": p.oauth_scope,
+                });
+            }
+            ctx.out.done(&payload)
         }
     }
 }
 
 pub async fn keys(ctx: &Ctx, action: KeysCmd) -> CliResult {
-    let c = ctx.client()?;
+    let c = ctx.client().await?;
     let out = &ctx.out;
     match action {
         KeysCmd::List { page: p } => {

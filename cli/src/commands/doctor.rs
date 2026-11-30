@@ -1,13 +1,15 @@
 //! `grad doctor`: fast diagnostics for config, credentials, server reachability,
 //! Docker/local stack, host resources (disk, /dev/shm, GPU) and Python SDK parity.
 
+use grad_sdk::config::{self, ConfigFile, Profile, Source, DEFAULT_BASE_URL};
 use grad_sdk::{Client, Error as SdkError};
 use serde::Serialize;
 use serde_json::json;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::{auth, Ctx};
+use crate::oauth;
 use crate::output::{mask, CliError, CliResult, EXIT_ERROR};
 
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -88,7 +90,32 @@ fn build_doctor_client(ctx: &Ctx) -> Result<Client, SdkError> {
     b.build()
 }
 
-fn check_config(client_res: &Result<Client, SdkError>) -> Check {
+fn oauth_profile_for(cfg: &config::ResolvedConfig) -> Option<Profile> {
+    match &cfg.api_key_source {
+        Source::Profile(pname) => cfg
+            .config_path
+            .as_deref()
+            .and_then(|p| ConfigFile::load(p).ok())
+            .and_then(|f| f.profiles.get(pname).cloned())
+            .filter(|p| p.api_key.is_none() && p.has_oauth()),
+        Source::Unset => cfg
+            .config_path
+            .as_deref()
+            .and_then(|p| ConfigFile::load(p).ok())
+            .and_then(|f| f.profiles.get(&cfg.profile).cloned())
+            .filter(|p| {
+                let owner =
+                    config::normalize_base_url(p.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
+                p.api_key.is_none() && p.has_oauth() && owner == cfg.base_url
+            }),
+        _ => None,
+    }
+}
+
+fn check_config(
+    client_res: &Result<Client, SdkError>,
+    refresh_res: &Result<oauth::RefreshOutcome, CliError>,
+) -> Check {
     let client = match client_res {
         Ok(c) => c,
         Err(e) => {
@@ -100,9 +127,20 @@ fn check_config(client_res: &Result<Client, SdkError>) -> Check {
         }
     };
     let cfg = client.resolved_config();
-    let key_part = match &cfg.api_key {
-        Some(k) => format!("key {} ({})", mask(k), cfg.api_key_source),
-        None => "no API key".to_string(),
+    let oauth_profile = oauth_profile_for(cfg);
+    let key_part = if let Some(ref p) = oauth_profile {
+        let tok = cfg
+            .api_key
+            .as_deref()
+            .map(mask)
+            .unwrap_or_else(|| "none".into());
+        let exp = oauth::expiry_summary(p, SystemTime::now());
+        format!("oauth token {} ({}, {})", tok, cfg.api_key_source, exp)
+    } else {
+        match &cfg.api_key {
+            Some(k) => format!("key {} ({})", mask(k), cfg.api_key_source),
+            None => "no API key".to_string(),
+        }
     };
     let path_part = cfg
         .config_path
@@ -113,6 +151,16 @@ fn check_config(client_res: &Result<Client, SdkError>) -> Check {
         "profile '{}' · {} ({}) · {} · {}",
         cfg.profile, cfg.base_url, cfg.base_url_source, key_part, path_part
     );
+
+    if let Err(ref e) = refresh_res {
+        return Check::fail(
+            "config",
+            format!("{} · OAuth refresh failed: {}", detail, e.message),
+            e.hint
+                .clone()
+                .unwrap_or_else(|| "Run `grad login` to sign in again.".into()),
+        );
+    }
 
     if let Some(path) = cfg.config_path.as_deref() {
         if let Some(warn) = auth::config_perm_warning(path) {
@@ -455,12 +503,13 @@ async fn check_python_sdk() -> Check {
 }
 
 pub async fn doctor(ctx: &Ctx) -> CliResult {
+    let refresh_res = oauth::ensure_fresh_token(ctx).await;
     let client_res = build_doctor_client(ctx);
     let targeting_local = client_res
         .as_ref()
         .is_ok_and(|c| grad_sdk::config::is_loopback(&c.resolved_config().base_url));
 
-    let cfg_check = check_config(&client_res);
+    let cfg_check = check_config(&client_res, &refresh_res);
     let (srv_check, docker_check, host_check, py_check) = tokio::join!(
         check_server(&client_res),
         check_docker(targeting_local),

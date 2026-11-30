@@ -34,7 +34,7 @@ fn period(p: &UsagePeriodArgs) -> CliResult<(Option<UsageBound>, Option<UsageBou
 async fn summary(ctx: &Ctx, a: UsageSummaryArgs) -> CliResult {
     let out = &ctx.out;
     let (from, to) = period(&a.period)?;
-    let c = ctx.client()?;
+    let c = ctx.client().await?;
     let q = UsageSummaryQuery {
         from,
         to,
@@ -123,7 +123,7 @@ fn print_summary(out: &Out, s: &UsageSummary) {
 async fn list(ctx: &Ctx, a: UsageListArgs) -> CliResult {
     let out = &ctx.out;
     let (from, to) = period(&a.period)?;
-    let c = ctx.client()?;
+    let c = ctx.client().await?;
     // An id is a filter as is; a name resolves to the newest run with it.
     let run_id = match &a.run {
         Some(r) if r.starts_with("run_") => Some(r.clone()),

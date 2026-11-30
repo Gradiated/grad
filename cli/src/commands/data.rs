@@ -46,7 +46,7 @@ fn metadata_match(spec: &str) -> CliResult<(String, Value)> {
 }
 
 pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
-    let c = ctx.client()?;
+    let c = ctx.client().await?;
     let ModelsCmd::List { recipe } = action;
     let mut models = c.models().list().await?;
     if let Some(r) = recipe {
@@ -93,7 +93,7 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
 }
 
 pub async fn render(ctx: &Ctx, a: RenderArgs) -> CliResult {
-    let c = ctx.client()?;
+    let c = ctx.client().await?;
     if !(1..=20).contains(&a.limit) {
         return Err(CliError::usage("--limit must be between 1 and 20"));
     }
@@ -151,7 +151,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
     let out = &ctx.out;
     match action {
         DatasetsCmd::List { search, page: p } => {
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let res = c.datasets().list(search.as_deref(), &page(&p)).await?;
             out.table(
                 &["name", "version", "records", "updated"],
@@ -177,13 +177,13 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             out.done(&res)
         }
         DatasetsCmd::Get { name } => {
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let d = c.datasets().get(&name).await?;
             print_dataset(out, &d);
             out.done(&d)
         }
         DatasetsCmd::Create { name } => {
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let d = c.datasets().create(&name, None).await?;
             out.line(format!("✓ Created dataset {}", d.name));
             out.done(&d)
@@ -193,7 +193,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             file,
             batch_size,
         } => {
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             if batch_size == 0 || batch_size > 50_000 {
                 return Err(CliError::usage("--batch-size must be between 1 and 50000"));
             }
@@ -227,7 +227,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             version,
             page: p,
         } => {
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let res = c.datasets().records(&name, version, &page(&p)).await?;
             if !out.json {
                 for r in &res.data {
@@ -265,7 +265,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 name: job_name,
                 limit,
             };
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let job = c
                 .datasets()
                 .score(&name, &req, &CreateOptions { idempotency_key })
@@ -315,7 +315,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 version,
                 name: view,
             };
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let d = c.datasets().filter(&name, &req).await?;
             out.line(format!(
                 "✓ View {}: {} records",
@@ -336,7 +336,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 secret,
                 wait,
             } => {
-                let c = ctx.client()?;
+                let c = ctx.client().await?;
                 let mut cols = HfColumnMapping::default();
                 for spec in &columns {
                     let (k, v) = spec.split_once('=').ok_or_else(|| {
@@ -375,7 +375,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 name,
                 wait,
             } => {
-                let c = ctx.client()?;
+                let c = ctx.client().await?;
                 let name = name.unwrap_or_else(|| match limit {
                     Some(n) => format!("{}-{}", benchmark, n),
                     None => benchmark.clone(),
@@ -420,7 +420,7 @@ pub fn split_format(
 }
 
 pub async fn import(ctx: &Ctx, a: ImportArgs) -> CliResult {
-    let c = ctx.client()?;
+    let c = ctx.client().await?;
     let (format, connector) = split_format(a.format, a.connector)?;
     let size = std::fs::metadata(&a.file)
         .map_err(|e| CliError::usage(format!("{}: {}", a.file.display(), e)))?
@@ -508,7 +508,7 @@ pub(crate) fn print_import(out: &Out, j: &ImportJob) {
 }
 
 pub async fn imports(ctx: &Ctx, action: ImportsCmd) -> CliResult {
-    let c = ctx.client()?;
+    let c = ctx.client().await?;
     let out = &ctx.out;
     match action {
         ImportsCmd::List {

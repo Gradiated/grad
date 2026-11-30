@@ -50,7 +50,7 @@ fn print_artifact(out: &Out, a: &Artifact) {
 }
 
 pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
-    let c = ctx.client()?;
+    let c = ctx.client().await?;
     let out = &ctx.out;
     match action {
         ArtifactsCmd::List {

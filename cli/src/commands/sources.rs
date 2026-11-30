@@ -63,7 +63,7 @@ pub async fn secrets(ctx: &Ctx, action: SecretsCmd) -> CliResult {
             allowed_hosts,
         } => {
             let value = read_secret(&name)?;
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let s = if allowed_hosts.is_empty() {
                 c.secrets().set(&name, &value).await?
             } else {
@@ -78,7 +78,7 @@ pub async fn secrets(ctx: &Ctx, action: SecretsCmd) -> CliResult {
             out.done(&s)
         }
         SecretsCmd::Get { name } => {
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let s = c.secrets().get(name.as_str()).await?;
             out.kv(&[
                 ("name", s.name.clone()),
@@ -89,7 +89,7 @@ pub async fn secrets(ctx: &Ctx, action: SecretsCmd) -> CliResult {
             out.done(&s)
         }
         SecretsCmd::List { page: p } => {
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let res = c.secrets().list(&page(&p)).await?;
             out.table(
                 &["name", "allowed hosts", "created", "updated"],
@@ -115,7 +115,7 @@ pub async fn secrets(ctx: &Ctx, action: SecretsCmd) -> CliResult {
             out.done(&res)
         }
         SecretsCmd::Delete { name } => {
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             c.secrets().delete(name.as_str()).await?;
             out.line(format!("✓ Deleted secret {}", name));
             out.done(&json!({ "name": name, "deleted": true }))
@@ -241,7 +241,7 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
                 version_interval,
                 idempotency_key,
             };
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let s = c.sources().create_with(&dataset, &p, &opts).await?;
             out.line(format!(
                 "✓ Added source {} ({}) to dataset {}",
@@ -266,7 +266,7 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
             out.done(&s)
         }
         SourcesCmd::Show { id } => {
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let s = c.sources().get(&id).await?;
             let rows = [
                 ("source", s.id.clone()),
@@ -348,7 +348,7 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
                     "nothing to change: pass --filter, --clear-filters, --schedule, --no-schedule, --sample-rate, --version-interval or a --max-records-* cap",
                 ));
             }
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let s = c.sources().update(&id, &change).await?;
             out.line(format!("✓ Updated source {} (from its next sync)", s.id));
             out.line(format!("  Filters: {}", limits(&s)));
@@ -359,7 +359,7 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
             out.done(&s)
         }
         SourcesCmd::List { dataset, page: p } => {
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let res = c.sources().list(dataset.as_deref(), &page(&p)).await?;
             out.table(
                 &[
@@ -417,7 +417,7 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
             wait,
             timeout,
         } => {
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let job = c.sources().sync(&id, full).await?;
             if !wait {
                 match job.status.as_str() {
@@ -449,7 +449,7 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
             wait_sync(ctx, &c, &job.id, timeout).await
         }
         SourcesCmd::Delete { id } => {
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             c.sources().delete(&id).await?;
             out.line(format!("✓ Deleted source {} (the dataset stays)", id));
             out.done(&json!({ "id": id, "removed": true }))

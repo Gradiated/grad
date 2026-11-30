@@ -41,8 +41,8 @@ impl Ctx {
         Ctx { global, out }
     }
 
-    /// Build an API client from flags, env and the config file.
-    pub fn client(&self) -> CliResult<Client> {
+    /// Build an API client from flags, env and the config file without refreshing OAuth tokens.
+    pub fn client_sync(&self) -> CliResult<Client> {
         let mut b = Client::builder();
         if let Some(u) = &self.global.base_url {
             b = b.base_url(u);
@@ -61,6 +61,12 @@ impl Ctx {
             b = b.retry_base_delay(std::time::Duration::from_millis(ms));
         }
         b.build().map_err(CliError::from)
+    }
+
+    /// Build an API client, transparently refreshing an expiring OAuth profile first.
+    pub async fn client(&self) -> CliResult<Client> {
+        crate::oauth::ensure_fresh_token(self).await?;
+        self.client_sync()
     }
 }
 
