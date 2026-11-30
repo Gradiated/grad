@@ -444,6 +444,12 @@ pub fn export(run: &Run) -> CliResult<String> {
             "eval_every" => Value::Null,
             // An encoder trains in full: the only adapter it has, and not one a recipe names.
             "adapter" if resolved["adapter"]["kind"] == "encoder_full" => Value::Null,
+            // LLM-only chat/loss settings do not apply to embedding runs.
+            "train_on" | "thinking" | "preserve_thinking" | "reduction"
+                if rc.recipe_kind.as_str() == "embedding" =>
+            {
+                Value::Null
+            }
             // Resolved as the pooling kind; the recipe takes {kind: ...}.
             "pool" => match rc.recipe_params.get(k) {
                 Some(Value::String(kind)) => serde_json::json!({ "kind": kind }),

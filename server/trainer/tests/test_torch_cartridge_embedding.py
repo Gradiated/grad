@@ -114,19 +114,124 @@ class EmbeddingTests(TorchCase):
         out = run_recipe("embedding", EMBEDDING, TRIPLETS, self.tmpdir())
         self.assertEqual((out.status, out.artifact_format), ("completed", "encoder_safetensors"))
         report = out.eval_report
-        for key in ("recall_at_1", "recall_at_5", "recall_at_10", "mrr"):
+        self.assertEqual(report["metric_name"], "mrr")
+        self.assertEqual(report["metric_mode"], "max")
+        for key in ("recall_at_1", "recall_at_5", "recall_at_10", "ndcg_at_10", "mrr"):
             self.assertTrue(0.0 <= report[key] <= 1.0, key)
+            self.assertTrue(0.0 <= report["baseline"][key] <= 1.0, key)
         self.assertGreaterEqual(report["recall_at_10"], report["baseline"]["recall_at_10"])
         self.assertEqual(report["dropped_records"], 1)
         self.assertEqual(out.manifest["dimensions"], 32)
         pooling = json.loads((out.artifact_dir / "1_Pooling" / "config.json").read_text())
         self.assertTrue(pooling["pooling_mode_mean_tokens"])
+        self.assertFalse(pooling["pooling_mode_lasttoken"])
         trained = AutoModel.from_pretrained(str(out.artifact_dir)).eval()
         base = AutoModel.from_pretrained(str(ensure_tiny_models()[BERT_ID])).eval()
         ids = torch.tensor([[2, 10, 11, 3]])
         with torch.no_grad():
             delta = (trained(input_ids=ids).last_hidden_state - base(input_ids=ids).last_hidden_state).abs().max()
         self.assertGreater(float(delta), 1e-4)
+
+    def test_sentence_bert_config_do_lower_case_matches_tokenizer(self) -> None:
+        from grad_trainer.config import parse_train_spec
+        from grad_trainer.recipes.embedding import EmbeddingTask
+
+        task = EmbeddingTask(parse_train_spec("embedding", EMBEDDING), TRIPLETS[:8], [], self.tmpdir())
+        # Default tiny-bert uses BertNormalizer(lowercase=True), so do_lower_case must be True (not hardcoded False).
+        default_dir = self.tmpdir() / "default"
+        task.export(default_dir)
+        default_cfg = json.loads((default_dir / "sentence_bert_config.json").read_text())
+        self.assertTrue(default_cfg["do_lower_case"])
+
+        # Explicit cased tokenizer (do_lower_case=False) writes False.
+        task.tokenizer.do_lower_case = False
+        cased_dir = self.tmpdir() / "cased"
+        task.export(cased_dir)
+        cased_cfg = json.loads((cased_dir / "sentence_bert_config.json").read_text())
+        self.assertFalse(cased_cfg["do_lower_case"])
+
+        # Explicit uncased tokenizer (do_lower_case=True) writes True.
+        task.tokenizer.do_lower_case = True
+        uncased_dir = self.tmpdir() / "uncased"
+        task.export(uncased_dir)
+        uncased_cfg = json.loads((uncased_dir / "sentence_bert_config.json").read_text())
+        self.assertTrue(uncased_cfg["do_lower_case"])
+
+    def test_prompt_fallback_prefixes_matryoshka_last_token_and_max_seq_len(self) -> None:
+        prompt_records = [
+            {
+                "id": f"p{i}",
+                "prompt": f"reset api token {i}",
+                "positive": f"open settings tokens reset {i}",
+                "negatives": [f"billing invoice {i}"],
+            }
+            for i in range(16)
+        ]
+        cfg = {
+            **EMBEDDING,
+            "batch_size": 8,
+            "epochs": 1,
+            "recipe_params": {
+                "pool": {"kind": "last_token"},
+                "matryoshka_dims": [16, 32],
+                "query_prefix": "query: ",
+                "doc_prefix": "passage: ",
+                "max_seq_len": 64,
+            },
+        }
+        out = run_recipe("embedding", cfg, prompt_records, self.tmpdir())
+        self.assertEqual(out.status, "completed")
+        self.assertEqual(out.eval_report["dropped_records"], 0)
+        self.assertEqual(out.manifest["pooling"], "last_token")
+        self.assertEqual(out.manifest["matryoshka_dims"], [16, 32])
+        self.assertEqual(out.manifest["query_prefix"], "query: ")
+        self.assertEqual(out.manifest["doc_prefix"], "passage: ")
+        self.assertEqual(out.manifest["max_seq_length"], 64)
+        pooling = json.loads((out.artifact_dir / "1_Pooling" / "config.json").read_text())
+        self.assertTrue(pooling["pooling_mode_lasttoken"])
+        self.assertFalse(pooling["pooling_mode_mean_tokens"])
+        self.assertFalse(pooling["pooling_mode_cls_token"])
+        emb_meta = json.loads((out.artifact_dir / "grad_embedding.json").read_text())
+        self.assertEqual(emb_meta["matryoshka_dims"], [16, 32])
+        self.assertEqual(emb_meta["query_prefix"], "query: ")
+        self.assertEqual(emb_meta["doc_prefix"], "passage: ")
+        self.assertEqual(emb_meta["max_seq_length"], 64)
+
+        for bad_dims, msg in (
+            ([64], "exceeds encoder hidden_size"),
+            ([16, 16], "duplicate"),
+            ([0], "positive integers"),
+        ):
+            with self.subTest(msg), self.assertRaisesRegex(RecipeConfigError, msg):
+                run_recipe(
+                    "embedding",
+                    {**EMBEDDING, "recipe_params": {"matryoshka_dims": bad_dims}},
+                    prompt_records,
+                    self.tmpdir(),
+                )
+
+    def test_drops_tiny_contrastive_remainder_and_skips_final_optimizer_state(self) -> None:
+        # 19 train items at batch_size=16 -> 3-item remainder (< 8) is dropped, giving 1 step/epoch.
+        records = [
+            {"id": f"r{i}", "query": f"q {i}", "positive": f"p {i}", "negatives": [f"n {i}"]}
+            for i in range(19)
+        ]
+        rec = Recorder(self.tmpdir())
+        out = run_recipe(
+            "embedding",
+            {**EMBEDDING, "batch_size": 16, "epochs": 2, "checkpoint_every_steps": 1, "split": {"eval_fraction": 0.0}},
+            records,
+            self.tmpdir(),
+            recorder=rec,
+        )
+        self.assertEqual(out.manifest["total_steps"], 2)
+        self.assertTrue(any("Dropped 3 remainder" in w for w in out.eval_report["warnings"]))
+        # Step 1 (intermediate) saves full optimizer state for resume; step 2 (final) skips it to cut bloat.
+        step1_dir = rec.checkpoints[0][2]
+        step2_dir = rec.checkpoints[-1][2]
+        self.assertTrue((step1_dir / "trainer_state" / "task" / "state.pt").is_file())
+        self.assertFalse((step2_dir / "trainer_state" / "task" / "state.pt").exists())
+        self.assertTrue((step2_dir / "model.safetensors").is_file())
 
     def test_info_nce_masks_duplicate_documents(self) -> None:
         import torch

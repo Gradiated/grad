@@ -165,6 +165,7 @@ describe("run lifecycle events", () => {
     expect(summary).toEqual([
       "phase:queued",
       "warning",
+      "warning",
       "phase:waiting_for_compute",
       "attempt:started",
       "phase:starting",

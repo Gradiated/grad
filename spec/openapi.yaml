@@ -75,6 +75,14 @@ components:
           description: GPU memory (GB) training this base needs at the recipe defaults, measured on an H100 80 GB. v0 trains on
             one GPU, and runs.plan refuses (422 model_exceeds_gpu_memory) a run that needs more than 80 GB. Null when
             unknown.
+        default_pooling:
+          type: string
+          enum:
+            - mean
+            - cls
+            - last_token
+          description: "Encoder models only: native pooling mode used when recipe.pool is omitted ('cls' for BGE, 'mean' for
+            mean-pooled encoders, 'last_token' for causal-architecture encoders)."
       required:
         - id
         - hf_repo
@@ -1840,6 +1848,7 @@ components:
           type: string
           enum:
             - peft_lora
+            - encoder_safetensors
         sha256:
           type: string
           pattern: ^[0-9a-f]{64}$
@@ -2013,23 +2022,23 @@ components:
           enum:
             - last
             - all_assistant
-          default: last
+          description: Which assistant turns are trained (default 'last'; LLM recipes only).
         thinking:
           type: string
           enum:
             - auto
             - on
             - off
-          default: auto
+          description: Thinking mode for chat rendering (default 'auto'; LLM recipes only).
         preserve_thinking:
           type: boolean
-          default: false
+          description: Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only).
         reduction:
           type: string
           enum:
             - per_example
             - per_token
-          description: Default per_example.
+          description: Default per_example (LLM recipes only).
         select:
           type: string
           enum:
@@ -2088,6 +2097,28 @@ components:
           $ref: "#/components/schemas/LossSpec"
         pool:
           $ref: "#/components/schemas/PoolingSpec"
+        matryoshka_dims:
+          type: array
+          items:
+            type: integer
+            minimum: 16
+            maximum: 8192
+          minItems: 1
+          maxItems: 16
+          description: "EmbeddingRecipe: Matryoshka Representation Learning truncation dimensions (e.g. [64, 128, 256, 512])."
+        query_prefix:
+          type: string
+          maxLength: 512
+          description: "EmbeddingRecipe: text prepended to every query before tokenization."
+        doc_prefix:
+          type: string
+          maxLength: 512
+          description: "EmbeddingRecipe: text prepended to every positive and negative document before tokenization."
+        max_seq_len:
+          type: integer
+          minimum: 16
+          maximum: 32768
+          description: "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window)."
         rubric:
           anyOf:
             - type: string
@@ -2294,6 +2325,7 @@ components:
           enum:
             - mean
             - cls
+            - last_token
       required:
         - kind
       additionalProperties: false
@@ -2679,14 +2711,14 @@ components:
         metric_name:
           type: string
           description: "Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward),
-            preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), recall_at_10 (embedding)."
+            preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding)."
         metric_mode:
           type: string
           enum:
             - min
             - max
           description: "Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better:
-            preference_accuracy, recall_at_10). best_step and the pinned best checkpoint follow it."
+            preference_accuracy, mrr). best_step and the pinned best checkpoint follow it."
         selected_step:
           type: integer
           minimum: 0
@@ -2849,6 +2881,11 @@ components:
             - "null"
           description: "Written by: embedding."
         recall_at_10:
+          type:
+            - number
+            - "null"
+          description: "Written by: embedding."
+        ndcg_at_10:
           type:
             - number
             - "null"
@@ -3020,6 +3057,10 @@ components:
             - number
             - "null"
         recall_at_10:
+          type:
+            - number
+            - "null"
+        ndcg_at_10:
           type:
             - number
             - "null"

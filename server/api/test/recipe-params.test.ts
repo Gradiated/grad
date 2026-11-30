@@ -240,6 +240,10 @@ const FULL_REQUESTS: Record<
       model: "test/tiny-bert",
       loss: { kind: "infonce", temp: 0.1 },
       pool: { kind: "cls" },
+      matryoshka_dims: [16, 32],
+      query_prefix: "query: ",
+      doc_prefix: "doc: ",
+      max_seq_len: 128,
       batch_size: 4,
     },
     records: Array.from({ length: 24 }, (_, i) => ({

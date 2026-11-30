@@ -307,6 +307,7 @@ string_enum! {
     /// Allowed values of `BaseArtifactFormat`.
     BaseArtifactFormat {
         PeftLora => "peft_lora",
+        EncoderSafetensors => "encoder_safetensors",
     }
 }
 
@@ -732,9 +733,9 @@ pub struct EvalOutputUsage {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EvalReport {
-    /// Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), recall_at_10 (embedding).
+    /// Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding).
     pub metric_name: String,
-    /// Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, recall_at_10). best_step and the pinned best checkpoint follow it.
+    /// Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr). best_step and the pinned best checkpoint follow it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metric_mode: Option<EvalReportMetricMode>,
     pub selected_step: i64,
@@ -843,6 +844,9 @@ pub struct EvalReport {
     pub recall_at_10: Option<f64>,
     /// Written by: embedding.
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ndcg_at_10: Option<f64>,
+    /// Written by: embedding.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mrr: Option<f64>,
     /// Written by: embedding.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -856,7 +860,7 @@ pub struct EvalReport {
 }
 
 string_enum! {
-    /// Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, recall_at_10). best_step and the pinned best checkpoint follow it.
+    /// Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr). best_step and the pinned best checkpoint follow it.
     EvalReportMetricMode {
         Min => "min",
         Max => "max",
@@ -1669,6 +1673,7 @@ string_enum! {
     PoolingSpecKind {
         Mean => "mean",
         Cls => "cls",
+        LastToken => "last_token",
     }
 }
 
@@ -1757,13 +1762,16 @@ pub struct RecipeSpec {
     pub schedule: Option<RecipeSpecSchedule>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warmup: Option<f64>,
+    /// Which assistant turns are trained (default 'last'; LLM recipes only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub train_on: Option<RecipeSpecTrainOn>,
+    /// Thinking mode for chat rendering (default 'auto'; LLM recipes only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<RecipeSpecThinking>,
+    /// Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preserve_thinking: Option<bool>,
-    /// Default per_example.
+    /// Default per_example (LLM recipes only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reduction: Option<RecipeSpecReduction>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1796,6 +1804,18 @@ pub struct RecipeSpec {
     pub loss: Option<LossSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool: Option<PoolingSpec>,
+    /// EmbeddingRecipe: Matryoshka Representation Learning truncation dimensions (e.g. [64, 128, 256, 512]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matryoshka_dims: Option<Vec<i64>>,
+    /// EmbeddingRecipe: text prepended to every query before tokenization.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_prefix: Option<String>,
+    /// EmbeddingRecipe: text prepended to every positive and negative document before tokenization.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc_prefix: Option<String>,
+    /// EmbeddingRecipe: maximum token length per text (capped at the encoder's context window).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_seq_len: Option<i64>,
     /// RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rubric: Option<Value>,
@@ -1821,11 +1841,11 @@ pub struct RecipeSpec {
 
 impl RecipeSpec {
     /// Every property name in the schema.
-    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reduction", "select", "checkpoint_ttl_days", "beta", "models", "max_quality_drop", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "evals", "loggers"];
+    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reduction", "select", "checkpoint_ttl_days", "beta", "models", "max_quality_drop", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "evals", "loggers"];
 }
 
 string_enum! {
-    /// Default per_example.
+    /// Default per_example (LLM recipes only).
     RecipeSpecReduction {
         PerExample => "per_example",
         PerToken => "per_token",
@@ -1850,7 +1870,7 @@ string_enum! {
 }
 
 string_enum! {
-    /// Allowed values of `RecipeSpecThinking`.
+    /// Thinking mode for chat rendering (default 'auto'; LLM recipes only).
     RecipeSpecThinking {
         Auto => "auto",
         On => "on",
@@ -1859,7 +1879,7 @@ string_enum! {
 }
 
 string_enum! {
-    /// Allowed values of `RecipeSpecTrainOn`.
+    /// Which assistant turns are trained (default 'last'; LLM recipes only).
     RecipeSpecTrainOn {
         Last => "last",
         AllAssistant => "all_assistant",
@@ -2132,6 +2152,8 @@ pub struct RetrievalMetrics {
     pub recall_at_1: Option<f64>,
     pub recall_at_5: Option<f64>,
     pub recall_at_10: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ndcg_at_10: Option<f64>,
     pub mrr: Option<f64>,
     /// Members not declared in the schema (round-tripped verbatim).
     #[serde(flatten)]
@@ -2541,6 +2563,9 @@ pub struct TrainableModel {
     pub calibrated_lrs: BTreeMap<String, f64>,
     /// GPU memory (GB) training this base needs at the recipe defaults, measured on an H100 80 GB. v0 trains on one GPU, and runs.plan refuses (422 model_exceeds_gpu_memory) a run that needs more than 80 GB. Null when unknown.
     pub min_gpu_memory_gb: Option<f64>,
+    /// Encoder models only: native pooling mode used when recipe.pool is omitted ('cls' for BGE, 'mean' for mean-pooled encoders, 'last_token' for causal-architecture encoders).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_pooling: Option<TrainableModelDefaultPooling>,
 }
 
 string_enum! {
@@ -2550,6 +2575,15 @@ string_enum! {
         PrefixKv => "prefix_kv",
         FrozenHead => "frozen_head",
         EncoderFull => "encoder_full",
+    }
+}
+
+string_enum! {
+    /// Encoder models only: native pooling mode used when recipe.pool is omitted ('cls' for BGE, 'mean' for mean-pooled encoders, 'last_token' for causal-architecture encoders).
+    TrainableModelDefaultPooling {
+        Mean => "mean",
+        Cls => "cls",
+        LastToken => "last_token",
     }
 }
 

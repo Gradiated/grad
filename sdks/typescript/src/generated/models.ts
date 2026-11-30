@@ -151,7 +151,7 @@ export interface AttemptEvent {
 export interface BaseArtifact {
   id: string;
   recipeKind: RecipeKind;
-  format: "peft_lora";
+  format: "peft_lora" | "encoder_safetensors";
   sha256: string;
 }
 
@@ -547,9 +547,9 @@ export interface EvalOutput {
 }
 
 export interface EvalReport {
-  /** Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), recall_at_10 (embedding). */
+  /** Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding). */
   metricName: string;
-  /** Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, recall_at_10). best_step and the pinned best checkpoint follow it. */
+  /** Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr). best_step and the pinned best checkpoint follow it. */
   metricMode?: "min" | "max" | undefined;
   selectedStep: number;
   bestStep: number | null;
@@ -622,6 +622,8 @@ export interface EvalReport {
   recallAt5?: number | null | undefined;
   /** Written by: embedding. */
   recallAt10?: number | null | undefined;
+  /** Written by: embedding. */
+  ndcgAt10?: number | null | undefined;
   /** Written by: embedding. */
   mrr?: number | null | undefined;
   /** Written by: embedding. */
@@ -1155,7 +1157,7 @@ export interface PlanRunResponse {
 }
 
 export interface PoolingSpec {
-  kind: "mean" | "cls";
+  kind: "mean" | "cls" | "last_token";
 }
 
 export interface PostEvalOutputsRequest {
@@ -1227,10 +1229,13 @@ export interface RecipeSpec {
   epochs?: number | undefined;
   schedule?: "linear" | "cosine" | "constant" | undefined;
   warmup?: number | undefined;
+  /** Which assistant turns are trained (default 'last'; LLM recipes only). */
   trainOn?: "last" | "all_assistant" | undefined;
+  /** Thinking mode for chat rendering (default 'auto'; LLM recipes only). */
   thinking?: "auto" | "on" | "off" | undefined;
+  /** Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only). */
   preserveThinking?: boolean | undefined;
-  /** Default per_example. */
+  /** Default per_example (LLM recipes only). */
   reduction?: "per_example" | "per_token" | undefined;
   select?: "best" | "last" | undefined;
   checkpointTtlDays?: number | undefined;
@@ -1248,6 +1253,14 @@ export interface RecipeSpec {
   evalEvery?: "auto" | number | undefined;
   loss?: LossSpec | undefined;
   pool?: PoolingSpec | undefined;
+  /** EmbeddingRecipe: Matryoshka Representation Learning truncation dimensions (e.g. [64, 128, 256, 512]). */
+  matryoshkaDims?: Array<number> | undefined;
+  /** EmbeddingRecipe: text prepended to every query before tokenization. */
+  queryPrefix?: string | undefined;
+  /** EmbeddingRecipe: text prepended to every positive and negative document before tokenization. */
+  docPrefix?: string | undefined;
+  /** EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). */
+  maxSeqLen?: number | undefined;
   /** RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs. */
   rubric?: string | Array<EvalRubricItem> | undefined;
   /** RouterRecipe: USD per request for each candidate; overrides metrics.cost_usd on your records. */
@@ -1392,6 +1405,7 @@ export interface RetrievalMetrics {
   recallAt1: number | null;
   recallAt5: number | null;
   recallAt10: number | null;
+  ndcgAt10?: number | null | undefined;
   mrr: number | null;
   [key: string]: unknown;
 }
@@ -1831,6 +1845,8 @@ export interface TrainableModel {
   calibratedLrs: Record<string, number>;
   /** GPU memory (GB) training this base needs at the recipe defaults, measured on an H100 80 GB. v0 trains on one GPU, and runs.plan refuses (422 model_exceeds_gpu_memory) a run that needs more than 80 GB. Null when unknown. */
   minGpuMemoryGb: number | null;
+  /** Encoder models only: native pooling mode used when recipe.pool is omitted ('cls' for BGE, 'mean' for mean-pooled encoders, 'last_token' for causal-architecture encoders). */
+  defaultPooling?: "mean" | "cls" | "last_token" | undefined;
 }
 
 export interface Trainer {

@@ -1043,3 +1043,285 @@ describe("planRun on a sample of a bigger version", () => {
     expect(whole.warnings.join(" ")).not.toMatch(/Estimated from/);
   });
 });
+
+describe("embedding overhaul & SFT thinking guardrail", () => {
+  it("counts and caps embedding tokens per individual text without false truncation warnings", () => {
+    // Each text is 300 tokens (1200 chars / 4 + 2 = 302 <= 512), but the record sum is > 1200 tokens.
+    const text = "word ".repeat(240); // 1200 chars -> 300 + 2 = 302 tokens
+    const records: DatasetRecord[] = Array.from({ length: 20 }, (_, i) => ({
+      id: `e${i}`,
+      query: `${text} q${i}`,
+      positive: `${text} p${i}`,
+      negatives: [`${text} n1_${i}`, `${text} n2_${i}`],
+    }));
+    const p = plan(
+      { kind: "embedding", model: "baai/bge-small-en-v1.5" },
+      records,
+      { split: { eval_fraction: 0 } },
+    );
+    expect(p.trained_token_fraction).toBe(1);
+    expect(p.warnings.join(" ")).not.toMatch(/truncated/);
+    // Must not cap the concatenated record sum at 512: each record has ~1210 tokens.
+    expect(p.estimated_tokens).toBeGreaterThan(20 * 1000);
+
+    // One individual text exceeding 512 DOES trigger truncation and caps only that text.
+    const huge = "word ".repeat(800); // 4000 chars -> 1000 tokens > 512
+    const trunc = plan(
+      { kind: "embedding", model: "baai/bge-small-en-v1.5" },
+      [{ id: "t0", query: "short", positive: huge, negatives: ["also short"] }],
+      { split: { eval_fraction: 0 } },
+    );
+    expect(trunc.warnings.join(" ")).toMatch(/exceed 512 tokens/);
+    // query (~4) + capped positive (512) + neg (~5) > 512.
+    expect(trunc.estimated_tokens).toBeGreaterThan(512);
+    expect(trunc.estimated_tokens).toBeLessThan(540);
+  });
+
+  it("enforces the contrastive batch-size floor (>= 16) in fewStepsWarning", () => {
+    const small = Array.from({ length: 150 }, (_, i) => ({
+      id: `e${i}`,
+      query: `q ${i}`,
+      positive: `p ${i}`,
+    }));
+    const p = plan(
+      { kind: "embedding", model: "baai/bge-small-en-v1.5" },
+      small,
+      { split: { eval_fraction: 0 } },
+    );
+    const warn = p.warnings.find((w) => w.includes("below the 100"));
+    expect(warn).toBeDefined();
+    expect(warn).not.toMatch(/use batch_size=1\b/);
+    expect(warn).toMatch(/batch_size >= 16/);
+
+    // Large enough dataset (>= 1600 items) CAN recommend a batch_size >= 16.
+    const large = Array.from({ length: 3200 }, (_, i) => ({
+      id: `e${i}`,
+      query: `q ${i}`,
+      positive: `p ${i}`,
+    }));
+    const pLarge = plan(
+      { kind: "embedding", model: "baai/bge-small-en-v1.5" },
+      large,
+      { split: { eval_fraction: 0 } },
+    );
+    expect(pLarge.warnings.join(" ")).toMatch(/use batch_size=32\b/);
+  });
+
+  it("exposes modern catalog encoders with native default_pooling, context windows, and GPU memory", () => {
+    const expected: Record<string, { pool: string; ctx: number; gpu: number }> =
+      {
+        "baai/bge-small-en-v1.5": { pool: "cls", ctx: 512, gpu: 4 },
+        "baai/bge-base-en-v1.5": { pool: "cls", ctx: 512, gpu: 4 },
+        "baai/bge-large-en-v1.5": { pool: "cls", ctx: 512, gpu: 8 },
+        "baai/bge-m3": { pool: "cls", ctx: 8192, gpu: 16 },
+        "nomic-ai/nomic-embed-text-v1.5": { pool: "mean", ctx: 8192, gpu: 8 },
+        "qwen/qwen3-embedding-0.6b": {
+          pool: "last_token",
+          ctx: 32_768,
+          gpu: 16,
+        },
+      };
+    const rows = Array.from({ length: 20 }, (_, i) => ({
+      id: `e${i}`,
+      query: `q ${i}`,
+      positive: `p ${i}`,
+    }));
+    for (const [id, spec] of Object.entries(expected)) {
+      const entry = catalog.find(id);
+      expect(entry, id).toBeDefined();
+      expect(entry?.default_pooling, id).toBe(spec.pool);
+      expect(entry?.max_context_tokens, id).toBe(spec.ctx);
+      expect(entry?.min_gpu_memory_gb, id).toBe(spec.gpu);
+      const p = plan({ kind: "embedding", model: id }, rows);
+      expect(p.resolved_config.recipe_params.pool, id).toBe(spec.pool);
+    }
+    // Explicit pool overrides the model's default_pooling.
+    const override = plan(
+      {
+        kind: "embedding",
+        model: "baai/bge-small-en-v1.5",
+        pool: { kind: "mean" },
+      },
+      rows,
+    );
+    expect(override.resolved_config.recipe_params.pool).toBe("mean");
+  });
+
+  it("rejects adapter and LLM-only fields on embedding runs with 422", () => {
+    const rows = Array.from({ length: 20 }, (_, i) => ({
+      id: `e${i}`,
+      query: `q ${i}`,
+      positive: `p ${i}`,
+    }));
+    expectCode(
+      () =>
+        plan(
+          {
+            kind: "embedding",
+            model: "baai/bge-small-en-v1.5",
+            adapter: { kind: "lora", rank: 16 },
+          },
+          rows,
+        ),
+      "adapter_not_supported",
+    );
+    for (const field of [
+      { thinking: "off" },
+      { thinking: "auto" },
+      { train_on: "last" },
+      { train_on: "all_assistant" },
+      { preserve_thinking: true },
+      { reduction: "per_token" },
+    ]) {
+      expectCode(
+        () =>
+          plan(
+            { kind: "embedding", model: "baai/bge-small-en-v1.5", ...field },
+            rows,
+          ),
+        "recipe_param_unsupported",
+      );
+    }
+  });
+
+  it("validates matryoshka_dims, query_prefix, doc_prefix, max_seq_len and embedding checkpoint cadence", () => {
+    const rows = Array.from({ length: 20 }, (_, i) => ({
+      id: `e${i}`,
+      query: `q ${i}`,
+      positive: `p ${i}`,
+    }));
+    const p = plan(
+      {
+        kind: "embedding",
+        model: "baai/bge-m3",
+        matryoshka_dims: [256, 64, 128],
+        query_prefix: "query: ",
+        doc_prefix: "passage: ",
+        max_seq_len: 1024,
+        batch_size: 4,
+        epochs: 2,
+      },
+      rows,
+      { split: { eval_fraction: 0 } },
+    );
+    expect(p.resolved_config.recipe_params).toMatchObject({
+      pool: "cls",
+      matryoshka_dims: [64, 128, 256],
+      query_prefix: "query: ",
+      doc_prefix: "passage: ",
+      max_seq_len: 1024,
+    });
+    // 10 steps total -> checkpoint_every_steps is 10 (not 1).
+    expect(p.estimated_steps).toBe(10);
+    expect(p.resolved_config.checkpoint_every_steps).toBe(10);
+
+    // Rejects embedding-only params on SFT, duplicate dims, and max_seq_len > model context.
+    expectCode(
+      () => plan({ kind: "sft", query_prefix: "q: " }, [chat(0)]),
+      "recipe_param_unsupported",
+    );
+    expectCode(
+      () =>
+        plan(
+          {
+            kind: "embedding",
+            model: "baai/bge-small-en-v1.5",
+            matryoshka_dims: [64, 64],
+          },
+          rows,
+        ),
+      "recipe_param_invalid",
+    );
+    expectCode(
+      () =>
+        plan(
+          {
+            kind: "embedding",
+            model: "baai/bge-small-en-v1.5",
+            max_seq_len: 1024,
+          },
+          rows,
+        ),
+      "max_seq_len_exceeds_context",
+    );
+
+    // Tiny remainder (< 8) dropped when >1 batch: 133 items at batch 128 -> 1 step/epoch.
+    const remainderRows = Array.from({ length: 133 }, (_, i) => ({
+      id: `e${i}`,
+      query: `q ${i}`,
+      positive: `p ${i}`,
+    }));
+    expect(
+      plan(
+        { kind: "embedding", model: "baai/bge-small-en-v1.5" },
+        remainderRows,
+        { split: { eval_fraction: 0 } },
+      ).estimated_steps,
+    ).toBe(1);
+    // Rejects whitespace-only query/positive.
+    expect(
+      assessRecipeUsability("embedding", [
+        { query: "   ", positive: "doc" },
+        { prompt: "hello", positive: "doc" },
+      ]).usable,
+    ).toBe(1);
+  });
+
+  it("warns when SFT trains a thinking model with thinking=auto and 0% <think> turns", () => {
+    const plain = Array.from({ length: 20 }, (_, i) => chat(i));
+    const withThink = Array.from({ length: 20 }, (_, i) => ({
+      id: `t${i}`,
+      messages: [
+        { role: "user" as const, content: `q ${i}` },
+        {
+          role: "assistant" as const,
+          content: i === 0 ? "<think>step</think>ans" : `ans ${i}`,
+        },
+      ],
+    }));
+
+    const qwenWarn = plan({ kind: "sft", model: "qwen/qwen3-8b" }, plain);
+    expect(qwenWarn.warnings.join(" ")).toMatch(
+      /0% of assistant turns contain <think>.*thinking='off'/,
+    );
+
+    const gemmaWarn = plan(
+      { kind: "sft", model: "google/gemma-4-e2b-it" },
+      plain,
+    );
+    expect(gemmaWarn.warnings.join(" ")).toMatch(
+      /0% of assistant turns contain <think>.*thinking='off'/,
+    );
+
+    const explicitOff = plan(
+      { kind: "sft", model: "qwen/qwen3-8b", thinking: "off" },
+      plain,
+    );
+    expect(explicitOff.warnings.join(" ")).not.toMatch(/0% of assistant turns/);
+
+    const reasoned = plan({ kind: "sft", model: "qwen/qwen3-8b" }, withThink);
+    expect(reasoned.warnings.join(" ")).not.toMatch(/0% of assistant turns/);
+  });
+
+  it("trains assistant <|im_end|> and masks user <|im_end|> and trailing newline on Qwen3", () => {
+    const msgs = [
+      { role: "user" as const, content: "hi" },
+      { role: "assistant" as const, content: "hello" },
+    ];
+    for (const templateRevision of ["qwen3@3", "qwen3.5@1"]) {
+      const rendered = renderMessages("r", msgs, {
+        templateRevision,
+        train_on: "last",
+        thinking: "off",
+        preserve_thinking: false,
+      });
+      const trainedSpans = rendered.spans.filter((s) => s.trained);
+      expect(trainedSpans).toHaveLength(1);
+      expect(trainedSpans[0]?.text).toBe("hello<|im_end|>");
+      expect(rendered.spans.at(-1)).toMatchObject({
+        text: "\n",
+        trained: false,
+      });
+    }
+  });
+});

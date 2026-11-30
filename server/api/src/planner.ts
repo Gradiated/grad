@@ -4,6 +4,7 @@ import type { ModelCatalog } from "./catalog.js";
 import { isArtifactRef, resolveContinuation } from "./continued-training.js";
 import { planDistill, type DistillPlan } from "./distill-plan.js";
 import {
+  messageText,
   V0_RECIPE_KINDS,
   type AdapterSpec,
   type Artifact,
@@ -28,12 +29,14 @@ import { resolveRecipeParams } from "./recipe-params.js";
 import {
   assessRecipeUsability,
   promptMessages,
+  recordConversation,
   recordShapeHelp,
   preferenceItems,
   routerObservations,
   type RecipeUsability,
 } from "./records.js";
 import {
+  estimateEmbeddingRecordTokens,
   estimateRecordTokens,
   promptTokens,
   renderMessages,
@@ -133,23 +136,89 @@ const defaultBatchSize = (kind: RecipeKind, items: number): number =>
     ? CALIBRATED_BATCH_SIZE
     : Math.min(CALIBRATED_BATCH_SIZE, Math.max(8, Math.floor(items / 4)));
 
+/** Minimum batch size we will ever recommend for InfoNCE contrastive training. */
+const MIN_CONTRASTIVE_BATCH_ADVICE = 16;
+/** Tiny trailing remainder batches (< 8 examples) are dropped in contrastive training when >1 batch exists. */
+const MIN_CONTRASTIVE_REMAINDER = 8;
+
+const effectiveEmbeddingTrainItems = (
+  items: number,
+  batchSize: number,
+): number => {
+  if (items <= batchSize) return items;
+  const remainder = items % batchSize;
+  const floor = Math.min(MIN_CONTRASTIVE_REMAINDER, batchSize);
+
+  return remainder > 0 && remainder < floor ? items - remainder : items;
+};
+
 /** The "too few steps" warning: the step count, and a batch size only when one reaches 100 steps. */
 const fewStepsWarning = (p: {
+  kind: RecipeKind;
   steps: number;
   stepsPerEpoch: number;
   items: number;
   epochs: number;
   batchSize: number;
 }): string => {
+  const minBatch = p.kind === "embedding" ? MIN_CONTRASTIVE_BATCH_ADVICE : 1;
   const reach = Math.floor((p.items * p.epochs) / 100);
   const advice =
-    reach >= 1 && reach < p.batchSize
+    reach >= minBatch && reach < p.batchSize
       ? `use batch_size=${reach} (or add epochs or data)`
-      : "consider more data, more epochs or a smaller batch_size";
+      : p.kind === "embedding"
+        ? `add more epochs or more training examples (contrastive InfoNCE needs in-batch negatives; keep batch_size >= ${MIN_CONTRASTIVE_BATCH_ADVICE})`
+        : "consider more data, more epochs or a smaller batch_size";
   const perEpoch = `${p.stepsPerEpoch} step${p.stepsPerEpoch === 1 ? "" : "s"} per epoch`;
   const total = p.epochs === 1 ? "" : ` (${p.steps} over ${p.epochs} epochs)`;
 
   return `${p.items} training example${p.items === 1 ? "" : "s"} at batch ${p.batchSize} is ${perEpoch}${total}, below the 100 steps we recommend; ${advice}.`;
+};
+
+const isThinkingModel = (model: TrainableModel): boolean =>
+  model.family === "llm" &&
+  (/(?:^|\/)(?:qwen3|gemma-4)/i.test(model.id) ||
+    /^(?:qwen3(?:\.\d+)?@|gemma4(?:-e)?@)/i.test(model.template_revision));
+
+const hasAssistantReasoning = (message: ChatMessage): boolean => {
+  const fields = message as {
+    reasoning_content?: unknown;
+    reasoning?: unknown;
+  };
+  if (
+    typeof fields.reasoning_content === "string" &&
+    fields.reasoning_content.trim().length > 0
+  ) {
+    return true;
+  }
+  if (
+    typeof fields.reasoning === "string" &&
+    fields.reasoning.trim().length > 0
+  ) {
+    return true;
+  }
+  const content = messageText(message);
+
+  return content.includes("<think>") || content.includes("</think>");
+};
+
+const thinkingAutoGuardrailWarning = (
+  model: TrainableModel,
+  records: readonly DatasetRecord[],
+): string | null => {
+  if (!isThinkingModel(model)) return null;
+  let assistantTurns = 0;
+  let withReasoning = 0;
+  for (const record of records) {
+    for (const msg of recordConversation(record)) {
+      if (msg.role !== "assistant") continue;
+      assistantTurns += 1;
+      if (hasAssistantReasoning(msg)) withReasoning += 1;
+    }
+  }
+  if (assistantTurns === 0 || withReasoning > 0) return null;
+
+  return `Training thinking model '${model.id}' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.`;
 };
 
 /** Python's json.dumps(value, sort_keys=True, ensure_ascii=False). */
@@ -309,6 +378,12 @@ const resolveAdapter = (
   let adapter: ResolvedRunConfig["adapter"];
 
   if (recipe.kind === "embedding") {
+    if (recipe.adapter !== undefined) {
+      throw invalid(
+        "adapter_not_supported",
+        `Embedding recipes train all encoder weights ('encoder_full') and do not accept recipe.adapter ('${recipe.adapter.kind}'); omit recipe.adapter.`,
+      );
+    }
     adapter = { kind: "encoder_full" };
   } else if (recipe.kind === "cartridge") {
     adapter =
@@ -494,6 +569,26 @@ const countTokens = (
         evalTokens += Math.min(side.total_tokens, maxSeqLen);
       }
     }
+  } else if (recipe.kind === "embedding") {
+    trainItems = 0;
+    const embOpts = {
+      charsPerToken: renderOptions.charsPerToken,
+      maxSeqLen,
+      queryPrefix: recipe.query_prefix,
+      docPrefix: recipe.doc_prefix,
+    };
+    for (const record of train) {
+      const counts = estimateEmbeddingRecordTokens(record, embOpts);
+      if (!counts) continue;
+      trainItems += 1;
+      totalTokens += counts.total;
+      trainedTokens += counts.trained;
+      if (counts.truncated > 0) truncated += 1;
+    }
+    for (const record of evalSet) {
+      const counts = estimateEmbeddingRecordTokens(record, embOpts);
+      if (counts) evalTokens += counts.total;
+    }
   } else {
     for (const record of train) {
       const counts = estimateRecordTokens(record, renderOptions);
@@ -535,9 +630,20 @@ const cadence = (
   recipe: PlanRunRequest["recipe"],
   estimatedSteps: number,
 ): { checkpointEvery: number; evalEvery: number } => ({
-  // Every 10% of steps and at least every 20 steps; the trainer also
-  // checkpoints every 5 minutes, and uploads in the background.
-  checkpointEvery: Math.max(1, Math.min(20, Math.floor(estimatedSteps * 0.1))),
+  // Every 10% of steps and at least every 20 steps for LLM recipes; full
+  // encoder checkpoints are larger and steps are fast, so small embedding runs
+  // checkpoint every 25% of steps (at least every 10 steps, at most every 50).
+  // The trainer also checkpoints every 5 minutes, and uploads in the background.
+  checkpointEvery:
+    recipe.kind === "embedding"
+      ? Math.max(
+          1,
+          Math.min(
+            estimatedSteps,
+            Math.max(10, Math.min(50, Math.ceil(estimatedSteps * 0.25))),
+          ),
+        )
+      : Math.max(1, Math.min(20, Math.floor(estimatedSteps * 0.1))),
   // auto: every 25% of the run, at most every 20 steps
   // (trainer.default_eval_every). An eval costs far more than a checkpoint,
   // so it doesn't follow the checkpoints; the trainer checkpoints at every
@@ -654,7 +760,11 @@ export const planRun = (
     );
   }
 
-  const resolvedParams = resolveRecipeParams(recipe);
+  const resolvedParams = resolveRecipeParams(recipe, {
+    defaultPooling: model.default_pooling,
+    maxContextTokens: model.max_context_tokens,
+    modelId: model.id,
+  });
   const recipeParams = resolvedParams.params;
   if ((labelled || offPolicy) && !context.labeling) {
     throw new Error("This run trains on a labeling eval and needs its plan.");
@@ -686,16 +796,26 @@ export const planRun = (
     );
   }
 
+  const trainOn = recipe.train_on ?? "last";
+  const thinking = recipe.thinking ?? "auto";
+  const preserveThinking = recipe.preserve_thinking ?? false;
   const reduction = resolvedParams.reduction;
   const renderOptions: RenderOptions = {
     templateRevision: model.template_revision,
-    train_on: recipe.train_on,
-    thinking: recipe.thinking,
-    preserve_thinking: recipe.preserve_thinking,
+    train_on: trainOn,
+    thinking,
+    preserve_thinking: preserveThinking,
     charsPerToken: context.catalog.charsPerToken(model.id),
   };
 
-  const maxSeqLen = Math.min(model.max_context_tokens, TRAINER_MAX_SEQ_LEN);
+  const maxSeqLen =
+    recipe.kind === "embedding" && recipe.max_seq_len !== undefined
+      ? Math.min(
+          recipe.max_seq_len,
+          model.max_context_tokens,
+          TRAINER_MAX_SEQ_LEN,
+        )
+      : Math.min(model.max_context_tokens, TRAINER_MAX_SEQ_LEN);
   const counted = countTokens(
     recipe,
     { train, eval: evalSet },
@@ -707,6 +827,11 @@ export const planRun = (
   const trainedTokens = scaled(counted.trainedTokens);
   const evalTokens = scaled(counted.evalTokens);
   const truncated = scaled(counted.truncated);
+
+  if (recipe.kind === "sft" && thinking === "auto") {
+    const thinkingWarning = thinkingAutoGuardrailWarning(model, train);
+    if (thinkingWarning) warnings.push(thinkingWarning);
+  }
 
   let distill: DistillPlan | null = null;
   if (recipe.kind === "distill") {
@@ -729,12 +854,18 @@ export const planRun = (
     recipe.batch_size ?? defaultBatchSize(recipe.kind, trainItems);
   const { lr, lrSource } = resolveLr(recipe, model, batchSize);
 
-  // As the trainer's loop: whole batches per epoch (the last one may be short).
-  const stepsPerEpoch = Math.max(1, Math.ceil(trainItems / batchSize));
+  // As the trainer's loop: whole batches per epoch (contrastive embedding
+  // drops tiny trailing remainder batches < 8 when there is >1 batch).
+  const effectiveTrainItems =
+    recipe.kind === "embedding"
+      ? effectiveEmbeddingTrainItems(trainItems, batchSize)
+      : trainItems;
+  const stepsPerEpoch = Math.max(1, Math.ceil(effectiveTrainItems / batchSize));
   const estimatedSteps = stepsPerEpoch * recipe.epochs;
   if (estimatedSteps < 100) {
     warnings.push(
       fewStepsWarning({
+        kind: recipe.kind,
         steps: estimatedSteps,
         stepsPerEpoch,
         items: trainItems,
@@ -817,9 +948,9 @@ export const planRun = (
     epochs: recipe.epochs,
     schedule: recipe.schedule,
     warmup: recipe.warmup,
-    train_on: recipe.train_on,
-    thinking: recipe.thinking,
-    preserve_thinking: recipe.preserve_thinking,
+    train_on: trainOn,
+    thinking,
+    preserve_thinking: preserveThinking,
     reduction,
     select: recipe.select,
     checkpoint_every_steps: checkpointEvery,

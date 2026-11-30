@@ -506,11 +506,18 @@ export const assessRecipeUsability = (
           "record needs a state (state, input.features or messages) and a label (expected_output or scores)";
       }
     } else if (kind === "embedding") {
+      const q =
+        r.query !== undefined
+          ? r.query
+          : typeof r.prompt === "string"
+            ? r.prompt
+            : undefined;
       ok =
-        typeof (
-          r.query ?? (typeof r.prompt === "string" ? r.prompt : undefined)
-        ) === "string" && typeof r.positive === "string";
-      if (!ok) reason = "record needs 'query' and 'positive'";
+        typeof q === "string" &&
+        q.trim().length > 0 &&
+        typeof r.positive === "string" &&
+        r.positive.trim().length > 0;
+      if (!ok) reason = "record needs non-empty 'query' and 'positive'";
     }
     if (ok) usable += 1;
     else

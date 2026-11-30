@@ -28,7 +28,8 @@
     "pooling": {
       "enum": [
         "mean",
-        "cls"
+        "cls",
+        "last_token"
       ]
     },
     "normalize": {

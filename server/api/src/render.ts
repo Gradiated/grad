@@ -899,6 +899,55 @@ export const estimateRecordTokens = (
   return { total, trained: Math.max(8, Math.round(total * 0.4)) };
 };
 
+export const estimateEmbeddingRecordTokens = (
+  record: DatasetRecord,
+  options: {
+    charsPerToken?: number | undefined;
+    maxSeqLen: number;
+    queryPrefix?: string | undefined;
+    docPrefix?: string | undefined;
+  },
+): { total: number; trained: number; truncated: number } | null => {
+  const rawQuery =
+    record.query !== undefined
+      ? record.query
+      : typeof record.prompt === "string"
+        ? record.prompt
+        : undefined;
+  const rawPositive =
+    typeof record.positive === "string" ? record.positive : undefined;
+  if (
+    typeof rawQuery !== "string" ||
+    !rawQuery.trim() ||
+    !rawPositive?.trim()
+  ) {
+    return null;
+  }
+
+  const qPrefix = options.queryPrefix ?? "";
+  const dPrefix = options.docPrefix ?? "";
+  const texts = [
+    `${qPrefix}${rawQuery}`,
+    `${dPrefix}${rawPositive}`,
+    ...(record.negatives ?? [])
+      .filter(
+        (n): n is string =>
+          typeof n === "string" && n.trim().length > 0 && n !== rawPositive,
+      )
+      .map((n) => `${dPrefix}${n}`),
+  ];
+
+  let total = 0;
+  let truncated = 0;
+  for (const text of texts) {
+    const raw = estimateTextTokens(text, options.charsPerToken) + 2;
+    total += Math.min(raw, options.maxSeqLen);
+    if (raw > options.maxSeqLen) truncated += 1;
+  }
+
+  return { total, trained: total, truncated };
+};
+
 /** Tokens of a prompt rendered with the generation header (the trainer's `encode_prompt`). */
 export const promptTokens = (
   prompt: readonly ChatMessage[],

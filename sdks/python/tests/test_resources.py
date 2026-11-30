@@ -357,6 +357,40 @@ class RunTests(unittest.TestCase):
         self.assertIn("Duration    ~66s\n", text)
         self.assertNotIn("GPU", text)  # the CPU test model needs none
         self.assertEqual((plan.estimated_duration_s, plan.min_gpu_memory_gb), (66, None))
+        # Optimizer line reflects actual resolved optimizer settings (never hardcoded grad_clip=1.0).
+        base_plan = fixture("python-plan.json")
+        custom_opt = grad.Plan.from_api(
+            {
+                **base_plan,
+                "resolved_config": {
+                    **base_plan["resolved_config"],
+                    "optimizer": {"kind": "adamw", "betas": [0.8, 0.9], "weight_decay": 0.01, "grad_clip": 0.5},
+                },
+            },
+            client,
+        )
+        custom_text = str(custom_opt)
+        self.assertIn("betas=(0.8, 0.9), weight_decay=0.01, grad_clip=0.5", custom_text)
+        self.assertNotIn("grad_clip=1.0", custom_text)
+        # Embedding plans omit irrelevant LLM template/thinking/train_on fields.
+        emb_plan = grad.Plan.from_api(
+            {
+                **base_plan,
+                "resolved_config": {
+                    **base_plan["resolved_config"],
+                    "recipe_kind": "embedding",
+                    "model": "baai/bge-small-en-v1.5",
+                    "adapter": {"kind": "encoder_full"},
+                    "recipe_params": {"pool": "cls", "loss": {"kind": "infonce", "temp": 0.05}},
+                },
+            },
+            client,
+        )
+        emb_text = str(emb_plan)
+        self.assertIn("Recipe      embedding · model baai/bge-small-en-v1.5 · full encoder", emb_text)
+        self.assertNotIn("Template", emb_text)
+        self.assertNotIn("thinking=", emb_text)
+        self.assertNotIn("train_on=", emb_text)
         sized = grad.Plan.from_api({**fixture("python-plan.json"), "estimated_duration_s": 1700, "min_gpu_memory_gb": 44}, client)
         self.assertIn("Duration    ~28 min on one GPU · needs 44 GB of GPU memory", str(sized))
         long = grad.Plan.from_api({**fixture("python-plan.json"), "estimated_duration_s": 9000}, client)

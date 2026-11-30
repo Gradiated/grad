@@ -325,10 +325,6 @@
       "epochs": 1,
       "schedule": "linear",
       "warmup": 0.03,
-      "train_on": "last",
-      "thinking": "auto",
-      "preserve_thinking": false,
-      "reduction": "per_example",
       "select": "best",
       "checkpoint_ttl_days": 30,
       "optimizer": {
@@ -340,14 +336,20 @@
         "weight_decay": 0.0,
         "grad_clip": 1.0
       },
-      "eval_every": 5,
       "loss": {
         "kind": "infonce",
         "temp": 0.1
       },
       "pool": {
         "kind": "cls"
-      }
+      },
+      "matryoshka_dims": [
+        16,
+        32
+      ],
+      "query_prefix": "query: ",
+      "doc_prefix": "doc: ",
+      "max_seq_len": 128
     },
     "split": {
       "strategy": "by_session",

@@ -262,7 +262,8 @@ type BaseArtifactFormat string
 
 // Values of BaseArtifactFormat.
 const (
-	BaseArtifactFormatPeftLora BaseArtifactFormat = "peft_lora"
+	BaseArtifactFormatPeftLora           BaseArtifactFormat = "peft_lora"
+	BaseArtifactFormatEncoderSafetensors BaseArtifactFormat = "encoder_safetensors"
 )
 
 // ChatMessage is generated from the OpenAPI schema.
@@ -919,9 +920,9 @@ type EvalOutputUsage struct {
 
 // EvalReport is generated from the OpenAPI schema.
 type EvalReport struct {
-	// MetricName Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), recall_at_10 (embedding).
+	// MetricName Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding).
 	MetricName string `json:"metric_name"`
-	// MetricMode Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, recall_at_10). best_step and the pinned best checkpoint follow it.
+	// MetricMode Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr). best_step and the pinned best checkpoint follow it.
 	MetricMode   *EvalReportMetricMode `json:"metric_mode,omitempty"`
 	SelectedStep int                   `json:"selected_step"`
 	BestStep     *int                  `json:"best_step"`
@@ -994,6 +995,8 @@ type EvalReport struct {
 	RecallAt5 *float64 `json:"recall_at_5,omitempty"`
 	// RecallAt10 Written by: embedding.
 	RecallAt10 *float64 `json:"recall_at_10,omitempty"`
+	// NdcgAt10 Written by: embedding.
+	NdcgAt10 *float64 `json:"ndcg_at_10,omitempty"`
 	// Mrr Written by: embedding.
 	Mrr *float64 `json:"mrr,omitempty"`
 	// CorpusSize Written by: embedding.
@@ -1046,6 +1049,7 @@ var knownEvalReportFields = map[string]bool{
 	"recall_at_1":            true,
 	"recall_at_5":            true,
 	"recall_at_10":           true,
+	"ndcg_at_10":             true,
 	"mrr":                    true,
 	"corpus_size":            true,
 	"baseline":               true,
@@ -1073,7 +1077,7 @@ func (m *EvalReport) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// EvalReportMetricMode Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, recall_at_10). best_step and the pinned best checkpoint follow it.
+// EvalReportMetricMode Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr). best_step and the pinned best checkpoint follow it.
 type EvalReportMetricMode string
 
 // Values of EvalReportMetricMode.
@@ -2330,8 +2334,9 @@ type PoolingSpecKind string
 
 // Values of PoolingSpecKind.
 const (
-	PoolingSpecKindMean PoolingSpecKind = "mean"
-	PoolingSpecKindCls  PoolingSpecKind = "cls"
+	PoolingSpecKindMean      PoolingSpecKind = "mean"
+	PoolingSpecKindCls       PoolingSpecKind = "cls"
+	PoolingSpecKindLastToken PoolingSpecKind = "last_token"
 )
 
 // PostEvalOutputsRequest is generated from the OpenAPI schema.
@@ -2425,19 +2430,22 @@ const (
 
 // RecipeSpec is generated from the OpenAPI schema.
 type RecipeSpec struct {
-	Kind             RecipeKind          `json:"kind"`
-	Model            *string             `json:"model,omitempty"`
-	Adapter          *AdapterSpec        `json:"adapter,omitempty"`
-	LR               any                 `json:"lr,omitempty"`
-	LRScale          *float64            `json:"lr_scale,omitempty"`
-	BatchSize        *int                `json:"batch_size,omitempty"`
-	Epochs           *int                `json:"epochs,omitempty"`
-	Schedule         *RecipeSpecSchedule `json:"schedule,omitempty"`
-	Warmup           *float64            `json:"warmup,omitempty"`
-	TrainOn          *RecipeSpecTrainOn  `json:"train_on,omitempty"`
-	Thinking         *RecipeSpecThinking `json:"thinking,omitempty"`
-	PreserveThinking *bool               `json:"preserve_thinking,omitempty"`
-	// Reduction Default per_example.
+	Kind      RecipeKind          `json:"kind"`
+	Model     *string             `json:"model,omitempty"`
+	Adapter   *AdapterSpec        `json:"adapter,omitempty"`
+	LR        any                 `json:"lr,omitempty"`
+	LRScale   *float64            `json:"lr_scale,omitempty"`
+	BatchSize *int                `json:"batch_size,omitempty"`
+	Epochs    *int                `json:"epochs,omitempty"`
+	Schedule  *RecipeSpecSchedule `json:"schedule,omitempty"`
+	Warmup    *float64            `json:"warmup,omitempty"`
+	// TrainOn Which assistant turns are trained (default 'last'; LLM recipes only).
+	TrainOn *RecipeSpecTrainOn `json:"train_on,omitempty"`
+	// Thinking Thinking mode for chat rendering (default 'auto'; LLM recipes only).
+	Thinking *RecipeSpecThinking `json:"thinking,omitempty"`
+	// PreserveThinking Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only).
+	PreserveThinking *bool `json:"preserve_thinking,omitempty"`
+	// Reduction Default per_example (LLM recipes only).
 	Reduction         *RecipeSpecReduction `json:"reduction,omitempty"`
 	Select            *RecipeSpecSelect    `json:"select,omitempty"`
 	CheckpointTTLDays *int                 `json:"checkpoint_ttl_days,omitempty"`
@@ -2455,6 +2463,14 @@ type RecipeSpec struct {
 	EvalEvery any          `json:"eval_every,omitempty"`
 	Loss      *LossSpec    `json:"loss,omitempty"`
 	Pool      *PoolingSpec `json:"pool,omitempty"`
+	// MatryoshkaDims EmbeddingRecipe: Matryoshka Representation Learning truncation dimensions (e.g. [64, 128, 256, 512]).
+	MatryoshkaDims []int `json:"matryoshka_dims,omitzero"`
+	// QueryPrefix EmbeddingRecipe: text prepended to every query before tokenization.
+	QueryPrefix *string `json:"query_prefix,omitempty"`
+	// DocPrefix EmbeddingRecipe: text prepended to every positive and negative document before tokenization.
+	DocPrefix *string `json:"doc_prefix,omitempty"`
+	// MaxSeqLen EmbeddingRecipe: maximum token length per text (capped at the encoder's context window).
+	MaxSeqLen *int `json:"max_seq_len,omitempty"`
 	// Rubric RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs.
 	Rubric any `json:"rubric,omitempty"`
 	// Pricing RouterRecipe: USD per request for each candidate; overrides metrics.cost_usd on your records.
@@ -2471,7 +2487,7 @@ type RecipeSpec struct {
 	Loggers []LoggerSpec `json:"loggers,omitzero"`
 }
 
-// RecipeSpecReduction Default per_example.
+// RecipeSpecReduction Default per_example (LLM recipes only).
 type RecipeSpecReduction string
 
 // Values of RecipeSpecReduction.
@@ -2499,7 +2515,7 @@ const (
 	RecipeSpecSelectLast RecipeSpecSelect = "last"
 )
 
-// RecipeSpecThinking is an enumeration of allowed values.
+// RecipeSpecThinking Thinking mode for chat rendering (default 'auto'; LLM recipes only).
 type RecipeSpecThinking string
 
 // Values of RecipeSpecThinking.
@@ -2509,7 +2525,7 @@ const (
 	RecipeSpecThinkingOff  RecipeSpecThinking = "off"
 )
 
-// RecipeSpecTrainOn is an enumeration of allowed values.
+// RecipeSpecTrainOn Which assistant turns are trained (default 'last'; LLM recipes only).
 type RecipeSpecTrainOn string
 
 // Values of RecipeSpecTrainOn.
@@ -2765,6 +2781,7 @@ type RetrievalMetrics struct {
 	RecallAt1  *float64 `json:"recall_at_1"`
 	RecallAt5  *float64 `json:"recall_at_5"`
 	RecallAt10 *float64 `json:"recall_at_10"`
+	NdcgAt10   *float64 `json:"ndcg_at_10,omitempty"`
 	Mrr        *float64 `json:"mrr"`
 	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
 	AdditionalProperties map[string]any `json:"-"`
@@ -2774,6 +2791,7 @@ var knownRetrievalMetricsFields = map[string]bool{
 	"recall_at_1":  true,
 	"recall_at_5":  true,
 	"recall_at_10": true,
+	"ndcg_at_10":   true,
 	"mrr":          true,
 }
 
@@ -3531,6 +3549,8 @@ type TrainableModel struct {
 	CalibratedLrs            map[string]float64           `json:"calibrated_lrs"`
 	// MinGPUMemoryGb GPU memory (GB) training this base needs at the recipe defaults, measured on an H100 80 GB. v0 trains on one GPU, and runs.plan refuses (422 model_exceeds_gpu_memory) a run that needs more than 80 GB. Null when unknown.
 	MinGPUMemoryGb *float64 `json:"min_gpu_memory_gb"`
+	// DefaultPooling Encoder models only: native pooling mode used when recipe.pool is omitted ('cls' for BGE, 'mean' for mean-pooled encoders, 'last_token' for causal-architecture encoders).
+	DefaultPooling *TrainableModelDefaultPooling `json:"default_pooling,omitempty"`
 }
 
 // TrainableModelAdaptersItem is an enumeration of allowed values.
@@ -3542,6 +3562,16 @@ const (
 	TrainableModelAdaptersItemPrefixKv    TrainableModelAdaptersItem = "prefix_kv"
 	TrainableModelAdaptersItemFrozenHead  TrainableModelAdaptersItem = "frozen_head"
 	TrainableModelAdaptersItemEncoderFull TrainableModelAdaptersItem = "encoder_full"
+)
+
+// TrainableModelDefaultPooling Encoder models only: native pooling mode used when recipe.pool is omitted ('cls' for BGE, 'mean' for mean-pooled encoders, 'last_token' for causal-architecture encoders).
+type TrainableModelDefaultPooling string
+
+// Values of TrainableModelDefaultPooling.
+const (
+	TrainableModelDefaultPoolingMean      TrainableModelDefaultPooling = "mean"
+	TrainableModelDefaultPoolingCls       TrainableModelDefaultPooling = "cls"
+	TrainableModelDefaultPoolingLastToken TrainableModelDefaultPooling = "last_token"
 )
 
 // TrainableModelFamily is an enumeration of allowed values.

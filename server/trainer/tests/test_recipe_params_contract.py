@@ -88,6 +88,8 @@ class RecipeParamsContractTests(TorchCase):
         records = [{"query": f"q{i}", "positive": f"p{i}"} for i in range(4)]
         task = EmbeddingTask(spec_for("embedding"), records, [], self.tmpdir())
         self.assertEqual((task.pooling, task.temp), ("cls", 0.1))
+        self.assertEqual(task.matryoshka_dims, (16, 32))
+        self.assertEqual((task.query_prefix, task.doc_prefix, task.max_len), ("query: ", "doc: ", 128))
 
     def test_distill_teacher_rollout_loss_context_and_weight(self) -> None:
         from grad_trainer.recipes.distill import OnPolicyDistillTask

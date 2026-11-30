@@ -12,7 +12,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from helpers import QWEN_ID, TorchCase, run_recipe
+from helpers import BERT_ID, QWEN_ID, TorchCase, run_recipe
 
 REPO = Path(__file__).resolve().parents[3]
 TSX = REPO / "server" / "api" / "node_modules" / ".bin" / "tsx"
@@ -26,6 +26,17 @@ PAIRS = [
         "prompt": r["messages"][1]["content"],
         "chosen": r["messages"][2]["content"],
         "rejected": "Please contact support about this; we can't help with it here.",
+    }
+    for i, r in enumerate(TRACES)
+]
+
+
+TRIPLETS = [
+    {
+        "id": f"e{i}",
+        "query": r["messages"][1]["content"],
+        "positive": r["messages"][2]["content"],
+        "negatives": ["Please contact support about this; we can't help with it here."],
     }
     for i, r in enumerate(TRACES)
 ]
@@ -45,6 +56,8 @@ CASES = [
     case("s-router", {"kind": "router", "rubric": "resolved"}, CHAT),
     case("reward", {"kind": "reward"}, PAIRS[:40]),
 ]
+
+EMBEDDING_CASE = case("embedding", {"kind": "embedding", "model": BERT_ID, "batch_size": 16, "epochs": 2}, TRIPLETS[:40])
 
 
 @unittest.skipUnless(TSX.exists(), "server/api node_modules not installed")
@@ -83,6 +96,22 @@ class PlanParityTests(TorchCase):
             self.assertLess(plan["resolved_config"]["batch_size"], 128)
             self.assertGreaterEqual(plan["estimated_steps"], 4)
             self.assertIn("steps per epoch", plan["warnings"][-1])
+
+    def test_embedding_plan_matches_steps_and_trained_fraction(self) -> None:
+        result = subprocess.run(
+            [str(TSX), str(SCRIPT), str(REPO)],
+            input=json.dumps({"cases": [EMBEDDING_CASE]}),
+            cwd=REPO / "server" / "api",
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        plan = json.loads(result.stdout)[0]
+        out = run_recipe("embedding", plan["resolved_config"], EMBEDDING_CASE["records"], self.tmpdir())
+        self.assertEqual(out.status, "completed")
+        self.assertEqual(out.manifest["total_steps"], plan["estimated_steps"])
+        self.assertEqual(plan["trained_token_fraction"], 1)
 
 
 if __name__ == "__main__":

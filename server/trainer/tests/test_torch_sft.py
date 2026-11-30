@@ -237,6 +237,41 @@ class SFTTests(TorchCase):
         self.assertEqual(out.manifest["select"], "last")
         self.assertTrue(any("null" in w for w in out.eval_report["warnings"]))
 
+    def test_qwen3_im_end_token_is_trained_and_never_masked(self) -> None:
+        from grad_trainer.config import parse_train_spec
+        from grad_trainer.recipes.sft import SFTTask
+
+        plain_records = [
+            {"id": "p0", "messages": [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "World"}]},
+        ]
+        think_records = [
+            {"id": "t0", "messages": [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "<think>add</think>4"}]},
+        ]
+        for label, recs, thinking, reduction in (
+            ("auto-plain-per-token", plain_records, "auto", "per_token"),
+            ("off-plain-per-token", plain_records, "off", "per_token"),
+            ("on-think-per-token", think_records, "on", "per_token"),
+            ("auto-plain-per-example", plain_records, "auto", "per_example"),
+        ):
+            with self.subTest(label):
+                cfg = {**CONFIG, "thinking": thinking, "reduction": reduction, "split": {"eval_fraction": 0.0}}
+                task = SFTTask(parse_train_spec("sft", cfg), recs, [], self.tmpdir())
+                im_end_ids = task.tokenizer.encode("<|im_end|>", add_special_tokens=False)
+                self.assertEqual(len(im_end_ids), 1)
+                im_end = im_end_ids[0]
+                datum = task.datums(task.train_examples)[0]
+                positions = [i for i, tok in enumerate(datum.tokens.tolist()) if tok == im_end]
+                # One <|im_end|> on the user turn (masked out), one on the assistant turn (trained).
+                self.assertEqual(len(positions), 2)
+                user_end, assistant_end = positions
+                self.assertEqual(float(datum.weights[user_end]), 0.0)
+                if reduction == "per_token":
+                    self.assertEqual(float(datum.weights[assistant_end]), 1.0)
+                else:
+                    self.assertGreater(float(datum.weights[assistant_end]), 0.0)
+                # Trailing newline after assistant <|im_end|> is not trained.
+                self.assertEqual(float(datum.weights[assistant_end + 1]), 0.0)
+
     def test_data_and_config_errors(self) -> None:
         thinking_off = {**CONFIG, "thinking": "off"}
         with self.assertRaisesRegex(RecipeDataError, "r0"):

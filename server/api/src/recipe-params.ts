@@ -3,6 +3,7 @@ import type {
   OptimizerSpec,
   RecipeKind,
   RecipeSpec,
+  TrainableModel,
 } from "./contracts.js";
 import { invalid } from "./errors.js";
 
@@ -22,7 +23,18 @@ const RECIPE_FIELDS = {
   rollout: ["distill"],
   temp: ["embedding"],
   pool: ["embedding"],
+  matryoshka_dims: ["embedding"],
+  query_prefix: ["embedding"],
+  doc_prefix: ["embedding"],
+  max_seq_len: ["embedding"],
 } as const satisfies Partial<Record<keyof RecipeSpec, readonly RecipeKind[]>>;
+
+const LLM_ONLY_FIELDS = [
+  "thinking",
+  "train_on",
+  "preserve_thinking",
+  "reduction",
+] as const;
 
 const LOSS_RECIPES: Record<LossSpec["kind"], readonly RecipeKind[]> = {
   cross_entropy: ["sft", "distill"],
@@ -79,6 +91,17 @@ const assertFieldsApply = (recipe: RecipeSpec): void => {
     }
   }
 
+  if (recipe.kind === "embedding") {
+    for (const field of LLM_ONLY_FIELDS) {
+      if (recipe[field] !== undefined) {
+        throw invalid(
+          "recipe_param_unsupported",
+          `recipe.${field} does not apply to recipe 'embedding' (it is an LLM training parameter).`,
+        );
+      }
+    }
+  }
+
   if (recipe.loss && !LOSS_RECIPES[recipe.loss.kind].includes(recipe.kind)) {
     const own = Object.entries(LOSS_RECIPES)
       .filter(([, kinds]) => kinds.includes(recipe.kind))
@@ -104,6 +127,12 @@ const CARTRIDGE_KEYS = [
   "slot_token",
 ];
 
+export interface ResolveRecipeParamsOptions {
+  defaultPooling?: TrainableModel["default_pooling"];
+  maxContextTokens?: number | undefined;
+  modelId?: string | undefined;
+}
+
 /**
  * Validates the recipe-specific parameters of a RecipeSpec and maps them to the
  * trainer's `recipe_params`. A parameter a recipe cannot honour is a 422, never
@@ -111,6 +140,7 @@ const CARTRIDGE_KEYS = [
  */
 export const resolveRecipeParams = (
   recipe: RecipeSpec,
+  options: ResolveRecipeParamsOptions = {},
 ): ResolvedRecipeParams => {
   assertFieldsApply(recipe);
 
@@ -147,7 +177,41 @@ export const resolveRecipeParams = (
         ["temp", "temp"],
       );
       params.loss = { kind: "infonce", temp: temp ?? 0.05 };
-      params.pool = recipe.pool?.kind ?? "mean";
+      params.pool = recipe.pool?.kind ?? options.defaultPooling ?? "mean";
+
+      if (recipe.matryoshka_dims !== undefined) {
+        const unique = new Set(recipe.matryoshka_dims);
+        if (unique.size !== recipe.matryoshka_dims.length) {
+          throw invalid(
+            "recipe_param_invalid",
+            "recipe.matryoshka_dims must not contain duplicate dimensions.",
+          );
+        }
+        params.matryoshka_dims = [...recipe.matryoshka_dims].sort(
+          (a, b) => a - b,
+        );
+      }
+
+      if (recipe.query_prefix !== undefined) {
+        params.query_prefix = recipe.query_prefix;
+      }
+
+      if (recipe.doc_prefix !== undefined) {
+        params.doc_prefix = recipe.doc_prefix;
+      }
+
+      if (recipe.max_seq_len !== undefined) {
+        if (
+          options.maxContextTokens !== undefined &&
+          recipe.max_seq_len > options.maxContextTokens
+        ) {
+          throw invalid(
+            "max_seq_len_exceeds_context",
+            `recipe.max_seq_len (${recipe.max_seq_len}) exceeds model '${options.modelId ?? "encoder"}' max context (${options.maxContextTokens} tokens).`,
+          );
+        }
+        params.max_seq_len = recipe.max_seq_len;
+      }
       break;
     }
     case "cartridge":
