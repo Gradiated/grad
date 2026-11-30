@@ -131,11 +131,15 @@ func TestP11SampleStreamAndHotSwapWeights(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(strings.Join([]string{
-				"id: 1",
+				"id: 1732971234567-0",
 				"event: delta",
 				`data: {"index":0,"delta_tokens":[10],"delta_text":"Hel","delta_logprobs":[-0.1]}`,
 				"",
-				"id: 2",
+				"id: 1732971234567-0",
+				"event: delta",
+				`data: {"index":0,"delta_tokens":[10],"delta_text":"Hel","delta_logprobs":[-0.1]}`,
+				"",
+				"id: 1732971234567-1",
 				"event: delta",
 				`data: {"index":0,"delta_tokens":[11],"delta_text":"lo","delta_logprobs":[-0.2],"done":true}`,
 				"",

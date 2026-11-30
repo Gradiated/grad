@@ -354,6 +354,195 @@ class ProxyLiveStreamingTests(unittest.TestCase):
                 self.assertEqual(list(seg.tokens), [1, 2, 3, 10, 11, 12])
                 self.assertEqual(list(seg.sampling_logprobs), [0.0, 0.0, 0.0, -0.1, -0.2, -0.05])
 
+    def test_p11_r1_valkey_stream_id_reconnect_and_flat_error_and_upload_idempotency(self) -> None:
+        # 1. Valkey Stream ID reconnect sends exact Last-Event-ID and deduplicates replayed entries
+        op_id = "op_valkey1"
+        last_event_ids: list[str | None] = []
+        stream_calls = {"n": 0}
+        final_op = {
+            "id": op_id,
+            "seq": 1,
+            "type": "sample",
+            "status": "done",
+            "result": {
+                "results": [
+                    {
+                        "prompt_tokens": i32([1, 2]),
+                        "reset": False,
+                        "samples": [
+                            {
+                                "tokens": i32([10, 11]),
+                                "logprobs": f32([-0.1, -0.2]),
+                                "text": "Hello",
+                                "finish_reason": "stop",
+                                "message": {"role": "assistant", "content": "Hello"},
+                                "parsed": True,
+                            }
+                        ],
+                    }
+                ]
+            },
+            "result_url": None,
+            "error": None,
+            "usage": {"tokens": 4, "cost_usd": 0.001},
+        }
+
+        def handler(req: Sent) -> Any:
+            if req.method == "POST" and req.path == "/v1/trainers":
+                return json_reply(trainer_json(), status=202)
+            if req.method == "POST" and req.path == f"/v1/trainers/{TID}/sample":
+                return json_reply({"id": op_id, "seq": req.json["seq"], "type": "sample", "status": "queued"}, status=202)
+            if req.method == "GET" and req.path == f"/v1/trainers/{TID}/ops/{op_id}/stream":
+                last_event_ids.append(req.headers.get("last-event-id"))
+                stream_calls["n"] += 1
+                if stream_calls["n"] == 1:
+                    # Drops after first Valkey stream ID without sending done
+                    return _sse_reply(
+                        [("1732971234567-0", "delta", {"index": 0, "delta_tokens": [10], "delta_text": "Hel", "delta_logprobs": [-0.1]})]
+                    )
+                # Replays 1732971234567-0 (must be deduped) + sends 1732971234567-1 + done
+                return _sse_reply(
+                    [
+                        ("1732971234567-0", "delta", {"index": 0, "delta_tokens": [10], "delta_text": "Hel", "delta_logprobs": [-0.1]}),
+                        ("1732971234567-1", "delta", {"index": 0, "delta_tokens": [11], "delta_text": "lo", "delta_logprobs": [-0.2], "done": True}),
+                        (None, "done", final_op),
+                    ]
+                )
+            raise AssertionError(f"Unexpected {req.method} {req.path}")
+
+        client, _, _ = make_client(handler=handler)
+        try:
+            tr = client.trainers.create("test/tiny-qwen3", max_cost_usd=5.0)
+            with tr.sample_stream([1, 2], max_tokens=8) as stream:
+                deltas = list(stream)
+                out = stream.result()
+            self.assertEqual(last_event_ids, [None, "1732971234567-0"])
+            self.assertEqual([d.text for d in deltas], ["Hel", "lo"])
+            self.assertEqual(out.results[0].samples[0].text, "Hello")
+        finally:
+            client.close()
+
+        # 2. Flat server `event: error` payload (`{"code", "message"}`) raises TrainerOpError with real code
+        err_op_id = "op_flat_err"
+
+        def err_handler(req: Sent) -> Any:
+            if req.method == "POST" and req.path == "/v1/trainers":
+                return json_reply(trainer_json(), status=202)
+            if req.method == "POST" and req.path == f"/v1/trainers/{TID}/sample":
+                return json_reply({"id": err_op_id, "seq": 1, "type": "sample", "status": "queued"}, status=202)
+            if req.method == "GET" and req.path == f"/v1/trainers/{TID}/ops/{err_op_id}/stream":
+                return _sse_reply([(None, "error", {"code": "datum_too_long", "message": "prompt exceeds 32768"})])
+            raise AssertionError(f"Unexpected {req.method} {req.path}")
+
+        client_err, _, _ = make_client(handler=err_handler)
+        try:
+            tr_err = client_err.trainers.create("test/tiny-qwen3", max_cost_usd=5.0)
+            with self.assertRaises(TrainerOpError) as ctx:
+                list(tr_err.sample_stream([1, 2], max_tokens=4))
+            self.assertEqual(ctx.exception.code, "datum_too_long")
+            self.assertIn("prompt exceeds 32768", str(ctx.exception))
+        finally:
+            client_err.close()
+
+        # 3. Image.upload / Audio.upload short-circuit on already-uploaded objects (zero duplicate POSTs)
+        upload_posts = {"n": 0}
+
+        def media_handler(req: Sent) -> Any:
+            if req.method == "POST" and req.path == "/v1/media":
+                upload_posts["n"] += 1
+                mid = "med_" + ("a" if req.json["kind"] == "image" else "b") * 24
+                return json_reply({"id": mid, "kind": req.json["kind"], "mime": req.json["mime"], "size_bytes": 10, "sha256": "0" * 64}, status=201)
+            raise AssertionError(f"Unexpected {req.method} {req.path}")
+
+        client_m, _, _ = make_client(handler=media_handler)
+        try:
+            img = Image.upload(client_m, TINY_PNG)
+            img2 = Image.upload(client_m, img)
+            aud = Audio.upload(client_m, TINY_WAV)
+            aud2 = Audio.upload(client_m, aud)
+            self.assertIs(img2, img)
+            self.assertIs(aud2, aud)
+            self.assertEqual(upload_posts["n"], 2)
+        finally:
+            client_m.close()
+
+    def test_p11_r1_proxy_live_sse_zero_delta_anthropic_and_multi_choice_openai(self) -> None:
+        class _ZeroDeltaAndMultiSnapshot:
+            seq = 5
+            trainer = mock.Mock(id="trn_z", model="qwen/qwen3-8b")
+            label = "trn_z@0"
+
+            def info(self) -> dict[str, Any]:
+                return {"label": self.label, "trainer_id": self.trainer.id, "snapshot_seq": self.seq, "step": 0}
+
+            def release(self) -> None:
+                return None
+
+            def sample_stream(self, prompts: Any, **kwargs: Any) -> Any:
+                n = int(kwargs.get("num_samples", 1))
+                samples = [
+                    Sample(
+                        tokens=[10 + i],
+                        logprobs=[-0.1],
+                        text=f"ans-{i}",
+                        finish_reason="stop",
+                        message={"role": "assistant", "content": f"ans-{i}", "reasoning_content": f"think-{i}"},
+                        parsed=True,
+                    )
+                    for i in range(n)
+                ]
+                sr = SampleResult(results=[SampledPrompt(prompt_tokens=[1, 2], samples=samples, reset=False)])
+                fut: Any = mock.Mock()
+                fut.op = {"usage": {"cost_usd": 0.001}}
+
+                class _Stream:
+                    future = fut
+
+                    def __enter__(self) -> _Stream:
+                        return self
+
+                    def __exit__(self, *_: object) -> None:
+                        return None
+
+                    def __iter__(self) -> Any:
+                        # For n==2, emit delta ONLY for choice 0; for n==1 (Anthropic), emit ZERO deltas!
+                        if n == 2:
+                            yield SampleDelta(index=0, text="ans-0", tokens=[10], logprobs=[-0.1], done=True, seq=1)
+                        return
+
+                    def result(self, timeout: float | None = None) -> SampleResult:
+                        return sr
+
+                return _Stream()
+
+        snap: Any = _ZeroDeltaAndMultiSnapshot()
+        with SnapshotProxy(snap) as proxy:
+            # Anthropic with zero live deltas must still emit thinking + text blocks (not empty!)
+            r_ant = httpx.post(
+                f"{proxy.anthropic_url}/v1/messages",
+                json={"model": "qwen/qwen3-8b", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                headers={"X-Grad-Session": "s-ant-zero"},
+            )
+            self.assertEqual(r_ant.status_code, 200)
+            events = [json.loads(line[6:]) for line in r_ant.text.splitlines() if line.startswith("data: ")]
+            thinking_deltas = [e["delta"]["thinking"] for e in events if e.get("type") == "content_block_delta" and e["delta"]["type"] == "thinking_delta"]
+            text_deltas = [e["delta"]["text"] for e in events if e.get("type") == "content_block_delta" and e["delta"]["type"] == "text_delta"]
+            self.assertEqual(thinking_deltas, ["think-0"])
+            self.assertEqual(text_deltas, ["ans-0"])
+
+            # OpenAI with n=2 where only choice 0 streamed deltas must still emit choice 1's reasoning & content
+            r_oai = httpx.post(
+                f"{proxy.openai_url}/chat/completions",
+                json={"model": "qwen/qwen3-8b", "n": 2, "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                headers={"X-Grad-Session": "s-oai-n2"},
+            )
+            self.assertEqual(r_oai.status_code, 200)
+            chunks = [json.loads(line[6:]) for line in r_oai.text.splitlines() if line.startswith("data: ") and line != "data: [DONE]"]
+            c1_content = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"][0]["index"] == 1)
+            c1_reason = "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in chunks if c["choices"][0]["index"] == 1)
+            self.assertEqual(c1_content, "ans-1")
+            self.assertEqual(c1_reason, "think-1")
+
 
 if __name__ == "__main__":
     unittest.main()

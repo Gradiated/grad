@@ -1832,6 +1832,8 @@ pub struct SampleStream<'s> {
     parser: SseParser,
     pending: VecDeque<SampleDelta>,
     last_seq: i64,
+    last_stream_id: Option<(u64, u64)>,
+    last_event_id: Option<String>,
     finished: bool,
 }
 
@@ -1849,6 +1851,8 @@ impl<'s> SampleStream<'s> {
             parser: SseParser::new(),
             pending: VecDeque::new(),
             last_seq: 0,
+            last_stream_id: None,
+            last_event_id: None,
             finished: false,
         }
     }
@@ -1862,6 +1866,8 @@ impl<'s> SampleStream<'s> {
             parser: SseParser::new(),
             pending: VecDeque::new(),
             last_seq: 0,
+            last_stream_id: None,
+            last_event_id: None,
             finished: false,
         }
     }
@@ -1937,13 +1943,33 @@ impl<'s> SampleStream<'s> {
                         .path(&format!("ops/{}/stream", seg(&self.op_id))),
                     message: format!("malformed sample delta: {e}"),
                 })?;
-                let seq = ev
-                    .id
-                    .as_deref()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(self.last_seq + 1);
-                if seq <= self.last_seq {
-                    continue;
+                let mut seq = self.last_seq + 1;
+                if let Some(raw_id) = ev.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some((left, right)) = raw_id.split_once('-') {
+                        if let (Ok(ms), Ok(sub)) = (left.parse::<u64>(), right.parse::<u64>()) {
+                            if self.last_stream_id.is_some_and(|prev| (ms, sub) <= prev) {
+                                continue;
+                            }
+                            self.last_stream_id = Some((ms, sub));
+                            self.last_event_id = Some(raw_id.to_string());
+                        } else {
+                            if self.last_event_id.as_deref() == Some(raw_id) {
+                                continue;
+                            }
+                            self.last_event_id = Some(raw_id.to_string());
+                        }
+                    } else if let Ok(parsed) = raw_id.parse::<i64>() {
+                        if parsed <= self.last_seq {
+                            continue;
+                        }
+                        seq = parsed;
+                        self.last_event_id = Some(raw_id.to_string());
+                    } else {
+                        if self.last_event_id.as_deref() == Some(raw_id) {
+                            continue;
+                        }
+                        self.last_event_id = Some(raw_id.to_string());
+                    }
                 }
                 self.last_seq = seq;
                 let tokens = v

@@ -167,7 +167,7 @@ class Image:
                 img = cls.from_file(source, mime=mime)
         else:
             raise TypeError(f"Image.upload expects a path, bytes, data URI, or Image; got {type(source).__name__}.")
-        if img.media_id is not None and not img.data:
+        if img.media_id is not None:
             return img
         uploaded = client.media.upload(img)
         return cls(data=img.data, mime=img.mime, media_id=str(uploaded.id))
@@ -232,7 +232,7 @@ class Audio:
             aud = cls.from_file(source)
         else:
             raise TypeError(f"Audio.upload expects a path, bytes, or Audio; got {type(source).__name__}.")
-        if aud.media_id is not None and not aud.data:
+        if aud.media_id is not None:
             return aud
         uploaded = client.media.upload(aud)
         return cls(data=aud.data, media_id=str(uploaded.id))

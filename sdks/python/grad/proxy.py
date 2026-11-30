@@ -850,6 +850,68 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
         self.wfile.flush()
 
+    def _send_sse_error(self, err: _ProxyHTTPError, *, anthropic: bool) -> None:
+        if anthropic:
+            payload: dict[str, Any] = {
+                "type": "error",
+                "error": {"type": err.error_type, "message": err.message},
+            }
+            self._write_sse(json.dumps(payload), event="error")
+        else:
+            payload = {
+                "error": {
+                    "message": err.message,
+                    "type": err.error_type,
+                    "code": err.code,
+                }
+            }
+            self._write_sse(json.dumps(payload))
+
+    def _emit_anthropic_blocks(self, blocks: Sequence[Mapping[str, Any]], *, start_index: int = 0) -> None:
+        for offset, block in enumerate(blocks):
+            idx = start_index + offset
+            btype = block["type"]
+            if btype == "thinking":
+                self._write_sse(
+                    json.dumps({"type": "content_block_start", "index": idx, "content_block": {"type": "thinking", "thinking": ""}}),
+                    event="content_block_start",
+                )
+                self._write_sse(
+                    json.dumps({"type": "content_block_delta", "index": idx, "delta": {"type": "thinking_delta", "thinking": block["thinking"]}}),
+                    event="content_block_delta",
+                )
+            elif btype == "text":
+                self._write_sse(
+                    json.dumps({"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}}),
+                    event="content_block_start",
+                )
+                self._write_sse(
+                    json.dumps({"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": block["text"]}}),
+                    event="content_block_delta",
+                )
+            elif btype == "tool_use":
+                self._write_sse(
+                    json.dumps(
+                        {
+                            "type": "content_block_start",
+                            "index": idx,
+                            "content_block": {"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}},
+                        }
+                    ),
+                    event="content_block_start",
+                )
+                self._write_sse(
+                    json.dumps(
+                        {
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": {"type": "input_json_delta", "partial_json": json.dumps(block["input"], sort_keys=True)},
+                        }
+                    ),
+                    event="content_block_delta",
+                )
+            self._write_sse(json.dumps({"type": "content_block_stop", "index": idx}), event="content_block_stop")
+
     def do_GET(self) -> None:  # noqa: N802
         path = self._clean_path()
         try:
@@ -879,22 +941,27 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self._handle_openai_chat(session_id, body)
         except _ProxyHTTPError as err:
-            if not self._sse_started:
-                with contextlib.suppress(BrokenPipeError, ConnectionResetError, TimeoutError):
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, TimeoutError):
+                if self._sse_started:
+                    self._send_sse_error(err, anthropic=is_anthropic)
+                else:
                     self._send_error(err, anthropic=is_anthropic)
         except GradError as exc:
-            if not self._sse_started:
-                with contextlib.suppress(BrokenPipeError, ConnectionResetError, TimeoutError):
-                    self._send_error(_map_grad_error(exc), anthropic=is_anthropic)
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, TimeoutError):
+                mapped = _map_grad_error(exc)
+                if self._sse_started:
+                    self._send_sse_error(mapped, anthropic=is_anthropic)
+                else:
+                    self._send_error(mapped, anthropic=is_anthropic)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             return
         except Exception:
-            if not self._sse_started:
-                with contextlib.suppress(BrokenPipeError, ConnectionResetError, TimeoutError):
-                    self._send_error(
-                        _ProxyHTTPError(500, "Internal proxy error.", error_type="internal_error"),
-                        anthropic=is_anthropic,
-                    )
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, TimeoutError):
+                internal = _ProxyHTTPError(500, "Internal proxy error.", error_type="internal_error")
+                if self._sse_started:
+                    self._send_sse_error(internal, anthropic=is_anthropic)
+                else:
+                    self._send_error(internal, anthropic=is_anthropic)
 
     def _handle_openai_chat(self, session_id: str, body: Mapping[str, Any]) -> None:
         raw_messages = body.get("messages")
@@ -939,10 +1006,9 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         }
         use_live_stream = stream and callable(getattr(self.server.proxy._snapshot, "sample_stream", None))
         started_indices: set[int] = set()
-        streamed_any = False
+        streamed_text_indices: set[int] = set()
 
         def _on_openai_delta(delta: SampleDelta) -> None:
-            nonlocal streamed_any
             if not self._sse_started:
                 self._start_sse()
             if delta.index not in started_indices:
@@ -956,7 +1022,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                 )
             if delta.text:
-                streamed_any = True
+                streamed_text_indices.add(delta.index)
                 self._write_sse(
                     json.dumps(
                         {
@@ -1028,7 +1094,17 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             }
                         )
                     )
-                    if not streamed_any and msg.get("content"):
+                if idx not in streamed_text_indices:
+                    if msg.get("reasoning_content"):
+                        self._write_sse(
+                            json.dumps(
+                                {
+                                    **base_chunk,
+                                    "choices": [{"index": idx, "delta": {"reasoning_content": msg["reasoning_content"]}, "finish_reason": None}],
+                                }
+                            )
+                        )
+                    if msg.get("content"):
                         self._write_sse(
                             json.dumps(
                                 {
@@ -1229,34 +1305,11 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     ),
                     event="message_start",
                 )
-            next_idx = 0
             if text_block_open:
                 self._write_sse(json.dumps({"type": "content_block_stop", "index": 0}), event="content_block_stop")
-                next_idx = 1
-            for block in blocks:
-                if block["type"] == "tool_use":
-                    self._write_sse(
-                        json.dumps(
-                            {
-                                "type": "content_block_start",
-                                "index": next_idx,
-                                "content_block": {"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}},
-                            }
-                        ),
-                        event="content_block_start",
-                    )
-                    self._write_sse(
-                        json.dumps(
-                            {
-                                "type": "content_block_delta",
-                                "index": next_idx,
-                                "delta": {"type": "input_json_delta", "partial_json": json.dumps(block["input"], sort_keys=True)},
-                            }
-                        ),
-                        event="content_block_delta",
-                    )
-                    self._write_sse(json.dumps({"type": "content_block_stop", "index": next_idx}), event="content_block_stop")
-                    next_idx += 1
+                self._emit_anthropic_blocks([b for b in blocks if b["type"] == "tool_use"], start_index=1)
+            else:
+                self._emit_anthropic_blocks(blocks, start_index=0)
             self._write_sse(
                 json.dumps(
                     {
@@ -1289,48 +1342,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             ),
             event="message_start",
         )
-        for idx, block in enumerate(blocks):
-            btype = block["type"]
-            if btype == "thinking":
-                self._write_sse(
-                    json.dumps({"type": "content_block_start", "index": idx, "content_block": {"type": "thinking", "thinking": ""}}),
-                    event="content_block_start",
-                )
-                self._write_sse(
-                    json.dumps({"type": "content_block_delta", "index": idx, "delta": {"type": "thinking_delta", "thinking": block["thinking"]}}),
-                    event="content_block_delta",
-                )
-            elif btype == "text":
-                self._write_sse(
-                    json.dumps({"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}}),
-                    event="content_block_start",
-                )
-                self._write_sse(
-                    json.dumps({"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": block["text"]}}),
-                    event="content_block_delta",
-                )
-            elif btype == "tool_use":
-                self._write_sse(
-                    json.dumps(
-                        {
-                            "type": "content_block_start",
-                            "index": idx,
-                            "content_block": {"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}},
-                        }
-                    ),
-                    event="content_block_start",
-                )
-                self._write_sse(
-                    json.dumps(
-                        {
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": {"type": "input_json_delta", "partial_json": json.dumps(block["input"], sort_keys=True)},
-                        }
-                    ),
-                    event="content_block_delta",
-                )
-            self._write_sse(json.dumps({"type": "content_block_stop", "index": idx}), event="content_block_stop")
+        self._emit_anthropic_blocks(blocks, start_index=0)
         self._write_sse(
             json.dumps(
                 {

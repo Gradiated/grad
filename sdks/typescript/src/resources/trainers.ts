@@ -555,13 +555,33 @@ export class Trainer {
     async function* iterate(): AsyncGenerator<SampleDelta, void, undefined> {
       const op = await future._tracked();
       let lastSeq = 0;
+      let lastStreamId: readonly [number, number] | undefined;
+      let lastEventId: string | undefined;
       for await (const sse of core.api.streamTrainerOp(trainerId, op.id, { ...(signal ? { signal } : {}) })) {
         if (!sse.data) continue;
         const payload = JSON.parse(sse.data) as Record<string, unknown>;
         const ev = sse.event || "delta";
         if (ev === "delta") {
-          const seq = sse.id && /^\d+$/.test(sse.id) ? Number(sse.id) : lastSeq + 1;
-          if (seq <= lastSeq) continue;
+          const rawId = sse.id?.trim() ?? "";
+          let seq: number;
+          const streamMatch = /^(\d+)-(\d+)$/.exec(rawId);
+          if (streamMatch) {
+            const cur: readonly [number, number] = [Number(streamMatch[1]), Number(streamMatch[2])];
+            if (lastStreamId && (cur[0] < lastStreamId[0] || (cur[0] === lastStreamId[0] && cur[1] <= lastStreamId[1]))) {
+              continue;
+            }
+            lastStreamId = cur;
+            lastEventId = rawId;
+            seq = lastSeq + 1;
+          } else if (rawId && /^\d+$/.test(rawId)) {
+            seq = Number(rawId);
+            if (seq <= lastSeq) continue;
+            lastEventId = rawId;
+          } else {
+            if (rawId && rawId === lastEventId) continue;
+            if (rawId) lastEventId = rawId;
+            seq = lastSeq + 1;
+          }
           lastSeq = seq;
           yield {
             index: Number(payload.index ?? 0),

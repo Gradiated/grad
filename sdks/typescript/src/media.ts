@@ -128,6 +128,16 @@ export const imagePart = (
   detail?: "auto" | "low" | "high",
 ): ImageContentPart => {
   if (typeof source === "string") {
+    const mediaRef = GRAD_MEDIA_URI_RE.exec(source.trim());
+    if (mediaRef?.[1]) {
+      return {
+        type: "image_url",
+        image_url: {
+          url: `grad://media/${mediaRef[1]}`,
+          ...(detail !== undefined ? { detail } : {}),
+        },
+      };
+    }
     const parsed = parseImageDataUri(source);
     const resolvedMime = mime !== undefined ? normalizeImageMime(mime) : parsed.mime;
     return {

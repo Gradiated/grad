@@ -839,8 +839,33 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
     [api, idleTimeoutS, maxCostUsd, pollUntilReady, setSlot],
   );
 
+  const stopStreaming = useCallback(() => {
+    turnAbortRef.current?.abort();
+    turnAbortRef.current = null;
+    sendingRef.current = false;
+    setSlotA((s) => ({ ...s, sending: false }));
+    setSlotB((s) => ({ ...s, sending: false }));
+    setTurns((prev) =>
+      prev.map((t) => {
+        const nextReplies = { ...t.replies };
+        let changed = false;
+        for (const key of ["A", "B"] as const) {
+          const r = nextReplies[key];
+          if (r && (r.loading || r.streaming)) {
+            nextReplies[key] = { ...r, loading: false, streaming: false, stopped: true };
+            changed = true;
+          }
+        }
+        return changed ? { ...t, replies: nextReplies } : t;
+      }),
+    );
+  }, []);
+
   const closeSession = useCallback(
     async (key: "A" | "B", nextTarget?: PlaygroundTarget) => {
+      if (sendingRef.current) {
+        stopStreaming();
+      }
       genRef.current[key] += 1;
       startingRef.current[key] = null;
       const current = slotRef.current[key].trainer;
@@ -864,7 +889,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
         setSlot(key, (s) => ({ ...s, closing: false, error: e }));
       }
     },
-    [api, setSlot, toast],
+    [api, setSlot, stopStreaming, toast],
   );
 
   const requestTargetChange = useCallback(
@@ -959,29 +984,51 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       weights: string | undefined,
       signal: AbortSignal,
     ): Promise<TrainerOp> => {
-      const seq = seqRef.current[ownerKey];
       const messages = buildMessages(systemPrompt, historyBefore, slotKey, userContent);
       const parsedTopK = topK.trim() ? Math.max(1, Math.min(1000, Math.round(Number(topK)))) : undefined;
+      const sendWithSeq = (seq: number) =>
+        api.client.trainerSample(
+          trainer.id,
+          {
+            seq,
+            prompts: [{ messages }],
+            numSamples: 1,
+            maxTokens: Math.max(1, Math.min(8192, Math.round(maxTokens))),
+            temperature,
+            topP,
+            stream: true,
+            ...(weights ? { weights } : {}),
+            ...(parsedTopK !== undefined && Number.isFinite(parsedTopK) ? { topK: parsedTopK } : {}),
+            ...(topLogprobs > 0 ? { topLogprobs } : {}),
+          },
+          { signal },
+        );
 
-      const op = await api.client.trainerSample(
-        trainer.id,
-        {
-          seq,
-          prompts: [{ messages }],
-          numSamples: 1,
-          maxTokens: Math.max(1, Math.min(8192, Math.round(maxTokens))),
-          temperature,
-          topP,
-          stream: true,
-          ...(weights ? { weights } : {}),
-          ...(parsedTopK !== undefined && Number.isFinite(parsedTopK) ? { topK: parsedTopK } : {}),
-          ...(topLogprobs > 0 ? { topLogprobs } : {}),
-        },
-        { signal },
-      );
-      // Only advance local seq once the server accepted the op so a 4xx rejection never desyncs seq.
-      seqRef.current[ownerKey] = Math.max(seqRef.current[ownerKey], (op.seq ?? seq) + 1);
-      return op;
+      let seq = seqRef.current[ownerKey];
+      try {
+        const op = await sendWithSeq(seq);
+        // Only advance local seq once the server accepted the op so a 4xx rejection never desyncs seq.
+        seqRef.current[ownerKey] = Math.max(seqRef.current[ownerKey], (op.seq ?? seq) + 1);
+        return op;
+      } catch (e) {
+        if (signal.aborted) throw e;
+        if (e instanceof APIError && (e.status === 409 || e.code === "seq_conflict")) {
+          const fresh = await api.client.getTrainer(trainer.id, { signal }).catch(() => null);
+          if (fresh) {
+            seqRef.current[ownerKey] = fresh.nextSeq;
+            seq = fresh.nextSeq;
+            const op = await sendWithSeq(seq);
+            seqRef.current[ownerKey] = Math.max(seqRef.current[ownerKey], (op.seq ?? seq) + 1);
+            return op;
+          }
+        }
+        const definite4xx = e instanceof APIError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429;
+        if (!definite4xx) {
+          const fresh = await api.client.getTrainer(trainer.id, { signal }).catch(() => null);
+          if (fresh) seqRef.current[ownerKey] = fresh.nextSeq;
+        }
+        throw e;
+      }
     },
     [api, maxTokens, systemPrompt, temperature, topK, topLogprobs, topP],
   );
@@ -1230,28 +1277,6 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
     [ensureTrainerReady, refreshTrainer, resolveSampleOp, setSlot, submitSampleOp],
   );
 
-  const stopStreaming = useCallback(() => {
-    turnAbortRef.current?.abort();
-    turnAbortRef.current = null;
-    sendingRef.current = false;
-    setSlotA((s) => ({ ...s, sending: false }));
-    setSlotB((s) => ({ ...s, sending: false }));
-    setTurns((prev) =>
-      prev.map((t) => {
-        const nextReplies = { ...t.replies };
-        let changed = false;
-        for (const key of ["A", "B"] as const) {
-          const r = nextReplies[key];
-          if (r && (r.loading || r.streaming)) {
-            nextReplies[key] = { ...r, loading: false, streaming: false, stopped: true };
-            changed = true;
-          }
-        }
-        return changed ? { ...t, replies: nextReplies } : t;
-      }),
-    );
-  }, []);
-
   const send = useCallback(async () => {
     if (sendingRef.current || uploadingAttachments) return;
     const text = draft.trim();
@@ -1457,6 +1482,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
             hotSwapped={hotSwapB}
             sharedWithA={sharedSession}
             sharedTrainer={sharedSession ? slotA.trainer : null}
+            sharedStarting={sharedSession ? slotA.starting : false}
             activeWeights={hotSwapB || sharedSession ? targetWeights(slotB.target) : undefined}
             loadingTargets={loadingTargets}
             models={models}
@@ -1724,6 +1750,7 @@ const TargetSlotCard = ({
   hotSwapped = false,
   sharedWithA = false,
   sharedTrainer = null,
+  sharedStarting = false,
   activeWeights,
   loadingTargets,
   models,
@@ -1741,6 +1768,7 @@ const TargetSlotCard = ({
   hotSwapped?: boolean;
   sharedWithA?: boolean;
   sharedTrainer?: Trainer | null;
+  sharedStarting?: boolean;
   activeWeights?: string | undefined;
   loadingTargets: boolean;
   models: TrainableModel[];
@@ -1776,8 +1804,8 @@ const TargetSlotCard = ({
           {t && <StatusBadge status={t.status} />}
           {sharedWithA ? (
             !active && (
-              <button type="button" className="btn sm primary" disabled={state.starting || !state.target.id.trim()} onClick={onStart}>
-                {state.starting ? <span className="spinner" /> : <IconPlay />}
+              <button type="button" className="btn sm primary" disabled={sharedStarting || state.starting || !state.target.id.trim()} onClick={onStart}>
+                {sharedStarting || state.starting ? <span className="spinner" /> : <IconPlay />}
                 Start Session
               </button>
             )

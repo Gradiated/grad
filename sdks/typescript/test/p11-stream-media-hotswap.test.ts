@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { adapters, extractMedia, Grad, type SampleDelta } from "../src/index.js";
+import { adapters, extractMedia, Grad, imagePart, type SampleDelta } from "../src/index.js";
 
 const TINY_PNG_B64 = Buffer.from(
   "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de" +
@@ -247,5 +247,126 @@ describe("p11 Wave 1B TypeScript SDK: media, streaming, hot-swap weights", () =>
     });
     expect(createdBody?.adapter).toEqual({ kind: "lora", rank: 16, alpha: 32, train_multimodal_projector: true });
     expect(trainer.adapter.trainMultimodalProjector).toBe(true);
+  });
+
+  it("deduplicates Valkey stream IDs in sampleStream and supports grad://media/ in imagePart", async () => {
+    const mediaId = "med_" + "c".repeat(24);
+    expect(imagePart(`grad://media/${mediaId}`, undefined, "high")).toEqual({
+      type: "image_url",
+      image_url: { url: `grad://media/${mediaId}`, detail: "high" },
+    });
+
+    const tid = "trn_valkey_ts";
+    const opId = "op_valkey_ts";
+    const finalOp = {
+      id: opId,
+      seq: 1,
+      type: "sample",
+      status: "done",
+      result: {
+        type: "sample",
+        results: [
+          {
+            prompt_tokens: i32([1]),
+            reset: false,
+            samples: [
+              {
+                tokens: i32([10, 11]),
+                logprobs: f32([-0.1, -0.2]),
+                text: "Hello",
+                finish_reason: "stop",
+                message: { role: "assistant", content: "Hello" },
+                parsed: true,
+              },
+            ],
+          },
+        ],
+      },
+      result_url: null,
+      error: null,
+      usage: { tokens: 3, cost_usd: 0.001 },
+    };
+
+    const client = new Grad({
+      apiKey: "test",
+      baseURL: "http://127.0.0.1:9999",
+      fetch: async (input, init) => {
+        const url = new URL(typeof input === "string" ? input : input.toString());
+        if (init?.method === "POST" && url.pathname === "/v1/trainers") {
+          return new Response(
+            JSON.stringify({
+              id: tid,
+              name: "sampler",
+              model: "test/tiny-qwen3",
+              modalities: ["text"],
+              mode: "sample",
+              adapter: { kind: "lora", rank: 32, alpha: 32 },
+              status: "ready",
+              step: 0,
+              next_seq: 1,
+              pending_ops: 0,
+              closing: false,
+              max_snapshots: 4,
+              snapshot_ttl_s: 600,
+              sample_queue: { queued: 0, running: 0 },
+              utilization: { train_s: 0, sample_s: 0, ready_s: 0 },
+              usage: { tokens: 0, cost_usd: 0 },
+              max_cost_usd: 5,
+              reserved_cost_usd: 0,
+              price_per_million_tokens: 1,
+              calibrated_lrs: {},
+              idle_timeout_s: 300,
+              max_seq_len: 32768,
+              tokenizer: null,
+              template_revision: null,
+              stop_token_ids: null,
+              last_checkpoint: null,
+              error: null,
+              created_at: "2026-01-01T00:00:00Z",
+              closed_at: null,
+            }),
+            { status: 202, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (init?.method === "POST" && url.pathname === `/v1/trainers/${tid}/sample`) {
+          return new Response(
+            JSON.stringify({ id: opId, seq: 1, type: "sample", status: "queued", result_url: null, error: null, usage: { tokens: 0, cost_usd: 0 } }),
+            { status: 202, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.pathname === `/v1/trainers/${tid}/ops/${opId}/stream`) {
+          const sse = [
+            "id: 1732971234567-0",
+            "event: delta",
+            `data: ${JSON.stringify({ index: 0, delta_tokens: [10], delta_text: "Hel", delta_logprobs: [-0.1] })}`,
+            "",
+            "id: 1732971234567-0",
+            "event: delta",
+            `data: ${JSON.stringify({ index: 0, delta_tokens: [10], delta_text: "Hel", delta_logprobs: [-0.1] })}`,
+            "",
+            "id: 1732971234567-1",
+            "event: delta",
+            `data: ${JSON.stringify({ index: 0, delta_tokens: [11], delta_text: "lo", delta_logprobs: [-0.2], done: true })}`,
+            "",
+            "event: done",
+            `data: ${JSON.stringify(finalOp)}`,
+            "",
+            "",
+          ].join("\n");
+          return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        if (url.pathname === `/v1/trainers/${tid}/ops`) {
+          return new Response(JSON.stringify({ data: [finalOp] }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        throw new Error(`Unexpected ${init?.method} ${url.pathname}`);
+      },
+    });
+
+    const sampler = await client.openSampler({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const stream = sampler.sampleStream([1], { maxTokens: 8 });
+    const deltas: SampleDelta[] = [];
+    for await (const d of stream) deltas.push(d);
+    expect(deltas.map((d) => d.text)).toEqual(["Hel", "lo"]);
+    expect((await stream.result()).results[0]!.samples[0]!.text).toBe("Hello");
   });
 });

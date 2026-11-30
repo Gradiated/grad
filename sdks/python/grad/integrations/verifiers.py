@@ -24,12 +24,13 @@ import contextlib
 import importlib
 import importlib.metadata
 import inspect
+import json
 import re
 import threading
 import uuid
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -506,8 +507,7 @@ class VerifiersEnvironment(Environment[_VerifiersHandle]):
         self._vf_group_funcs = [(n, rn, fn, w) for n, rn, fn, w in self._vf_funcs if _is_group_func(fn)]
         self._state_lock = threading.Lock()
         self._group_states: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._last_group_eval_key: tuple[int, ...] | None = None
-        self._last_group_eval_result: tuple[Any, list[dict[str, Any]]] | None = None
+        self._group_eval_local = threading.local()
 
         has_score_rollout = vf_rubric is not None and callable(getattr(vf_rubric, "score_rollout", None))
         has_custom_score_group = _has_custom_score_group(vf_rubric, vf_v1)
@@ -549,7 +549,7 @@ class VerifiersEnvironment(Environment[_VerifiersHandle]):
                             weight=1.0,
                         )
                     )
-                self._has_per_rollout_scoring = bool(self._vf_rollout_funcs) or has_score_rollout
+                self._has_per_rollout_scoring = bool(self._vf_rollout_funcs)
         elif has_custom_score_group:
             if has_score_rollout:
                 rubric_items.append(StatefulScorer("reward", fn=lambda _t, _h: 0.0, weight=1.0))
@@ -693,21 +693,25 @@ class VerifiersEnvironment(Environment[_VerifiersHandle]):
         item_name: str | None,
         raw_name: str | None,
     ) -> Callable[[Any, Sequence[Trajectory]], list[float | None]]:
+        item_key = (item_name, raw_name)
+
         def _score(task: Any, trajectories: Sequence[Trajectory]) -> list[float | None]:
-            key = tuple(id(t) for t in trajectories)
-            with self._state_lock:
-                cached = self._last_group_eval_result if self._last_group_eval_key == key else None
-            if cached is None:
-                available = self._group_available(task, trajectories)
+            trajs_tuple = tuple(trajectories)
+            key = tuple(id(t) for t in trajs_tuple)
+            entry = getattr(self._group_eval_local, "last", None)
+            if entry is not None and entry[0] == key and item_key not in entry[4]:
+                entry[4].add(item_key)
+                raw, states = entry[2], entry[3]
+            else:
+                available = self._group_available(task, trajs_tuple)
                 score_group_fn = getattr(self._vf_rubric, "score_group")
                 raw = _invoke_group_fn(score_group_fn, available)
-                states: list[dict[str, Any]] = available["states"]
-                with self._state_lock:
-                    self._last_group_eval_key = key
-                    self._last_group_eval_result = (raw, states)
-            else:
-                raw, states = cached
-            return _coerce_group_scores(raw, states, len(trajectories), item_name=item_name, raw_name=raw_name)
+                states = available["states"]
+                # Keep strong refs to trajs_tuple in thread-local storage so id(t) cannot be
+                # recycled while cached, concurrent threads never clobber each other, and
+                # re-scoring the same group for an already-seen item triggers a fresh evaluation.
+                self._group_eval_local.last = (key, trajs_tuple, raw, states, {item_key})
+            return _coerce_group_scores(raw, states, len(trajs_tuple), item_name=item_name, raw_name=raw_name)
 
         return _score
 
@@ -914,7 +918,9 @@ class VerifiersEnvironment(Environment[_VerifiersHandle]):
 class _ProxyObj(dict[str, Any]):
     """Lightweight OpenAI response wrapper supporting attribute, dict, and ``model_dump()`` access."""
 
-    _OPTIONAL_FIELDS = frozenset({"function_call", "logprobs", "name", "reasoning_content", "refusal", "tool_calls"})
+    _OPTIONAL_FIELDS = frozenset(
+        {"content", "finish_reason", "function_call", "logprobs", "name", "reasoning_content", "refusal", "role", "tool_calls"}
+    )
 
     def __getattr__(self, key: str) -> Any:
         if key.startswith("__"):
@@ -954,21 +960,105 @@ def _unwrap_proxy_obj(value: Any, *, exclude_none: bool = False) -> Any:
     return value
 
 
-def _prepare_chat_payload(kwargs: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+def _prepare_chat_payload(kwargs: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str], float | None]:
     payload: dict[str, Any] = {}
     extra_headers: dict[str, str] = {}
+    timeout: float | None = None
     for k, v in kwargs.items():
         if k == "extra_headers" and isinstance(v, Mapping):
             extra_headers = {str(hk): str(hv) for hk, hv in v.items()}
         elif k == "extra_body" and isinstance(v, Mapping):
             payload.update(v)
-        elif k in ("timeout", "extra_query"):
+        elif k == "timeout":
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                timeout = float(v)
+        elif k == "extra_query":
             continue
         elif v is not None:
             payload[k] = v
     if "max_completion_tokens" in payload and "max_tokens" not in payload:
         payload["max_tokens"] = payload.pop("max_completion_tokens")
-    return payload, extra_headers
+    return payload, extra_headers, timeout
+
+
+def _parse_sse_chunk(line: str) -> _ProxyObj | None:
+    if not line.startswith("data:"):
+        return None
+    data = line[5:].strip()
+    if not data or data == "[DONE]":
+        return None
+    wrapped = _wrap_proxy_obj(json.loads(data))
+    return wrapped if isinstance(wrapped, _ProxyObj) else None
+
+
+class _ProxyStream:
+    """Sync SSE chunk iterator for ``_ProxyOpenAIClient`` when ``stream=True``."""
+
+    def __init__(self, stream_ctx: Any) -> None:
+        self._ctx = stream_ctx
+        self._resp: httpx.Response | None = stream_ctx.__enter__()
+        try:
+            assert self._resp is not None
+            self._resp.raise_for_status()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._resp is not None:
+            self._resp = None
+            with contextlib.suppress(Exception):
+                self._ctx.__exit__(None, None, None)
+
+    def __enter__(self) -> _ProxyStream:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def __iter__(self) -> Iterator[_ProxyObj]:
+        resp = self._resp
+        if resp is None:
+            return
+        try:
+            for line in resp.iter_lines():
+                chunk = _parse_sse_chunk(line)
+                if chunk is not None:
+                    yield chunk
+        finally:
+            self.close()
+
+
+class _AsyncProxyStream:
+    """Async SSE chunk iterator for ``_AsyncProxyOpenAIClient`` when ``stream=True``."""
+
+    def __init__(self, stream_ctx: Any, resp: httpx.Response) -> None:
+        self._ctx = stream_ctx
+        self._resp: httpx.Response | None = resp
+
+    async def close(self) -> None:
+        if self._resp is not None:
+            self._resp = None
+            with contextlib.suppress(Exception):
+                await self._ctx.__aexit__(None, None, None)
+
+    async def __aenter__(self) -> _AsyncProxyStream:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def __aiter__(self) -> AsyncIterator[_ProxyObj]:
+        resp = self._resp
+        if resp is None:
+            return
+        try:
+            async for line in resp.aiter_lines():
+                chunk = _parse_sse_chunk(line)
+                if chunk is not None:
+                    yield chunk
+        finally:
+            await self.close()
 
 
 class _ProxyCompletions:
@@ -976,9 +1066,12 @@ class _ProxyCompletions:
         self._http = http
         self._url = url
 
-    def create(self, **kwargs: Any) -> _ProxyObj:
-        payload, extra_headers = _prepare_chat_payload(kwargs)
-        resp = self._http.post(self._url, json=payload, headers=extra_headers or None)
+    def create(self, **kwargs: Any) -> Any:
+        payload, extra_headers, timeout = _prepare_chat_payload(kwargs)
+        req_timeout: Any = timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT
+        if payload.get("stream") is True:
+            return _ProxyStream(self._http.stream("POST", self._url, json=payload, headers=extra_headers or None, timeout=req_timeout))
+        resp = self._http.post(self._url, json=payload, headers=extra_headers or None, timeout=req_timeout)
         resp.raise_for_status()
         wrapped = _wrap_proxy_obj(resp.json())
         assert isinstance(wrapped, _ProxyObj)
@@ -990,9 +1083,20 @@ class _AsyncProxyCompletions:
         self._http = http
         self._url = url
 
-    async def create(self, **kwargs: Any) -> _ProxyObj:
-        payload, extra_headers = _prepare_chat_payload(kwargs)
-        resp = await self._http.post(self._url, json=payload, headers=extra_headers or None)
+    async def create(self, **kwargs: Any) -> Any:
+        payload, extra_headers, timeout = _prepare_chat_payload(kwargs)
+        req_timeout: Any = timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT
+        if payload.get("stream") is True:
+            ctx = self._http.stream("POST", self._url, json=payload, headers=extra_headers or None, timeout=req_timeout)
+            resp = await ctx.__aenter__()
+            try:
+                resp.raise_for_status()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await ctx.__aexit__(None, None, None)
+                raise
+            return _AsyncProxyStream(ctx, resp)
+        resp = await self._http.post(self._url, json=payload, headers=extra_headers or None, timeout=req_timeout)
         resp.raise_for_status()
         wrapped = _wrap_proxy_obj(resp.json())
         assert isinstance(wrapped, _ProxyObj)
@@ -1216,12 +1320,14 @@ class VerifiersProxyRunner:
             "headers": dict(headers),
             "session_id": session_id,
         }
+        reset_done = False
         try:
             raw_result = _invoke_kw(rollout_fn, available)
             _merge_rollout_result(raw_result, state)
 
             captured = proxy.trajectories(session_id=session_id)
             proxy.reset_trajectories(session_id=session_id)
+            reset_done = True
             if captured:
                 traj = captured[-1]
             else:
@@ -1271,7 +1377,6 @@ class VerifiersProxyRunner:
                     traj.reward = 0.0
             return traj
         except Exception as exc:
-            proxy.reset_trajectories(session_id=session_id)
             return Trajectory(
                 messages=prompt_msgs,
                 finish_reason="error",
@@ -1284,6 +1389,9 @@ class VerifiersProxyRunner:
                 metadata=info,
             )
         finally:
+            if not reset_done:
+                with contextlib.suppress(Exception):
+                    proxy.reset_trajectories(session_id=session_id)
             _close_proxy_client(client)
 
     def run(
@@ -1327,7 +1435,8 @@ class VerifiersProxyRunner:
 
             if self.max_concurrency > 1 and len(work) > 1:
                 workers = min(self.max_concurrency, len(work))
-                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+                try:
                     fut_map = {
                         pool.submit(
                             self._run_one,
@@ -1345,6 +1454,11 @@ class VerifiersProxyRunner:
                     }
                     for fut in concurrent.futures.as_completed(fut_map):
                         results[fut_map[fut]] = fut.result()
+                except BaseException:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise
+                else:
+                    pool.shutdown(wait=True)
             else:
                 for t_idx, s_idx in work:
                     results[(t_idx, s_idx)] = self._run_one(

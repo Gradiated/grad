@@ -85,6 +85,8 @@ export const streamSampleOp = async (
   signal?: AbortSignal,
 ): Promise<SampleStreamOutcome> => {
   let lastSeq = 0;
+  let lastStreamId: readonly [number, number] | undefined;
+  let lastEventId: string | undefined;
   const iter = api.client.streamTrainerOp(trainerId, opId, {
     ...(signal ? { signal } : {}),
     idleTimeoutMs: 90_000,
@@ -108,8 +110,26 @@ export const streamSampleOp = async (
 
       const ev = msg.event || "delta";
       if (ev === "delta" || ev === "message") {
-        const seq = msg.id && /^\d+$/.test(msg.id) ? Number(msg.id) : lastSeq + 1;
-        if (seq <= lastSeq) continue;
+        const rawId = msg.id?.trim() ?? "";
+        let seq: number;
+        const streamMatch = /^(\d+)-(\d+)$/.exec(rawId);
+        if (streamMatch) {
+          const cur: readonly [number, number] = [Number(streamMatch[1]), Number(streamMatch[2])];
+          if (lastStreamId && (cur[0] < lastStreamId[0] || (cur[0] === lastStreamId[0] && cur[1] <= lastStreamId[1]))) {
+            continue;
+          }
+          lastStreamId = cur;
+          lastEventId = rawId;
+          seq = lastSeq + 1;
+        } else if (rawId && /^\d+$/.test(rawId)) {
+          seq = Number(rawId);
+          if (seq <= lastSeq) continue;
+          lastEventId = rawId;
+        } else {
+          if (rawId && rawId === lastEventId) continue;
+          if (rawId) lastEventId = rawId;
+          seq = lastSeq + 1;
+        }
         lastSeq = seq;
         onDelta({
           seq,
@@ -122,11 +142,14 @@ export const streamSampleOp = async (
       } else if (ev === "done") {
         return { kind: "done", op: convertKeys(CODEC, "TrainerOp", raw, "decode") as TrainerOp };
       } else if (ev === "error") {
+        const nested = raw.error && typeof raw.error === "object" && !Array.isArray(raw.error)
+          ? (raw.error as Record<string, unknown>)
+          : raw;
         return {
           kind: "error",
           error: {
-            code: typeof raw.code === "string" ? raw.code : "op_failed",
-            message: typeof raw.message === "string" ? raw.message : "Sample op failed.",
+            code: typeof nested.code === "string" ? nested.code : "op_failed",
+            message: typeof nested.message === "string" ? nested.message : "Sample op failed.",
           },
         };
       }

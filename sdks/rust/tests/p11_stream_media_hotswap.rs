@@ -150,11 +150,15 @@ async fn sample_stream_and_hotswap_weights() {
         ),
         ("GET", "/v1/trainers/trn_stream1/ops/op_stream1/stream") => {
             let sse = [
-                "id: 1",
+                "id: 1732971234567-0",
                 "event: delta",
                 r#"data: {"index":0,"delta_tokens":[10],"delta_text":"Hel","delta_logprobs":[-0.1]}"#,
                 "",
-                "id: 2",
+                "id: 1732971234567-0",
+                "event: delta",
+                r#"data: {"index":0,"delta_tokens":[10],"delta_text":"Hel","delta_logprobs":[-0.1]}"#,
+                "",
+                "id: 1732971234567-1",
                 "event: delta",
                 r#"data: {"index":0,"delta_tokens":[11],"delta_text":"lo","delta_logprobs":[-0.2],"done":true}"#,
                 "",

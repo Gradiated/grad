@@ -401,6 +401,9 @@ func (s *SampleStream) Deltas(ctx context.Context) iter.Seq2[SampleDelta, error]
 		}
 		defer func() { _ = stream.Close() }()
 		lastSeq := 0
+		var lastEventID string
+		var hasStreamID bool
+		var lastStreamMS, lastStreamSub int64
 		for stream.Next() {
 			ev := stream.Event()
 			if ev.Data == "" {
@@ -428,13 +431,36 @@ func (s *SampleStream) Deltas(ctx context.Context) iter.Seq2[SampleDelta, error]
 				return
 			}
 			seq := lastSeq + 1
-			if ev.ID != "" {
-				if parsed, perr := strconv.Atoi(ev.ID); perr == nil {
+			rawID := strings.TrimSpace(ev.ID)
+			if rawID != "" {
+				if left, right, ok := strings.Cut(rawID, "-"); ok {
+					ms, err1 := strconv.ParseInt(left, 10, 64)
+					sub, err2 := strconv.ParseInt(right, 10, 64)
+					if err1 == nil && err2 == nil {
+						if hasStreamID && (ms < lastStreamMS || (ms == lastStreamMS && sub <= lastStreamSub)) {
+							continue
+						}
+						hasStreamID = true
+						lastStreamMS, lastStreamSub = ms, sub
+						lastEventID = rawID
+					} else {
+						if rawID == lastEventID {
+							continue
+						}
+						lastEventID = rawID
+					}
+				} else if parsed, perr := strconv.Atoi(rawID); perr == nil {
+					if parsed <= lastSeq {
+						continue
+					}
 					seq = parsed
+					lastEventID = rawID
+				} else {
+					if rawID == lastEventID {
+						continue
+					}
+					lastEventID = rawID
 				}
-			}
-			if seq <= lastSeq {
-				continue
 			}
 			lastSeq = seq
 			if !yield(SampleDelta{

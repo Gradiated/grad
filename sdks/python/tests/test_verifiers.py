@@ -761,6 +761,117 @@ class VerifiersProxyRunnerTests(unittest.TestCase):
             # acc=1.0, group_reward=0.0/1.0 -> rewards 0.5 and 1.0
             self.assertEqual(sorted(t.reward or 0.0 for t in groups[0]), [0.5, 1.0])
 
+    def test_p11_r1_regressions_streaming_shim_group_only_rubric_cache_and_interrupt(self) -> None:
+        # 1. Zero-dep sync & async OpenAI proxy shim supports stream=True (with SnapshotProxy SSE)
+        snap = FakeProxySnapshot(model="qwen/qwen3-8b", seq=4)
+
+        class SyncStreamEnv:
+            dataset = [{"id": "st0", "prompt": "Say hello"}]
+
+            def rollout(self, client: Any, model: str, prompt: list[dict[str, Any]]) -> dict[str, Any]:
+                chunks: list[str] = []
+                with client.chat.completions.create(model=model, messages=prompt, stream=True, timeout=15.0) as stream:
+                    for ch in stream:
+                        delta = ch.choices[0].delta
+                        # Optional streaming fields must not raise AttributeError when omitted
+                        self.assertIsNone(delta.tool_calls)
+                        if delta.content:
+                            chunks.append(str(delta.content))
+                return {"completion": [{"role": "assistant", "content": "".join(chunks)}], "reward": 1.0}
+
+            assertIsNone = self.assertIsNone
+
+        class AsyncStreamEnv:
+            dataset = [{"id": "st1", "prompt": "Say hello async"}]
+
+            async def a_rollout(self, client: Any, model: str, prompt: list[dict[str, Any]]) -> dict[str, Any]:
+                chunks: list[str] = []
+                stream = await client.chat.completions.create(model=model, messages=prompt, stream=True, timeout=15.0)
+                async with stream:
+                    async for ch in stream:
+                        delta = ch.choices[0].delta
+                        if delta.content:
+                            chunks.append(str(delta.content))
+                return {"completion": [{"role": "assistant", "content": "".join(chunks)}], "reward": 0.75}
+
+        with stub_verifiers_pkg(version="0.4.4", v1_attrs={"Rubric": _DummyBaseRubric}), mock.patch.dict(sys.modules, {"openai": None}):
+            g_sync = run_verifiers_via_proxy(SyncStreamEnv(), snap, group_size=1, max_concurrency=1)
+            g_async = run_verifiers_via_proxy(AsyncStreamEnv(), snap, group_size=1, max_concurrency=1)
+        self.assertFalse(g_sync[0][0].failed)
+        self.assertEqual(g_sync[0][0].reward, 1.0)
+        self.assertEqual(len(g_sync[0][0].segments), 1)
+        self.assertFalse(g_async[0][0].failed)
+        self.assertEqual(g_async[0][0].reward, 0.75)
+
+        # 2. Group-only vf.Rubric with inherited score_rollout must NOT call score_rollout per rollout
+        rollout_scorer_called = {"n": 0}
+
+        class BaseRubricWithRollout(_DummyBaseRubric):
+            def score_rollout(self, **kwargs: Any) -> float:
+                rollout_scorer_called["n"] += 1
+                raise AssertionError("score_rollout must not be called for group-only funcs")
+
+        def group_diversity(completions: list[list[dict[str, Any]]]) -> list[float]:
+            return [1.0 for _ in completions]
+
+        class GroupOnlyRubric(BaseRubricWithRollout):
+            funcs = [group_diversity]
+            weights = [1.0]
+
+        class GroupOnlyEnv:
+            dataset = [{"id": "go0", "prompt": "hi"}]
+            rubric = GroupOnlyRubric()
+
+            def rollout(self, client: Any, model: str, prompt: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                resp = client.chat.completions.create(model=model, messages=prompt)
+                return [resp.choices[0].message.model_dump()]
+
+        with stub_verifiers_pkg(version="0.4.4", v1_attrs={"Rubric": BaseRubricWithRollout}), mock.patch.dict(sys.modules, {"openai": None}):
+            env_go = from_verifiers(GroupOnlyEnv())
+            self.assertFalse(env_go._has_per_rollout_scoring)
+            g_go = env_go.run_via_proxy(snap, group_size=2, max_concurrency=1)
+        self.assertEqual(rollout_scorer_called["n"], 0)
+        self.assertEqual([t.scores for t in g_go[0]], [{"group_diversity": 1.0}, {"group_diversity": 1.0}])
+
+        # 3. Re-scoring the same group through score_group must NOT return stale cached values
+        sg_calls = {"n": 0}
+
+        class MultiMetricGroupRubric:
+            funcs = [lambda completion: 0.0, lambda completion: 0.0]
+            funcs[0].__name__ = "m1"
+            funcs[1].__name__ = "m2"
+            weights = [1.0, 1.0]
+
+            def score_group(self, states: list[dict[str, Any]]) -> dict[str, list[float]]:
+                sg_calls["n"] += 1
+                v = 0.25 if sg_calls["n"] == 1 else 0.75
+                return {"m1": [v for _ in states], "m2": [v for _ in states]}
+
+        class MultiMetricEnv:
+            rubric = MultiMetricGroupRubric()
+
+        with stub_verifiers_pkg(version="0.4.4", v1_attrs={"Rubric": _DummyBaseRubric}):
+            env_mm = from_verifiers(MultiMetricEnv())
+            assert env_mm.rubric is not None
+            trajs = [Trajectory(messages=[{"role": "assistant", "content": "a"}], rollout_id="r1")]
+            env_mm.rubric.score_group(trajs)
+            self.assertEqual(sg_calls["n"], 1)  # 2 items, 1 score_group call
+            self.assertEqual(trajs[0].scores, {"m1": 0.25, "m2": 0.25})
+            env_mm.rubric.score_group(trajs)
+            self.assertEqual(sg_calls["n"], 2)  # re-scoring refreshes instead of serving stale cache
+            self.assertEqual(trajs[0].scores, {"m1": 0.75, "m2": 0.75})
+
+        # 4. KeyboardInterrupt inside concurrent proxy runner cancels pool & closes proxy cleanly
+        class InterruptEnv:
+            dataset = [{"id": "ki0", "prompt": "hi"}]
+
+            def rollout(self, **kwargs: Any) -> Any:
+                raise KeyboardInterrupt("stop")
+
+        with stub_verifiers_pkg(version="0.4.4", v1_attrs={"Rubric": _DummyBaseRubric}):
+            with self.assertRaises(KeyboardInterrupt):
+                run_verifiers_via_proxy(InterruptEnv(), snap, group_size=2, max_concurrency=2)
+
 
 if __name__ == "__main__":
     unittest.main()

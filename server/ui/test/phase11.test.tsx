@@ -738,4 +738,102 @@ describe("Phase 11 Playground E2E flows: live SSE streaming, warm hot-swap, sing
     expect(copied[0]).toContain('grad.Audio.upload(client, "prompt.wav")');
     expect(copied[0]).not.toContain(liveSecret);
   });
+
+  it("deduplicates Valkey stream IDs and unwraps nested TrainerOp error frames in streamSampleOp", async () => {
+    const body = [
+      "id: 1732971234567-0",
+      "event: delta",
+      `data: ${JSON.stringify({ index: 0, delta_text: "A", delta_tokens: [1], delta_logprobs: [-0.1] })}`,
+      "",
+      "id: 1732971234567-0",
+      "event: delta",
+      `data: ${JSON.stringify({ index: 0, delta_text: "A", delta_tokens: [1], delta_logprobs: [-0.1] })}`,
+      "",
+      "id: 1732971234567-1",
+      "event: delta",
+      `data: ${JSON.stringify({ index: 0, delta_text: "B", delta_tokens: [2], delta_logprobs: [-0.2], done: true })}`,
+      "",
+      "event: error",
+      `data: ${JSON.stringify({ id: "op_vk_1", status: "failed", error: { code: "datum_too_long", message: "exceeds limit" } })}`,
+      "",
+      "",
+    ].join("\n");
+    const server = fakeServer({
+      "GET /v1/trainers/trn_vk/ops/op_vk_1/stream": () => sse(body),
+    });
+    const api = createApi("https://grad.test", "grad_test", server.fetch);
+    const seen: string[] = [];
+    const outcome = await streamSampleOp(api, "trn_vk", "op_vk_1", (d) => seen.push(d.deltaText));
+    expect(seen).toEqual(["A", "B"]);
+    expect(outcome).toEqual({ kind: "error", error: { code: "datum_too_long", message: "exceeds limit" } });
+  });
+
+  it("aborts in-flight stream on Close Session and recovers from 409 seq_conflict in shared Compare A/B", async () => {
+    const stream1 = controlledSse();
+    let sampleAttempts = 0;
+    let nextSeq = 1;
+    let closedCount = 0;
+    const submittedSeqs: Array<{ weights?: string | undefined; seq: number }> = [];
+
+    const { container } = await boot(
+      {
+        "POST /v1/trainers": () => json(SAMPLE_TRAINER("trn_r1_1", { status: "ready", next_seq: 1 }), 202),
+        "GET /v1/trainers/trn_r1_1": () => json(SAMPLE_TRAINER("trn_r1_1", { status: "ready", next_seq: nextSeq })),
+        "POST /v1/trainers/trn_r1_1/sample": ({ body }: { body?: string }) => {
+          const parsed = JSON.parse(body ?? "{}") as { seq: number; weights?: string };
+          sampleAttempts += 1;
+          submittedSeqs.push({ weights: parsed.weights, seq: parsed.seq });
+          if (sampleAttempts === 1) {
+            nextSeq = 2;
+            return json(makeRunningOp("trn_r1_1", "op_close_mid", parsed.seq), 202);
+          }
+          // Simulate stale seq 409 conflict on first Compare A attempt -> must resync via GET trainer and retry cleanly!
+          if (sampleAttempts === 2 && parsed.seq === 1) {
+            nextSeq = 5;
+            return problem(409, "seq_conflict", "expected seq 5");
+          }
+          nextSeq = parsed.seq + 1;
+          return json(makeDoneOp("trn_r1_1", `op_ok_${sampleAttempts}`, parsed.seq, `Reply ${parsed.weights ?? "cur"}`), 202);
+        },
+        "GET /v1/trainers/trn_r1_1/ops/op_close_mid/stream": () => stream1.response,
+        "POST /v1/trainers/trn_r1_1/close": () => {
+          closedCount += 1;
+          nextSeq = 1;
+          return json(SAMPLE_TRAINER("trn_r1_1", { status: "closed", next_seq: 1 }));
+        },
+      },
+      "/playground",
+    );
+
+    await waitFor(() => expect(container.querySelector<HTMLSelectElement>('select[aria-label="Target model"]')?.value).toBe("qwen/qwen3-8b"));
+
+    // 1. Start streaming, then click Close Session mid-stream -> must abort stream, clear Streaming badge, and allow sending again!
+    await typeField(container.querySelector("#pg-prompt"), "Stream then close");
+    await click(byText(container, "button", /^Send$/));
+    await waitFor(() => expect(container.querySelector("[data-status='ready']")).toBeTruthy());
+    await act(async () => {
+      stream1.send("delta", { index: 0, delta_text: "Partial", delta_tokens: [1], delta_logprobs: [-0.1] }, "1732971234567-0");
+    });
+    await waitFor(() => expect(container.textContent).toContain("Streaming"));
+
+    await click(byText(container, "button", "Close Session"));
+    await waitFor(() => expect(closedCount).toBe(1));
+    await waitFor(() => expect(container.textContent).not.toContain("Streaming"));
+    expect(container.textContent).toContain("stopped");
+
+    // 2. Enable shared Compare A/B (both same base model), send -> first POST gets 409 seq_conflict, auto-resyncs to seq 5 & succeeds for both A & B!
+    await click(byText(container, "button", /^Compare A\/B$/));
+    await selectVal(container.querySelector<HTMLSelectElement>('select[aria-label="Target B model"]'), "qwen/qwen3-8b");
+    await waitFor(() => expect(container.textContent).toContain("1 GPU · shared warm session"));
+
+    await typeField(container.querySelector("#pg-prompt"), "Compare after resync");
+    await click(byText(container, "button", /^Send to A & B$/));
+    await waitFor(() => {
+      const bubbles = [...container.querySelectorAll(".pg-assistant")];
+      expect(bubbles.some((b) => b.textContent?.includes("Reply base"))).toBe(true);
+      expect(bubbles.filter((b) => b.textContent?.includes("Reply base")).length).toBeGreaterThanOrEqual(2);
+    });
+    // Seq 1 conflicted -> resynced to 5 for A, then 6 for B!
+    expect(submittedSeqs.slice(1).map((s) => s.seq)).toEqual([1, 5, 6]);
+  });
 });

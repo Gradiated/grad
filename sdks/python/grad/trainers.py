@@ -745,7 +745,10 @@ class SampleStream:
         client = self._trainer._need_client()
         clock = client._transport.clock
         deadline = None if self._timeout is None else clock.monotonic() + self._timeout
-        last_seq: int | None = None
+        last_event_id: str | None = None
+        last_stream_id: tuple[int, int] | None = None
+        last_numeric_seq: int | None = None
+        seq_counter = 0
         failures = 0
         connected = False
         try:
@@ -760,7 +763,7 @@ class SampleStream:
                     resp = client.wire.stream_trainer_op_stream(
                         self._trainer.id,
                         op_id,
-                        last_event_id=None if last_seq is None else str(last_seq),
+                        last_event_id=last_event_id,
                         timeout=read_timeout,
                     )
                 except (APIConnectionError, GradAPIError) as exc:
@@ -780,10 +783,34 @@ class SampleStream:
                         payload = json.loads(sse.data)
                         ev_name = sse.event or "delta"
                         if ev_name == "delta":
-                            seq_val = int(sse.id) if sse.id and sse.id.isdigit() else (0 if last_seq is None else last_seq + 1)
-                            if last_seq is not None and seq_val <= last_seq:
-                                continue
-                            last_seq = seq_val
+                            raw_id = sse.id.strip() if sse.id else ""
+                            if raw_id:
+                                parts = raw_id.split("-", 1)
+                                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                                    cur_stream_id = (int(parts[0]), int(parts[1]))
+                                    if last_stream_id is not None and cur_stream_id <= last_stream_id:
+                                        continue
+                                    last_stream_id = cur_stream_id
+                                    last_event_id = raw_id
+                                    seq_counter += 1
+                                    seq_val = seq_counter
+                                elif raw_id.isdigit():
+                                    num = int(raw_id)
+                                    if last_numeric_seq is not None and num <= last_numeric_seq:
+                                        continue
+                                    last_numeric_seq = num
+                                    last_event_id = raw_id
+                                    seq_val = num
+                                    seq_counter = max(seq_counter, seq_val)
+                                else:
+                                    if last_event_id == raw_id:
+                                        continue
+                                    last_event_id = raw_id
+                                    seq_counter += 1
+                                    seq_val = seq_counter
+                            else:
+                                seq_counter += 1
+                                seq_val = seq_counter
                             failures = 0
                             yield SampleDelta(
                                 index=int(payload.get("index", 0)),
@@ -798,11 +825,29 @@ class SampleStream:
                                 self._trainer._settle(self._future, payload)
                             return
                         elif ev_name == "error":
-                            if isinstance(payload, Mapping):
-                                self._trainer._settle(self._future, payload)
+                            if isinstance(payload, Mapping) and (
+                                payload.get("status") == "failed" or isinstance(payload.get("error"), Mapping)
+                            ):
+                                err_op: dict[str, Any] = dict(payload)
+                            else:
+                                err_body = (
+                                    dict(payload)
+                                    if isinstance(payload, Mapping)
+                                    else {"code": "op_failed", "message": str(payload)}
+                                )
+                                err_op = {
+                                    **(self._future.op or {}),
+                                    "id": op_id,
+                                    "trainer_id": self._trainer.id,
+                                    "type": self._future.type,
+                                    "seq": self._future.seq,
+                                    "status": "failed",
+                                    "error": err_body,
+                                }
+                            self._trainer._settle(self._future, err_op)
                             if self._future._error is not None:
                                 raise self._future._error
-                            raise TrainerOpError(payload if isinstance(payload, Mapping) else {"id": op_id, "error": {"code": "op_failed", "message": str(payload)}})
+                            raise TrainerOpError(err_op)
                 except (httpx.TransportError, APIConnectionError):
                     if self._closed:
                         return
