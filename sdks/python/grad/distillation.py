@@ -548,7 +548,7 @@ def _build_render_payload(
 ) -> list[dict[str, Any]]:
     payload: list[dict[str, Any]] = []
     placeholder: dict[str, Any] = {"role": "assistant", "content": "."}
-    if thinking == "on":
+    if thinking != "off":
         placeholder["reasoning_content"] = "."
     for prefix_msgs, tools in requests:
         item: dict[str, Any] = {
@@ -1058,7 +1058,12 @@ class OnPolicyDistiller:
     def _prepare_student_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [dict(m) for m in messages]
 
-    def prepare_datums(self, trajectories: Sequence[Trajectory] | Sequence[Sequence[Trajectory]]) -> Batch:
+    def prepare_datums(
+        self,
+        trajectories: Sequence[Trajectory] | Sequence[Sequence[Trajectory]],
+        *,
+        thinking: str | None = None,
+    ) -> Batch:
         """Compute teacher-scored per-token distillation advantages for ``trajectories``."""
         return distillation_advantages(
             trajectories,
@@ -1072,7 +1077,7 @@ class OnPolicyDistiller:
             teacher_tokens_fn=self.teacher_tokens_fn,
             teacher_messages_fn=self.teacher_messages_fn,
             renderer=self.renderer,
-            thinking=self.thinking,
+            thinking=self.thinking if thinking is None else thinking,
         )
 
     def _rollout_prompts(
@@ -1149,12 +1154,14 @@ class OnPolicyDistiller:
         prompt_list = list(prompts)
         if not prompt_list:
             raise ValueError("Pass at least one prompt or trajectory to step().")
+        sample_opts = sample or {}
         if all(isinstance(p, Trajectory) for p in prompt_list):
             trajectories: list[Trajectory] = [p for p in prompt_list if isinstance(p, Trajectory)]
         else:
-            trajectories = self._rollout_prompts(prompt_list, sample or {})
+            trajectories = self._rollout_prompts(prompt_list, sample_opts)
 
-        batch = self.prepare_datums(trajectories)
+        step_thinking = sample_opts.get("thinking", self.thinking)
+        batch = self.prepare_datums(trajectories, thinking=step_thinking)
         opt_spec = optim_specs.AdamW(lr="auto", objective="rl") if optim is None else optim
         fb_fut = self.student.forward_backward(batch, loss=self.loss)
         opt_fut = self.student.optim_step(opt_spec)

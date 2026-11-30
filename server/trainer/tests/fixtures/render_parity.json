@@ -522,7 +522,7 @@
     "template_revision": "qwen3.5@1"
    },
    "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\nadd again\n</think>\n\n6<|im_end|>\n",
-   "trained_text": "<think>\nadd again\n</think>\n\n6<|im_end|>",
+   "trained_text": "add again\n</think>\n\n6<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },
@@ -551,7 +551,7 @@
     "template_revision": "qwen3.5@1"
    },
    "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n2 and 2\n</think>\n\n4<|im_end|>\n",
-   "trained_text": "<think>\n2 and 2\n</think>\n\n4<|im_end|>",
+   "trained_text": "2 and 2\n</think>\n\n4<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },
@@ -609,7 +609,7 @@
     "template_revision": "qwen3.5@1"
    },
    "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nadd\n</think>\n\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\nmore\n</think>\n\n6<|im_end|>\n",
-   "trained_text": "<think>\nadd\n</think>\n\n4<|im_end|><think>\nmore\n</think>\n\n6<|im_end|>"
+   "trained_text": "add\n</think>\n\n4<|im_end|>more\n</think>\n\n6<|im_end|>"
   },
   {
    "name": "qwen3.5@1: a tool call, its results and the answer",
@@ -670,7 +670,7 @@
     "template_revision": "qwen3.5@1"
    },
    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\ncall add\n</think>\n\nLet me add.\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response>\n<tool_response>\nalso 4\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\ngot it\n</think>\n\nIt is 4.<|im_end|>\n",
-   "trained_text": "<think>\ngot it\n</think>\n\nIt is 4.<|im_end|>",
+   "trained_text": "got it\n</think>\n\nIt is 4.<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },
@@ -943,7 +943,7 @@
     "template_revision": "qwen3.5@1"
    },
    "text": "<|im_start|>user\nGrüße, 東京?<|im_end|>\n<|im_start|>assistant\n<think>\nü\n</think>\n\nTōkyō<|im_end|>\n",
-   "trained_text": "<think>\nü\n</think>\n\nTōkyō<|im_end|>",
+   "trained_text": "ü\n</think>\n\nTōkyō<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },
@@ -1157,7 +1157,7 @@
     "template_revision": "qwen3.6@1"
    },
    "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\nadd again\n</think>\n\n6<|im_end|>\n",
-   "trained_text": "<think>\nadd again\n</think>\n\n6<|im_end|>",
+   "trained_text": "add again\n</think>\n\n6<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },
@@ -1186,7 +1186,7 @@
     "template_revision": "qwen3.6@1"
    },
    "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n2 and 2\n</think>\n\n4<|im_end|>\n",
-   "trained_text": "<think>\n2 and 2\n</think>\n\n4<|im_end|>",
+   "trained_text": "2 and 2\n</think>\n\n4<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },
@@ -1244,7 +1244,7 @@
     "template_revision": "qwen3.6@1"
    },
    "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nadd\n</think>\n\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\nmore\n</think>\n\n6<|im_end|>\n",
-   "trained_text": "<think>\nadd\n</think>\n\n4<|im_end|><think>\nmore\n</think>\n\n6<|im_end|>",
+   "trained_text": "add\n</think>\n\n4<|im_end|>more\n</think>\n\n6<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },
@@ -1307,7 +1307,7 @@
     "template_revision": "qwen3.6@1"
    },
    "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\ncall add\n</think>\n\nLet me add.\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response>\n<tool_response>\nalso 4\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\ngot it\n</think>\n\nIt is 4.<|im_end|>\n",
-   "trained_text": "<think>\ngot it\n</think>\n\nIt is 4.<|im_end|>",
+   "trained_text": "got it\n</think>\n\nIt is 4.<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },
@@ -1582,7 +1582,7 @@
     "template_revision": "qwen3.6@1"
    },
    "text": "<|im_start|>user\nGrüße, 東京?<|im_end|>\n<|im_start|>assistant\n<think>\nü\n</think>\n\nTōkyō<|im_end|>\n",
-   "trained_text": "<think>\nü\n</think>\n\nTōkyō<|im_end|>",
+   "trained_text": "ü\n</think>\n\nTōkyō<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },
@@ -1796,7 +1796,7 @@
     "template_revision": "qwen3.8@1"
    },
    "text": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nadd\n</think>\n\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\nadd again\n</think>\n\n6<|im_end|>\n",
-   "trained_text": "<think>\nadd again\n</think>\n\n6<|im_end|>",
+   "trained_text": "add again\n</think>\n\n6<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },
@@ -1825,7 +1825,7 @@
     "template_revision": "qwen3.8@1"
    },
    "text": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n2 and 2\n</think>\n\n4<|im_end|>\n",
-   "trained_text": "<think>\n2 and 2\n</think>\n\n4<|im_end|>",
+   "trained_text": "2 and 2\n</think>\n\n4<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },
@@ -1883,7 +1883,7 @@
     "template_revision": "qwen3.8@1"
    },
    "text": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nadd\n</think>\n\n4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\nmore\n</think>\n\n6<|im_end|>\n",
-   "trained_text": "<think>\nadd\n</think>\n\n4<|im_end|><think>\nmore\n</think>\n\n6<|im_end|>",
+   "trained_text": "add\n</think>\n\n4<|im_end|>more\n</think>\n\n6<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },
@@ -1946,7 +1946,7 @@
     "template_revision": "qwen3.8@1"
    },
    "text": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"parameters\": {\"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\ncall add\n</think>\n\nLet me add.\n\n<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n4\n</tool_response>\n<tool_response>\nalso 4\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\ngot it\n</think>\n\nIt is 4.<|im_end|>\n",
-   "trained_text": "<think>\ngot it\n</think>\n\nIt is 4.<|im_end|>",
+   "trained_text": "got it\n</think>\n\nIt is 4.<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },
@@ -2221,7 +2221,7 @@
     "template_revision": "qwen3.8@1"
    },
    "text": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nGrüße, 東京?<|im_end|>\n<|im_start|>assistant\n<think>\nü\n</think>\n\nTōkyō<|im_end|>\n",
-   "trained_text": "<think>\nü\n</think>\n\nTōkyō<|im_end|>",
+   "trained_text": "ü\n</think>\n\nTōkyō<|im_end|>",
    "upstream": true,
    "enable_thinking": true
   },

@@ -575,7 +575,11 @@ def _render_qwen35(
             turn = turns[index]
             emit("<|im_start|>assistant\n")
             if index > last_query or preserve_thinking or version >= 38:
-                emit("<think>\n" + turn.reasoning + "\n</think>\n\n", turn.trained and bool(turn.reasoning))
+                if turn.trained and bool(turn.reasoning):
+                    emit("<think>\n")
+                    emit(turn.reasoning + "\n</think>\n\n", True)
+                else:
+                    emit("<think>\n" + turn.reasoning + "\n</think>\n\n", False)
             calls = []
             for i, call in enumerate(msg.get("tool_calls") or []):
                 name, args = _tool_call_parts(call, record_id)

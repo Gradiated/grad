@@ -210,6 +210,42 @@ class RenderParityFixtureTests(unittest.TestCase):
                 self.assertNotIn("<|im_start|>user", r.trained_text)
                 self.assertNotIn("<|turn>user", r.trained_text)
 
+    def test_distillation_prefix_matches_generation_prompt_all_templates(self) -> None:
+        """Across every chat template revision, slicing a ``render(..., train_on='last')``
+        chat before its first trained segment must match ``add_generation_prompt=True``
+        exactly for both thinking-enabled (``on``/``auto``) and thinking-disabled (``off``)."""
+        prompt = [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "What is 2+2?"},
+        ]
+        revisions = ("qwen3@3", "qwen3.5@1", "qwen3.6@1", "qwen3.8@1", "gemma4@1", "gemma4-e@1")
+        for revision in revisions:
+            for thinking in ("auto", "on", "off"):
+                enable_thinking = thinking != "off"
+                with self.subTest(revision=revision, thinking=thinking):
+                    gen = render_chat(
+                        prompt,
+                        add_generation_prompt=True,
+                        enable_thinking=enable_thinking,
+                        thinking=thinking,
+                        template_revision=revision,
+                    ).text
+                    placeholder = {"role": "assistant", "content": "."}
+                    if enable_thinking:
+                        placeholder["reasoning_content"] = "."
+                    rendered = render_chat(
+                        [*prompt, placeholder],
+                        train_on="last",
+                        thinking=thinking,
+                        template_revision=revision,
+                    )
+                    prefix_parts: list[str] = []
+                    for seg in rendered.segments:
+                        if seg.trained:
+                            break
+                        prefix_parts.append(seg.text)
+                    self.assertEqual("".join(prefix_parts), gen)
+
 
 if __name__ == "__main__":
     unittest.main()

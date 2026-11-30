@@ -383,10 +383,12 @@ const renderQwen35 = (
       const turn = turns.get(i) as Turn;
       emit("<|im_start|>assistant\n");
       if (i > lastQuery || options.preserve_thinking || version >= 38) {
-        emit(
-          `<think>\n${turn.reasoning}\n</think>\n\n`,
-          turn.trained && turn.reasoning.length > 0,
-        );
+        if (turn.trained && turn.reasoning.length > 0) {
+          emit("<think>\n");
+          emit(`${turn.reasoning}\n</think>\n\n`, true);
+        } else {
+          emit(`<think>\n${turn.reasoning}\n</think>\n\n`, false);
+        }
       }
       const calls = (message.tool_calls ?? []).map((call, k) => {
         const [name, args] = toolCallParts(recordId, call);

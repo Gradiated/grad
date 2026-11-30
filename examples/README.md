@@ -6,7 +6,7 @@ Every script accepts `--dry-run` so you can verify syntax, wiring, and advantage
 
 | Recipe | What it demonstrates |
 | --- | --- |
-| [`rl_math.py`](rl_math.py) | GSM8K / MATH-500 multi-step RL loop with `Environment`, `Rubric`, `GroupScorer`, `advantages.GroupStd()`, optional `grad.KL`, and `losses.PPO()`. |
+| [`rl_math.py`](rl_math.py) | GSM8K / MATH-500 multi-step RL loop with `Environment`, `Rubric`, `GroupScorer`, `advantages.GroupStd()`, optional `grad.KL`, and `losses.StableReinforce()` / `losses.PPO()`. |
 | [`rl_tools_calculator.py`](rl_tools_calculator.py) | Multi-turn `ToolsEnvironment` with a safe Python calculator tool, `Rubric` + `GroupScorer`, and GRPO/PPO training. |
 | [`rl_mcp_agent.py`](rl_mcp_agent.py) | Multi-turn tool agent backed by `MCP.stdio(...)` (with prefixing and allow/deny filtering) + `ContextCompactor` for long-horizon trajectories. |
 | [`on_policy_distillation.py`](on_policy_distillation.py) | On-Policy Distillation (`OnPolicyDistiller`), Prompt Distillation (`PromptDistiller`), and Self-Distillation Fine-Tuning (`SelfDistiller`) with `TrainerTeacher`, `SnapshotTeacher`, and `OpenAITeacher`. |

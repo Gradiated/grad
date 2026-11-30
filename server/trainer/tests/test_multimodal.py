@@ -1042,6 +1042,13 @@ class VLLMMultimodalIPCTests(TempDirCase):
             mm.collapse_mm_placeholders([10, 479, 486, 486, 486, 486, 481, 11], qwen_proc),
             [10, 479, 486, 481, 11],
         )
+        # Qwen3.5 back-to-back adjacent images with no separator text -> 2 distinct placeholders
+        self.assertEqual(
+            mm.collapse_mm_placeholders(
+                [10, 479, 486, 486, 486, 481, 479, 486, 486, 486, 486, 481, 11], qwen_proc
+            ),
+            [10, 479, 486, 481, 479, 486, 481, 11],
+        )
 
         # Gemma 4-E style: [boi, img*3, eoi] -> [img] and [boa, aud*4, eoa] -> [aud]
         gemma_proc = SimpleNamespace(
@@ -1056,6 +1063,14 @@ class VLLMMultimodalIPCTests(TempDirCase):
         self.assertEqual(
             mm.collapse_mm_placeholders(expanded, gemma_proc),
             [10, 486, 20, 487, 30],
+        )
+        # Gemma 4-E back-to-back adjacent images, adjacent audios, and mixed adjacent image+audio (no text between)
+        self.assertEqual(
+            mm.collapse_mm_placeholders(
+                [10, 488, 486, 486, 489, 488, 486, 486, 486, 489, 490, 487, 487, 491, 490, 487, 491, 11],
+                gemma_proc,
+            ),
+            [10, 486, 486, 487, 487, 11],
         )
 
         # VLLMSampler sends collapsed prompt_tokens + expanded_prompt_tokens when prompt_logprobs=True
@@ -1082,8 +1097,11 @@ class VLLMMultimodalIPCTests(TempDirCase):
         def fake_rpc(req: dict[str, Any], abort: Any = None) -> dict[str, Any]:
             seen_reqs.append(req)
             return {
-                "results": [[{"tokens": [7], "logprobs": [-0.1], "finish_reason": "stop"}]],
-                "prompt_logprobs": [[0.0] + [-0.2] * 7],
+                "results": [
+                    [{"tokens": [7], "logprobs": [-0.1], "top_logprobs": [[{"token_id": 7, "logprob": -0.1}, {"token_id": 8, "logprob": -0.9}]], "finish_reason": "stop"}]
+                    for _ in req["items"]
+                ],
+                "prompt_logprobs": [[0.0] + [-0.2] * (len(it.get("expanded_prompt_tokens") or it["prompt_tokens"]) - 1) for it in req["items"]],
             }
 
         sampler._sample_rpc = fake_rpc  # type: ignore[method-assign]
@@ -1098,18 +1116,37 @@ class VLLMMultimodalIPCTests(TempDirCase):
             stop_strings=[],
             seed=1,
             prompt_logprobs=True,
+            top_logprobs=2,
             media=(m_img,),
         )
-        out = sampler.sample_many([item], weights="current")
+        # Non-multimodal item containing repeated image_token_id must NOT be collapsed or get expanded_prompt_tokens
+        text_item = SampleItem(
+            prompt_tokens=[10, 486, 486, 11],
+            num_samples=1,
+            max_tokens=4,
+            temperature=0.0,
+            top_p=1.0,
+            stop_ids=[],
+            stop_strings=[],
+            seed=2,
+            prompt_logprobs=True,
+            top_logprobs=2,
+            media=(),
+        )
+        out = sampler.sample_many([item, text_item], weights="current")
         self.assertEqual(seen_reqs[0]["items"][0]["prompt_tokens"], [10, 479, 486, 481, 11])
         self.assertEqual(seen_reqs[0]["items"][0]["expanded_prompt_tokens"], [10, 479, 486, 486, 486, 486, 481, 11])
+        self.assertEqual(seen_reqs[0]["items"][1]["prompt_tokens"], [10, 486, 486, 11])
+        self.assertNotIn("expanded_prompt_tokens", seen_reqs[0]["items"][1])
         self.assertEqual(len(out[0][0]["prompt_logprobs"]), 8)
+        self.assertEqual(len(out[0][0]["top_logprobs"][0]), 2)
+        self.assertEqual(len(out[1][0]["prompt_logprobs"]), 4)
 
-        # _vllm_worker._run_sample uses expanded_prompt_tokens when extracting prompt_logprobs
+        # _vllm_worker._run_sample uses expanded_prompt_tokens when extracting prompt_logprobs + top_logprobs
         class _FakeOutput:
             index = 0
             token_ids = [7]
-            logprobs = [{7: -0.1}]
+            logprobs = [{7: -0.1, 8: -0.9}]
             finish_reason = "stop"
 
         class _FakeReqOut:
@@ -1165,6 +1202,7 @@ class VLLMMultimodalIPCTests(TempDirCase):
                             "stop_ids": [],
                             "stop_strings": [],
                             "prompt_logprobs": True,
+                            "top_logprobs": 2,
                             "media": [{"kind": "image", "path": str(img_path)}],
                         }
                     ],
@@ -1172,6 +1210,7 @@ class VLLMMultimodalIPCTests(TempDirCase):
             )
         self.assertTrue(reply["ok"])
         self.assertEqual(len(reply["prompt_logprobs"][0]), 8)
+        self.assertEqual(len(reply["results"][0][0]["top_logprobs"][0]), 2)
         self.assertEqual(eng.added[0].kwargs["prompt_token_ids"], [10, 479, 486, 481, 11])
 
 

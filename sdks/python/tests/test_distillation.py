@@ -286,6 +286,25 @@ class DistillationTests(unittest.TestCase):
         self.assertEqual(render_item["thinking"], "on")
         self.assertEqual(render_item["messages"][-1].get("reasoning_content"), ".")
 
+        # Default thinking=None and thinking="auto" also enable thinking in sample(), so the
+        # teacher placeholder must include reasoning_content (whereas thinking="off" omits it).
+        for mode_val, expect_reasoning in ((None, True), ("auto", True), ("off", False)):
+            t_mode: Any = _FakeTrainer()
+            PromptDistiller(t_mode, system_prompt="Be concise.", thinking=mode_val).step(
+                ["Solve 3+4"], sample={"max_tokens": 16}, optim=optim.AdamW(lr=5e-5)
+            )
+            r_item = t_mode.render_calls[-1][0]
+            self.assertEqual("reasoning_content" in r_item["messages"][-1], expect_reasoning, f"thinking={mode_val!r}")
+
+        # Per-step sample={"thinking": "off"} override propagates to teacher prefix rendering too.
+        t_override: Any = _FakeTrainer()
+        PromptDistiller(t_override, system_prompt="Be concise.").step(
+            ["Solve 3+4"], sample={"max_tokens": 16, "thinking": "off"}, optim=optim.AdamW(lr=5e-5)
+        )
+        self.assertEqual(t_override.sample_calls[-1]["prompts"][0]["thinking"], "off")
+        self.assertEqual(t_override.render_calls[-1][0].get("thinking"), "off")
+        self.assertNotIn("reasoning_content", t_override.render_calls[-1][0]["messages"][-1])
+
         # Media attached to TokenSegment or SampledPrompt is preserved onto output Datums
         media_item = MediaItem(kind="image", mime="image/png", data="AAAA")
         traj = _make_traj([1, 2], [10, 11], [-0.5, -0.5])
