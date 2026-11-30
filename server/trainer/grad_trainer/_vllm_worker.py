@@ -476,8 +476,9 @@ def _run_sample(
                     item = items[idx]
                     req_top_lp = int(item.get("top_logprobs") or 0)
                     if bool(item.get("prompt_logprobs", False)):
+                        expected_prompt_tokens = item.get("expanded_prompt_tokens") or item["prompt_tokens"]
                         prompt_lps[idx] = _extract_prompt_logprobs(
-                            item["prompt_tokens"], getattr(req_out, "prompt_logprobs", None)
+                            expected_prompt_tokens, getattr(req_out, "prompt_logprobs", None)
                         )
                     ordered = sorted(req_out.outputs, key=lambda o: getattr(o, "index", 0))
                     group: list[dict[str, Any]] = []

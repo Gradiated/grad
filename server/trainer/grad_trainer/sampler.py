@@ -33,6 +33,7 @@ from .multimodal import (
     MAX_IMAGES_PER_DATUM,
     MediaItem,
     build_mm_inputs,
+    collapse_mm_placeholders,
     group_mm_rows,
 )
 
@@ -1063,8 +1064,13 @@ class VLLMSampler:
                             cand = (seed + step * 1_000_003) % (2**31)
                         seed = cand
                 used_seeds.add(seed)
+                prompt_tokens = list(item.prompt_tokens)
                 wire_entry: dict[str, Any] = {
-                    "prompt_tokens": list(item.prompt_tokens),
+                    "prompt_tokens": (
+                        collapse_mm_placeholders(prompt_tokens, self.engine.processor, self.engine.lm)
+                        if item.media
+                        else prompt_tokens
+                    ),
                     "num_samples": item.num_samples,
                     "max_tokens": item.max_tokens,
                     "temperature": item.temperature,
@@ -1076,6 +1082,8 @@ class VLLMSampler:
                     "stop_strings": list(item.stop_strings),
                     "seed": seed,
                 }
+                if item.media and item.prompt_logprobs:
+                    wire_entry["expanded_prompt_tokens"] = prompt_tokens
                 if item.media and mm_dir is not None:
                     refs: list[dict[str, str]] = []
                     for m in item.media:

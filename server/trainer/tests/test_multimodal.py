@@ -1027,6 +1027,153 @@ class VLLMMultimodalIPCTests(TempDirCase):
         self.assertIn(42, ids)
         self.assertNotIn(0, ids)
 
+    def test_vllm_collapse_mm_placeholders_and_expanded_prompt_logprobs(self) -> None:
+        from types import SimpleNamespace
+        from grad_trainer import _vllm_worker as vw
+        from grad_trainer.sampler import SampleItem, VLLMSampler
+
+        # Empty/None processor or no placeholder ids -> passthrough
+        self.assertEqual(mm.collapse_mm_placeholders([], None), [])
+        self.assertEqual(mm.collapse_mm_placeholders([1, 2], SimpleNamespace()), [1, 2])
+
+        # Qwen3.5 style: vision_start (479) + image_token (486) * 4 + vision_end (481) -> 1 image_token
+        qwen_proc = SimpleNamespace(image_token_id=486, audio_token_id=None, boi_token_id=None, eoi_token_id=None)
+        self.assertEqual(
+            mm.collapse_mm_placeholders([10, 479, 486, 486, 486, 486, 481, 11], qwen_proc),
+            [10, 479, 486, 481, 11],
+        )
+
+        # Gemma 4-E style: [boi, img*3, eoi] -> [img] and [boa, aud*4, eoa] -> [aud]
+        gemma_proc = SimpleNamespace(
+            image_token_id=486,
+            boi_token_id=488,
+            eoi_token_id=489,
+            audio_token_id=487,
+            boa_token_id=490,
+            eoa_token_id=491,
+        )
+        expanded = [10, 488, 486, 486, 486, 489, 20, 490, 487, 487, 487, 487, 491, 30]
+        self.assertEqual(
+            mm.collapse_mm_placeholders(expanded, gemma_proc),
+            [10, 486, 20, 487, 30],
+        )
+
+        # VLLMSampler sends collapsed prompt_tokens + expanded_prompt_tokens when prompt_logprobs=True
+        lora_root = self.tmpdir() / "lora-collapse"
+        lora_root.mkdir()
+        sampler = object.__new__(VLLMSampler)
+        sampler.engine = mock.Mock()
+        sampler.engine.processor = qwen_proc
+        sampler.engine.lm = SimpleNamespace(config=SimpleNamespace())
+        sampler.engine.tokenizer.decode = lambda toks, skip_special_tokens=True: "ok"
+        sampler.memory_mode = "colocate"
+        sampler.strict = True
+        sampler._asleep = False
+        sampler._fallback = None
+        sampler._req_seq = 0
+        sampler._lora_root = lora_root
+        sampler._ensure_lora_root = lambda: lora_root  # type: ignore[method-assign]
+        sampler._validate_weights = lambda w: None  # type: ignore[method-assign]
+        sampler._ensure_worker_or_fallback = lambda: True  # type: ignore[method-assign]
+        sampler._resolve_lora = lambda w: None  # type: ignore[method-assign]
+
+        seen_reqs: list[dict[str, Any]] = []
+
+        def fake_rpc(req: dict[str, Any], abort: Any = None) -> dict[str, Any]:
+            seen_reqs.append(req)
+            return {
+                "results": [[{"tokens": [7], "logprobs": [-0.1], "finish_reason": "stop"}]],
+                "prompt_logprobs": [[0.0] + [-0.2] * 7],
+            }
+
+        sampler._sample_rpc = fake_rpc  # type: ignore[method-assign]
+        m_img = mm.MediaItem("image", "image/png", _make_img_bytes())
+        item = SampleItem(
+            prompt_tokens=[10, 479, 486, 486, 486, 486, 481, 11],
+            num_samples=1,
+            max_tokens=4,
+            temperature=0.0,
+            top_p=1.0,
+            stop_ids=[],
+            stop_strings=[],
+            seed=1,
+            prompt_logprobs=True,
+            media=(m_img,),
+        )
+        out = sampler.sample_many([item], weights="current")
+        self.assertEqual(seen_reqs[0]["items"][0]["prompt_tokens"], [10, 479, 486, 481, 11])
+        self.assertEqual(seen_reqs[0]["items"][0]["expanded_prompt_tokens"], [10, 479, 486, 486, 486, 486, 481, 11])
+        self.assertEqual(len(out[0][0]["prompt_logprobs"]), 8)
+
+        # _vllm_worker._run_sample uses expanded_prompt_tokens when extracting prompt_logprobs
+        class _FakeOutput:
+            index = 0
+            token_ids = [7]
+            logprobs = [{7: -0.1}]
+            finish_reason = "stop"
+
+        class _FakeReqOut:
+            request_id = "r1-0"
+            finished = True
+            outputs = [_FakeOutput()]
+            prompt_logprobs = [None] + [{tid: -0.2} for tid in [479, 486, 486, 486, 486, 481, 11]]
+
+        class _FakeEngine:
+            def __init__(self) -> None:
+                self.pending = False
+                self.added: list[Any] = []
+
+            def add_request(self, rid: str, prompt: Any, params: Any, lora_request: Any = None) -> None:
+                self.added.append(prompt)
+                self.pending = True
+
+            def has_unfinished_requests(self) -> bool:
+                return self.pending
+
+            def step(self) -> list[Any]:
+                self.pending = False
+                return [_FakeReqOut()]
+
+        class _FakePrompt:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+        class _FakeParams:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+        img_path = self.tmpdir() / "img.bin"
+        img_path.write_bytes(_make_img_bytes())
+        eng = _FakeEngine()
+        with mock.patch.object(vw, "_poll_abort", return_value=False):
+            reply = vw._run_sample(
+                mock.Mock(),
+                eng,
+                _FakeParams,
+                _FakePrompt,
+                mock.Mock(),
+                {
+                    "req_seq": 1,
+                    "items": [
+                        {
+                            "prompt_tokens": [10, 479, 486, 481, 11],
+                            "expanded_prompt_tokens": [10, 479, 486, 486, 486, 486, 481, 11],
+                            "num_samples": 1,
+                            "max_tokens": 4,
+                            "temperature": 0.0,
+                            "top_p": 1.0,
+                            "stop_ids": [],
+                            "stop_strings": [],
+                            "prompt_logprobs": True,
+                            "media": [{"kind": "image", "path": str(img_path)}],
+                        }
+                    ],
+                },
+            )
+        self.assertTrue(reply["ok"])
+        self.assertEqual(len(reply["prompt_logprobs"][0]), 8)
+        self.assertEqual(eng.added[0].kwargs["prompt_token_ids"], [10, 479, 486, 481, 11])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -785,3 +785,72 @@ def group_mm_rows(
     if current:
         groups.append(current)
     return groups
+
+
+def collapse_mm_placeholders(
+    prompt_tokens: Sequence[int],
+    processor: Any,
+    lm: Any = None,
+) -> list[int]:
+    """Collapse expanded image/audio placeholder runs back to single unexpanded placeholder tokens.
+
+    ``grad_trainer`` stores already-expanded placeholder runs in ``prompt_tokens`` so token
+    indices align 1:1 with ``LoraEngine.forward``. When handing ``TokensPrompt`` +
+    ``multi_modal_data`` to vLLM, vLLM's multimodal processor re-expands each placeholder token
+    itself; passing already-expanded runs causes vLLM to double-expand every media item.
+    """
+    if not prompt_tokens or processor is None:
+        return [int(t) for t in prompt_tokens]
+    cfg = getattr(lm, "config", None) if lm is not None else None
+
+    def _opt_id(attr: str) -> int | None:
+        val = getattr(processor, attr, None)
+        if (not isinstance(val, int) or isinstance(val, bool)) and cfg is not None:
+            val = getattr(cfg, attr, None)
+        return int(val) if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else None
+
+    img_id = _opt_id("image_token_id")
+    boi_id = _opt_id("boi_token_id")
+    eoi_id = _opt_id("eoi_token_id")
+    aud_id = _opt_id("audio_token_id")
+    boa_id = _opt_id("boa_token_id")
+    eoa_id = _opt_id("eoa_token_id")
+
+    specs: dict[int, tuple[int | None, int | None]] = {}
+    if img_id is not None:
+        specs[img_id] = (boi_id, eoi_id)
+    if aud_id is not None:
+        specs[aud_id] = (boa_id, eoa_id)
+    if not specs:
+        return [int(t) for t in prompt_tokens]
+
+    toks = [int(t) for t in prompt_tokens]
+    out: list[int] = []
+    i = 0
+    n = len(toks)
+    while i < n:
+        tid = toks[i]
+        if tid in specs:
+            start_id, end_id = specs[tid]
+            j = i + 1
+            while j < n and toks[j] == tid:
+                j += 1
+            # Inverse of processor expansion: strip matching [boi, ..., eoi] / [boa, ..., eoa] wrappers
+            if (
+                start_id is not None
+                and end_id is not None
+                and out
+                and out[-1] == start_id
+                and j < n
+                and toks[j] == end_id
+            ):
+                out.pop()
+                out.append(tid)
+                i = j + 1
+            else:
+                out.append(tid)
+                i = j
+        else:
+            out.append(tid)
+            i += 1
+    return out
