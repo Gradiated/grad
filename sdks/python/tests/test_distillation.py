@@ -497,7 +497,12 @@ class DistillationTests(unittest.TestCase):
 
         with httpx.Client(transport=httpx.MockTransport(ok_handler)) as hc:
             with OpenAITeacher("http://vllm.local/v1", "qwen/qwen3-32b", api_key="sk-test", client=hc) as teacher:
-                lps = teacher.score_logprobs([([1, 2], [10, 11]), ([1], [20, 21, 22]), ([5], [])], temperature=0.8)
+                # Non-1.0 temperature must fail fast because OpenAI /v1/completions echo returns T=1.0 logprobs
+                with self.assertRaises(ValueError) as temp_ctx:
+                    teacher.score_logprobs([([1, 2], [10, 11])], temperature=0.8)
+                self.assertIn("temperature=0.8", str(temp_ctx.exception))
+
+                lps = teacher.score_logprobs([([1, 2], [10, 11]), ([1], [20, 21, 22]), ([5], [])], temperature=1.0)
                 self.assertEqual(len(lps), 3)
                 for got, exp in zip(lps[0], [-0.3, -0.45]):
                     self.assertAlmostEqual(got, exp, places=6)
@@ -507,7 +512,7 @@ class DistillationTests(unittest.TestCase):
                 self.assertEqual(seen_bodies[0]["echo"], True)
                 self.assertEqual(seen_bodies[0]["max_tokens"], 0)
                 self.assertEqual(seen_bodies[0]["logprobs"], 1)
-                self.assertEqual(seen_bodies[0]["temperature"], 0.8)
+                self.assertNotIn("temperature", seen_bodies[0])
 
                 # Async wrapper works cleanly
                 lps_async = asyncio.run(teacher.score_logprobs_async([([1, 2], [10])]))

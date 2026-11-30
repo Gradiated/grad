@@ -138,8 +138,8 @@ def _check_unique_labels(labels: Sequence[str]) -> list[str]:
 
 
 def _policies(models: Any) -> tuple[list[Any], list[Any]]:
-    """The policies, and the snapshots taken here of trainers (a fixed step for the whole eval; released after it)."""
-    from .trainers import Trainer
+    """The policies, and the snapshots taken here of trainers/samplers (a fixed step for the whole eval; released after it)."""
+    from .trainers import SamplingClient, Trainer
 
     items = [models] if not isinstance(models, (list, tuple)) else list(models)
     if not items:
@@ -149,9 +149,9 @@ def _policies(models: Any) -> tuple[list[Any], list[Any]]:
         if isinstance(m, str):
             raise TypeError(
                 f"models=[{m!r}]: an agent eval's models are policies, not names: policies.OpenAI({m!r}, base_url=...), "
-                "a Trainer or trainer.snapshot()."
+                "a Trainer, a SamplingClient, or trainer.snapshot()."
             )
-        if isinstance(m, Trainer):
+        if isinstance(m, (Trainer, SamplingClient)):
             m = m.snapshot()
             owned.append(m)
         out.append(m)

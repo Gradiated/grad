@@ -26,10 +26,11 @@ class P9PythonSDKTests(unittest.TestCase):
         self.assertEqual(ie.to_wire_item("follow", 0.5), {"name": "follow", "kind": "validator", "validator": "ifeval", "weight": 0.5})
         self.assertIsInstance(validators.math_equivalence(), validators.MathEquivalence)
         self.assertIsInstance(validators.ifeval(), validators.IFEval)
-        with self.assertRaises(NotImplementedError):
-            me("42", "42")
-        with self.assertRaises(NotImplementedError):
-            ie("hello", "{}")
+        self.assertEqual(me("42", "42"), 1.0)
+        self.assertEqual(me(r"\frac{1}{2}", "0.5"), 1.0)
+        self.assertEqual(me("41", "42"), 0.0)
+        self.assertEqual(ie("hello world", '{"instruction_id_list": ["keywords:existence"], "kwargs": [{"keywords": ["hello"]}]}'), 1.0)
+        self.assertEqual(ie("hello world", '{"instruction_id_list": ["keywords:forbidden_words"], "kwargs": [{"forbidden_words": ["hello"]}]}'), 0.0)
 
     def test_stable_reinforce_spec_and_wire(self) -> None:
         self.assertIs(StableReinforce, losses.StableReinforce)

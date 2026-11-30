@@ -235,9 +235,10 @@ class MCPClient:
             return self._next_id
 
     def _is_allowed(self, raw_name: str) -> bool:
-        if raw_name in self.deny:
+        prefixed = f"{self.prefix}{raw_name}" if self.prefix else raw_name
+        if raw_name in self.deny or prefixed in self.deny:
             return False
-        if self.allow is not None and raw_name not in self.allow:
+        if self.allow is not None and raw_name not in self.allow and prefixed not in self.allow:
             return False
         return True
 
@@ -343,13 +344,11 @@ class MCPClient:
         if self.prefix and name.startswith(self.prefix):
             stripped = name[len(self.prefix) :]
             if stripped:
-                if stripped in self._known_raw_tools:
-                    raw_name = stripped
-                elif name in self._known_raw_tools:
-                    raw_name = name
-                elif self._is_allowed(stripped):
-                    raw_name = stripped
-                elif self._is_allowed(name):
+                # Always enforce allow/deny on the stripped name when prefix matches so a
+                # prefixed call can never bypass a deny/allow policy targeting the raw name.
+                if not self._is_allowed(stripped):
+                    raise MCPError(f"MCP tool {name!r} is disallowed by allow/deny policy.")
+                if name in self._known_raw_tools and stripped not in self._known_raw_tools:
                     raw_name = name
                 else:
                     raw_name = stripped

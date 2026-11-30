@@ -20,6 +20,7 @@ import http.server
 import ipaddress
 import json
 import math
+import os
 import re
 import socket
 import threading
@@ -28,19 +29,29 @@ import urllib.parse
 import uuid
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ._errors import GradAPIError, GradError, TrainerOpError, WaitTimeoutError
+from .compaction import estimate_tokens
 from .media import extract_media
 from .recipes import _thinking
 from .records import TokenSegment, Trajectory
 from .trainers import LONG_POLL_S, SAMPLE_DEADLINE_S, Sample, SampleDelta, _values
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from .trainers import Snapshot
 
-__all__ = ["DEFAULT_MAX_CONCURRENCY", "DEFAULT_REQUEST_TIMEOUT_S", "MAX_BODY_BYTES", "SnapshotProxy"]
+__all__ = [
+    "DEFAULT_MAX_CONCURRENCY",
+    "DEFAULT_MAX_SESSION_HEADS",
+    "DEFAULT_REQUEST_TIMEOUT_S",
+    "DEFAULT_SSE_KEEPALIVE_S",
+    "MAX_BODY_BYTES",
+    "SnapshotProxy",
+]
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
 """Maximum accepted HTTP request body size (16 MiB)."""
@@ -48,6 +59,11 @@ DEFAULT_MAX_CONCURRENCY = 64
 """Default maximum concurrent proxy request threads."""
 DEFAULT_REQUEST_TIMEOUT_S = 30.0
 """Default per-connection socket timeout in seconds."""
+DEFAULT_SSE_KEEPALIVE_S = 15.0
+"""Default SSE keepalive comment interval (``: ping``) in seconds while waiting for prefill/tokens."""
+DEFAULT_MAX_SESSION_HEADS = 32
+"""Default bounded LRU size of active conversation heads retained per session."""
+_THINKING_PLACEHOLDER_SIGNATURE = "grad-local-thinking-signature"
 _MAX_TRAILER_LINES = 64
 _SECRET_RE = re.compile(r"(?i)(Bearer\s+)[^\s\"']+|(grad_[A-Za-z0-9_-]{8,})")
 
@@ -147,6 +163,8 @@ def _normalize_openai_message(raw: Mapping[str, Any]) -> dict[str, Any]:
         msg["name"] = str(raw["name"])
     if raw.get("tool_call_id") is not None:
         msg["tool_call_id"] = str(raw["tool_call_id"])
+    if raw.get("is_error") is True:
+        msg["is_error"] = True
     if raw.get("reasoning_content") is not None:
         msg["reasoning_content"] = str(raw["reasoning_content"])
     raw_calls = raw.get("tool_calls")
@@ -207,6 +225,7 @@ def _canonical_message(msg: Mapping[str, Any]) -> dict[str, Any]:
         "content": copy.deepcopy(raw_content) if _has_media_parts(raw_content) else _extract_text(raw_content),
         "name": msg.get("name"),
         "tool_call_id": msg.get("tool_call_id"),
+        "is_error": bool(msg.get("is_error")),
         "tool_calls": _canonical_tool_calls(msg.get("tool_calls")),
         "reasoning_content": str(msg.get("reasoning_content") or ""),
     }
@@ -242,7 +261,7 @@ def _messages_extend(prev: Sequence[Mapping[str, Any]], incoming: Sequence[Mappi
     for p_raw, i_raw in zip(prev, incoming):
         p = _canonical_message(p_raw)
         i = _canonical_message(i_raw)
-        for key in ("role", "content", "name", "tool_call_id"):
+        for key in ("role", "content", "name", "tool_call_id", "is_error"):
             if p[key] != i[key]:
                 return False
         if not _tool_calls_match(p["tool_calls"], i["tool_calls"]):
@@ -292,34 +311,67 @@ def _anthropic_to_openai_messages(body: Mapping[str, Any]) -> list[dict[str, Any
             raise _ProxyHTTPError(400, "Message 'content' must be a string or a list of content blocks.")
         if role == "user":
             before_len = len(messages)
-            text_buf: list[str] = []
+            user_parts: list[dict[str, Any]] = []
+            has_media = False
 
-            def flush_text() -> None:
-                if text_buf:
-                    messages.append({"role": "user", "content": "".join(text_buf)})
-                    text_buf.clear()
+            def flush_user_parts() -> None:
+                nonlocal has_media
+                if not user_parts:
+                    return
+                if has_media:
+                    messages.append({"role": "user", "content": list(user_parts)})
+                else:
+                    messages.append({"role": "user", "content": "".join(str(p.get("text") or "") for p in user_parts)})
+                user_parts.clear()
+                has_media = False
 
             for block in content:
                 if isinstance(block, str):
-                    text_buf.append(block)
+                    user_parts.append({"type": "text", "text": block})
                     continue
                 if not isinstance(block, Mapping):
                     raise _ProxyHTTPError(400, "Each content block must be an object.")
                 btype = block.get("type")
                 if btype == "tool_result":
-                    flush_text()
+                    flush_user_parts()
                     tool_use_id = block.get("tool_use_id")
                     if not isinstance(tool_use_id, str) or not tool_use_id:
                         raise _ProxyHTTPError(400, "'tool_result' block requires a non-empty 'tool_use_id'.")
                     res_text = _extract_text(block.get("content"))
-                    messages.append({"role": "tool", "tool_call_id": tool_use_id, "content": res_text})
+                    is_error = bool(block.get("is_error"))
+                    if is_error:
+                        res_text = f"[error] {res_text}" if res_text else "[error]"
+                    tool_msg: dict[str, Any] = {"role": "tool", "tool_call_id": tool_use_id, "content": res_text}
+                    if is_error:
+                        tool_msg["is_error"] = True
+                    messages.append(tool_msg)
+                elif btype == "image":
+                    source = block.get("source")
+                    if not isinstance(source, Mapping):
+                        raise _ProxyHTTPError(400, "'image' block requires a 'source' object.")
+                    stype = source.get("type")
+                    if stype == "base64":
+                        media_type = str(source.get("media_type") or "image/png")
+                        data = source.get("data")
+                        if not isinstance(data, str) or not data:
+                            raise _ProxyHTTPError(400, "Anthropic base64 'image' block requires non-empty 'data'.")
+                        user_parts.append({"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{data}"}})
+                        has_media = True
+                    elif stype == "url":
+                        url = source.get("url")
+                        if not isinstance(url, str) or not url:
+                            raise _ProxyHTTPError(400, "Anthropic url 'image' block requires non-empty 'url'.")
+                        user_parts.append({"type": "image_url", "image_url": {"url": url}})
+                        has_media = True
+                    else:
+                        raise _ProxyHTTPError(400, f"Unsupported Anthropic image source type {stype!r}; expected 'base64' or 'url'.")
                 elif btype == "text":
-                    text_buf.append(str(block.get("text") or ""))
+                    user_parts.append({"type": "text", "text": str(block.get("text") or "")})
                 else:
                     # Keep unknown text-bearing blocks non-fatal if they have text
                     if isinstance(block.get("text"), str):
-                        text_buf.append(block["text"])
-            flush_text()
+                        user_parts.append({"type": "text", "text": block["text"]})
+            flush_user_parts()
             if len(messages) == before_len:
                 messages.append({"role": "user", "content": ""})
         else:
@@ -461,7 +513,7 @@ def _anthropic_blocks_and_stop(
     blocks: list[dict[str, Any]] = []
     reasoning = msg.get("reasoning_content")
     if isinstance(reasoning, str) and reasoning:
-        blocks.append({"type": "thinking", "thinking": reasoning})
+        blocks.append({"type": "thinking", "thinking": reasoning, "signature": _THINKING_PLACEHOLDER_SIGNATURE})
     text = str(msg.get("content") or "")
     tool_calls = msg.get("tool_calls") or []
     if text or (not blocks and not tool_calls):
@@ -607,6 +659,252 @@ def _copy_trajectory(traj: Trajectory) -> Trajectory:
     )
 
 
+# --------------------------------------------------------------- incremental tag parser
+
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+_TOOL_OPEN = "<tool_call>"
+_TOOL_CLOSE = "</tool_call>"
+_STOP_MARKERS = ("<|im_end|>", "<|endoftext|>", "<turn|>")
+_CONTENT_TAGS = (_THINK_OPEN, _THINK_CLOSE, _TOOL_OPEN, *_STOP_MARKERS)
+
+
+def _partial_tag_suffix(text: str, tags: tuple[str, ...]) -> int:
+    """Length of the longest suffix of ``text`` that is a proper prefix of any tag in ``tags``."""
+    max_len = min(len(text), max(len(t) for t in tags) - 1)
+    for k in range(max_len, 0, -1):
+        suffix = text[-k:]
+        for tag in tags:
+            if len(tag) > k and tag.startswith(suffix):
+                return k
+    return 0
+
+
+def _parse_stream_tool_call(raw_body: str, *, index: int) -> dict[str, Any] | None:
+    stripped = raw_body.strip()
+    if not stripped:
+        return None
+    # 1. Qwen3 JSON form: {"name": "...", "arguments": {...}}
+    try:
+        obj = json.loads(stripped)
+    except ValueError:
+        obj = None
+    if (
+        isinstance(obj, dict)
+        and isinstance(obj.get("name"), str)
+        and obj["name"]
+        and isinstance(obj.get("arguments"), dict)
+    ):
+        head = '{"name": ' + json.dumps(obj["name"]) + ', "arguments": '
+        raw_args = stripped[len(head) : -1] if stripped.startswith(head) and stripped.endswith("}") else None
+        if raw_args is not None:
+            try:
+                json.loads(raw_args)
+                args_str = raw_args
+            except ValueError:
+                args_str = json.dumps(obj["arguments"])
+        else:
+            args_str = json.dumps(obj["arguments"])
+        return {
+            "id": f"call_{index}",
+            "type": "function",
+            "function": {"name": obj["name"], "arguments": args_str},
+        }
+    # 2. Qwen3.5 XML form: <function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>
+    if stripped.startswith("<function=") and "</function>" in stripped:
+        header, sep, rest = stripped[len("<function=") :].partition("\n")
+        if not sep or not header.endswith(">") or len(header) < 2:
+            return None
+        name = header[:-1]
+        end_fn = rest.rfind("</function>")
+        if end_fn < 0:
+            return None
+        body = rest[:end_fn]
+        args: dict[str, Any] = {}
+        while body:
+            body_l = body.lstrip("\n")
+            if not body_l:
+                break
+            if not body_l.startswith("<parameter="):
+                return None
+            key_hdr, ksep, after_key = body_l[len("<parameter=") :].partition("\n")
+            if not ksep or not key_hdr.endswith(">") or len(key_hdr) < 2:
+                return None
+            key = key_hdr[:-1]
+            val, vsep, body = after_key.partition("\n</parameter>")
+            if not vsep:
+                return None
+            try:
+                args[key] = json.loads(val)
+            except ValueError:
+                args[key] = val
+        return {
+            "id": f"call_{index}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+    return None
+
+
+class _StreamTagParser:
+    """Stateful incremental parser splitting live token deltas into ``reasoning``, ``content``,
+    and structured ``tool_call`` events without ever leaking ``<think>`` or ``<tool_call>`` markup."""
+
+    def __init__(self, *, start_in_think: bool = False) -> None:
+        self._state: str = "think_open_check" if start_in_think else "content"
+        self._buf: str = ""
+        self._think_strip_leading_nl: bool = True
+        self._think_pending_nl: str = ""
+        self._skip_leading_nl: bool = False
+        self._content_pending_nl: str = ""
+        self.tool_calls: list[dict[str, Any]] = []
+        self.malformed_tool_call: bool = False
+
+    def _emit_reasoning(self, text: str, events: list[tuple[str, Any]]) -> None:
+        if not text:
+            return
+        if self._think_strip_leading_nl:
+            text = text.lstrip("\n")
+            if not text:
+                return
+            self._think_strip_leading_nl = False
+        stripped = text.rstrip("\n")
+        trailing = text[len(stripped) :]
+        if stripped:
+            out = self._think_pending_nl + stripped
+            self._think_pending_nl = trailing
+            events.append(("reasoning", out))
+        else:
+            self._think_pending_nl += trailing
+
+    def _emit_content(self, text: str, events: list[tuple[str, Any]]) -> None:
+        if not text:
+            return
+        stripped = text.rstrip("\n")
+        trailing = text[len(stripped) :]
+        if stripped:
+            out = self._content_pending_nl + stripped
+            self._content_pending_nl = trailing
+            events.append(("content", out))
+        else:
+            self._content_pending_nl += trailing
+
+    def feed(self, chunk: str) -> list[tuple[str, Any]]:
+        if not chunk:
+            return []
+        self._buf += chunk
+        events: list[tuple[str, Any]] = []
+        while self._buf:
+            if self._state == "think_open_check":
+                if self._buf.startswith(_THINK_OPEN):
+                    self._buf = self._buf[len(_THINK_OPEN) :]
+                    self._state = "think"
+                    self._think_strip_leading_nl = True
+                    continue
+                if _THINK_OPEN.startswith(self._buf):
+                    break
+                self._state = "think"
+                self._think_strip_leading_nl = True
+                continue
+            if self._state == "think":
+                pos = self._buf.find(_THINK_CLOSE)
+                if pos >= 0:
+                    self._emit_reasoning(self._buf[:pos], events)
+                    self._think_pending_nl = ""
+                    self._buf = self._buf[pos + len(_THINK_CLOSE) :]
+                    self._state = "content"
+                    self._skip_leading_nl = True
+                    continue
+                hold = _partial_tag_suffix(self._buf, (_THINK_CLOSE,))
+                safe = self._buf[:-hold] if hold else self._buf
+                self._buf = self._buf[-hold:] if hold else ""
+                self._emit_reasoning(safe, events)
+                break
+            if self._state == "tool_call":
+                pos = self._buf.find(_TOOL_CLOSE)
+                if pos >= 0:
+                    raw_body = self._buf[:pos]
+                    self._buf = self._buf[pos + len(_TOOL_CLOSE) :]
+                    tc = _parse_stream_tool_call(raw_body, index=len(self.tool_calls))
+                    if tc is not None:
+                        self.tool_calls.append(tc)
+                        events.append(("tool_call", tc))
+                    else:
+                        self.malformed_tool_call = True
+                    self._state = "content"
+                    self._skip_leading_nl = True
+                    continue
+                break
+            # self._state == "content"
+            if self._skip_leading_nl:
+                self._buf = self._buf.lstrip("\n")
+                if not self._buf:
+                    break
+                self._skip_leading_nl = False
+            best_pos = -1
+            best_tag = ""
+            for tag in _CONTENT_TAGS:
+                p = self._buf.find(tag)
+                if p >= 0 and (best_pos < 0 or p < best_pos):
+                    best_pos = p
+                    best_tag = tag
+            if best_pos >= 0:
+                before = self._buf[:best_pos]
+                self._buf = self._buf[best_pos + len(best_tag) :]
+                if best_tag == _TOOL_OPEN:
+                    self._emit_content(before, events)
+                    # Qwen3 places one '\n' between content and '<tool_call>'; drop it to match _parse_qwen3.
+                    if self._content_pending_nl.endswith("\n"):
+                        self._content_pending_nl = self._content_pending_nl[:-1]
+                    if self._content_pending_nl:
+                        events.append(("content", self._content_pending_nl))
+                        self._content_pending_nl = ""
+                    self._state = "tool_call"
+                elif best_tag == _THINK_OPEN:
+                    self._emit_content(before, events)
+                    if self._content_pending_nl:
+                        events.append(("content", self._content_pending_nl))
+                        self._content_pending_nl = ""
+                    self._state = "think"
+                    self._think_strip_leading_nl = True
+                    self._think_pending_nl = ""
+                elif best_tag == _THINK_CLOSE:
+                    self._emit_content(before, events)
+                    self._skip_leading_nl = True
+                else:
+                    self._emit_content(before, events)
+                continue
+            hold = _partial_tag_suffix(self._buf, _CONTENT_TAGS)
+            safe = self._buf[:-hold] if hold else self._buf
+            self._buf = self._buf[-hold:] if hold else ""
+            self._emit_content(safe, events)
+            break
+        return events
+
+    def finish(self) -> list[tuple[str, Any]]:
+        events: list[tuple[str, Any]] = []
+        if self._state in ("think", "think_open_check"):
+            rem = self._think_pending_nl + self._buf
+            self._think_pending_nl = ""
+            self._buf = ""
+            if self._think_strip_leading_nl:
+                rem = rem.lstrip("\n")
+            rem = rem.rstrip("\n")
+            if rem:
+                events.append(("reasoning", rem))
+        elif self._state == "content":
+            rem = self._content_pending_nl + self._buf
+            self._content_pending_nl = ""
+            self._buf = ""
+            if rem and not (self.tool_calls and not rem.strip()):
+                events.append(("content", rem))
+        elif self._state == "tool_call":
+            if self._buf.strip():
+                self.malformed_tool_call = True
+            self._buf = ""
+        return events
+
+
 # ----------------------------------------------------------------------- session state
 
 
@@ -679,8 +977,12 @@ class _ProxyServer(http.server.ThreadingHTTPServer):
 class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: _ProxyServer
+    _sse_started: bool
+    _sse_lock: threading.Lock
 
     def setup(self) -> None:
+        self._sse_started = False
+        self._sse_lock = threading.Lock()
         self.request.settimeout(self.server.proxy._request_timeout_s)
         super().setup()
 
@@ -836,7 +1138,9 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             }
         self._send_json(err.status, payload)
 
-    def _start_sse(self) -> None:
+    def _start_sse_locked(self) -> None:
+        if self._sse_started:
+            return
         self._sse_started = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -844,11 +1148,47 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
+    def _start_sse(self) -> None:
+        with self._sse_lock:
+            self._start_sse_locked()
+
     def _write_sse(self, data: str, *, event: str | None = None) -> None:
-        if event is not None:
-            self.wfile.write(f"event: {event}\n".encode("utf-8"))
-        self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
-        self.wfile.flush()
+        with self._sse_lock:
+            if not self._sse_started:
+                self._start_sse_locked()
+            if event is not None:
+                self.wfile.write(f"event: {event}\n".encode("utf-8"))
+            self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+    def _write_sse_keepalive(self) -> bool:
+        with self._sse_lock:
+            try:
+                if not self._sse_started:
+                    self._start_sse_locked()
+                self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+                return True
+            except OSError:
+                return False
+
+    @contextmanager
+    def _sse_keepalive(self) -> Iterator[None]:
+        interval = self.server.proxy._sse_keepalive_s
+        stop = threading.Event()
+
+        def _loop() -> None:
+            while not stop.wait(interval):
+                if not self._write_sse_keepalive():
+                    return
+
+        thread = threading.Thread(target=_loop, name="grad-proxy-keepalive", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join(timeout=1.0)
 
     def _send_sse_error(self, err: _ProxyHTTPError, *, anthropic: bool) -> None:
         if anthropic:
@@ -872,8 +1212,15 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             idx = start_index + offset
             btype = block["type"]
             if btype == "thinking":
+                sig = str(block.get("signature") or _THINKING_PLACEHOLDER_SIGNATURE)
                 self._write_sse(
-                    json.dumps({"type": "content_block_start", "index": idx, "content_block": {"type": "thinking", "thinking": ""}}),
+                    json.dumps(
+                        {
+                            "type": "content_block_start",
+                            "index": idx,
+                            "content_block": {"type": "thinking", "thinking": "", "signature": sig},
+                        }
+                    ),
                     event="content_block_start",
                 )
                 self._write_sse(
@@ -927,6 +1274,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
     def do_POST(self) -> None:  # noqa: N802
+        self._sse_lock = threading.Lock()
         self._sse_started = False
         path = self._clean_path()
         is_anthropic = self._is_anthropic_route(path)
@@ -1005,48 +1353,97 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "model": model_id,
         }
         use_live_stream = stream and callable(getattr(self.server.proxy._snapshot, "sample_stream", None))
+        start_in_think = self.server.proxy._starts_in_think(thinking_mode)
+        parsers: dict[int, _StreamTagParser] = {}
         started_indices: set[int] = set()
-        streamed_text_indices: set[int] = set()
+        emitted_any: set[int] = set()
+        emitted_tool_calls: dict[int, list[dict[str, Any]]] = {}
+
+        def _ensure_openai_started(idx: int) -> None:
+            if idx not in started_indices:
+                started_indices.add(idx)
+                self._write_sse(
+                    json.dumps(
+                        {
+                            **base_chunk,
+                            "choices": [{"index": idx, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                        }
+                    )
+                )
+
+        def _emit_openai_events(idx: int, events: list[tuple[str, Any]]) -> None:
+            if not events:
+                return
+            _ensure_openai_started(idx)
+            for kind, payload in events:
+                if kind == "reasoning" and payload:
+                    emitted_any.add(idx)
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                **base_chunk,
+                                "choices": [{"index": idx, "delta": {"reasoning_content": payload}, "finish_reason": None}],
+                            }
+                        )
+                    )
+                elif kind == "content" and payload:
+                    emitted_any.add(idx)
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                **base_chunk,
+                                "choices": [{"index": idx, "delta": {"content": payload}, "finish_reason": None}],
+                            }
+                        )
+                    )
+                elif kind == "tool_call":
+                    emitted_any.add(idx)
+                    tcs = emitted_tool_calls.setdefault(idx, [])
+                    tc_idx = len(tcs)
+                    tcs.append(payload)
+                    delta_tc = {
+                        "index": tc_idx,
+                        "id": payload["id"],
+                        "type": payload.get("type", "function"),
+                        "function": {
+                            "name": payload["function"]["name"],
+                            "arguments": payload["function"]["arguments"],
+                        },
+                    }
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                **base_chunk,
+                                "choices": [{"index": idx, "delta": {"tool_calls": [delta_tc]}, "finish_reason": None}],
+                            }
+                        )
+                    )
 
         def _on_openai_delta(delta: SampleDelta) -> None:
-            if not self._sse_started:
-                self._start_sse()
-            if delta.index not in started_indices:
-                started_indices.add(delta.index)
-                self._write_sse(
-                    json.dumps(
-                        {
-                            **base_chunk,
-                            "choices": [{"index": delta.index, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
-                        }
-                    )
-                )
+            parser = parsers.get(delta.index)
+            if parser is None:
+                parser = _StreamTagParser(start_in_think=start_in_think)
+                parsers[delta.index] = parser
             if delta.text:
-                streamed_text_indices.add(delta.index)
-                self._write_sse(
-                    json.dumps(
-                        {
-                            **base_chunk,
-                            "choices": [{"index": delta.index, "delta": {"content": delta.text}, "finish_reason": None}],
-                        }
-                    )
-                )
+                _emit_openai_events(delta.index, parser.feed(delta.text))
 
-        prompt_tokens, samples = self.server.proxy._sample_turn(
-            session_id=session_id,
-            messages=messages,
-            tools=tools,
-            max_tokens=max_tokens,
-            num_samples=n,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            stop=stop,
-            seed=seed,
-            thinking=thinking_mode,
-            preserve_thinking=preserve_thinking,
-            on_delta=_on_openai_delta if use_live_stream else None,
-        )
+        keepalive_ctx = self._sse_keepalive() if stream else contextlib.nullcontext()
+        with keepalive_ctx:
+            prompt_tokens, samples = self.server.proxy._sample_turn(
+                session_id=session_id,
+                messages=messages,
+                tools=tools,
+                max_tokens=max_tokens,
+                num_samples=n,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                stop=stop,
+                seed=seed,
+                thinking=thinking_mode,
+                preserve_thinking=preserve_thinking,
+                on_delta=_on_openai_delta if use_live_stream else None,
+            )
         prompt_tok_count = len(prompt_tokens)
         comp_tok_count = sum(len(_values(s.tokens)) for s in samples)
         usage = {
@@ -1080,21 +1477,15 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if use_live_stream:
+            for idx, parser in sorted(parsers.items()):
+                _emit_openai_events(idx, parser.finish())
             if not self._sse_started:
                 self._start_sse()
             for idx, smp in enumerate(samples):
                 msg = _sample_message(smp)
                 finish_reason = _openai_finish_reason(smp, msg)
-                if idx not in started_indices:
-                    self._write_sse(
-                        json.dumps(
-                            {
-                                **base_chunk,
-                                "choices": [{"index": idx, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
-                            }
-                        )
-                    )
-                if idx not in streamed_text_indices:
+                _ensure_openai_started(idx)
+                if idx not in emitted_any:
                     if msg.get("reasoning_content"):
                         self._write_sse(
                             json.dumps(
@@ -1113,7 +1504,12 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                                 }
                             )
                         )
+                already_tcs = emitted_tool_calls.get(idx) or []
+                if already_tcs:
+                    self.server.proxy._reconcile_streamed_tool_ids(session_id, idx, already_tcs)
                 for tc_idx, tc in enumerate(msg.get("tool_calls") or []):
+                    if tc_idx < len(already_tcs):
+                        continue
                     delta_tc = {
                         "index": tc_idx,
                         "id": tc["id"],
@@ -1206,59 +1602,167 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         model_id = str(body.get("model") or self.server.proxy._default_model_id())
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
         use_live_stream = stream and callable(getattr(self.server.proxy._snapshot, "sample_stream", None))
-        text_block_open = False
+        estimated_input_tokens = max(1, estimate_tokens(messages, tools=tools))
+        parser = _StreamTagParser(start_in_think=self.server.proxy._starts_in_think(thinking_mode))
+        message_started = False
+        block_index = 0
+        open_block_type: str | None = None
+        emitted_any_block = False
+        emitted_tool_calls: list[dict[str, Any]] = []
 
-        def _on_anthropic_delta(delta: SampleDelta) -> None:
-            nonlocal text_block_open
-            if delta.index != 0:
+        def _ensure_message_start(in_tokens: int) -> None:
+            nonlocal message_started
+            if message_started:
                 return
-            if not self._sse_started:
-                self._start_sse()
-                self._write_sse(
-                    json.dumps(
-                        {
-                            "type": "message_start",
-                            "message": {
-                                "id": msg_id,
-                                "type": "message",
-                                "role": "assistant",
-                                "model": model_id,
-                                "content": [],
-                                "stop_reason": None,
-                                "stop_sequence": None,
-                                "usage": {"input_tokens": 0, "output_tokens": 0},
-                            },
-                        }
-                    ),
-                    event="message_start",
-                )
-            if delta.text:
-                if not text_block_open:
-                    text_block_open = True
+            message_started = True
+            self._write_sse(
+                json.dumps(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": msg_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "model": model_id,
+                            "content": [],
+                            "stop_reason": None,
+                            "stop_sequence": None,
+                            "usage": {"input_tokens": max(1, int(in_tokens)), "output_tokens": 0},
+                        },
+                    }
+                ),
+                event="message_start",
+            )
+
+        def _close_open_block() -> None:
+            nonlocal block_index, open_block_type
+            if open_block_type is None:
+                return
+            self._write_sse(json.dumps({"type": "content_block_stop", "index": block_index}), event="content_block_stop")
+            block_index += 1
+            open_block_type = None
+
+        def _emit_anthropic_events(events: list[tuple[str, Any]], in_tokens: int) -> None:
+            nonlocal block_index, open_block_type, emitted_any_block
+            if not events:
+                return
+            _ensure_message_start(in_tokens)
+            for kind, payload in events:
+                if kind == "reasoning" and payload:
+                    if open_block_type != "thinking":
+                        _close_open_block()
+                        self._write_sse(
+                            json.dumps(
+                                {
+                                    "type": "content_block_start",
+                                    "index": block_index,
+                                    "content_block": {
+                                        "type": "thinking",
+                                        "thinking": "",
+                                        "signature": _THINKING_PLACEHOLDER_SIGNATURE,
+                                    },
+                                }
+                            ),
+                            event="content_block_start",
+                        )
+                        open_block_type = "thinking"
+                        emitted_any_block = True
                     self._write_sse(
-                        json.dumps({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                        json.dumps(
+                            {
+                                "type": "content_block_delta",
+                                "index": block_index,
+                                "delta": {"type": "thinking_delta", "thinking": payload},
+                            }
+                        ),
+                        event="content_block_delta",
+                    )
+                elif kind == "content" and payload:
+                    if open_block_type != "text":
+                        _close_open_block()
+                        self._write_sse(
+                            json.dumps(
+                                {
+                                    "type": "content_block_start",
+                                    "index": block_index,
+                                    "content_block": {"type": "text", "text": ""},
+                                }
+                            ),
+                            event="content_block_start",
+                        )
+                        open_block_type = "text"
+                        emitted_any_block = True
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                "type": "content_block_delta",
+                                "index": block_index,
+                                "delta": {"type": "text_delta", "text": payload},
+                            }
+                        ),
+                        event="content_block_delta",
+                    )
+                elif kind == "tool_call":
+                    _close_open_block()
+                    emitted_tool_calls.append(payload)
+                    emitted_any_block = True
+                    parsed_input = _parse_tool_input(payload["function"]["arguments"])
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                "type": "content_block_start",
+                                "index": block_index,
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": payload["id"],
+                                    "name": payload["function"]["name"],
+                                    "input": {},
+                                },
+                            }
+                        ),
                         event="content_block_start",
                     )
-                self._write_sse(
-                    json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": delta.text}}),
-                    event="content_block_delta",
-                )
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                "type": "content_block_delta",
+                                "index": block_index,
+                                "delta": {
+                                    "type": "input_json_delta",
+                                    "partial_json": json.dumps(parsed_input, sort_keys=True),
+                                },
+                            }
+                        ),
+                        event="content_block_delta",
+                    )
+                    self._write_sse(json.dumps({"type": "content_block_stop", "index": block_index}), event="content_block_stop")
+                    block_index += 1
 
-        prompt_tokens, samples = self.server.proxy._sample_turn(
-            session_id=session_id,
-            messages=messages,
-            tools=tools,
-            max_tokens=max_tokens,
-            num_samples=1,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            stop=stop_sequences,
-            seed=None,
-            thinking=thinking_mode,
-            preserve_thinking=self.server.proxy._preserve_thinking,
-            on_delta=_on_anthropic_delta if use_live_stream else None,
-        )
+        def _on_anthropic_delta(delta: SampleDelta) -> None:
+            if delta.index != 0:
+                return
+            delta_prompt_tokens = getattr(delta, "prompt_tokens", None)
+            in_toks = int(delta_prompt_tokens) if isinstance(delta_prompt_tokens, int) and delta_prompt_tokens > 0 else estimated_input_tokens
+            if delta.text:
+                _emit_anthropic_events(parser.feed(delta.text), in_toks)
+
+        keepalive_ctx = self._sse_keepalive() if stream else contextlib.nullcontext()
+        with keepalive_ctx:
+            prompt_tokens, samples = self.server.proxy._sample_turn(
+                session_id=session_id,
+                messages=messages,
+                tools=tools,
+                max_tokens=max_tokens,
+                num_samples=1,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                stop=stop_sequences,
+                seed=None,
+                thinking=thinking_mode,
+                preserve_thinking=self.server.proxy._preserve_thinking,
+                on_delta=_on_anthropic_delta if use_live_stream else None,
+            )
         smp = samples[0]
         msg = _sample_message(smp)
         blocks, stop_reason, stop_sequence = _anthropic_blocks_and_stop(smp, msg, stop_sequences)
@@ -1285,37 +1789,23 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if use_live_stream:
-            if not self._sse_started:
-                self._start_sse()
-                self._write_sse(
-                    json.dumps(
-                        {
-                            "type": "message_start",
-                            "message": {
-                                "id": msg_id,
-                                "type": "message",
-                                "role": "assistant",
-                                "model": model_id,
-                                "content": [],
-                                "stop_reason": None,
-                                "stop_sequence": None,
-                                "usage": {"input_tokens": input_tokens, "output_tokens": 0},
-                            },
-                        }
-                    ),
-                    event="message_start",
-                )
-            if text_block_open:
-                self._write_sse(json.dumps({"type": "content_block_stop", "index": 0}), event="content_block_stop")
-                self._emit_anthropic_blocks([b for b in blocks if b["type"] == "tool_use"], start_index=1)
-            else:
+            _emit_anthropic_events(parser.finish(), input_tokens or estimated_input_tokens)
+            _close_open_block()
+            _ensure_message_start(input_tokens or estimated_input_tokens)
+            if emitted_tool_calls:
+                self.server.proxy._reconcile_streamed_tool_ids(session_id, 0, emitted_tool_calls)
+            if not emitted_any_block:
                 self._emit_anthropic_blocks(blocks, start_index=0)
+            else:
+                remaining_tools = [b for b in blocks if b["type"] == "tool_use"][len(emitted_tool_calls) :]
+                if remaining_tools:
+                    self._emit_anthropic_blocks(remaining_tools, start_index=block_index)
             self._write_sse(
                 json.dumps(
                     {
                         "type": "message_delta",
                         "delta": {"stop_reason": stop_reason, "stop_sequence": stop_sequence},
-                        "usage": {"output_tokens": output_tokens},
+                        "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
                     }
                 ),
                 event="message_delta",
@@ -1381,6 +1871,8 @@ class SnapshotProxy:
         auth_token: str | None = None,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+        sse_keepalive_s: float = DEFAULT_SSE_KEEPALIVE_S,
+        max_session_heads: int = DEFAULT_MAX_SESSION_HEADS,
         own_snapshot: bool = False,
     ) -> None:
         if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
@@ -1393,7 +1885,15 @@ class SnapshotProxy:
             raise ValueError(f"max_concurrency must be a positive integer, got {max_concurrency!r}.")
         if isinstance(request_timeout_s, bool) or not isinstance(request_timeout_s, (int, float)) or not math.isfinite(request_timeout_s) or request_timeout_s <= 0:
             raise ValueError(f"request_timeout_s must be a positive finite number, got {request_timeout_s!r}.")
-        if auth_token is not None:
+        if isinstance(sse_keepalive_s, bool) or not isinstance(sse_keepalive_s, (int, float)) or not math.isfinite(sse_keepalive_s) or sse_keepalive_s <= 0:
+            raise ValueError(f"sse_keepalive_s must be a positive finite number, got {sse_keepalive_s!r}.")
+        if isinstance(max_session_heads, bool) or not isinstance(max_session_heads, int) or max_session_heads < 1:
+            raise ValueError(f"max_session_heads must be a positive integer, got {max_session_heads!r}.")
+        if auth_token is None:
+            env_token = os.environ.get("GRAD_PROXY_TOKEN")
+            if env_token is not None and env_token.strip():
+                auth_token = env_token.strip()
+        else:
             if not isinstance(auth_token, str) or not auth_token.strip():
                 raise ValueError("auth_token must be a non-empty string or None.")
             auth_token = auth_token.strip()
@@ -1407,6 +1907,8 @@ class SnapshotProxy:
         self._auth_token: str | None = auth_token
         self._max_concurrency = max_concurrency
         self._request_timeout_s = float(request_timeout_s)
+        self._sse_keepalive_s = float(sse_keepalive_s)
+        self._max_session_heads = max_session_heads
         self._thinking: str | None = str(thinking_mode) if thinking_mode is not None else None
         self._preserve_thinking = preserve_thinking
         self._default_max_tokens = default_max_tokens
@@ -1509,6 +2011,32 @@ class SnapshotProxy:
                 self._sessions[session_id] = state
             return state
 
+    def _starts_in_think(self, thinking_mode: str | None) -> bool:
+        if thinking_mode == "off":
+            return False
+        trainer = getattr(self._snapshot, "trainer", None)
+        rev = getattr(trainer, "template_revision", None)
+        return isinstance(rev, str) and rev.startswith(("qwen3.5@", "qwen3.6@", "qwen3.8@"))
+
+    def _reconcile_streamed_tool_ids(self, session_id: str, sample_idx: int, streamed_calls: Sequence[Mapping[str, Any]]) -> None:
+        """Align the stored head's tool call IDs with what live streaming emitted so Turn-2
+        ``continue`` matches when clients echo the streamed tool call IDs."""
+        state = self._get_session(session_id)
+        with state.data_lock:
+            if sample_idx >= len(state.heads):
+                return
+            head = state.heads[sample_idx]
+            for msgs in (head.last_messages, head.traj.messages):
+                if not msgs:
+                    continue
+                last = msgs[-1]
+                existing = last.get("tool_calls")
+                if not isinstance(existing, list):
+                    continue
+                for i, streamed in enumerate(streamed_calls):
+                    if i < len(existing) and isinstance(existing[i], dict):
+                        existing[i]["id"] = str(streamed["id"])
+
     def _sample_turn(
         self,
         *,
@@ -1532,8 +2060,8 @@ class SnapshotProxy:
             with state.data_lock:
                 for head in state.heads:
                     if head.last_tools == tools and _messages_extend(head.last_messages, messages):
-                        matched = head
-                        break
+                        if matched is None or len(head.last_messages) > len(matched.last_messages):
+                            matched = head
             fresh_prompt: dict[str, Any] = {"messages": messages}
             if tools:
                 fresh_prompt["tools"] = tools
@@ -1670,7 +2198,8 @@ class SnapshotProxy:
                             continuable=(raw_reason == "stop" and bool(sampled_tokens)),
                         )
                     )
-                state.heads = new_heads
+                remaining = [h for h in state.heads if h is not matched]
+                state.heads = (new_heads + remaining)[: self._max_session_heads]
             return prompt_tokens, samples
 
     def trajectories(self, session_id: str | None = None) -> list[Trajectory]:

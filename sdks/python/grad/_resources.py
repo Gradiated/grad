@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import builtins
-import typing
 import json
+import math
 import os
 import shutil
 import sys
 import tempfile
+import typing
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -20,10 +21,11 @@ from . import _helpers as h
 from . import _progress
 from ._errors import (
     APIConnectionError,
+    ArtifactImportFailedError,
     EvalFailedError,
     GradAPIError,
-    ArtifactImportFailedError,
     ImportFailedError,
+    InvalidResponseError,
     NotFoundError,
     RateLimitError,
     RunFailedError,
@@ -730,6 +732,13 @@ class Runs(_Resource):
 
     def resume(self, run_id: str, *, max_cost_usd: float | None = None) -> Run:
         """Resume a stopped, failed or cancelled run from its latest checkpoint (optionally raise the cap)."""
+        if max_cost_usd is not None and (
+            isinstance(max_cost_usd, bool)
+            or not isinstance(max_cost_usd, (int, float))
+            or not math.isfinite(max_cost_usd)
+            or max_cost_usd <= 0
+        ):
+            raise ValueError(f"max_cost_usd must be a positive number, got {max_cost_usd!r}.")
         body = {} if max_cost_usd is None else {"max_cost_usd": max_cost_usd}
         return Run.from_api(self._wire.resume_run(run_id, body), self._client)
 
@@ -1156,13 +1165,16 @@ class Artifacts(_Resource):
         ref: Any,
         path: str | os.PathLike[str] | None = None,
         *,
-        format: str = "peft",
+        format: str | None = None,
         overwrite: bool = False,
         timeout: float | None = None,
     ) -> Path:
         """Download an artifact, verifying its SHA-256 while streaming (nothing is buffered in memory).
 
-        * ``format="peft"`` (default): extract into directory ``path``, checking every file
+        * ``format=None`` / ``"auto"`` (default): auto-dispatches from ``art.format`` —
+          ``"peft"`` for ``peft_lora`` / ``merged_safetensors``, ``"files"`` for routers,
+          embeddings, cartridges, decision/reward/reference bundles.
+        * ``format="peft"``: extract into directory ``path``, checking every file
           against the bundle manifest; the result loads with
           ``vllm serve <base> --enable-lora --max-lora-rank 32 --lora-modules name=<path>``
           (or is merged weights). Raise ``--max-lora-rank`` to the adapter's ``r`` above 32: vLLM
@@ -1176,9 +1188,13 @@ class Artifacts(_Resource):
         A checksum mismatch or an unsafe archive entry deletes the partial download and raises.
         """
         art = self.get(ref)
+        if format is None or format == "auto":
+            resolved_format = "peft" if art.format in (None, "peft_lora", "merged_safetensors") else "files"
+        else:
+            resolved_format = format
         name = h.safe_file_name(str(art.name))
         filename = f"{name}-{art.version}.grad.tar.gz"
-        plan = h.plan_download(path, fmt=format, filename=filename, overwrite=overwrite)
+        plan = h.plan_download(path, fmt=resolved_format, filename=filename, overwrite=overwrite)
         resp = self._wire.download_artifact(art.ref, timeout=timeout or max(self._client._transport.timeout, 120.0))
         writer = h.HashingWriter(plan.temp_dir, f".{name}.")
         url = str(resp.url)
@@ -1522,35 +1538,115 @@ class Media(_Resource):
     ) -> MediaObject:
         """Upload an image (PNG/JPEG/WebP) or WAV audio blob via ``POST /v1/media``.
 
-        Accepts a :class:`grad.Image`, :class:`grad.Audio`, file path (``str`` / ``Path``),
-        or raw ``bytes``. Idempotent per workspace by SHA-256.
+        Accepts a :class:`grad.Image`, :class:`grad.Audio`, :class:`grad.MediaObject`,
+        ``data:`` URI, ``grad://media/<id>`` / ``med_...`` ref, file path (``str`` / ``Path``),
+        or raw ``bytes``. Already-uploaded refs short-circuit without a network POST; binary
+        uploads send raw bytes with ``Content-Type`` directly when supported by the transport.
+        Idempotent per workspace by SHA-256.
         """
-        from .media import Audio, Image
+        from ._transport import new_idempotency_key
+        from .media import Audio, Image, _extract_media_id
+
+        if isinstance(source, MediaObject):
+            return source
+
+        raw_bytes: bytes
+        resolved_kind: str
+        resolved_mime: str
 
         if isinstance(source, Image):
-            payload = {"kind": "image", "mime": source.mime, "data": source.b64}
+            if source.media_id is not None:
+                return MediaObject(
+                    id=source.media_id,
+                    kind="image",
+                    mime=source.mime or "image/png",
+                    size_bytes=len(source.data),
+                    _client=self._client,
+                )
+            raw_bytes, resolved_kind, resolved_mime = source.data, "image", source.mime or "image/png"
         elif isinstance(source, Audio):
-            payload = {"kind": "audio", "mime": "audio/wav", "data": source.b64}
+            if source.media_id is not None:
+                return MediaObject(
+                    id=source.media_id,
+                    kind="audio",
+                    mime="audio/wav",
+                    size_bytes=len(source.data),
+                    _client=self._client,
+                )
+            raw_bytes, resolved_kind, resolved_mime = source.data, "audio", "audio/wav"
         elif isinstance(source, (bytes, bytearray, memoryview)):
             raw = bytes(source)
             is_wav = kind == "audio" or mime == "audio/wav" or (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE")
             if is_wav:
                 aud = Audio.from_bytes(raw)
-                payload = {"kind": "audio", "mime": "audio/wav", "data": aud.b64}
+                raw_bytes, resolved_kind, resolved_mime = aud.data, "audio", "audio/wav"
             else:
                 img = Image.from_bytes(raw, mime=mime)
-                payload = {"kind": "image", "mime": img.mime, "data": img.b64}
+                assert img.mime is not None
+                raw_bytes, resolved_kind, resolved_mime = img.data, "image", img.mime
         elif isinstance(source, (str, Path)):
-            p = Path(source)
-            is_wav = kind == "audio" or mime == "audio/wav" or p.suffix.lower() == ".wav"
-            if is_wav:
-                aud = Audio.from_file(p)
-                payload = {"kind": "audio", "mime": "audio/wav", "data": aud.b64}
+            if isinstance(source, str):
+                existing_id = _extract_media_id(source)
+                if existing_id is not None:
+                    return self.get(existing_id)
+                if source.startswith("data:"):
+                    if source.lower().startswith("data:audio/") or kind == "audio" or mime == "audio/wav":
+                        aud = Audio.from_data_uri(source)
+                        raw_bytes, resolved_kind, resolved_mime = aud.data, "audio", "audio/wav"
+                    else:
+                        img = Image.from_data_uri(source)
+                        assert img.mime is not None
+                        raw_bytes, resolved_kind, resolved_mime = img.data, "image", img.mime
+                else:
+                    p = Path(source)
+                    is_wav = kind == "audio" or mime == "audio/wav" or p.suffix.lower() == ".wav"
+                    if is_wav:
+                        aud = Audio.from_file(p)
+                        raw_bytes, resolved_kind, resolved_mime = aud.data, "audio", "audio/wav"
+                    else:
+                        img = Image.from_file(p, mime=mime)
+                        assert img.mime is not None
+                        raw_bytes, resolved_kind, resolved_mime = img.data, "image", img.mime
             else:
-                img = Image.from_file(p, mime=mime)
-                payload = {"kind": "image", "mime": img.mime, "data": img.b64}
+                p = Path(source)
+                is_wav = kind == "audio" or mime == "audio/wav" or p.suffix.lower() == ".wav"
+                if is_wav:
+                    aud = Audio.from_file(p)
+                    raw_bytes, resolved_kind, resolved_mime = aud.data, "audio", "audio/wav"
+                else:
+                    img = Image.from_file(p, mime=mime)
+                    assert img.mime is not None
+                    raw_bytes, resolved_kind, resolved_mime = img.data, "image", img.mime
         else:
-            raise TypeError(f"media.upload expects Image, Audio, Path, str, or bytes; got {type(source).__name__}.")
+            raise TypeError(f"media.upload expects Image, Audio, MediaObject, Path, str, or bytes; got {type(source).__name__}.")
+
+        transport = getattr(self._client, "_transport", None)
+        if transport is not None and callable(getattr(transport, "_execute", None)):
+            url = transport.url("/v1/media")
+            hdrs = transport._headers(
+                accept="application/json",
+                content_type=resolved_mime,
+                extra={"Idempotency-Key": new_idempotency_key()},
+                auth=True,
+            )
+            resp = transport._execute("POST", url, headers=hdrs, timeout=transport.timeout, body=raw_bytes)
+            data = transport._read("POST", url, resp)
+            try:
+                parsed = json.loads(data.decode("utf-8"))
+            except ValueError:
+                snippet = " ".join(data.decode("utf-8", errors="replace").split())[:200]
+                raise InvalidResponseError(
+                    f"Expected JSON from POST {url} (HTTP {resp.status_code}) but got: {snippet!r}.",
+                    method="POST",
+                    url=url,
+                    status=resp.status_code,
+                    request_id=resp.headers.get("x-request-id"),
+                ) from None
+            return MediaObject.from_api(parsed, self._client)
+
+        import base64
+
+        payload = {"kind": resolved_kind, "mime": resolved_mime, "data": base64.b64encode(raw_bytes).decode("ascii")}
         return MediaObject.from_api(self._wire.upload_media(payload), self._client)
 
     def get(self, media_id: str) -> MediaObject:

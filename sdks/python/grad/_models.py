@@ -12,10 +12,11 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
 from ._errors import NotAvailableInV0Error, PaginationLoopError, RunFailedError
 from ._format import format_eval_plan, format_eval_summary, format_plan, format_render, format_usage_summary
+from .media import MediaItem
 from .records import Trajectory
 
 if TYPE_CHECKING:
@@ -815,7 +816,7 @@ class Run(APIObject):
         artifact: Artifact = self._need_client().artifacts.get(self.artifact_id)
         return artifact
 
-    def download(self, path: str | Path, *, format: str = "peft", overwrite: bool = False) -> Path:
+    def download(self, path: str | Path, *, format: str | None = None, overwrite: bool = False) -> Path:
         """Download the run's artifact (see ``Artifact.download``)."""
         if not self.artifact_id:
             raise self._no_artifact()
@@ -828,7 +829,9 @@ class Checkpoint(APIObject):
     """A saved training checkpoint; ``promote(name=...)`` keeps it as an artifact."""
 
     id: str
-    run_id: str
+    run_id: str | None = None
+    trainer_id: str | None = None
+    base_model: str | None = None
     step: int = 0
     workspace_id: str | None = None
     attempt: int | None = None
@@ -905,8 +908,8 @@ class Artifact(APIObject):
         self._update_from(self._need_client().artifacts.get(self.id))
         return self
 
-    def download(self, path: str | Path, *, format: str = "peft", overwrite: bool = False) -> Path:
-        """Download and verify (SHA-256); ``format="peft"`` extracts a vLLM-loadable directory."""
+    def download(self, path: str | Path, *, format: str | None = None, overwrite: bool = False) -> Path:
+        """Download and verify (SHA-256); auto-dispatches by ``self.format`` unless ``format`` is set."""
         target: Path = self._need_client().artifacts.download(self.ref, path, format=format, overwrite=overwrite)
         return target
 
@@ -1104,6 +1107,9 @@ class EvalModelSummary(APIObject):
     errors: int = 0
     tokens_per_task: float = 0.0
     cost_per_1k_tasks_usd: float | None = None
+    by_scorer: dict[str, float] = field(default_factory=dict)
+    mean_turns: float | None = None
+    parse_fail_rate: float | None = None
 
     _repr_fields = ("model", "overall", "ci_low", "ci_high")
 
@@ -1258,15 +1264,22 @@ class Eval(APIObject):
         """True once the eval completed, failed or was cancelled."""
         return self.status in TERMINAL_EVAL_STATUSES
 
-    def summary_table(self, by: str | None = None) -> str:
-        """The side-by-side table: overall (95% CI), pass@k, vs baseline, tokens and cost per model."""
+    def summary_table(self, by: str | None = None, *, by_scorer: bool = False) -> str:
+        """The side-by-side table: overall (95% CI), pass@k, vs baseline, optional per-scorer
+        columns (``by_scorer=True``), ``mean_turns`` / ``parse_fail_rate`` (when present),
+        tokens and cost per model."""
         if by not in (None, "model"):
             raise NotAvailableInV0Error(
                 f"summary_table(by={by!r})",
                 "the v0 server reports per-model aggregates only.",
-                alternative="Use ev.results() / ev.outputs() for per-task and per-check scores.",
+                alternative="Use ev.summary_table(by_scorer=True) or ev.results() / ev.outputs() for per-task and per-check scores.",
             )
-        return format_eval_summary(self)
+        summary = list(self.summary or [])
+        has_turns = any(s.mean_turns is not None for s in summary)
+        has_parse_fail = any(s.parse_fail_rate is not None for s in summary)
+        if not by_scorer and not has_turns and not has_parse_fail:
+            return format_eval_summary(self)
+        return _format_eval_summary_extended(self, by_scorer=by_scorer)
 
     def __str__(self) -> str:
         return self.summary_table()
@@ -1503,3 +1516,155 @@ class MediaObject(APIObject):
     def uri(self) -> str:
         """``grad://media/<id>`` URI usable in OpenAI ``image_url.url``."""
         return f"grad://media/{self.id}"
+
+    def to_content_part(self, *, detail: Literal["auto", "low", "high"] | None = None) -> dict[str, Any]:
+        """Build an OpenAI ``image_url`` or ``input_audio`` content part referencing this upload."""
+        if self.kind == "audio":
+            return {"type": "input_audio", "input_audio": {"media_id": self.id, "format": "wav"}}
+        inner: dict[str, Any] = {"url": self.uri}
+        if detail is not None:
+            inner["detail"] = detail
+        return {"type": "image_url", "image_url": inner}
+
+    def to_media_item(self) -> MediaItem:
+        """Build a wire :class:`grad.MediaItem` referencing this upload."""
+        if self.kind == "audio":
+            return MediaItem(kind="audio", mime=self.mime or "audio/wav", media_id=self.id)
+        if self.kind == "image":
+            return MediaItem(kind="image", mime=self.mime or None, media_id=self.id)
+        raise ValueError(f"Unsupported MediaObject kind {self.kind!r}; expected 'image' or 'audio'.")
+
+
+def _fmt_pct(value: Any) -> str:
+    return f"{value * 100:.1f}%" if isinstance(value, (int, float)) else "—"
+
+
+def _fmt_usd(value: Any) -> str:
+    if not isinstance(value, (int, float)):
+        return "—"
+    return f"${value:,.2f}" if value >= 0.01 or value == 0 else f"${value:.4f}"
+
+
+def _fmt_table(headers: Sequence[str], rows: Sequence[Sequence[str]], right: set[int]) -> str:
+    widths = [max(len(h), *(len(r[i]) for r in rows)) if rows else len(h) for i, h in enumerate(headers)]
+
+    def line(cells: Sequence[str]) -> str:
+        return "  ".join(c.rjust(widths[i]) if i in right else c.ljust(widths[i]) for i, c in enumerate(cells)).rstrip()
+
+    return "\n".join([line(headers), *(line(r) for r in rows)])
+
+
+def _extract_scorer_map(s: EvalModelSummary) -> dict[str, float]:
+    if s.by_scorer:
+        return {str(k): float(v) for k, v in s.by_scorer.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    for key in ("by_scorer", "scores", "scorer_means"):
+        raw_map = s.raw.get(key)
+        if isinstance(raw_map, Mapping):
+            return {str(k): float(v) for k, v in raw_map.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    return {}
+
+
+def _format_eval_summary_extended(ev: Eval, *, by_scorer: bool) -> str:
+    summary = list(ev.summary or [])
+    source = ev.task_source or {}
+    head = (
+        f"{ev.name} · {ev.status} · {len(summary)} model(s) · samples={ev.samples} · temperature={ev.temperature}"
+        f" · {source.get('dataset', '?')} v{source.get('version', '?')}"
+    )
+    if not summary:
+        return head + "\n(no summary yet: wait() for the eval to complete)"
+
+    scorer_by_model: dict[str, dict[str, float]] = {s.model: _extract_scorer_map(s) for s in summary}
+    turns_by_model: dict[str, float | None] = {s.model: s.mean_turns for s in summary}
+    parse_fail_by_model: dict[str, float | None] = {s.model: s.parse_fail_rate for s in summary}
+
+    if by_scorer and not any(scorer_by_model.values()) and ev._client is not None:
+        score_sums: dict[str, dict[str, float]] = {}
+        score_counts: dict[str, dict[str, int]] = {}
+        turn_sums: dict[str, float] = {}
+        turn_counts: dict[str, int] = {}
+        pf_sums: dict[str, float] = {}
+        pf_turns: dict[str, float] = {}
+        for out in ev.outputs():
+            model = out.model or ""
+            if not model:
+                continue
+            for k, v in (out.scores or {}).items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    score_sums.setdefault(model, {})[k] = score_sums.get(model, {}).get(k, 0.0) + float(v)
+                    score_counts.setdefault(model, {})[k] = score_counts.get(model, {}).get(k, 0) + 1
+            traj = out.raw.get("trajectory")
+            if isinstance(traj, Mapping) and isinstance(traj.get("turns"), (int, float)) and not isinstance(traj.get("turns"), bool):
+                tval = float(traj["turns"])
+                turn_sums[model] = turn_sums.get(model, 0.0) + tval
+                turn_counts[model] = turn_counts.get(model, 0) + 1
+                tmetrics = traj.get("metrics")
+                if isinstance(tmetrics, Mapping) and isinstance(tmetrics.get("parse_failures"), (int, float)):
+                    pf_sums[model] = pf_sums.get(model, 0.0) + float(tmetrics["parse_failures"])
+                    pf_turns[model] = pf_turns.get(model, 0.0) + tval
+        for model, sums in score_sums.items():
+            counts = score_counts.get(model, {})
+            scorer_by_model[model] = {k: sums[k] / counts[k] for k in sums if counts.get(k, 0) > 0}
+        for model, cnt in turn_counts.items():
+            if turns_by_model.get(model) is None and cnt > 0:
+                turns_by_model[model] = turn_sums[model] / cnt
+        for model, ttot in pf_turns.items():
+            if parse_fail_by_model.get(model) is None and ttot > 0:
+                parse_fail_by_model[model] = pf_sums.get(model, 0.0) / ttot
+
+    scorer_names: list[str] = []
+    if by_scorer:
+        rubric_order = [str(item["name"]) for item in (ev.rubric or []) if isinstance(item, Mapping) and item.get("name")]
+        seen_names: set[str] = set()
+        for name in rubric_order:
+            if any(name in m for m in scorer_by_model.values()) and name not in seen_names:
+                scorer_names.append(name)
+                seen_names.add(name)
+        for m in scorer_by_model.values():
+            for name in sorted(m):
+                if name not in seen_names:
+                    scorer_names.append(name)
+                    seen_names.add(name)
+
+    show_turns = any(v is not None for v in turns_by_model.values())
+    show_parse_fail = any(v is not None for v in parse_fail_by_model.values())
+
+    def k_of(key: str) -> int | None:
+        digits = "".join(ch for ch in str(key).rsplit("@", 1)[-1] if ch.isdigit())
+        return int(digits) if digits else None
+
+    def pass_at(s: EvalModelSummary, k: int) -> Any:
+        for key, value in (s.pass_at_k or {}).items():
+            if k_of(key) == k:
+                return value
+        return None
+
+    ks = sorted({kv for s in summary for key in (s.pass_at_k or {}) if (kv := k_of(key)) is not None} or {1})
+    headers: list[str] = ["Model", "overall (95% CI)", *[f"pass@{k}" for k in ks], "vs baseline", *scorer_names]
+    if show_turns:
+        headers.append("mean_turns")
+    if show_parse_fail:
+        headers.append("parse_fail_rate")
+    headers.extend(["tokens/task", "cost/1k tasks", "errors"])
+
+    rows: list[list[str]] = []
+    for s in summary:
+        vs = s.vs_baseline
+        vs_text = f"{vs['delta'] * 100:+.1f} ({vs['ci_low'] * 100:+.1f}–{vs['ci_high'] * 100:+.1f})" if vs else "—"
+        row: list[str] = [
+            s.model,
+            f"{_fmt_pct(s.overall)} ({s.ci_low * 100:.1f}–{s.ci_high * 100:.1f})",
+            *[_fmt_pct(pass_at(s, k)) for k in ks],
+            vs_text,
+            *[_fmt_pct(scorer_by_model.get(s.model, {}).get(name)) for name in scorer_names],
+        ]
+        if show_turns:
+            tv = turns_by_model.get(s.model)
+            row.append(f"{tv:.2f}" if isinstance(tv, (int, float)) else "—")
+        if show_parse_fail:
+            pv = parse_fail_by_model.get(s.model)
+            row.append(_fmt_pct(pv))
+        row.extend([f"{s.tokens_per_task:,.0f}", _fmt_usd(s.cost_per_1k_tasks_usd), str(s.errors)])
+        rows.append(row)
+
+    return head + "\n\n" + _fmt_table(headers, rows, right=set(range(1, len(headers))))

@@ -69,7 +69,7 @@ class CompactionTests(unittest.TestCase):
         compactor = ContextCompactor(
             max_context_tokens=100,
             compact_at=0.8,
-            keep_recent_turns=2,
+            keep_recent_turns=1,
             max_tool_output_chars=20,
             strategy="truncate_tools",
         )
@@ -140,19 +140,22 @@ class CompactionTests(unittest.TestCase):
         res = compactor.compact(msgs)
         self.assertTrue(res.compacted)
         self.assertEqual(res.strategy, "sliding_window")
-        # Suffix must NOT open with orphaned role="tool": assistant(c2) is kept with tool(c2)
+        # Suffix must NOT open with orphaned role="tool": assistant(c2) is kept with tool(c2),
+        # and compaction marker merges into prefix user message so there are no consecutive role="user" messages.
         self.assertEqual(res.messages[0]["role"], "system")
         self.assertEqual(res.messages[1]["role"], "user")
-        self.assertIn("Conversation history compacted", res.messages[2]["content"])
-        self.assertIn("search", res.messages[2]["content"])
-        self.assertEqual(res.messages[3]["role"], "assistant")
-        self.assertEqual(res.messages[4]["role"], "tool")
+        self.assertIn("task", res.messages[1]["content"])
+        self.assertIn("Conversation history compacted", res.messages[1]["content"])
+        self.assertIn("search", res.messages[1]["content"])
+        self.assertEqual(res.messages[2]["role"], "assistant")
+        self.assertEqual(res.messages[3]["role"], "tool")
 
-        # keep_recent_turns=0 compacts everything after prefix
+        # keep_recent_turns=0 compacts everything after prefix (merged into prefix user turn)
         c0 = ContextCompactor(max_context_tokens=20, compact_at=0.5, keep_recent_turns=0, strategy="sliding_window")
         r0 = c0.compact(msgs, force=True)
         self.assertTrue(r0.compacted)
-        self.assertEqual(len(r0.messages), 3)
+        self.assertEqual(len(r0.messages), 2)
+        self.assertIn("Conversation history compacted", r0.messages[1]["content"])
 
     def test_summarize_strategy_and_fallbacks(self) -> None:
         seen: list[list[dict[str, Any]]] = []
@@ -179,8 +182,9 @@ class CompactionTests(unittest.TestCase):
         self.assertTrue(res.compacted)
         self.assertEqual(res.strategy, "summarize")
         self.assertEqual(len(seen), 1)
-        self.assertIn("[Conversation summary]", res.messages[1]["content"])
-        self.assertIn("Found 3 matching rows", res.messages[1]["content"])
+        self.assertIn("[Conversation summary]", res.messages[0]["content"])
+        self.assertIn("Found 3 matching rows", res.messages[0]["content"])
+        self.assertEqual(res.messages[1]["content"], "latest")
 
         # Raising summarizer falls back cleanly to sliding_window
         def bad_summarizer(_older: list[dict[str, Any]]) -> str:

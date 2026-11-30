@@ -31,7 +31,7 @@ import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, overload
 
 from . import _aio
 from ._errors import NotAvailableInV0Error, ScorerError
@@ -358,30 +358,115 @@ class GroupScorer:
 
     is_local = True
 
+    @overload
+    def __init__(
+        self,
+        name: str,
+        fn: Callable[..., Any],
+        weight: float = 1.0,
+        /,
+        *,
+        requirements: Sequence[str] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        name: str,
+        /,
+        *,
+        fn: Callable[..., Any],
+        weight: float = 1.0,
+        requirements: Sequence[str] | None = None,
+    ) -> None: ...
+
+    @overload
     def __init__(
         self,
         fn: Callable[..., Any],
         name: str | None = None,
         weight: float = 1.0,
+        /,
         *,
         requirements: Sequence[str] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        fn: Callable[..., Any],
+        /,
+        *,
+        name: str | None = None,
+        weight: float = 1.0,
+        requirements: Sequence[str] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        *,
+        name: str | None = None,
+        fn: Callable[..., Any],
+        weight: float = 1.0,
+        requirements: Sequence[str] | None = None,
+    ) -> None: ...
+
+    def __init__(
+        self,
+        name_or_fn: str | Callable[..., Any] | None = None,
+        fn_or_name: Callable[..., Any] | str | None = None,
+        weight: float = 1.0,
+        *,
+        name: str | None = None,
+        fn: Callable[..., Any] | None = None,
+        requirements: Sequence[str] | None = None,
     ) -> None:
-        if not callable(fn):
-            raise TypeError(f"GroupScorer fn must be callable, got {type(fn).__name__}.")
-        if name is None:
-            inferred = _infer_callable_name(fn)
+        resolved_name: str | None = name
+        resolved_fn: Any = fn
+        if name_or_fn is not None:
+            if isinstance(name_or_fn, str):
+                if resolved_name is not None:
+                    raise TypeError("GroupScorer got multiple values for argument 'name'.")
+                resolved_name = name_or_fn
+                if fn_or_name is not None:
+                    if resolved_fn is not None:
+                        raise TypeError("GroupScorer got multiple values for argument 'fn'.")
+                    resolved_fn = fn_or_name
+            elif callable(name_or_fn):
+                if resolved_fn is not None:
+                    raise TypeError("GroupScorer got multiple values for argument 'fn'.")
+                resolved_fn = name_or_fn
+                if fn_or_name is not None:
+                    if not isinstance(fn_or_name, str):
+                        raise TypeError(f"GroupScorer name must be a str, got {type(fn_or_name).__name__}.")
+                    if resolved_name is not None:
+                        raise TypeError("GroupScorer got multiple values for argument 'name'.")
+                    resolved_name = fn_or_name
+            else:
+                raise TypeError(f"GroupScorer fn must be callable, got {type(name_or_fn).__name__}.")
+        elif fn_or_name is not None:
+            raise TypeError("GroupScorer cannot receive a second positional argument without a first.")
+
+        if resolved_fn is None:
+            label = f" '{resolved_name}'" if resolved_name else ""
+            raise ValueError(f"GroupScorer{label} needs fn= (a callable taking (trajectories) or (task, trajectories)).")
+        if not callable(resolved_fn):
+            raise TypeError(f"GroupScorer fn must be callable, got {type(resolved_fn).__name__}.")
+        if resolved_name is None:
+            inferred = _infer_callable_name(resolved_fn)
             if not _NAME_RE.match(inferred):
-                raise ValueError(f"GroupScorer could not infer a valid name from {fn!r}; pass name=... explicitly.")
-            name = inferred
-        self.name = _check_name(name, "GroupScorer")
-        self.fn = fn
+                raise ValueError(f"GroupScorer could not infer a valid name from {resolved_fn!r}; pass name=... explicitly.")
+            resolved_name = inferred
+        self.name = _check_name(resolved_name, "GroupScorer")
+        self.fn = resolved_fn
         self.weight = _check_weight(weight, f"GroupScorer '{self.name}'")
         self.requirements = [str(r) for r in (requirements or [])]
-        self._takes_task = _takes_task(fn, self.name)
+        self._takes_task = _takes_task(resolved_fn, self.name)
 
     def with_weight(self, weight: float) -> GroupScorer:
         """A copy with another weight."""
-        return GroupScorer(self.fn, name=self.name, weight=weight, requirements=self.requirements)
+        return GroupScorer(self.name, fn=self.fn, weight=weight, requirements=self.requirements)
 
     def to_wire_item(self) -> dict[str, Any]:
         """The ``EvalRubricItem`` of an agent eval: a local code item (the SDK posts its scores)."""
