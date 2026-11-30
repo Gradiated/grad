@@ -203,7 +203,7 @@ impl std::fmt::Display for Source {
 }
 
 /// Inputs to configuration resolution.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ConfigInputs {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
@@ -215,6 +215,19 @@ pub struct ConfigInputs {
     pub ignore_env: bool,
     /// Ignore the config file.
     pub ignore_file: bool,
+}
+
+impl std::fmt::Debug for ConfigInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigInputs")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("profile", &self.profile)
+            .field("config_path", &self.config_path)
+            .field("ignore_env", &self.ignore_env)
+            .field("ignore_file", &self.ignore_file)
+            .finish()
+    }
 }
 
 /// Fully resolved configuration.

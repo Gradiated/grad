@@ -188,6 +188,16 @@ class Datum:
     advantages: Any = None
     media: Sequence[MediaItem | Image | Audio | Mapping[str, Any]] | None = None
 
+    def __repr__(self) -> str:
+        n = len(self.tokens) if hasattr(self.tokens, "__len__") else "?"
+        present = [k for k in ("weights", "coefficients", "sampling_logprobs", "advantages") if getattr(self, k) is not None]
+        parts = [f"tokens={n}"]
+        if present:
+            parts.append(f"fields={present}")
+        if self.media:
+            parts.append(f"media={len(self.media)}")
+        return f"Datum({', '.join(parts)})"
+
     def to_dict(self) -> dict[str, Any]:
         """The wire form (tensors base64-encoded)."""
         out: dict[str, Any] = {"tokens": encode_tensor(self.tokens, "int32")}
@@ -865,6 +875,7 @@ class Snapshot:
         thinking: Any = "auto",
         preserve_thinking: bool = False,
         default_max_tokens: int = 1024,
+        auth_token: str | None = None,
     ) -> SnapshotProxy:
         """Start a local OpenAI + Anthropic-compatible capturing proxy backed by this snapshot."""
         from .proxy import SnapshotProxy
@@ -876,6 +887,7 @@ class Snapshot:
             thinking=thinking,
             preserve_thinking=preserve_thinking,
             default_max_tokens=default_max_tokens,
+            auth_token=auth_token,
             own_snapshot=False,
         )
 
@@ -1195,6 +1207,7 @@ class Trainer(APIObject):
         thinking: Any = "auto",
         preserve_thinking: bool = False,
         default_max_tokens: int = 1024,
+        auth_token: str | None = None,
     ) -> SnapshotProxy:
         """Start a local OpenAI + Anthropic-compatible capturing proxy.
 
@@ -1213,6 +1226,7 @@ class Trainer(APIObject):
                 thinking=thinking,
                 preserve_thinking=preserve_thinking,
                 default_max_tokens=default_max_tokens,
+                auth_token=auth_token,
                 own_snapshot=own,
             )
         except BaseException:
@@ -1720,6 +1734,7 @@ class SamplingClient:
         thinking: Any = "auto",
         preserve_thinking: bool = False,
         default_max_tokens: int = 1024,
+        auth_token: str | None = None,
     ) -> SnapshotProxy:
         """Start a local OpenAI + Anthropic-compatible capturing proxy backed by this sampler."""
         return self.trainer.proxy(
@@ -1729,6 +1744,7 @@ class SamplingClient:
             thinking=thinking,
             preserve_thinking=preserve_thinking,
             default_max_tokens=default_max_tokens,
+            auth_token=auth_token,
         )
 
     def close(self, *, abort: bool = False, timeout: float | None = None) -> SamplingClient:

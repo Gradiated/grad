@@ -1,5 +1,7 @@
+import { inspect } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 
+import { Grad } from "../src/client.js";
 import * as errors from "../src/errors.js";
 import {
   APIConnectionError,
@@ -553,5 +555,44 @@ describe("server-sent events", () => {
     const out = [];
     for await (const e of transport(server).sse({ method: "GET", path: "/s" })) out.push(e.data);
     expect(out).toEqual(["a\nb"]);
+  });
+});
+
+describe("secret redaction and actionable hints", () => {
+  it("never exposes apiKey or defaultHeaders in JSON.stringify, Object.entries, or util.inspect", () => {
+    const secret = "grad_ts_super_secret_987654";
+    const t = new Transport({ baseURL: BASE, apiKey: secret, defaultHeaders: { Authorization: `Bearer ${secret}` } });
+    const g = new Grad({ baseURL: BASE, apiKey: secret });
+
+    for (const target of [t, g]) {
+      const jsonOut = JSON.stringify(target);
+      const inspected = inspect(target);
+      const values = JSON.stringify(Object.entries(target));
+      expect(jsonOut).not.toContain(secret);
+      expect(inspected).not.toContain(secret);
+      expect(values).not.toContain(secret);
+    }
+    expect(t.toJSON()).toEqual({ baseURL: BASE, apiKey: "[REDACTED]" });
+    expect(new Transport({ baseURL: BASE }).toJSON()).toEqual({ baseURL: BASE, apiKey: undefined });
+    expect(g.toJSON()).toEqual({ client: "Grad" });
+  });
+
+  it("attaches crisp actionable hints for known error codes", () => {
+    const cases: Array<[number, string, string]> = [
+      [410, "checkpoint_expired", "ttlS: null"],
+      [422, "uncalibrated_model", "lr: 3e-5"],
+      [422, "unsupported_modality", "qwen/qwen3.5-2b"],
+      [422, "sample_only_trainer", "trainers.create"],
+    ];
+    for (const [status, code, want] of cases) {
+      const err = makeAPIError(status, new Headers(), JSON.stringify({ code, detail: `failed: ${code}` }), {
+        method: "POST",
+        url: `${BASE}/v1/trainers`,
+        apiKeyConfigured: true,
+      });
+      expect(err.status).toBe(status);
+      expect(err.code).toBe(code);
+      expect(err.message).toContain(want);
+    }
   });
 });

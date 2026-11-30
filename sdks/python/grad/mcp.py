@@ -24,6 +24,7 @@ import math
 import os
 import subprocess
 import threading
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -35,6 +36,7 @@ from ._version import __version__
 
 __all__ = [
     "HttpMCPClient",
+    "MAX_RESPONSE_BYTES",
     "MCP",
     "MCPClient",
     "MCPError",
@@ -44,6 +46,23 @@ __all__ = [
 
 PROTOCOL_VERSION = "2024-11-05"
 _CLOSE_WAIT_S = 2.0
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+"""Maximum bytes accepted in a single MCP HTTP response or stdio JSON-RPC line (16 MiB)."""
+_MAX_STDERR_LINE_BYTES = 65536
+_SENSITIVE_ENV_VARS = frozenset(
+    {
+        "GRADIATED_API_KEY",
+        "GRAD_API_KEY",
+        "GRAD_WORKER_TOKEN",
+        "GRAD_SECRETS_KEY",
+        "GRAD_PROXY_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "HF_TOKEN",
+    }
+)
 
 
 class MCPError(GradError):
@@ -55,14 +74,17 @@ def _validate_common(
     timeout_s: float,
     max_output_chars: int,
     prefix: str,
-) -> tuple[float, int, str]:
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
+) -> tuple[float, int, str, int]:
     if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError(f"timeout_s must be a positive finite number, got {timeout_s!r}.")
     if isinstance(max_output_chars, bool) or not isinstance(max_output_chars, int) or max_output_chars < 1:
         raise ValueError(f"max_output_chars must be a positive integer, got {max_output_chars!r}.")
+    if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes < 1:
+        raise ValueError(f"max_response_bytes must be a positive integer, got {max_response_bytes!r}.")
     if not isinstance(prefix, str):
         raise TypeError(f"prefix must be a str, got {type(prefix).__name__}.")
-    return float(timeout_s), max_output_chars, prefix
+    return float(timeout_s), max_output_chars, prefix, max_response_bytes
 
 
 def _format_mcp_result(result: Mapping[str, Any], *, max_output_chars: int) -> str:
@@ -179,11 +201,13 @@ class MCPClient:
         deny: Sequence[str] | None = None,
         prefix: str = "",
         max_output_chars: int = 16_000,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
     ) -> None:
-        self.timeout_s, self.max_output_chars, self.prefix = _validate_common(
+        self.timeout_s, self.max_output_chars, self.prefix, self.max_response_bytes = _validate_common(
             timeout_s=timeout_s,
             max_output_chars=max_output_chars,
             prefix=prefix,
+            max_response_bytes=max_response_bytes,
         )
         self.allow: frozenset[str] | None = frozenset(allow) if allow is not None else None
         self.deny: frozenset[str] = frozenset(deny) if deny is not None else frozenset()
@@ -194,6 +218,9 @@ class MCPClient:
         self._closed = False
         self.server_info: dict[str, Any] = {}
         self._known_raw_tools: set[str] = set()
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(prefix={self.prefix!r}, closed={self._closed})"
 
     def __enter__(self) -> MCPClient:
         self._ensure_initialized()
@@ -351,6 +378,7 @@ class StdioMCPClient(MCPClient):
         deny: Sequence[str] | None = None,
         prefix: str = "",
         max_output_chars: int = 16_000,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
     ) -> None:
         if not isinstance(command, str) or not command.strip():
             raise ValueError("command must be a non-empty string.")
@@ -360,6 +388,7 @@ class StdioMCPClient(MCPClient):
             deny=deny,
             prefix=prefix,
             max_output_chars=max_output_chars,
+            max_response_bytes=max_response_bytes,
         )
         self.command = command
         self.args = tuple(str(a) for a in args)
@@ -373,8 +402,17 @@ class StdioMCPClient(MCPClient):
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
 
+    def __repr__(self) -> str:
+        parts = [f"command={self.command!r}"]
+        if self.args:
+            parts.append(f"args={self.args!r}")
+        if self.prefix:
+            parts.append(f"prefix={self.prefix!r}")
+        return f"StdioMCPClient({', '.join(parts)})"
+
     def _connect(self) -> None:
-        child_env = os.environ.copy()
+        # Scrub ambient Grad/cloud secrets from inherited env; explicit caller `env={...}` still applies.
+        child_env = {k: v for k, v in os.environ.items() if k not in _SENSITIVE_ENV_VARS}
         if self.env is not None:
             child_env.update(self.env)
         try:
@@ -409,7 +447,10 @@ class StdioMCPClient(MCPClient):
         if stream is None:  # pragma: no cover - PIPE always sets stderr
             return
         try:
-            for raw in stream:
+            while True:
+                raw = stream.readline(_MAX_STDERR_LINE_BYTES)
+                if not raw:
+                    break
                 line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
                 if line:
                     self._stderr_lines.append(line)
@@ -420,8 +461,16 @@ class StdioMCPClient(MCPClient):
         stream = proc.stdout
         if stream is None:  # pragma: no cover - PIPE always sets stdout
             return
+        exit_error: MCPError | None = None
+        limit = self.max_response_bytes
         try:
-            for raw in stream:
+            while True:
+                raw = stream.readline(limit + 1)
+                if not raw:
+                    break
+                if len(raw) > limit:
+                    exit_error = MCPError(f"MCP stdio response line exceeded {limit} bytes.")
+                    break
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
@@ -449,10 +498,13 @@ class StdioMCPClient(MCPClient):
         except (OSError, ValueError):  # pragma: no cover - closed pipe during teardown
             pass
         finally:
-            rc = proc.poll()
-            tail = " | ".join(list(self._stderr_lines)[-5:])
-            reason = f"MCP stdio server exited (code={rc})" + (f": {tail}" if tail else "")
-            self._fail_all_pending(MCPError(reason))
+            if exit_error is not None:
+                self._fail_all_pending(exit_error)
+            else:
+                rc = proc.poll()
+                tail = " | ".join(list(self._stderr_lines)[-5:])
+                reason = f"MCP stdio server exited (code={rc})" + (f": {tail}" if tail else "")
+                self._fail_all_pending(MCPError(reason))
 
     def _fail_all_pending(self, exc: BaseException) -> None:
         with self._pending_lock:
@@ -557,23 +609,35 @@ class HttpMCPClient(MCPClient):
         deny: Sequence[str] | None = None,
         prefix: str = "",
         max_output_chars: int = 16_000,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
         client: httpx.Client | None = None,
     ) -> None:
         if not isinstance(url, str) or not url.strip():
             raise ValueError("url must be a non-empty string.")
+        cleaned = url.strip()
+        parsed = urllib.parse.urlsplit(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"MCP HTTP url must use http:// or https:// with a host, got {url!r}.")
         super().__init__(
             timeout_s=timeout_s,
             allow=allow,
             deny=deny,
             prefix=prefix,
             max_output_chars=max_output_chars,
+            max_response_bytes=max_response_bytes,
         )
-        self.url = url.strip()
+        self.url = cleaned
         self.headers = dict(headers or {})
-        self._client = client if client is not None else httpx.Client(timeout=self.timeout_s)
+        self._client = client if client is not None else httpx.Client(timeout=self.timeout_s, follow_redirects=False)
         self._owns_client = client is None
         self._session_id: str | None = None
         self._session_lock = threading.Lock()
+
+    def __repr__(self) -> str:
+        parts = [f"url={self.url!r}"]
+        if self.prefix:
+            parts.append(f"prefix={self.prefix!r}")
+        return f"HttpMCPClient({', '.join(parts)})"
 
     def _build_headers(self) -> dict[str, str]:
         hdrs = {
@@ -592,31 +656,49 @@ class HttpMCPClient(MCPClient):
             with self._session_lock:
                 self._session_id = sid
 
-    def _post(self, payload: Mapping[str, Any]) -> httpx.Response:
+    def _post(self, payload: Mapping[str, Any]) -> tuple[httpx.Headers, bytes]:
+        limit = self.max_response_bytes
         try:
-            resp = self._client.post(self.url, json=dict(payload), headers=self._build_headers(), timeout=self.timeout_s)
+            with self._client.stream(
+                "POST",
+                self.url,
+                json=dict(payload),
+                headers=self._build_headers(),
+                timeout=self.timeout_s,
+            ) as resp:
+                self._record_session(resp)
+                buf = bytearray()
+                for chunk in resp.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > limit:
+                        raise MCPError(f"MCP HTTP response exceeded {limit} bytes.")
+                status = resp.status_code
+                headers = resp.headers
+                raw = bytes(buf)
+        except MCPError:
+            raise
         except httpx.TimeoutException as exc:
             raise MCPError(f"MCP HTTP request to {self.url} timed out after {self.timeout_s:g}s.") from exc
         except httpx.HTTPError as exc:
             raise MCPError(f"MCP HTTP transport error for {self.url}: {exc}") from exc
-        self._record_session(resp)
-        if not (200 <= resp.status_code < 300):
-            body = resp.text[:400]
-            raise MCPError(f"MCP HTTP server returned status {resp.status_code}: {body}")
-        return resp
+        if not (200 <= status < 300):
+            body = raw.decode("utf-8", errors="replace")[:400]
+            raise MCPError(f"MCP HTTP server returned status {status}: {body}")
+        return headers, raw
 
     def _cleanup_failed_connect(self) -> None:
         with self._session_lock:
             self._session_id = None
 
-    def _extract_response(self, resp: httpx.Response, req_id: int) -> Any:
-        ctype = (resp.headers.get("content-type") or "").lower()
+    def _extract_response(self, headers: httpx.Headers, raw: bytes, req_id: int) -> Any:
+        ctype = (headers.get("content-type") or "").lower()
+        text = raw.decode("utf-8", errors="replace")
         messages: list[dict[str, Any]]
         if "text/event-stream" in ctype:
-            messages = _parse_sse_json_messages(resp.text)
+            messages = _parse_sse_json_messages(text)
         else:
             try:
-                parsed = resp.json()
+                parsed = json.loads(text)
             except ValueError as exc:
                 raise MCPError(f"MCP HTTP response was not valid JSON: {exc}") from exc
             if isinstance(parsed, dict):
@@ -648,8 +730,8 @@ class HttpMCPClient(MCPClient):
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             payload["params"] = dict(params)
-        resp = self._post(payload)
-        return self._extract_response(resp, req_id)
+        headers, raw = self._post(payload)
+        return self._extract_response(headers, raw, req_id)
 
     def _notify(self, method: str, params: Mapping[str, Any] | None = None) -> None:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
@@ -687,6 +769,7 @@ class MCP:
         deny: Sequence[str] | None = None,
         prefix: str = "",
         max_output_chars: int = 16_000,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
     ) -> StdioMCPClient:
         """Connect to a local MCP server over stdio."""
         return StdioMCPClient(
@@ -699,6 +782,7 @@ class MCP:
             deny=deny,
             prefix=prefix,
             max_output_chars=max_output_chars,
+            max_response_bytes=max_response_bytes,
         )
 
     @staticmethod
@@ -711,6 +795,7 @@ class MCP:
         deny: Sequence[str] | None = None,
         prefix: str = "",
         max_output_chars: int = 16_000,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
         client: httpx.Client | None = None,
     ) -> HttpMCPClient:
         """Connect to a Streamable HTTP MCP server."""
@@ -722,5 +807,6 @@ class MCP:
             deny=deny,
             prefix=prefix,
             max_output_chars=max_output_chars,
+            max_response_bytes=max_response_bytes,
             client=client,
         )

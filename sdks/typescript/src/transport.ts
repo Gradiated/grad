@@ -171,6 +171,13 @@ export const parseRetryAfterMs = (
 export const CLOUD_TRAINING_UNAVAILABLE =
   "Gradiated Cloud training isn't available yet; run `grad local up` or point at your server with --base-url or GRADIATED_BASE_URL.";
 
+const CODE_HINTS: Record<string, string> = {
+  checkpoint_expired: "Checkpoint expired; pass a longer ttlS or call checkpoints.update(id, { ttlS: null }) to keep it permanent.",
+  uncalibrated_model: "Pass an explicit learning rate, e.g. { lr: 3e-5 }.",
+  unsupported_modality: "Use a multimodal model such as 'qwen/qwen3.5-2b' (vision) or 'google/gemma-4-e2b-it' (vision + audio).",
+  sample_only_trainer: "This session was opened in mode 'sample'; open a training session with client.trainers.create(...) to run training ops.",
+};
+
 const hostOf = (url: string): string | undefined => {
   try {
     return new URL(url).hostname;
@@ -229,6 +236,11 @@ export const makeAPIError = (
   if (status === 401 && !ctx.apiKeyConfigured) {
     hint =
       " No API key is configured: set GRADIATED_API_KEY, pass `apiKey`, or run `grad login`.";
+  } else {
+    const codeHint = CODE_HINTS[code];
+    if (codeHint !== undefined && !detail.includes(codeHint)) {
+      hint = ` ${codeHint}`;
+    }
   }
   const message = `${ctx.method} ${ctx.url} returned ${status} ${code}${detail ? `: ${detail}` : ""}${hint}${requestId ? ` (request_id ${requestId})` : ""}`;
   const ErrorClass = errorClassFor(status, code);
@@ -513,14 +525,16 @@ export interface TransportLike {
   sse(spec: RequestSpec, options?: SSEOptions): AsyncGenerator<ServerSentEvent, void, undefined>;
 }
 
+const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
+
 export class Transport implements TransportLike {
   readonly baseURL: string;
   private readonly origin: string;
-  private readonly apiKey: TransportOptions["apiKey"];
+  readonly #apiKey: TransportOptions["apiKey"];
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
   private readonly fetchImpl: typeof fetch;
-  private readonly defaultHeaders: Record<string, string>;
+  readonly #defaultHeaders: Record<string, string>;
   private readonly userAgent: string | undefined;
   private readonly sleep: Sleep;
   private readonly random: () => number;
@@ -541,7 +555,7 @@ export class Transport implements TransportLike {
     }
     this.baseURL = options.baseURL.replace(/\/+$/, "");
     this.origin = parsed.origin;
-    this.apiKey = options.apiKey;
+    this.#apiKey = options.apiKey;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetries = Math.max(0, options.maxRetries ?? DEFAULT_MAX_RETRIES);
     const fetchImpl = options.fetch ?? globalThis.fetch;
@@ -551,10 +565,21 @@ export class Transport implements TransportLike {
       });
     }
     this.fetchImpl = fetchImpl;
-    this.defaultHeaders = options.defaultHeaders ?? {};
+    this.#defaultHeaders = options.defaultHeaders ?? {};
     this.userAgent = options.userAgent ?? defaultUserAgent();
     this.sleep = options.sleep ?? defaultSleep;
     this.random = options.random ?? Math.random;
+  }
+
+  toJSON(): { baseURL: string; apiKey: string | undefined } {
+    return {
+      baseURL: this.baseURL,
+      apiKey: this.#apiKey ? "[REDACTED]" : undefined,
+    };
+  }
+
+  [INSPECT_CUSTOM](): { baseURL: string; apiKey: string | undefined } {
+    return this.toJSON();
   }
 
   buildURL(spec: RequestSpec): string {
@@ -573,7 +598,7 @@ export class Transport implements TransportLike {
   }
 
   private async resolveKey(): Promise<string | undefined> {
-    const key = typeof this.apiKey === "function" ? await this.apiKey() : this.apiKey;
+    const key = typeof this.#apiKey === "function" ? await this.#apiKey() : this.#apiKey;
     return key === "" ? undefined : key;
   }
 
@@ -584,7 +609,7 @@ export class Transport implements TransportLike {
   }
 
   private async headersFor(spec: RequestSpec, options: RequestOptions | undefined): Promise<{ headers: Headers; authed: boolean }> {
-    const headers = new Headers(this.defaultHeaders);
+    const headers = new Headers(this.#defaultHeaders);
     if (this.userAgent) headers.set("User-Agent", this.userAgent);
     headers.set("Accept", spec.accept ?? "application/json");
     const key = await this.resolveKey();

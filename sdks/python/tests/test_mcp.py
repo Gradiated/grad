@@ -523,6 +523,92 @@ for raw in sys.stdin:
                 self.assertEqual(c.server_info.get("serverInfo"), {"name": "sse-ok"})
                 self.assertEqual(c.list_tools(), [])
 
+    def test_stdio_scrubs_sensitive_env_and_respects_explicit_env(self) -> None:
+        import os
+        from unittest import mock
+
+        env_server = textwrap.dedent(
+            """
+            import json, os, sys
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                msg = json.loads(line)
+                rid = msg.get("id")
+                method = msg.get("method")
+                if method == "initialize":
+                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"serverInfo": {"name": "env-test"}}}) + "\\n")
+                elif method == "tools/call":
+                    keys = ["GRADIATED_API_KEY", "GRAD_API_KEY", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HF_TOKEN", "SAFE_TEST_VAR"]
+                    seen = {k: os.environ.get(k) for k in keys}
+                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(seen)}]}}) + "\\n")
+                sys.stdout.flush()
+            """
+        )
+        fake_env = {
+            "GRADIATED_API_KEY": "dummy",
+            "GRAD_API_KEY": "dummy",
+            "AWS_SECRET_ACCESS_KEY": "dummy",
+            "OPENAI_API_KEY": "dummy",
+            "ANTHROPIC_API_KEY": "dummy",
+            "HF_TOKEN": "dummy",
+            "SAFE_TEST_VAR": "keep_me",
+        }
+        with mock.patch.dict(os.environ, fake_env):
+            # Default env=None scrubs all sensitive vars but keeps safe ones
+            with MCP.stdio(sys.executable, ["-c", env_server]) as c:
+                seen = json.loads(c.call_tool("dump", {}))
+                self.assertIsNone(seen["GRADIATED_API_KEY"])
+                self.assertIsNone(seen["GRAD_API_KEY"])
+                self.assertIsNone(seen["AWS_SECRET_ACCESS_KEY"])
+                self.assertIsNone(seen["OPENAI_API_KEY"])
+                self.assertIsNone(seen["ANTHROPIC_API_KEY"])
+                self.assertIsNone(seen["HF_TOKEN"])
+                self.assertEqual(seen["SAFE_TEST_VAR"], "keep_me")
+
+            # Explicit caller env={"HF_TOKEN": "explicit_val"} is preserved
+            with MCP.stdio(sys.executable, ["-c", env_server], env={"HF_TOKEN": "explicit_val"}) as c2:
+                seen2 = json.loads(c2.call_tool("dump", {}))
+                self.assertEqual(seen2["HF_TOKEN"], "explicit_val")
+                self.assertIsNone(seen2["GRADIATED_API_KEY"])
+                self.assertNotIn("explicit_val", repr(c2))
+
+    def test_http_url_scheme_validation_and_response_size_caps(self) -> None:
+        for bad_url in ("file:///etc/passwd", "ftp://example.com/mcp", "javascript:alert(1)", "http://"):
+            with self.subTest(url=bad_url), self.assertRaises(ValueError):
+                MCP.http(bad_url)
+        with self.assertRaises(ValueError):
+            MCP.http("https://mcp.example/v1", max_response_bytes=0)
+
+        # Secret-safe repr never leaks headers
+        hclient = MCP.http("https://mcp.example/v1", headers={"Authorization": "Bearer secret_mcp_tok"}, prefix="m_")
+        self.assertNotIn("secret_mcp_tok", repr(hclient))
+        self.assertIn("https://mcp.example/v1", repr(hclient))
+        hclient.close()
+
+        # Oversized HTTP response rejected with MCPError
+        big_payload = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"data": "x" * 1024}})
+        with httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(200, text=big_payload))) as hc:
+            with self.assertRaises(MCPError) as ctx:
+                MCP.http("http://mcp.local/mcp", client=hc, max_response_bytes=256).list_tools()
+            self.assertIn("exceeded 256 bytes", str(ctx.exception))
+
+        # Oversized stdio line rejected with MCPError
+        big_stdio_server = textwrap.dedent(
+            """
+            import json, sys
+            for raw in sys.stdin:
+                msg = json.loads(raw)
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"big": "y" * 2048}}) + "\\n")
+                sys.stdout.flush()
+            """
+        )
+        with self.assertRaises(MCPError) as ctx2:
+            with MCP.stdio(sys.executable, ["-c", big_stdio_server], max_response_bytes=256) as c:
+                c.list_tools()
+        self.assertIn("exceeded 256 bytes", str(ctx2.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

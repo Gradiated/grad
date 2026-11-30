@@ -358,13 +358,19 @@ mod tests {
 
     #[test]
     fn debug_never_prints_the_key() {
-        let c = Client::builder()
+        let builder = Client::builder()
             .ignore_env(true)
             .ignore_config_file(true)
             .base_url("http://127.0.0.1:1")
-            .api_key("grad_super_secret")
-            .build()
-            .unwrap();
+            .api_key("grad_super_secret");
+        let builder_dbg = format!("{:?}", builder);
+        assert!(
+            !builder_dbg.contains("grad_super_secret"),
+            "{}",
+            builder_dbg
+        );
+        assert!(builder_dbg.contains("REDACTED"));
+        let c = builder.build().unwrap();
         let dbg = format!("{:?} {:?}", c, c.resolved_config());
         assert!(!dbg.contains("grad_super_secret"), "{}", dbg);
         assert!(dbg.contains("REDACTED"));

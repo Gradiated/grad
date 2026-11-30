@@ -341,6 +341,18 @@ func (c *Client) BaseURL() string { return c.baseURL }
 // APIKeyConfigured reports whether requests carry a bearer token.
 func (c *Client) APIKeyConfigured() bool { return c.apiKey != "" }
 
+// String returns a redacted representation so fmt printing never leaks the API key.
+func (c *Client) String() string {
+	key := "none"
+	if c.apiKey != "" {
+		key = "[REDACTED]"
+	}
+	return fmt.Sprintf("grad.Client{baseURL:%q, apiKey:%s}", c.baseURL, key)
+}
+
+// GoString returns a redacted Go-syntax representation so fmt %#v never leaks the API key.
+func (c *Client) GoString() string { return c.String() }
+
 // api returns the generated client, or the configuration error.
 func (c *Client) api() (*generated.Client, error) {
 	if c.configErr != nil {

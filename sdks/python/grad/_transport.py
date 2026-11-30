@@ -32,7 +32,7 @@ from typing import IO, Any
 
 import httpx
 
-from ._config import ResolvedConfig
+from ._config import ResolvedConfig, is_loopback
 from ._errors import (
     APIConnectionError,
     APITimeoutError,
@@ -208,9 +208,12 @@ class Transport:
                 url=url,
                 cause=exc,
             )
+        if is_loopback(self.base_url):
+            hint = "Is grad running? Start locally with `grad local up` or set GRADIATED_BASE_URL."
+        else:
+            hint = "Check GRADIATED_BASE_URL (or Grad(base_url=...)); for a local stack run `grad local up`."
         return APIConnectionError(
-            f"Cannot reach grad-server at {self.base_url} ({where}): {type(exc).__name__}: {exc}. Check GRADIATED_BASE_URL "
-            "(or Grad(base_url=...)); for a local stack run `grad local up`.",
+            f"Cannot reach grad-server at {self.base_url} ({where}): {type(exc).__name__}: {exc}. {hint}",
             method=method,
             url=url,
             cause=exc,

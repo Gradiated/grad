@@ -13,6 +13,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import stat
 import urllib.parse
 import warnings
 from dataclasses import dataclass, field
@@ -31,7 +32,12 @@ DEFAULT_PROFILE = "default"
 def default_config_path(env: Mapping[str, str] | None = None) -> Path:
     """Location of the ``grad login`` config file for this environment."""
     env = os.environ if env is None else env
-    base = env.get("XDG_CONFIG_HOME") or str(Path(env.get("HOME") or Path.home()) / ".config")
+    xdg = env.get("XDG_CONFIG_HOME")
+    if xdg and Path(xdg).is_absolute():
+        base = xdg
+    else:
+        home = env.get("HOME") or env.get("USERPROFILE")
+        base = str(Path(home) / ".config") if home else str(Path.home() / ".config")
     return Path(base) / "gradiated" / "config.json"
 
 
@@ -91,6 +97,10 @@ def _load_profile(path: Path, profile: str, *, required: bool) -> dict[str, Any]
         return {}
     except OSError as exc:
         raise GradConfigError(f"Cannot read grad config file {path}: {exc}") from None
+    if not text.strip():
+        if required:
+            raise GradConfigError(f"Profile '{profile}' is not in {path} (profiles: none).")
+        return {}
     try:
         data = json.loads(text)
     except ValueError as exc:
@@ -106,6 +116,17 @@ def _load_profile(path: Path, profile: str, *, required: bool) -> dict[str, Any]
         return {}
     if not isinstance(entry, dict):
         raise GradConfigError(f"Malformed profile '{profile}' in {path}: expected an object.")
+    if entry.get("api_key") and os.name == "posix":
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError:
+            mode = 0
+        if mode & 0o077:
+            warnings.warn(
+                f"grad config file {path} has permissions {oct(mode)}; run `chmod 600 {path}` to protect saved API keys.",
+                UserWarning,
+                stacklevel=3,
+            )
     return entry
 
 

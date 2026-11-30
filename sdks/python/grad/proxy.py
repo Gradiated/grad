@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import copy
 import contextlib
+import hmac
 import http.server
 import ipaddress
 import json
 import math
+import re
 import socket
 import threading
 import time
@@ -38,10 +40,20 @@ from .trainers import LONG_POLL_S, SAMPLE_DEADLINE_S, Sample, _values
 if TYPE_CHECKING:
     from .trainers import Snapshot
 
-__all__ = ["MAX_BODY_BYTES", "SnapshotProxy"]
+__all__ = ["DEFAULT_MAX_CONCURRENCY", "DEFAULT_REQUEST_TIMEOUT_S", "MAX_BODY_BYTES", "SnapshotProxy"]
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
 """Maximum accepted HTTP request body size (16 MiB)."""
+DEFAULT_MAX_CONCURRENCY = 64
+"""Default maximum concurrent proxy request threads."""
+DEFAULT_REQUEST_TIMEOUT_S = 30.0
+"""Default per-connection socket timeout in seconds."""
+_MAX_TRAILER_LINES = 64
+_SECRET_RE = re.compile(r"(?i)(Bearer\s+)[^\s\"']+|(grad_[A-Za-z0-9_-]{8,})")
+
+
+def _sanitize_error_message(message: str) -> str:
+    return _SECRET_RE.sub(lambda m: f"{m.group(1)}[REDACTED]" if m.group(1) else "[REDACTED]", message)
 
 _OP_ERROR_STATUS: dict[str, tuple[int, str]] = {
     "invalid_continuation": (422, "invalid_request_error"),
@@ -65,16 +77,17 @@ class _ProxyHTTPError(Exception):
 
 
 def _map_grad_error(exc: GradError) -> _ProxyHTTPError:
+    msg = _sanitize_error_message(str(exc))
     if isinstance(exc, WaitTimeoutError):
-        return _ProxyHTTPError(504, str(exc), error_type="timeout_error", code=exc.code or "timeout")
+        return _ProxyHTTPError(504, msg, error_type="timeout_error", code=exc.code or "timeout")
     if isinstance(exc, TrainerOpError):
         status, etype = _OP_ERROR_STATUS.get(exc.code or "", (502, "api_error"))
-        return _ProxyHTTPError(status, str(exc), error_type=etype, code=exc.code or "trainer_op_error")
+        return _ProxyHTTPError(status, msg, error_type=etype, code=exc.code or "trainer_op_error")
     if isinstance(exc, GradAPIError):
         status = exc.status if exc.status is not None and 400 <= exc.status < 600 else 502
         etype = "invalid_request_error" if 400 <= status < 500 else "api_error"
-        return _ProxyHTTPError(status, str(exc), error_type=etype, code=exc.code or "api_error")
-    return _ProxyHTTPError(502, str(exc), error_type="api_error", code=exc.code or "grad_error")
+        return _ProxyHTTPError(status, msg, error_type=etype, code=exc.code or "api_error")
+    return _ProxyHTTPError(502, msg, error_type="api_error", code=exc.code or "grad_error")
 
 
 # ----------------------------------------------------------------- translation helpers
@@ -510,7 +523,7 @@ def _parse_bool(value: Any, name: str, default: bool) -> bool:
 
 def _is_loopback_host(host: str) -> bool:
     cleaned = host.strip().strip("[]").lower()
-    if cleaned == "localhost":
+    if cleaned == "localhost" or cleaned.endswith(".localhost"):
         return True
     if not cleaned:
         return False
@@ -518,6 +531,23 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(cleaned).is_loopback
     except ValueError:
         return False
+
+
+def _is_valid_loopback_host_header(raw_host: str | None) -> bool:
+    """Validate an incoming HTTP ``Host`` header against DNS rebinding when bound to loopback."""
+    if not raw_host:
+        return False
+    value = raw_host.strip()
+    if not value or any(ch.isspace() or ch in "/\\@" for ch in value):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{value}")
+        parsed.port  # noqa: B018 - validates optional port
+    except ValueError:
+        return False
+    if not parsed.hostname or parsed.path or parsed.query or parsed.fragment:
+        return False
+    return _is_loopback_host(parsed.hostname)
 
 
 def _is_ipv6_host(host: str) -> bool:
@@ -598,6 +628,24 @@ class _SessionState:
     heads: list[_BranchHead] = field(default_factory=list)
 
 
+_OVERLOADED_BODY = json.dumps(
+    {"error": {"message": "Proxy concurrency limit reached; retry shortly.", "type": "overloaded_error", "code": "overloaded"}}
+).encode("utf-8")
+_OVERLOADED_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Content-Type: application/json; charset=utf-8\r\n"
+    + f"Content-Length: {len(_OVERLOADED_BODY)}\r\n".encode("ascii")
+    + b"Connection: close\r\n\r\n"
+    + _OVERLOADED_BODY
+)
+
+
+def _reject_overloaded(request: Any) -> None:
+    with contextlib.suppress(OSError):
+        request.settimeout(2.0)
+        request.sendall(_OVERLOADED_RESPONSE)
+
+
 class _ProxyServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -605,14 +653,36 @@ class _ProxyServer(http.server.ThreadingHTTPServer):
 
     def __init__(self, server_address: tuple[str, int], proxy: SnapshotProxy) -> None:
         self.proxy = proxy
+        self._sem = threading.BoundedSemaphore(proxy._max_concurrency)
         if _is_ipv6_host(server_address[0]):
             self.address_family = socket.AF_INET6
         super().__init__(server_address, _ProxyRequestHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._sem.acquire(blocking=False):
+            _reject_overloaded(request)
+            self.close_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
 
 
 class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: _ProxyServer
+
+    def setup(self) -> None:
+        self.request.settimeout(self.server.proxy._request_timeout_s)
+        super().setup()
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -623,6 +693,30 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _is_anthropic_route(self, path: str) -> bool:
         return path == "/v1/messages"
+
+    def _check_guards(self) -> None:
+        proxy = self.server.proxy
+        if proxy._loopback and not _is_valid_loopback_host_header(self.headers.get("Host")):
+            raise _ProxyHTTPError(403, "Forbidden: invalid Host header.", error_type="permission_error", code="forbidden_host")
+        expected = proxy._auth_token
+        if expected is not None:
+            supplied: str | None = None
+            auth_hdr = self.headers.get("Authorization")
+            if auth_hdr:
+                parts = auth_hdr.strip().split(None, 1)
+                if len(parts) == 2 and parts[0].lower() == "bearer":
+                    supplied = parts[1].strip()
+            if supplied is None:
+                api_key_hdr = self.headers.get("x-api-key")
+                if api_key_hdr is not None:
+                    supplied = api_key_hdr.strip()
+            if not supplied or not hmac.compare_digest(supplied, expected):
+                raise _ProxyHTTPError(
+                    401,
+                    "Unauthorized: missing or invalid proxy auth token.",
+                    error_type="authentication_error",
+                    code="unauthorized",
+                )
 
     def _session_id(self) -> str:
         for header in ("X-Grad-Session", "X-Session-Id"):
@@ -652,10 +746,16 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 raise _ProxyHTTPError(400, "Invalid chunk size in Transfer-Encoding: chunked body.")
             chunk_size = int(size_part, 16)
             if chunk_size == 0:
+                trailers = 0
                 while True:
                     trailer = self.rfile.readline(65536)
                     if not trailer or trailer in (b"\r\n", b"\n"):
                         break
+                    if not trailer.endswith(b"\n"):
+                        raise _ProxyHTTPError(400, "Malformed chunked request trailer.")
+                    trailers += 1
+                    if trailers > _MAX_TRAILER_LINES:
+                        raise _ProxyHTTPError(400, "Too many chunked request trailers.")
                 return b"".join(chunks)
             total += chunk_size
             if total > limit:
@@ -751,43 +851,46 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = self._clean_path()
         try:
+            self._check_guards()
             if path == "/v1/models":
                 self._send_json(200, self.server.proxy._models_payload())
                 return
             self._send_error(_ProxyHTTPError(404, f"Unknown endpoint GET {path}", error_type="not_found_error"), anthropic=False)
-        except (BrokenPipeError, ConnectionResetError):
+        except _ProxyHTTPError as err:
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, TimeoutError):
+                self._send_error(err, anthropic=False)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             return
 
     def do_POST(self) -> None:  # noqa: N802
         self._sse_started = False
         path = self._clean_path()
         is_anthropic = self._is_anthropic_route(path)
-        if path not in ("/v1/chat/completions", "/v1/messages"):
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                self._send_error(_ProxyHTTPError(404, f"Unknown endpoint POST {path}", error_type="not_found_error"), anthropic=is_anthropic)
-            return
         try:
+            self._check_guards()
+            if path not in ("/v1/chat/completions", "/v1/messages"):
+                raise _ProxyHTTPError(404, f"Unknown endpoint POST {path}", error_type="not_found_error")
             body = self._read_json_body()
             session_id = self._session_id()
             if is_anthropic:
                 self._handle_anthropic_messages(session_id, body)
             else:
                 self._handle_openai_chat(session_id, body)
-        except (BrokenPipeError, ConnectionResetError):
-            return
         except _ProxyHTTPError as err:
             if not self._sse_started:
-                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError, TimeoutError):
                     self._send_error(err, anthropic=is_anthropic)
         except GradError as exc:
             if not self._sse_started:
-                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError, TimeoutError):
                     self._send_error(_map_grad_error(exc), anthropic=is_anthropic)
-        except Exception as exc:
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            return
+        except Exception:
             if not self._sse_started:
-                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError, TimeoutError):
                     self._send_error(
-                        _ProxyHTTPError(500, f"{type(exc).__name__}: {exc}", error_type="internal_error"),
+                        _ProxyHTTPError(500, "Internal proxy error.", error_type="internal_error"),
                         anthropic=is_anthropic,
                     )
 
@@ -1077,6 +1180,9 @@ class SnapshotProxy:
         preserve_thinking: bool = False,
         default_max_tokens: int = 1024,
         max_body_bytes: int = MAX_BODY_BYTES,
+        auth_token: str | None = None,
+        max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+        request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
         own_snapshot: bool = False,
     ) -> None:
         if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
@@ -1085,12 +1191,24 @@ class SnapshotProxy:
             raise ValueError(f"default_max_tokens must be a positive integer, got {default_max_tokens!r}.")
         if isinstance(max_body_bytes, bool) or not isinstance(max_body_bytes, int) or max_body_bytes < 1:
             raise ValueError(f"max_body_bytes must be a positive integer, got {max_body_bytes!r}.")
+        if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency < 1:
+            raise ValueError(f"max_concurrency must be a positive integer, got {max_concurrency!r}.")
+        if isinstance(request_timeout_s, bool) or not isinstance(request_timeout_s, (int, float)) or not math.isfinite(request_timeout_s) or request_timeout_s <= 0:
+            raise ValueError(f"request_timeout_s must be a positive finite number, got {request_timeout_s!r}.")
+        if auth_token is not None:
+            if not isinstance(auth_token, str) or not auth_token.strip():
+                raise ValueError("auth_token must be a non-empty string or None.")
+            auth_token = auth_token.strip()
         if not isinstance(preserve_thinking, bool):
             raise ValueError(f"preserve_thinking must be a bool, got {preserve_thinking!r}.")
         thinking_mode = _thinking(thinking) if thinking is not None else None
         self.snapshot = snapshot
         self._snapshot = snapshot
         self._host = host
+        self._loopback = _is_loopback_host(host)
+        self._auth_token: str | None = auth_token
+        self._max_concurrency = max_concurrency
+        self._request_timeout_s = float(request_timeout_s)
         self._thinking: str | None = str(thinking_mode) if thinking_mode is not None else None
         self._preserve_thinking = preserve_thinking
         self._default_max_tokens = default_max_tokens
@@ -1101,10 +1219,10 @@ class SnapshotProxy:
         self._sessions: dict[str, _SessionState] = {}
         self._closed = False
         self._close_lock = threading.Lock()
-        if not _is_loopback_host(host):
+        if not self._loopback and self._auth_token is None:
             warnings.warn(
-                f"SnapshotProxy is bound to non-loopback host {host!r} without authentication; "
-                "any reachable client can sample from your snapshot and spend trainer budget.",
+                f"SnapshotProxy is bound to non-loopback host {host!r} without auth_token; "
+                "pass auth_token=... (or set GRAD_PROXY_TOKEN) so reachable clients cannot spend trainer budget.",
                 UserWarning,
                 stacklevel=2,
             )

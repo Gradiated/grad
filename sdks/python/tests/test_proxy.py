@@ -1317,5 +1317,170 @@ class ProxyErrorsAndWiringTests(unittest.TestCase):
             self.assertEqual(trajs[0].metrics.get("resets"), 1.0)
 
 
+class ProxySecurityHardeningTests(unittest.TestCase):
+    def test_dns_rebinding_host_header_rejected_on_loopback(self) -> None:
+        snap = FakeProxySnapshot()
+        with SnapshotProxy(snap) as proxy:  # type: ignore[arg-type]
+            # Allowed loopback Host headers
+            for valid_host in (f"127.0.0.1:{proxy._port}", f"localhost:{proxy._port}", "127.0.0.1", "localhost", "[::1]:8080"):
+                r_ok = httpx.get(f"{proxy.base_url}/v1/models", headers={"Host": valid_host})
+                self.assertEqual(r_ok.status_code, 200, f"expected 200 for Host={valid_host!r}")
+
+            # Rejected attacker / malformed Host headers (DNS rebinding)
+            for bad_host in ("evil.com", f"evil.com:{proxy._port}", "127.0.0.1.evil.com", "user@localhost", "localhost/bad"):
+                r_get = httpx.get(f"{proxy.base_url}/v1/models", headers={"Host": bad_host})
+                self.assertEqual(r_get.status_code, 403, f"expected 403 GET for Host={bad_host!r}")
+                r_post = httpx.post(
+                    f"{proxy.openai_url}/chat/completions",
+                    headers={"Host": bad_host},
+                    json={"messages": [{"role": "user", "content": "hi"}]},
+                )
+                self.assertEqual(r_post.status_code, 403, f"expected 403 POST for Host={bad_host!r}")
+                r_ant = httpx.post(
+                    f"{proxy.anthropic_url}/v1/messages",
+                    headers={"Host": bad_host},
+                    json={"messages": [{"role": "user", "content": "hi"}]},
+                )
+                self.assertEqual(r_ant.status_code, 403)
+                self.assertEqual(r_ant.json()["type"], "error")
+            self.assertEqual(len(snap.calls), 0)
+
+    def test_auth_token_enforced_and_never_leaked(self) -> None:
+        snap = FakeProxySnapshot()
+        token = "proxy_secret_tok_987654"
+        with SnapshotProxy(snap, auth_token=token) as proxy:  # type: ignore[arg-type]
+            self.assertNotIn(token, repr(proxy))
+            # Missing / wrong token -> 401
+            self.assertEqual(httpx.get(f"{proxy.base_url}/v1/models").status_code, 401)
+            self.assertEqual(httpx.get(f"{proxy.base_url}/v1/models", headers={"Authorization": "Bearer wrong"}).status_code, 401)
+            r_ant_unauth = httpx.post(
+                f"{proxy.anthropic_url}/v1/messages",
+                headers={"x-api-key": "wrong"},
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(r_ant_unauth.status_code, 401)
+            self.assertEqual(r_ant_unauth.json()["type"], "error")
+
+            # Bearer token accepted
+            r_ok1 = httpx.get(f"{proxy.base_url}/v1/models", headers={"Authorization": f"Bearer {token}"})
+            self.assertEqual(r_ok1.status_code, 200)
+            # x-api-key accepted
+            r_ok2 = httpx.post(
+                f"{proxy.anthropic_url}/v1/messages",
+                headers={"x-api-key": token},
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(r_ok2.status_code, 200)
+
+        with self.assertRaises(ValueError):
+            SnapshotProxy(snap, auth_token="   ")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            SnapshotProxy(snap, max_concurrency=0)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            SnapshotProxy(snap, request_timeout_s=0)  # type: ignore[arg-type]
+
+        # Non-loopback bind with auth_token does NOT emit unauthenticated warning
+        import warnings as _warnings
+
+        with _warnings.catch_warnings(record=True) as caught:
+            _warnings.simplefilter("always")
+            with SnapshotProxy(snap, host="0.0.0.0", auth_token=token) as p_all:  # type: ignore[arg-type]
+                self.assertEqual(httpx.get(f"{p_all.base_url}/v1/models", headers={"Authorization": f"Bearer {token}"}).status_code, 200)
+        self.assertEqual([w for w in caught if "non-loopback" in str(w.message)], [])
+
+    def test_bounded_concurrency_rejects_overflow_with_503(self) -> None:
+        gate = threading.Event()
+        entered = threading.Event()
+        snap = FakeProxySnapshot()
+        orig_sample = snap.sample
+
+        def blocking_sample(prompts: Any, **kwargs: Any) -> Any:
+            entered.set()
+            gate.wait(timeout=5.0)
+            return orig_sample(prompts, **kwargs)
+
+        snap.sample = blocking_sample  # type: ignore[method-assign]
+        with SnapshotProxy(snap, max_concurrency=1) as proxy:  # type: ignore[arg-type]
+            first_status: list[int] = []
+
+            def run_first() -> None:
+                r = httpx.post(f"{proxy.openai_url}/chat/completions", json={"messages": [{"role": "user", "content": "slow"}]})
+                first_status.append(r.status_code)
+
+            t = threading.Thread(target=run_first)
+            t.start()
+            self.assertTrue(entered.wait(timeout=3.0))
+            try:
+                r_over = httpx.get(f"{proxy.base_url}/v1/models", timeout=3.0)
+                self.assertEqual(r_over.status_code, 503)
+                self.assertEqual(r_over.json()["error"]["code"], "overloaded")
+            finally:
+                gate.set()
+                t.join(timeout=5.0)
+            self.assertEqual(first_status, [200])
+            # Slot released cleanly after first request finishes
+            self.assertEqual(httpx.get(f"{proxy.base_url}/v1/models").status_code, 200)
+
+    def test_slowloris_timeout_and_error_sanitization(self) -> None:
+        import socket as _socket
+
+        snap = FakeProxySnapshot()
+        orig_sample = snap.sample
+
+        def exploding_sample(prompts: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("boom at /etc/secret/path with grad_live_secret_12345678")
+
+        snap.sample = exploding_sample  # type: ignore[method-assign]
+        with SnapshotProxy(snap, request_timeout_s=0.15) as proxy:  # type: ignore[arg-type]
+            # 1) Internal exception details & paths/tokens are NOT echoed to clients
+            r_err = httpx.post(f"{proxy.openai_url}/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(r_err.status_code, 500)
+            msg = r_err.json()["error"]["message"]
+            self.assertEqual(msg, "Internal proxy error.")
+            self.assertNotIn("/etc/secret/path", msg)
+            self.assertNotIn("grad_live_secret", msg)
+
+            # 2) GradError containing a bearer token redacts the token
+            snap.sample = orig_sample  # type: ignore[method-assign]
+            snap.replies = [GradError("upstream failed with Bearer top_secret_xyz and grad_live_abcdef1234")]
+            r_g = httpx.post(f"{proxy.openai_url}/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(r_g.status_code, 502)
+            gmsg = r_g.json()["error"]["message"]
+            self.assertNotIn("top_secret_xyz", gmsg)
+            self.assertNotIn("grad_live_abcdef1234", gmsg)
+            self.assertIn("[REDACTED]", gmsg)
+
+            # 3) Slowloris client that stalls mid-headers is disconnected by socket timeout
+            with _socket.create_connection(("127.0.0.1", proxy._port), timeout=2.0) as s:
+                s.settimeout(2.0)
+                s.sendall(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                data = s.recv(1024)
+                self.assertEqual(data, b"")
+
+    def test_cli_proxy_auth_token_flag_and_env(self) -> None:
+        snap = FakeProxySnapshot()
+        fake_trainer = mock.Mock(id="trn_auth", model="qwen/qwen3-8b")
+        captured: dict[str, Any] = {}
+
+        def fake_proxy(**kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return SnapshotProxy(snap, **{k: v for k, v in kwargs.items() if k != "snapshot"})  # type: ignore[arg-type]
+
+        fake_trainer.proxy.side_effect = fake_proxy
+        fake_client = mock.Mock()
+        fake_client.trainers.get.return_value = fake_trainer
+
+        out_buf = io.StringIO()
+        with mock.patch("grad.client.Grad", return_value=fake_client), mock.patch.dict("os.environ", {"GRAD_PROXY_TOKEN": "env_tok_123"}):
+            with contextlib.redirect_stdout(out_buf):
+                rc = grad_cli.proxy_cmd(["--trainer", "trn_auth", "--json"], wait=lambda: None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["auth_token"], "env_tok_123")
+        self.assertNotIn("env_tok_123", out_buf.getvalue())
+
+        with self.assertRaises(grad_cli.UsageError):
+            grad_cli.proxy_cmd(["--trainer", "trn_auth", "--auth-token", "   "], wait=lambda: None)
+
+
 if __name__ == "__main__":
     unittest.main()

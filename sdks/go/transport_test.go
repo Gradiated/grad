@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -490,5 +491,27 @@ func TestUserAgentAndCancellation(t *testing.T) {
 	c3, _ := f.client(grad.WithHTTPClient(hc))
 	if _, err := c3.Models.List(context.Background()); err != nil || c3.API == nil {
 		t.Fatalf("custom http client: %v", err)
+	}
+}
+
+func TestClientStringRedactsAPIKey(t *testing.T) {
+	secret := "grad_go_super_secret_123456"
+	c := grad.NewClient(grad.WithBaseURL("http://127.0.0.1:18787"), grad.WithAPIKey(secret))
+	for _, rendered := range []string{
+		fmt.Sprint(c),
+		fmt.Sprintf("%v", c),
+		fmt.Sprintf("%+v", c),
+		fmt.Sprintf("%#v", c),
+	} {
+		if strings.Contains(rendered, secret) {
+			t.Fatalf("formatted client leaked API key: %s", rendered)
+		}
+		if !strings.Contains(rendered, "[REDACTED]") {
+			t.Fatalf("formatted client should indicate redaction: %s", rendered)
+		}
+	}
+	noKey := grad.NewClient(grad.WithBaseURL("http://127.0.0.1:18787"), grad.WithAPIKey(""))
+	if got := fmt.Sprint(noKey); !strings.Contains(got, "apiKey:none") {
+		t.Fatalf("unset key formatting = %q", got)
 	}
 }

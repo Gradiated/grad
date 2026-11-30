@@ -392,6 +392,11 @@ impl Transport {
         if is_cloud_bare_404(status, obj, url) {
             code = "cloud_training_unavailable".into();
             detail = crate::error::CLOUD_TRAINING_UNAVAILABLE.into();
+        } else if let Some(hint) = code_hint(&code) {
+            if !detail.contains(hint) {
+                detail.push(' ');
+                detail.push_str(hint);
+            }
         }
         let body = ApiErrorBody {
             status,
@@ -562,6 +567,17 @@ fn retry_after_at(h: &HeaderMap, now: SystemTime) -> Option<Duration> {
     Some(at.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
+/// Actionable hint for known error codes when the server detail does not already carry it.
+fn code_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "checkpoint_expired" => Some("Checkpoint expired; pass a longer ttl_s or call checkpoints.update(id, ttl_s=None) to keep it permanent."),
+        "uncalibrated_model" => Some("Pass an explicit learning rate, e.g. AdamW::new(3e-5)."),
+        "unsupported_modality" => Some("Use a multimodal model such as 'qwen/qwen3.5-2b' (vision) or 'google/gemma-4-e2b-it' (vision + audio)."),
+        "sample_only_trainer" => Some("This session was opened in mode='sample'; open a training session with client.trainers().create(...) to run training ops."),
+        _ => None,
+    }
+}
+
 /// Gradiated Cloud doesn't route grad's `/v1` API yet: its bare 404 (no problem `code`) means
 /// Cloud training isn't available, not that a resource is missing.
 fn is_cloud_bare_404(
@@ -587,6 +603,21 @@ mod tests {
         assert!(!is_cloud_bare_404(404, problem.as_object(), &cloud));
         assert!(!is_cloud_bare_404(404, None, &other));
         assert!(!is_cloud_bare_404(502, None, &cloud));
+    }
+
+    #[test]
+    fn actionable_code_hints_cover_known_codes() {
+        assert!(code_hint("checkpoint_expired")
+            .unwrap()
+            .contains("ttl_s=None"));
+        assert!(code_hint("uncalibrated_model").unwrap().contains("3e-5"));
+        assert!(code_hint("unsupported_modality")
+            .unwrap()
+            .contains("qwen/qwen3.5-2b"));
+        assert!(code_hint("sample_only_trainer")
+            .unwrap()
+            .contains("trainers().create"));
+        assert!(code_hint("unknown_code").is_none());
     }
 
     #[test]

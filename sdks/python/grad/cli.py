@@ -319,6 +319,7 @@ def proxy_parser() -> argparse.ArgumentParser:
     p.add_argument("--thinking", choices=("auto", "on", "off"), default="auto", help="Default thinking mode (default: auto)")
     p.add_argument("--preserve-thinking", action="store_true", help="Preserve prior-turn thinking on continue prompts")
     p.add_argument("--default-max-tokens", type=int, default=1024, help="Fallback max_tokens when omitted by a client (default: 1024)")
+    p.add_argument("--auth-token", help="Require Authorization: Bearer <token> or x-api-key (default: $GRAD_PROXY_TOKEN)")
     p.add_argument("--json", action="store_true", help="Print startup metadata as one JSON object")
     return p
 
@@ -344,9 +345,15 @@ def proxy_cmd(argv: Sequence[str], *, wait: Callable[[], None] | None = None) ->
     if args.snapshot is not None and args.snapshot < 1:
         raise UsageError(f"--snapshot must be at least 1, got {args.snapshot}.")
 
-    if not _is_loopback_host(args.host):
+    auth_token = args.auth_token if args.auth_token is not None else os.environ.get("GRAD_PROXY_TOKEN")
+    if auth_token is not None:
+        auth_token = auth_token.strip() or None
+        if args.auth_token is not None and auth_token is None:
+            raise UsageError("--auth-token must be non-empty.")
+
+    if not _is_loopback_host(args.host) and not auth_token:
         print(
-            f"warning: binding grad proxy to non-loopback host {args.host!r} without authentication",
+            f"warning: binding grad proxy to non-loopback host {args.host!r} without --auth-token or GRAD_PROXY_TOKEN",
             file=sys.stderr,
             flush=True,
         )
@@ -378,6 +385,7 @@ def proxy_cmd(argv: Sequence[str], *, wait: Callable[[], None] | None = None) ->
             thinking=args.thinking,
             preserve_thinking=args.preserve_thinking,
             default_max_tokens=args.default_max_tokens,
+            auth_token=auth_token,
         ) as proxy:
             if args.json:
                 print(

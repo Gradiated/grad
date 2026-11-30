@@ -154,6 +154,20 @@ class Trajectory:
     sample_index: int | None = None
     rollout_id: str | None = None
 
+    def __repr__(self) -> str:
+        parts = [f"messages={len(self.messages)}"]
+        if self.turns:
+            parts.append(f"turns={self.turns}")
+        if self.segments:
+            parts.append(f"segments={len(self.segments)}")
+        if self.reward is not None:
+            parts.append(f"reward={self.reward:g}")
+        if self.finish_reason is not None:
+            parts.append(f"finish_reason={self.finish_reason!r}")
+        if self.rollout_id is not None:
+            parts.append(f"rollout_id={self.rollout_id!r}")
+        return f"Trajectory({', '.join(parts)})"
+
     @property
     def failed(self) -> bool:
         """True for an infrastructure failure (``error`` or ``timeout``): dropped from training."""

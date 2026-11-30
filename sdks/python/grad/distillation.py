@@ -1055,6 +1055,13 @@ class OnPolicyDistiller:
         self.renderer = renderer if renderer is not None else student
         self.thinking = thinking
 
+    def __repr__(self) -> str:
+        student_id = getattr(self.student, "id", None) or repr(self.student)
+        return (
+            f"{type(self).__name__}(student={student_id!r}, mode={self.mode!r}, "
+            f"kl_coef={self.kl_coef:g})"
+        )
+
     def _prepare_student_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [dict(m) for m in messages]
 

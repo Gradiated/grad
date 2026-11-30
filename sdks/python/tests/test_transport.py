@@ -348,5 +348,55 @@ class SenderContractTests(unittest.TestCase):
         self.assertEqual(json.dumps({"a": 1}), '{"a": 1}')
 
 
+class ActionableHintsAndReprTests(unittest.TestCase):
+    def test_code_hints_and_loopback_connection_hint(self) -> None:
+        cases = [
+            (410, "checkpoint_expired", "ttl_s=None"),
+            (422, "uncalibrated_model", "AdamW(lr=3e-5)"),
+            (422, "unsupported_modality", "qwen/qwen3.5-2b"),
+            (422, "sample_only_trainer", "trainers.create"),
+        ]
+        for status, code, want in cases:
+            with self.subTest(code=code):
+                client, _, _ = make_client({"GET /v1/base-models": problem(status, code, detail=f"failed: {code}")})
+                with self.assertRaises(grad.GradAPIError) as ctx:
+                    client.models.list()
+                self.assertEqual(ctx.exception.status, status)
+                self.assertEqual(ctx.exception.code, code)
+                self.assertIn(want, str(ctx.exception))
+
+        # Localhost connection error includes actionable grad local up hint
+        local_client, _, _ = make_client({"GET /v1/base-models": refused()}, base_url="http://127.0.0.1:18787")
+        with self.assertRaises(grad.APIConnectionError) as lctx:
+            local_client.models.list()
+        self.assertIn("grad local up", str(lctx.exception))
+
+    def test_informative_secret_safe_reprs(self) -> None:
+        from unittest import mock
+
+        traj = grad.Trajectory(messages=[{"role": "user", "content": "x" * 500}], turns=2, reward=0.75, finish_reason="done", rollout_id="r1")
+        self.assertIn("messages=1", repr(traj))
+        self.assertIn("turns=2", repr(traj))
+        self.assertIn("reward=0.75", repr(traj))
+        self.assertNotIn("xxxxx", repr(traj))
+
+        datum = grad.Datum(tokens=[1, 2, 3, 4], weights=[0.0, 1.0, 1.0, 1.0])
+        self.assertEqual(repr(datum), "Datum(tokens=4, fields=['weights'])")
+
+        comp = grad.ContextCompactor(8192, strategy="sliding_window", keep_recent_turns=6)
+        self.assertIn("ContextCompactor(max_context_tokens=8192", repr(comp))
+        self.assertIn("sliding_window", repr(comp))
+
+        fake_student = mock.Mock(id="trn_demo")
+        fake_teacher = mock.Mock()
+        opd = grad.OnPolicyDistiller(fake_student, fake_teacher, kl_coef=0.5)
+        pd = grad.PromptDistiller(fake_student, system_prompt="secret prompt text", teacher=fake_teacher)
+        sd = grad.SelfDistiller(fake_student, hint_fn=lambda _p: "hint", teacher=fake_teacher)
+        self.assertIn("OnPolicyDistiller(student='trn_demo'", repr(opd))
+        self.assertIn("PromptDistiller(student='trn_demo'", repr(pd))
+        self.assertNotIn("secret prompt text", repr(pd))
+        self.assertIn("SelfDistiller(student='trn_demo'", repr(sd))
+
+
 if __name__ == "__main__":
     unittest.main()

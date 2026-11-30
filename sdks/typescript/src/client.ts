@@ -116,28 +116,33 @@ const resolveConfig = async (options: GradOptions): Promise<ResolvedConfig> => {
   return { baseURL, apiKey: apiKey === "" ? undefined : apiKey, apiKeySource, missingKey };
 };
 
+const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
+
 /** Builds the real transport on first use, so configuration can come from a file without blocking the constructor. */
 class LazyTransport implements TransportLike {
-  private pending: Promise<{ transport: Transport; config: ResolvedConfig }> | undefined;
+  #pending: Promise<{ transport: Transport; config: ResolvedConfig }> | undefined;
+  readonly #options: GradOptions;
 
-  constructor(private readonly options: GradOptions) {}
+  constructor(options: GradOptions) {
+    this.#options = options;
+  }
 
   resolve(): Promise<{ transport: Transport; config: ResolvedConfig }> {
-    this.pending ??= resolveConfig(this.options).then((config) => ({
+    this.#pending ??= resolveConfig(this.#options).then((config) => ({
       config,
       transport: new Transport({
         baseURL: config.baseURL,
         apiKey: config.apiKey,
-        timeoutMs: this.options.timeoutMs,
-        maxRetries: this.options.maxRetries,
-        fetch: this.options.fetch,
-        defaultHeaders: this.options.defaultHeaders,
-        userAgent: this.options.userAgent,
-        sleep: this.options.sleep,
-        random: this.options.random,
+        timeoutMs: this.#options.timeoutMs,
+        maxRetries: this.#options.maxRetries,
+        fetch: this.#options.fetch,
+        defaultHeaders: this.#options.defaultHeaders,
+        userAgent: this.#options.userAgent,
+        sleep: this.#options.sleep,
+        random: this.#options.random,
       }),
     }));
-    return this.pending;
+    return this.#pending;
   }
 
   /** The transport for an API request; fails before sending when no key is configured for a remote server. */
@@ -166,12 +171,12 @@ class LazyTransport implements TransportLike {
     const transport = new Transport({
       baseURL: target.origin,
       apiKey: undefined,
-      timeoutMs: this.options.timeoutMs,
-      maxRetries: this.options.maxRetries,
-      fetch: this.options.fetch,
-      userAgent: this.options.userAgent,
-      sleep: this.options.sleep,
-      random: this.options.random,
+      timeoutMs: this.#options.timeoutMs,
+      maxRetries: this.#options.maxRetries,
+      fetch: this.#options.fetch,
+      userAgent: this.#options.userAgent,
+      sleep: this.#options.sleep,
+      random: this.#options.random,
     });
     return { transport, path: `${target.pathname}${target.search}` };
   }
@@ -190,12 +195,12 @@ class LazyTransport implements TransportLike {
     const uploader = new Transport({
       baseURL: target.origin,
       apiKey: undefined,
-      timeoutMs: this.options.timeoutMs,
-      maxRetries: this.options.maxRetries,
-      fetch: uploadFetch(this.options.fetch),
-      userAgent: this.options.userAgent,
-      sleep: this.options.sleep,
-      random: this.options.random,
+      timeoutMs: this.#options.timeoutMs,
+      maxRetries: this.#options.maxRetries,
+      fetch: uploadFetch(this.#options.fetch),
+      userAgent: this.#options.userAgent,
+      sleep: this.#options.sleep,
+      random: this.#options.random,
     });
     // No per-attempt deadline: a multi-GB upload outlasts any request timeout. `signal` still cancels it.
     return uploader.raw(
@@ -272,5 +277,13 @@ export class Grad {
   async config(): Promise<{ baseURL: string; apiKeySource: ResolvedConfig["apiKeySource"] }> {
     const { config } = await this.#transport.resolve();
     return { baseURL: config.baseURL, apiKeySource: config.apiKeySource };
+  }
+
+  toJSON(): { client: string } {
+    return { client: "Grad" };
+  }
+
+  [INSPECT_CUSTOM](): string {
+    return "Grad { apiKey: [REDACTED] }";
   }
 }

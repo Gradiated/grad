@@ -25,10 +25,13 @@ class ConfigTests(unittest.TestCase):
 
     def write(self, data: object) -> None:
         self.cfg.write_text(json.dumps(data))
+        os.chmod(self.cfg, 0o600)
 
     def test_default_path(self) -> None:
         self.assertEqual(default_config_path(self.env), self.cfg)
         self.assertEqual(default_config_path({"HOME": "/h"}), Path("/h/.config/gradiated/config.json"))
+        # Relative XDG_CONFIG_HOME is ignored per XDG spec
+        self.assertEqual(default_config_path({"XDG_CONFIG_HOME": "rel/path", "HOME": "/h"}), Path("/h/.config/gradiated/config.json"))
 
     def test_defaults_require_a_key_for_cloud(self) -> None:
         with self.assertRaises(grad.GradConfigError) as ctx:
@@ -129,7 +132,23 @@ class ConfigTests(unittest.TestCase):
     def test_config_path_override(self) -> None:
         other = self.home / "other.json"
         other.write_text(json.dumps({"profiles": {"default": {"api_key": "grad_other", "base_url": "http://localhost:1"}}}))
+        os.chmod(other, 0o600)
         self.assertEqual(resolve_config(config_path=other, env=self.env).api_key, "grad_other")
+
+    def test_empty_config_and_lax_permissions_warning(self) -> None:
+        self.cfg.write_text("   \n")
+        os.chmod(self.cfg, 0o600)
+        cfg = resolve_config(base_url="http://localhost:18787", env=self.env)
+        self.assertIsNone(cfg.api_key)
+        with self.assertRaises(grad.GradConfigError):
+            resolve_config(profile="missing", env=self.env)
+
+        self.cfg.write_text(json.dumps({"profiles": {"default": {"base_url": "https://x.example", "api_key": "grad_secret_perm"}}}))
+        os.chmod(self.cfg, 0o644)
+        with self.assertWarns(UserWarning) as cm:
+            cfg2 = resolve_config(env=self.env)
+        self.assertEqual(cfg2.api_key, "grad_secret_perm")
+        self.assertIn("chmod 600", str(cm.warning))
 
     def test_base_url_validation(self) -> None:
         self.assertEqual(normalize_base_url(" https://a.example/prefix/ "), "https://a.example/prefix")

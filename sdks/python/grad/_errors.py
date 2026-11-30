@@ -411,6 +411,13 @@ _CODE_CLASSES: dict[str, type[GradAPIError]] = {
     "cloud_training_unavailable": FeatureUnavailableError,
 }
 
+_CODE_HINTS: dict[str, str] = {
+    "checkpoint_expired": "Checkpoint expired; pass a longer ttl_s or call checkpoints.update(id, ttl_s=None) to keep it permanent.",
+    "uncalibrated_model": "Pass an explicit learning rate, e.g. AdamW(lr=3e-5).",
+    "unsupported_modality": "Use a multimodal model such as 'qwen/qwen3.5-2b' (vision) or 'google/gemma-4-e2b-it' (vision + audio).",
+    "sample_only_trainer": "This session was opened in mode='sample'; open a training session with client.trainers.create(...) to run training ops.",
+}
+
 _FIELD_RE = re.compile(r"^([A-Za-z0-9_.\[\]-]+): (.+)$")
 
 
@@ -496,8 +503,11 @@ def error_from_response(
             cls = ServerError
         else:
             cls = GradAPIError
-    if status == 401 and hint is None:
-        hint = _LOGIN_HINT
+    if hint is None:
+        if status == 401:
+            hint = _LOGIN_HINT
+        elif code in _CODE_HINTS and _CODE_HINTS[code] not in detail:
+            hint = _CODE_HINTS[code]
     return cls(
         status=status,
         code=code,

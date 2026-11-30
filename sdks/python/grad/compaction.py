@@ -152,6 +152,13 @@ class ContextCompactor:
         self.summarizer = summarizer
         self.token_counter = token_counter
 
+    def __repr__(self) -> str:
+        return (
+            f"ContextCompactor(max_context_tokens={self.max_context_tokens}, "
+            f"strategy={self.strategy!r}, compact_at={self.compact_at:g}, "
+            f"keep_recent_turns={self.keep_recent_turns})"
+        )
+
     @property
     def threshold_tokens(self) -> int:
         """Token count at or above which compaction triggers."""
