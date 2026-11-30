@@ -1458,7 +1458,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
             Playground
             <Badge tone="accent">sample mode</Badge>
           </h1>
-          <div className="page-sub">Chat with checkpoints, promoted LoRA artifacts, or base catalog models, compare A/B side-by-side, and inspect per-token logprobs.</div>
+          <div className="page-sub">Chat with checkpoints, LoRA artifacts, or base catalog models, compare A/B side-by-side, and inspect per-token logprobs.</div>
         </div>
         <div className="actions">
           <button type="button" className="btn" aria-label="Copy as Python" onClick={() => void copyPython()}>

@@ -592,10 +592,19 @@ describe("runs", () => {
     expect(rows()).toBe(first + 1);
   });
 
-  it("promotes a checkpoint", async () => {
+  it("saves an exportable checkpoint as an artifact and disables state-only checkpoints", async () => {
     const promoted: string[] = [];
+    const ckpts = fixture<{ data: Record<string, unknown>[] }>("checkpoints.json");
+    const mixed = {
+      data: [
+        ...ckpts.data,
+        { ...ckpts.data[1], id: "ckpt_state_only", step: 4, format: null, best: false, final: false },
+      ],
+      next_cursor: null,
+    };
     const server = fakeServer(
       routes({
+        [`GET /v1/runs/${RUN_ID}/checkpoints`]: mixed,
         "POST /v1/checkpoints/:id/promote": ({ url, body }: { url: URL; body?: string }) => {
           promoted.push(`${url.pathname} ${body}`);
           return json({ ...fixture<Record<string, unknown>>("artifact.json"), name: "my-model", version: "2026-11-27-2" });
@@ -603,8 +612,18 @@ describe("runs", () => {
       }),
     );
     const { container } = await boot(server, `/runs/${RUN_ID}`);
-    await waitFor(() => expect(byText(container, "button", "Promote")).toBeTruthy());
-    const opener = byText(container, "button", "Promote") as HTMLButtonElement;
+    await waitFor(() => expect(byText(container, "button", "Save as artifact")).toBeTruthy());
+    // Step 4 has format: null (training state only): shows "state only" and disables "Save as artifact".
+    const stateRow = byText(container, "tbody tr", "state only") as HTMLElement;
+    expect(stateRow).toBeTruthy();
+    const disabledBtn = byText(stateRow, "button", "Save as artifact") as HTMLButtonElement;
+    expect(disabledBtn.disabled).toBe(true);
+    expect(disabledBtn.title).toContain("Training-state-only");
+
+    // Step 3 is exportable: opens modal, keeps focus while typing, saves artifact.
+    const exportRow = byText(container, "tbody tr", "final") as HTMLElement;
+    const opener = byText(exportRow, "button", "Save as artifact") as HTMLButtonElement;
+    expect(opener.disabled).toBe(false);
     opener.focus();
     await click(opener);
     // The field has focus and keeps it while typing: each keystroke re-renders the page.
@@ -615,8 +634,8 @@ describe("runs", () => {
       expect(document.activeElement).toBe(field);
     }
     await type(field, "my-model");
-    await click(byText(container, ".dialog button", "Promote"));
-    await waitFor(() => expect(container.textContent).toContain("Promoted to my-model@2026-11-27-2"));
+    await click(byText(container, ".dialog button", "Save artifact"));
+    await waitFor(() => expect(container.textContent).toContain("Saved artifact my-model@2026-11-27-2"));
     expect(promoted[0]).toMatch(/^\/v1\/checkpoints\/ckpt_\w+\/promote \{"name":"my-model"\}$/);
   });
 
@@ -753,8 +772,8 @@ describe("datasets, evals, usage, health", () => {
     const { container, server } = await boot(undefined, "/usage");
     await waitFor(() => expect(container.textContent).toContain("support-router-labels"));
     const text = container.textContent ?? "";
-    for (const want of ["$0.0134", "4 billed rows", "Training", "Labeling", "2026-11-27", "support-sft", "Top evals"]) expect(text).toContain(want);
-    await waitFor(() => expect(byText(container, ".card", "Billed rows")?.querySelectorAll("tbody tr").length).toBe(3));
+    for (const want of ["$0.0134", "4 rows", "Training", "Labeling", "2026-11-27", "support-sft", "Top evals"]) expect(text).toContain(want);
+    await waitFor(() => expect(byText(container, ".card", "Usage ledger")?.querySelectorAll("tbody tr").length).toBe(3));
     const asked = () => server.calls.filter((c) => c.path.startsWith("/v1/usage")).map((c) => c.path);
     expect(asked().some((p) => /^\/v1\/usage\/summary\?from=\d{4}-\d{2}-01&to=\d{4}-\d{2}-\d{2}&group_by=day$/.test(p))).toBe(true);
 
@@ -771,7 +790,37 @@ describe("datasets, evals, usage, health", () => {
     expect(container.textContent).not.toContain("Custom");
   });
 
-  it("pages through older billed rows", async () => {
+  it("shows token-based share bars and self-hosted hint for unpriced $0 usage and empty ledger state", async () => {
+    const server = fakeServer(
+      routes({
+        "GET /v1/usage": { data: [], next_cursor: null },
+        "GET /v1/usage/summary": {
+          from: "2026-11-01T00:00:00Z",
+          to: "2026-12-01T00:00:00Z",
+          cost_usd: 0,
+          tokens: 2_500_000,
+          sampled_tokens: 0,
+          records: 2,
+          by_kind: [{ kind: "training", cost_usd: 0, tokens: 2_500_000, records: 2 }],
+          groups: [
+            { key: "2026-11-26", cost_usd: 0, tokens: 500_000, records: 1 },
+            { key: "2026-11-27", cost_usd: 0, tokens: 2_000_000, records: 1 },
+          ],
+          top_runs: [],
+          top_evals: [],
+          group_by: "day",
+        },
+      }),
+    );
+    const { container } = await boot(server, "/usage");
+    await waitFor(() => expect(container.textContent).toContain("unpriced · 2 rows"));
+    expect(container.textContent).toContain("Share (tokens)");
+    expect(container.textContent).toContain("No usage rows in this period");
+    const bars = [...container.querySelectorAll<HTMLElement>(".share .progress > span")].map((el) => el.style.width);
+    expect(bars).toEqual(["25.0%", "100.0%"]);
+  });
+
+  it("pages through older usage rows", async () => {
     const rows = fixture<{ data: Record<string, unknown>[] }>("usage.json");
     const server = fakeServer(
       routes({
@@ -783,7 +832,7 @@ describe("datasets, evals, usage, health", () => {
     await waitFor(() => expect(byText(container, "button", "Show older rows")).toBeTruthy());
     await click(byText(container, "button", "Show older rows"));
     await waitFor(() => expect(container.textContent).toContain("ancient-run"));
-    expect(byText(container, ".card", "Billed rows")?.querySelectorAll("tbody tr").length).toBe(4);
+    expect(byText(container, ".card", "Usage ledger")?.querySelectorAll("tbody tr").length).toBe(4);
     expect(byText(container, "button", "Show older rows")).toBeUndefined();
   });
 

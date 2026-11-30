@@ -78,16 +78,16 @@ export const RunsPage = () => {
         <SearchBox value={q} onChange={(v) => setQuery({ q: v }, { replace: true })} placeholder="Filter by name or id" label="Filter runs" />
         <div className="actions">
           {picked.length > 0 && (
-            <button type="button" className="btn sm ghost" onClick={() => setPicked([])}>
+            <button type="button" className="btn ghost" onClick={() => setPicked([])}>
               Clear
             </button>
           )}
           {picked.length >= 2 ? (
-            <Link className="btn sm primary" href={compareHref(picked)}>
+            <Link className="btn primary" href={compareHref(picked)}>
               Compare {picked.length}
             </Link>
           ) : (
-            <button type="button" className="btn sm" disabled title="Tick two or more runs to compare them">
+            <button type="button" className="btn" disabled title="Tick two or more runs to compare them">
               Compare{picked.length === 1 ? " 1" : ""}
             </button>
           )}

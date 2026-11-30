@@ -4,7 +4,7 @@ import type { Artifact, Checkpoint } from "@sdk/generated/models.js";
 
 import { CheckpointEditor } from "../components/checkpoint-editor.js";
 import { IconArtifacts, IconChevron, IconClose, IconDownload, IconEdit, IconPlayground, IconSearch } from "../components/icons.js";
-import { Card, Command, CopyButton, CopyLinkButton, Empty, ErrorBanner, Kv, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows } from "../components/ui.js";
+import { Card, Command, CopyButton, CopyLinkButton, DetailSkeleton, Empty, ErrorBanner, Kv, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows } from "../components/ui.js";
 import { useApi } from "../lib/api.js";
 import { ago, bytes, dateTime } from "../lib/format.js";
 import { useDebounced, useNow, usePagedList, useResource } from "../lib/hooks.js";
@@ -96,7 +96,7 @@ export const ArtifactsPage = () => {
               )}
               {matchingArtifact && (
                 <Kv
-                  label="Promoted artifact"
+                  label="Saved artifact"
                   value={
                     <Link className="link mono" href={hrefOf(matchingArtifact)}>
                       {`${matchingArtifact.name}@${matchingArtifact.version}`}
@@ -150,7 +150,7 @@ export const ArtifactsPage = () => {
                     </td>
                     <td>{a.format ? <span className="chip">{a.format}</span> : <span className="faint">—</span>}</td>
                     <td className="mono">{a.baseModel}</td>
-                    <td>
+                    <td className="clip" title={a.provenance.uri ?? a.provenance.runId ?? a.provenance.uploader ?? undefined}>
                       <div className="cell-main">
                         <span>{a.provenance.source}</span>
                         <span className="sub">
@@ -215,7 +215,7 @@ export const ArtifactDetailPage = ({ id }: { id: string }) => {
       <div className="crumbs">
         <Link href="/artifacts">Artifacts</Link>
         <IconChevron width={12} height={12} />
-        <span>{id}</span>
+        <span>{a ? `${a.name}@${a.version}` : id}</span>
       </div>
       <div className="page-header">
         <div>
@@ -278,7 +278,12 @@ export const ArtifactDetailPage = ({ id }: { id: string }) => {
                   Manifest
                 </h2>
               </summary>
-              <pre className="code">{JSON.stringify(a.manifest, null, 2)}</pre>
+              <div className="code-wrap">
+                <pre className="code" tabIndex={0}>
+                  {JSON.stringify(a.manifest, null, 2)}
+                </pre>
+                <CopyButton text={JSON.stringify(a.manifest, null, 2)} label="Copy manifest JSON" />
+              </div>
             </details>
           </div>
           <div className="stack">
@@ -293,7 +298,7 @@ export const ArtifactDetailPage = ({ id }: { id: string }) => {
           </div>
         </div>
       )}
-      {!a && !res.error && <div className="skeleton" aria-label="Loading artifact" />}
+      {!a && !res.error && <DetailSkeleton label="Loading artifact" />}
     </div>
   );
 };

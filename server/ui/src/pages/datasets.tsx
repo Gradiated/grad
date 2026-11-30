@@ -268,8 +268,8 @@ const Sources = ({ name, onSynced }: { name: string; onSynced: () => void }) => 
       {sources.map((s) => (
         <div key={s.id} className="item">
           <span className="chip">{s.provider.kind}</span>
-          <div className="truncate">
-            <div className="item-name">{s.provider.project ?? s.provider.host ?? s.id}</div>
+          <div style={{ minWidth: 0 }}>
+            <div className="item-name truncate">{s.provider.project ?? s.provider.host ?? s.id}</div>
             <div className="item-sub">
               {s.schedule ? <span className="mono">{s.schedule}</span> : "manual"} · {s.lastSyncedAt ? `synced ${ago(s.lastSyncedAt, now)}` : "never synced"}
               {s.nextSyncAt && ` · next ${ago(s.nextSyncAt, now)}`}

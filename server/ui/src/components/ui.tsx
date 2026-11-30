@@ -65,10 +65,10 @@ export const Card = ({ title, count, actions, children, tight, className }: { ti
   </section>
 );
 
-export const Stat = ({ label, value, hint }: { label: ReactNode; value: ReactNode; hint?: ReactNode }) => (
+export const Stat = ({ label, value, hint, small }: { label: ReactNode; value: ReactNode; hint?: ReactNode; small?: boolean }) => (
   <div className="stat">
     <div className="stat-label">{label}</div>
-    <div className="stat-value" title={typeof value === "string" ? value : undefined}>
+    <div className={`stat-value${small ? " stat-value-sm" : ""}`} title={typeof value === "string" ? value : undefined}>
       {value}
     </div>
     {hint !== undefined && <div className="stat-hint">{hint}</div>}
@@ -134,6 +134,25 @@ export const SkeletonRows = ({ rows = 5, cols = 5 }: { rows?: number; cols?: num
       </tr>
     ))}
   </>
+);
+
+export const DetailSkeleton = ({ label }: { label: string }) => (
+  <div className="stack" role="status" aria-label={label}>
+    <div className="skeleton title" />
+    <div className="stats" aria-hidden="true">
+      {[0, 1, 2, 3].map((i) => (
+        <div key={i} className="stat">
+          <div className="skeleton" style={{ width: "55%" }} />
+          <div className="skeleton" style={{ width: "75%", height: 22, marginTop: 8 }} />
+        </div>
+      ))}
+    </div>
+    <div className="card skeleton-block" aria-hidden="true">
+      <div className="skeleton" style={{ width: "35%" }} />
+      <div className="skeleton" style={{ width: "92%" }} />
+      <div className="skeleton" style={{ width: "78%" }} />
+    </div>
+  </div>
 );
 
 /** A bar of `value` against `max`, amber from 85% and red when full. */

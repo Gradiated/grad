@@ -107,7 +107,7 @@ test("follows a run live to completion and opens its artifact", async ({ page })
   await expect(page.locator(".chart canvas").first()).toBeVisible();
   await expect(page.getByLabel("Run events, newest first")).toContainText("Completed");
   await expect(page.locator(".led")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Promote" }).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Save as artifact" }).first()).toBeVisible();
   expect(await axeViolations(page)).toEqual([]);
 
   const artifactLink = card(page, "Artifact").getByRole("link").first();
@@ -119,13 +119,13 @@ test("follows a run live to completion and opens its artifact", async ({ page })
   await expect(card(page, "Provenance")).toContainText(runId);
 });
 
-test("promotes a checkpoint into an immutable artifact", async ({ page }) => {
+test("saves a checkpoint into an immutable artifact", async ({ page }) => {
   await open(page, `/runs/${runId}`);
-  await page.getByRole("button", { name: "Promote" }).last().click();
+  await page.getByRole("button", { name: "Save as artifact" }).last().click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Artifact name").fill(`${RUN}-early`);
-  await dialog.getByRole("button", { name: "Promote" }).click();
-  await expect(page.getByRole("status").filter({ hasText: `Promoted to ${RUN}-early@` })).toBeVisible();
+  await dialog.getByRole("button", { name: "Save artifact" }).click();
+  await expect(page.getByRole("status").filter({ hasText: `Saved artifact ${RUN}-early@` })).toBeVisible();
 
   await open(page, `/artifacts?q=${RUN}-early`);
   await page.getByRole("row", { name: new RegExp(`${RUN}-early@`) }).click();
@@ -205,8 +205,8 @@ test("compares two runs: tab counts, overlaid curves, results and the settings t
 test("a read-only key sees the server's refusal, not a broken page", async ({ page }) => {
   const ro = await api<{ secret: string }>("POST", "/v1/keys", { name: `e2e-ro-${suffix}`, scopes: ["runs:read", "artifacts:read", "datasets:read"] });
   await open(page, `/runs/${runId}`, ro.secret);
-  await page.getByRole("button", { name: "Promote" }).first().click();
-  await page.getByRole("dialog").getByRole("button", { name: "Promote" }).click();
+  await page.getByRole("button", { name: "Save as artifact" }).first().click();
+  await page.getByRole("dialog").getByRole("button", { name: "Save artifact" }).click();
   await expect(page.getByRole("dialog").getByRole("alert")).toBeVisible();
   await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
   await expect(page.locator("h1 [data-status]")).toHaveAttribute("data-status", "completed");

@@ -162,11 +162,11 @@ export const HealthPage = () => {
             return (
               <div key={r.id} className="item">
                 <StatusBadge status={r.status} />
-                <div className="truncate">
+                <div style={{ minWidth: 0 }}>
                   <Link className="link" href={`/runs/${encodeURIComponent(r.id)}`}>
                     {r.name}
                   </Link>
-                  <div className="item-sub truncate">
+                  <div className="item-sub">
                     {r.queueMessage ?? (r.phase ? PHASE_LABEL[r.phase] : "Queued")} · {r.recipeKind} · <span className="mono">{r.resolvedConfig.model}</span>
                   </div>
                 </div>

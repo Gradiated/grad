@@ -89,6 +89,12 @@ textarea {
   color: inherit;
 }
 
+input[type="checkbox"],
+input[type="radio"],
+input[type="range"] {
+  accent-color: var(--accent);
+}
+
 ::selection {
   background: color-mix(in srgb, var(--accent) 30%, transparent);
 }
@@ -142,6 +148,12 @@ textarea {
   color: var(--text);
 }
 
+.wordmark {
+  height: 24px;
+  width: auto;
+  display: block;
+}
+
 .brand .wordmark {
   height: 20px;
   width: auto;
@@ -158,6 +170,13 @@ textarea {
   color: var(--faint);
 }
 
+.nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
 .nav-item {
   display: flex;
   align-items: center;
@@ -167,6 +186,8 @@ textarea {
   border-radius: var(--radius);
   color: var(--muted);
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition:
     background var(--dur-fast) var(--ease),
     color var(--dur-fast) var(--ease);
@@ -313,6 +334,10 @@ textarea {
   flex-wrap: wrap;
 }
 
+.actions-nowrap {
+  flex-wrap: nowrap;
+}
+
 .toolbar {
   display: flex;
   gap: 10px;
@@ -327,6 +352,7 @@ textarea {
 .field-inline {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   color: var(--muted);
 }
@@ -434,26 +460,61 @@ textarea {
   .sidebar-inner {
     position: static;
     height: auto;
-    flex-direction: row;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
     align-items: center;
+    gap: 8px 12px;
     padding: 10px 12px;
   }
   .brand {
-    padding: 0 8px 0 4px;
+    grid-column: 1;
+    grid-row: 1;
+    padding: 2px 4px;
   }
   .brand-sub,
   .nav-label {
     display: none;
   }
   .sidebar-foot {
-    margin: 0 0 0 auto;
+    grid-column: 2;
+    grid-row: 1;
+    margin: 0;
     padding: 0;
     border: 0;
     display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .sidebar-foot .row {
+    padding: 0;
   }
   .sidebar-foot .host {
     display: none;
+  }
+  .nav-list {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 4px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    scrollbar-width: none;
+  }
+  .nav-list::-webkit-scrollbar {
+    display: none;
+  }
+  .nav-item {
+    height: 30px;
+    padding: 0 9px;
+    gap: 6px;
+    font-size: var(--text-sm);
+  }
+  .nav-item svg {
+    width: 14px;
+    height: 14px;
   }
   .main {
     padding: 20px 16px 48px;
@@ -481,7 +542,7 @@ textarea {
 }
 
 .stat {
-  flex: 1 1 150px;
+  flex: 1 1 175px;
   padding: 14px 16px 15px;
   border-right: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
@@ -513,6 +574,12 @@ textarea {
   text-overflow: ellipsis;
 }
 
+.stat-value-sm {
+  font-size: var(--text-md);
+  line-height: 1.45;
+  font-weight: 500;
+}
+
 .stat-hint {
   margin-top: 4px;
   font-size: var(--text-sm);
@@ -520,6 +587,16 @@ textarea {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.stat-actions {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: var(--text-sm);
+  color: var(--faint);
 }
 
 /* ------------------------------------------------------------ tables */
@@ -551,8 +628,8 @@ table.table {
 }
 
 .table td {
-  padding: 0 12px;
-  height: 44px;
+  padding: 8px 12px;
+  min-height: 44px;
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
   vertical-align: middle;
@@ -614,6 +691,11 @@ table.table {
 
 .table tbody tr.picked td {
   background: var(--accent-soft);
+}
+
+.table tbody tr.picked .sub,
+.table tbody tr.picked .faint {
+  color: var(--muted);
 }
 
 /* The row's title is its link: plain text until hovered, the focus ring on the link. */
@@ -1021,6 +1103,7 @@ table.table {
   border-radius: calc(var(--radius) + 2px);
   background: var(--panel-2);
   border: 1px solid var(--border);
+  width: fit-content;
   max-width: 100%;
   overflow-x: auto;
 }
@@ -1777,6 +1860,8 @@ details.disclosure:not([open]) > summary.card-header {
 .item-sub {
   color: var(--muted);
   font-size: var(--text-sm);
+  white-space: normal;
+  line-height: 1.4;
 }
 
 .item-side {
@@ -2019,7 +2104,7 @@ details.disclosure:not([open]) > summary.card-header {
   }
 }
 
-.offline {
+.offline:not(.led) {
   position: sticky;
   top: 0;
   z-index: 5;
@@ -2135,9 +2220,12 @@ details.disclosure:not([open]) > summary.card-header {
 /* ------------------------------------------------------------ eval gates & trajectories */
 
 .fp-chip {
+  display: inline-block;
+  line-height: 18px;
   max-width: 18ch;
   overflow: hidden;
   text-overflow: ellipsis;
+  vertical-align: middle;
 }
 
 .gate-banner {
@@ -2372,16 +2460,20 @@ details.disclosure:not([open]) > summary.card-header {
 }
 
 .pg-target-select {
-  flex: 1 1 220px;
+  flex: 1 1 180px;
   min-width: 0;
+  width: 100%;
+  max-width: 100%;
 }
 
 .pg-ckpt-picker {
   display: flex;
-  flex: 1 1 280px;
+  flex: 1 1 220px;
   flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
+  width: 100%;
+  max-width: 100%;
 }
 
 .pg-session-meta {
@@ -2420,6 +2512,10 @@ details.disclosure:not([open]) > summary.card-header {
 .pg-params .field {
   display: grid;
   gap: 6px;
+}
+
+.pg-params .segmented {
+  justify-self: start;
 }
 
 .pg-chat {

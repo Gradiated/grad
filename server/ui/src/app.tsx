@@ -122,12 +122,14 @@ const Shell = ({ apiKey, onSignOut }: { apiKey: string | undefined; onSignOut: (
             <Wordmark />
             <span className="brand-sub caps">Training</span>
           </Link>
-          {NAV.map((n) => (
-            <Link key={n.href} href={n.href} className={`nav-item${isActive(path, n.prefix) ? " active" : ""}`} aria-current={isActive(path, n.prefix) ? "page" : undefined}>
-              {n.icon}
-              {n.label}
-            </Link>
-          ))}
+          <div className="nav-list">
+            {NAV.map((n) => (
+              <Link key={n.href} href={n.href} className={`nav-item${isActive(path, n.prefix) ? " active" : ""}`} aria-current={isActive(path, n.prefix) ? "page" : undefined}>
+                {n.icon}
+                {n.label}
+              </Link>
+            ))}
+          </div>
           <div className="sidebar-foot">
             <div className="row" title={location.origin}>
               <span className="host mono">{location.host}</span>

@@ -3,7 +3,7 @@ import { useMemo, useRef } from "react";
 import type { MetricPoint, Run } from "@sdk/generated/models.js";
 
 import { ChartCard, LineChart } from "../components/chart.js";
-import { IconRuns } from "../components/icons.js";
+import { IconChevron, IconRuns } from "../components/icons.js";
 import { Banner, Card, Empty, ErrorBanner, StatusBadge } from "../components/ui.js";
 import { errorMessage, isTerminalRun, useApi } from "../lib/api.js";
 import { compareHref, configRows, CURVE_POINTS, labelsOf, lastOf, MAX_COMPARE, metricByKey, metricsOf, overlay, parseIds, runStyle, type MetricDef } from "../lib/compare.js";
@@ -79,6 +79,11 @@ export const ComparePage = () => {
   if (ids.length < 2) {
     return (
       <div className="page">
+        <div className="crumbs">
+          <Link href="/runs">Runs</Link>
+          <IconChevron width={12} height={12} />
+          <span>Compare</span>
+        </div>
         <h1 className="page-title">Compare runs</h1>
         <div className="card">
           <Empty title="Pick two or more runs" icon={<IconRuns />}>
@@ -95,6 +100,11 @@ export const ComparePage = () => {
 
   return (
     <div className="page">
+      <div className="crumbs">
+        <Link href="/runs">Runs</Link>
+        <IconChevron width={12} height={12} />
+        <span>Compare</span>
+      </div>
       <div className="page-header">
         <div>
           <h1 className="page-title">Compare {ids.length} runs</h1>
@@ -273,26 +283,29 @@ const ConfigDiff = ({ runs, labels }: { runs: Run[]; labels: string[] }) => {
         </label>
       }
     >
-      <div className="table-wrap" tabIndex={0}>
-        <table className="table compare-table">
-          <Head first="Setting" labels={labels} />
-          <tbody>
-            {shown.map((r) => (
-              <tr key={r.key} className={r.differs ? "differs" : undefined}>
-                <th scope="row" className="mono">
-                  {r.key}
-                </th>
-                {r.values.map((v, i) => (
-                  <td key={i} className={`mono${i > 0 && v !== r.values[0] ? " changed" : ""}`}>
-                    {v}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {shown.length === 0 && <Empty title="Same settings">Every resolved setting of these runs is identical.</Empty>}
+      {shown.length > 0 ? (
+        <div className="table-wrap" tabIndex={0}>
+          <table className="table compare-table">
+            <Head first="Setting" labels={labels} />
+            <tbody>
+              {shown.map((r) => (
+                <tr key={r.key} className={r.differs ? "differs" : undefined}>
+                  <th scope="row" className="mono">
+                    {r.key}
+                  </th>
+                  {r.values.map((v, i) => (
+                    <td key={i} className={`mono${i > 0 && v !== r.values[0] ? " changed" : ""}`}>
+                      {v}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <Empty title="Same settings">Every resolved setting of these runs is identical.</Empty>
+      )}
     </Card>
   );
 };
