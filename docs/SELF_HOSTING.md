@@ -156,6 +156,7 @@ To work on it, run the API (for example `grad local up` or the harness) and `pnp
 | `METRICS_WORKSPACE_LABEL` | `false` | Add `grad_workspace_jobs{workspace}`. Only for installs with a handful of workspaces. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | none (tracing off) | Export OpenTelemetry traces over OTLP/HTTP. The standard `OTEL_*` variables apply (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME`, `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`, `OTEL_SDK_DISABLED`). |
 | `UI_ENABLED` | `true` (`false` with `AUTH_MODE=cloud`) | Serve the [web UI](#web-ui) at `/`. |
+| `GRAD_CONSOLE_URL` | none | Optional `http(s)` base URL for console deep-links (`console_url`) on `Trainer`, `Run`, `EvalRun`, and `Checkpoint` responses (trailing slashes trimmed). |
 | `GRAD_CORS_ORIGINS` | none (CORS off) | Browser origins allowed to call `/v1` cross-origin, comma-separated (`https://console.example.com`; `http` only for localhost). Bearer tokens only, no cookies. Browser uploads also need a CORS rule on the bucket ([CLOUD_MODE.md](CLOUD_MODE.md#browsers-the-console)). |
 | `GRAD_SECRETS_KMS_KEY_ID` | none | An AWS KMS key: workspace secrets use envelope encryption under it instead of `GRAD_SECRETS_KEY`, and values sealed by a local key (kept in `GRAD_SECRETS_KEYS_OLD`) move onto KMS in the background ([CLOUD_MODE.md](CLOUD_MODE.md#secrets-on-kms)). |
 | `UI_DIR` | the image's `/app/ui`, else `server/ui/dist` | A built `server/ui` directory to serve. |
