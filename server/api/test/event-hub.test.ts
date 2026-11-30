@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import type { NotifyBus } from "../src/cache/index.js";
 import { createEventHub, HUB_BATCH } from "../src/services/event-hub.js";
 import type { Store } from "../src/store/types.js";
 import { metrics } from "../src/telemetry/metrics.js";
@@ -287,11 +288,18 @@ describe("SSE event hub (one reader per replica)", () => {
 
   it("delivers on the safety poll when every notification is lost", async () => {
     const { job } = (await startRuns(1))[0]!;
-    const deaf: Pick<Store, "jobs" | "listen"> = {
-      jobs: t.deps.store.jobs,
-      listen: async () => async () => undefined,
+    const deaf: NotifyBus = {
+      publish: () => undefined,
+      subscribe: () => () => undefined,
+      isConnected: () => false,
+      onConnectionChange: () => () => undefined,
+      close: async () => undefined,
     };
-    const hub = createEventHub(deaf, { pollMs: 100, clock: t.clock });
+    const hub = createEventHub(t.deps.store, {
+      pollMs: 100,
+      clock: t.clock,
+      notify: deaf,
+    });
     try {
       const sub = hub.subscribe(job.id, 0);
       const backfill = await sub.next(5_000);
@@ -332,30 +340,40 @@ describe("SSE event hub (one reader per replica)", () => {
     }
   });
 
-  it("listens again after the LISTEN connection drops, and polls meanwhile", async () => {
+  it("recovers and catches up after the NotifyBus connection drops and reconnects", async () => {
     const { job } = (await startRuns(1))[0]!;
-    const lost: Array<(e: Error) => void> = [];
-    const closers: Array<() => Promise<void>> = [];
-    let failNext = true;
-    const flaky: Pick<Store, "jobs" | "listen"> = {
-      jobs: t.deps.store.jobs,
-      listen: async (channel, onPayload, onLost) => {
-        if (failNext) {
-          failNext = false;
-          throw new Error("connection refused");
-        }
-        lost.push(onLost);
-        const close = await t.deps.store.listen(channel, onPayload, onLost);
-        closers.push(close);
-        return close;
-      },
+    const real = t.deps.ephemeral!.notify;
+    let connected = true;
+    const statusListeners = new Set<(up: boolean) => void>();
+    const setConnected = (up: boolean) => {
+      connected = up;
+      for (const fn of statusListeners) fn(up);
     };
-    const hub = createEventHub(flaky, { pollMs: 60_000, clock: t.clock });
+    const flaky: NotifyBus = {
+      publish: (channel, id) => {
+        if (connected) real.publish(channel, id);
+      },
+      subscribe: (channel, id, onSignal) =>
+        real.subscribe(channel, id, () => {
+          if (connected) onSignal();
+        }),
+      isConnected: () => connected,
+      onConnectionChange: (fn) => {
+        statusListeners.add(fn);
+
+        return () => statusListeners.delete(fn);
+      },
+      close: async () => undefined,
+    };
+    const hub = createEventHub(t.deps.store, {
+      pollMs: 60_000,
+      clock: t.clock,
+      notify: flaky,
+    });
     try {
       const sub = hub.subscribe(job.id, 0);
       const backfill = await sub.next(5_000);
       expect(backfill!.events.length).toBeGreaterThan(0);
-      // The first LISTEN failed; the retry (after 1 s) succeeds.
       await untilListening(1);
 
       await t.deps.store.jobs.appendEvent({
@@ -368,9 +386,8 @@ describe("SSE event hub (one reader per replica)", () => {
       });
       expect((await sub.next(2_000))!.events).toHaveLength(1);
 
-      // The connection dies: the hub listens again and catches up at once.
-      await closers[0]!();
-      lost[0]!(new Error("terminated"));
+      // Connection drops: notifications are lost while down, gauge flips to 0.
+      setConnected(false);
       expect((await metrics.sseHubListening.get()).values[0]?.value).toBe(0);
       await t.deps.store.jobs.appendEvent({
         jobId: job.id,
@@ -380,8 +397,10 @@ describe("SSE event hub (one reader per replica)", () => {
         key: "while-down",
         payload: { message: "b" },
       });
+
+      // Reconnect: gauge flips to 1 and the hub catches up immediately.
+      setConnected(true);
       await untilListening(1);
-      expect(lost).toHaveLength(2);
       const caughtUp = await sub.next(2_000);
       expect(caughtUp!.events.map((e) => e.payload.message)).toEqual(["b"]);
     } finally {
@@ -456,10 +475,11 @@ describe("SSE event hub (one reader per replica)", () => {
     expect(late.frames).toEqual([]);
   });
 
-  it("reaches a stream on another replica (both read Postgres)", async () => {
+  it("reaches a stream on another replica (shared NotifyBus + Postgres)", async () => {
     const { run, job, worker } = (await startRuns(1))[0]!;
     const replicaB = await makeTestApp({
       store: t.deps.store,
+      ephemeral: t.deps.ephemeral,
       clock: t.clock,
       settings: { maxAttempts: 3, ssePollMs: 60_000 },
     });

@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Pool, PoolClient } from "pg";
 
+import { log } from "../../telemetry/log.js";
 import { metrics, secondsSince } from "../../telemetry/metrics.js";
 import { SpanKind, withSpan } from "../../telemetry/tracing.js";
 
@@ -92,14 +93,14 @@ export const createDb = (pool: Pool): Db => {
       // A client whose ROLLBACK failed (its connection died or timed out) is
       // destroyed, never handed to the next transaction.
       let broken: Error | undefined;
+      let committedHooks: Array<() => void> = [];
+      let value: unknown;
       try {
         await client.query("BEGIN");
         const tx: Transaction = { client, committed: [] };
-        const value = await ambient.run(tx, fn);
+        value = await ambient.run(tx, fn);
         await client.query("COMMIT");
-        for (const committed of tx.committed) committed();
-
-        return value;
+        committedHooks = tx.committed;
       } catch (error) {
         await client.query("ROLLBACK").catch((rollback: unknown) => {
           broken =
@@ -109,6 +110,16 @@ export const createDb = (pool: Pool): Db => {
       } finally {
         client.release(broken);
       }
+
+      for (const hook of committedHooks) {
+        try {
+          hook();
+        } catch (error) {
+          log("warn", "afterCommit callback failed", { error });
+        }
+      }
+
+      return value as Awaited<ReturnType<typeof fn>>;
     },
   };
 };

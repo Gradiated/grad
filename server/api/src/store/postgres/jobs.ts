@@ -1,3 +1,4 @@
+import type { NotifyBus, WorkerPresence } from "../../cache/index.js";
 import { addSeconds, type Clock } from "../../clock.js";
 import { queueLimit, workspaceInactive } from "../../errors.js";
 import { newJobId } from "../../ids.js";
@@ -83,6 +84,8 @@ const updateJobRow = async (
   columns: Record<string, unknown>,
   expect: JobExpectation | undefined,
   payload?: Record<string, unknown>,
+  workers?: WorkerPresence,
+  notify?: NotifyBus,
 ): Promise<Row | null> => {
   const params = new Params();
   const sets = setClause(
@@ -112,8 +115,19 @@ const updateJobRow = async (
       params.values,
     ),
   );
-  // Counted once it commits: a close that rolls back (and is retried) isn't.
-  if (row && finishing) db.afterCommit(() => observeJobFinished(row));
+  // Side effects run once committed: a rolled-back update never notifies or clears.
+  if (row) {
+    if (finishing) db.afterCommit(() => observeJobFinished(row));
+    if (
+      notify &&
+      (columns.status !== undefined || columns.worker_id !== undefined)
+    ) {
+      db.afterCommit(() => notify.publish("job", id));
+    }
+    if (workers && columns.worker_id === null) {
+      db.afterCommit(() => void workers.clearJobStats(id));
+    }
+  }
 
   return row;
 };
@@ -296,24 +310,15 @@ const fitsWorker = (j: string, recipes: string, gpuMemory: string): string =>
    AND (${gpuMemory}::float8 IS NULL OR ${j}.kind NOT IN ('train', 'trainer') OR ${j}.min_gpu_memory_gb IS NULL
      OR ${j}.min_gpu_memory_gb <= ${gpuMemory}::float8)`;
 
-/** A worker counts as online this long after its last claim poll (or while it holds a lease). */
-const WORKER_ONLINE_SECONDS = 60;
-
-/** `grad_workers w` rows of online workers of job kind `kind` at `now` (SQL expressions). */
-export const onlineWorkers = (kind: string, now: string): string =>
-  `grad_workers w WHERE ${kind} = ANY(w.kinds)
-     AND (w.last_seen_at > ${now}::timestamptz - make_interval(secs => ${WORKER_ONLINE_SECONDS})
-          OR EXISTS (SELECT 1 FROM grad_jobs l
-                     WHERE l.worker_id = w.id AND l.lease_expires_at > ${now}::timestamptz))`;
-
 /**
  * The job a claim takes (CTE chain ending in `pick`; $1 kinds, $2 recipes,
- * $3 the worker's GPU memory, $4 running caps per kind, $5 now). Fair share:
+ * $3 the worker's GPU memory, $4 running caps per kind, $5 smallest online
+ * train worker GPU memory in GB from `WorkerPresence` or null). Fair share:
  * among workspaces below their running cap for the kind, the one with the
  * fewest running jobs (ties: its oldest job this worker can run), then that
  * job. A GPU worker first takes runs no smaller online GPU fits (fair share
- * among those, and before its own workspace's older small runs), so a big
- * run is never starved by small runs that any worker could take.
+ * among those, and before its own workspace's older small runs), so a big run
+ * is never starved by small runs that any worker could take.
  */
 const pickJob = `WITH RECURSIVE running AS (
     SELECT workspace_id, kind, count(*)::int AS n FROM grad_jobs
@@ -330,10 +335,6 @@ const pickJob = `WITH RECURSIVE running AS (
       WHERE kind = s.kind AND status = 'queued' AND workspace_id > s.workspace_id
     )
     FROM spaces s WHERE s.workspace_id IS NOT NULL
-  ), smallest AS (
-    -- The smallest GPU an online train worker has.
-    SELECT min(w.gpu_memory_gb) AS gb FROM ${onlineWorkers("'train'", "$5")}
-      AND w.gpu_memory_gb IS NOT NULL
   ), heads AS (
     -- Each workspace's oldest job this worker can run; on a GPU bigger than
     -- the smallest online, its oldest job no smaller GPU fits comes first
@@ -344,8 +345,8 @@ const pickJob = `WITH RECURSIVE running AS (
        WHERE j.kind = s.kind AND j.workspace_id = s.workspace_id
          AND j.status = 'queued' AND j.waiting_on IS NULL
          AND ${fitsWorker("j", "$2", "$3")}
-         AND $3::float8 > (SELECT gb FROM smallest)
-         AND j.min_gpu_memory_gb > (SELECT gb FROM smallest)
+         AND $3::float8 > $5::float8
+         AND j.min_gpu_memory_gb > $5::float8
        ORDER BY j.created_at, j.id COLLATE "C" LIMIT 1)
       UNION ALL
       (SELECT j.id, j.kind, j.workspace_id, j.created_at, j.min_gpu_memory_gb FROM grad_jobs j
@@ -362,7 +363,7 @@ const pickJob = `WITH RECURSIVE running AS (
     WHERE coalesce(r.n, 0) < coalesce(($4::jsonb ->> h.kind)::int, 1000000000)
     ORDER BY h.kind = 'trainer' DESC,
              ($3::float8 IS NOT NULL
-              AND coalesce(h.min_gpu_memory_gb > (SELECT gb FROM smallest), false)) DESC,
+              AND coalesce(h.min_gpu_memory_gb > $5::float8, false)) DESC,
              coalesce(r.n, 0), h.created_at, h.id COLLATE "C"
     LIMIT 1
   )`;
@@ -380,7 +381,22 @@ const inTurn = <T>(key: string, fn: () => Promise<T>): Promise<T> => {
   return run;
 };
 
-export const createJobRepository = (db: Db, clock: Clock): JobRepository => ({
+const listLeasedWorkerIds = async (db: Db, now: Date): Promise<Set<string>> => {
+  const rows = await db.query<{ worker_id: string }>(
+    `SELECT DISTINCT worker_id FROM grad_jobs
+     WHERE worker_id IS NOT NULL AND lease_expires_at > $1::timestamptz`,
+    [now.toISOString()],
+  );
+
+  return new Set(rows.map((r) => r.worker_id));
+};
+
+export const createJobRepository = (
+  db: Db,
+  clock: Clock,
+  workers: WorkerPresence,
+  notify: NotifyBus,
+): JobRepository => ({
   assertQueueRoom: (workspaceId, kind, limit) =>
     assertQueueRoom(db, workspaceId, kind, limit),
 
@@ -398,6 +414,9 @@ export const createJobRepository = (db: Db, clock: Clock): JobRepository => ({
       id,
       splitPatch(patch).job,
       expect,
+      undefined,
+      workers,
+      notify,
     );
 
     return row ? toJob(row) : null;
@@ -412,12 +431,22 @@ export const createJobRepository = (db: Db, clock: Clock): JobRepository => ({
     gpuMemoryGb,
     maxRunning,
   }) => {
+    const smallestOnlineGpuGb =
+      kinds.includes("train") &&
+      gpuMemoryGb !== undefined &&
+      gpuMemoryGb !== null
+        ? await workers.smallestTrainGpuGb(
+            now,
+            await listLeasedWorkerIds(db, now),
+          )
+        : null;
+
     const params = [
       [...kinds],
       recipes ? [...recipes] : null,
       gpuMemoryGb ?? null,
       JSON.stringify(maxRunning ?? UNCAPPED),
-      now.toISOString(),
+      smallestOnlineGpuGb,
     ];
     const kindsKey = [...kinds].sort().join(",");
     // A poll that would claim nothing (an empty queue, or every queued job
@@ -449,14 +478,15 @@ export const createJobRepository = (db: Db, clock: Clock): JobRepository => ({
                FOR UPDATE SKIP LOCKED
              )
              UPDATE grad_jobs
-             SET status = 'running', attempt = attempt + 1, worker_id = $6, worker_key = $7,
-                 lease_expires_at = $8::timestamptz, lease_seconds = $9, updated_at = $5::timestamptz,
-                 billed_through = 0, billed_cost = 0, billed_at = $5::timestamptz,
-                 payload = payload - 'worker_stats' - '${WAITING_MARK}'
+             SET status = 'running', attempt = attempt + 1, worker_id = $7, worker_key = $8,
+                 lease_expires_at = $9::timestamptz, lease_seconds = $10, updated_at = $6::timestamptz,
+                 billed_through = 0, billed_cost = 0, billed_at = $6::timestamptz,
+                 payload = payload - '${WAITING_MARK}'
              WHERE id = (SELECT id FROM locked)
              RETURNING *`,
             [
               ...params,
+              now.toISOString(),
               workerId,
               workerKey,
               addSeconds(now, leaseSeconds).toISOString(),
@@ -464,6 +494,13 @@ export const createJobRepository = (db: Db, clock: Clock): JobRepository => ({
             ],
           ),
         );
+        if (row) {
+          const jobId = String(row.id);
+          db.afterCommit(() => {
+            notify.publish("job", jobId);
+            void workers.clearJobStats(jobId);
+          });
+        }
 
         return row ? toJob(row) : null;
       }),
@@ -507,13 +544,10 @@ export const createJobRepository = (db: Db, clock: Clock): JobRepository => ({
       [[...ids]],
     );
   },
-  recordWorkerStats: async (id, attempt, stats) => {
-    await db.query(
-      `UPDATE grad_jobs SET payload = payload || jsonb_build_object('worker_stats', $3::jsonb)
-       WHERE id = $1 AND attempt = $2`,
-      [id, attempt, JSON.stringify(stats)],
-    );
-  },
+  recordWorkerStats: (id, attempt, kind, stats, ttlSeconds = 300) =>
+    workers.recordJobStats(id, attempt, kind, stats, ttlSeconds, clock.now()),
+  getWorkerPhase: async (id, attempt) =>
+    (await workers.getJobStats(id, attempt))?.phase ?? null,
   listWaitingOn: async (jobId) =>
     (
       await db.query(
@@ -554,7 +588,11 @@ export const createJobRepository = (db: Db, clock: Clock): JobRepository => ({
         ],
       ),
     );
-    if (inserted) return toEvent(inserted);
+    if (inserted) {
+      db.afterCommit(() => notify.publish("job", jobId));
+
+      return toEvent(inserted);
+    }
     const existing = first(
       await db.query(
         `SELECT * FROM grad_job_events
@@ -674,29 +712,8 @@ export const createJobRepository = (db: Db, clock: Clock): JobRepository => ({
         [kind, before.toISOString(), limit, maxRunning ?? null],
       )
     ).map((r) => toJob(r)),
-  seeWorker: async ({ id, kinds, device, gpuMemoryGb, now }) => {
-    await db.query(
-      `INSERT INTO grad_workers (id, kinds, device, gpu_memory_gb, last_seen_at)
-       VALUES ($1, $2::text[], $3, $4, $5::timestamptz)
-       ON CONFLICT (id) DO UPDATE
-       SET kinds = EXCLUDED.kinds, device = EXCLUDED.device,
-           gpu_memory_gb = EXCLUDED.gpu_memory_gb, last_seen_at = EXCLUDED.last_seen_at
-       WHERE grad_workers.last_seen_at < EXCLUDED.last_seen_at - interval '10 seconds'
-          OR grad_workers.kinds IS DISTINCT FROM EXCLUDED.kinds
-          OR grad_workers.device IS DISTINCT FROM EXCLUDED.device
-          OR grad_workers.gpu_memory_gb IS DISTINCT FROM EXCLUDED.gpu_memory_gb`,
-      [id, [...kinds].sort(), device, gpuMemoryGb, now.toISOString()],
-    );
-  },
-  pruneWorkers: async (before) =>
-    (
-      await db.query(
-        `DELETE FROM grad_workers w WHERE w.last_seen_at < $1::timestamptz
-           AND NOT EXISTS (SELECT 1 FROM grad_jobs j WHERE j.worker_id = w.id)
-         RETURNING id`,
-        [before.toISOString()],
-      )
-    ).length,
+  seeWorker: (worker) => workers.seeWorker(worker),
+  touchWorker: (id, now) => workers.touchWorker(id, now),
   queueSnapshot: async (kind, ids, now) => {
     const shares = await db.query(
       `SELECT workspace_id,
@@ -720,10 +737,8 @@ export const createJobRepository = (db: Db, clock: Clock): JobRepository => ({
              FROM grad_jobs j WHERE j.id = ANY($1::text[])`,
             [[...ids]],
           );
-    const workers = await db.query(
-      `SELECT w.gpu_memory_gb, w.device FROM ${onlineWorkers("$1", "$2")}`,
-      [kind, now.toISOString()],
-    );
+    const leasedWorkerIds = await listLeasedWorkerIds(db, now);
+    const online = await workers.listOnline(kind, now, leasedWorkerIds);
 
     return {
       shares: shares.map((r) => ({
@@ -738,12 +753,8 @@ export const createJobRepository = (db: Db, clock: Clock): JobRepository => ({
       ranks: Object.fromEntries(
         ranks.map((r) => [String(r.id), Number(r.rank)]),
       ),
-      workerGpus: workers.map((r) =>
-        r.gpu_memory_gb === null || r.gpu_memory_gb === undefined
-          ? null
-          : Number(r.gpu_memory_gb),
-      ),
-      cpuWorkers: workers.filter((r) => r.device === "cpu").length,
+      workerGpus: online.map((w) => w.gpuMemoryGb),
+      cpuWorkers: online.filter((w) => w.device === "cpu").length,
     };
   },
   deleteEventsBefore: async (before, limit) =>
@@ -778,6 +789,8 @@ export const createJobBackedRepository = <R extends JobFields<string>>(
     from?: string;
     types: ColumnTypes;
     map: (row: Row) => R;
+    workers?: WorkerPresence | undefined;
+    notify?: NotifyBus | undefined;
   },
 ) => {
   const from =
@@ -844,6 +857,8 @@ export const createJobBackedRepository = <R extends JobFields<string>>(
           job,
           expect as JobExpectation | undefined,
           spec.table ? undefined : rest,
+          spec.workers,
+          spec.notify,
         );
         if (!updated) return null;
         if (spec.table && Object.keys(rest).length > 0) {
@@ -853,6 +868,14 @@ export const createJobBackedRepository = <R extends JobFields<string>>(
             `UPDATE ${spec.table} SET ${sets.join(", ")} WHERE id = ${params.add(id)}`,
             params.values,
           );
+          if (
+            spec.table === "grad_trainers" &&
+            rest.close_seq !== undefined &&
+            spec.notify
+          ) {
+            const notify = spec.notify;
+            db.afterCommit(() => notify.publish("trainer", id));
+          }
         }
 
         return byId("id = $1", [id]);

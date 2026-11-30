@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 
 import type { AuthPrincipal } from "../adapters.js";
+import {
+  MemoryCacheBackend,
+  ReadThroughCache,
+  type CacheBackend,
+} from "../cache/index.js";
 import { costForTokens, nanoUsd, trainSku } from "../catalog.js";
 import { addDays, addSeconds } from "../clock.js";
 import type {
@@ -34,6 +40,7 @@ import { log } from "../telemetry/log.js";
 import type {
   CheckpointRecord,
   IdempotencyInput,
+  JobKind,
   JobRow,
   Page,
   TrainerOpAdapterRef,
@@ -54,11 +61,7 @@ import {
   RELEASE,
   type JobKindHandler,
 } from "./jobs.js";
-import {
-  DEFAULT_OP_STREAM_TTL_SECONDS,
-  type OpStreamBus,
-  type StreamEntry,
-} from "./op-stream-bus.js";
+import type { OpStreamBus, StreamEntry } from "./op-stream-bus.js";
 import type { TrainerSignals } from "./trainer-signals.js";
 import {
   artifactKey,
@@ -83,8 +86,16 @@ export const INLINE_PAYLOAD_BYTES = 256 * 1024;
 const RESULT_TTL_HOURS = 24;
 /** Maximum streaming chunks accepted for a single op (hard cap). */
 export const MAX_CHUNKS_PER_OP = 32_768;
-const MAX_TRACKED_CHUNK_OPS = 10_000;
-const CHUNK_SEQ_TTL_MS = DEFAULT_OP_STREAM_TTL_SECONDS * 1_000;
+const CHUNK_LEASE_CACHE_TTL_MS = 5_000;
+
+interface ChunkLeaseEntry {
+  kind: JobKind;
+  worker_id: string | null;
+  worker_key: string | null;
+  attempt: number;
+  op_status: TrainerOpRecord["status"];
+  op_attempt: number | null;
+}
 /** A parked trainer closes this long after its last op. */
 const PARKED_DAYS = 7;
 /** Saved states expire like run checkpoints (checkpoint_ttl_days' default). */
@@ -498,19 +509,37 @@ export const createTrainerService = (
     uploads,
     signals,
     opStreamBus,
+    cacheBackend,
   }: {
     uploads: UploadService;
     signals: TrainerSignals;
     opStreamBus: OpStreamBus;
+    cacheBackend?: CacheBackend | undefined;
   },
 ): TrainerService => {
   const { store, storage, clock, catalog, settings } = deps;
-  const chunkSeqState = new Map<
-    string,
-    { maxSeq: number; count: number; expiresAt: number }
-  >();
+  const CachedChunkLeaseSchema = z.object({
+    kind: z.enum(["train", "import", "eval", "trainer"]),
+    worker_id: z.string().nullable(),
+    worker_key: z.string().nullable(),
+    attempt: z.number().int(),
+    op_status: z.enum(["queued", "running", "done", "failed"]),
+    op_attempt: z.number().int().nullable(),
+  });
+  const chunkLeaseCache = new ReadThroughCache<ChunkLeaseEntry>({
+    namespace: "trainer-chunk-lease",
+    backend: cacheBackend ?? new MemoryCacheBackend({ clock }),
+    clock,
+    ttlMs: CHUNK_LEASE_CACHE_TTL_MS,
+    validate: (raw) => {
+      const parsed = CachedChunkLeaseSchema.safeParse(raw);
+
+      return parsed.success ? parsed.data : undefined;
+    },
+  });
 
   const notifyStreamEof = async (opId: string, trainerId: string) => {
+    await chunkLeaseCache.invalidate(`${trainerId}:${opId}`);
     try {
       await opStreamBus.append(opId, [
         { index: 0, delta_tokens: [], delta_text: "", eof: true },
@@ -1669,62 +1698,42 @@ export const createTrainerService = (
     },
 
     postOpChunks: async (principal, id, opId, body) => {
-      leased(principal, id, await store.jobs.getById(id), body);
-      const op = await store.trainers.getOp(id, opId);
-      if (!op) throw notFound("trainer_op", opId);
-      if (op.status !== "running" || op.attempt !== body.attempt) {
-        return { accepted: 0 };
-      }
-      const nowMs = Date.now();
-      let state = chunkSeqState.get(opId);
-      if (state && state.expiresAt <= nowMs) {
-        chunkSeqState.delete(opId);
-        state = undefined;
-      }
-      if (!state) {
-        if (chunkSeqState.size >= MAX_TRACKED_CHUNK_OPS) {
-          for (const [k, v] of chunkSeqState) {
-            if (v.expiresAt <= nowMs) chunkSeqState.delete(k);
-          }
-          while (chunkSeqState.size >= MAX_TRACKED_CHUNK_OPS) {
-            const oldest = chunkSeqState.keys().next().value;
-            if (oldest === undefined) break;
-            chunkSeqState.delete(oldest);
-          }
-        }
-        state = { maxSeq: 0, count: 0, expiresAt: nowMs + CHUNK_SEQ_TTL_MS };
+      const cacheKey = `${id}:${opId}`;
+      const cached = await chunkLeaseCache.getOrNull(cacheKey);
+      if (
+        cached &&
+        cached.worker_id === body.worker_id &&
+        cached.attempt === body.attempt &&
+        cached.op_status === "running" &&
+        cached.op_attempt === body.attempt
+      ) {
+        leased(principal, id, cached, body);
       } else {
-        chunkSeqState.delete(opId);
-        state.expiresAt = nowMs + CHUNK_SEQ_TTL_MS;
-      }
-      chunkSeqState.set(opId, state);
+        const job = await store.jobs.getById(id);
+        leased(principal, id, job, body);
+        const op = await store.trainers.getOp(id, opId);
+        if (!op) throw notFound("trainer_op", opId);
+        if (op.status !== "running" || op.attempt !== body.attempt) {
+          if (cached) await chunkLeaseCache.invalidate(cacheKey);
 
-      const toAppend: SampleChunk[] = [];
-      let nextMaxSeq = state.maxSeq;
-      let nextCount = state.count;
-      if (body.start_seq !== undefined) {
-        for (let i = 0; i < body.chunks.length; i += 1) {
-          const seq = body.start_seq + i;
-          const chunk = body.chunks[i];
-          if (!chunk || seq <= nextMaxSeq || seq > MAX_CHUNKS_PER_OP) {
-            continue;
-          }
-          toAppend.push(chunk);
-          nextMaxSeq = seq;
-          nextCount += 1;
+          return { accepted: 0 };
         }
-      } else {
-        for (const chunk of body.chunks) {
-          if (nextCount >= MAX_CHUNKS_PER_OP) break;
-          toAppend.push(chunk);
-          nextCount += 1;
-          nextMaxSeq = Math.max(nextMaxSeq, nextCount);
+        if (job) {
+          await chunkLeaseCache.set(cacheKey, {
+            kind: job.kind,
+            worker_id: job.worker_id,
+            worker_key: job.worker_key,
+            attempt: job.attempt,
+            op_status: op.status,
+            op_attempt: op.attempt,
+          });
         }
       }
-      if (toAppend.length === 0) return { accepted: 0 };
-      const ids = await opStreamBus.append(opId, toAppend);
-      state.maxSeq = nextMaxSeq;
-      state.count = nextCount;
+
+      const ids = await opStreamBus.append(opId, body.chunks, {
+        startSeq: body.start_seq,
+        maxChunks: MAX_CHUNKS_PER_OP,
+      });
 
       return { accepted: ids.length };
     },
@@ -2146,13 +2155,14 @@ export const createTrainerService = (
         return { accepted: false };
       }
       if (body.status === "requeue") {
-        return {
-          accepted: await store.trainers.requeueSampleOp(
-            id,
-            opId,
-            body.attempt,
-          ),
-        };
+        const accepted = await store.trainers.requeueSampleOp(
+          id,
+          opId,
+          body.attempt,
+        );
+        if (accepted) await chunkLeaseCache.invalidate(`${id}:${opId}`);
+
+        return { accepted };
       }
       const result: Record<string, unknown> | null =
         body.status === "done"
@@ -2251,9 +2261,10 @@ export const createTrainerService = (
       if (op.status === "done" || op.status === "failed")
         return { accepted: false };
       if (body.status === "requeue") {
-        return {
-          accepted: await store.trainers.requeueOp(id, seq, body.attempt),
-        };
+        const accepted = await store.trainers.requeueOp(id, seq, body.attempt);
+        if (accepted) await chunkLeaseCache.invalidate(`${id}:${op.id}`);
+
+        return { accepted };
       }
 
       let result: Record<string, unknown> | null =

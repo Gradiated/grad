@@ -1,4 +1,6 @@
+import { createEphemeralRuntime, ReadThroughCache } from "../cache/index.js";
 import type { AppDependencies } from "../deps.js";
+import type { TelemetrySnapshot } from "../store/types.js";
 import {
   createArtifactImportService,
   type ArtifactImportService,
@@ -19,7 +21,7 @@ import { createImportService, type ImportService } from "./imports.js";
 import { createJobQueue, type JobQueue } from "./jobs.js";
 import { createMaintenance, type Maintenance } from "./maintenance.js";
 import { createMediaService, type MediaService } from "./media.js";
-import { createMemoryOpStreamBus, type OpStreamBus } from "./op-stream-bus.js";
+import type { OpStreamBus } from "./op-stream-bus.js";
 import { createRunLifecycle, type RunLifecycle } from "./runs.js";
 import {
   createTrainerSignals,
@@ -90,12 +92,29 @@ export const createServices = (deps: AppDependencies): Services => {
     checkpoints,
     secrets,
   });
-  const trainerSignals = createTrainerSignals(deps.store);
-  const opStreamBus = deps.opStreamBus ?? createMemoryOpStreamBus();
+  const ownsEphemeral = deps.ephemeral === undefined;
+  const ephemeral =
+    deps.ephemeral ??
+    createEphemeralRuntime({
+      clock: deps.clock,
+      opStreamBus: deps.opStreamBus,
+    });
+  const baseSignals = createTrainerSignals(ephemeral.notify);
+  const trainerSignals: TrainerSignals = ownsEphemeral
+    ? {
+        waitFor: baseSignals.waitFor,
+        close: async () => {
+          await baseSignals.close();
+          await ephemeral.close();
+        },
+      }
+    : baseSignals;
+  const opStreamBus = deps.opStreamBus ?? ephemeral.opStreamBus;
   const trainers = createTrainerService(deps, {
     uploads,
     signals: trainerSignals,
     opStreamBus,
+    cacheBackend: ephemeral.cache,
   });
   const media = createMediaService(deps);
   const queue = createJobQueue(deps, {
@@ -104,15 +123,43 @@ export const createServices = (deps: AppDependencies): Services => {
     eval: evals.handler,
     trainer: trainers.handler,
   });
+  const telemetryCache =
+    ephemeral.mode === "redis"
+      ? new ReadThroughCache<TelemetrySnapshot>({
+          namespace: "telemetry",
+          backend: ephemeral.cache,
+          clock: deps.clock,
+          ttlMs: 10_000,
+          validate: (raw) => {
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+              return undefined;
+            }
+            const candidate = raw as Record<string, unknown>;
+            if (
+              !Array.isArray(candidate.jobs) ||
+              !Array.isArray(candidate.queue) ||
+              !Array.isArray(candidate.workers) ||
+              !Array.isArray(candidate.workerStats) ||
+              typeof candidate.unfit !== "number"
+            ) {
+              return undefined;
+            }
+
+            return candidate as unknown as TelemetrySnapshot;
+          },
+        })
+      : undefined;
   const telemetry = createTelemetrySampler(deps.store, {
     workspaceLabel: deps.settings.metrics?.workspaceLabel === true,
     maxRunning: deps.settings.queue.maxRunning,
+    cache: telemetryCache,
   });
   const workspaces = createWorkspaceLifecycle(deps, { runs, evals, trainers });
   const maintenance = createMaintenance(deps, {
     trainers,
     workspaces,
     telemetry,
+    leader: ephemeral.leader,
     queue,
     runs,
     checkpoints,
@@ -146,6 +193,7 @@ export const createServices = (deps: AppDependencies): Services => {
     events: createEventHub(deps.store, {
       pollMs: deps.settings.ssePollMs,
       clock: deps.clock,
+      notify: ephemeral.notify,
     }),
   };
 };

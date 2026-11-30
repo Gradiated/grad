@@ -276,8 +276,6 @@ export interface JobFields<S extends string = JobStatus> {
   traceparent: string | null;
   /** `source`: an import a source sync started. */
   origin: "api" | "source";
-  /** The phase the worker's last heartbeat named (payload.worker_stats). */
-  worker_phase: string | null;
 }
 
 export type JobRow = JobFields;
@@ -411,12 +409,21 @@ export interface JobRepository {
   }): Promise<boolean>;
   /** Queued jobs waiting on `jobId`. */
   listWaitingOn(jobId: string): Promise<JobRow[]>;
-  /** Stores the stats an attempt's last heartbeat carried (payload.worker_stats). */
+  /** Stores ephemeral live stats an attempt's last heartbeat carried (Redis/memory `WorkerPresence`). */
   recordWorkerStats(
     id: string,
     attempt: number,
-    stats: Record<string, unknown>,
+    kind: JobKind,
+    stats: {
+      phase?: string | undefined;
+      tokens_per_second?: number | undefined;
+      gpu_memory_used_bytes?: number | undefined;
+      gpu_utilization?: number | undefined;
+    },
+    ttlSeconds?: number,
   ): Promise<void>;
+  /** Reads the latest ephemeral heartbeat phase for a running attempt, or null. */
+  getWorkerPhase(id: string, attempt: number): Promise<string | null>;
   findIdempotent(
     workspaceId: string,
     key: string,
@@ -481,10 +488,10 @@ export interface JobRepository {
   ): Promise<JobRow[]>;
   /** Queued jobs whose `waiting_for_compute` phase is written: listUnclaimedSince skips them. */
   markWaiting(ids: readonly string[]): Promise<void>;
-  /** Records a claiming worker (throttled: at most one write per worker per 10 s). */
+  /** Records a claiming worker in ephemeral `WorkerPresence` (Redis/memory). */
   seeWorker(worker: WorkerSighting): Promise<void>;
-  /** Forgets workers unseen since `before` that hold no lease. */
-  pruneWorkers(before: Date): Promise<number>;
+  /** Refreshes a worker's liveness timestamp on heartbeat. */
+  touchWorker(id: string, now: Date): Promise<void>;
   /** The queue of `kind` as the fair claim sees it, plus each of `ids`' rank. */
   queueSnapshot(
     kind: JobKind,
@@ -1893,15 +1900,5 @@ export interface Store extends Repositories {
   dbNow(): Promise<Date>;
   /** The storage keys no artifact or dataset part references. */
   unreferencedKeys(keys: readonly string[]): Promise<string[]>;
-  /**
-   * LISTENs on `channel` on a connection of its own: `onPayload` gets each
-   * notification's payload, `onLost` fires once if the connection fails.
-   * Resolves (after LISTEN succeeded) with the call that closes it.
-   */
-  listen(
-    channel: string,
-    onPayload: (payload: string) => void,
-    onLost: (error: Error) => void,
-  ): Promise<() => Promise<void>>;
   close(): Promise<void>;
 }

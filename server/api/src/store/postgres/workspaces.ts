@@ -1,9 +1,11 @@
+import type { CacheBackend } from "../../cache/index.js";
 import type {
   JobKind,
   WorkspaceRepository,
   WorkspaceStateName,
   WorkspaceStateRecord,
 } from "../types.js";
+import { API_KEY_CACHE_NAMESPACE } from "./core.js";
 import type { Db, Row } from "./db.js";
 import { iso, isoN } from "./mappers.js";
 import { first } from "./shared.js";
@@ -26,7 +28,10 @@ const count = async (db: Db, sql: string, params: unknown[]) =>
 const deleted = async (db: Db, sql: string, params: unknown[]) =>
   (await db.query(sql, params)).length;
 
-export const createWorkspaceRepository = (db: Db): WorkspaceRepository => ({
+export const createWorkspaceRepository = (
+  db: Db,
+  cache?: CacheBackend,
+): WorkspaceRepository => ({
   get: async (workspaceId) => {
     const row = first(
       await db.query(
@@ -124,7 +129,6 @@ export const createWorkspaceRepository = (db: Db): WorkspaceRepository => ({
       for (const table of [
         "grad_sources",
         "grad_secrets",
-        "grad_api_keys",
         "grad_media",
         // Legacy table kept expand-only for rolling upgrades (FK ON DELETE RESTRICT to grad_artifacts).
         "grad_artifact_pins",
@@ -134,6 +138,19 @@ export const createWorkspaceRepository = (db: Db): WorkspaceRepository => ({
           `DELETE FROM ${table} WHERE workspace_id = $1 RETURNING 1`,
           ws,
         );
+      }
+      const deletedKeys = await db.query<{ key_hash: string }>(
+        "DELETE FROM grad_api_keys WHERE workspace_id = $1 RETURNING key_hash",
+        ws,
+      );
+      rows += deletedKeys.length;
+      if (cache && deletedKeys.length > 0) {
+        const cacheKeys = deletedKeys.map(
+          (r) => `${API_KEY_CACHE_NAMESPACE}:${r.key_hash}`,
+        );
+        db.afterCommit(() => {
+          void cache.del(...cacheKeys);
+        });
       }
       // Finished jobs, with their runs, evals, outputs, events and staged
       // parts (ON DELETE CASCADE); a running job waits for its stop.

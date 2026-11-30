@@ -66,8 +66,9 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
-  # Ephemeral stream bus for token-by-token trainer sample SSE (`REDIS_URL`).
-  # Not published: only grad-server talks to it, over the compose network.
+  # Ephemeral runtime store for caches, worker presence, pub/sub, leader locks,
+  # and trainer sample SSE (`REDIS_URL`). Not published: only grad-server talks
+  # to it, over the compose network.
   valkey:
     image: valkey/valkey:8-alpine@sha256:9971099af41c36e887aabdfe22b80c0fe45df949163dfc9cb434febc57cfc3fc
     command:

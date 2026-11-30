@@ -1,8 +1,15 @@
+import { z } from "zod";
+
 import {
   UsageRefusedError,
   type BillingAdapter,
   type UsageEvent,
 } from "../adapters.js";
+import {
+  MemoryCacheBackend,
+  ReadThroughCache,
+  type CacheBackend,
+} from "../cache/index.js";
 import { nanoUsd } from "../catalog.js";
 import type { Clock } from "../clock.js";
 import { log } from "../telemetry/log.js";
@@ -29,6 +36,8 @@ interface CloudBillingOptions {
   timeoutMs?: number;
   /** How long a heartbeat's balance answer is reused (default 30 s). */
   continueCacheMs?: number;
+  /** Shared cache backend for `canContinue` across replicas (defaults to memory). */
+  cacheBackend?: CacheBackend | undefined;
   /** Evals call the gateway (GRAD_CLOUD_GATEWAY_URL), which bills their tokens. */
   gatewayBillsEvals?: boolean;
 }
@@ -52,8 +61,19 @@ export const createCloudBilling = (
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
   const timeoutMs = options.timeoutMs ?? 10_000;
   const continueCacheMs = options.continueCacheMs ?? 30_000;
-  const continued = new Map<string, { allowed: boolean; at: number }>();
-  const checking = new Map<string, Promise<boolean>>();
+  const CachedContinueSchema = z.object({ allowed: z.boolean() });
+  const continueCache = new ReadThroughCache<{ allowed: boolean }>({
+    namespace: "cloud-billing-continue",
+    backend:
+      options.cacheBackend ?? new MemoryCacheBackend({ clock: options.clock }),
+    clock: options.clock,
+    ttlMs: continueCacheMs,
+    validate: (raw) => {
+      const parsed = CachedContinueSchema.safeParse(raw);
+
+      return parsed.success ? parsed.data : undefined;
+    },
+  });
 
   const post = (path: string, body: unknown): Promise<CloudResponse> =>
     cloudRequest(fetchFn, `${options.baseUrl}${path}`, {
@@ -112,14 +132,7 @@ export const createCloudBilling = (
     },
 
     canContinue: async (workspaceId) => {
-      const now = options.clock.now().getTime();
-      const hit = continued.get(workspaceId);
-      if (hit && now - hit.at < continueCacheMs) return hit.allowed;
-      // One check per workspace at a time: a slow billing service never
-      // gets one call per heartbeat of every run in the workspace.
-      const pending = checking.get(workspaceId);
-      if (pending) return pending;
-      const asking = (async () => {
+      const entry = await continueCache.get(workspaceId, async () => {
         let allowed = true;
         try {
           const res = await check(workspaceId, 0);
@@ -133,16 +146,11 @@ export const createCloudBilling = (
           allowed = true;
           counted("continue", "error");
         }
-        continued.set(workspaceId, { allowed, at: now });
-        if (continued.size > 10_000) {
-          continued.delete(continued.keys().next().value as string);
-        }
 
-        return allowed;
-      })().finally(() => checking.delete(workspaceId));
-      checking.set(workspaceId, asking);
+        return { allowed };
+      });
 
-      return asking;
+      return entry?.allowed ?? true;
     },
 
     pushUsage: async (events: readonly UsageEvent[]) => {

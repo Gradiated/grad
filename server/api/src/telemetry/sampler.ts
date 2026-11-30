@@ -1,3 +1,4 @@
+import type { ReadThroughCache } from "../cache/index.js";
 import { JOB_KINDS } from "../contracts.js";
 import type { QueueCaps, Store, TelemetrySnapshot } from "../store/types.js";
 import { metrics, type MetricJobKind } from "./metrics.js";
@@ -52,7 +53,12 @@ export interface TelemetrySampler {
  */
 export const createTelemetrySampler = (
   store: Pick<Store, "telemetry">,
-  options: { workspaceLabel?: boolean; maxRunning?: QueueCaps } = {},
+  options: {
+    workspaceLabel?: boolean;
+    maxRunning?: QueueCaps;
+    /** Optional shared read-through cache (used with Redis so replicas share one snapshot per tick). */
+    cache?: ReadThroughCache<TelemetrySnapshot> | undefined;
+  } = {},
 ): TelemetrySampler => {
   let last: TelemetrySnapshot | null = null;
   let sampledAt: string | null = null;
@@ -153,10 +159,15 @@ export const createTelemetrySampler = (
 
   return {
     refresh: async (now) => {
-      const snap = await store.telemetry.snapshot(now, {
-        byWorkspace: options.workspaceLabel === true,
-        maxRunning: options.maxRunning,
-      });
+      const load = () =>
+        store.telemetry.snapshot(now, {
+          byWorkspace: options.workspaceLabel === true,
+          maxRunning: options.maxRunning,
+        });
+      const cacheKey = options.workspaceLabel ? "snapshot:ws" : "snapshot:all";
+      const snap =
+        (options.cache ? await options.cache.get(cacheKey, load) : null) ??
+        (await load());
       apply(snap);
       last = snap;
       sampledAt = now.toISOString();

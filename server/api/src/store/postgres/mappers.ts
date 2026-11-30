@@ -96,16 +96,13 @@ const jobTelemetry = (
 ): {
   traceparent: string | null;
   origin: "api" | "source";
-  worker_phase: string | null;
 } => {
   const p = j<Record<string, unknown>>(r.payload, {});
   const source = j<Record<string, unknown>>(p.source, {});
-  const stats = j<Record<string, unknown>>(p.worker_stats, {});
 
   return {
     traceparent: typeof p.traceparent === "string" ? p.traceparent : null,
     origin: typeof source.source_id === "string" ? "source" : "api",
-    worker_phase: typeof stats.phase === "string" ? stats.phase : null,
   };
 };
 

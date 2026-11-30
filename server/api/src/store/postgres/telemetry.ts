@@ -1,13 +1,18 @@
+import type { WorkerPresence } from "../../cache/index.js";
 import type { TelemetryRepository, TelemetrySnapshot } from "../types.js";
 import type { Db } from "./db.js";
-import { onlineWorkers } from "./jobs.js";
 import { n as num } from "./mappers.js";
 
 /**
  * The few aggregate reads behind grad-server's gauges, run once per
  * maintenance tick (a handful of GROUP BYs over open jobs and sources).
+ * Live worker presence and heartbeat stats come from `WorkerPresence`
+ * (Redis/memory) rather than Postgres JSONB rewrites.
  */
-export const createTelemetryRepository = (db: Db): TelemetryRepository => ({
+export const createTelemetryRepository = (
+  db: Db,
+  workerPresence: WorkerPresence,
+): TelemetryRepository => ({
   snapshot: async (now, options): Promise<TelemetrySnapshot> => {
     const at = now.toISOString();
     // Open jobs. A queued job whose latest phase event is waiting_for_compute
@@ -32,28 +37,89 @@ export const createTelemetryRepository = (db: Db): TelemetryRepository => ({
        GROUP BY 1, 2, 3`,
       [at],
     );
-    // Leased workers and the stats their last heartbeat carried.
-    const workers = await db.query(
-      `SELECT kind,
-              count(DISTINCT worker_id) AS online,
-              coalesce(sum((payload->'worker_stats'->>'tokens_per_second')::float8), 0) AS tokens_per_second,
-              coalesce(sum((payload->'worker_stats'->>'gpu_memory_used_bytes')::float8), 0) AS gpu_memory,
-              avg((payload->'worker_stats'->>'gpu_utilization')::float8) AS gpu_utilization,
-              max(EXTRACT(EPOCH FROM ($1::timestamptz - coalesce(billed_at, updated_at))))
-                FILTER (WHERE status = 'running') AS flush_lag
+
+    // Active leased jobs (narrow index-backed scan, zero JSONB parsing).
+    const leased = await db.query<{
+      id: string;
+      kind: string;
+      attempt: number;
+      worker_id: string;
+      status: string;
+      flush_lag: number | null;
+    }>(
+      `SELECT id, kind, attempt, worker_id, status,
+              CASE WHEN status = 'running'
+                   THEN EXTRACT(EPOCH FROM ($1::timestamptz - coalesce(billed_at, updated_at)))
+                   ELSE NULL END AS flush_lag
        FROM grad_jobs
-       WHERE worker_id IS NOT NULL AND lease_expires_at > $1::timestamptz
-       GROUP BY kind`,
+       WHERE worker_id IS NOT NULL AND lease_expires_at > $1::timestamptz`,
       [at],
     );
-    const phases = await db.query(
-      `SELECT kind, payload->'worker_stats'->>'phase' AS phase, count(*) AS n
-       FROM grad_jobs
-       WHERE worker_id IS NOT NULL AND lease_expires_at > $1::timestamptz
-         AND payload->'worker_stats' ? 'phase'
-       GROUP BY 1, 2`,
-      [at],
+
+    const jobStats = await workerPresence.getManyJobStats(
+      leased.map((r) => ({ id: r.id, attempt: num(r.attempt) })),
     );
+
+    const workerByKind = new Map<
+      string,
+      {
+        workerIds: Set<string>;
+        tokensPerSecond: number;
+        gpuMemory: number;
+        gpuUtilSum: number;
+        gpuUtilCount: number;
+        flushLag: number | null;
+      }
+    >();
+    const phaseCounts = new Map<
+      string,
+      { kind: string; phase: string; count: number }
+    >();
+
+    for (const row of leased) {
+      let agg = workerByKind.get(row.kind);
+      if (!agg) {
+        agg = {
+          workerIds: new Set(),
+          tokensPerSecond: 0,
+          gpuMemory: 0,
+          gpuUtilSum: 0,
+          gpuUtilCount: 0,
+          flushLag: null,
+        };
+        workerByKind.set(row.kind, agg);
+      }
+      agg.workerIds.add(row.worker_id);
+      if (row.flush_lag !== null && row.flush_lag !== undefined) {
+        const lag = num(row.flush_lag);
+        agg.flushLag =
+          agg.flushLag === null ? lag : Math.max(agg.flushLag, lag);
+      }
+      const stats = jobStats.get(row.id);
+      if (stats) {
+        if (stats.tokens_per_second !== undefined) {
+          agg.tokensPerSecond += stats.tokens_per_second;
+        }
+        if (stats.gpu_memory_used_bytes !== undefined) {
+          agg.gpuMemory += stats.gpu_memory_used_bytes;
+        }
+        if (stats.gpu_utilization !== undefined) {
+          agg.gpuUtilSum += stats.gpu_utilization;
+          agg.gpuUtilCount += 1;
+        }
+        if (stats.phase !== undefined) {
+          const pk = `${row.kind}\u0000${stats.phase}`;
+          const existing = phaseCounts.get(pk);
+          if (existing) existing.count += 1;
+          else
+            phaseCounts.set(pk, {
+              kind: row.kind,
+              phase: stats.phase,
+              count: 1,
+            });
+        }
+      }
+    }
 
     // Fair share: per kind and workspace, the queued jobs its running cap
     // holds back, and how long the next job of each uncapped workspace waits.
@@ -76,16 +142,30 @@ export const createTelemetryRepository = (db: Db): TelemetryRepository => ({
        FROM s GROUP BY kind`,
       [at, caps],
     );
-    const unfit = await db.query(
-      `WITH online AS (SELECT w.gpu_memory_gb FROM ${onlineWorkers("'train'", "$1")})
-       SELECT count(*) AS n FROM grad_jobs j
-       WHERE j.kind = 'train' AND j.status = 'queued' AND j.waiting_on IS NULL
-         AND j.min_gpu_memory_gb IS NOT NULL
-         AND EXISTS (SELECT 1 FROM online)
-         AND NOT EXISTS (SELECT 1 FROM online o
-                         WHERE o.gpu_memory_gb IS NULL OR o.gpu_memory_gb >= j.min_gpu_memory_gb)`,
-      [at],
+
+    const leasedWorkers = new Set(leased.map((r) => r.worker_id));
+    const onlineTrain = await workerPresence.listOnline(
+      "train",
+      now,
+      leasedWorkers,
     );
+    let unfit = 0;
+    if (
+      onlineTrain.length > 0 &&
+      onlineTrain.every((w) => w.gpuMemoryGb !== null)
+    ) {
+      const maxGpuGb = Math.max(
+        ...onlineTrain.map((w) => w.gpuMemoryGb as number),
+      );
+      const unfitRows = await db.query<{ n: string }>(
+        `SELECT count(*) AS n FROM grad_jobs j
+         WHERE j.kind = 'train' AND j.status = 'queued' AND j.waiting_on IS NULL
+           AND j.min_gpu_memory_gb IS NOT NULL
+           AND j.min_gpu_memory_gb > $1::float8`,
+        [maxGpuGb],
+      );
+      unfit = num(unfitRows[0]?.n);
+    }
 
     // Sync lag: how long an active scheduled source has gone without a
     // successful sync (since its creation when it never synced).
@@ -115,26 +195,22 @@ export const createTelemetryRepository = (db: Db): TelemetryRepository => ({
         open: num(r.open),
         oldest_queued_seconds: r.oldest === null ? null : num(r.oldest),
       })),
-      workers: workers.map((r) => ({
-        kind: String(r.kind),
-        online: num(r.online),
-        tokens_per_second: num(r.tokens_per_second),
-        gpu_memory_used_bytes: num(r.gpu_memory),
+      workers: [...workerByKind.entries()].map(([kind, agg]) => ({
+        kind,
+        online: agg.workerIds.size,
+        tokens_per_second: agg.tokensPerSecond,
+        gpu_memory_used_bytes: agg.gpuMemory,
         gpu_utilization:
-          r.gpu_utilization === null ? null : num(r.gpu_utilization),
-        flush_lag_seconds: r.flush_lag === null ? null : num(r.flush_lag),
+          agg.gpuUtilCount > 0 ? agg.gpuUtilSum / agg.gpuUtilCount : null,
+        flush_lag_seconds: agg.flushLag,
       })),
-      phases: phases.map((r) => ({
-        kind: String(r.kind),
-        phase: String(r.phase),
-        count: num(r.n),
-      })),
+      phases: [...phaseCounts.values()],
       queue: queue.map((r) => ({
         kind: String(r.kind),
         over_limit: num(r.over_limit),
         fair_share_wait_seconds: r.wait === null ? null : num(r.wait),
       })),
-      unfit: num(unfit[0]?.n),
+      unfit,
     };
   },
 });

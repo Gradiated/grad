@@ -331,17 +331,26 @@ describe("trainer phase 2", () => {
       sample_queue: { queued: 0, running: 1 },
     });
 
-    // ops/wait answers as soon as one of the ids finishes.
+    // ops/wait blocks until the running op finishes, then returns every finished id requested.
     const waiting = t.json<{ data: LaneOp[] }>(
+      `/v1/trainers/${trainer.id}/ops/wait`,
+      {
+        method: "POST",
+        body: { ids: [queued.body.id], wait_s: 5 },
+      },
+    );
+    expect((await sampleResult(job, queued.body.id)).body.accepted).toBe(true);
+    expect((await waiting).body.data.map((o) => o.id)).toEqual([
+      queued.body.id,
+    ]);
+    const both = await t.json<{ data: LaneOp[] }>(
       `/v1/trainers/${trainer.id}/ops/wait`,
       {
         method: "POST",
         body: { ids: [queued.body.id, snap.body.id], wait_s: 5 },
       },
     );
-    expect((await sampleResult(job, queued.body.id)).body.accepted).toBe(true);
-    const waited = (await waiting).body.data;
-    expect(waited.map((o) => o.id).sort()).toEqual(
+    expect(both.body.data.map((o) => o.id).sort()).toEqual(
       [queued.body.id, snap.body.id].sort(),
     );
     const done = await getOp(trainer.id, queued.body.id);

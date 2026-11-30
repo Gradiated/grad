@@ -350,7 +350,9 @@ export const createEvalService = (
     waiting_reason:
       record.status !== "running"
         ? null
-        : (WAITING_REASONS[record.worker_phase ?? ""] ?? null),
+        : (WAITING_REASONS[
+            (await store.jobs.getWorkerPhase(record.id, record.attempt)) ?? ""
+          ] ?? null),
     last_output_at: record.last_output_at,
     created_at: record.created_at,
     updated_at: record.updated_at,

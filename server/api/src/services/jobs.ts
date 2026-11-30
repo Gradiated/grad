@@ -530,15 +530,25 @@ export const createJobQueue = (
       if (!holdsLease(principal, job, body.worker_id, body.attempt)) {
         throw leaseLost(id);
       }
-      const updated = await renew(job, body.lease_seconds ?? job.lease_seconds);
+      const leaseSeconds = body.lease_seconds ?? job.lease_seconds;
+      const updated = await renew(job, leaseSeconds);
       if (!updated) throw leaseLost(id);
       metrics.heartbeats.inc({ kind: metricKind(job) });
+      await store.jobs.touchWorker(body.worker_id, clock.now());
       if (body.stats) {
         const { phase, ...numbers } = body.stats;
-        await store.jobs.recordWorkerStats(id, job.attempt, {
-          ...numbers,
-          ...(phase ? { phase: STAT_PHASES.has(phase) ? phase : "other" } : {}),
-        });
+        await store.jobs.recordWorkerStats(
+          id,
+          job.attempt,
+          job.kind,
+          {
+            ...numbers,
+            ...(phase
+              ? { phase: STAT_PHASES.has(phase) ? phase : "other" }
+              : {}),
+          },
+          Math.max(leaseSeconds * 2, 120),
+        );
       }
       const reason = (await handlers[job.kind].stopReason?.(updated)) ?? null;
 

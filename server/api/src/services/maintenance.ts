@@ -1,3 +1,4 @@
+import { createMemoryLeaderLock, type LeaderLock } from "../cache/index.js";
 import { addSeconds } from "../clock.js";
 import type { AppDependencies } from "../deps.js";
 import { log } from "../telemetry/log.js";
@@ -35,8 +36,6 @@ interface MaintenanceReport {
   deletedUploads: number;
   deletedEvents: number;
   deletedOrphanBlobs: number;
-  /** Workers unseen for a day (and holding no lease) forgotten. */
-  prunedWorkers: number;
   deletedWorkerTokens: number;
   /** Cloud: 1 when the price list is current (polled when due). */
   refreshedPrices: number;
@@ -77,10 +76,13 @@ export const createMaintenance = (
     secrets: SecretService;
     workspaces: WorkspaceLifecycle;
     telemetry: TelemetrySampler;
+    leader?: LeaderLock | undefined;
   },
 ): Maintenance => {
+  const leader = services.leader ?? createMemoryLeaderLock();
   let timer: NodeJS.Timeout | null = null;
   let running: Promise<unknown> | null = null;
+  let lockTtlMs = 14_000;
 
   // The orphaned-blob sweep pages through `ws/` and `artifacts/`, a page of
   // each per tick (this replica's cursors), then rests. Deletes are
@@ -208,15 +210,26 @@ export const createMaintenance = (
       deletedUploads: await step("gc_staged_uploads", () =>
         services.uploads.sweepStaging(now),
       ),
-      deletedEvents: await step("gc_job_events", () =>
-        deleteOldEvents(addSeconds(now, -retentionDays * 86_400)),
-      ),
-      deletedOrphanBlobs: await step("gc_orphan_blobs", () =>
-        sweepOrphanBlobs(now),
-      ),
-      prunedWorkers: await step("gc_workers", () =>
-        deps.store.jobs.pruneWorkers(addSeconds(now, -86_400)),
-      ),
+      deletedEvents: await step("gc_job_events", async () => {
+        const result = await leader.tryRun(
+          "maintenance:gc_job_events",
+          lockTtlMs,
+          () => deleteOldEvents(addSeconds(now, -retentionDays * 86_400)),
+          { holdForTtl: true },
+        );
+
+        return result ?? 0;
+      }),
+      deletedOrphanBlobs: await step("gc_orphan_blobs", async () => {
+        const result = await leader.tryRun(
+          "maintenance:gc_orphan_blobs",
+          lockTtlMs,
+          () => sweepOrphanBlobs(now),
+          { holdForTtl: true },
+        );
+
+        return result ?? 0;
+      }),
       deletedWorkerTokens: await step("gc_worker_tokens", () =>
         deps.store.workerTokens.deleteExpired(now, 1000),
       ),
@@ -251,6 +264,7 @@ export const createMaintenance = (
     tick,
     start: (intervalMs) => {
       if (timer) return;
+      lockTtlMs = Math.max(1_000, intervalMs - 1_000);
       timer = setInterval(() => {
         if (running) return;
         running = tick()

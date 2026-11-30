@@ -1,13 +1,21 @@
 import { randomBytes } from "node:crypto";
+import { z } from "zod";
 
 import { hashApiKey } from "../../adapters.js";
+import {
+  MemoryCacheBackend,
+  ReadThroughCache,
+  type CacheBackend,
+} from "../../cache/index.js";
 import type { Clock } from "../../clock.js";
+import { ApiKeyScopeSchema } from "../../contracts.js";
 import { newId } from "../../ids.js";
 import type {
   ApiKeyRepository,
   DatasetPart,
   DatasetRepository,
   IdempotentHit,
+  KeyLookupResult,
 } from "../types.js";
 import { Params, type Db } from "./db.js";
 import { toApiKey, toDataset, toPart } from "./mappers.js";
@@ -37,87 +45,123 @@ const tally = (
   return { added, resets };
 };
 
+const API_KEY_CACHE_TTL_MS = 30_000;
+const API_KEY_NEGATIVE_TTL_MS = 5_000;
+export const API_KEY_CACHE_NAMESPACE = "api-key";
+
+const CachedApiKeySchema = z.object({
+  id: z.string(),
+  workspace_id: z.string(),
+  name: z.string(),
+  scopes: z.array(ApiKeyScopeSchema),
+});
+
 export const createApiKeyRepository = (
   db: Db,
   clock: Clock,
-): ApiKeyRepository => ({
-  create: async ({ workspaceId, name, scopes, idempotency }) => {
-    const secret = `grad_${randomBytes(24).toString("hex")}`;
-    const rows = await db.query(
-      `INSERT INTO grad_api_keys
-         (id, workspace_id, name, prefix, key_hash, scopes, idempotency_key, request_hash, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9::timestamptz) RETURNING *`,
-      [
-        newId("key"),
-        workspaceId,
-        name,
-        secret.slice(0, 12),
-        hashApiKey(secret),
-        JSON.stringify(scopes),
-        idempotency?.key ?? null,
-        idempotency?.hash ?? null,
-        nowIso(clock),
-      ],
-    );
+  cacheBackend?: CacheBackend,
+): ApiKeyRepository => {
+  const keyCache = new ReadThroughCache<KeyLookupResult>({
+    namespace: API_KEY_CACHE_NAMESPACE,
+    backend: cacheBackend ?? new MemoryCacheBackend({ clock }),
+    clock,
+    ttlMs: API_KEY_CACHE_TTL_MS,
+    negativeTtlMs: API_KEY_NEGATIVE_TTL_MS,
+    validate: (raw) => {
+      const parsed = CachedApiKeySchema.safeParse(raw);
 
-    return { key: toApiKey(rows[0] ?? {}), secret };
-  },
-  list: (workspaceId, page) => {
-    const params = new Params();
+      return parsed.success ? parsed.data : undefined;
+    },
+  });
 
-    return listNewest(db, {
-      table: "grad_api_keys",
-      where: `workspace_id = ${params.add(workspaceId)}`,
-      params,
-      page,
-      map: toApiKey,
-    });
-  },
-  get: async (workspaceId, id) => {
-    const row = first(
-      await db.query(
-        "SELECT * FROM grad_api_keys WHERE workspace_id = $1 AND id = $2",
-        [workspaceId, id],
+  return {
+    create: async ({ workspaceId, name, scopes, idempotency }) => {
+      const secret = `grad_${randomBytes(24).toString("hex")}`;
+      const keyHash = hashApiKey(secret);
+      const rows = await db.query(
+        `INSERT INTO grad_api_keys
+           (id, workspace_id, name, prefix, key_hash, scopes, idempotency_key, request_hash, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9::timestamptz) RETURNING *`,
+        [
+          newId("key"),
+          workspaceId,
+          name,
+          secret.slice(0, 12),
+          keyHash,
+          JSON.stringify(scopes),
+          idempotency?.key ?? null,
+          idempotency?.hash ?? null,
+          nowIso(clock),
+        ],
+      );
+
+      await keyCache.invalidate(keyHash);
+
+      return { key: toApiKey(rows[0] ?? {}), secret };
+    },
+    list: (workspaceId, page) => {
+      const params = new Params();
+
+      return listNewest(db, {
+        table: "grad_api_keys",
+        where: `workspace_id = ${params.add(workspaceId)}`,
+        params,
+        page,
+        map: toApiKey,
+      });
+    },
+    get: async (workspaceId, id) => {
+      const row = first(
+        await db.query(
+          "SELECT * FROM grad_api_keys WHERE workspace_id = $1 AND id = $2",
+          [workspaceId, id],
+        ),
+      );
+
+      return row ? toApiKey(row) : null;
+    },
+    revoke: async (workspaceId, id) => {
+      const row = first(
+        await db.query(
+          `UPDATE grad_api_keys SET revoked_at = COALESCE(revoked_at, $3::timestamptz)
+           WHERE workspace_id = $1 AND id = $2 RETURNING *`,
+          [workspaceId, id, nowIso(clock)],
+        ),
+      );
+
+      if (!row) return null;
+      if (typeof row.key_hash === "string") {
+        await keyCache.invalidate(row.key_hash);
+      }
+
+      return toApiKey(row);
+    },
+    findActiveByHash: (hash) =>
+      keyCache.get(hash, async () => {
+        const row = first(
+          await db.query(
+            "SELECT id, workspace_id, name, scopes FROM grad_api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
+            [hash],
+          ),
+        );
+        if (!row) return null;
+        const key = toApiKey({ ...row, prefix: "", created_at: new Date(0) });
+
+        return {
+          id: key.id,
+          workspace_id: key.workspace_id,
+          name: key.name,
+          scopes: key.scopes,
+        };
+      }),
+    findIdempotent: (workspaceId, key) =>
+      findHit(
+        db,
+        "SELECT id, request_hash FROM grad_api_keys WHERE workspace_id = $1 AND idempotency_key = $2",
+        [workspaceId, key],
       ),
-    );
-
-    return row ? toApiKey(row) : null;
-  },
-  revoke: async (workspaceId, id) => {
-    const row = first(
-      await db.query(
-        `UPDATE grad_api_keys SET revoked_at = COALESCE(revoked_at, $3::timestamptz)
-         WHERE workspace_id = $1 AND id = $2 RETURNING *`,
-        [workspaceId, id, nowIso(clock)],
-      ),
-    );
-
-    return row ? toApiKey(row) : null;
-  },
-  findActiveByHash: async (hash) => {
-    const row = first(
-      await db.query(
-        "SELECT id, workspace_id, name, scopes FROM grad_api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
-        [hash],
-      ),
-    );
-    if (!row) return null;
-    const key = toApiKey({ ...row, prefix: "", created_at: new Date(0) });
-
-    return {
-      id: key.id,
-      workspace_id: key.workspace_id,
-      name: key.name,
-      scopes: key.scopes,
-    };
-  },
-  findIdempotent: (workspaceId, key) =>
-    findHit(
-      db,
-      "SELECT id, request_hash FROM grad_api_keys WHERE workspace_id = $1 AND idempotency_key = $2",
-      [workspaceId, key],
-    ),
-});
+  };
+};
 
 export const createDatasetRepository = (
   db: Db,
