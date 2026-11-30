@@ -113,6 +113,15 @@ func (s *DatasetsService) Get(ctx context.Context, name string) (*Dataset, error
 	return s.c.dataset(d), nil
 }
 
+// Count returns the record count of a dataset's latest version.
+func (s *DatasetsService) Count(ctx context.Context, name string) (int, error) {
+	d, err := s.Get(ctx, name)
+	if err != nil {
+		return 0, err
+	}
+	return d.RecordCount, nil
+}
+
 // DatasetListOptions filters Datasets.List; the zero value lists every dataset.
 type DatasetListOptions struct {
 	// Search keeps datasets whose name contains it (any case) or whose id is exactly it.
@@ -482,10 +491,16 @@ func (h *ImportHandle) Wait(ctx context.Context, opts ...WaitOption) (*ImportJob
 }
 
 // ImportFile uploads a JSONL, JSON or Parquet file (grad trajectories or a supported
+// trace export) and starts an import job into the named dataset.
+func (s *DatasetsService) ImportFile(ctx context.Context, name, path string, opts ...ImportOption) *ImportHandle {
+	job, err := s.c.importFile(ctx, name, path, opts)
+	return &ImportHandle{c: s.c, job: job, err: err}
+}
+
+// ImportFile uploads a JSONL, JSON or Parquet file (grad trajectories or a supported
 // trace export) and starts an import job parsed by the trainer worker.
 func (d *Dataset) ImportFile(ctx context.Context, path string, opts ...ImportOption) *ImportHandle {
-	job, err := d.c.importFile(ctx, d.Name, path, opts)
-	return &ImportHandle{c: d.c, job: job, err: err}
+	return d.c.Datasets.ImportFile(ctx, d.Name, path, opts...)
 }
 
 // ImportHF starts importing a Hugging Face dataset into this dataset.

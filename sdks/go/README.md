@@ -66,9 +66,11 @@ compiles every Go snippet of the public docs.
 
 ## Surface
 
-- Services: `client.Datasets`, `Imports`, `Runs`, `Checkpoints`, `Artifacts`
-  (`Get`, `List`, `Download`, `Delete`, `Upload`, `FromHF`, `WaitImport`),
-  `Evals`, `Keys`, `Models`, `Trainers` (`Create`, `Resume`, `Get`, `List`,
+- Services: `client.Datasets` (`Create`, `Get`, `List`, `Count`, `Push`, `PushFile`,
+  `ImportFile`, `FromHF`, `FromBenchmark`, `Records`, `Render`, `Score`, `Filter`),
+  `Imports`, `Runs`, `Checkpoints` (`Get`, `Update`, `Promote`), `Artifacts`
+  (`Get`, `List`, `Download`, `Upload`, `FromHF`, `GetImport`, `ListImports`, `WaitImport`),
+  `Evals`, `Keys` (`Create`, `Get`, `List`, `Revoke`), `Models` (`List`, `Get`), `Trainers` (`Create`, `Resume`, `Get`, `List`,
   `Close`; see below). `client.API` is the generated client (one method
   per operation).
 - `c.Artifacts.Upload(ctx, "./my-lora", grad.UploadParams{Base: "qwen/qwen3-8b"})`

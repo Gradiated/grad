@@ -461,8 +461,21 @@ type Checkpoint struct {
 	c *Client
 }
 
-// CheckpointsService promotes checkpoints.
+// CheckpointsService inspects, updates and promotes checkpoints.
 type CheckpointsService struct{ c *Client }
+
+// Get fetches an active checkpoint by id.
+func (s *CheckpointsService) Get(ctx context.Context, id string) (*Checkpoint, error) {
+	api, err := s.c.api()
+	if err != nil {
+		return nil, err
+	}
+	ck, err := api.GetCheckpoint(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &Checkpoint{Checkpoint: *ck, c: s.c}, nil
+}
 
 // Promote turns a checkpoint into a versioned artifact (name "" keeps the run's name).
 func (s *CheckpointsService) Promote(ctx context.Context, id, name string) (*Artifact, error) {

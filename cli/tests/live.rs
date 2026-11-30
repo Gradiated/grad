@@ -265,7 +265,7 @@ fn live_self_hosted_quickstart() {
     ok(&o);
     assert!(o.stdout.contains("imported 40 records"), "{}", o.stdout);
 
-    // grad train --dry-run / --wait.
+    // grad train --plan / --wait.
     let o = grad(
         &home,
         &[
@@ -281,7 +281,7 @@ fn live_self_hosted_quickstart() {
             "test/tiny-qwen3",
             "--batch-size",
             "8",
-            "--dry-run",
+            "--plan",
         ],
         &[],
     );
@@ -368,16 +368,16 @@ fn live_self_hosted_quickstart() {
 
     // Round-trip the run config: re-planning the exported file resolves exactly
     // the same config (zero values such as warmup=0 included).
-    let o = grad(&home, &["runs", "inspect", "support-sft", "--yaml"], &[]);
+    let o = grad(&home, &["runs", "get", "support-sft", "--yaml"], &[]);
     ok(&o);
     std::fs::write(home.dir.join("recipe.yaml"), &o.stdout).unwrap();
     let replanned = grad(
         &home,
-        &["--json", "train", "-f", "recipe.yaml", "--dry-run"],
+        &["--json", "train", "-f", "recipe.yaml", "--plan"],
         &[],
     );
     ok(&replanned);
-    let o = grad(&home, &["--json", "runs", "inspect", "support-sft"], &[]);
+    let o = grad(&home, &["--json", "runs", "get", "support-sft"], &[]);
     ok(&o);
     let mut original = o.json()["data"]["resolved_config"].clone();
     let mut again = replanned.json()["data"]["resolved_config"].clone();
@@ -387,7 +387,7 @@ fn live_self_hosted_quickstart() {
     original["lr_source"] = Value::Null;
     again["lr_source"] = Value::Null;
     assert_eq!(again, original);
-    let o = grad(&home, &["runs", "logs", "support-sft"], &[]);
+    let o = grad(&home, &["runs", "metrics", "support-sft"], &[]);
     ok(&o);
     assert!(o.stdout.contains("STEP"));
 
@@ -409,7 +409,7 @@ fn live_self_hosted_quickstart() {
     // A trained artifact records its run.
     let o = grad(
         &home,
-        &["--json", "artifacts", "inspect", "support-sft@latest"],
+        &["--json", "artifacts", "get", "support-sft@latest"],
         &[],
     );
     ok(&o);
@@ -495,7 +495,7 @@ fn live_self_hosted_quickstart() {
     .unwrap();
     let o = grad(
         &home,
-        &["--json", "train", "-f", "tracked.yaml", "--dry-run"],
+        &["--json", "train", "-f", "tracked.yaml", "--plan"],
         &[],
     );
     ok(&o);
@@ -680,7 +680,7 @@ fn live_tui_follows_detaches_and_cancels_a_run() {
         .and_then(|s| s.split('`').next())
         .expect("reattach hint")
         .to_string();
-    let o = grad(&home, &["--json", "runs", "inspect", &id], &env);
+    let o = grad(&home, &["--json", "runs", "get", &id], &env);
     ok(&o);
     assert_ne!(o.json()["data"]["status"], "cancelled");
 
@@ -820,7 +820,7 @@ fn live_router_quickstart_with_torch_worker() {
         a.extend_from_slice(extra);
         grad(&home, &a, &[])
     };
-    let o = train(&["--dry-run"]);
+    let o = train(&["--plan"]);
     ok(&o);
     assert!(o.stdout.contains("Plan for support-router"), "{}", o.stdout);
     let o = train(&["--wait"]);
@@ -912,7 +912,7 @@ fn live_router_quickstart_with_torch_worker() {
             "dpo",
             "--model",
             &uploaded,
-            "--dry-run",
+            "--plan",
         ],
         &[],
     );
@@ -940,7 +940,7 @@ fn live_router_quickstart_with_torch_worker() {
         "dataset: support-prompts\nname: support-distilled\nrecipe: distill\nmodel: test/tiny-qwen3\nteacher: test/tiny-qwen3-teacher\nrollout: {kind: on_policy, max_new_tokens: 4}\nbatch_size: 4\n",
     )
     .unwrap();
-    let o = grad(&home, &["train", "-f", "distill.yaml", "--dry-run"], &[]);
+    let o = grad(&home, &["train", "-f", "distill.yaml", "--plan"], &[]);
     ok(&o);
     assert!(
         o.stdout.contains("test/tiny-qwen3-teacher: ~"),
@@ -982,7 +982,7 @@ fn live_router_quickstart_with_torch_worker() {
     ok(&o);
     let o = grad(
         &home,
-        &["--json", "artifacts", "inspect", "sql-verifier@latest"],
+        &["--json", "artifacts", "get", "sql-verifier@latest"],
         &[],
     );
     ok(&o);

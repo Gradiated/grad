@@ -4,6 +4,7 @@ import type {
   ArtifactImport as ArtifactImportData,
   CreateArtifactImportRequest,
   ImportableArtifactFormat,
+  ImportStatus,
 } from "../generated/models.js";
 import { GradError, type RawResponse, type RequestOptions, type StreamOptions } from "../transport.js";
 import { isNodeRuntime, type Core } from "../core.js";
@@ -293,6 +294,19 @@ export class ArtifactsResource {
   /** An upload or HF import. */
   async getImport(id: string, options?: RequestOptions): Promise<ArtifactImport> {
     return new ArtifactImport(this.core, await this.core.api.getArtifactImport(id, options));
+  }
+
+  /** Artifact import jobs, newest first; `status` keeps these statuses. */
+  listImports(options: { status?: ImportStatus | readonly ImportStatus[]; limit?: number } & RequestOptions = {}): Paginator<ArtifactImport> {
+    const { status, limit, ...request } = options;
+    const statusParam = status === undefined ? undefined : Array.isArray(status) ? status.join(",") : (status as string);
+    return new Paginator(async (cursor) => {
+      const page = await this.core.api.listArtifactImports(
+        { ...(statusParam ? { status: statusParam } : {}), ...(limit !== undefined ? { limit } : {}), ...(cursor ? { cursor } : {}) },
+        request,
+      );
+      return { data: page.data.map((j) => new ArtifactImport(this.core, j)), nextCursor: page.nextCursor };
+    }, request.signal);
   }
 
   /** Polls an upload or HF import until it finishes; the same as `(await getImport(id)).wait()`. */

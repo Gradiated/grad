@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -293,6 +294,31 @@ func (s *ArtifactsService) GetImport(ctx context.Context, id string) (*ArtifactI
 		return nil, err
 	}
 	return &ArtifactImport{ArtifactImport: *job, c: s.c}, nil
+}
+
+// ArtifactImportListOptions filters Artifacts.ListImports; the zero value lists every artifact import.
+type ArtifactImportListOptions struct {
+	// Status keeps jobs in these statuses.
+	Status []ImportStatus
+}
+
+// ListImports iterates over artifact import jobs, newest first.
+func (s *ArtifactsService) ListImports(ctx context.Context, o ArtifactImportListOptions) iter.Seq2[*ArtifactImport, error] {
+	return paginate(ctx, func(ctx context.Context, cursor *string) ([]*ArtifactImport, *string, error) {
+		api, err := s.c.api()
+		if err != nil {
+			return nil, nil, err
+		}
+		page, err := api.ListArtifactImports(ctx, &generated.ListArtifactImportsParams{Cursor: cursor, Status: statusQuery(o.Status)})
+		if err != nil {
+			return nil, nil, err
+		}
+		out := make([]*ArtifactImport, len(page.Data))
+		for i := range page.Data {
+			out[i] = &ArtifactImport{ArtifactImport: page.Data[i], c: s.c}
+		}
+		return out, page.NextCursor, nil
+	})
 }
 
 // WaitImport polls an upload or HF import until it finishes and returns its

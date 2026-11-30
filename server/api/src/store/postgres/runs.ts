@@ -137,6 +137,8 @@ export const createImportJobRepository = (
       ),
     list: (workspaceId, page, filter) =>
       repo.list(workspaceId, page, filter, "NOT (payload ? 'artifact')"),
+    listArtifactImports: (workspaceId, page, filter) =>
+      repo.list(workspaceId, page, filter, "payload ? 'artifact'"),
     update: repo.update,
     createArtifactImport: (input) =>
       repo.insert(

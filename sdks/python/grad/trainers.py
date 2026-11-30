@@ -2105,7 +2105,7 @@ class SamplingClient:
 
 
 class Trainers(_Resource):
-    """``client.trainers``: start, resume, get and list trainers."""
+    """``client.trainers``: start, resume, get, list and close trainers."""
 
     def create(
         self,
@@ -2234,3 +2234,8 @@ class Trainers(_Resource):
     def list(self, *, search: str | None = None, limit: int | None = None) -> Page[Trainer]:
         """Trainers, newest first; ``search`` names containing it or the exact id."""
         return self._page(Trainer, lambda cursor: self._wire.list_trainers(limit=limit, cursor=cursor, q=search))
+
+    def close(self, trainer_id: str | Trainer, *, abort: bool = False) -> Trainer:
+        """Close a trainer by id (idempotent). ``abort=True`` fails pending ops instead of running them."""
+        tid = trainer_id.id if isinstance(trainer_id, Trainer) else str(trainer_id)
+        return Trainer.from_api(self._wire.close_trainer(tid, {"abort": abort}), self._client)

@@ -520,6 +520,11 @@ describe("models, keys, low-level api", () => {
     const models = await grad.models.list();
     expect(models.length).toBeGreaterThan(3);
     expect(models[0]).toHaveProperty("pricePerMillionTokensUsd");
+    const first = models[0]!;
+    expect((await grad.models.get(first.id)).id).toBe(first.id);
+    const missing = await grad.models.get("no/such-model").catch((e: unknown) => e);
+    expect(missing).toBeInstanceOf(NotFoundError);
+    expect((missing as NotFoundError).code).toBe("model_not_found");
     const created = await grad.keys.create({ name: "ci", scopes: ["runs:read"] });
     expect(created.secret).toContain("grad_");
     expect((await grad.keys.list()).data.length).toBeGreaterThan(0);
@@ -539,6 +544,12 @@ describe("models, keys, low-level api", () => {
   it("maps conflicts", async () => {
     const server = new FakeServer().on("POST", "/v1/datasets", problemFixture("conflict"));
     await expect(makeGrad(server).grad.datasets.create("support-prod")).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  it("counts dataset records via datasets.count", async () => {
+    const server = new FakeServer().on("GET", "/v1/datasets/support-prod", json(wire("dataset.json")));
+    const { grad } = makeGrad(server);
+    expect(await grad.datasets.count("support-prod")).toBe(3);
   });
 
   it("Paginator.all walks every page once", async () => {
@@ -564,5 +575,34 @@ describe("node file helpers", () => {
     writeFileSync(f, "ctx");
     expect(await readTextFile(f)).toBe("ctx");
     expect(readFileSync(f, "utf8")).toBe("ctx");
+  });
+
+  it("reads checkpoints, api keys, and artifact import lists via standard CRUD endpoints", async () => {
+    const ckpt = { id: "ckpt_1", step: 10, size_bytes: 1024, created_at: "2026-11-28T00:00:00Z" };
+    const key = { id: "key_1", name: "ci", prefix: "grad_1234", scopes: ["runs:read"], created_at: "2026-11-28T00:00:00Z", revoked_at: null };
+    const imp = {
+      id: "aimp_1",
+      name: "my-lora",
+      status: "completed",
+      base_model: "qwen/qwen3-8b",
+      format: "peft_lora",
+      source: { kind: "upload", upload_id: "u1", repo: null, revision: null },
+      artifact_id: "my-lora@2026-11-28-1",
+      error: null,
+      error_code: null,
+      attempt: 1,
+      created_at: "2026-11-28T00:00:00Z",
+      updated_at: "2026-11-28T00:00:01Z",
+    };
+    const server = new FakeServer()
+      .on("GET", "/v1/checkpoints/ckpt_1", json(ckpt))
+      .on("GET", "/v1/keys/key_1", json(key))
+      .on("GET", "/v1/artifact-imports", json({ data: [imp], next_cursor: null }));
+    const { grad } = makeGrad(server);
+    expect((await grad.checkpoints.get("ckpt_1")).id).toBe("ckpt_1");
+    expect((await grad.keys.get("key_1")).id).toBe("key_1");
+    const imports = await grad.artifacts.listImports({ status: ["completed"] }).all();
+    expect(imports.map((j) => j.id)).toEqual(["aimp_1"]);
+    expect(server.calls[2]!.url.searchParams.get("status")).toBe("completed");
   });
 });

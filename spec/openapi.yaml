@@ -8809,6 +8809,74 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
   /v1/keys/{id}:
+    get:
+      operationId: getApiKey
+      summary: Get a workspace API key by id (metadata only)
+      tags:
+        - Keys
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      responses:
+        "200":
+          description: Workspace API key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKey"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
     delete:
       operationId: revokeApiKey
       summary: Revoke a workspace API key
@@ -10679,11 +10747,10 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
-  /v1/checkpoints/{id}/promote:
-    post:
-      operationId: promoteCheckpoint
-      summary: Release an exportable checkpoint as a named, versioned artifact (promoting it again under the same name returns
-        that release)
+  /v1/checkpoints/{id}:
+    get:
+      operationId: getCheckpoint
+      summary: Get an active checkpoint by id
       tags: *a3
       parameters:
         - schema:
@@ -10693,20 +10760,13 @@ paths:
           required: true
           name: id
           in: path
-        - $ref: "#/components/parameters/IdempotencyKey"
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/PromoteCheckpointRequest"
       responses:
-        "201":
-          description: Promoted artifact.
+        "200":
+          description: Checkpoint.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Artifact"
+                $ref: "#/components/schemas/Checkpoint"
         "400":
           description: Malformed request.
           content:
@@ -10755,7 +10815,6 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
-  /v1/checkpoints/{id}:
     patch:
       operationId: updateCheckpoint
       summary: Update an active checkpoint's TTL and/or user metadata
@@ -10781,6 +10840,82 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Checkpoint"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/checkpoints/{id}/promote:
+    post:
+      operationId: promoteCheckpoint
+      summary: Release an exportable checkpoint as a named, versioned artifact (promoting it again under the same name returns
+        that release)
+      tags: *a3
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PromoteCheckpointRequest"
+      responses:
+        "201":
+          description: Promoted artifact.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Artifact"
         "400":
           description: Malformed request.
           content:
@@ -12062,6 +12197,104 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ArtifactImport"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    get:
+      operationId: listArtifactImports
+      summary: List artifact imports (newest first)
+      tags: *a5
+      parameters:
+        - schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+            description: Page size (default 50). Values above 200 are clamped to 200.
+          required: false
+          description: Page size (default 50). Values above 200 are clamped to 200.
+          name: limit
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 512
+          required: false
+          name: cursor
+          in: query
+        - schema:
+            type: string
+            example: queued,running
+            description: "Only these statuses, comma-separated: queued, running, completed, failed."
+          required: false
+          description: "Only these statuses, comma-separated: queued, running, completed, failed."
+          name: status
+          in: query
+      responses:
+        "200":
+          description: Artifact imports.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ArtifactImport"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+                    description: Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+                required:
+                  - data
+                  - next_cursor
         "400":
           description: Malformed request.
           content:

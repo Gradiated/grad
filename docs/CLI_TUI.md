@@ -77,10 +77,10 @@ The view is `cli/src/tui.rs`. Its render tests replay `cli/tests/fixtures/tui/sf
 
 ## Trainers
 
-A [trainer](TRAINER_API.md) is driven from an SDK op by op, so it has no full-screen view: `grad trainers show TRAINER` prints a snapshot of it and its latest ops (`--ops N`, 20 by default, at most 200; `--json` for `{trainer, ops}`), and `grad ui trn_…` opens its page in the web UI, which refreshes while it has ops pending. `grad trainers list` lists them newest first (`--search`, `--limit`, `--cursor`), and `grad trainers close TRAINER` runs the pending ops, saves the final state as a checkpoint and releases the GPU (`--abort` fails the pending ops instead). A name several trainers share shows the newest; `close` takes a name only when exactly one open trainer has it.
+A [trainer](TRAINER_API.md) is driven from an SDK op by op, so it has no full-screen view: `grad trainers get TRAINER` prints a snapshot of it and its latest ops (`--ops N`, 20 by default, at most 200; `--json` for `{trainer, ops}`), and `grad ui trn_…` opens its page in the web UI, which refreshes while it has ops pending. `grad trainers list` lists them newest first (`--search`, `--limit`, `--cursor`), and `grad trainers close TRAINER` runs the pending ops, saves the final state as a checkpoint and releases the GPU (`--abort` fails the pending ops instead). A name several trainers share shows the newest; `close` takes a name only when exactly one open trainer has it.
 
 ```text
-$ grad trainers show grpo-math --ops 6
+$ grad trainers get grpo-math --ops 6
 id          trn_7c2e4a91b03d5f6e8a1c2b3d
 name        grpo-math
 status      ready
@@ -104,7 +104,7 @@ SEQ  TYPE              STATUS   RESULT                                    TOKENS
 129  forward_backward  done     loss 0.8555                               32.8k   2.45s
 128  sample            done     32 samples                                28.8k   10s
 127  save_state        done     checkpoint ckpt_7c2e4a910000000000000040  -       4.30s
-more: grad trainers show trn_7c2e4a91b03d5f6e8a1c2b3d --ops 12
+more: grad trainers get trn_7c2e4a91b03d5f6e8a1c2b3d --ops 12
 ```
 
 The result column is an op's headline: the loss of a `forward_backward` (or a `forward` with weights), an `optim_step`'s grad norm, the number of samples, the checkpoint a `save_state` wrote, the artifact an `export` made, or a failed op's `code: message`. A result over 256 KiB lives behind its `result_url`; fetch it with an SDK.

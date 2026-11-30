@@ -67,7 +67,7 @@ done > support_traces.jsonl
 "$GRAD" import ./support_traces.jsonl --dataset support-prod | tee import.out
 grep -q "imported 24 records" import.out || fail "import"
 TRAIN=(--dataset support-prod --name support-sft --recipe sft --model test/tiny-qwen3 --batch-size 8)
-"$GRAD" train "${TRAIN[@]}" --dry-run
+"$GRAD" train "${TRAIN[@]}" --plan
 "$GRAD" train "${TRAIN[@]}" --max-cost-usd 5 --wait | tee train.out
 grep -q "Exported artifact support-sft@" train.out || fail "train"
 "$GRAD" artifacts download support-sft@latest --output ./support-sft
@@ -76,8 +76,8 @@ printf -- '- name: nonempty\n  kind: validator\n  validator: non_empty\n- name: 
 "$GRAD" eval --name smoke --models support-sft@latest,test/tiny-qwen3 --dataset support-prod \
   --rubric rubric.yaml --limit 5 --baseline test/tiny-qwen3 --wait | tee eval.out
 grep -q "support-sft@" eval.out && grep -q "completed" eval.out || fail "eval"
-EVAL_ID=$("$GRAD" --json eval list | "$PY" -c 'import json,sys; print(next(e["id"] for e in json.load(sys.stdin)["data"]["data"] if e["name"] == "smoke"))')
-"$GRAD" --json eval status "$EVAL_ID" > eval.json
+EVAL_ID=$("$GRAD" --json evals list | "$PY" -c 'import json,sys; print(next(e["id"] for e in json.load(sys.stdin)["data"]["data"] if e["name"] == "smoke"))')
+"$GRAD" --json evals get "$EVAL_ID" > eval.json
 # Real outputs from grad-dev-inference: every task generated and judged, no errors.
 "$PY" - eval.json <<'PY' || fail "eval report"
 import json, sys
@@ -90,7 +90,7 @@ for row in rows.values():
     assert row["tasks"] == 5 and row["errors"] == 0 and row["tokens_per_task"] > 0, row
 print("eval report ok:", {m: r["overall"] for m, r in rows.items()})
 PY
-"$GRAD" eval results "$EVAL_ID" | tee eval-results.out
+"$GRAD" evals results "$EVAL_ID" | tee eval-results.out
 grep -q "support-sft@" eval-results.out || fail "eval results"
 
 step "README quickstart: a router on examples/support_traces.jsonl (dev models)"

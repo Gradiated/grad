@@ -437,6 +437,11 @@ export class RunsResource {
 export class CheckpointsResource {
   constructor(private readonly core: Core) {}
 
+  /** Gets an active checkpoint by id. */
+  async get(id: string, options?: RequestOptions): Promise<Checkpoint> {
+    return new Checkpoint(this.core, await this.core.api.getCheckpoint(id, options));
+  }
+
   /** Copies a checkpoint into a versioned artifact you keep. */
   promote(id: string, options: { name?: string } & RequestOptions = {}): Promise<Artifact> {
     return new Checkpoint(this.core, { id } as CheckpointData).promote(options);

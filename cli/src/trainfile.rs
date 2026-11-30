@@ -1,5 +1,5 @@
 //! The flat run-config YAML used by `grad train -f` and written by
-//! `grad runs inspect RUN --yaml`:
+//! `grad runs get RUN --yaml`:
 //!
 //! ```yaml
 //! dataset: support-prod        # or {name: support-prod}

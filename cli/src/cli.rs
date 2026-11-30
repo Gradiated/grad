@@ -31,7 +31,7 @@ Pass --json to any command for one machine-readable envelope on stdout
 Quickstart (Gradiated Cloud is coming soon; run your own server for now):
   grad local up && export GRADIATED_PROFILE=local
   grad import ./support_traces.jsonl --dataset support-prod
-  grad train --dataset support-prod --name support-router --recipe router --dry-run
+  grad train --dataset support-prod --name support-router --recipe router --plan
   grad train --dataset support-prod --name support-router --recipe router --wait
   grad artifacts download support-router@latest --output ./support-router
 ";
@@ -134,19 +134,20 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         action: ConfigCmd,
     },
 
-    /// List trainable base models
+    /// List and inspect trainable base models
+    #[command(alias = "base-models")]
     Models {
         #[command(subcommand)]
         action: ModelsCmd,
     },
 
-    /// Create, push, inspect and import datasets
+    /// Create, push, render, score, filter and import datasets
     Datasets {
         #[command(subcommand)]
         action: DatasetsCmd,
     },
 
-    /// Upload a trace export (JSONL, JSON or Parquet) and import it into a dataset
+    /// Upload a trace export (JSONL, JSON or Parquet) and import it into a dataset (shortcut for `grad datasets import file`)
     #[command(after_help = "\
 Examples:
   grad import ./support_traces.jsonl --dataset support-prod
@@ -158,40 +159,40 @@ braintrust, langsmith). The file is streamed, never loaded into memory.
 Imports run on a trainer worker; the command waits for it unless --no-wait.")]
     Import(ImportArgs),
 
-    /// Inspect dataset import jobs
+    /// List, get and wait on dataset import jobs
     Imports {
         #[command(subcommand)]
         action: ImportsCmd,
     },
 
-    /// Preview chat-template rendering and loss masks
+    /// Preview chat-template rendering and loss masks (shortcut for `grad datasets render`)
     Render(RenderArgs),
 
-    /// Plan (--dry-run) or start a training run
+    /// Plan (--plan) or start a training run (shortcut for `grad runs create`)
     #[command(after_help = "\
 Examples:
-  grad train --dataset support-prod --name support-router --recipe router --dry-run
+  grad train --dataset support-prod --name support-router --recipe router --plan
   grad train --dataset support-prod --name support-router --recipe router --wait
   grad train --dataset ticket-triage --name ticket-triage --recipe decision-model --wait
-  grad train -f recipe.yaml --dry-run
+  grad train -f recipe.yaml --plan
   grad train -f recipe.yaml --set lr_scale=0.5 --wait
 
--f takes the flat YAML written by `grad runs inspect RUN --yaml`; flags override it.
+-f takes the flat YAML written by `grad runs get RUN --yaml`; flags override it.
 --wait streams live metrics and prints the eval report and the download command.")]
     Train(Box<TrainArgs>),
 
-    /// Inspect and control training runs
+    /// Plan, create, get, follow and control training runs
     Runs {
         #[command(subcommand)]
         action: RunsCmd,
     },
 
-    /// List, inspect and close trainers (LoRAs an SDK drives op by op)
+    /// List, get and close trainers (LoRAs an SDK drives op by op)
     #[command(after_help = "\
 Examples:
   grad trainers list
-  grad trainers show grpo-math              # the trainer and its last 20 ops
-  grad trainers show trn_7c2e4a91b03d5f6e8a1c2b3d --ops 100 --json
+  grad trainers get grpo-math               # the trainer and its last 20 ops
+  grad trainers get trn_7c2e4a91b03d5f6e8a1c2b3d --ops 100 --json
   grad trainers close grpo-math             # runs the pending ops first
   grad trainers close trn_7c2e4a91b03d5f6e8a1c2b3d --abort
 
@@ -204,7 +205,7 @@ final state as a checkpoint.")]
         action: TrainersCmd,
     },
 
-    /// Run an evaluation (or plan it with --dry-run); see subcommands for results
+    /// Plan (--plan) or start an evaluation (shortcut for `grad evals create`)
     #[command(
         args_conflicts_with_subcommands = true,
         subcommand_negates_reqs = true,
@@ -213,15 +214,29 @@ Examples:
   grad eval --name sql-baseline --models qwen/qwen3-8b,sql-agent@latest \\
     --dataset sql-eval-holdout --rubric ./rubric.yaml --samples 4 --temperature 0.7 \\
     --baseline qwen/qwen3-8b --wait
-  grad eval plan --models a,b --dataset holdout
-  grad eval failures eval_01J... --model sql-agent@latest
+  grad eval --models a,b --dataset holdout --plan
 
+For listing, getting, planning or cancelling evals, use `grad evals` (`grad evals --help`).
 --rubric takes a YAML/JSON list of rubric items (regex, validator, judge).
 Code scorers run in your process: use the Python SDK for those."
     )]
     Eval(Box<EvalTop>),
 
-    /// List, inspect, download, upload and import immutable artifacts
+    /// Plan, create, list, get and manage evaluations
+    #[command(after_help = "\
+Examples:
+  grad evals plan --models qwen/qwen3-8b,sql-agent@latest --dataset sql-eval-holdout
+  grad evals create --name sql-baseline --models qwen/qwen3-8b,sql-agent@latest \\
+    --dataset sql-eval-holdout --rubric ./rubric.yaml --baseline qwen/qwen3-8b --wait
+  grad evals list
+  grad evals get eval_01J...
+  grad evals failures eval_01J... --model sql-agent@latest")]
+    Evals {
+        #[command(subcommand)]
+        action: EvalsCmd,
+    },
+
+    /// List, get, download, upload and import immutable artifacts
     Artifacts {
         #[command(subcommand)]
         action: ArtifactsCmd,
@@ -239,13 +254,13 @@ Code scorers run in your process: use the Python SDK for those."
         action: KeysCmd,
     },
 
-    /// Billed usage: totals, kinds and top runs and evals for a period, or `list` for the rows
+    /// Billed usage: totals, kinds and top runs and evals for a period (`summary` or `list`)
     #[command(
         args_conflicts_with_subcommands = true,
         after_help = "\
 Examples:
   grad usage                                   # this UTC month
-  grad usage --from 2026-11-01 --to 2026-11-15
+  grad usage summary --from 2026-11-01 --to 2026-11-15
   grad usage --by day
   grad usage --by model --from 2026-10-01 --json
   grad usage list --run support-sft
@@ -279,9 +294,9 @@ a secret for a self-hosted tool names its host with --allowed-host.")]
     /// Sync traces and feedback from an observability tool into a dataset
     #[command(after_help = "\
 Examples:
-  grad sources add langfuse --dataset support-prod \\
+  grad sources create langfuse --dataset support-prod \\
     --host https://cloud.langfuse.com --secret langfuse-prod --schedule \"*/15 * * * *\"
-  grad sources add gradiated --dataset support-prod --schedule \"0 * * * *\"
+  grad sources create gradiated --dataset support-prod --schedule \"0 * * * *\"
   grad sources list
   grad sources sync src_01J9X --wait
   grad sources sync src_01J9X --full     # rebuild the dataset as a new version
@@ -389,6 +404,7 @@ pub struct LoginArgs {
 #[derive(Subcommand, Debug)]
 pub enum ConfigCmd {
     /// Print the resolved configuration (the key is masked)
+    #[command(alias = "get")]
     Show,
     /// Print the config file path
     Path,
@@ -397,16 +413,24 @@ pub enum ConfigCmd {
 #[derive(Subcommand, Debug)]
 pub enum ModelsCmd {
     /// List the server's model catalog
+    #[command(alias = "ls")]
     List {
         /// Only models that support this recipe
         #[arg(long, value_name = "RECIPE")]
         recipe: Option<String>,
+    },
+    /// Get one catalog model
+    #[command(aliases = ["show", "inspect"])]
+    Get {
+        /// Model id (e.g. qwen/qwen3-8b)
+        model: String,
     },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum DatasetsCmd {
     /// List datasets (newest first)
+    #[command(alias = "ls")]
     List {
         /// Only names containing this text (any case), or this exact id
         #[arg(long, value_name = "TEXT")]
@@ -414,7 +438,8 @@ pub enum DatasetsCmd {
         #[command(flatten)]
         page: PageArgs,
     },
-    /// Show one dataset
+    /// Get one dataset
+    #[command(aliases = ["show", "inspect"])]
     Get {
         /// Dataset name
         name: String,
@@ -445,7 +470,9 @@ pub enum DatasetsCmd {
         #[command(flatten)]
         page: PageArgs,
     },
-    /// Import a Hugging Face dataset (local files: `grad import`)
+    /// Preview chat-template rendering and loss masks
+    Render(RenderArgs),
+    /// Import a local file, Hugging Face dataset, or built-in benchmark
     Import {
         #[command(subcommand)]
         source: DatasetImportCmd,
@@ -457,7 +484,7 @@ items (code scorers need an SDK). Example:
   grad datasets score support-prod --rubric ./judge.yaml --wait")]
     Score {
         /// Dataset name
-        name: String,
+        dataset: String,
         /// Rubric file: YAML/JSON list of items (regex, validator, judge)
         #[arg(long, value_name = "FILE")]
         rubric: PathBuf,
@@ -465,8 +492,8 @@ items (code scorers need an SDK). Example:
         #[arg(long)]
         version: Option<i64>,
         /// Scoring job name (default: <dataset>-score)
-        #[arg(long = "job-name")]
-        job_name: Option<String>,
+        #[arg(long, alias = "job-name")]
+        name: Option<String>,
         /// Score at most this many records
         #[arg(long)]
         limit: Option<i64>,
@@ -486,7 +513,7 @@ Example:
   grad datasets filter support-prod --score 'resolved>=0.8' --created-after 2026-11-01")]
     Filter {
         /// Dataset name
-        name: String,
+        dataset: String,
         /// Score condition NAME<OP>VALUE with OP one of >=, <=, >, <, ==, != (repeatable)
         #[arg(long = "score", value_name = "COND")]
         scores: Vec<String>,
@@ -506,13 +533,18 @@ Example:
         #[arg(long)]
         version: Option<i64>,
         /// View name (default: <dataset>-f-<hash of the filter>)
-        #[arg(long)]
-        view: Option<String>,
+        #[arg(long, alias = "view")]
+        name: Option<String>,
     },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum DatasetImportCmd {
+    /// Upload and import a local trace file (JSONL, JSON or Parquet)
+    #[command(after_help = "\
+Example:
+  grad datasets import file ./support_traces.jsonl --dataset support-prod")]
+    File(ImportArgs),
     /// Import a Hugging Face dataset (pulled by the trainer worker)
     #[command(after_help = "\
 Example:
@@ -592,6 +624,7 @@ pub struct ImportArgs {
 #[derive(Subcommand, Debug)]
 pub enum ImportsCmd {
     /// List import jobs (newest first)
+    #[command(alias = "ls")]
     List {
         /// Only these statuses, comma-separated: queued, running, completed, failed
         #[arg(long, value_name = "STATUS", value_delimiter = ',')]
@@ -602,9 +635,9 @@ pub enum ImportsCmd {
         #[command(flatten)]
         page: PageArgs,
     },
-    /// Show one import job
-    #[command(visible_alias = "get")]
-    Status {
+    /// Get one import job
+    #[command(aliases = ["status", "show", "inspect"])]
+    Get {
         /// Import job id
         id: String,
     },
@@ -636,10 +669,10 @@ pub struct RenderArgs {
     pub limit: i64,
 }
 
-#[derive(Args, Debug, Default)]
+#[derive(Args, Debug, Default, Clone)]
 #[command(allow_negative_numbers = true)]
-pub struct TrainArgs {
-    /// Run config YAML (as written by `grad runs inspect RUN --yaml`)
+pub struct RunSpecArgs {
+    /// Run config YAML (as written by `grad runs get RUN --yaml`)
     #[arg(short = 'f', long = "file", value_name = "FILE")]
     pub file: Option<PathBuf>,
     /// Dataset to train on
@@ -700,7 +733,7 @@ pub struct TrainArgs {
     #[arg(long, value_name = "SCORE", conflicts_with = "rubric")]
     pub score: Option<String>,
     /// Router, decision, reward: a score name already on your records (`resolved`),
-    /// or a YAML/JSON rubric file (judges and validators; see `grad eval --rubric`)
+    /// or a YAML/JSON rubric file (judges and validators; see `grad evals create --rubric`)
     #[arg(long, value_name = "NAME|FILE")]
     pub rubric: Option<String>,
     /// Cartridge: number of trained prefix tokens
@@ -713,17 +746,24 @@ pub struct TrainArgs {
     #[arg(long)]
     pub eval_fraction: Option<f64>,
     /// Stop the run (status stopped_budget) once it has cost this much
-    #[arg(long, value_name = "USD")]
+    #[arg(long, alias = "max-cost", value_name = "USD")]
     pub max_cost_usd: Option<f64>,
-    /// Idempotency-Key: rerunning with the same key returns the run it created
-    #[arg(long, value_name = "KEY")]
-    pub idempotency_key: Option<String>,
     /// Set any recipe parameter, e.g. --set warmup=0.05 or --set adapter.merge_on_export=true (repeatable)
     #[arg(long = "set", value_name = "KEY=VALUE")]
     pub set: Vec<String>,
+}
+
+#[derive(Args, Debug, Default)]
+#[command(allow_negative_numbers = true)]
+pub struct TrainArgs {
+    #[command(flatten)]
+    pub spec: RunSpecArgs,
+    /// Idempotency-Key: rerunning with the same key returns the run it created
+    #[arg(long, value_name = "KEY")]
+    pub idempotency_key: Option<String>,
     /// Only plan: resolve defaults and estimate cost ($0)
-    #[arg(long)]
-    pub dry_run: bool,
+    #[arg(long, alias = "dry-run")]
+    pub plan: bool,
     /// Wait for the run, streaming live metrics
     #[arg(long)]
     pub wait: bool,
@@ -734,8 +774,22 @@ pub struct TrainArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum RunsCmd {
+    /// Plan a training run: resolve defaults and estimate cost ($0)
+    #[command(after_help = "\
+Examples:
+  grad runs plan --dataset support-prod --name support-router --recipe router
+  grad runs plan -f recipe.yaml")]
+    Plan(Box<RunSpecArgs>),
+    /// Create and enqueue a training run (pass --plan to estimate cost without starting)
+    #[command(after_help = "\
+Examples:
+  grad runs create --dataset support-prod --name support-router --recipe router --wait
+  grad runs create --dataset support-prod --name support-router --recipe router --plan
+  grad runs create -f recipe.yaml --set lr_scale=0.5 --wait")]
+    Create(Box<TrainArgs>),
     /// List runs (newest first)
     #[command(
+        alias = "ls",
         after_help = "Examples:\n  grad runs list --status failed,cancelled\n  grad runs list --search support --limit 5"
     )]
     List {
@@ -754,12 +808,12 @@ pub enum RunsCmd {
         #[arg(long, value_name = "TEXT")]
         search: Option<String>,
     },
-    /// Show a run; --yaml prints a config you can re-run with `grad train -f`
+    /// Get a run; --yaml prints a config you can re-run with `grad train -f`
     #[command(
-        after_help = "Example:\n  grad runs inspect run_01J9X --yaml > recipe.yaml\n  grad train -f recipe.yaml --dry-run"
+        aliases = ["inspect", "show"],
+        after_help = "Example:\n  grad runs get run_01J9X --yaml > recipe.yaml\n  grad runs plan -f recipe.yaml"
     )]
-    #[command(visible_alias = "get")]
-    Inspect {
+    Get {
         /// Run id or run name
         run: String,
         /// Print the resolved run config as `grad train -f` YAML
@@ -767,7 +821,8 @@ pub enum RunsCmd {
         yaml: bool,
     },
     /// Print step metrics; --follow streams them live
-    Logs {
+    #[command(alias = "logs")]
+    Metrics {
         /// Run id or run name
         run: String,
         /// Stream new metrics until the run finishes
@@ -827,21 +882,27 @@ Use --plain or GRAD_NO_TUI=1 for line output.")]
         #[arg(long)]
         latest: bool,
         /// New cost cap (needed to resume a stopped_budget run)
-        #[arg(long, value_name = "USD")]
+        #[arg(long, alias = "max-cost", value_name = "USD")]
         max_cost_usd: Option<f64>,
         /// Wait for the resumed run, streaming metrics
         #[arg(long)]
         wait: bool,
+        /// Give up waiting after this many seconds (the run keeps going)
+        #[arg(long, value_name = "SECS", default_value_t = 86_400)]
+        timeout: u64,
     },
     /// List a run's checkpoints
     Checkpoints {
         /// Run id or run name
         run: String,
+        #[command(flatten)]
+        page: PageArgs,
     },
-    /// Promote a checkpoint into a new immutable artifact
+    /// Promote a checkpoint into a new immutable artifact (canonical: `grad checkpoints promote`)
     #[command(
+        hide = true,
         after_help = "Example (pick a checkpoint id from `grad runs checkpoints RUN`):
-  grad runs promote ckpt_3f9c0a1b2c3d4e5f60718293 --name support-sft-step-400"
+  grad checkpoints promote ckpt_3f9c0a1b2c3d4e5f60718293 --name support-sft-step-400"
     )]
     Promote {
         /// Checkpoint id
@@ -854,6 +915,12 @@ Use --plain or GRAD_NO_TUI=1 for line output.")]
 
 #[derive(Subcommand, Debug)]
 pub enum CheckpointsCmd {
+    /// Get an active checkpoint by id
+    #[command(aliases = ["show", "inspect"])]
+    Get {
+        /// Checkpoint id
+        checkpoint: String,
+    },
     /// Update an active checkpoint's TTL (or make it permanent) and/or metadata
     #[command(after_help = "Examples:
   grad checkpoints update ckpt_3f9c0a1b2c3d4e5f60718293 --ttl-s 86400
@@ -884,6 +951,7 @@ pub enum CheckpointsCmd {
 #[derive(Subcommand, Debug)]
 pub enum TrainersCmd {
     /// List trainers (newest first)
+    #[command(alias = "ls")]
     List {
         /// Only names containing this text (any case), or this exact id
         #[arg(long, value_name = "TEXT")]
@@ -891,9 +959,9 @@ pub enum TrainersCmd {
         #[command(flatten)]
         page: PageArgs,
     },
-    /// Show a trainer and its latest ops (newest first)
-    #[command(visible_alias = "get")]
-    Show {
+    /// Get a trainer and its latest ops (newest first)
+    #[command(aliases = ["show", "inspect"])]
+    Get {
         /// Trainer id or name (a name several trainers share shows the newest)
         trainer: String,
         /// How many of the latest ops to list (0 for none; at most 200)
@@ -933,14 +1001,18 @@ pub struct UsageSummaryArgs {
     #[command(flatten)]
     pub period: UsagePeriodArgs,
     /// Print one table grouped this way
-    #[arg(long, value_parser = ["day", "week", "month", "model", "recipe", "kind"])]
+    #[arg(long, alias = "group-by", value_parser = ["day", "week", "month", "model", "recipe", "kind"])]
     pub by: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum UsageCmd {
+    /// Summarize billed usage for a period (default when no subcommand is given)
+    Summary(UsageSummaryArgs),
     /// List billed rows, newest first: one per billed increment of a run or eval attempt
-    #[command(after_help = "\
+    #[command(
+        alias = "ls",
+        after_help = "\
 Examples:
   grad usage list
   grad usage list --run support-sft --from 2026-11-01
@@ -949,7 +1021,8 @@ Examples:
 
 --run takes a run id or name and also lists the evals the run started
 (labeling, teacher answers, checkpoint evals). A name several runs or evals
-share resolves to the newest, with a warning saying how many matched.")]
+share resolves to the newest, with a warning saying how many matched."
+    )]
     List(UsageListArgs),
 }
 
@@ -973,9 +1046,77 @@ pub struct UsageListArgs {
 #[derive(Args, Debug)]
 pub struct EvalTop {
     #[command(subcommand)]
-    pub action: Option<EvalCmd>,
+    pub action: Option<LegacyEvalCmd>,
     #[command(flatten)]
     pub run: EvalRunArgs,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct EvalPlanArgs {
+    /// Eval name
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Models to compare, comma-separated (catalog ids or NAME@VERSION artifacts)
+    #[arg(long, value_delimiter = ',', required = true)]
+    pub models: Vec<String>,
+    /// Dataset of held-out tasks
+    #[arg(long)]
+    pub dataset: String,
+    /// Pin a dataset version
+    #[arg(long)]
+    pub dataset_version: Option<i64>,
+    /// Rubric file: YAML/JSON list of items (regex, validator, judge)
+    #[arg(long, value_name = "FILE")]
+    pub rubric: Option<PathBuf>,
+    /// Model to report deltas against
+    #[arg(long)]
+    pub baseline: Option<String>,
+    /// Samples per task
+    #[arg(long)]
+    pub samples: Option<i64>,
+    /// Sampling temperature
+    #[arg(long)]
+    pub temperature: Option<f64>,
+    /// Max new tokens per sample
+    #[arg(long)]
+    pub max_tokens: Option<i64>,
+    /// Evaluate at most this many tasks
+    #[arg(long)]
+    pub limit: Option<i64>,
+    /// Score at or above which a task passes
+    #[arg(long)]
+    pub pass_threshold: Option<f64>,
+    /// Gate: exit 8 when a model drops more than this against --baseline or --baseline-eval
+    #[arg(long, value_name = "DROP")]
+    pub max_drop: Option<f64>,
+    /// Gate rule: significant (the paired 95% CI's upper bound is below -max-drop) or delta (the point estimate is)
+    #[arg(long, value_parser = ["significant", "delta"], requires = "max_drop")]
+    pub gate_rule: Option<String>,
+    /// Compare against a completed eval: ID[@MODEL] or name:NAME[@MODEL] (the newest completed eval with that name)
+    #[arg(long, value_name = "EVAL", conflicts_with = "baseline")]
+    pub baseline_eval: Option<String>,
+}
+
+impl From<EvalPlanArgs> for EvalRunArgs {
+    fn from(p: EvalPlanArgs) -> Self {
+        EvalRunArgs {
+            name: p.name,
+            models: p.models,
+            dataset: Some(p.dataset),
+            dataset_version: p.dataset_version,
+            rubric: p.rubric,
+            baseline: p.baseline,
+            samples: p.samples,
+            temperature: p.temperature,
+            max_tokens: p.max_tokens,
+            limit: p.limit,
+            pass_threshold: p.pass_threshold,
+            max_drop: p.max_drop,
+            gate_rule: p.gate_rule,
+            baseline_eval: p.baseline_eval,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -1013,9 +1154,9 @@ pub struct EvalRunArgs {
     /// Score at or above which a task passes
     #[arg(long)]
     pub pass_threshold: Option<f64>,
-    /// Only estimate calls and cost
-    #[arg(long)]
-    pub dry_run: bool,
+    /// Only plan: estimate calls and cost ($0)
+    #[arg(long, alias = "dry-run")]
+    pub plan: bool,
     /// Wait for the eval and print the summary table
     #[arg(long)]
     pub wait: bool,
@@ -1080,16 +1221,19 @@ pub struct EvalRunArgs {
 }
 
 #[derive(Subcommand, Debug)]
-pub enum EvalCmd {
-    /// Estimate tasks, model/judge calls and cost
-    Plan(Box<EvalRunArgs>),
-    /// Show an eval and its summary
-    #[command(visible_alias = "get")]
-    Status {
+pub enum EvalsCmd {
+    /// Plan an evaluation: estimate tasks, model/judge calls and cost ($0)
+    Plan(Box<EvalPlanArgs>),
+    /// Create and enqueue an evaluation (pass --plan to estimate cost without starting)
+    Create(Box<EvalRunArgs>),
+    /// Get an eval and its summary
+    #[command(aliases = ["status", "show", "inspect"])]
+    Get {
         /// Eval id or name (the newest eval with that name)
         id: String,
     },
     /// List evals (newest first)
+    #[command(alias = "ls")]
     List {
         /// Only these statuses, comma-separated: queued, running, awaiting_outputs, awaiting_scores, completed, failed, cancelled
         #[arg(long, value_name = "STATUS", value_delimiter = ',')]
@@ -1120,7 +1264,7 @@ pub enum EvalCmd {
     },
     /// Failing tasks, for mining into a new dataset
     #[command(after_help = "Example:
-  grad eval failures EVAL_ID --threshold 0.8 --json")]
+  grad evals failures EVAL_ID --threshold 0.8 --json")]
     Failures {
         /// Eval id or name (the newest eval with that name)
         id: String,
@@ -1140,9 +1284,89 @@ pub enum EvalCmd {
     },
 }
 
+/// Hidden backwards-compatible subcommands on `grad eval` (canonical: `grad evals <cmd>`).
+#[derive(Subcommand, Debug)]
+pub enum LegacyEvalCmd {
+    #[command(hide = true)]
+    Plan(Box<EvalPlanArgs>),
+    #[command(hide = true)]
+    Create(Box<EvalRunArgs>),
+    #[command(hide = true, aliases = ["status", "show", "inspect"])]
+    Get { id: String },
+    #[command(hide = true, alias = "ls")]
+    List {
+        #[arg(long, value_name = "STATUS", value_delimiter = ',')]
+        status: Vec<String>,
+        #[arg(long, value_name = "TEXT")]
+        search: Option<String>,
+        #[command(flatten)]
+        page: PageArgs,
+    },
+    #[command(hide = true)]
+    Wait {
+        id: String,
+        #[arg(long, value_name = "SECS", default_value_t = 86_400)]
+        timeout: u64,
+    },
+    #[command(hide = true)]
+    Results {
+        id: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[command(flatten)]
+        page: PageArgs,
+    },
+    #[command(hide = true)]
+    Failures {
+        id: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        threshold: Option<f64>,
+        #[command(flatten)]
+        page: PageArgs,
+    },
+    #[command(hide = true)]
+    Cancel { id: String },
+}
+
+impl From<LegacyEvalCmd> for EvalsCmd {
+    fn from(cmd: LegacyEvalCmd) -> Self {
+        match cmd {
+            LegacyEvalCmd::Plan(a) => EvalsCmd::Plan(a),
+            LegacyEvalCmd::Create(a) => EvalsCmd::Create(a),
+            LegacyEvalCmd::Get { id } => EvalsCmd::Get { id },
+            LegacyEvalCmd::List {
+                status,
+                search,
+                page,
+            } => EvalsCmd::List {
+                status,
+                search,
+                page,
+            },
+            LegacyEvalCmd::Wait { id, timeout } => EvalsCmd::Wait { id, timeout },
+            LegacyEvalCmd::Results { id, model, page } => EvalsCmd::Results { id, model, page },
+            LegacyEvalCmd::Failures {
+                id,
+                model,
+                threshold,
+                page,
+            } => EvalsCmd::Failures {
+                id,
+                model,
+                threshold,
+                page,
+            },
+            LegacyEvalCmd::Cancel { id } => EvalsCmd::Cancel { id },
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum ArtifactsCmd {
     /// List artifacts (newest first)
+    #[command(alias = "ls")]
     List {
         /// Only artifacts with this name
         #[arg(long)]
@@ -1153,9 +1377,9 @@ pub enum ArtifactsCmd {
         #[command(flatten)]
         page: PageArgs,
     },
-    /// Show an artifact (id, NAME@VERSION or NAME@latest)
-    #[command(visible_alias = "get")]
-    Inspect {
+    /// Get an artifact (id, NAME@VERSION or NAME@latest)
+    #[command(aliases = ["inspect", "show"])]
+    Get {
         /// Artifact reference
         reference: String,
     },
@@ -1176,7 +1400,7 @@ against the bundle manifest before the directory is moved into place.")]
         #[arg(long, short = 'o', value_name = "DIR")]
         output: Option<PathBuf>,
         /// Also (or only) keep the verified .grad.tar.gz here
-        #[arg(long, visible_alias = "out", value_name = "FILE")]
+        #[arg(long, alias = "out", value_name = "FILE")]
         archive: Option<PathBuf>,
         /// Replace an existing output directory or archive
         #[arg(long)]
@@ -1220,17 +1444,36 @@ revision resolved to (its provenance uri).")]
         #[arg(long)]
         secret: Option<String>,
     },
-    /// Show an artifact import (from upload or import --no-wait): status, error, the artifact
-    ImportStatus {
+    /// List artifact import jobs (newest first)
+    #[command(name = "list-imports", alias = "imports")]
+    ListImports {
+        /// Only imports in these statuses (comma-separated: queued,running,completed,failed)
+        #[arg(long, value_name = "STATUS")]
+        status: Option<String>,
+        #[command(flatten)]
+        page: PageArgs,
+    },
+    /// Get an artifact import (from upload or import --no-wait): status, error, the artifact
+    #[command(name = "get-import", alias = "import-status")]
+    GetImport {
         /// Artifact import id
         id: String,
+    },
+    /// Wait for an artifact import to finish
+    #[command(name = "wait-import")]
+    WaitImport {
+        /// Artifact import id
+        id: String,
+        /// Give up after this many seconds
+        #[arg(long, value_name = "SECS", default_value_t = 3600)]
+        timeout: u64,
     },
 }
 
 #[derive(Args, Debug)]
 pub struct ArtifactImportArgs {
-    /// The catalog base model the weights were trained on (`grad models`)
-    #[arg(long)]
+    /// The catalog base model the weights were trained on (`grad models list`)
+    #[arg(long, alias = "base-model")]
     pub base: String,
     /// peft_lora, merged_safetensors, cartridge, encoder_safetensors, router_bundle, decision_bundle or reward_bundle
     #[arg(long, default_value = "peft_lora")]
@@ -1248,9 +1491,16 @@ pub struct ArtifactImportArgs {
 #[derive(Subcommand, Debug)]
 pub enum KeysCmd {
     /// List workspace API keys
+    #[command(alias = "ls")]
     List {
         #[command(flatten)]
         page: PageArgs,
+    },
+    /// Get a workspace API key by id (metadata only)
+    #[command(aliases = ["show", "inspect"])]
+    Get {
+        /// Key id
+        id: String,
     },
     /// Create a scoped key (the secret is shown once)
     #[command(after_help = "\
@@ -1270,6 +1520,7 @@ sources:read, sources:write")]
         scopes: Vec<String>,
     },
     /// Revoke a key
+    #[command(aliases = ["delete", "rm"])]
     Revoke {
         /// Key id
         id: String,
@@ -1290,17 +1541,20 @@ pub enum SecretsCmd {
         #[arg(long = "allowed-host", value_name = "HOST")]
         allowed_hosts: Vec<String>,
     },
-    /// Show a secret's metadata: name, allowed hosts, dates (never its value)
+    /// Get a secret's metadata: name, allowed hosts, dates (never its value)
+    #[command(aliases = ["show", "inspect"])]
     Get {
         /// Secret name
         name: String,
     },
     /// List secret names (values are never shown)
+    #[command(alias = "ls")]
     List {
         #[command(flatten)]
         page: PageArgs,
     },
     /// Delete a secret (fails while a source uses it)
+    #[command(aliases = ["remove", "rm"])]
     Delete {
         /// Secret name
         name: String,
@@ -1310,11 +1564,14 @@ pub enum SecretsCmd {
 #[derive(Subcommand, Debug)]
 pub enum SourcesCmd {
     /// Connect a provider to a dataset
-    #[command(after_help = "Example:
+    #[command(
+        alias = "add",
+        after_help = "Example:
   grad secrets set langfuse < langfuse-key.txt
-  grad sources add langfuse --dataset support-prod --secret langfuse \\
-    --filter environment=production --schedule '*/15 * * * *'")]
-    Add {
+  grad sources create langfuse --dataset support-prod --secret langfuse \\
+    --filter environment=production --schedule '*/15 * * * *'"
+    )]
+    Create {
         /// langfuse, langsmith, braintrust, posthog, phoenix or gradiated
         provider: String,
         /// Dataset to sync into (created if missing); a source feeds one dataset
@@ -1343,9 +1600,9 @@ pub enum SourcesCmd {
         #[arg(long, value_name = "KEY")]
         idempotency_key: Option<String>,
     },
-    /// Show a source: its effective filters, sampling, caps and last sync
-    #[command(visible_alias = "get")]
-    Show {
+    /// Get a source: its effective filters, sampling, caps and last sync
+    #[command(aliases = ["show", "inspect"])]
+    Get {
         /// Source id
         id: String,
     },
@@ -1375,6 +1632,7 @@ pub enum SourcesCmd {
         limits: SourceLimitArgs,
     },
     /// List sources with their status and last error
+    #[command(alias = "ls")]
     List {
         /// Only this dataset's sources
         #[arg(long)]
@@ -1397,14 +1655,14 @@ pub enum SourcesCmd {
         timeout: u64,
     },
     /// Disconnect a source (its dataset and versions stay)
-    #[command(visible_alias = "remove")]
+    #[command(aliases = ["remove", "rm"])]
     Delete {
         /// Source id
         id: String,
     },
 }
 
-/// A source's sampling and record caps (`grad sources add` / `update`).
+/// A source's sampling and record caps (`grad sources create` / `update`).
 #[derive(Args, Debug, Clone, Default)]
 pub struct SourceLimitArgs {
     /// Sync this share of traces, in (0, 1], chosen by trace id (re-syncs keep the same sample)

@@ -764,11 +764,23 @@ class ArtifactRegistryTests(unittest.TestCase):
             job.wait(timeout=3)
 
     def test_artifacts_list(self) -> None:
-        client, sender, _ = make_client({"GET /v1/artifacts": json_reply(fixture("python-artifacts-page.json"))})
+        client, sender, _ = make_client(
+            {
+                "GET /v1/artifacts": json_reply(fixture("python-artifacts-page.json")),
+                "GET /v1/artifact-imports": json_reply({"data": [self.IMPORT], "next_cursor": None}),
+                "GET /v1/checkpoints/ckpt_1": json_reply({"id": "ckpt_1", "step": 10, "size_bytes": 1024, "created_at": "2026-11-28T00:00:00Z"}),
+                "GET /v1/keys/key_1": json_reply({"id": "key_1", "name": "ci", "prefix": "grad_1234", "scopes": ["runs:read"], "created_at": "2026-11-28T00:00:00Z", "revoked_at": None}),
+            }
+        )
         arts = list(client.artifacts.list(name="support-sft"))
         self.assertEqual(sender.sent[0].query["name"], ["support-sft"])
         self.assertTrue(arts)
         self.assertEqual(str(arts[0]), arts[0].ref)
+        imports = list(client.artifacts.list_imports(status="queued"))
+        self.assertEqual([i.id for i in imports], ["imp_1"])
+        self.assertEqual(sender.sent[-1].query["status"], ["queued"])
+        self.assertEqual(client.checkpoints.get("ckpt_1").id, "ckpt_1")
+        self.assertEqual(client.keys.get("key_1").id, "key_1")
 
 class EvalTests(unittest.TestCase):
     def rubric(self) -> Rubric:

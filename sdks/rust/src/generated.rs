@@ -3093,6 +3093,8 @@ pub struct UsageSummary {
 
 /// Largest `limit` accepted by `list_api_keys` (the server clamps larger values).
 pub const LIST_API_KEYS_LIMIT_MAX: u32 = 200;
+/// Largest `limit` accepted by `list_artifact_imports` (the server clamps larger values).
+pub const LIST_ARTIFACT_IMPORTS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_artifacts` (the server clamps larger values).
 pub const LIST_ARTIFACTS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_dataset_records` (the server clamps larger values).

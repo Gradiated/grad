@@ -52,6 +52,29 @@ export const registerCheckpointRoutes = (
 
   app.openapi(
     createRoute({
+      method: "get",
+      path: "/v1/checkpoints/{id}",
+      operationId: "getCheckpoint",
+      summary: "Get an active checkpoint by id",
+      tags,
+      request: { params: IdParamSchema },
+      responses: {
+        200: jsonResponse(CheckpointSchema, "Checkpoint."),
+        ...defaultErrors,
+      },
+    }),
+    async (c) =>
+      c.json(
+        await services.checkpoints.get(
+          workspaceOf(c, "runs:read"),
+          c.req.valid("param").id,
+        ),
+        200,
+      ),
+  );
+
+  app.openapi(
+    createRoute({
       method: "post",
       path: "/v1/checkpoints/{id}/promote",
       operationId: "promoteCheckpoint",

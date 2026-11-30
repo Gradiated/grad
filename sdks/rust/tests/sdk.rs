@@ -1878,3 +1878,123 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
     assert_eq!(gate.passed, Some(true));
     assert_eq!(gate.paired_tasks, Some(40));
 }
+
+#[tokio::test]
+async fn models_get_and_datasets_count_and_from_benchmark() {
+    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/base-models") => Reply::json(
+            200,
+            json!({
+                "data": [{
+                    "id": "qwen/qwen3-8b",
+                    "family": "qwen3",
+                    "modalities": ["text"],
+                    "adapters": ["lora"],
+                    "recipes": ["sft", "dpo"],
+                    "max_context_tokens": 32768,
+                    "price_per_million_tokens_usd": 1.2
+                }]
+            }),
+        ),
+        ("GET", "/v1/datasets/support-prod") => Reply::json(
+            200,
+            json!({
+                "id": "ds_1",
+                "workspace_id": "ws",
+                "name": "support-prod",
+                "version": 2,
+                "record_count": 3,
+                "created_at": "2026-11-27T04:35:21Z",
+                "updated_at": "2026-11-27T04:35:21Z"
+            }),
+        ),
+        ("POST", "/v1/datasets/gsm8k-50/imports") => Reply::json(
+            202,
+            json!({
+                "id": "imp_bench_1",
+                "workspace_id": "ws",
+                "dataset": "gsm8k-50",
+                "status": "queued",
+                "connector": "auto",
+                "imported_count": 0,
+                "dropped_count": 0,
+                "created_at": "2026-11-27T04:35:21Z",
+                "updated_at": "2026-11-27T04:35:21Z"
+            }),
+        ),
+        ("GET", "/v1/checkpoints/ckpt_1") => Reply::json(
+            200,
+            json!({
+                "id": "ckpt_1",
+                "step": 10,
+                "size_bytes": 1024,
+                "created_at": "2026-11-27T04:35:21Z"
+            }),
+        ),
+        ("GET", "/v1/keys/key_1") => Reply::json(
+            200,
+            json!({
+                "id": "key_1",
+                "name": "ci",
+                "prefix": "grad_1234",
+                "scopes": ["runs:read"],
+                "created_at": "2026-11-27T04:35:21Z"
+            }),
+        ),
+        ("GET", "/v1/artifact-imports") => Reply::json(
+            200,
+            json!({
+                "data": [{
+                    "id": "aimp_1",
+                    "name": "my-lora",
+                    "status": "completed",
+                    "base_model": "qwen/qwen3-8b",
+                    "format": "peft_lora",
+                    "created_at": "2026-11-27T04:35:21Z",
+                    "updated_at": "2026-11-27T04:35:22Z"
+                }],
+                "next_cursor": null
+            }),
+        ),
+        _ => Reply::problem(404, "not_found", r.path()),
+    });
+    let c = client(&srv.url);
+
+    let list = c.models().list().await.unwrap();
+    let got = c.models().get(&list[0].id).await.unwrap();
+    assert_eq!(got.id, "qwen/qwen3-8b");
+
+    let err = c.models().get("no/such-model").await.unwrap_err();
+    assert!(matches!(err, Error::NotFound(_)));
+    assert_eq!(err.code(), "model_not_found");
+
+    assert_eq!(c.datasets().count("support-prod").await.unwrap(), 3);
+
+    let job = c
+        .datasets()
+        .from_benchmark("gsm8k-50", "gsm8k", Some(50))
+        .await
+        .unwrap();
+    assert_eq!(job.id, "imp_bench_1");
+    let body = srv
+        .last("POST", "/v1/datasets/gsm8k-50/imports")
+        .unwrap()
+        .json();
+    assert_eq!(body["source"]["kind"], "benchmark");
+    assert_eq!(body["source"]["benchmark"], "gsm8k");
+    assert_eq!(body["source"]["limit"], 50);
+
+    assert_eq!(c.checkpoints().get("ckpt_1").await.unwrap().id, "ckpt_1");
+    assert_eq!(c.keys().get("key_1").await.unwrap().id, "key_1");
+    let imps = c
+        .artifacts()
+        .list_imports(Some("completed"), &ListParams::default())
+        .await
+        .unwrap();
+    assert_eq!(imps.data.len(), 1);
+    assert_eq!(imps.data[0].id, "aimp_1");
+    assert_eq!(
+        srv.last("GET", "/v1/artifact-imports").unwrap().query(),
+        "status=completed"
+    );
+}

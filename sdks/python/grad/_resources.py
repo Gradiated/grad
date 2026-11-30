@@ -999,6 +999,10 @@ class Runs(_Resource):
 class Checkpoints(_Resource):
     """``client.checkpoints``."""
 
+    def get(self, checkpoint_id: str) -> Checkpoint:
+        """Get an active checkpoint by id."""
+        return Checkpoint.from_api(self._wire.get_checkpoint(checkpoint_id), self._client)
+
     def promote(self, checkpoint_id: str, *, name: str | None = None) -> Artifact:
         """Copy a checkpoint into a new immutable artifact."""
         body = {} if name is None else {"name": h.check_slug(name, "artifact name")}
@@ -1104,6 +1108,11 @@ class Artifacts(_Resource):
     def get_import(self, import_id: str) -> ArtifactImport:
         """An upload or HF import (``artifacts.upload`` and ``from_hf`` wait for it)."""
         return ArtifactImport.from_api(self._wire.get_artifact_import(import_id), self._client)
+
+    def list_imports(self, *, status: str | Iterable[str] | None = None, limit: int | None = None) -> Page[ArtifactImport]:
+        """Artifact import jobs, newest first; ``status`` keeps these statuses."""
+        statuses = _statuses(status)
+        return self._page(ArtifactImport, lambda cursor: self._wire.list_artifact_imports(limit=limit, cursor=cursor, status=statuses))
 
     def _create_import(self, body: dict[str, Any], idempotency_key: str | None) -> ArtifactImport:
         return ArtifactImport.from_api(self._wire.create_artifact_import(body, idempotency_key=idempotency_key), self._client)
@@ -1217,6 +1226,10 @@ class Keys(_Resource):
     def create(self, *, name: str, scopes: Sequence[str]) -> CreatedApiKey:
         """Create a key; the returned ``secret`` is shown only once."""
         return CreatedApiKey.from_api(self._wire.create_api_key({"name": h.check_slug(name, "key name"), "scopes": list(scopes)}), self._client)
+
+    def get(self, key_id: str) -> ApiKey:
+        """Get a workspace API key by id (metadata only)."""
+        return ApiKey.from_api(self._wire.get_api_key(key_id), self._client)
 
     def list(self, *, limit: int | None = None) -> Page[ApiKey]:
         """Workspace keys."""

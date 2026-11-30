@@ -8,6 +8,7 @@ use crate::output::{thousands, usd, when, CliError, CliResult, Out};
 
 pub async fn usage(ctx: &Ctx, a: UsageTop) -> CliResult {
     match a.action {
+        Some(UsageCmd::Summary(s)) => summary(ctx, s).await,
         Some(UsageCmd::List(l)) => list(ctx, l).await,
         None => summary(ctx, a.summary).await,
     }

@@ -85,6 +85,7 @@ export interface ApiKeyRepository {
     idempotency?: IdempotencyInput | undefined;
   }): Promise<{ key: ApiKey; secret: string }>;
   list(workspaceId: string, page: PageRequest): Promise<Page<ApiKey>>;
+  get(workspaceId: string, id: string): Promise<ApiKey | null>;
   revoke(workspaceId: string, id: string): Promise<ApiKey | null>;
   findActiveByHash(keyHash: string): Promise<KeyLookupResult | null>;
   findIdempotent(
@@ -575,6 +576,12 @@ export interface ImportJobRepository {
   ): Promise<ImportJobRecord | null>;
   /** Dataset imports only (artifact imports are left out). */
   list(
+    workspaceId: string,
+    page: PageRequest,
+    filter?: ListFilter,
+  ): Promise<Page<ImportJobRecord>>;
+  /** Artifact imports only (dataset imports are left out). */
+  listArtifactImports(
     workspaceId: string,
     page: PageRequest,
     filter?: ListFilter,

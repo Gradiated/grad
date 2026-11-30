@@ -9,6 +9,7 @@ import {
   PageQuerySchema,
   SearchQuerySchema,
   SlugSchema,
+  statusFilterSchema,
 } from "../contracts.js";
 import { idempotencyOf, replayAware } from "../idempotency.js";
 import { toPublicArtifact } from "../services/artifacts.js";
@@ -184,6 +185,38 @@ export const registerArtifactRoutes = (
 
       return c.json(replayAware(c, created), 202);
     },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/v1/artifact-imports",
+      operationId: "listArtifactImports",
+      summary: "List artifact imports (newest first)",
+      tags,
+      request: {
+        query: PageQuerySchema.extend({
+          status: statusFilterSchema([
+            "queued",
+            "running",
+            "completed",
+            "failed",
+          ]),
+        }),
+      },
+      responses: {
+        200: jsonResponse(pageOf(ArtifactImportSchema), "Artifact imports."),
+        ...defaultErrors,
+      },
+    }),
+    async (c) =>
+      c.json(
+        await services.artifactImports.list(
+          workspaceOf(c, "artifacts:read"),
+          c.req.valid("query"),
+        ),
+        200,
+      ),
   );
 
   app.openapi(

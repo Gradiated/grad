@@ -72,7 +72,7 @@ pub async fn secrets(ctx: &Ctx, action: SecretsCmd) -> CliResult {
             };
             out.line(format!("✓ Saved secret {}", s.name));
             out.line(format!(
-                "  Use it with: grad sources add PROVIDER --secret {} ...",
+                "  Use it with: grad sources create PROVIDER --secret {} ...",
                 s.name
             ));
             out.done(&s)
@@ -211,7 +211,7 @@ fn last_sync(s: &Source) -> String {
 pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
     let out = &ctx.out;
     match action {
-        SourcesCmd::Add {
+        SourcesCmd::Create {
             provider,
             dataset,
             host,
@@ -244,7 +244,7 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
             let c = ctx.client().await?;
             let s = c.sources().create_with(&dataset, &p, &opts).await?;
             out.line(format!(
-                "✓ Added source {} ({}) to dataset {}",
+                "✓ Created source {} ({}) for dataset {}",
                 s.id,
                 describe(&s),
                 s.dataset
@@ -265,7 +265,7 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
             }
             out.done(&s)
         }
-        SourcesCmd::Show { id } => {
+        SourcesCmd::Get { id } => {
             let c = ctx.client().await?;
             let s = c.sources().get(&id).await?;
             let rows = [
@@ -443,7 +443,7 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
                         job.id, id, other
                     )),
                 }
-                out.line(format!("  Check it with: grad imports status {}", job.id));
+                out.line(format!("  Check it with: grad imports get {}", job.id));
                 return out.done(&job);
             }
             wait_sync(ctx, &c, &job.id, timeout).await
@@ -459,7 +459,7 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
 
 async fn wait_sync(ctx: &Ctx, c: &Client, job_id: &str, timeout: u64) -> CliResult {
     on_interrupt(format!(
-        "stopped waiting; sync {} keeps running (check it with `grad imports status {}`)",
+        "stopped waiting; sync {} keeps running (check it with `grad imports get {}`)",
         job_id, job_id
     ));
     let opts = WaitOptions::default().timeout(Duration::from_secs(timeout));

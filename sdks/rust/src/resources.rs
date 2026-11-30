@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::download::{self, DownloadOptions, DownloadedArtifact, TempDir, TempFile};
-use crate::error::{Error, Result};
+use crate::error::{ApiErrorBody, Error, Result};
 use crate::events::{RunEvent, RunEventStream, RunEventsPage};
 use crate::models::*;
 use crate::transport::{Body, Deadline, Req};
@@ -246,6 +246,28 @@ impl Models<'_> {
         let page: Page<TrainableModel> = get(self.c, Req::get("/v1/base-models")).await?;
         Ok(page.data)
     }
+
+    /// One catalog model by id; returns [`Error::NotFound`] (`model_not_found`) if absent.
+    pub async fn get(&self, model_id: &str) -> Result<TrainableModel> {
+        let models = self.list().await?;
+        if let Some(model) = models.into_iter().find(|m| m.id == model_id) {
+            return Ok(model);
+        }
+        Err(Error::NotFound(Box::new(ApiErrorBody {
+            status: 404,
+            code: "model_not_found".into(),
+            title: "Model not found".into(),
+            detail: format!(
+                "Model '{}' is not in this server's catalog (see client.models().list()).",
+                model_id
+            ),
+            request_id: None,
+            errors: None,
+            method: "GET".into(),
+            url: format!("{}/v1/base-models", self.c.base_url()),
+            retry_after: None,
+        })))
+    }
 }
 
 impl Keys<'_> {
@@ -256,6 +278,11 @@ impl Keys<'_> {
             Req::post("/v1/keys").json(json!({ "name": name, "scopes": scopes })),
         )
         .await
+    }
+
+    pub async fn get(&self, id: &str) -> Result<ApiKey> {
+        check_path_param("key id", id)?;
+        get(self.c, Req::get(format!("/v1/keys/{}", seg(id)))).await
     }
 
     pub async fn list(&self, p: &ListParams) -> Result<Page<ApiKey>> {
@@ -333,6 +360,11 @@ impl Datasets<'_> {
     pub async fn get(&self, name: &str) -> Result<Dataset> {
         check_path_param("dataset name", name)?;
         get(self.c, Req::get(format!("/v1/datasets/{}", seg(name)))).await
+    }
+
+    /// Record count of the dataset's latest version.
+    pub async fn count(&self, name: &str) -> Result<i64> {
+        Ok(self.get(name).await?.record_count)
     }
 
     pub async fn create(
@@ -458,7 +490,7 @@ impl Datasets<'_> {
     /// `hellaswag`, `winogrande`, `truthfulqa_mc1`, `boolq`, `openbookqa`, `commonsense_qa`,
     /// `math500`, `ifeval`) at a pinned revision; evals on the dataset without a rubric use its
     /// answer check.
-    pub async fn import_benchmark(
+    pub async fn from_benchmark(
         &self,
         name: &str,
         benchmark: &str,
@@ -477,6 +509,17 @@ impl Datasets<'_> {
             },
         )
         .await
+    }
+
+    /// Deprecated alias for [`Datasets::from_benchmark`].
+    #[deprecated(note = "use `from_benchmark`")]
+    pub async fn import_benchmark(
+        &self,
+        name: &str,
+        benchmark: &str,
+        limit: Option<i64>,
+    ) -> Result<ImportJob> {
+        self.from_benchmark(name, benchmark, limit).await
     }
 
     /// Score the records' own answers with a rubric (`POST /v1/datasets/{name}/score`):
@@ -1405,6 +1448,12 @@ pub struct CheckpointUpdate {
 }
 
 impl Checkpoints<'_> {
+    /// Get an active checkpoint by id.
+    pub async fn get(&self, id: &str) -> Result<Checkpoint> {
+        check_path_param("checkpoint id", id)?;
+        get(self.c, Req::get(format!("/v1/checkpoints/{}", seg(id)))).await
+    }
+
     /// Copy a checkpoint into a new immutable artifact.
     pub async fn promote(&self, id: &str, name: Option<&str>) -> Result<Artifact> {
         check_path_param("checkpoint id", id)?;
@@ -1574,6 +1623,19 @@ impl Artifacts<'_> {
             Req::get(format!("/v1/artifact-imports/{}", seg(id))),
         )
         .await
+    }
+
+    /// Artifact import jobs, newest first (one page).
+    pub async fn list_imports(
+        &self,
+        status: Option<&str>,
+        p: &ListParams,
+    ) -> Result<Page<ArtifactImport>> {
+        let mut q = p.query();
+        if let Some(s) = status {
+            q.push(("status".into(), s.into()));
+        }
+        get(self.c, Req::get("/v1/artifact-imports").query(q)).await
     }
 
     /// Poll an upload or HF import until it finishes and return its artifact; a
