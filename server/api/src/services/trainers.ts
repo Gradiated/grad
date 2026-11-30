@@ -962,7 +962,10 @@ export const createTrainerService = (
           idle_timeout_s: t.idle_timeout_s,
           max_seq_len: t.max_seq_len,
           // A state of another trainer (from_checkpoint) applied that trainer's ops.
-          applied_seq: ownState ? t.applied_seq : state ? null : 0,
+          // A sample-only trainer parks without saving a checkpoint, so it always
+          // resumes from its own applied_seq on the server.
+          applied_seq:
+            t.mode === "sample" || ownState ? t.applied_seq : state ? null : 0,
           autosave_every: t.autosave_every,
         },
       };

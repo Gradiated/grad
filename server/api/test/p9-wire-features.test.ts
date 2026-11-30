@@ -348,6 +348,47 @@ describe("Phase 9 Wave 1B wire features", () => {
     expect(park.body).toEqual({ parked: true });
     const parked = await t.json<{ status: string }>(`/v1/trainers/${tid}`);
     expect(parked.body.status).toBe("parked");
+
+    // Resuming a parked sample-only trainer preserves applied_seq so seq=3 runs instead of deadlocking at seq=1
+    const sampleOp3 = await t.json<{ id: string }>(
+      `/v1/trainers/${tid}/sample`,
+      {
+        method: "POST",
+        body: {
+          seq: 3,
+          prompts: [{ tokens: tensor([1, 2], "int32") }],
+          max_tokens: 2,
+        },
+      },
+    );
+    expect(sampleOp3.status).toBe(202);
+
+    const resumedJob = (await worker.claim({
+      kinds: ["trainer"],
+      gpu_memory_gb: 24,
+    })) as ClaimedJob & { trainer: { mode: string; applied_seq: number } };
+    expect(resumedJob.id).toBe(tid);
+    expect(resumedJob.trainer.mode).toBe("sample");
+    expect(resumedJob.trainer.applied_seq).toBe(2);
+
+    await worker.call(`/v1/trainer-jobs/${tid}/ready`, {
+      ...worker.ref(resumedJob),
+      tokenizer_repo: null,
+      tokenizer_revision: null,
+      template_revision: "qwen3@3",
+      stop_token_ids: [151645],
+    });
+    const nextAfterResume = await worker.call(
+      `/v1/trainer-jobs/${tid}/ops/next`,
+      {
+        ...worker.ref(resumedJob),
+        after_seq: resumedJob.trainer.applied_seq,
+        wait_s: 0,
+      },
+    );
+    expect(
+      (nextAfterResume.body as { op: { seq: number } | null }).op?.seq,
+    ).toBe(3);
   });
 
   it("updates checkpoint TTL and metadata via PATCH /v1/checkpoints/{id} and returns 404/410 appropriately", async () => {
@@ -462,6 +503,67 @@ describe("Phase 9 Wave 1B wire features", () => {
       410,
       "checkpoint_expired",
     ]);
+
+    // Oversized metadata (>16 KiB) -> 422
+    const oversized = await t.json<{ code: string }>(
+      `/v1/checkpoints/${ckptId}`,
+      {
+        method: "PATCH",
+        body: { metadata: { big: "x".repeat(17 * 1024) } },
+      },
+    );
+    expect(oversized.status).toBe(422);
+
+    // Cross-workspace isolation -> 404 (not leaked)
+    const keyB = await t.mintKey("ws_b", ["artifacts:write"]);
+    const otherWs = await t.json<{ code: string }>(
+      `/v1/checkpoints/${ckptId}`,
+      {
+        method: "PATCH",
+        token: keyB,
+        body: { ttl_s: 3600 },
+      },
+    );
+    expect(otherWs.status).toBe(404);
+
+    // Run checkpoint PATCH preserves internal metric_name / metric_mode against user clobber
+    await seedDataset(t, "ds-run-ckpt", qaRecords(2));
+    await createSftRun(t, { name: "run-ckpt-patch" });
+    const runJob = (await worker.claim({ kinds: ["train"] })) as ClaimedJob;
+    const runCkptUpload = await worker.upload(
+      runJob,
+      "checkpoint",
+      "run-ckpt-blob",
+    );
+    const reg = await worker.call(`/v1/trainer-jobs/${runJob.id}/checkpoints`, {
+      ...worker.ref(runJob),
+      step: 10,
+      eval_score: 0.42,
+      format: "peft_lora",
+      upload_id: runCkptUpload,
+      metadata: { metric_name: "eval_loss", metric_mode: "min" },
+    });
+    expect(reg.status).toBe(201);
+    const runCkptId = (reg.body as { id: string }).id;
+
+    const patchedRunCkpt = await t.json<{
+      metadata: Record<string, unknown>;
+    }>(`/v1/checkpoints/${runCkptId}`, {
+      method: "PATCH",
+      body: {
+        metadata: {
+          metric_name: "hacked",
+          metric_mode: "max",
+          note: "reviewed",
+        },
+      },
+    });
+    expect(patchedRunCkpt.status).toBe(200);
+    expect(patchedRunCkpt.body.metadata).toEqual({
+      metric_name: "eval_loss",
+      metric_mode: "min",
+      note: "reviewed",
+    });
   });
 
   it("populates console_url on runs and evals when configured and validates GRAD_CONSOLE_URL", async () => {
@@ -506,14 +608,23 @@ describe("Phase 9 Wave 1B wire features", () => {
     });
     expect(parsed.consoleUrl).toBe("https://console.gradiated.com");
 
-    expect(() =>
-      parseServerEnvironment({
-        DATABASE_URL: "postgres://localhost/grad",
-        S3_BUCKET: "grad-test",
-        AUTH_MODE: "none",
-        GRAD_CONSOLE_URL: "ftp://bad.example.com",
-      }),
-    ).toThrow(/GRAD_CONSOLE_URL/);
+    for (const badUrl of [
+      "ftp://bad.example.com",
+      "https://console.example.com?foo=bar",
+      "https://console.example.com#section",
+      "https://user:pass@console.example.com",
+    ]) {
+      expect(
+        () =>
+          parseServerEnvironment({
+            DATABASE_URL: "postgres://localhost/grad",
+            S3_BUCKET: "grad-test",
+            AUTH_MODE: "none",
+            GRAD_CONSOLE_URL: badUrl,
+          }),
+        badUrl,
+      ).toThrow(/GRAD_CONSOLE_URL/);
+    }
 
     // Verify usage query works for WORKSPACE_A without breaking anything
     const sum = await app.json<{ sampled_tokens: number }>("/v1/usage/summary");

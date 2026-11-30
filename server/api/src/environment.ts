@@ -409,10 +409,14 @@ export const parseServerEnvironment = (
     if (
       !parsedConsole ||
       (parsedConsole.protocol !== "https:" &&
-        parsedConsole.protocol !== "http:")
+        parsedConsole.protocol !== "http:") ||
+      parsedConsole.search !== "" ||
+      parsedConsole.hash !== "" ||
+      parsedConsole.username !== "" ||
+      parsedConsole.password !== ""
     ) {
       throw new Error(
-        `GRAD_CONSOLE_URL: '${env.GRAD_CONSOLE_URL}' must be an http(s) URL like https://console.example.com.`,
+        `GRAD_CONSOLE_URL: '${env.GRAD_CONSOLE_URL}' must be an http(s) URL without query, fragment, or credentials (e.g. https://console.example.com).`,
       );
     }
   }

@@ -211,7 +211,7 @@ Open for Josh: sampled tokens and `forward` tokens bill at the train rate for no
 
 ## Limits and errors
 
-- A trainer op's body is at most 16 MiB (`413 payload_too_large`: split the batch, passing the whole batch's loss `scale` to each call). Trainer op bodies and worker results wait on their own large-body gate (4 per replica), not the 2-slot one dataset pushes use.
+- A trainer op's body is at most 32 MiB (`413 payload_too_large`: split the batch, passing the whole batch's loss `scale` to each call). Trainer op bodies and worker results wait on their own large-body gate (4 per replica), not the 2-slot one dataset pushes use.
 - A token datum (and a token prompt plus `max_tokens`) is at most `max_seq_len` tokens: `min(the base's context, 8192)` (`422 datum_too_long`); chat datums truncate to `max_seq_len` and report `metrics.truncated`, and oversized chat sample prompts fail with op error `invalid_datum`. At most 4096 datums an op, 256 chats per `render`, 1024 prompts a sample, 64 samples a prompt, 16 `stop` entries (strings up to 64 characters), `autosave_every` 1 to 1,000,000, and 1,048,576 generated tokens a sample (`prompts × num_samples × max_tokens`, `422 sample_too_large`: the result must fit what a worker can post back).
 - Requests and results over 256 KiB are objects in storage (`ws/<ws>/trainers/<id>/ops/…`), never rows: the row keeps the key, and the worker or client fetches them through presigned URLs. A request object is written before the trainer's lock is taken (a slow store never blocks the trainer's other ops, results or close), deleted at once if the op is refused, and deleted when the op finishes; a result object 24 h later; the orphaned-blob sweep and the workspace purge catch the rest.
 
@@ -230,7 +230,7 @@ Open for Josh: sampled tokens and `forward` tokens bill at the train rate for no
 | `sample_only_trainer` | 422 | `forward_backward`, `optim_step`, `save_state`, or `export` sent to a `mode: "sample"` trainer (use `sample`, `forward`, `render`, or `snapshot`). |
 | `trainer_not_found`, `trainer_op_not_found`, `artifact_not_found`, `checkpoint_not_found` | 404 | No such trainer, op, artifact or checkpoint in the workspace. |
 | `queue_limit` | 429 | Create: the workspace's queued-job limit is reached. |
-| `payload_too_large` | 413 | An op body over 16 MiB: split the batch. |
+| `payload_too_large` | 413 | An op body over 32 MiB: split the batch. |
 | `validation_error` | 422 | A field out of range: more than 4096 datums, 256 render chats, 1024 prompts, 64 samples or 16 stop entries, `max_tokens` over 8192, `idle_timeout_s` outside 30–900, `autosave_every` outside 1–1,000,000, a per-token array whose length isn't T, or `adapter` with `from_artifact`/`from_checkpoint`. |
 | `sample_too_large` | 422 | A sample asks for more than 1,048,576 generated tokens (`prompts × num_samples × max_tokens`). |
 | `billing_denied` | 403 / op error | Cloud: the workspace is out of balance (a queued op fails with it when no worker may load the trainer). |

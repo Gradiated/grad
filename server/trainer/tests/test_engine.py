@@ -858,3 +858,88 @@ class SamplingDistributionTests(TorchCase):
         lps_init, _ = adapted.forward([Datum(tokens=np.array(prompt))], weights="initial")
         np.testing.assert_allclose(lps_cur[0], lps_init[0], atol=1e-6)
         adapted.close()
+
+    def test_sample_only_serve_resumes_from_park_with_applied_seq_and_live_snapshot(self) -> None:
+        """Resuming a parked sample-only trainer (even started from_checkpoint) must honor
+        the server's applied_seq and restore live snapshot keys without failing."""
+        import threading
+        from types import SimpleNamespace
+
+        from grad_trainer.session import encode, serve
+
+        trained, _ = trained_engine()
+        state_dir = self.tmpdir() / "other-trainer-state"
+        trained.save_state(state_dir, last_applied_seq=99)
+        prompt = trained.prompt_tokens([{"role": "user", "content": "Hi"}])
+        trained.close()
+
+        seen_after_seqs: list[int] = []
+        posted: list[tuple[str, dict[str, Any]]] = []
+        next_answers: list[dict[str, Any]] = [
+            {
+                "op": {
+                    "id": "op_3",
+                    "seq": 3,
+                    "type": "forward",
+                    "request": {
+                        "data": [{"tokens": encode(prompt, "int32")}],
+                        "weights": "snapshot:1",
+                        "temperature": 1.0,
+                    },
+                },
+                "close": False,
+                "samples": 0,
+                "snapshots": [1],
+            },
+            {"op": None, "close": True, "samples": 0, "snapshots": [1]},
+        ]
+
+        class FakeState:
+            def __init__(self) -> None:
+                self.job_id = "trn_sample_resume"
+                self.stop = threading.Event()
+                self.last_step_at = 0.0
+                self.final_status = ""
+
+        class FakeWorker:
+            def _phase(self, _s: Any, _p: str) -> None:
+                pass
+
+            def _load_resume(self, _j: Any, _d: Path) -> Any:
+                return SimpleNamespace(checkpoint_dir=state_dir)
+
+            def _load_base(self, _j: Any, _d: Path) -> Any:
+                return None
+
+            def _ref(self, _s: Any) -> dict[str, Any]:
+                return {}
+
+            def _until_answered(self, _label: str, fn: Any) -> Any:
+                return fn()
+
+            def _post(self, _s: Any, path: str, body: dict[str, Any], attempts: int = 1) -> dict[str, Any]:
+                if path == "ops/next":
+                    seen_after_seqs.append(int(body["after_seq"]))
+                    return next_answers.pop(0) if next_answers else {"op": None, "close": True, "samples": 0, "snapshots": [1]}
+                posted.append((path, body))
+                return {"accepted": True}
+
+            def _complete(self, _s: Any, body: dict[str, Any]) -> dict[str, Any]:
+                return body
+
+        job = {
+            "trainer": {
+                "model": QWEN_ID,
+                "mode": "sample",
+                "adapter": ADAPTER,
+                "max_seq_len": 128,
+                "idle_timeout_s": 60,
+                "applied_seq": 2,
+            }
+        }
+        out = serve(FakeWorker(), job, FakeState(), self.tmpdir() / "resume-job")
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(seen_after_seqs[0], 2)
+        op3 = [b for p, b in posted if p == "ops/3/result"]
+        self.assertEqual(len(op3), 1)
+        self.assertEqual(op3[0]["status"], "done", op3[0])

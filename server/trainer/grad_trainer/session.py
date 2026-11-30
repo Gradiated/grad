@@ -650,7 +650,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         session = Session(engine, applied_seq=int(expected or 0))
         if resume:
             meta = engine.load_state(resume.checkpoint_dir)
-            if expected is not None and int(meta.get("last_applied_seq", -1)) != int(expected):
+            if not sample_only and expected is not None and int(meta.get("last_applied_seq", -1)) != int(expected):
                 raise RecipeConfigError(
                     f"The saved state applied ops through seq {meta.get('last_applied_seq')}, but the trainer applied {expected}: "
                     "it is not the state to resume."
@@ -911,7 +911,12 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 continue
             answer = fetcher.get(taken, min(20.0, max(idle_left, 0.0)))
             if "snapshots" in answer:
-                engine.drop_snapshots(int(s) for s in answer["snapshots"])
+                active_snaps = [int(s) for s in answer["snapshots"]]
+                if sample_only:
+                    for snap_seq in active_snaps:
+                        if snap_seq not in engine.snapshots:
+                            engine.take_snapshot(snap_seq)
+                engine.drop_snapshots(active_snaps)
             if answer.get("close"):
                 settle()
                 if not sample_only:

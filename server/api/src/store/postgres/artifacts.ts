@@ -176,7 +176,7 @@ export const createArtifactRepository = (
           if (existing.metadata.metric_mode !== undefined) {
             preserved.metric_mode = existing.metadata.metric_mode;
           }
-          nextManifest = { ...preserved, ...input.metadata };
+          nextManifest = { ...input.metadata, ...preserved };
         }
       }
 
