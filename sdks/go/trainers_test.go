@@ -452,6 +452,41 @@ func TestTrainerResultURLWithoutAPIKey(t *testing.T) {
 	}
 }
 
+func TestTrainerResultURLOctetStreamAndMissingContentType(t *testing.T) {
+	ctx := context.Background()
+	for _, ct := range []string{"application/octet-stream", ""} {
+		ft := newFakeTrainer(t)
+		fx := ft.fx
+		op := map[string]any{}
+		for k, v := range fx.Ops["forward"] {
+			if k != "result" {
+				op[k] = v
+			}
+		}
+		op["seq"], op["result_url"] = 1, ft.f.srv.URL+"/bucket/ops/octet.json?X-Amz-Signature=abc"
+		ft.f.routes["POST "+ft.base+"/forward"] = jsonValue(202, op)
+		payload, err := json.Marshal(fx.Ops["forward"]["result"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		ft.f.routes["GET /bucket/ops/octet.json"] = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+			if ct != "" {
+				w.Header().Set("Content-Type", ct)
+			} else {
+				// Prevent net/http from sniffing a Content-Type header.
+				w.Header()["Content-Type"] = nil
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		}
+		tr := createTrainer(t, ft.client(t))
+		out, err := tr.Forward(ctx, []grad.Datum{{Tokens: []int32{1, 2, 3}}}, "").Result(ctx)
+		if err != nil || fmt.Sprint(out.Logprobs) != "[[0 -1.5 -0.25]]" {
+			t.Fatalf("content-type %q: result_url decode failed: %+v %v", ct, out, err)
+		}
+	}
+}
+
 func TestTrainerPollErrorFailsOutstandingFutures(t *testing.T) {
 	ctx := context.Background()
 	ft := newFakeTrainer(t)

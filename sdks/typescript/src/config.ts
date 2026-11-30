@@ -2,14 +2,37 @@ import { GradError, readEnv } from "./transport.js";
 import { GradUsageError } from "./errors.js";
 
 export const DEFAULT_BASE_URL = "https://api.gradiated.com";
+export const DEFAULT_OAUTH_CLIENT_ID = "grad-cli";
+export const OAUTH_REFRESH_LEEWAY_MS = 60_000;
 
 export interface ProfileConfig {
   baseURL?: string | undefined;
   apiKey?: string | undefined;
+  accessToken?: string | undefined;
+  refreshToken?: string | undefined;
+  expiresAt?: string | undefined;
+  tokenEndpoint?: string | undefined;
+  revocationEndpoint?: string | undefined;
+  oauthClientId?: string | undefined;
+  oauthResource?: string | undefined;
+  oauthScope?: string | undefined;
+}
+
+export interface OAuthTokenUpdate {
+  accessToken: string;
+  refreshToken?: string | undefined;
+  expiresAt?: string | undefined;
+  oauthScope?: string | undefined;
 }
 
 const isNode = (): boolean =>
   typeof (globalThis as { process?: { versions?: { node?: string } } }).process?.versions?.node === "string";
+
+const optStr = (value: unknown): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+};
 
 /** `$XDG_CONFIG_HOME/gradiated/config.json`, else `~/.config/gradiated/config.json` (written by `grad login`). */
 export const defaultConfigPath = (): string | undefined => {
@@ -17,6 +40,20 @@ export const defaultConfigPath = (): string | undefined => {
   if (xdg) return `${xdg.replace(/\/+$/, "")}/gradiated/config.json`;
   const home = readEnv("HOME") ?? readEnv("USERPROFILE");
   return home ? `${home.replace(/[\\/]+$/, "")}/.config/gradiated/config.json` : undefined;
+};
+
+/** True when an OAuth access token is missing, has an unparseable expiry, or expires within `leewayMs` (default 60 s). */
+export const oauthNeedsRefresh = (
+  accessToken: string | undefined,
+  expiresAt: string | undefined,
+  nowMs: number = Date.now(),
+  leewayMs: number = OAUTH_REFRESH_LEEWAY_MS,
+): boolean => {
+  if (!accessToken || accessToken.trim() === "") return true;
+  if (!expiresAt || expiresAt.trim() === "") return true;
+  const parsed = Date.parse(expiresAt);
+  if (Number.isNaN(parsed)) return true;
+  return parsed <= nowMs + leewayMs;
 };
 
 /**
@@ -37,6 +74,7 @@ export const loadProfile = async (
     if ((error as { code?: string }).code === "ENOENT") return undefined;
     throw new GradUsageError(`Could not read ${path}: ${(error as Error).message}`, "config_unreadable");
   }
+  if (text.trim() === "") return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -49,11 +87,110 @@ export const loadProfile = async (
   if (typeof entry !== "object" || entry === null) {
     throw new GradUsageError(`Profile '${profile}' in ${path} must be an object.`, "config_invalid");
   }
-  const { base_url: baseURL, api_key: apiKey } = entry as { base_url?: unknown; api_key?: unknown };
+  const record = entry as Record<string, unknown>;
+  const baseURL = optStr(record.base_url);
+  const apiKey = optStr(record.api_key);
+  const accessToken = optStr(record.access_token);
+  const refreshToken = optStr(record.refresh_token);
+  const expiresAt = optStr(record.expires_at);
+  const tokenEndpoint = optStr(record.token_endpoint);
+  const revocationEndpoint = optStr(record.revocation_endpoint);
+  const oauthClientId = optStr(record.oauth_client_id);
+  const oauthResource = optStr(record.oauth_resource);
+  const oauthScope = optStr(record.oauth_scope);
   return {
-    ...(typeof baseURL === "string" && baseURL !== "" ? { baseURL } : {}),
-    ...(typeof apiKey === "string" && apiKey !== "" ? { apiKey } : {}),
+    ...(baseURL !== undefined ? { baseURL } : {}),
+    ...(apiKey !== undefined ? { apiKey } : {}),
+    ...(accessToken !== undefined ? { accessToken } : {}),
+    ...(refreshToken !== undefined ? { refreshToken } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(tokenEndpoint !== undefined ? { tokenEndpoint } : {}),
+    ...(revocationEndpoint !== undefined ? { revocationEndpoint } : {}),
+    ...(oauthClientId !== undefined ? { oauthClientId } : {}),
+    ...(oauthResource !== undefined ? { oauthResource } : {}),
+    ...(oauthScope !== undefined ? { oauthScope } : {}),
   };
+};
+
+/**
+ * Atomically updates a profile's OAuth tokens in `path` with mode 0600,
+ * preserving unrelated top-level keys, other profiles, and extra profile fields.
+ * No-op outside Node.
+ */
+export const saveOAuthTokens = async (
+  path: string | undefined,
+  profile: string,
+  update: OAuthTokenUpdate,
+): Promise<void> => {
+  if (!path || !isNode()) return;
+  const fs = await import("node:fs/promises");
+  const nodePath = await import("node:path");
+  const crypto = await import("node:crypto");
+
+  let root: Record<string, unknown> = {};
+  try {
+    const raw = await fs.readFile(path, "utf8");
+    if (raw.trim() !== "") {
+      const loaded = JSON.parse(raw) as unknown;
+      if (typeof loaded === "object" && loaded !== null && !Array.isArray(loaded)) {
+        root = loaded as Record<string, unknown>;
+      }
+    }
+  } catch (error) {
+    if ((error as { code?: string }).code !== "ENOENT") {
+      throw new GradUsageError(
+        `Could not reload ${path} before saving refreshed OAuth token: ${(error as Error).message}`,
+        "config_unreadable",
+      );
+    }
+  }
+
+  const profiles: Record<string, unknown> =
+    typeof root.profiles === "object" && root.profiles !== null && !Array.isArray(root.profiles)
+      ? { ...(root.profiles as Record<string, unknown>) }
+      : {};
+  const existing =
+    typeof profiles[profile] === "object" && profiles[profile] !== null && !Array.isArray(profiles[profile])
+      ? { ...(profiles[profile] as Record<string, unknown>) }
+      : {};
+
+  existing.access_token = update.accessToken;
+  if (update.refreshToken) {
+    existing.refresh_token = update.refreshToken;
+  }
+  if (update.expiresAt !== undefined) {
+    existing.expires_at = update.expiresAt;
+  } else {
+    delete existing.expires_at;
+  }
+  if (update.oauthScope) {
+    existing.oauth_scope = update.oauthScope;
+  }
+  profiles[profile] = existing;
+  root.profiles = profiles;
+
+  const dir = nodePath.dirname(path);
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+
+  const pid = (globalThis as { process?: { pid?: number } }).process?.pid ?? 0;
+  const tmp = nodePath.join(dir, `.config.json.${pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+  const payload = `${JSON.stringify(root, null, 2)}\n`;
+  let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+  try {
+    handle = await fs.open(tmp, "wx", 0o600);
+    await handle.writeFile(payload, "utf8");
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    await fs.rename(tmp, path);
+    if ((globalThis as { process?: { platform?: string } }).process?.platform !== "win32") {
+      await fs.chmod(path, 0o600);
+    }
+  } catch (error) {
+    if (handle !== undefined) await handle.close().catch(() => undefined);
+    await fs.unlink(tmp).catch(() => undefined);
+    throw new GradUsageError(`Could not write ${path}: ${(error as Error).message}`, "config_unwritable");
+  }
 };
 
 /** Fails fast on a base URL that can never work (no scheme, ftp://, ...). */

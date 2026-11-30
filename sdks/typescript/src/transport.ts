@@ -405,10 +405,13 @@ export interface RequestSpec {
  * with its exact Content-Length (`uploadFetch` in node/files.ts).
  */
 export class FileBody {
-  constructor(
-    readonly path: string,
-    readonly size: number,
-  ) {}
+  readonly path: string;
+  readonly size: number;
+
+  constructor(path: string, size: number) {
+    this.path = path;
+    this.size = size;
+  }
 }
 
 export interface RawResponse extends ResponseInfo {
@@ -431,6 +434,8 @@ export interface TransportOptions {
   baseURL: string;
   /** A key, or a resolver (called once per request) for lazily loaded credentials. */
   apiKey?: string | (() => Promise<string | undefined>) | undefined;
+  /** Optional 401 handler (e.g. OAuth token refresh) that returns a fresh bearer token to retry once. */
+  onUnauthorized?: ((failedToken: string | undefined) => Promise<string | undefined>) | undefined;
   timeoutMs?: number | undefined;
   maxRetries?: number | undefined;
   fetch?: typeof fetch | undefined;
@@ -531,6 +536,7 @@ export class Transport implements TransportLike {
   readonly baseURL: string;
   private readonly origin: string;
   readonly #apiKey: TransportOptions["apiKey"];
+  readonly #onUnauthorized: TransportOptions["onUnauthorized"];
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
   private readonly fetchImpl: typeof fetch;
@@ -556,6 +562,7 @@ export class Transport implements TransportLike {
     this.baseURL = options.baseURL.replace(/\/+$/, "");
     this.origin = parsed.origin;
     this.#apiKey = options.apiKey;
+    this.#onUnauthorized = options.onUnauthorized;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetries = Math.max(0, options.maxRetries ?? DEFAULT_MAX_RETRIES);
     const fetchImpl = options.fetch ?? globalThis.fetch;
@@ -608,7 +615,10 @@ export class Transport implements TransportLike {
     return Math.round(base * (0.5 + this.random() * 0.5));
   }
 
-  private async headersFor(spec: RequestSpec, options: RequestOptions | undefined): Promise<{ headers: Headers; authed: boolean }> {
+  private async headersFor(
+    spec: RequestSpec,
+    options: RequestOptions | undefined,
+  ): Promise<{ headers: Headers; authed: boolean; token: string | undefined }> {
     const headers = new Headers(this.#defaultHeaders);
     if (this.userAgent) headers.set("User-Agent", this.userAgent);
     headers.set("Accept", spec.accept ?? "application/json");
@@ -621,7 +631,7 @@ export class Transport implements TransportLike {
     for (const [name, value] of Object.entries(options?.headers ?? {})) headers.set(name, value);
     if (options?.idempotencyKey !== undefined) headers.set("Idempotency-Key", options.idempotencyKey);
     else if (spec.idempotent && !headers.has("Idempotency-Key")) headers.set("Idempotency-Key", newIdempotencyKey());
-    return { headers, authed: Boolean(key) };
+    return { headers, authed: Boolean(key), token: key };
   }
 
   /**
@@ -638,12 +648,14 @@ export class Transport implements TransportLike {
     const maxRetries = Math.max(0, options?.maxRetries ?? this.maxRetries);
     const timeoutMs = options?.timeoutMs ?? this.timeoutMs;
     const userSignal = options?.signal;
-    const { headers, authed } = await this.headersFor(spec, options);
+    const { headers, authed, token } = await this.headersFor(spec, options);
     const keyed = headers.has("Idempotency-Key");
     const idempotent = IDEMPOTENT.has(method) || keyed;
     const body: BodyInit | undefined = spec.json === undefined ? (spec.body as BodyInit | undefined) : JSON.stringify(spec.json);
     let url = this.buildURL(spec);
     let redirects = 0;
+    let refreshed401 = false;
+    let currentToken = token;
 
     for (let attempt = 0; ; attempt += 1) {
       if (userSignal?.aborted) throw this.abortError(method, url, userSignal.reason);
@@ -712,7 +724,17 @@ export class Transport implements TransportLike {
           // Body unreadable; the status alone still classifies the error.
         }
         done();
-        const error = makeAPIError(response.status, response.headers, text, { method, url: redactURL(url), apiKeyConfigured: authed });
+        if (response.status === 401 && !refreshed401 && this.#onUnauthorized !== undefined) {
+          refreshed401 = true;
+          const nextToken = await this.#onUnauthorized(currentToken);
+          if (nextToken) {
+            currentToken = nextToken;
+            headers.set("Authorization", `Bearer ${nextToken}`);
+            attempt -= 1;
+            continue;
+          }
+        }
+        const error = makeAPIError(response.status, response.headers, text, { method, url: redactURL(url), apiKeyConfigured: authed || Boolean(currentToken) });
         // 409 + Retry-After on a keyed request: the first attempt is still running server-side.
         const inProgress = response.status === 409 && keyed && error.retryAfterMs !== undefined;
         // 429 queue_limit is the workspace's queued-jobs cap, not rate limiting: never retried.
@@ -774,9 +796,10 @@ export class Transport implements TransportLike {
     } finally {
       done();
     }
-    if (response.status === 204 || response.status === 205 || text.trim() === "") return undefined;
+    const cleaned = text.replace(/^\uFEFF/, "");
+    if (response.status === 204 || response.status === 205 || cleaned.trim() === "") return undefined;
     try {
-      return JSON.parse(text) as unknown;
+      return JSON.parse(cleaned) as unknown;
     } catch (error) {
       throw new ResponseDecodeError(
         `${method} ${redactURL(url)} returned ${response.status} with a body that is not JSON: ${text.slice(0, 200)}`,

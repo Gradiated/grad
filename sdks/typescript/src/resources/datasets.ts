@@ -374,7 +374,11 @@ export interface FromBenchmarkOptions extends WaitOptions {
 }
 
 export class DatasetsResource {
-  constructor(private readonly core: Core) {}
+  private readonly core: Core;
+
+  constructor(core: Core) {
+    this.core = core;
+  }
 
   /**
    * Imports a built-in benchmark (`gsm8k`, `mmlu`, `mmlu_pro`, `arc_challenge`,
@@ -468,7 +472,11 @@ export class DatasetsResource {
 }
 
 export class ImportsResource {
-  constructor(private readonly core: Core) {}
+  private readonly core: Core;
+
+  constructor(core: Core) {
+    this.core = core;
+  }
 
   async get(id: string, options?: RequestOptions): Promise<ImportJob> {
     return new ImportJob(this.core, await this.core.api.getImport(id, options));

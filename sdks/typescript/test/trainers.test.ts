@@ -1,6 +1,20 @@
 import { describe, expect, it } from "vitest";
 
-import { ConflictError, Datum, decodeTensor, float32Tensor, int32Tensor, losses, optim, TrainerOpError, ValidationError } from "../src/index.js";
+import {
+  Artifact,
+  Checkpoint,
+  ConflictError,
+  Datum,
+  decodeTensor,
+  float32Tensor,
+  Grad,
+  int32Tensor,
+  losses,
+  optim,
+  TrainerOpError,
+  ValidationError,
+  WaitTimeoutError,
+} from "../src/index.js";
 import { FakeServer, json, makeGrad, wire, type Call } from "./helpers.js";
 
 interface Fixture {
@@ -27,7 +41,10 @@ class FakeTrainer {
   readonly inject: Response[] = [];
   finish: (op: { seq: number; type: string }) => boolean = () => true;
 
-  constructor(readonly server: FakeServer) {
+  readonly server: FakeServer;
+
+  constructor(server: FakeServer) {
+    this.server = server;
     server.on("POST", "/v1/trainers", () => json(fx.trainer, 202));
     server.on("GET", T, () => json({ ...fx.trainer, next_seq: this.nextSeq }));
     server.on("POST", `${T}/close`, () => json({ ...fx.trainer, status: "closed" }));
@@ -649,5 +666,266 @@ describe("Trainer phase 2", () => {
       metadata: { score: 0.95 },
     });
     expect(out.checkpoint).toMatchObject({ id: "ckpt_meta", step: 2, expiresAt: "2026-11-30T00:00:00Z", metadata: { score: 0.95 } });
+    expect(out.checkpoint).toBeInstanceOf(Checkpoint);
+  });
+
+  it("decodes presigned result_url JSON even with Content-Type: application/octet-stream or missing Content-Type", async () => {
+    for (const headers of [{ "content-type": "application/octet-stream" }, {} as Record<string, string>]) {
+      const { server, grad } = setup();
+      const op = fx.ops.forward!;
+      const large = { ...op, seq: 1, result_url: "http://bucket.test/ws/trainers/ops/1.json?X-Amz-Signature=abc" };
+      server.on("POST", `${T}/forward`, () => json({ ...large, status: "queued", result: null, result_url: null }, 202));
+      server.on("GET", `${T}/ops`, () => json({ data: [{ ...large, status: "done", result: null }], next_cursor: null }));
+      server.on("GET", "/ws/trainers/ops/1.json", (call) => {
+        expect(call.headers.get("authorization")).toBeNull();
+        return new Response(JSON.stringify(op.result), { status: 200, headers });
+      });
+      const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+      const out = await trainer.forward([{ tokens: [5, 6, 7] }]).result();
+      expect(out.logprobs[0]).toEqual(new Float32Array([0, -1.5, -0.25]));
+    }
+  });
+
+  it("sampleStream throws TrainerOpError on SSE error, settles future on done, and reconnects with Last-Event-ID", async () => {
+    const i32 = (vals: number[]) => ({
+      dtype: "int32",
+      b64: Buffer.from(new Int32Array(vals).buffer).toString("base64"),
+    });
+    const f32 = (vals: number[]) => ({
+      dtype: "float32",
+      b64: Buffer.from(new Float32Array(vals).buffer).toString("base64"),
+    });
+
+    // 1. SSE error event throws TrainerOpError and rejects stream.result()
+    {
+      const opId = "op_err_stream";
+      const client = new Grad({
+        apiKey: "test",
+        baseURL: "http://127.0.0.1:9999",
+        sleep: async () => undefined,
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          if (init?.method === "POST" && url.pathname === "/v1/trainers") return json(fx.trainer, 202);
+          if (init?.method === "POST" && url.pathname === `${T}/sample`) {
+            return json({ id: opId, trainer_id: fx.trainer.id, seq: 1, type: "sample", status: "queued", result_url: null, error: null }, 202);
+          }
+          if (url.pathname === `${T}/ops/${opId}/stream`) {
+            const sse = [
+              "id: 1",
+              "event: delta",
+              `data: ${JSON.stringify({ index: 0, delta_tokens: [10], delta_text: "Hi", delta_logprobs: [-0.1] })}`,
+              "",
+              "event: error",
+              `data: ${JSON.stringify({ code: "oom", message: "out of GPU memory" })}`,
+              "",
+              "",
+            ].join("\n");
+            return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+          }
+          if (url.pathname === `${T}/ops`) return json({ data: [], next_cursor: null });
+          throw new Error(`Unexpected ${init?.method} ${url.pathname}`);
+        },
+      });
+      const trainer = await client.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+      const stream = trainer.sampleStream([1, 2], { maxTokens: 8 });
+      const got: string[] = [];
+      let caught: unknown;
+      try {
+        for await (const d of stream) got.push(d.text);
+      } catch (err) {
+        caught = err;
+      }
+      expect(got).toEqual(["Hi"]);
+      expect(caught).toBeInstanceOf(TrainerOpError);
+      expect((caught as TrainerOpError).code).toBe("oom");
+      await expect(stream.result()).rejects.toBeInstanceOf(TrainerOpError);
+    }
+
+    // 2. Reconnects with Last-Event-ID on drop and settles future on done without needing /ops poll
+    {
+      const opId = "op_reconnect_stream";
+      const seenLastIds: (string | null)[] = [];
+      let streamHits = 0;
+      const finalOp = {
+        id: opId,
+        trainer_id: fx.trainer.id,
+        seq: 1,
+        type: "sample",
+        status: "done",
+        result: {
+          type: "sample",
+          results: [
+            {
+              prompt_tokens: i32([1, 2]),
+              reset: false,
+              samples: [
+                {
+                  tokens: i32([10, 11]),
+                  logprobs: f32([-0.1, -0.2]),
+                  text: "Hello",
+                  finish_reason: "stop",
+                  message: { role: "assistant", content: "Hello" },
+                  parsed: true,
+                },
+              ],
+            },
+          ],
+        },
+        result_url: null,
+        error: null,
+      };
+      const client = new Grad({
+        apiKey: "test",
+        baseURL: "http://127.0.0.1:9999",
+        sleep: async () => undefined,
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          const headers = new Headers(init?.headers);
+          if (init?.method === "POST" && url.pathname === "/v1/trainers") return json(fx.trainer, 202);
+          if (init?.method === "POST" && url.pathname === `${T}/sample`) {
+            return json({ id: opId, trainer_id: fx.trainer.id, seq: 1, type: "sample", status: "queued", result_url: null, error: null }, 202);
+          }
+          if (url.pathname === `${T}/ops/${opId}/stream`) {
+            seenLastIds.push(headers.get("last-event-id"));
+            streamHits += 1;
+            if (streamHits === 1) {
+              // Drops after first delta without sending done
+              const sse = [
+                "id: 1",
+                "event: delta",
+                `data: ${JSON.stringify({ index: 0, delta_tokens: [10], delta_text: "Hel", delta_logprobs: [-0.1] })}`,
+                "",
+                "",
+              ].join("\n");
+              return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+            }
+            // Reconnect replays id: 1 (deduped) + id: 2 + done
+            const sse = [
+              "id: 1",
+              "event: delta",
+              `data: ${JSON.stringify({ index: 0, delta_tokens: [10], delta_text: "Hel", delta_logprobs: [-0.1] })}`,
+              "",
+              "id: 2",
+              "event: delta",
+              `data: ${JSON.stringify({ index: 0, delta_tokens: [11], delta_text: "lo", delta_logprobs: [-0.2], done: true })}`,
+              "",
+              "event: done",
+              `data: ${JSON.stringify(finalOp)}`,
+              "",
+              "",
+            ].join("\n");
+            return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+          }
+          if (url.pathname === `${T}/ops`) {
+            // Never resolves ops via polling; stream done event must settle future!
+            return json({ data: [], next_cursor: null });
+          }
+          throw new Error(`Unexpected ${init?.method} ${url.pathname}`);
+        },
+      });
+      const trainer = await client.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+      const stream = trainer.sampleStream([1, 2], { maxTokens: 8 });
+      const parts: string[] = [];
+      for await (const d of stream) parts.push(d.text);
+      expect(parts).toEqual(["Hel", "lo"]);
+      expect(seenLastIds).toEqual([null, "1"]);
+      expect(stream.future.done).toBe(true);
+      const out = await stream.result();
+      expect(out.samples.map((s) => s.text)).toEqual(["Hello"]);
+    }
+  });
+
+  it("enforces total deadline on Trainer.close({ timeoutMs }) and supports Symbol.asyncDispose", async () => {
+    let clockMs = 1_000;
+    const server = new FakeServer()
+      .on("POST", "/v1/trainers", () => json(fx.trainer, 202))
+      .on("POST", `${T}/close`, () => json({ ...fx.trainer, status: "closing" }))
+      .on("GET", T, () => json({ ...fx.trainer, status: "closing" }));
+    const grad = new Grad({
+      apiKey: "test",
+      baseURL: "http://127.0.0.1:9999",
+      fetch: server.fetch,
+      now: () => clockMs,
+      sleep: async (ms) => {
+        clockMs += ms;
+      },
+    });
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    await expect(trainer.close({ timeoutMs: 2_500 })).rejects.toBeInstanceOf(WaitTimeoutError);
+
+    // await using trainer = ... invokes [Symbol.asyncDispose]() and closes trainer
+    let closedCalled = false;
+    const server2 = new FakeServer()
+      .on("POST", "/v1/trainers", () => json(fx.trainer, 202))
+      .on("POST", `${T}/close`, () => {
+        closedCalled = true;
+        return json({ ...fx.trainer, status: "closed" });
+      });
+    const grad2 = new Grad({ apiKey: "test", baseURL: "http://127.0.0.1:9999", fetch: server2.fetch });
+    {
+      await using disposable = await grad2.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+      expect(disposable.id).toBe(fx.trainer.id);
+    }
+    expect(closedCalled).toBe(true);
+  });
+
+  it("returns bound Checkpoint from saveState, accepts Checkpoint/Artifact in SampleOptions.weights, and exposes SampleOutput.samples", async () => {
+    const { fake, server, grad } = setup();
+    server.on("PATCH", "/v1/checkpoints/ckpt_bound", () =>
+      json({
+        id: "ckpt_bound",
+        workspace_id: "ws_1",
+        run_id: null,
+        trainer_id: fx.trainer.id,
+        attempt: 0,
+        step: 2,
+        eval_score: null,
+        format: "peft_lora",
+        sha256: "0".repeat(64),
+        size_bytes: 10,
+        metadata: { best: true },
+        best: false,
+        final: false,
+        expires_at: null,
+        created_at: "2026-11-30T00:00:00Z",
+      }),
+    );
+    server.on("POST", "/v1/checkpoints/ckpt_bound/promote", () => json(wire("artifact.json"), 201));
+    server.on("POST", `${T}/save_state`, () => {
+      fake.nextSeq = 2;
+      return json(
+        {
+          id: "op_000000000000000000000001",
+          trainer_id: fx.trainer.id,
+          lane: "train",
+          seq: 1,
+          type: "save_state",
+          status: "done",
+          result_url: null,
+          error: null,
+          result: { type: "save_state", checkpoint: { id: "ckpt_bound", step: 2 } },
+        },
+        202,
+      );
+    });
+
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const saved = await trainer.saveState();
+    expect(saved.checkpoint).toBeInstanceOf(Checkpoint);
+    await saved.checkpoint.update({ ttlS: null, metadata: { best: true } });
+    expect(saved.checkpoint.metadata).toEqual({ best: true });
+    const promoted = await saved.checkpoint.promote({ name: "promoted-lora" });
+    expect(promoted).toBeInstanceOf(Artifact);
+
+    const sampleOut1 = await trainer.sample([[5, 6]], { maxTokens: 4, weights: saved.checkpoint }).result();
+    expect(server.lastBody<{ weights?: string }>("POST", `${T}/sample`).weights).toBe("checkpoint:ckpt_bound");
+    expect(sampleOut1.samples).toHaveLength(1);
+    expect(sampleOut1.samples[0]?.tokens).toEqual(new Int32Array([7, 8, 9]));
+
+    await trainer.sample([[5, 6]], { maxTokens: 4, weights: promoted }).result();
+    expect(server.lastBody<{ weights?: string }>("POST", `${T}/sample`).weights).toBe(`artifact:${promoted.id}`);
+
+    await trainer.sample([[5, 6]], { maxTokens: 4, weights: saved }).result();
+    expect(server.lastBody<{ weights?: string }>("POST", `${T}/sample`).weights).toBe("checkpoint:ckpt_bound");
   });
 });

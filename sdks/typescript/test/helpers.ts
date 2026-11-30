@@ -44,8 +44,12 @@ export class FakeServer {
   readonly calls: Call[] = [];
   private readonly routes = new Map<string, Reply[]>();
 
+  private readonly maxCalls: number;
+
   /** Hard cap on requests, so a client bug that loops fails the test instead of running forever. */
-  constructor(private readonly maxCalls = 500) {}
+  constructor(maxCalls = 500) {
+    this.maxCalls = maxCalls;
+  }
 
   on(method: string, pathname: string, ...replies: Reply[]): this {
     this.routes.set(`${method.toUpperCase()} ${pathname}`, replies);

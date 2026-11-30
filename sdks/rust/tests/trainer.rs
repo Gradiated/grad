@@ -514,6 +514,66 @@ async fn result_url_is_fetched_without_the_api_key() {
 }
 
 #[tokio::test]
+async fn result_url_decodes_json_with_octet_stream_or_missing_content_type() {
+    let fx = fixture();
+    let result_bytes = serde_json::to_vec(&fx["ops"]["forward"]["result"]).unwrap();
+    let mut op = fx["ops"]["forward"].clone();
+    op.as_object_mut().unwrap().remove("result");
+
+    for headers in [
+        vec![(
+            "Content-Type".to_string(),
+            "application/octet-stream".to_string(),
+        )],
+        Vec::new(),
+    ] {
+        let url = Arc::new(Mutex::new(String::new()));
+        let (fx2, op2, bytes2, headers2, url2) = (
+            fx.clone(),
+            op.clone(),
+            result_bytes.clone(),
+            headers.clone(),
+            url.clone(),
+        );
+        let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+            ("POST", "/v1/trainers") => Reply::json(202, fx2["trainer"].clone()),
+            ("POST", p) if p.ends_with("/forward") => {
+                let mut o = op2.clone();
+                o["result_url"] = json!(url2.lock().unwrap().clone());
+                Reply::json(202, o)
+            }
+            ("GET", "/bucket/ops/octet.json") => Reply::Full {
+                status: 200,
+                headers: headers2.clone(),
+                body: bytes2.clone(),
+            },
+            _ => Reply::problem(404, "NoSuchKey", "gone"),
+        });
+        *url.lock().unwrap() = format!("{}/bucket/ops/octet.json?X-Amz-Signature=abc", srv.url);
+        let c = client(&srv.url);
+        let s = c
+            .trainers()
+            .create("test/tiny-qwen3", &TrainerOptions::new(5.0))
+            .await
+            .unwrap();
+        let out = s
+            .forward(&[Datum::tokens(vec![1, 2, 3])], "current")
+            .await
+            .unwrap()
+            .result()
+            .await
+            .unwrap();
+        assert_eq!(out.logprobs, vec![vec![0.0, -1.5, -0.25]]);
+        assert_eq!(
+            srv.last("GET", "/bucket/ops/octet.json")
+                .unwrap()
+                .header("authorization"),
+            None
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_poll_error_that_wont_pass_is_the_waits_error() {
     let f = Fake::start();
     let c = client(&f.srv.url);

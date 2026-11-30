@@ -366,7 +366,11 @@ export type CompletedRun = Run & { artifact: Artifact; artifactId: string };
 export type PendingRun = Pending<Run, CompletedRun, RunWaitOptions>;
 
 export class RunsResource {
-  constructor(private readonly core: Core) {}
+  private readonly core: Core;
+
+  constructor(core: Core) {
+    this.core = core;
+  }
 
   /** Validates the dataset, resolves defaults and estimates tokens and cost; nothing is billed. */
   async plan(params: RunParams, options?: RequestOptions): Promise<RunPlan> {
@@ -435,7 +439,11 @@ export class RunsResource {
 }
 
 export class CheckpointsResource {
-  constructor(private readonly core: Core) {}
+  private readonly core: Core;
+
+  constructor(core: Core) {
+    this.core = core;
+  }
 
   /** Gets an active checkpoint by id. */
   async get(id: string, options?: RequestOptions): Promise<Checkpoint> {

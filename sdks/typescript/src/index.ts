@@ -50,7 +50,7 @@ export {
 } from "./resources/datasets.js";
 export { DatasetScoring, Eval, EvalFailures, EvalsResource, type PendingScoring, TERMINAL_EVAL_STATUSES, type EvalParams, type EvalWaitOptions, type PendingEval } from "./resources/evals.js";
 export { KeysResource, MediaResource, ModelsResource, UsageResource } from "./resources/misc.js";
-export type { UsageBound, UsageListOptions, UsagePeriod } from "./resources/misc.js";
+export type { BaseModel, UsageBound, UsageListOptions, UsagePeriod } from "./resources/misc.js";
 export {
   SecretRef,
   SecretsResource,
@@ -94,6 +94,7 @@ export {
   type SampleOptions,
   type SampleOutput,
   type SampleStream,
+  type SampleWeights,
   type SaveStateOutput,
   type TokenArray,
   type TokenDatum,

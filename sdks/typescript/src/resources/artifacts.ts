@@ -248,7 +248,11 @@ export class Artifact {
 }
 
 export class ArtifactsResource {
-  constructor(private readonly core: Core) {}
+  private readonly core: Core;
+
+  constructor(core: Core) {
+    this.core = core;
+  }
 
   /** By id, `name@version` or `name@latest`. */
   async get(ref: string, options?: RequestOptions): Promise<Artifact> {
