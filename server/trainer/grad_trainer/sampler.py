@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import math
 import os
+import re
 import select
 import shutil
 import socket
@@ -18,7 +19,7 @@ import uuid
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence
 
 import torch
 
@@ -382,6 +383,45 @@ def _model_architectures(engine: LoraEngine) -> list[str]:
     return [str(a) for a in archs] if archs else [type(engine.lm).__name__]
 
 
+_SCRUB_ENV_EXACT = frozenset(
+    {
+        "DATABASE_URL",
+        "GRAD_CLOUD_AUTH_DATABASE_URL",
+        "GRAD_WORKER_TOKEN_FILE",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+    }
+)
+_SCRUB_ENV_PREFIXES = ("AWS_", "WANDB_")
+_SCRUB_ENV_RE = re.compile(
+    r"(?:^|_)(?:SECRET|SECRETS|TOKEN|API_KEY|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|CREDENTIALS)(?:$|_)"
+)
+
+
+def _scrub_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return an environment copy stripped of worker, cloud, DB, and tracker credentials."""
+    src = os.environ if base_env is None else base_env
+    out: dict[str, str] = {}
+    for key, val in src.items():
+        upper = key.upper()
+        if (
+            upper in _SCRUB_ENV_EXACT
+            or upper.startswith(_SCRUB_ENV_PREFIXES)
+            or _SCRUB_ENV_RE.search(upper) is not None
+        ):
+            continue
+        out[key] = val
+    return out
+
+
+def _write_private_file(path: Path, data: bytes) -> None:
+    """Atomically create a ``0o600`` regular file without following symlinks."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        os.fchmod(fh.fileno(), 0o600)
+        fh.write(data)
+
+
 def _vllm_importable(python_bin: str) -> bool:
     if python_bin == sys.executable:
         return importlib.util.find_spec("vllm") is not None
@@ -390,6 +430,7 @@ def _vllm_importable(python_bin: str) -> bool:
     try:
         proc = subprocess.run(
             [python_bin, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('vllm') else 1)"],
+            env=_scrub_subprocess_env(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=15,
@@ -697,8 +738,12 @@ class VLLMSampler:
 
     def _ensure_lora_root(self) -> Path:
         if self._lora_root is None:
-            self._lora_root = _select_lora_root(self.engine, shm_dir=self._shm_dir)
-            self._lora_root.mkdir(parents=True, exist_ok=True)
+            candidate = _select_lora_root(self.engine, shm_dir=self._shm_dir)
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            self._lora_root = Path(
+                tempfile.mkdtemp(prefix=f"grad-lora-{os.getpid()}-", dir=candidate.parent)
+            )
+            os.chmod(self._lora_root, 0o700)
             self._refresh_finalizer()
         return self._lora_root
 
@@ -776,7 +821,7 @@ class VLLMSampler:
         return {"id": lid, "name": f"snap-{seq}-{lid}", "path": str(path)}
 
     def _worker_env(self) -> dict[str, str]:
-        env = os.environ.copy()
+        env = _scrub_subprocess_env()
         env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
         env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
         env["VLLM_NO_USAGE_STATS"] = "1"
@@ -1036,8 +1081,11 @@ class VLLMSampler:
             self._req_seq += 1
             staged_files: dict[str, Path] = {}
             if any_media:
-                mm_dir = self._ensure_lora_root() / "mm" / f"req-{self._req_seq}"
-                mm_dir.mkdir(parents=True, exist_ok=True)
+                mm_root = self._ensure_lora_root() / "mm"
+                mm_root.mkdir(mode=0o700, exist_ok=True)
+                os.chmod(mm_root, 0o700)
+                mm_dir = Path(tempfile.mkdtemp(prefix=f"req-{self._req_seq}-", dir=mm_root))
+                os.chmod(mm_dir, 0o700)
             wire_items: list[dict[str, Any]] = []
             seed_counts: dict[int, int] = {}
             used_seeds: set[int] = set()
@@ -1093,7 +1141,7 @@ class VLLMSampler:
                         if path is None:
                             ext = "wav" if m.kind == "audio" else "bin"
                             path = mm_dir / f"{digest}.{ext}"
-                            path.write_bytes(m.raw_bytes)
+                            _write_private_file(path, m.raw_bytes)
                             staged_files[cache_key] = path
                         refs.append({"kind": m.kind, "path": str(path)})
                     wire_entry["media"] = refs

@@ -70,7 +70,7 @@ def library_versions() -> dict[str, str]:
 def load_tokenizer(resolved: ResolvedModel) -> Any:
     from transformers import AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(str(resolved.path))
+    tok = AutoTokenizer.from_pretrained(str(resolved.path), trust_remote_code=False)
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
     return tok
@@ -88,7 +88,7 @@ def load_causal_lm(resolved: ResolvedModel, device: torch.device, *, packed: boo
     import transformers
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    config = AutoConfig.from_pretrained(str(resolved.path))
+    config = AutoConfig.from_pretrained(str(resolved.path), trust_remote_code=False)
     arch = next(iter(getattr(config, "architectures", None) or []), "")
     cls = getattr(transformers, arch, None) if arch.endswith("ForConditionalGeneration") else None
     impl = VARLEN_ATTENTION if packed and packable(config) and use_varlen(device) else "sdpa"
@@ -96,6 +96,7 @@ def load_causal_lm(resolved: ResolvedModel, device: torch.device, *, packed: boo
         str(resolved.path),
         dtype=pick_dtype(device),
         attn_implementation={"text_config": impl} if cls is not None else impl,
+        trust_remote_code=False,
     )
     model.config.use_cache = False
     return model.to(device)

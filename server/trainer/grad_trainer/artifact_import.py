@@ -37,7 +37,15 @@ from pathlib import Path
 from typing import IO, Any, Callable
 
 from . import artifact_formats
-from .bundles import MAX_BUNDLE_MEMBERS, MAX_EXTRACT_BYTES, MAX_UPLOAD_BYTES, RESERVED, BundleInfo, bundle_directory
+from .bundles import (
+    MAX_BUNDLE_MEMBERS,
+    MAX_EXTRACT_BYTES,
+    MAX_UPLOAD_BYTES,
+    RESERVED,
+    BundleInfo,
+    _copy_bounded,
+    bundle_directory,
+)
 from .errors import ModelUnavailableError, SourceUnavailableError
 from .models import ResolvedModel, is_offline, resolve_config
 from .sources import redact
@@ -138,7 +146,8 @@ def extract_upload(archive: Path, dest: Path) -> None:
     except (EOFError, zlib.error) as exc:
         raise InvalidArtifact("upload", f"the archive is truncated or corrupt ({exc}); upload it again") from exc
     names: list[str] = []
-    total = 0
+    limit = min(MAX_EXTRACT_BYTES, MAX_UPLOAD_EXTRACT_BYTES)
+    remaining = limit
     try:
         with tar:
             for count, member in enumerate(iter(tar.next, None), start=1):
@@ -147,12 +156,11 @@ def extract_upload(archive: Path, dest: Path) -> None:
                 name = member.name[2:] if member.name.startswith("./") else member.name
                 if member.isdir() or name in ("", "."):
                     continue
-                if not member.isfile() or member.issparse():
+                if not member.isfile() or member.issparse() or member.size < 0:
                     raise InvalidArtifact(name, "links, sparse and special files are not allowed in an upload")
                 if name.startswith("/") or "\\" in name or "\x00" in name or any(p in ("", ".", "..") for p in name.split("/")):
                     raise InvalidArtifact(name, "unsafe path in the upload")
-                total += member.size
-                if total > min(MAX_EXTRACT_BYTES, MAX_UPLOAD_EXTRACT_BYTES):
+                if member.size > remaining:
                     raise InvalidArtifact("upload", f"more than {MAX_UPLOAD_EXTRACT_BYTES} bytes uncompressed")
                 target = dest / name
                 source = tar.extractfile(member)
@@ -160,9 +168,12 @@ def extract_upload(archive: Path, dest: Path) -> None:
                 try:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with open(target, "xb") as out:
-                        shutil.copyfileobj(source, out, _CHUNK)
+                        written, _ = _copy_bounded(source, out, remaining)
                 except (FileExistsError, NotADirectoryError) as exc:
                     raise InvalidArtifact(name, "appears twice in the upload, or as both a file and a directory") from exc
+                except ValueError as exc:
+                    raise InvalidArtifact("upload", f"more than {MAX_UPLOAD_EXTRACT_BYTES} bytes uncompressed") from exc
+                remaining -= written
                 names.append(name)
     except (tarfile.TarError, EOFError, zlib.error) as exc:
         # Raised mid-stream (tarfile.open only reads the first header): a cut-off upload is the
@@ -228,7 +239,7 @@ def hf_snapshot(repo: str, revision: str | None, token: str | None, dest: Path, 
             raise SourceUnavailableError(f"'{repo}' lists more than {MAX_BUNDLE_MEMBERS} files for this format.")
         total, deadline = 0, time.monotonic() + HF_DEADLINE_SECONDS
         for name in wanted:
-            if name.startswith("/") or any(p in ("", ".", "..") for p in name.split("/")):
+            if name.startswith("/") or "\\" in name or "\x00" in name or any(p in ("", ".", "..") for p in name.split("/")):
                 raise SourceUnavailableError(f"The Hub listed an unsafe file name {name!r} in '{repo}'.")
             target = dest / name
             target.parent.mkdir(parents=True, exist_ok=True)

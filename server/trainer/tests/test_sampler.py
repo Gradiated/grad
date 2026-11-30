@@ -1653,6 +1653,145 @@ class VLLMWorkerUnitTests(unittest.TestCase):
             parent.close()
             child.close()
 
+    def test_security_env_scrubbing_shm_permissions_ipc_cap_and_trust_remote_code(self) -> None:
+        import ast
+        import stat
+
+        from grad_trainer import _vllm_worker as w
+        from grad_trainer.multimodal import MediaItem
+        from grad_trainer.sampler import SampleItem, VLLMSampler, _scrub_subprocess_env
+
+        # 1. IPC frame cap is strictly 64 MiB
+        self.assertEqual(w.MAX_FRAME_BYTES, 64 * 1024 * 1024)
+
+        # 2. Subprocess env scrubbing removes credentials while preserving CUDA/vLLM/HF cache vars
+        dirty_env = {
+            "PATH": "/usr/bin",
+            "CUDA_VISIBLE_DEVICES": "0",
+            "VLLM_CACHE_ROOT": "/cache/vllm",
+            "HF_HOME": "/cache/hf",
+            "HF_HUB_OFFLINE": "1",
+            "TOKENIZERS_PARALLELISM": "false",
+            "GRAD_WORKER_TOKEN": "gradwt_secret",
+            "GRAD_WORKER_TOKEN_FILE": "/var/run/secrets/grad/worker/token",
+            "TRAINER_API_KEY": "grad_secret",
+            "GRAD_API_KEY": "grad_secret",
+            "AWS_ACCESS_KEY_ID": "AKIAEXAMPLE",
+            "AWS_SECRET_ACCESS_KEY": "aws_secret",
+            "AWS_SESSION_TOKEN": "aws_session",
+            "WANDB_API_KEY": "wandb_secret",
+            "HF_TOKEN": "hf_secret",
+            "HUGGING_FACE_HUB_TOKEN": "hf_secret2",
+            "DATABASE_URL": "postgres://grad:pw@db/grad",
+            "CUSTOM_PASSWORD": "pw",
+        }
+        cleaned = _scrub_subprocess_env(dirty_env)
+        for keep in ("PATH", "CUDA_VISIBLE_DEVICES", "VLLM_CACHE_ROOT", "HF_HOME", "HF_HUB_OFFLINE", "TOKENIZERS_PARALLELISM"):
+            self.assertEqual(cleaned.get(keep), dirty_env[keep])
+        for strip in (
+            "GRAD_WORKER_TOKEN",
+            "GRAD_WORKER_TOKEN_FILE",
+            "TRAINER_API_KEY",
+            "GRAD_API_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "WANDB_API_KEY",
+            "HF_TOKEN",
+            "HUGGING_FACE_HUB_TOKEN",
+            "DATABASE_URL",
+            "CUSTOM_PASSWORD",
+        ):
+            self.assertNotIn(strip, cleaned)
+
+        # 3. _ensure_lora_root and staged media files enforce 0o700 / 0o600 permissions
+        import tempfile
+
+        eng = engine()
+        with tempfile.TemporaryDirectory() as tmp:
+            shm_root = Path(tmp) / "shm"
+            shm_root.mkdir()
+            sampler = VLLMSampler(
+                eng,
+                python_bin=sys.executable,
+                memory_mode="colocate",
+                gpu_memory_utilization=0.5,
+                shm_dir=shm_root,
+            )
+            with mock.patch.dict(os.environ, dirty_env, clear=True):
+                worker_env = sampler._worker_env()
+            self.assertNotIn("GRAD_WORKER_TOKEN", worker_env)
+            self.assertNotIn("AWS_SECRET_ACCESS_KEY", worker_env)
+            self.assertEqual(worker_env["VLLM_NO_USAGE_STATS"], "1")
+
+            lora_root = sampler._ensure_lora_root()
+            self.assertEqual(stat.S_IMODE(lora_root.stat().st_mode), 0o700)
+
+            seen_modes: list[tuple[int, int]] = []
+            sampler._ensure_worker_or_fallback = lambda: True  # type: ignore[method-assign]
+            sampler._resolve_lora = lambda weights: None  # type: ignore[method-assign]
+            sampler.engine.processor = None
+
+            def check_mm_modes(payload: dict[str, Any], abort: Any = None) -> dict[str, Any]:
+                for item in payload["items"]:
+                    for ref in item.get("media", []):
+                        p = Path(ref["path"])
+                        seen_modes.append((stat.S_IMODE(p.parent.stat().st_mode), stat.S_IMODE(p.stat().st_mode)))
+                return {"results": [[{"tokens": [1], "logprobs": [-0.1], "finish_reason": "stop"}]]}
+
+            sampler._sample_rpc = check_mm_modes  # type: ignore[method-assign]
+            media = MediaItem("image", "image/png", b"\x89PNG\r\n\x1a\nfake")
+            sampler.sample_many(
+                [SampleItem([1, 2], 1, 2, 0.0, 1.0, [], [], 1, media=(media,))],
+                weights="current",
+            )
+            self.assertEqual(seen_modes, [(0o700, 0o600)])
+            sampler.close()
+            self.assertFalse(lora_root.exists())
+
+        # 4. _create_vllm_engine explicitly passes trust_remote_code=False
+        captured: dict[str, Any] = {}
+
+        class FakeEngineArgs:
+            def __init__(self, **kw: Any) -> None:
+                captured.update(kw)
+
+        class FakeLLMEngine:
+            @classmethod
+            def from_engine_args(cls, args: Any) -> str:
+                return "ok"
+
+        vllm_mod = types.ModuleType("vllm")
+        vllm_mod.EngineArgs = FakeEngineArgs  # type: ignore[attr-defined]
+        vllm_mod.LLMEngine = FakeLLMEngine  # type: ignore[attr-defined]
+        vllm_mod.SamplingParams = object  # type: ignore[attr-defined]
+        vllm_inputs = types.ModuleType("vllm.inputs")
+        vllm_inputs.TokensPrompt = object  # type: ignore[attr-defined]
+        vllm_lora = types.ModuleType("vllm.lora.request")
+        vllm_lora.LoRARequest = object  # type: ignore[attr-defined]
+        with mock.patch.dict(
+            sys.modules,
+            {"vllm": vllm_mod, "vllm.inputs": vllm_inputs, "vllm.lora.request": vllm_lora},
+        ):
+            w._create_vllm_engine(
+                {"model": "/local/model", "max_lora_rank": 16, "max_model_len": 128, "gpu_memory_utilization": 0.5}
+            )
+        self.assertIs(captured["trust_remote_code"], False)
+
+        # 5. Every transformers Auto*.from_pretrained call in grad_trainer passes trust_remote_code=False
+        pkg_root = Path(w.__file__).resolve().parent
+        for py_path in sorted(pkg_root.rglob("*.py")):
+            tree = ast.parse(py_path.read_text(), filename=str(py_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "from_pretrained":
+                    target_src = ast.unparse(node.func.value)
+                    if "PeftModel" in target_src:
+                        continue
+                    kw = {k.arg: k.value for k in node.keywords}
+                    self.assertIn("trust_remote_code", kw, f"{py_path}:{node.lineno} missing trust_remote_code=False")
+                    self.assertIsInstance(kw["trust_remote_code"], ast.Constant)
+                    self.assertIs(kw["trust_remote_code"].value, False, f"{py_path}:{node.lineno} must pass trust_remote_code=False")
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

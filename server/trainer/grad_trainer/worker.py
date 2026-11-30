@@ -647,7 +647,7 @@ class TrainerWorker:
         state.final_status = "abandoned"
         payload: dict[str, Any] = {"status": "abandoned", "reason": reason, "tokens_processed": state.max_tokens}
         if error:
-            payload["error"] = error[:4000]
+            payload["error"] = logs.redact_secrets(error)[:4000]
         self.telemetry.set_phase("completing")
         try:
             self._settle_progress(state, quiet=True, timeout=_HAND_BACK_SETTLE_S)
@@ -714,7 +714,9 @@ class TrainerWorker:
         with self._lock:
             seq, state.notes = state.notes, state.notes + 1
         try:
-            self._report(state, {"type": kind, "seq": seq, "message": message[:2000], "step": state.step})
+            self._report(
+                state, {"type": kind, "seq": seq, "message": logs.redact_secrets(message)[:2000], "step": state.step}
+            )
         except LeaseLost:
             pass
 
@@ -1029,6 +1031,8 @@ class TrainerWorker:
         """Retries until the server answers (see ``_until_answered``): completion is
         idempotent per attempt, and the bundle stays on disk meanwhile."""
         self._settle_progress(state, quiet=True)
+        if isinstance(payload.get("error"), str):
+            payload = {**payload, "error": logs.redact_secrets(payload["error"])[:4000]}
         state.final_status = str(payload.get("status") or "failed")
         state.completing = True
         self.telemetry.set_phase("completing")
@@ -1526,7 +1530,10 @@ class TrainerWorker:
                 "status": "completed",
                 "import_summary": {
                     "dropped_count": int(summary.skipped) + parts.dropped,
-                    "drop_reasons": [str(e)[:1000] for e in [*summary.errors, *parts.reasons][:101]],
+                    "drop_reasons": [
+                        logs.redact_secrets(redact(str(e), *secrets))[:1000]
+                        for e in [*summary.errors, *parts.reasons][:101]
+                    ],
                     **({"watermark": summary.watermark, "traces": int(summary.traces)} if summary.watermark is not None else {}),
                 },
             },

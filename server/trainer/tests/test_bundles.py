@@ -150,3 +150,26 @@ class BundleTests(TempDirCase):
         # A member whose header lies about its size is still cut off by the read bound.
         with self.assertRaisesRegex(ValueError, "uncompressed limit"):
             bundles._copy_bounded(io.BytesIO(b"x" * 10), None, 5)
+
+    def test_sparse_member_and_oversized_manifest_are_rejected(self) -> None:
+        from unittest import mock
+
+        sparse_map = b"1\n0\n1\n".ljust(512, b"\0")
+        sparse = tarfile.TarInfo("GNUSparseFile.0/weights.bin")
+        sparse.size = len(sparse_map) + 1
+        sparse.pax_headers = {
+            "GNU.sparse.major": "1",
+            "GNU.sparse.minor": "0",
+            "GNU.sparse.name": "weights.bin",
+            "GNU.sparse.realsize": "4096",
+        }
+        data = tar_gz([manifest_entry({}), (sparse, sparse_map + b"A")])
+        with self.assertRaisesRegex(ValueError, "non-regular"):
+            read_artifact_bundle(data)
+
+        big_manifest = b"{" + b" " * 256 + b"}"
+        path = self.tmpdir() / "big-manifest.tgz"
+        path.write_bytes(tar_gz([file_info("manifest.json", big_manifest)]))
+        with mock.patch.object(bundles, "MAX_MANIFEST_BYTES", 64):
+            with self.assertRaisesRegex(ValueError, "manifest.json exceeds"):
+                extract_bundle(path, self.tmpdir() / "out")

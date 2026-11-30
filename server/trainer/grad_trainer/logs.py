@@ -33,11 +33,14 @@ _worker: dict[str, Any] = {}
 _job: dict[str, Any] = {}
 
 _SECRETS = (
-    (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.I), r"\1***"),
+    (re.compile(r"((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}", re.I), r"\1***"),
     (re.compile(r"\bgrad_[0-9a-f]{48}\b"), "grad_***"),
     (re.compile(r"\bgradwt_[A-Za-z0-9_-]{16,}"), "gradwt_***"),
-    (re.compile(r"(X-Amz-(?:Signature|Credential|Security-Token)=)[^&\"\s\\]+", re.I), r"\1***"),
-    (re.compile(r"\b(sk|hf|pk|sk-lf|pk-lf)[-_][A-Za-z0-9_-]{16,}"), r"\1-***"),
+    (re.compile(r"(X-Amz-(?:Signature|Credential|Security-Token)=)[^&\"'\s\\]+", re.I), r"\1***"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "AWSKEY***"),
+    (re.compile(r"\b(sk|hf|pk|sk-lf|pk-lf|phx)[-_][A-Za-z0-9_-]{16,}"), r"\1-***"),
+    (re.compile(r"\blsv2_[a-z]+_[A-Za-z0-9_-]{16,}"), "lsv2_***"),
+    (re.compile(r"(://[^/\s:@]+:)[^/\s@]+(@)"), r"\1***\2"),
 )
 
 

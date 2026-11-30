@@ -156,7 +156,7 @@ def _sync_s3_prefix(uri: str, dest: Path) -> bool:
     for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
             rel = obj["Key"][len(prefix) :]
-            if not rel or rel.endswith("/") or ".." in rel.split("/"):
+            if not rel or rel.endswith("/") or rel.startswith("/") or "\\" in rel or "\x00" in rel or ".." in rel.split("/"):
                 continue
             target = dest / rel
             target.parent.mkdir(parents=True, exist_ok=True)

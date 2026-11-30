@@ -557,6 +557,18 @@ class HostileUploadTests(TempDirCase):
             artifact_import.hf_snapshot("acme/lora", None, None, self.tmpdir(), ("*.json",))
         self.assertIn("more than 1 files", str(ctx.exception))
 
+    def test_hf_backslash_filename_and_bounded_extract_upload_limit(self) -> None:
+        hub = FakeHub({"sub\\evil.json": b"{}"})
+        self.addCleanup(hub.close)
+        with mock.patch.dict("os.environ", {"HF_ENDPOINT": hub.url, "GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""}):
+            with self.assertRaisesRegex(SourceUnavailableError, "unsafe file name"):
+                artifact_import.hf_snapshot("acme/lora", None, None, self.tmpdir(), ("*.json",))
+
+        archive = _tar_bytes({"a.bin": b"x" * 128}, self.tmpdir() / "over.tar.gz")
+        with mock.patch.object(artifact_import, "MAX_UPLOAD_EXTRACT_BYTES", 64):
+            with self.assertRaisesRegex(InvalidArtifact, "bytes uncompressed"):
+                artifact_import.extract_upload(archive, self.tmpdir() / "out")
+
 
 class StaleJobDirTests(TempDirCase):
     def test_a_restarted_worker_removes_the_job_dirs_a_killed_one_left(self) -> None:

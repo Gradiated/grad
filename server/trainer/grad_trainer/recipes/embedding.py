@@ -78,7 +78,9 @@ class EmbeddingTask(TorchTask):
 
         # Full fine-tuning keeps fp32 master weights (bf16 weights would round away small
         # updates); CUDA forwards run under bf16 autocast.
-        self.model = AutoModel.from_pretrained(str(self.resolved.path), dtype=torch.float32).to(self.device)
+        self.model = AutoModel.from_pretrained(
+            str(self.resolved.path), dtype=torch.float32, trust_remote_code=False
+        ).to(self.device)
         self.max_len = min(
             spec.max_seq_len or 512,
             int(getattr(self.model.config, "max_position_embeddings", 512)),

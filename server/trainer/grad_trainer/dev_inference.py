@@ -102,8 +102,8 @@ def _load_base(model_id: str) -> tuple[Any, Any]:
     from .models import resolve_model
 
     path = resolve_model(model_id).path
-    tokenizer = AutoTokenizer.from_pretrained(str(path))
-    return AutoModelForCausalLM.from_pretrained(str(path)), tokenizer
+    tokenizer = AutoTokenizer.from_pretrained(str(path), trust_remote_code=False)
+    return AutoModelForCausalLM.from_pretrained(str(path), trust_remote_code=False), tokenizer
 
 
 def _need_chat_model(model_id: str, what: str) -> None:
@@ -174,7 +174,7 @@ class ModelStore:
             else:
                 from transformers import AutoModelForCausalLM
 
-                model = AutoModelForCausalLM.from_pretrained(str(files))
+                model = AutoModelForCausalLM.from_pretrained(str(files), trust_remote_code=False)
         logs.log("info", "loaded artifact", artifact=ref, format=fmt, base_model=base)
         return LoadedModel(model.eval(), tokenizer)
 

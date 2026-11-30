@@ -25,6 +25,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from . import logs
 from .engine import AdamW, LoraEngine, OpAborted, SnapshotReleased
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import Datum, from_wire
@@ -124,7 +125,7 @@ def failed_op(op_type: str, exc: Exception, device: Any) -> dict[str, Any]:
 
         _log_traceback(f"trainer {op_type} op failed; the trainer's state is unchanged")
     message = "Out of GPU memory; send a smaller batch." if oom else f"The op failed: {type(exc).__name__}: {exc}"
-    return {"code": "op_failed", "message": message[:2000]}
+    return {"code": "op_failed", "message": logs.redact_secrets(message)[:2000]}
 
 
 def _sync(device: Any) -> None:

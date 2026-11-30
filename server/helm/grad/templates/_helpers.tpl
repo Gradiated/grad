@@ -121,6 +121,9 @@ capabilities:
 {{- if not .Values.storage.s3Bucket -}}
 {{- fail "storage.s3Bucket is required: grad-server replicas and workers share artifacts through S3-compatible storage (set storage.s3Endpoint for SeaweedFS, MinIO or R2)." -}}
 {{- end -}}
+{{- if and (eq .Values.api.authMode "none") (or .Values.ingress.enabled (ne .Values.api.service.type "ClusterIP")) -}}
+{{- fail "api.authMode=none cannot be used with ingress.enabled=true or a non-ClusterIP api.service.type; set api.authMode=api_key (or cloud)." -}}
+{{- end -}}
 {{- if and (not .Values.secrets.create) (not .Values.secrets.existingSecret) -}}
 {{- fail "secrets.existingSecret is required with secrets.create=false: a Secret with at least a database-url key." -}}
 {{- end -}}

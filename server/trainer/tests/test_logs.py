@@ -56,17 +56,58 @@ class LogsTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             logs.log(
                 "warn",
-                f"PUT https://s3/x?X-Amz-Signature=deadbeef&X-Amz-Credential=AKIA/1 with Bearer {key} "
-                "and gradwt_abcdefghijklmnopqrstuvwxyz0123 and hf_abcdefghijklmnopqrstuvwxyz",
+                f"PUT 'https://s3/x?X-Amz-Signature=deadbeef&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE/1' "
+                f"with Bearer {key} Basic dXNlcjpzZWNyZXQ= "
+                "and gradwt_abcdefghijklmnopqrstuvwxyz0123 and hf_abcdefghijklmnopqrstuvwxyz "
+                "and lsv2_pt_abcdefghijklmnopqrstuv and phx_abcdefghijklmnopqrstuv "
+                "and postgres://grad:s3cr3tpass@db.internal:5432/grad",
             )
         text = out.getvalue()
-        for secret in ("deadbeef", "AKIA/1", key, "gradwt_abcdefghij", "hf_abcdefghijkl"):
+        for secret in (
+            "deadbeef",
+            "AKIAIOSFODNN7EXAMPLE",
+            key,
+            "dXNlcjpzZWNyZXQ=",
+            "gradwt_abcdefghij",
+            "hf_abcdefghijkl",
+            "lsv2_pt_abcdefghij",
+            "phx_abcdefghijkl",
+            "s3cr3tpass",
+        ):
             self.assertNotIn(secret, text)
+        self.assertIn("postgres://grad:***@db.internal:5432/grad", text)
         # Metric and table names are not credentials.
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             logs.log("info", "grad_job_oldest_queued_age_seconds grad_schema_migrations")
         self.assertIn("grad_job_oldest_queued_age_seconds grad_schema_migrations", out.getvalue())
+
+    def test_worker_and_session_scrub_outbound_errors(self) -> None:
+        from unittest import mock
+
+        from grad_trainer import session, worker
+
+        err_msg = (
+            "GET 'https://s3/bucket/x?X-Amz-Signature=supersecret99' failed: "
+            "Authorization Basic dXNlcjpzZWNyZXQ= hf_secretvalue1234567890 "
+            "postgres://grad:dbpass@pg:5432/grad"
+        )
+        op_err = session.failed_op("forward", RuntimeError(err_msg), device=mock.Mock(type="cpu"))
+        for secret in ("supersecret99", "dXNlcjpzZWNyZXQ=", "hf_secretvalue1234567890", "dbpass"):
+            self.assertNotIn(secret, op_err["message"])
+
+        posted: list[tuple[str, dict]] = []
+        w = worker.TrainerWorker(server_url="http://127.0.0.1:9", api_key="k")
+        w._post = lambda st, suffix, payload, **kw: posted.append((suffix, payload)) or {}  # type: ignore[method-assign]
+        st = worker._JobState(job_id="j1", kind="train", attempt=1)
+        w._note(st, "warning", err_msg)
+        w._hand_back(st, error=err_msg)
+        w._complete(st, {"status": "failed", "error": err_msg})
+        self.assertEqual([s for s, _ in posted], ["events", "complete", "complete"])
+        for _, body in posted:
+            text = str(body.get("message") or body.get("error") or "")
+            for secret in ("supersecret99", "dXNlcjpzZWNyZXQ=", "hf_secretvalue1234567890", "dbpass"):
+                self.assertNotIn(secret, text)
 
     def test_install_routes_library_logging_and_warnings(self) -> None:
         root = logging.getLogger()

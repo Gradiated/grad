@@ -22,7 +22,7 @@ import struct
 import sys
 from typing import Any, Callable, Sequence
 
-MAX_FRAME_BYTES = 256 * 1024 * 1024
+MAX_FRAME_BYTES = 64 * 1024 * 1024
 DEFAULT_CUDAGRAPH_CAPTURE_SIZES = [1, 2, 4, 8, 16, 32, 64, 128]
 _REQUIRED_ENGINE_ARGS = ("logprobs_mode", "generation_config")
 _PR_SET_PDEATHSIG = 1
@@ -213,6 +213,7 @@ def _create_vllm_engine(cfg: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
     capture_sizes = list(cfg.get("cudagraph_capture_sizes") or DEFAULT_CUDAGRAPH_CAPTURE_SIZES)
     raw_kwargs: dict[str, Any] = {
         "model": str(cfg["model"]),
+        "trust_remote_code": False,
         "dtype": str(cfg.get("dtype", "bfloat16")),
         "lora_dtype": str(cfg.get("lora_dtype", "bfloat16")),
         "enable_lora": True,

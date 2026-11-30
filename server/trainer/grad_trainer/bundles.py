@@ -37,6 +37,7 @@ SCHEMA = "grad.artifact/1"
 RESERVED = ("manifest.json", "eval_report.json")
 MAX_BUNDLE_UNCOMPRESSED_BYTES = 64 * 1024 * 1024  # in-memory reads
 MAX_EXTRACT_BYTES = 512 * 1024**3  # on-disk extraction (imports of large local models)
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024  # manifest.json is JSON metadata; never OOM on extract
 MAX_BUNDLE_MEMBERS = 1024
 # grad-server's cap on one upload (MAX_UPLOAD_BYTES in server/api/src/contracts/datasets.ts):
 # a bundle goes to storage as a single PutObject, which S3 limits to 5 GiB.
@@ -189,9 +190,11 @@ def _members(tf: tarfile.TarFile, max_members: int, max_bytes: int) -> Iterator[
         count += 1
         if count > max_members:
             raise ValueError(f"Artifact bundle exceeds {max_members} entries.")
-        if not member.isfile():
+        if not member.isfile() or member.issparse() or member.size < 0:
             raise ValueError(f"Unsupported non-regular tar entry '{member.name}' in artifact bundle.")
         _validate_member_path(member.name)
+        if member.name == "manifest.json" and member.size > MAX_MANIFEST_BYTES:
+            raise ValueError(f"manifest.json exceeds {MAX_MANIFEST_BYTES} bytes.")
         if member.name in seen:
             raise ValueError(f"Duplicate tar entry '{member.name}' in artifact bundle.")
         seen.add(member.name)
@@ -293,8 +296,9 @@ def extract_bundle(
                 assert extracted is not None
                 target = dest_dir / member.name
                 target.parent.mkdir(parents=True, exist_ok=True)
+                bound = min(remaining, MAX_MANIFEST_BYTES) if member.name == "manifest.json" else remaining
                 with open(target, "xb") as out:
-                    size, digest = _copy_bounded(extracted, out, remaining)
+                    size, digest = _copy_bounded(extracted, out, bound)
                 remaining -= size
                 digests[member.name] = digest
                 if member.name == "manifest.json":

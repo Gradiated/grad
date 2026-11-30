@@ -449,6 +449,8 @@ jobs:
           refuses "a key under database other than caBundle" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set database.awsAccessKeyId=x
           refuses "both database.caBundle sources" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set database.caBundle.configMap.name=rds-ca --set database.caBundle.pem=x
           refuses "a PDB minAvailable that is neither a count nor a percentage" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set-string api.podDisruptionBudget.minAvailable=half
+          refuses "api.authMode=none with ingress.enabled=true" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set api.authMode=none --set ingress.enabled=true
+          refuses "api.authMode=none with LoadBalancer service" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set api.authMode=none --set api.service.type=LoadBalancer
           helm template grad "$chart" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set api.replicaCount=3 --set-string api.podDisruptionBudget.minAvailable=50% | grep -qxF '  minAvailable: 50%' || { echo "the API PDB must take a percentage"; exit 1; }
           helm template grad "$chart" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set evals.tmpSizeGb=50 | grep -qxF '            sizeLimit: 51Gi' || { echo "the eval worker's /tmp must be size-limited (evals.tmpSizeGb)"; exit 1; }
           # The train pool's SIGTERM checkpoint window follows its grace, unless env sets it (spot).
