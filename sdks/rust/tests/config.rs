@@ -57,6 +57,7 @@ fn precedence_and_file_handling() {
     };
     for v in [
         "GRADIATED_API_KEY",
+        "GRAD_API_KEY",
         "GRADIATED_BASE_URL",
         "GRADIATED_PROFILE",
     ] {
@@ -170,6 +171,71 @@ fn precedence_and_file_handling() {
         .unwrap();
     let raw = std::fs::read_to_string(base.join("gradiated").join("config.json")).unwrap();
     assert!(raw.contains("trainer_key") && raw.contains("\"version\": 1"));
+
+    // OAuth profile fields: access_token used as bearer token, Debug redacts secrets,
+    // GRAD_API_KEY / GRADIATED_API_KEY and explicit --api-key beat OAuth tokens, and
+    // access_token is bound to its base_url.
+    let mut oauth_cfg = ConfigFile::default();
+    oauth_cfg.profiles.insert(
+        "cloud".into(),
+        Profile {
+            base_url: Some("https://api.gradiated.com".into()),
+            api_key: None,
+            access_token: Some("eyJ_oauth_access_secret".into()),
+            refresh_token: Some("rt_oauth_refresh_secret".into()),
+            expires_at: Some("2099-01-01T00:00:00Z".into()),
+            token_endpoint: Some("https://api.gradiated.com/oauth/token".into()),
+            revocation_endpoint: Some("https://api.gradiated.com/oauth/revoke".into()),
+            oauth_client_id: Some("grad-cli".into()),
+            oauth_resource: Some("https://api.gradiated.com".into()),
+            oauth_scope: Some("training offline_access".into()),
+            extra: Default::default(),
+        },
+    );
+    let oauth_path = base.join("gradiated").join("oauth-config.json");
+    oauth_cfg.save(&oauth_path).unwrap();
+    let loaded = ConfigFile::load(&oauth_path).unwrap();
+    assert_eq!(loaded, oauth_cfg);
+    let dbg = format!("{:?}", loaded);
+    assert!(!dbg.contains("eyJ_oauth_access_secret"), "{dbg}");
+    assert!(!dbg.contains("rt_oauth_refresh_secret"), "{dbg}");
+
+    let oauth_inputs = |base_url: Option<&str>, key: Option<&str>| ConfigInputs {
+        base_url: base_url.map(str::to_string),
+        api_key: key.map(str::to_string),
+        profile: Some("cloud".into()),
+        config_path: Some(oauth_path.clone()),
+        ignore_env: false,
+        ignore_file: false,
+    };
+    let r = config::resolve(&oauth_inputs(None, None)).unwrap();
+    assert_eq!(r.api_key.as_deref(), Some("eyJ_oauth_access_secret"));
+    assert_eq!(r.api_key_source, Source::Profile("cloud".into()));
+
+    // Bound to profile's base_url: never leaked to another host.
+    let r = config::resolve(&oauth_inputs(Some("https://other.example"), None)).unwrap();
+    assert_eq!(r.api_key, None);
+    assert!(r.note.as_deref().unwrap().contains("belongs to"));
+
+    // GRAD_API_KEY beats OAuth profile tokens.
+    std::env::set_var("GRAD_API_KEY", "grad_alt_env_key");
+    let r = config::resolve(&oauth_inputs(None, None)).unwrap();
+    assert_eq!(r.api_key.as_deref(), Some("grad_alt_env_key"));
+    assert_eq!(r.api_key_source, Source::Environment);
+
+    // GRADIATED_API_KEY beats GRAD_API_KEY and OAuth profile tokens.
+    std::env::set_var("GRADIATED_API_KEY", "grad_primary_env_key");
+    let r = config::resolve(&oauth_inputs(None, None)).unwrap();
+    assert_eq!(r.api_key.as_deref(), Some("grad_primary_env_key"));
+    assert_eq!(r.api_key_source, Source::Environment);
+
+    // Explicit argument beats everything.
+    let r = config::resolve(&oauth_inputs(None, Some("grad_explicit_arg"))).unwrap();
+    assert_eq!(r.api_key.as_deref(), Some("grad_explicit_arg"));
+    assert_eq!(r.api_key_source, Source::Argument);
+
+    std::env::remove_var("GRADIATED_API_KEY");
+    std::env::remove_var("GRAD_API_KEY");
     std::env::remove_var("XDG_CONFIG_HOME");
     let _ = std::fs::remove_dir_all(&base);
 }

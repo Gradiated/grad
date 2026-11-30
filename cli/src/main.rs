@@ -4,6 +4,7 @@
 mod cli;
 mod commands;
 mod local;
+mod oauth;
 mod output;
 mod trainfile;
 mod tui;
@@ -19,7 +20,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
     use commands::*;
     match cli.command {
         Command::Login(a) => auth::login(ctx, a).await,
-        Command::Logout => auth::logout(ctx),
+        Command::Logout => auth::logout(ctx).await,
         Command::Config { action } => auth::config(ctx, action),
         Command::Models { action } => data::models(ctx, action).await,
         Command::Datasets { action } => data::datasets(ctx, action).await,
@@ -36,7 +37,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Usage(a) => usage::usage(ctx, a).await,
         Command::Secrets { action } => sources::secrets(ctx, action).await,
         Command::Sources { action } => sources::sources(ctx, action).await,
-        Command::Ui(a) => ui::ui(ctx, a),
+        Command::Ui(a) => ui::ui(ctx, a).await,
         Command::Doctor => doctor::doctor(ctx).await,
         Command::Local { action } => local::local(ctx, action).await,
         Command::Completion { shell } => {

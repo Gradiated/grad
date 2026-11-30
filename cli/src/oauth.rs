@@ -1,0 +1,1672 @@
+//! OAuth 2.1 login (Authorization Code + PKCE loopback & RFC 8628 Device Code),
+//! automatic refresh-token rotation, and RFC 7009 logout revocation.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use grad_sdk::config::{self, ConfigFile, Profile, DEFAULT_BASE_URL, DEFAULT_PROFILE};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use url::Url;
+
+use crate::cli::LoginArgs;
+use crate::commands::Ctx;
+use crate::output::{CliError, CliResult, EXIT_AUTH};
+
+/// Default public client_id for Device Authorization Grant (RFC 8628) or
+/// servers without RFC 7591 dynamic client registration.
+pub const DEFAULT_CLIENT_ID: &str = "grad-cli";
+
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(30);
+const REVOCATION_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+const REFRESH_LEEWAY_SECS: u64 = 60;
+const DEFAULT_DEVICE_INTERVAL_SECS: u64 = 5;
+const DEFAULT_SLOW_DOWN_MS: u64 = 5_000;
+const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
+
+/// RFC 8414 OAuth Authorization Server Metadata.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OAuthMetadata {
+    #[serde(default)]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    pub token_endpoint: String,
+    #[serde(default)]
+    pub registration_endpoint: Option<String>,
+    #[serde(default)]
+    pub revocation_endpoint: Option<String>,
+    #[serde(default)]
+    pub device_authorization_endpoint: Option<String>,
+    #[serde(default)]
+    pub scopes_supported: Option<Vec<String>>,
+    #[serde(default)]
+    pub grant_types_supported: Option<Vec<String>>,
+}
+
+/// Outcome of probing `GET {base_url}/.well-known/oauth-authorization-server`.
+#[derive(Debug)]
+pub enum DiscoveryResult {
+    Supported(OAuthMetadata),
+    Unavailable(String),
+}
+
+/// Selected OAuth 2.1 login flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthFlow {
+    PkceLoopback { open_browser: bool },
+    DeviceCode,
+}
+
+/// OAuth token endpoint response (RFC 6749 §5.1).
+#[derive(Clone, Deserialize)]
+pub struct TokenResponse {
+    pub access_token: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub token_type: Option<String>,
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+/// Result of a completed OAuth login flow.
+#[derive(Debug, Clone)]
+pub struct LoginOutcome {
+    pub tokens: TokenResponse,
+    pub client_id: String,
+    pub scope: String,
+    pub resource: String,
+    pub expires_at: Option<String>,
+}
+
+/// Result of checking/refreshing an OAuth profile before a command runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    NotApplicable,
+    StillValid,
+    Refreshed,
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthErrorResponse {
+    error: String,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegistrationResponse {
+    client_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeviceAuthorizationResponse {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    #[serde(default)]
+    verification_uri_complete: Option<String>,
+    expires_in: u64,
+    #[serde(default)]
+    interval: Option<u64>,
+}
+
+fn build_http(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(timeout)
+        .user_agent(concat!("grad-cli/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("reqwest client with rustls builds")
+}
+
+fn validate_endpoint_url(label: &str, raw: &str) -> Result<(), String> {
+    let parsed = Url::parse(raw).map_err(|e| format!("invalid {}: {}", label, e))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(format!("invalid {} '{}': expected http(s) URL", label, raw));
+    }
+    Ok(())
+}
+
+fn non_empty(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// Probe `GET {base_url}/.well-known/oauth-authorization-server` (RFC 8414).
+pub async fn discover(base_url: &str) -> DiscoveryResult {
+    let normalized = config::normalize_base_url(base_url);
+    let url = format!("{}/.well-known/oauth-authorization-server", normalized);
+    let http = build_http(DISCOVERY_TIMEOUT);
+    let resp = match http
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return DiscoveryResult::Unavailable(format!("could not reach {}: {}", url, e));
+        }
+    };
+    let status = resp.status();
+    if status != reqwest::StatusCode::OK {
+        return DiscoveryResult::Unavailable(format!("{} returned HTTP {}", url, status.as_u16()));
+    }
+    let meta: OAuthMetadata = match resp.json().await {
+        Ok(m) => m,
+        Err(e) => {
+            return DiscoveryResult::Unavailable(format!(
+                "{} did not return valid RFC 8414 JSON: {}",
+                url, e
+            ));
+        }
+    };
+    if let Err(e) = validate_endpoint_url("token_endpoint", &meta.token_endpoint) {
+        return DiscoveryResult::Unavailable(e);
+    }
+    let has_auth = non_empty(meta.authorization_endpoint.as_deref()).is_some();
+    let has_device = non_empty(meta.device_authorization_endpoint.as_deref()).is_some();
+    if !has_auth && !has_device {
+        return DiscoveryResult::Unavailable(
+            "OAuth metadata has neither authorization_endpoint nor device_authorization_endpoint"
+                .into(),
+        );
+    }
+    if let Some(ep) = non_empty(meta.authorization_endpoint.as_deref()) {
+        if let Err(e) = validate_endpoint_url("authorization_endpoint", ep) {
+            return DiscoveryResult::Unavailable(e);
+        }
+    }
+    if let Some(ep) = non_empty(meta.device_authorization_endpoint.as_deref()) {
+        if let Err(e) = validate_endpoint_url("device_authorization_endpoint", ep) {
+            return DiscoveryResult::Unavailable(e);
+        }
+    }
+    if let Some(ep) = non_empty(meta.registration_endpoint.as_deref()) {
+        if let Err(e) = validate_endpoint_url("registration_endpoint", ep) {
+            return DiscoveryResult::Unavailable(e);
+        }
+    }
+    if let Some(ep) = non_empty(meta.revocation_endpoint.as_deref()) {
+        if let Err(e) = validate_endpoint_url("revocation_endpoint", ep) {
+            return DiscoveryResult::Unavailable(e);
+        }
+    }
+    DiscoveryResult::Supported(meta)
+}
+
+/// Resolve the OAuth scope to request.
+pub fn resolve_scope(requested: Option<&str>, metadata: &OAuthMetadata) -> String {
+    if let Some(s) = non_empty(requested) {
+        return s.to_string();
+    }
+    if let Some(supported) = &metadata.scopes_supported {
+        let has_training = supported.iter().any(|s| s == "training");
+        if has_training {
+            let has_offline = supported.iter().any(|s| s == "offline_access");
+            return if has_offline {
+                "training offline_access".to_string()
+            } else {
+                "training".to_string()
+            };
+        }
+    }
+    "training offline_access".to_string()
+}
+
+/// True when running over SSH or on headless Linux (no DISPLAY/WAYLAND_DISPLAY).
+pub fn is_headless() -> bool {
+    if std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("SSH_CLIENT").is_some_and(|v| !v.is_empty())
+    {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_display && !has_wayland {
+            return true;
+        }
+    }
+    false
+}
+
+/// Decide between Browser PKCE Loopback and RFC 8628 Device Code.
+pub fn select_flow(
+    args: &LoginArgs,
+    metadata: &OAuthMetadata,
+    headless: bool,
+) -> CliResult<OAuthFlow> {
+    let has_auth = non_empty(metadata.authorization_endpoint.as_deref()).is_some();
+    let has_device = non_empty(metadata.device_authorization_endpoint.as_deref()).is_some();
+
+    if args.device {
+        if has_device {
+            return Ok(OAuthFlow::DeviceCode);
+        }
+        return Err(CliError::general(
+            "oauth_device_unsupported",
+            "this server does not advertise a device_authorization_endpoint",
+        )
+        .hint("Run `grad login` without --device to use browser login, or pass --api-key."));
+    }
+
+    if args.no_browser {
+        if has_device {
+            return Ok(OAuthFlow::DeviceCode);
+        }
+        if has_auth {
+            return Ok(OAuthFlow::PkceLoopback {
+                open_browser: false,
+            });
+        }
+    }
+
+    if headless && has_device {
+        return Ok(OAuthFlow::DeviceCode);
+    }
+
+    if has_auth {
+        Ok(OAuthFlow::PkceLoopback { open_browser: true })
+    } else if has_device {
+        Ok(OAuthFlow::DeviceCode)
+    } else {
+        Err(CliError::general(
+            "oauth_unsupported",
+            "server OAuth metadata did not advertise a supported login flow",
+        )
+        .hint("Sign in with an API key using `--api-key` or `--api-key-stdin`."))
+    }
+}
+
+/// Generate `n_bytes` of OS CSPRNG entropy encoded as unpadded base64url.
+pub fn random_base64url(n_bytes: usize) -> String {
+    let mut buf = vec![0u8; n_bytes];
+    getrandom::getrandom(&mut buf).expect("OS random number generator unavailable");
+    URL_SAFE_NO_PAD.encode(buf)
+}
+
+/// Compute RFC 7636 PKCE `S256` code_challenge for `verifier`.
+pub fn pkce_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// Constant-time equality for OAuth `state` validation.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+fn browser_opener() -> (String, Vec<String>) {
+    if let Some(b) = std::env::var("BROWSER")
+        .ok()
+        .filter(|b| !b.trim().is_empty())
+    {
+        let mut parts = b.split_whitespace().map(String::from);
+        let cmd = parts.next().unwrap_or_default();
+        return (cmd, parts.collect());
+    }
+    if cfg!(target_os = "macos") {
+        ("open".into(), vec![])
+    } else if cfg!(windows) {
+        (
+            "cmd".into(),
+            vec!["/C".into(), "start".into(), String::new()],
+        )
+    } else {
+        ("xdg-open".into(), vec![])
+    }
+}
+
+fn spawn_browser(url: &str) -> Result<(), String> {
+    let (cmd, args) = browser_opener();
+    std::process::Command::new(&cmd)
+        .args(&args)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("{}: {}", cmd, e))
+}
+
+fn callback_timeout() -> Duration {
+    std::env::var("GRAD_OAUTH_CALLBACK_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_CALLBACK_TIMEOUT)
+}
+
+fn slow_down_step() -> Duration {
+    // Test-only knob mirroring GRAD_RETRY_BASE_MS; defaults to RFC 8628's 5 seconds.
+    std::env::var("GRAD_OAUTH_SLOW_DOWN_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_millis(DEFAULT_SLOW_DOWN_MS))
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn callback_html(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>grad CLI</title></head>\
+         <body style=\"font-family:system-ui,-apple-system,sans-serif;max-width:460px;margin:64px auto;padding:0 16px;color:#111\">\
+         <h2>{}</h2><p>{}</p></body></html>",
+        html_escape(title),
+        html_escape(body)
+    )
+}
+
+async fn write_http_response(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &str,
+) {
+    let resp = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status,
+        reason,
+        content_type,
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
+async fn read_request_line(stream: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let n = match tokio::time::timeout(remaining, stream.read(&mut tmp)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => n,
+            _ => return None,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_CALLBACK_REQUEST_BYTES {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let first_line = text.lines().next()?;
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    Some((method, target))
+}
+
+async fn await_pkce_callback(
+    listener: TcpListener,
+    expected_state: &str,
+    timeout: Duration,
+) -> CliResult<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CliError::new(
+                EXIT_AUTH,
+                "oauth_timeout",
+                "timed out waiting for browser authorization callback",
+            )
+            .hint("Run `grad login` again, or use `grad login --device` on headless machines."));
+        }
+        let (mut stream, _) = match tokio::time::timeout(remaining, listener.accept()).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) => {
+                return Err(CliError::general(
+                    "oauth_listener_error",
+                    format!("local callback listener failed: {}", e),
+                ));
+            }
+            Err(_) => {
+                return Err(CliError::new(
+                    EXIT_AUTH,
+                    "oauth_timeout",
+                    "timed out waiting for browser authorization callback",
+                )
+                .hint(
+                    "Run `grad login` again, or use `grad login --device` on headless machines.",
+                ));
+            }
+        };
+
+        let Some((method, target)) = read_request_line(&mut stream).await else {
+            continue;
+        };
+
+        let parsed = match Url::parse(&format!("http://127.0.0.1{}", target)) {
+            Ok(u) => u,
+            Err(_) => {
+                write_http_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "text/plain; charset=utf-8",
+                    "Bad request",
+                )
+                .await;
+                continue;
+            }
+        };
+
+        if parsed.path() != "/callback" {
+            write_http_response(
+                &mut stream,
+                404,
+                "Not Found",
+                "text/plain; charset=utf-8",
+                "Not found",
+            )
+            .await;
+            continue;
+        }
+
+        if method != "GET" {
+            write_http_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                "text/plain; charset=utf-8",
+                "Method not allowed",
+            )
+            .await;
+            continue;
+        }
+
+        let mut code: Option<String> = None;
+        let mut state: Option<String> = None;
+        let mut error: Option<String> = None;
+        let mut error_description: Option<String> = None;
+
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => state = Some(v.into_owned()),
+                "error" => error = Some(v.into_owned()),
+                "error_description" => error_description = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+
+        let state_ok = state
+            .as_deref()
+            .is_some_and(|s| constant_time_eq(s, expected_state));
+        if !state_ok {
+            let html = callback_html(
+                "Sign-in failed",
+                "Invalid OAuth state parameter. You can close this tab and run `grad login` again.",
+            );
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "text/html; charset=utf-8",
+                &html,
+            )
+            .await;
+            return Err(CliError::new(
+                EXIT_AUTH,
+                "oauth_state_mismatch",
+                "OAuth callback state did not match the login request",
+            )
+            .hint("Run `grad login` again and complete sign-in in the newly opened tab."));
+        }
+
+        if let Some(err_code) = error {
+            let desc = error_description
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&err_code);
+            let html = callback_html(
+                "Sign-in cancelled or denied",
+                &format!("Authorization failed: {}. You can close this tab.", desc),
+            );
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "text/html; charset=utf-8",
+                &html,
+            )
+            .await;
+            return Err(CliError::new(
+                EXIT_AUTH,
+                "oauth_error",
+                format!("authorization failed ({}): {}", err_code, desc),
+            )
+            .hint("Run `grad login` to try again."));
+        }
+
+        let Some(auth_code) = code.filter(|c| !c.trim().is_empty()) else {
+            let html = callback_html(
+                "Sign-in failed",
+                "Missing authorization code in callback. You can close this tab.",
+            );
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "text/html; charset=utf-8",
+                &html,
+            )
+            .await;
+            return Err(CliError::new(
+                EXIT_AUTH,
+                "oauth_missing_code",
+                "OAuth callback did not include an authorization code",
+            ));
+        };
+
+        let html = callback_html(
+            "Signed in to grad",
+            "Signed in to grad — you can close this tab and return to your terminal.",
+        );
+        write_http_response(&mut stream, 200, "OK", "text/html; charset=utf-8", &html).await;
+        return Ok(auth_code);
+    }
+}
+
+async fn register_dynamic_client(
+    http: &reqwest::Client,
+    registration_endpoint: &str,
+    redirect_uri: &str,
+    scope: &str,
+) -> CliResult<String> {
+    let body = json!({
+        "client_name": "grad CLI",
+        "redirect_uris": [redirect_uri],
+        "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "scope": scope,
+    });
+    let resp = http
+        .post(registration_endpoint)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| {
+            CliError::general(
+                "oauth_registration_failed",
+                format!("OAuth client registration failed: {}", e),
+            )
+        })?;
+    let status = resp.status();
+    if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::CREATED {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(CliError::general(
+            "oauth_registration_failed",
+            format!(
+                "OAuth client registration failed (HTTP {}): {}",
+                status.as_u16(),
+                extract_oauth_error(&text)
+            ),
+        )
+        .hint(
+            "Pass --client-id or use `grad login --device` if dynamic registration is disabled.",
+        ));
+    }
+    let reg: RegistrationResponse = resp.json().await.map_err(|e| {
+        CliError::general(
+            "oauth_registration_failed",
+            format!("invalid client registration response: {}", e),
+        )
+    })?;
+    if reg.client_id.trim().is_empty() {
+        return Err(CliError::general(
+            "oauth_registration_failed",
+            "OAuth server returned an empty client_id",
+        ));
+    }
+    Ok(reg.client_id)
+}
+
+fn extract_oauth_error(body: &str) -> String {
+    if let Ok(err) = serde_json::from_str::<OAuthErrorResponse>(body) {
+        match err.error_description.filter(|d| !d.trim().is_empty()) {
+            Some(desc) => format!("{}: {}", err.error, desc),
+            None => err.error,
+        }
+    } else {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            "unexpected error".into()
+        } else {
+            trimmed.chars().take(300).collect()
+        }
+    }
+}
+
+fn compute_expires_at(expires_in: Option<u64>) -> Option<String> {
+    expires_in.map(|secs| format_rfc3339_utc(SystemTime::now() + Duration::from_secs(secs)))
+}
+
+/// Flow A: OAuth 2.1 Authorization Code + PKCE (`S256`) on `127.0.0.1:0`.
+pub async fn run_pkce_flow(
+    metadata: &OAuthMetadata,
+    base_url: &str,
+    scope: &str,
+    client_id_override: Option<&str>,
+    open_browser: bool,
+) -> CliResult<LoginOutcome> {
+    let auth_endpoint = non_empty(metadata.authorization_endpoint.as_deref()).ok_or_else(|| {
+        CliError::general(
+            "oauth_unsupported",
+            "server OAuth metadata does not include authorization_endpoint",
+        )
+    })?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+        CliError::general(
+            "oauth_listener_error",
+            format!(
+                "could not bind loopback callback listener on 127.0.0.1: {}",
+                e
+            ),
+        )
+        .hint("Try `grad login --device` instead.")
+    })?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| CliError::general("oauth_listener_error", e.to_string()))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{}/callback", port);
+    let resource = config::normalize_base_url(base_url);
+    let http = build_http(TOKEN_TIMEOUT);
+
+    let client_id = if let Some(cid) = non_empty(client_id_override) {
+        cid.to_string()
+    } else if let Some(reg_url) = non_empty(metadata.registration_endpoint.as_deref()) {
+        register_dynamic_client(&http, reg_url, &redirect_uri, scope).await?
+    } else {
+        DEFAULT_CLIENT_ID.to_string()
+    };
+
+    let code_verifier = random_base64url(32);
+    let code_challenge = pkce_challenge(&code_verifier);
+    let state = random_base64url(16);
+
+    let mut auth_url = Url::parse(auth_endpoint).map_err(|e| {
+        CliError::general(
+            "oauth_invalid_metadata",
+            format!("invalid authorization_endpoint: {}", e),
+        )
+    })?;
+    auth_url
+        .query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("scope", scope)
+        .append_pair("state", &state)
+        .append_pair("code_challenge", &code_challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("resource", &resource);
+
+    eprintln!("Open this URL in your browser to sign in to {}:", resource);
+    eprintln!("  {}", auth_url);
+    if open_browser {
+        if let Err(e) = spawn_browser(auth_url.as_str()) {
+            eprintln!("Could not open a browser automatically ({}).", e);
+            if non_empty(metadata.device_authorization_endpoint.as_deref()).is_some() {
+                eprintln!(
+                    "Open the URL above manually, or press Ctrl-C and run `grad login --device`."
+                );
+            } else {
+                eprintln!("Open the URL above manually to continue.");
+            }
+        }
+    }
+    eprintln!("Waiting for sign-in callback on {}...", redirect_uri);
+
+    let code = await_pkce_callback(listener, &state, callback_timeout()).await?;
+
+    let resp = http
+        .post(&metadata.token_endpoint)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", redirect_uri.as_str()),
+            ("client_id", client_id.as_str()),
+            ("code_verifier", code_verifier.as_str()),
+            ("resource", resource.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|e| {
+            CliError::general(
+                "oauth_token_exchange_failed",
+                format!("OAuth token exchange failed: {}", e),
+            )
+        })?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(CliError::new(
+            EXIT_AUTH,
+            "oauth_token_exchange_failed",
+            format!(
+                "OAuth token exchange failed (HTTP {}): {}",
+                status.as_u16(),
+                extract_oauth_error(&text)
+            ),
+        )
+        .hint("Run `grad login` to try again."));
+    }
+    let tokens: TokenResponse = serde_json::from_str(&text).map_err(|e| {
+        CliError::general(
+            "oauth_token_exchange_failed",
+            format!("invalid token response from server: {}", e),
+        )
+    })?;
+    if tokens.access_token.trim().is_empty() {
+        return Err(CliError::general(
+            "oauth_token_exchange_failed",
+            "OAuth server returned an empty access_token",
+        ));
+    }
+    let expires_at = compute_expires_at(tokens.expires_in);
+    Ok(LoginOutcome {
+        tokens,
+        client_id,
+        scope: scope.to_string(),
+        resource,
+        expires_at,
+    })
+}
+
+/// Flow B: RFC 8628 Device Authorization Grant.
+pub async fn run_device_flow(
+    metadata: &OAuthMetadata,
+    base_url: &str,
+    scope: &str,
+    client_id_override: Option<&str>,
+) -> CliResult<LoginOutcome> {
+    let device_endpoint =
+        non_empty(metadata.device_authorization_endpoint.as_deref()).ok_or_else(|| {
+            CliError::general(
+                "oauth_device_unsupported",
+                "server OAuth metadata does not include device_authorization_endpoint",
+            )
+        })?;
+
+    let client_id = non_empty(client_id_override)
+        .unwrap_or(DEFAULT_CLIENT_ID)
+        .to_string();
+    let resource = config::normalize_base_url(base_url);
+    let http = build_http(TOKEN_TIMEOUT);
+
+    let resp = http
+        .post(device_endpoint)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("scope", scope),
+            ("resource", resource.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|e| {
+            CliError::general(
+                "oauth_device_auth_failed",
+                format!("device authorization request failed: {}", e),
+            )
+        })?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(CliError::new(
+            EXIT_AUTH,
+            "oauth_device_auth_failed",
+            format!(
+                "device authorization failed (HTTP {}): {}",
+                status.as_u16(),
+                extract_oauth_error(&text)
+            ),
+        ));
+    }
+    let dev: DeviceAuthorizationResponse = serde_json::from_str(&text).map_err(|e| {
+        CliError::general(
+            "oauth_device_auth_failed",
+            format!("invalid device authorization response: {}", e),
+        )
+    })?;
+
+    eprintln!("Sign in to {} using a browser on any device:", resource);
+    if let Some(complete) = non_empty(dev.verification_uri_complete.as_deref()) {
+        eprintln!("  Direct link: {}", complete);
+    }
+    eprintln!("  URL:         {}", dev.verification_uri);
+    eprintln!("  Code:        {}", dev.user_code);
+    eprintln!("Waiting for authorization...");
+
+    let tokens = poll_device_tokens(
+        &http,
+        &metadata.token_endpoint,
+        &dev.device_code,
+        &client_id,
+        &resource,
+        Duration::from_secs(dev.interval.unwrap_or(DEFAULT_DEVICE_INTERVAL_SECS)),
+        slow_down_step(),
+        Duration::from_secs(dev.expires_in),
+    )
+    .await?;
+
+    let expires_at = compute_expires_at(tokens.expires_in);
+    Ok(LoginOutcome {
+        tokens,
+        client_id,
+        scope: scope.to_string(),
+        resource,
+        expires_at,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn poll_device_tokens(
+    http: &reqwest::Client,
+    token_endpoint: &str,
+    device_code: &str,
+    client_id: &str,
+    resource: &str,
+    initial_interval: Duration,
+    slow_down_increment: Duration,
+    expires_in: Duration,
+) -> CliResult<TokenResponse> {
+    let mut interval = initial_interval;
+    let deadline = Instant::now() + expires_in;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(CliError::new(
+                EXIT_AUTH,
+                "oauth_expired_token",
+                "Device code expired. Run `grad login` to try again.",
+            ));
+        }
+        let sleep_for = interval.min(deadline.saturating_duration_since(now));
+        if !sleep_for.is_zero() {
+            tokio::time::sleep(sleep_for).await;
+        }
+        if Instant::now() >= deadline {
+            return Err(CliError::new(
+                EXIT_AUTH,
+                "oauth_expired_token",
+                "Device code expired. Run `grad login` to try again.",
+            ));
+        }
+
+        let resp = http
+            .post(token_endpoint)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", device_code),
+                ("client_id", client_id),
+                ("resource", resource),
+            ])
+            .send()
+            .await
+            .map_err(|e| {
+                CliError::general(
+                    "oauth_token_poll_failed",
+                    format!("device token poll failed: {}", e),
+                )
+            })?;
+
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            let tokens: TokenResponse = serde_json::from_str(&text).map_err(|e| {
+                CliError::general(
+                    "oauth_token_poll_failed",
+                    format!("invalid token response from server: {}", e),
+                )
+            })?;
+            if tokens.access_token.trim().is_empty() {
+                return Err(CliError::general(
+                    "oauth_token_poll_failed",
+                    "OAuth server returned an empty access_token",
+                ));
+            }
+            return Ok(tokens);
+        }
+
+        if let Ok(err) = serde_json::from_str::<OAuthErrorResponse>(&text) {
+            match err.error.as_str() {
+                "authorization_pending" => continue,
+                "slow_down" => {
+                    interval += slow_down_increment;
+                    continue;
+                }
+                "access_denied" => {
+                    return Err(CliError::new(
+                        EXIT_AUTH,
+                        "oauth_access_denied",
+                        "Authorization denied.",
+                    ));
+                }
+                "expired_token" => {
+                    return Err(CliError::new(
+                        EXIT_AUTH,
+                        "oauth_expired_token",
+                        "Device code expired. Run `grad login` to try again.",
+                    ));
+                }
+                _ => {
+                    return Err(CliError::new(
+                        EXIT_AUTH,
+                        "oauth_error",
+                        format!("authorization failed: {}", extract_oauth_error(&text)),
+                    ));
+                }
+            }
+        }
+
+        return Err(CliError::new(
+            EXIT_AUTH,
+            "oauth_token_poll_failed",
+            format!(
+                "device token poll failed (HTTP {}): {}",
+                status.as_u16(),
+                extract_oauth_error(&text)
+            ),
+        ));
+    }
+}
+
+/// True if the OAuth profile has no usable access token or expires within 60 s.
+pub fn needs_refresh(profile: &Profile, now: SystemTime) -> bool {
+    if non_empty(profile.access_token.as_deref()).is_none() {
+        return true;
+    }
+    let Some(expires_str) = non_empty(profile.expires_at.as_deref()) else {
+        return true;
+    };
+    let Some(expires) = parse_rfc3339(expires_str) else {
+        return true;
+    };
+    let threshold = now + Duration::from_secs(REFRESH_LEEWAY_SECS);
+    expires <= threshold
+}
+
+/// Exchange a refresh token for a fresh access token (and optional rotated refresh token).
+pub async fn refresh_tokens(
+    token_endpoint: &str,
+    refresh_token: &str,
+    client_id: &str,
+    resource: &str,
+) -> CliResult<TokenResponse> {
+    let http = build_http(TOKEN_TIMEOUT);
+    let resp = http
+        .post(token_endpoint)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", client_id),
+            ("resource", resource),
+        ])
+        .send()
+        .await
+        .map_err(|e| {
+            CliError::general(
+                "oauth_refresh_failed",
+                format!("could not refresh OAuth token: {}", e),
+            )
+            .hint("Check network connectivity or run `grad login`.")
+        })?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if status.is_success() {
+        let tokens: TokenResponse = serde_json::from_str(&text).map_err(|e| {
+            CliError::general(
+                "oauth_refresh_failed",
+                format!("invalid refresh response from server: {}", e),
+            )
+        })?;
+        if tokens.access_token.trim().is_empty() {
+            return Err(CliError::general(
+                "oauth_refresh_failed",
+                "OAuth server returned an empty access_token during refresh",
+            ));
+        }
+        return Ok(tokens);
+    }
+
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        if let Ok(err) = serde_json::from_str::<OAuthErrorResponse>(&text) {
+            if err.error == "invalid_grant" {
+                return Err(CliError::new(
+                    EXIT_AUTH,
+                    "invalid_grant",
+                    format!(
+                        "OAuth session refresh rejected ({})",
+                        extract_oauth_error(&text)
+                    ),
+                )
+                .hint("Session expired or revoked. Run `grad login` to sign in again."));
+            }
+        }
+    }
+
+    let exit = if status.is_client_error() {
+        EXIT_AUTH
+    } else {
+        crate::output::EXIT_ERROR
+    };
+    Err(CliError::new(
+        exit,
+        "oauth_refresh_failed",
+        format!(
+            "OAuth token refresh failed (HTTP {}): {}",
+            status.as_u16(),
+            extract_oauth_error(&text)
+        ),
+    )
+    .hint("Run `grad login` to sign in again."))
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn tighten_config_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(dir) = path.parent().filter(|p| p.is_dir()) {
+            if let Ok(meta) = std::fs::metadata(dir) {
+                if meta.permissions().mode() & 0o077 != 0 {
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Transparently refresh an expiring OAuth profile before making API calls.
+///
+/// Skips refresh when an explicit `--api-key` or `GRADIATED_API_KEY` / `GRAD_API_KEY`
+/// env override is active, when the profile uses an API key, when targeting a different
+/// `--base-url`, or when the current access token has more than 60 s remaining.
+pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
+    if ctx.global.api_key.is_some() {
+        return Ok(RefreshOutcome::NotApplicable);
+    }
+    if env_non_empty(config::ENV_API_KEY).is_some()
+        || env_non_empty(config::ENV_API_KEY_ALT).is_some()
+    {
+        return Ok(RefreshOutcome::NotApplicable);
+    }
+
+    let Some(path) = ConfigFile::default_path() else {
+        return Ok(RefreshOutcome::NotApplicable);
+    };
+    let mut file = ConfigFile::load(&path)?;
+    let explicit_profile = ctx
+        .global
+        .profile
+        .as_deref()
+        .and_then(|s| non_empty(Some(s)))
+        .map(str::to_string)
+        .or_else(|| env_non_empty(config::ENV_PROFILE));
+    let profile_name = explicit_profile
+        .clone()
+        .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
+
+    let Some(profile) = file.profiles.get(&profile_name).cloned() else {
+        return Ok(RefreshOutcome::NotApplicable);
+    };
+
+    // API-key profiles do not refresh.
+    if non_empty(profile.api_key.as_deref()).is_some() {
+        return Ok(RefreshOutcome::NotApplicable);
+    }
+    let Some(refresh_token) = non_empty(profile.refresh_token.as_deref()).map(str::to_string)
+    else {
+        return Ok(RefreshOutcome::NotApplicable);
+    };
+
+    // Compute the effective target base_url using the exact same precedence as grad_sdk::config.
+    let profile_url = non_empty(profile.base_url.as_deref()).map(str::to_string);
+    let effective_base_url = config::normalize_base_url(
+        &ctx.global
+            .base_url
+            .as_deref()
+            .and_then(|s| non_empty(Some(s)))
+            .map(str::to_string)
+            .or_else(|| {
+                if explicit_profile.is_some() {
+                    profile_url.clone()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| env_non_empty(config::ENV_BASE_URL))
+            .or_else(|| profile_url.clone())
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
+    );
+    let owner_url = config::normalize_base_url(profile_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
+    if owner_url != effective_base_url {
+        return Ok(RefreshOutcome::NotApplicable);
+    }
+
+    if !needs_refresh(&profile, SystemTime::now()) {
+        return Ok(RefreshOutcome::StillValid);
+    }
+
+    let Some(token_endpoint) = non_empty(profile.token_endpoint.as_deref()).map(str::to_string)
+    else {
+        return Err(CliError::new(
+            EXIT_AUTH,
+            "oauth_missing_token_endpoint",
+            "OAuth token expired and profile has no token_endpoint",
+        )
+        .hint("Session expired or revoked. Run `grad login` to sign in again."));
+    };
+    let client_id = non_empty(profile.oauth_client_id.as_deref())
+        .unwrap_or(DEFAULT_CLIENT_ID)
+        .to_string();
+    let resource = non_empty(profile.oauth_resource.as_deref())
+        .map(config::normalize_base_url)
+        .unwrap_or_else(|| effective_base_url.clone());
+
+    let refreshed = refresh_tokens(&token_endpoint, &refresh_token, &client_id, &resource).await?;
+    let new_expires_at = compute_expires_at(refreshed.expires_in);
+
+    // Reload right before writing to avoid clobbering unrelated concurrent profile updates.
+    file = ConfigFile::load(&path)?;
+    let entry = file.profiles.entry(profile_name).or_default();
+    entry.access_token = Some(refreshed.access_token);
+    // Keep existing refresh_token if the server omits one per RFC 6749 §6.
+    if let Some(rt) = non_empty(refreshed.refresh_token.as_deref()) {
+        entry.refresh_token = Some(rt.to_string());
+    }
+    entry.expires_at = new_expires_at;
+    if let Some(sc) = non_empty(refreshed.scope.as_deref()) {
+        entry.oauth_scope = Some(sc.to_string());
+    }
+    file.save(&path)?;
+    tighten_config_dir(&path);
+
+    Ok(RefreshOutcome::Refreshed)
+}
+
+/// Best-effort RFC 7009 token revocation on `grad logout`.
+pub async fn revoke_token(
+    revocation_endpoint: &str,
+    token: &str,
+    token_type_hint: &str,
+    client_id: &str,
+) -> Result<(), String> {
+    let http = build_http(REVOCATION_TIMEOUT);
+    let resp = http
+        .post(revocation_endpoint)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&[
+            ("token", token),
+            ("token_type_hint", token_type_hint),
+            ("client_id", client_id),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("could not reach revocation endpoint: {}", e))?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "revocation endpoint returned HTTP {}",
+            resp.status().as_u16()
+        ))
+    }
+}
+
+/// Format a `SystemTime` as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_rfc3339_utc(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, hh, mm, ss)
+}
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`) into `SystemTime`.
+pub fn parse_rfc3339(s: &str) -> Option<SystemTime> {
+    let s = s.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let minute: i64 = s[14..16].parse().ok()?;
+    let second: i64 = s[17..19].parse().ok()?;
+
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &after_dot[digits..];
+    }
+
+    let offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6 && rest.as_bytes()[3] == b':' {
+        let sign = match rest.as_bytes()[0] {
+            b'+' => 1i64,
+            b'-' => -1i64,
+            _ => return None,
+        };
+        let oh: i64 = rest[1..3].parse().ok()?;
+        let om: i64 = rest[4..6].parse().ok()?;
+        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return None;
+    };
+
+    // Howard Hinnant's days_from_civil algorithm.
+    let m = month as i64;
+    let d = day as i64;
+    let y = if m <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let local_secs = days * 86_400 + hour * 3600 + minute * 60 + second;
+    let utc_secs = local_secs - offset_secs;
+    Some(UNIX_EPOCH + Duration::from_secs(u64::try_from(utc_secs).ok()?))
+}
+
+/// Human-readable expiry status for `grad config show` and `grad doctor`.
+pub fn expiry_summary(profile: &Profile, now: SystemTime) -> String {
+    let has_refresh = non_empty(profile.refresh_token.as_deref()).is_some();
+    match non_empty(profile.expires_at.as_deref()) {
+        None => {
+            if has_refresh {
+                "unknown (will refresh automatically)".into()
+            } else {
+                "unknown".into()
+            }
+        }
+        Some(ts) => match parse_rfc3339(ts) {
+            None => format!("{} (unparseable; will refresh)", ts),
+            Some(exp) if exp <= now => {
+                if has_refresh {
+                    format!("{} (expired; will refresh automatically)", ts)
+                } else {
+                    format!("{} (expired; run `grad login`)", ts)
+                }
+            }
+            Some(exp) => {
+                let rem = exp.duration_since(now).unwrap_or_default().as_secs();
+                if rem < 60 {
+                    format!("{} (expires in {}s)", ts, rem)
+                } else if rem < 3600 {
+                    format!("{} (valid for {}m)", ts, rem / 60)
+                } else {
+                    format!("{} (valid for {}h {}m)", ts, rem / 3600, (rem % 3600) / 60)
+                }
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(auth: bool, device: bool, scopes: Option<&[&str]>) -> OAuthMetadata {
+        OAuthMetadata {
+            issuer: Some("https://api.gradiated.com".into()),
+            authorization_endpoint: auth
+                .then(|| "https://api.gradiated.com/oauth/authorize".into()),
+            token_endpoint: "https://api.gradiated.com/oauth/token".into(),
+            registration_endpoint: Some("https://api.gradiated.com/oauth/register".into()),
+            revocation_endpoint: Some("https://api.gradiated.com/oauth/revoke".into()),
+            device_authorization_endpoint: device
+                .then(|| "https://api.gradiated.com/oauth/device".into()),
+            scopes_supported: scopes.map(|s| s.iter().map(|v| (*v).to_string()).collect()),
+            grant_types_supported: None,
+        }
+    }
+
+    #[test]
+    fn rfc3339_roundtrip_and_parsing() {
+        assert_eq!(format_rfc3339_utc(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        let t = parse_rfc3339("2026-11-30T20:15:30Z").unwrap();
+        assert_eq!(format_rfc3339_utc(t), "2026-11-30T20:15:30Z");
+
+        // Leap day 2024-02-29 is valid; 2025-02-29 is not.
+        let leap = parse_rfc3339("2024-02-29T12:00:00.123Z").unwrap();
+        assert_eq!(format_rfc3339_utc(leap), "2024-02-29T12:00:00Z");
+        assert!(parse_rfc3339("2025-02-29T12:00:00Z").is_none());
+
+        // Timezone offsets adjust to UTC properly.
+        let plus = parse_rfc3339("2026-11-30T22:15:30+02:00").unwrap();
+        assert_eq!(format_rfc3339_utc(plus), "2026-11-30T20:15:30Z");
+        let minus = parse_rfc3339("2026-11-30T15:15:30-05:00").unwrap();
+        assert_eq!(format_rfc3339_utc(minus), "2026-11-30T20:15:30Z");
+
+        // Reject malformed timestamps.
+        assert!(parse_rfc3339("not-a-timestamp").is_none());
+        assert!(parse_rfc3339("2026-13-01T00:00:00Z").is_none());
+        assert!(parse_rfc3339("2026-11-30T25:00:00Z").is_none());
+    }
+
+    #[test]
+    fn scope_selection_rules() {
+        assert_eq!(
+            resolve_scope(Some("custom:read"), &meta(true, true, Some(&["training"]))),
+            "custom:read"
+        );
+        assert_eq!(
+            resolve_scope(
+                None,
+                &meta(true, true, Some(&["training", "offline_access"]))
+            ),
+            "training offline_access"
+        );
+        assert_eq!(
+            resolve_scope(None, &meta(true, true, Some(&["training"]))),
+            "training"
+        );
+        assert_eq!(
+            resolve_scope(None, &meta(true, true, None)),
+            "training offline_access"
+        );
+    }
+
+    #[test]
+    fn flow_selection_rules() {
+        let base_args = LoginArgs {
+            api_key_stdin: false,
+            no_verify: false,
+            oauth: false,
+            device: false,
+            no_browser: false,
+            scope: None,
+            client_id: None,
+        };
+        let both = meta(true, true, None);
+        let auth_only = meta(true, false, None);
+        let device_only = meta(false, true, None);
+
+        // Desktop prefers PKCE browser.
+        assert_eq!(
+            select_flow(&base_args, &both, false).unwrap(),
+            OAuthFlow::PkceLoopback { open_browser: true }
+        );
+        // Headless/SSH picks Device Code when supported, else PKCE.
+        assert_eq!(
+            select_flow(&base_args, &both, true).unwrap(),
+            OAuthFlow::DeviceCode
+        );
+        assert_eq!(
+            select_flow(&base_args, &auth_only, true).unwrap(),
+            OAuthFlow::PkceLoopback { open_browser: true }
+        );
+        // --no-browser uses Device Code if available, else PKCE without browser launch.
+        let no_browser = LoginArgs {
+            no_browser: true,
+            ..LoginArgs {
+                api_key_stdin: false,
+                no_verify: false,
+                oauth: false,
+                device: false,
+                no_browser: false,
+                scope: None,
+                client_id: None,
+            }
+        };
+        assert_eq!(
+            select_flow(&no_browser, &both, false).unwrap(),
+            OAuthFlow::DeviceCode
+        );
+        assert_eq!(
+            select_flow(&no_browser, &auth_only, false).unwrap(),
+            OAuthFlow::PkceLoopback {
+                open_browser: false
+            }
+        );
+        // --device forces Device Code or errors when unsupported.
+        let force_device = LoginArgs {
+            device: true,
+            api_key_stdin: false,
+            no_verify: false,
+            oauth: false,
+            no_browser: false,
+            scope: None,
+            client_id: None,
+        };
+        assert_eq!(
+            select_flow(&force_device, &device_only, false).unwrap(),
+            OAuthFlow::DeviceCode
+        );
+        assert!(select_flow(&force_device, &auth_only, false).is_err());
+    }
+
+    #[test]
+    fn pkce_challenge_matches_rfc7636_test_vector() {
+        // RFC 7636 Appendix B test vector.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            pkce_challenge(verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        assert!(constant_time_eq("abc123", "abc123"));
+        assert!(!constant_time_eq("abc123", "abc124"));
+        assert!(!constant_time_eq("abc123", "abc1234"));
+    }
+
+    #[test]
+    fn needs_refresh_checks_60s_leeway() {
+        let now = parse_rfc3339("2026-11-30T20:00:00Z").unwrap();
+        let mut p = Profile {
+            access_token: Some("tok".into()),
+            expires_at: Some("2026-11-30T20:05:00Z".into()),
+            ..Default::default()
+        };
+        assert!(!needs_refresh(&p, now));
+
+        p.expires_at = Some("2026-11-30T20:00:59Z".into());
+        assert!(needs_refresh(&p, now));
+
+        p.expires_at = Some("2026-11-30T19:59:00Z".into());
+        assert!(needs_refresh(&p, now));
+
+        p.expires_at = Some("garbage".into());
+        assert!(needs_refresh(&p, now));
+
+        p.expires_at = Some("2026-11-30T20:05:00Z".into());
+        p.access_token = None;
+        assert!(needs_refresh(&p, now));
+    }
+
+    #[tokio::test]
+    async fn callback_rejects_state_mismatch_and_ignores_favicon() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            await_pkce_callback(listener, "expected_state_123", Duration::from_secs(5)).await
+        });
+
+        let http = build_http(Duration::from_secs(5));
+        // /favicon.ico is ignored (404) while listener keeps waiting.
+        let fav = http
+            .get(format!("http://127.0.0.1:{}/favicon.ico", port))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fav.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(fav.headers().get("cache-control").unwrap(), "no-store");
+
+        // Wrong state fails immediately with 400 + EXIT_AUTH.
+        let bad = http
+            .get(format!(
+                "http://127.0.0.1:{}/callback?code=abc&state=wrong_state",
+                port
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(bad.headers().get("cache-control").unwrap(), "no-store");
+        let err = server.await.unwrap().unwrap_err();
+        assert_eq!(err.exit, EXIT_AUTH);
+        assert_eq!(err.code, "oauth_state_mismatch");
+    }
+
+    #[tokio::test]
+    async fn callback_accepts_matching_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            await_pkce_callback(listener, "good_state_xyz", Duration::from_secs(5)).await
+        });
+
+        let http = build_http(Duration::from_secs(5));
+        let ok = http
+            .get(format!(
+                "http://127.0.0.1:{}/callback?code=auth_code_99&state=good_state_xyz",
+                port
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
+        assert_eq!(ok.headers().get("cache-control").unwrap(), "no-store");
+        let html = ok.text().await.unwrap();
+        assert!(html.contains("Signed in to grad"), "{html}");
+        let code = server.await.unwrap().unwrap();
+        assert_eq!(code, "auth_code_99");
+    }
+}

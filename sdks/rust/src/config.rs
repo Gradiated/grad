@@ -28,6 +28,8 @@ use crate::error::{Error, Result};
 pub const DEFAULT_BASE_URL: &str = "https://api.gradiated.com";
 /// Environment variable holding the API key.
 pub const ENV_API_KEY: &str = "GRADIATED_API_KEY";
+/// Alternate environment variable holding the API key.
+pub const ENV_API_KEY_ALT: &str = "GRAD_API_KEY";
 /// Environment variable holding the base URL.
 pub const ENV_BASE_URL: &str = "GRADIATED_BASE_URL";
 /// Environment variable selecting a config-file profile.
@@ -42,9 +44,50 @@ pub struct Profile {
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_scope: Option<String>,
     /// Fields written by other tools (for example `grad local up`'s trainer key).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl Profile {
+    /// Remove all OAuth session fields from this profile.
+    pub fn clear_oauth(&mut self) {
+        self.access_token = None;
+        self.refresh_token = None;
+        self.expires_at = None;
+        self.token_endpoint = None;
+        self.revocation_endpoint = None;
+        self.oauth_client_id = None;
+        self.oauth_resource = None;
+        self.oauth_scope = None;
+    }
+
+    /// True if this profile holds an OAuth access or refresh token.
+    pub fn has_oauth(&self) -> bool {
+        non_empty(self.access_token.clone()).is_some()
+            || non_empty(self.refresh_token.clone()).is_some()
+    }
+
+    /// True if this profile holds an API key or OAuth session.
+    pub fn has_credentials(&self) -> bool {
+        non_empty(self.api_key.clone()).is_some() || self.has_oauth()
+    }
 }
 
 impl std::fmt::Debug for Profile {
@@ -52,6 +95,20 @@ impl std::fmt::Debug for Profile {
         f.debug_struct("Profile")
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("revocation_endpoint", &self.revocation_endpoint)
+            .field("oauth_client_id", &self.oauth_client_id)
+            .field("oauth_resource", &self.oauth_resource)
+            .field("oauth_scope", &self.oauth_scope)
             .field("extra_keys", &self.extra.keys().collect::<Vec<_>>())
             .finish()
     }
@@ -354,7 +411,13 @@ pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
         )));
     }
     let profile_url = profile.as_ref().and_then(|p| non_empty(p.base_url.clone()));
-    let profile_key = profile.as_ref().and_then(|p| non_empty(p.api_key.clone()));
+    let profile_api_key = profile.as_ref().and_then(|p| non_empty(p.api_key.clone()));
+    let profile_access_token = profile
+        .as_ref()
+        .and_then(|p| non_empty(p.access_token.clone()));
+    let profile_token = profile_api_key
+        .clone()
+        .or_else(|| profile_access_token.clone());
     let psrc = Source::Profile(profile_name.clone());
 
     // Base URL: argument > explicit profile > env > default profile > default.
@@ -371,7 +434,8 @@ pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
     };
     let base_url = normalize_base_url(&base_url);
 
-    // API key: argument > explicit profile > env > default profile.
+    // Bearer credential: argument > explicit profile api_key > env (GRADIATED_API_KEY / GRAD_API_KEY)
+    // > profile api_key or OAuth access_token (bound to profile base_url).
     let mut note = None;
     let profile_key_usable = |key: &Option<String>| -> Option<String> {
         let key = key.clone()?;
@@ -382,17 +446,21 @@ pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
             None
         }
     };
+    let env_key = env(ENV_API_KEY).or_else(|| env(ENV_API_KEY_ALT));
     let (api_key, api_key_source) = if let Some(k) = inputs.api_key.clone() {
         // An explicitly empty key talks to a server without authentication.
         (non_empty(Some(k)), Source::Argument)
-    } else if let (true, Some(k)) = (explicit_profile.is_some(), profile_key_usable(&profile_key)) {
+    } else if let (true, Some(k)) = (
+        explicit_profile.is_some(),
+        profile_key_usable(&profile_api_key),
+    ) {
         (Some(k), psrc.clone())
-    } else if let Some(k) = env(ENV_API_KEY) {
+    } else if let Some(k) = env_key {
         (Some(k), Source::Environment)
-    } else if let Some(k) = profile_key_usable(&profile_key) {
+    } else if let Some(k) = profile_key_usable(&profile_token) {
         (Some(k), psrc.clone())
     } else {
-        if profile_key.is_some() {
+        if profile_token.is_some() {
             note = Some(format!(
                 "the key saved in profile '{}' belongs to {}, not {}, so it was not sent",
                 profile_name,

@@ -82,8 +82,8 @@ fn open_browser(url: &str) -> Result<(), String> {
     }
 }
 
-pub fn ui(ctx: &Ctx, args: UiArgs) -> CliResult {
-    let client = ctx.client()?;
+pub async fn ui(ctx: &Ctx, args: UiArgs) -> CliResult {
+    let client = ctx.client().await?;
     let cfg = client.resolved_config();
     let page = page_url(&cfg.base_url, args.run.as_deref());
     let key = cfg.api_key.as_deref();

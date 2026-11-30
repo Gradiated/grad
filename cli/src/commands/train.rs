@@ -266,7 +266,7 @@ fn compact_json(v: &Value) -> String {
 
 pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     let req = build_request(&a)?;
-    let c = ctx.client()?;
+    let c = ctx.client().await?;
     let out = &ctx.out;
     if a.dry_run {
         let plan = c.runs().plan(&req).await?;
@@ -1050,7 +1050,7 @@ const METRIC_HEADERS: [&str; 7] = [
 ];
 
 pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
-    let c = ctx.client()?;
+    let c = ctx.client().await?;
     let out = &ctx.out;
     match action {
         RunsCmd::List {
@@ -1285,7 +1285,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
 }
 
 pub async fn checkpoints(ctx: &Ctx, action: CheckpointsCmd) -> CliResult {
-    let c = ctx.client()?;
+    let c = ctx.client().await?;
     let out = &ctx.out;
     match action {
         CheckpointsCmd::Update {

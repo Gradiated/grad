@@ -508,7 +508,7 @@ pub async fn eval(ctx: &Ctx, top: EvalTop) -> CliResult {
         None if top.run.env.is_some() => env_eval(ctx, &top.run),
         None => {
             let a = top.run;
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             let baseline_eval = match &a.baseline_eval {
                 Some(raw) => Some(resolve_baseline_eval(&c, raw).await?),
                 None => None,
@@ -543,7 +543,7 @@ pub async fn eval(ctx: &Ctx, top: EvalTop) -> CliResult {
             check_gate(out, &ev)
         }
         Some(cmd) => {
-            let c = ctx.client()?;
+            let c = ctx.client().await?;
             match cmd {
                 EvalCmd::Plan(a) => {
                     if a.env.is_some() {

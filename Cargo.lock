@@ -613,12 +613,15 @@ dependencies = [
  "grad-sdk",
  "hex",
  "ratatui",
+ "reqwest",
  "rpassword",
  "serde",
  "serde_json",
  "serde_norway",
  "sha2",
+ "subtle",
  "tokio",
+ "url",
 ]
 
 [[package]]
