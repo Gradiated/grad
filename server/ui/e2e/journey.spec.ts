@@ -119,7 +119,7 @@ test("follows a run live to completion and opens its artifact", async ({ page })
   await expect(card(page, "Provenance")).toContainText(runId);
 });
 
-test("promotes a checkpoint, and asks before deleting the new artifact", async ({ page }) => {
+test("promotes a checkpoint into an immutable artifact", async ({ page }) => {
   await open(page, `/runs/${runId}`);
   await page.getByRole("button", { name: "Promote" }).last().click();
   const dialog = page.getByRole("dialog");
@@ -129,14 +129,9 @@ test("promotes a checkpoint, and asks before deleting the new artifact", async (
 
   await open(page, `/artifacts?q=${RUN}-early`);
   await page.getByRole("row", { name: new RegExp(`${RUN}-early@`) }).click();
-  await page.getByRole("button", { name: "Delete" }).click();
-  await expect(page.getByRole("dialog")).toContainText("can't be undone");
-  await page.keyboard.press("Escape");
-  await expect(page.getByRole("dialog")).toHaveCount(0);
-  await page.getByRole("button", { name: "Delete" }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "Delete" }).click();
-  await expect(page).toHaveURL(/\/artifacts$/);
-  await expect(page.getByRole("status").filter({ hasText: "Deleted" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: new RegExp(`^${RUN}-early@`), level: 1 })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Download" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Delete" })).toHaveCount(0);
 });
 
 // The reference worker's artifacts aren't servable (format "reference"), so the
