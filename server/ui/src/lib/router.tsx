@@ -16,7 +16,7 @@ export const safeUrl = (url: string | null | undefined): string | null => {
   if (typeof url !== "string") return null;
   const trimmed = url.trim();
   if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
-  if (trimmed.startsWith("/")) return trimmed.startsWith("//") ? null : trimmed;
+  if (trimmed.startsWith("/")) return /^\/[/\\]/.test(trimmed) ? null : trimmed;
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === "http:" || parsed.protocol === "https:" ? trimmed : null;

@@ -1322,12 +1322,12 @@ class ProxySecurityHardeningTests(unittest.TestCase):
         snap = FakeProxySnapshot()
         with SnapshotProxy(snap) as proxy:  # type: ignore[arg-type]
             # Allowed loopback Host headers
-            for valid_host in (f"127.0.0.1:{proxy._port}", f"localhost:{proxy._port}", "127.0.0.1", "localhost", "[::1]:8080"):
+            for valid_host in (f"127.0.0.1:{proxy._port}", f"localhost:{proxy._port}", "LOCALHOST", "127.0.0.1", "localhost", "[::1]:8080"):
                 r_ok = httpx.get(f"{proxy.base_url}/v1/models", headers={"Host": valid_host})
                 self.assertEqual(r_ok.status_code, 200, f"expected 200 for Host={valid_host!r}")
 
             # Rejected attacker / malformed Host headers (DNS rebinding)
-            for bad_host in ("evil.com", f"evil.com:{proxy._port}", "127.0.0.1.evil.com", "user@localhost", "localhost/bad"):
+            for bad_host in ("evil.com", f"evil.com:{proxy._port}", "127.0.0.1.evil.com", "user@localhost", "localhost/bad", "localhost?", "127.0.0.1#"):
                 r_get = httpx.get(f"{proxy.base_url}/v1/models", headers={"Host": bad_host})
                 self.assertEqual(r_get.status_code, 403, f"expected 403 GET for Host={bad_host!r}")
                 r_post = httpx.post(
@@ -1343,6 +1343,18 @@ class ProxySecurityHardeningTests(unittest.TestCase):
                 )
                 self.assertEqual(r_ant.status_code, 403)
                 self.assertEqual(r_ant.json()["type"], "error")
+
+            # Missing or duplicate Host headers -> 403
+            import socket as _sock
+
+            for raw_req in (
+                b"GET /v1/models HTTP/1.1\r\nConnection: close\r\n\r\n",
+                b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nHost: evil.com\r\nConnection: close\r\n\r\n",
+            ):
+                with _sock.create_connection(("127.0.0.1", proxy._port), timeout=2.0) as s:
+                    s.sendall(raw_req)
+                    raw_resp = s.recv(4096)
+                self.assertTrue(raw_resp.startswith(b"HTTP/1.1 403 "), raw_resp[:80])
             self.assertEqual(len(snap.calls), 0)
 
     def test_auth_token_enforced_and_never_leaked(self) -> None:

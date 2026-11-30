@@ -21,7 +21,27 @@ const PG_INT32_MIN = -2_147_483_648;
 const PG_INT32_MAX = 2_147_483_647;
 const MAX_CURSOR_LENGTH = 4096;
 const ISO_TIME_RE =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+const isValidIsoTimestamp = (value: string): boolean => {
+  const m = ISO_TIME_RE.exec(value);
+  if (!m || Number.isNaN(Date.parse(value))) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  );
+};
 
 const fits = (field: CursorField, value: unknown): boolean => {
   if (field === "int") {
@@ -38,7 +58,7 @@ const fits = (field: CursorField, value: unknown): boolean => {
   if (typeof value !== "string" || value.includes("\0")) return false;
   if (field === "text") return true;
 
-  return ISO_TIME_RE.test(value) && !Number.isNaN(Date.parse(value));
+  return isValidIsoTimestamp(value);
 };
 
 /**

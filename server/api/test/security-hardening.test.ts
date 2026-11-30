@@ -43,11 +43,19 @@ describe("URL & SSRF validation (secret-hosts)", () => {
       "http://[fe80::1]/",
       "http://[fd00:ec2::254]/latest/meta-data/",
       "http://[::ffff:169.254.169.254]/latest/meta-data/",
+      "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
       "http://[64:ff9b::169.254.169.254]/",
+      "http://[64:ff9b:1::169.254.169.254]/",
+      "http://[2002:a9fe:a9fe::1]/",
       "http://metadata.google.internal/computeMetadata/v1/",
       "http://metadata.google.internal./computeMetadata/v1/",
+      "http://METADATA.GOOGLE.INTERNAL./",
       "http://metadata.goog/",
       "http://instance-data/",
+      "https://example.com ",
+      " https://example.com",
+      "https://ex\tample.com",
+      "https://example.com\r\n",
       "not a url",
     ];
     for (const url of alwaysBlocked) {
@@ -92,6 +100,8 @@ describe("URL & SSRF validation (secret-hosts)", () => {
       "http://[fc00::1]/",
       "http://[::ffff:127.0.0.1]:8788",
       "http://[::ffff:10.0.0.1]/",
+      "http://[2002:7f00:0001::1]/",
+      "http://[64:ff9b:1::10.0.0.1]/",
     ];
     for (const url of cloudBlocked) {
       expect(
@@ -145,6 +155,9 @@ describe("pagination cursor hardening", () => {
     const cases: Array<[string, Parameters<typeof decodeCursor>[1]]> = [
       [encodeCursor(["1", "id"]), ["time", "text"]],
       [encodeCursor(["foo 2020", "id"]), ["time", "text"]],
+      [encodeCursor(["2026-02-31T00:00:00Z", "id"]), ["time", "text"]],
+      [encodeCursor(["2026-04-31T12:00:00Z", "id"]), ["time", "text"]],
+      [encodeCursor(["0000-01-01T00:00:00Z", "id"]), ["time", "text"]],
       [encodeCursor(["2026-01-01T00:00:00Z\u0000", "id"]), ["time", "text"]],
       [encodeCursor(["2026-01-01T00:00:00Z", "bad\u0000id"]), ["time", "text"]],
       [encodeCursor([Number.MAX_SAFE_INTEGER, 0, "a"]), ["int", "int", "text"]],

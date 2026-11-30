@@ -133,20 +133,32 @@ const isBlockedIpv6 = (addr: string, blockPrivate: boolean): boolean => {
   }
   // fc00::/7 (ULA) is blocked in Cloud mode.
   if (blockPrivate && (g0 & 0xfe00) === 0xfc00) return true;
-  // ::ffff:0:0/96 (IPv4-mapped), ::/96 (IPv4-compatible), 64:ff9b::/96 (NAT64)
-  if (
+  // ::ffff:0:0/96 (IPv4-mapped), ::/96 (IPv4-compatible), ::ffff:0:0:0/96 (IPv4-translated),
+  // 64:ff9b::/96 & 64:ff9b:1::/48 (NAT64), and 2002::/16 (6to4).
+  const embedded =
     (allZeroPrefix && (g5 === 0xffff || g5 === 0)) ||
+    (g0 === 0 &&
+      g1 === 0 &&
+      g2 === 0 &&
+      g3 === 0 &&
+      g4 === 0xffff &&
+      g5 === 0) ||
     (g0 === 0x0064 &&
       g1 === 0xff9b &&
-      g2 === 0 &&
+      (g2 === 0 || g2 === 1) &&
       g3 === 0 &&
       g4 === 0 &&
       g5 === 0)
-  ) {
-    const a = g6 >> 8;
-    const b = g6 & 0xff;
-    const c = g7 >> 8;
-    const d = g7 & 0xff;
+      ? ([g6, g7] as const)
+      : g0 === 0x2002
+        ? ([g1, g2] as const)
+        : null;
+  if (embedded) {
+    const [hi, lo] = embedded;
+    const a = hi >> 8;
+    const b = hi & 0xff;
+    const c = lo >> 8;
+    const d = lo & 0xff;
     return (
       isAlwaysBlockedIpv4(a, b, c, d) || (blockPrivate && isPrivateIpv4(a, b))
     );
@@ -194,6 +206,9 @@ export const assertSafeExternalUrl = (
   label: string,
   options: { blockPrivate?: boolean } = {},
 ): void => {
+  if (!raw || /[\u0000-\u001f\u007f\s]/.test(raw)) {
+    throw invalid(code, `${label} must be a valid http(s) URL, got '${raw}'.`);
+  }
   let url: URL;
   try {
     url = new URL(raw);

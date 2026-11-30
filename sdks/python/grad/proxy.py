@@ -538,7 +538,7 @@ def _is_valid_loopback_host_header(raw_host: str | None) -> bool:
     if not raw_host:
         return False
     value = raw_host.strip()
-    if not value or any(ch.isspace() or ch in "/\\@" for ch in value):
+    if not value or any(ch.isspace() or ch in "/\\@?#" for ch in value):
         return False
     try:
         parsed = urllib.parse.urlsplit(f"http://{value}")
@@ -696,8 +696,10 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _check_guards(self) -> None:
         proxy = self.server.proxy
-        if proxy._loopback and not _is_valid_loopback_host_header(self.headers.get("Host")):
-            raise _ProxyHTTPError(403, "Forbidden: invalid Host header.", error_type="permission_error", code="forbidden_host")
+        if proxy._loopback:
+            hosts = self.headers.get_all("Host") or []
+            if len(hosts) != 1 or not _is_valid_loopback_host_header(hosts[0]):
+                raise _ProxyHTTPError(403, "Forbidden: invalid Host header.", error_type="permission_error", code="forbidden_host")
         expected = proxy._auth_token
         if expected is not None:
             supplied: str | None = None
