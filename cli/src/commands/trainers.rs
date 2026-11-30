@@ -1,4 +1,4 @@
-//! `grad trainers`: list, show and close trainers (LoRAs a client drives op by op).
+//! `grad trainers`: list, get and close trainers (LoRAs a client drives op by op).
 
 use grad_sdk::{Client, ListParams, Trainer, TrainerOp, TrainerStatus};
 use serde_json::json;
@@ -326,7 +326,7 @@ pub async fn trainers(ctx: &Ctx, action: TrainersCmd) -> CliResult {
             )?;
             out.done(&res)
         }
-        TrainersCmd::Show { trainer, ops } => {
+        TrainersCmd::Get { trainer, ops } => {
             let t = resolve(&c, out, &trainer, false).await?;
             let page = if ops == 0 {
                 None
@@ -353,7 +353,7 @@ pub async fn trainers(ctx: &Ctx, action: TrainersCmd) -> CliResult {
                 );
                 if p.next_cursor.is_some() {
                     out.note(format!(
-                        "more: grad trainers show {} --ops {}",
+                        "more: grad trainers get {} --ops {}",
                         t.id,
                         (ops * 2).min(grad_sdk::LIST_TRAINER_OPS_LIMIT_MAX)
                     ));

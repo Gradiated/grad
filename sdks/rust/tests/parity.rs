@@ -306,7 +306,7 @@ async fn call(c: &Client, case: &str) -> Result<()> {
         }
         "import_benchmark" => c
             .datasets()
-            .import_benchmark("gsm8k-test-200", "gsm8k", Some(200))
+            .from_benchmark("gsm8k-test-200", "gsm8k", Some(200))
             .await
             .map(drop),
         "filter_dataset_ids" => {

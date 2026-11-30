@@ -73,6 +73,16 @@ export const createApiKeyRepository = (
       map: toApiKey,
     });
   },
+  get: async (workspaceId, id) => {
+    const row = first(
+      await db.query(
+        "SELECT * FROM grad_api_keys WHERE workspace_id = $1 AND id = $2",
+        [workspaceId, id],
+      ),
+    );
+
+    return row ? toApiKey(row) : null;
+  },
   revoke: async (workspaceId, id) => {
     const row = first(
       await db.query(

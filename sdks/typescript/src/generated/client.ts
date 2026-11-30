@@ -233,6 +233,20 @@ export type ListApiKeysResponse = {
   nextCursor: string | null;
 };
 
+export interface ListArtifactImportsParams {
+  /** Page size (default 50). Values above 200 are clamped to 200. */
+  limit?: number | undefined;
+  cursor?: string | undefined;
+  /** Only these statuses, comma-separated: queued, running, completed, failed. */
+  status?: string | undefined;
+}
+
+export type ListArtifactImportsResponse = {
+  data: Array<ArtifactImport>;
+  /** Pass back as `cursor` for the next page; null on the last page (every list endpoint). */
+  nextCursor: string | null;
+};
+
 export interface ListArtifactsParams {
   /** Page size (default 50). Values above 200 are clamped to 200. */
   limit?: number | undefined;
@@ -476,6 +490,8 @@ export type WaitTrainerOpsResponse = {
 
 /** Largest `limit` accepted by `listApiKeys` (the server clamps larger values). */
 export const LIST_API_KEYS_LIMIT_MAX = 200;
+/** Largest `limit` accepted by `listArtifactImports` (the server clamps larger values). */
+export const LIST_ARTIFACT_IMPORTS_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listArtifacts` (the server clamps larger values). */
 export const LIST_ARTIFACTS_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listDatasetRecords` (the server clamps larger values). */
@@ -697,6 +713,16 @@ export class ApiClient {
   }
 
   /**
+   * Get a workspace API key by id (metadata only)
+   *
+   * `GET /v1/keys/{id}`
+   */
+  async getApiKey(id: string, options?: RequestOptions): Promise<ApiKey> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/keys/${encodePathParam(id, "id")}` }, options);
+    return convertKeys(CODEC, "ApiKey", data, "decode") as ApiKey;
+  }
+
+  /**
    * Get an artifact by id or name@latest
    *
    * `GET /v1/artifacts/{id}`
@@ -724,6 +750,16 @@ export class ApiClient {
   async getArtifactImport(id: string, options?: RequestOptions): Promise<ArtifactImport> {
     const data = await this.transport.json({ method: "GET", path: `/v1/artifact-imports/${encodePathParam(id, "id")}` }, options);
     return convertKeys(CODEC, "ArtifactImport", data, "decode") as ArtifactImport;
+  }
+
+  /**
+   * Get an active checkpoint by id
+   *
+   * `GET /v1/checkpoints/{id}`
+   */
+  async getCheckpoint(id: string, options?: RequestOptions): Promise<Checkpoint> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/checkpoints/${encodePathParam(id, "id")}` }, options);
+    return convertKeys(CODEC, "Checkpoint", data, "decode") as Checkpoint;
   }
 
   /**
@@ -834,6 +870,16 @@ export class ApiClient {
   async listApiKeys(params?: ListApiKeysParams, options?: RequestOptions): Promise<ListApiKeysResponse> {
     const data = await this.transport.json({ method: "GET", path: `/v1/keys`, query: [["limit", params?.limit], ["cursor", params?.cursor]] }, options);
     return convertKeys(CODEC, { o: [["data", "data", { a: "ApiKey" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListApiKeysResponse;
+  }
+
+  /**
+   * List artifact imports (newest first)
+   *
+   * `GET /v1/artifact-imports`
+   */
+  async listArtifactImports(params?: ListArtifactImportsParams, options?: RequestOptions): Promise<ListArtifactImportsResponse> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/artifact-imports`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["status", params?.status]] }, options);
+    return convertKeys(CODEC, { o: [["data", "data", { a: "ArtifactImport" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListArtifactImportsResponse;
   }
 
   /**

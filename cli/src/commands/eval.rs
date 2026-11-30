@@ -1,4 +1,4 @@
-//! `grad eval` and its subcommands.
+//! `grad evals` and the `grad eval` shortcut.
 
 use grad_sdk::{
     CreateOptions, EvalBaselineRef, EvalFilter, EvalGateInput, EvalGateResult, EvalGateRule,
@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::{in_range, on_interrupt, page, resolve_eval, Ctx};
-use crate::cli::{EvalCmd, EvalRunArgs, EvalTop};
+use crate::cli::{EvalRunArgs, EvalTop, EvalsCmd};
 use crate::output::{
     num, opt, pct, thousands, usd, when, CliError, CliResult, Out, EXIT_REGRESSION,
 };
@@ -388,7 +388,7 @@ pub(crate) async fn wait_eval(
     timeout: u64,
 ) -> CliResult<EvalRun> {
     on_interrupt(format!(
-        "stopped waiting; eval {} keeps running (`grad eval status {}`)",
+        "stopped waiting; eval {} keeps running (`grad evals get {}`)",
         id, id
     ));
     let json_mode = ctx.out.json;
@@ -415,9 +415,9 @@ pub(crate) async fn wait_eval(
 
 /// The Python runner's arguments for `grad eval --env` (the same flags, minus the Rust-only ones).
 pub fn env_eval_args(ctx: &Ctx, a: &EvalRunArgs) -> CliResult<Vec<String>> {
-    if a.dry_run || a.rubric.is_some() || a.pass_threshold.is_some() {
+    if a.plan || a.rubric.is_some() || a.pass_threshold.is_some() {
         return Err(CliError::usage(
-            "--env runs an agent eval: its rubric is the environment's (no --rubric, --pass-threshold or --dry-run)",
+            "--env runs an agent eval: its rubric is the environment's (no --rubric, --pass-threshold or --plan)",
         ));
     }
     let mut args: Vec<String> = vec!["-m".into(), "grad.cli".into(), "env-eval".into()];
@@ -502,157 +502,166 @@ fn env_eval(ctx: &Ctx, a: &EvalRunArgs) -> CliResult {
     std::process::exit(code);
 }
 
-pub async fn eval(ctx: &Ctx, top: EvalTop) -> CliResult {
+async fn create_eval(ctx: &Ctx, a: EvalRunArgs) -> CliResult {
+    if a.env.is_some() {
+        return env_eval(ctx, &a);
+    }
     let out = &ctx.out;
+    let c = ctx.client().await?;
+    let baseline_eval = match &a.baseline_eval {
+        Some(raw) => Some(resolve_baseline_eval(&c, raw).await?),
+        None => None,
+    };
+    let req = build_request(&a, baseline_eval)?;
+    if a.plan {
+        let plan = c.evals().plan(&req).await?;
+        print_plan(out, &plan);
+        return out.done(&plan);
+    }
+    let ev = c
+        .evals()
+        .create(
+            &req,
+            &CreateOptions {
+                idempotency_key: a.idempotency_key.clone(),
+            },
+        )
+        .await?;
+    if !a.wait {
+        out.line(format!(
+            "✓ Queued eval {} ({} models)",
+            ev.id,
+            ev.models.len()
+        ));
+        out.line(format!("  Check it with: grad evals get {}", ev.id));
+        return out.done(&ev);
+    }
+    out.note(format!("Eval {} queued; waiting for results", ev.id));
+    let ev = wait_eval(ctx, &c, &ev.id, a.timeout).await?;
+    print_summary(out, &ev);
+    check_gate(out, &ev)
+}
+
+pub async fn eval(ctx: &Ctx, top: EvalTop) -> CliResult {
     match top.action {
-        None if top.run.env.is_some() => env_eval(ctx, &top.run),
-        None => {
-            let a = top.run;
+        None => create_eval(ctx, top.run).await,
+        Some(cmd) => evals(ctx, cmd.into()).await,
+    }
+}
+
+pub async fn evals(ctx: &Ctx, cmd: EvalsCmd) -> CliResult {
+    let out = &ctx.out;
+    match cmd {
+        EvalsCmd::Create(a) => create_eval(ctx, *a).await,
+        EvalsCmd::Plan(a) => {
             let c = ctx.client().await?;
+            let a = EvalRunArgs::from(*a);
             let baseline_eval = match &a.baseline_eval {
                 Some(raw) => Some(resolve_baseline_eval(&c, raw).await?),
                 None => None,
             };
-            let req = build_request(&a, baseline_eval)?;
-            if a.dry_run {
-                let plan = c.evals().plan(&req).await?;
-                print_plan(out, &plan);
-                return out.done(&plan);
-            }
-            let ev = c
-                .evals()
-                .create(
-                    &req,
-                    &CreateOptions {
-                        idempotency_key: a.idempotency_key.clone(),
-                    },
-                )
-                .await?;
-            if !a.wait {
-                out.line(format!(
-                    "✓ Queued eval {} ({} models)",
-                    ev.id,
-                    ev.models.len()
-                ));
-                out.line(format!("  Check it with: grad eval status {}", ev.id));
-                return out.done(&ev);
-            }
-            out.note(format!("Eval {} queued; waiting for results", ev.id));
-            let ev = wait_eval(ctx, &c, &ev.id, a.timeout).await?;
+            let plan = c.evals().plan(&build_request(&a, baseline_eval)?).await?;
+            print_plan(out, &plan);
+            out.done(&plan)
+        }
+        EvalsCmd::Get { id } => {
+            let c = ctx.client().await?;
+            let id = resolve_eval(&c, out, &id).await?;
+            let ev = c.evals().get(&id).await?;
+            print_summary(out, &ev);
+            out.done(&ev)
+        }
+        EvalsCmd::List {
+            status,
+            search,
+            page: p,
+        } => {
+            let c = ctx.client().await?;
+            let filter = EvalFilter {
+                status: status.iter().map(|s| s.as_str().into()).collect(),
+                search,
+            };
+            let res = c.evals().list(&filter, &page(&p)).await?;
+            out.table(
+                &["id", "name", "status", "models", "cost", "created"],
+                res.data
+                    .iter()
+                    .map(|e| {
+                        vec![
+                            e.id.clone(),
+                            e.name.clone(),
+                            e.status.to_string(),
+                            e.models.join(","),
+                            usd(e.total_cost_usd),
+                            when(&e.created_at),
+                        ]
+                    })
+                    .collect(),
+            );
+            out.done(&res)
+        }
+        EvalsCmd::Wait { id, timeout } => {
+            let c = ctx.client().await?;
+            let id = resolve_eval(&c, out, &id).await?;
+            let ev = wait_eval(ctx, &c, &id, timeout).await?;
             print_summary(out, &ev);
             check_gate(out, &ev)
         }
-        Some(cmd) => {
+        EvalsCmd::Results { id, model, page: p } => {
             let c = ctx.client().await?;
-            match cmd {
-                EvalCmd::Plan(a) => {
-                    if a.env.is_some() {
-                        return Err(CliError::usage(
-                            "--env runs an agent eval locally and cannot be used with `grad eval plan`",
-                        ));
-                    }
-                    let baseline_eval = match &a.baseline_eval {
-                        Some(raw) => Some(resolve_baseline_eval(&c, raw).await?),
-                        None => None,
-                    };
-                    let plan = c.evals().plan(&build_request(&a, baseline_eval)?).await?;
-                    print_plan(out, &plan);
-                    out.done(&plan)
-                }
-                EvalCmd::Status { id } => {
-                    let id = resolve_eval(&c, out, &id).await?;
-                    let ev = c.evals().get(&id).await?;
-                    print_summary(out, &ev);
-                    out.done(&ev)
-                }
-                EvalCmd::List {
-                    status,
-                    search,
-                    page: p,
-                } => {
-                    let filter = EvalFilter {
-                        status: status.iter().map(|s| s.as_str().into()).collect(),
-                        search,
-                    };
-                    let res = c.evals().list(&filter, &page(&p)).await?;
-                    out.table(
-                        &["id", "name", "status", "models", "cost", "created"],
-                        res.data
-                            .iter()
-                            .map(|e| {
-                                vec![
-                                    e.id.clone(),
-                                    e.name.clone(),
-                                    e.status.to_string(),
-                                    e.models.join(","),
-                                    usd(e.total_cost_usd),
-                                    when(&e.created_at),
-                                ]
-                            })
-                            .collect(),
-                    );
-                    out.done(&res)
-                }
-                EvalCmd::Wait { id, timeout } => {
-                    let id = resolve_eval(&c, out, &id).await?;
-                    let ev = wait_eval(ctx, &c, &id, timeout).await?;
-                    print_summary(out, &ev);
-                    check_gate(out, &ev)
-                }
-                EvalCmd::Results { id, model, page: p } => {
-                    let id = resolve_eval(&c, out, &id).await?;
-                    let res = c.evals().results(&id, model.as_deref(), &page(&p)).await?;
-                    out.table(
-                        &["task", "model", "score", "passed"],
-                        res.data
-                            .iter()
-                            .map(|r| {
-                                vec![
-                                    r.task_id.clone(),
-                                    r.model.clone(),
-                                    num(r.score),
-                                    r.passed.to_string(),
-                                ]
-                            })
-                            .collect(),
-                    );
-                    out.done(&res)
-                }
-                EvalCmd::Failures {
-                    id,
-                    model,
-                    threshold,
-                    page: p,
-                } => {
-                    let threshold = in_range(threshold, "--threshold", 0.0, 1.0)?;
-                    let id = resolve_eval(&c, out, &id).await?;
-                    let res = c
-                        .evals()
-                        .failures(&id, model.as_deref(), threshold, &page(&p))
-                        .await?;
-                    out.table(
-                        &["task", "model", "score", "judge"],
-                        res.data
-                            .iter()
-                            .map(|r| {
-                                vec![
-                                    r.task_id.clone(),
-                                    r.model.clone(),
-                                    num(r.score),
-                                    opt(&r.judge_model),
-                                ]
-                            })
-                            .collect(),
-                    );
-                    out.done(&res)
-                }
-                EvalCmd::Cancel { id } => {
-                    let id = resolve_eval(&c, out, &id).await?;
-                    let ev = c.evals().cancel(&id).await?;
-                    out.line(format!("✓ Eval {} is {}", ev.id, ev.status));
-                    out.done(&ev)
-                }
-            }
+            let id = resolve_eval(&c, out, &id).await?;
+            let res = c.evals().results(&id, model.as_deref(), &page(&p)).await?;
+            out.table(
+                &["task", "model", "score", "passed"],
+                res.data
+                    .iter()
+                    .map(|r| {
+                        vec![
+                            r.task_id.clone(),
+                            r.model.clone(),
+                            num(r.score),
+                            r.passed.to_string(),
+                        ]
+                    })
+                    .collect(),
+            );
+            out.done(&res)
+        }
+        EvalsCmd::Failures {
+            id,
+            model,
+            threshold,
+            page: p,
+        } => {
+            let threshold = in_range(threshold, "--threshold", 0.0, 1.0)?;
+            let c = ctx.client().await?;
+            let id = resolve_eval(&c, out, &id).await?;
+            let res = c
+                .evals()
+                .failures(&id, model.as_deref(), threshold, &page(&p))
+                .await?;
+            out.table(
+                &["task", "model", "score", "judge"],
+                res.data
+                    .iter()
+                    .map(|r| {
+                        vec![
+                            r.task_id.clone(),
+                            r.model.clone(),
+                            num(r.score),
+                            opt(&r.judge_model),
+                        ]
+                    })
+                    .collect(),
+            );
+            out.done(&res)
+        }
+        EvalsCmd::Cancel { id } => {
+            let c = ctx.client().await?;
+            let id = resolve_eval(&c, out, &id).await?;
+            let ev = c.evals().cancel(&id).await?;
+            out.line(format!("✓ Eval {} is {}", ev.id, ev.status));
+            out.done(&ev)
         }
     }
 }

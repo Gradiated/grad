@@ -1206,6 +1206,18 @@ class ResultAndPollResilience(unittest.TestCase):
         self.assertEqual(res.checkpoint.expires_at, "2026-11-30T00:00:00Z")
         self.assertEqual(res.checkpoint.metadata, {"score": 0.95})
 
+    def test_trainers_close_by_id(self) -> None:
+        trainer, server, sender = setup()
+        client = trainer._need_client()
+        closed = client.trainers.close(trainer.id, abort=True)
+        self.assertEqual(closed.id, trainer.id)
+        last = [s for s in sender.sent if s.method == "POST" and s.path.endswith("/close")][-1]
+        self.assertEqual(last.path, f"/v1/trainers/{trainer.id}/close")
+        self.assertEqual(last.json, {"abort": True})
+        client.trainers.close(trainer)
+        self.assertEqual(server.status, "closed")
+        self.assertEqual([s for s in sender.sent if s.method == "POST" and s.path.endswith("/close")][-1].json, {"abort": False})
+
 
 if __name__ == "__main__":
     unittest.main()

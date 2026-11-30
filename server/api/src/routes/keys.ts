@@ -1,5 +1,4 @@
 import { createRoute, type OpenAPIHono } from "@hono/zod-openapi";
-import { z } from "@hono/zod-openapi";
 
 import {
   ApiKeySchema,
@@ -7,7 +6,6 @@ import {
   CreatedApiKeySchema,
   pageOf,
   PageQuerySchema,
-  TrainableModelSchema,
 } from "../contracts.js";
 import type { AppDependencies } from "../deps.js";
 import { ApiError, notFound } from "../errors.js";
@@ -30,7 +28,7 @@ const keysManagedByCloud = (): never => {
   );
 };
 
-export const registerModelsAndKeysRoutes = (
+export const registerKeyRoutes = (
   app: OpenAPIHono<AppEnv>,
   deps: AppDependencies,
 ): void => {
@@ -39,25 +37,6 @@ export const registerModelsAndKeysRoutes = (
     app.use("/v1/keys", keysManagedByCloud);
     app.use("/v1/keys/*", keysManagedByCloud);
   }
-
-  app.openapi(
-    createRoute({
-      method: "get",
-      path: "/v1/base-models",
-      operationId: "listBaseModels",
-      summary:
-        "List trainable base models (the server catalog and price source)",
-      tags: ["Models"],
-      responses: {
-        200: jsonResponse(
-          z.object({ data: z.array(TrainableModelSchema) }),
-          "Trainable catalog models.",
-        ),
-        ...defaultErrors,
-      },
-    }),
-    (c) => c.json({ data: [...deps.catalog.list()] }, 200),
-  );
 
   app.openapi(
     createRoute({
@@ -133,6 +112,28 @@ export const registerModelsAndKeysRoutes = (
         ),
         200,
       ),
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/v1/keys/{id}",
+      operationId: "getApiKey",
+      summary: "Get a workspace API key by id (metadata only)",
+      tags: ["Keys"],
+      request: { params: IdParamSchema },
+      responses: {
+        200: jsonResponse(ApiKeySchema, "Workspace API key."),
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const { id } = c.req.valid("param");
+      const key = await deps.store.apiKeys.get(workspaceOf(c, "admin"), id);
+      if (!key) throw notFound("key", id);
+
+      return c.json(key, 200);
+    },
   );
 
   app.openapi(

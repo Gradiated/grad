@@ -548,6 +548,24 @@ pub async fn keys(ctx: &Ctx, action: KeysCmd) -> CliResult {
             );
             out.done(&res)
         }
+        KeysCmd::Get { id } => {
+            let k = c.keys().get(&id).await?;
+            out.kv(&[
+                ("id", k.id.clone()),
+                ("name", k.name.clone()),
+                ("prefix", k.prefix.clone()),
+                ("scopes", join(&k.scopes)),
+                ("created", when(&k.created_at)),
+                (
+                    "revoked",
+                    k.revoked_at
+                        .as_deref()
+                        .map(when)
+                        .unwrap_or_else(|| "-".into()),
+                ),
+            ]);
+            out.done(&k)
+        }
         KeysCmd::Create { name, scopes } => {
             let scopes: Vec<String> = scopes
                 .into_iter()

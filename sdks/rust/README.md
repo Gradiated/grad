@@ -100,7 +100,7 @@ the trainer's `next_seq`. `s.step()` follows each `optim_step` result read (`s.s
 trainer as last read). Start the next stage with `create(&exported.artifact.reference(), ...)`
 (`name@version`). The session type is
 `TrainerSession` because `Trainer` is the wire model (`get`, `list`, `list_all`, `ops` and
-`close(id, abort)` return it; `grad trainers list|show|close` is built on them).
+`close(id, abort)` return it; `grad trainers list|get|close` is built on them).
 `CustomLoss` (a loss written in PyTorch) is Python only: it needs torch on the client.
 
 ## Configuration, retries and errors

@@ -17,6 +17,9 @@ import type {
   ArtifactImportPayload,
   IdempotencyInput,
   ImportJobRecord,
+  ListFilter,
+  Page,
+  PageRequest,
 } from "../store/types.js";
 import { leaseLost, RELEASE, fenceOf } from "./jobs.js";
 import { holdBlob, toPublicArtifact } from "./artifacts.js";
@@ -90,6 +93,10 @@ export interface ArtifactImportService {
     idempotency?: IdempotencyInput,
   ): Promise<Created<ArtifactImport>>;
   get(workspaceId: string, id: string): Promise<ArtifactImport>;
+  list(
+    workspaceId: string,
+    query: PageRequest & { status?: readonly string[] | undefined },
+  ): Promise<Page<ArtifactImport>>;
   /** The worker's claim for an artifact import. */
   claim(job: ImportJobRecord): Promise<TrainerJob>;
   /** Releases the uploaded bundle and completes the job. */
@@ -228,6 +235,23 @@ export const createArtifactImportService = (
 
     get: async (workspaceId, id) =>
       toPublicArtifactImport(await load(workspaceId, id)),
+
+    list: async (workspaceId, query) => {
+      const filter: ListFilter =
+        query.status !== undefined ? { status: query.status } : {};
+      const page = await store.imports.listArtifactImports(
+        workspaceId,
+        { limit: query.limit, cursor: query.cursor },
+        filter,
+      );
+
+      return {
+        data: page.data
+          .filter(isArtifactImport)
+          .map((job) => toPublicArtifactImport(job)),
+        next_cursor: page.next_cursor,
+      };
+    },
 
     claim: async (job) => {
       const artifact = job.artifact as ArtifactImportPayload;

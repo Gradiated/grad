@@ -47,49 +47,73 @@ fn metadata_match(spec: &str) -> CliResult<(String, Value)> {
 
 pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
     let c = ctx.client().await?;
-    let ModelsCmd::List { recipe } = action;
-    let mut models = c.models().list().await?;
-    if let Some(r) = recipe {
-        let kind = recipes::parse_kind(&r).ok_or_else(|| {
-            CliError::usage(format!(
-                "unknown recipe '{}'; expected one of {}",
-                r,
-                recipes::RECIPE_NAMES
-            ))
-        })?;
-        models.retain(|m| m.recipes.contains(&kind));
-    }
-    ctx.out.table(
-        &[
-            "id",
-            "family",
-            "modalities",
-            "adapters",
-            "recipes",
-            "context",
-            "$/1M tokens",
-        ],
-        models
-            .iter()
-            .map(|m| {
-                let mods = if m.modalities.is_empty() {
-                    "text".to_string()
-                } else {
-                    join(&m.modalities)
-                };
-                vec![
-                    m.id.clone(),
-                    m.family.to_string(),
-                    mods,
-                    join(&m.adapters),
-                    join(&m.recipes),
-                    thousands(m.max_context_tokens),
+    match action {
+        ModelsCmd::List { recipe } => {
+            let mut models = c.models().list().await?;
+            if let Some(r) = recipe {
+                let kind = recipes::parse_kind(&r).ok_or_else(|| {
+                    CliError::usage(format!(
+                        "unknown recipe '{}'; expected one of {}",
+                        r,
+                        recipes::RECIPE_NAMES
+                    ))
+                })?;
+                models.retain(|m| m.recipes.contains(&kind));
+            }
+            ctx.out.table(
+                &[
+                    "id",
+                    "family",
+                    "modalities",
+                    "adapters",
+                    "recipes",
+                    "context",
+                    "$/1M tokens",
+                ],
+                models
+                    .iter()
+                    .map(|m| {
+                        let mods = if m.modalities.is_empty() {
+                            "text".to_string()
+                        } else {
+                            join(&m.modalities)
+                        };
+                        vec![
+                            m.id.clone(),
+                            m.family.to_string(),
+                            mods,
+                            join(&m.adapters),
+                            join(&m.recipes),
+                            thousands(m.max_context_tokens),
+                            format!("{:.2}", m.price_per_million_tokens_usd),
+                        ]
+                    })
+                    .collect(),
+            );
+            ctx.out.done(&models)
+        }
+        ModelsCmd::Get { model } => {
+            let m = c.models().get(&model).await?;
+            let mods = if m.modalities.is_empty() {
+                "text".to_string()
+            } else {
+                join(&m.modalities)
+            };
+            ctx.out.kv(&[
+                ("id", m.id.clone()),
+                ("family", m.family.to_string()),
+                ("modalities", mods),
+                ("adapters", join(&m.adapters)),
+                ("recipes", join(&m.recipes)),
+                ("context", thousands(m.max_context_tokens)),
+                (
+                    "$/1M tokens",
                     format!("{:.2}", m.price_per_million_tokens_usd),
-                ]
-            })
-            .collect(),
-    );
-    ctx.out.done(&models)
+                ),
+            ]);
+            ctx.out.done(&m)
+        }
+    }
 }
 
 pub async fn render(ctx: &Ctx, a: RenderArgs) -> CliResult {
@@ -249,11 +273,12 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             )?;
             out.done(&res)
         }
+        DatasetsCmd::Render(a) => render(ctx, a).await,
         DatasetsCmd::Score {
-            name,
+            dataset,
             rubric,
             version,
-            job_name,
+            name,
             limit,
             wait,
             timeout,
@@ -262,24 +287,24 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             let req = ScoreDatasetRequest {
                 rubric: load_rubric(&rubric)?,
                 version,
-                name: job_name,
+                name,
                 limit,
             };
             let c = ctx.client().await?;
             let job = c
                 .datasets()
-                .score(&name, &req, &CreateOptions { idempotency_key })
+                .score(&dataset, &req, &CreateOptions { idempotency_key })
                 .await?;
             if !wait {
                 out.line(format!(
                     "✓ Queued scoring job {} for dataset {}",
-                    job.id, name
+                    job.id, dataset
                 ));
-                out.line(format!("  Check it with: grad eval status {}", job.id));
+                out.line(format!("  Check it with: grad evals get {}", job.id));
                 return out.done(&job);
             }
             let job = wait_eval(ctx, &c, &job.id, timeout).await?;
-            let d = c.datasets().get(&name).await?;
+            let d = c.datasets().get(&dataset).await?;
             out.line(format!(
                 "✓ Scored dataset {}: scores in version {} · cost {}",
                 d.name,
@@ -289,14 +314,14 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             out.done(&job)
         }
         DatasetsCmd::Filter {
-            name,
+            dataset,
             scores,
             metadata,
             created_after,
             created_before,
             ids,
             version,
-            view,
+            name,
         } => {
             let scores = scores
                 .iter()
@@ -313,10 +338,10 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 created_before: created_before.map(Value::from),
                 ids: (!ids.is_empty()).then_some(ids),
                 version,
-                name: view,
+                name,
             };
             let c = ctx.client().await?;
-            let d = c.datasets().filter(&name, &req).await?;
+            let d = c.datasets().filter(&dataset, &req).await?;
             out.line(format!(
                 "✓ View {}: {} records",
                 d.name,
@@ -325,6 +350,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             out.done(&d)
         }
         DatasetsCmd::Import { source } => match source {
+            DatasetImportCmd::File(a) => import(ctx, a).await,
             DatasetImportCmd::Hf {
                 repo,
                 name,
@@ -382,7 +408,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 });
                 let job = c
                     .datasets()
-                    .import_benchmark(&name, &benchmark, limit)
+                    .from_benchmark(&name, &benchmark, limit)
                     .await?;
                 out.note(format!(
                     "Importing benchmark {} into dataset {} (job {})",
@@ -458,11 +484,11 @@ async fn finish_import(ctx: &Ctx, c: &Client, job: ImportJob, wait: &ImportWaitA
     let out = &ctx.out;
     if wait.no_wait {
         out.line(format!("✓ Queued import {} into {}", job.id, job.dataset));
-        out.line(format!("  Check it with: grad imports status {}", job.id));
+        out.line(format!("  Check it with: grad imports get {}", job.id));
         return out.done(&job);
     }
     on_interrupt(format!(
-        "stopped waiting; import {} keeps running (check it with `grad imports status {}`)",
+        "stopped waiting; import {} keeps running (check it with `grad imports get {}`)",
         job.id, job.id
     ));
     let opts = WaitOptions::default().timeout(Duration::from_secs(wait.timeout));
@@ -539,7 +565,7 @@ pub async fn imports(ctx: &Ctx, action: ImportsCmd) -> CliResult {
             );
             out.done(&res)
         }
-        ImportsCmd::Status { id } => {
+        ImportsCmd::Get { id } => {
             let j = c.imports().get(&id).await?;
             out.kv(&[
                 ("id", j.id.clone()),

@@ -31,6 +31,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Runs { action } => train::runs(ctx, action).await,
         Command::Trainers { action } => trainers::trainers(ctx, action).await,
         Command::Eval(a) => eval::eval(ctx, *a).await,
+        Command::Evals { action } => eval::evals(ctx, action).await,
         Command::Artifacts { action } => artifacts::artifacts(ctx, action).await,
         Command::Checkpoints { action } => train::checkpoints(ctx, action).await,
         Command::Keys { action } => auth::keys(ctx, action).await,

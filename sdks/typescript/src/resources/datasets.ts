@@ -404,6 +404,11 @@ export class DatasetsResource {
     return new Dataset(this.core, await this.core.api.getDataset(name, options));
   }
 
+  /** Record count of the dataset's latest version. */
+  async count(name: DatasetRef, options?: RequestOptions): Promise<number> {
+    return (await this.get(datasetName(name), options)).recordCount;
+  }
+
   /** Datasets, newest first; `search` keeps names containing it (any case) or the exact id. */
   list(options: { search?: string; limit?: number } & RequestOptions = {}): Paginator<Dataset> {
     const { search, limit, ...request } = options;

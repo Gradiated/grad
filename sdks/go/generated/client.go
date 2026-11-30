@@ -11,6 +11,9 @@ import (
 // ListAPIKeysLimitMax is the largest limit accepted by ListAPIKeys (the server clamps larger values).
 const ListAPIKeysLimitMax = 200
 
+// ListArtifactImportsLimitMax is the largest limit accepted by ListArtifactImports (the server clamps larger values).
+const ListArtifactImportsLimitMax = 200
+
 // ListArtifactsLimitMax is the largest limit accepted by ListArtifacts (the server clamps larger values).
 const ListArtifactsLimitMax = 200
 
@@ -359,6 +362,22 @@ func (c *Client) FilterDataset(ctx context.Context, name string, body *FilterDat
 	return &out, nil
 }
 
+// GetAPIKey calls GET /v1/keys/{id}.
+//
+// Get a workspace API key by id (metadata only).
+func (c *Client) GetAPIKey(ctx context.Context, id string, opts ...RequestOption) (*APIKey, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/keys/" + p0}
+	var out APIKey
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // GetArtifact calls GET /v1/artifacts/{id}.
 //
 // Get an artifact by id or name@latest.
@@ -401,6 +420,22 @@ func (c *Client) GetArtifactImport(ctx context.Context, id string, opts ...Reque
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/artifact-imports/" + p0}
 	var out ArtifactImport
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetCheckpoint calls GET /v1/checkpoints/{id}.
+//
+// Get an active checkpoint by id.
+func (c *Client) GetCheckpoint(ctx context.Context, id string, opts ...RequestOption) (*Checkpoint, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/checkpoints/" + p0}
+	var out Checkpoint
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}
@@ -600,6 +635,30 @@ func (c *Client) ListAPIKeys(ctx context.Context, params *ListAPIKeysParams, opt
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/keys", Query: q}
 	var out ListAPIKeysResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListArtifactImports calls GET /v1/artifact-imports.
+//
+// List artifact imports (newest first).
+func (c *Client) ListArtifactImports(ctx context.Context, params *ListArtifactImportsParams, opts ...RequestOption) (*ListArtifactImportsResponse, error) {
+	q := url.Values{}
+	if params != nil {
+		if params.Limit != nil {
+			q.Add("limit", FormatScalar(*params.Limit))
+		}
+		if params.Cursor != nil {
+			q.Add("cursor", FormatScalar(*params.Cursor))
+		}
+		if params.Status != nil {
+			q.Add("status", FormatScalar(*params.Status))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/artifact-imports", Query: q}
+	var out ListArtifactImportsResponse
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

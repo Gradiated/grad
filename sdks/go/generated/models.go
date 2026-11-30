@@ -1573,6 +1573,22 @@ type ListAPIKeysResponse struct {
 	NextCursor *string `json:"next_cursor"`
 }
 
+// ListArtifactImportsParams holds the query and header parameters of ListArtifactImports.
+type ListArtifactImportsParams struct {
+	// Limit Page size (default 50). Values above 200 are clamped to 200.
+	Limit  *int
+	Cursor *string
+	// Status Only these statuses, comma-separated: queued, running, completed, failed.
+	Status *string
+}
+
+// ListArtifactImportsResponse is generated from the OpenAPI schema.
+type ListArtifactImportsResponse struct {
+	Data []ArtifactImport `json:"data"`
+	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+	NextCursor *string `json:"next_cursor"`
+}
+
 // ListArtifactsParams holds the query and header parameters of ListArtifacts.
 type ListArtifactsParams struct {
 	// Limit Page size (default 50). Values above 200 are clamped to 200.

@@ -2312,7 +2312,7 @@ fn usage_list_filters_and_resolves_names() {
         "{}",
         r.stderr
     );
-    assert!(r.stderr.contains("grad eval list"), "{}", r.stderr);
+    assert!(r.stderr.contains("grad evals list"), "{}", r.stderr);
 
     let r = run(sb.grad(Some(&srv.url)), &["usage", "list", "--json"]);
     expect(&r, 0);
@@ -2348,7 +2348,11 @@ fn sources_add_list_sync_and_remove() {
         ],
     );
     expect(&r, 0);
-    assert!(r.stdout.contains("Added source src_01J9X"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("Created source src_01J9X"),
+        "{}",
+        r.stdout
+    );
     assert!(r.stdout.contains("*/15 * * * *"), "{}", r.stdout);
     assert_eq!(
         srv.last("POST", "/v1/datasets/support-prod/sources")
@@ -2446,7 +2450,7 @@ fn sources_add_list_sync_and_remove() {
     let r = run(sb.grad(u), &["sources", "sync", "src_01J9X"]);
     expect(&r, 0);
     assert!(
-        r.stdout.contains("grad imports status imp_7c1d"),
+        r.stdout.contains("grad imports get imp_7c1d"),
         "{}",
         r.stdout
     );
@@ -2780,7 +2784,7 @@ fn dataset_score_and_filter_commands() {
         ],
     );
     expect(&r, 0);
-    assert!(r.stdout.contains("grad eval status eval_s"), "{}", r.stdout);
+    assert!(r.stdout.contains("grad evals get eval_s"), "{}", r.stdout);
 
     let r = run(
         sb.grad(u),
@@ -2886,7 +2890,7 @@ fn eval_commands() {
     expect(&r, 0);
     let r = run(sb.grad(u), &["eval", "--models", "a", "--dataset", "d"]);
     expect(&r, 0);
-    assert!(r.stdout.contains("grad eval status eval_1"));
+    assert!(r.stdout.contains("grad evals get eval_1"));
     for args in [
         vec!["eval", "status", "eval_1"],
         vec!["eval", "list"],
@@ -4229,8 +4233,7 @@ fn trainers_list_show_and_close() {
         ]
     );
     assert!(
-        r.stderr
-            .contains("more: grad trainers show trn_new --ops 6"),
+        r.stderr.contains("more: grad trainers get trn_new --ops 6"),
         "{}",
         r.stderr
     );
@@ -4929,4 +4932,429 @@ fn doctor_checks_health_models_permissions_and_failures() {
     let comp = run(sb.grad(None), &["completions", "bash"]);
     expect(&comp, 0);
     assert!(comp.stdout.contains("_grad"), "{}", comp.stdout);
+}
+
+#[test]
+fn standardized_verbs_commands_and_aliases() {
+    let wire = |name: &str| -> Value {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tests")
+            .join("fixtures")
+            .join("wire")
+            .join(name);
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    };
+    let models_body = wire("models.json");
+    let first_model = models_body["data"][0]["id"].as_str().unwrap().to_string();
+    let plan_run_body = wire("plan-run.json");
+    let run_queued_body = wire("run-queued.json");
+    let run_completed_body = wire("run-completed.json");
+    let metrics_body = wire("metrics-page.json");
+    let checkpoints_body = wire("checkpoints.json");
+    let plan_eval_body = wire("plan-eval.json");
+    let eval_completed_body = wire("eval-completed.json");
+    let eval_results_body = wire("eval-results.json");
+    let eval_failures_body = wire("eval-failures.json");
+    let dataset_body = wire("dataset.json");
+    let render_body = wire("python-render.json");
+    let upload_ticket_body = wire("upload-ticket.json");
+    let import_done_body = wire("import-job-completed.json");
+    let artifact_body = wire("artifact.json");
+
+    let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/base-models") => Reply::json(200, models_body.clone()),
+        ("POST", "/v1/runs/plan") => Reply::json(200, plan_run_body.clone()),
+        ("POST", "/v1/runs") => Reply::json(201, run_queued_body.clone()),
+        ("GET", "/v1/runs/run_1") => Reply::json(200, run_completed_body.clone()),
+        ("GET", p) if p.starts_with("/v1/runs/") && p.ends_with("/metrics") => {
+            Reply::json(200, metrics_body.clone())
+        }
+        ("GET", p) if p.starts_with("/v1/runs/") && p.ends_with("/checkpoints") => {
+            Reply::json(200, checkpoints_body.clone())
+        }
+        ("POST", "/v1/evals/plan") => Reply::json(200, plan_eval_body.clone()),
+        ("POST", "/v1/evals") => Reply::json(201, eval_completed_body.clone()),
+        ("GET", "/v1/evals") => Reply::json(
+            200,
+            json!({"data": [eval_completed_body.clone()], "next_cursor": null}),
+        ),
+        ("GET", "/v1/evals/eval_1") => Reply::json(200, eval_completed_body.clone()),
+        ("GET", "/v1/evals/eval_1/results") => Reply::json(200, eval_results_body.clone()),
+        ("GET", "/v1/evals/eval_1/failures") => Reply::json(200, eval_failures_body.clone()),
+        ("POST", "/v1/evals/eval_1/cancel") => Reply::json(200, eval_completed_body.clone()),
+        ("GET", "/v1/datasets/support-prod") => Reply::json(200, dataset_body.clone()),
+        ("POST", "/v1/datasets/support-prod/render") => Reply::json(200, render_body.clone()),
+        ("POST", "/v1/datasets/support-prod/filter") => Reply::json(200, dataset_body.clone()),
+        ("POST", "/v1/uploads") => Reply::json(201, upload_ticket_body.clone()),
+        ("PUT", p) if p.starts_with("/blobs/uploads/") => Reply::bytes(200, vec![], vec![]),
+        ("POST", "/v1/datasets/support-prod/imports") => Reply::json(202, import_done_body.clone()),
+        ("GET", p) if p.starts_with("/v1/imports/") => Reply::json(200, import_done_body.clone()),
+        ("GET", "/v1/artifacts/art_1") => Reply::json(200, artifact_body.clone()),
+        ("GET", "/v1/checkpoints/ckpt_1") => Reply::json(
+            200,
+            json!({
+                "id": "ckpt_1",
+                "run_id": "run_1",
+                "step": 10,
+                "size_bytes": 1024,
+                "created_at": "2026-11-27T04:35:21Z"
+            }),
+        ),
+        ("GET", "/v1/keys/key_1") => Reply::json(
+            200,
+            json!({
+                "id": "key_1",
+                "name": "ci",
+                "prefix": "grad_1234",
+                "scopes": ["runs:read"],
+                "created_at": "2026-11-27T04:35:21Z"
+            }),
+        ),
+        ("GET", "/v1/artifact-imports") => Reply::json(
+            200,
+            json!({
+                "data": [{
+                    "id": "aimp_1",
+                    "name": "my-lora",
+                    "status": "completed",
+                    "base_model": "qwen/qwen3-8b",
+                    "format": "peft_lora",
+                    "artifact_id": "art_1",
+                    "error": null,
+                    "created_at": "2026-11-27T04:35:21Z",
+                    "updated_at": "2026-11-27T04:35:22Z"
+                }],
+                "next_cursor": null
+            }),
+        ),
+        ("GET", "/v1/artifact-imports/aimp_1") => Reply::json(
+            200,
+            json!({
+                "id": "aimp_1",
+                "name": "my-lora",
+                "status": "completed",
+                "base_model": "qwen/qwen3-8b",
+                "format": "peft_lora",
+                "artifact_id": "art_1",
+                "error": null,
+                "created_at": "2026-11-27T04:35:21Z",
+                "updated_at": "2026-11-27T04:35:22Z"
+            }),
+        ),
+        ("POST", "/v1/datasets/support-prod/sources") => Reply::json(
+            201,
+            json!({
+                "id": "src_1",
+                "dataset": "support-prod",
+                "provider": {"kind": "langfuse", "host": "https://cloud.langfuse.com", "secret": "lf"},
+                "schedule": null,
+                "status": "active",
+                "consecutive_failures": 0,
+                "sample_rate": 1.0,
+                "version_interval": 900,
+                "records_today": 0,
+                "pending_records": 0,
+                "created_at": "2026-11-27T04:35:21Z",
+                "updated_at": "2026-11-27T04:35:21Z"
+            }),
+        ),
+        ("GET", "/v1/sources/src_1") => Reply::json(
+            200,
+            json!({
+                "id": "src_1",
+                "dataset": "support-prod",
+                "provider": {"kind": "langfuse", "host": "https://cloud.langfuse.com", "secret": "lf"},
+                "schedule": null,
+                "status": "active",
+                "consecutive_failures": 0,
+                "sample_rate": 1.0,
+                "version_interval": 900,
+                "records_today": 0,
+                "pending_records": 0,
+                "created_at": "2026-11-27T04:35:21Z",
+                "updated_at": "2026-11-27T04:35:21Z"
+            }),
+        ),
+        ("DELETE", "/v1/sources/src_1") => Reply::bytes(204, vec![], vec![]),
+        ("GET", "/v1/trainers/trn_1") => Reply::json(
+            200,
+            json!({
+                "id": "trn_1",
+                "name": "grpo-math",
+                "model": "qwen/qwen3-8b",
+                "mode": "train",
+                "status": "ready",
+                "adapter": {"kind": "lora", "rank": 32, "alpha": 32},
+                "step": 1,
+                "next_seq": 2,
+                "pending_ops": 0,
+                "max_cost_usd": 10.0,
+                "reserved_cost_usd": 0.0,
+                "price_per_million_tokens": 1.0,
+                "usage": {"tokens": 100, "cost_usd": 0.0001},
+                "created_at": "2026-11-27T04:35:21Z",
+                "updated_at": "2026-11-27T04:35:21Z"
+            }),
+        ),
+        ("GET", "/v1/trainers/trn_1/ops") => {
+            Reply::json(200, json!({"data": [], "next_cursor": null}))
+        }
+        ("GET", "/v1/usage/summary") => Reply::json(
+            200,
+            json!({
+                "from": "2026-11-01T00:00:00Z",
+                "to": "2026-11-30T23:59:59Z",
+                "cost_usd": 0.0,
+                "tokens": 0,
+                "sampled_tokens": 0,
+                "records": 0,
+                "by_kind": [],
+                "top_runs": [],
+                "top_evals": [],
+                "groups": []
+            }),
+        ),
+        _ => Reply::problem(404, "not_found", r.path()),
+    });
+    let sb = Sandbox::new("std-verbs");
+    let u = Some(srv.url.as_str());
+
+    // 1. models get + base-models / ls aliases
+    let r = run(sb.grad(u), &["models", "get", &first_model, "--json"]);
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["id"], first_model);
+    let r = run(sb.grad(u), &["models", "get", "no/such-model"]);
+    expect(&r, 4);
+    expect(&run(sb.grad(u), &["base-models", "ls"]), 0);
+
+    // 2. runs plan + runs create (--plan, --dry-run, --max-cost) + runs get + runs metrics + checkpoints pagination
+    let r = run(
+        sb.grad(u),
+        &[
+            "runs",
+            "plan",
+            "--dataset",
+            "support-prod",
+            "--name",
+            "s",
+            "--recipe",
+            "sft",
+            "--max-cost",
+            "5",
+        ],
+    );
+    expect(&r, 0);
+    assert!(r.stdout.contains("grad runs create"), "{}", r.stdout);
+    assert_eq!(
+        srv.last("POST", "/v1/runs/plan").unwrap().json()["max_cost_usd"],
+        5.0
+    );
+
+    let r = run(
+        sb.grad(u),
+        &[
+            "runs",
+            "create",
+            "--dataset",
+            "support-prod",
+            "--name",
+            "s",
+            "--recipe",
+            "sft",
+            "--plan",
+        ],
+    );
+    expect(&r, 0);
+    assert!(r.stdout.contains("without --plan"), "{}", r.stdout);
+
+    let r = run(
+        sb.grad(u),
+        &[
+            "runs",
+            "create",
+            "--dataset",
+            "support-prod",
+            "--name",
+            "s",
+            "--recipe",
+            "sft",
+        ],
+    );
+    expect(&r, 0);
+    assert!(srv.last("POST", "/v1/runs").is_some());
+
+    let r = run(
+        sb.grad(u),
+        &[
+            "train",
+            "--dataset",
+            "support-prod",
+            "--name",
+            "s",
+            "--recipe",
+            "sft",
+            "--plan",
+        ],
+    );
+    expect(&r, 0);
+
+    expect(&run(sb.grad(u), &["runs", "get", "run_1"]), 0);
+    expect(&run(sb.grad(u), &["runs", "metrics", "run_1"]), 0);
+    expect(&run(sb.grad(u), &["runs", "logs", "run_1"]), 0);
+    expect(
+        &run(
+            sb.grad(u),
+            &["runs", "checkpoints", "run_1", "--limit", "5"],
+        ),
+        0,
+    );
+    assert!(srv
+        .requests()
+        .iter()
+        .rev()
+        .find(|r| r.method == "GET" && r.path().ends_with("/checkpoints"))
+        .unwrap()
+        .query()
+        .contains("limit=5"));
+
+    // 3. evals plural resource group (plan, create, create --plan, list, get, wait, results, failures, cancel) + eval --plan
+    expect(
+        &run(
+            sb.grad(u),
+            &["evals", "plan", "--models", "a", "--dataset", "d"],
+        ),
+        0,
+    );
+    expect(
+        &run(
+            sb.grad(u),
+            &[
+                "evals",
+                "create",
+                "--models",
+                "a",
+                "--dataset",
+                "d",
+                "--plan",
+            ],
+        ),
+        0,
+    );
+    expect(
+        &run(
+            sb.grad(u),
+            &["evals", "create", "--models", "a", "--dataset", "d"],
+        ),
+        0,
+    );
+    expect(
+        &run(
+            sb.grad(u),
+            &["eval", "--models", "a", "--dataset", "d", "--plan"],
+        ),
+        0,
+    );
+    for args in [
+        vec!["evals", "list"],
+        vec!["evals", "ls"],
+        vec!["evals", "get", "eval_1"],
+        vec!["evals", "wait", "eval_1"],
+        vec!["evals", "results", "eval_1"],
+        vec!["evals", "failures", "eval_1"],
+        vec!["evals", "cancel", "eval_1"],
+    ] {
+        expect(&run(sb.grad(u), &args), 0);
+    }
+
+    // 4. datasets render, datasets import file, datasets filter --name
+    expect(&run(sb.grad(u), &["datasets", "render", "support-prod"]), 0);
+    let traces = sb.path("traces.jsonl");
+    std::fs::write(
+        &traces,
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}\n",
+    )
+    .unwrap();
+    expect(
+        &run(
+            sb.grad(u),
+            &[
+                "datasets",
+                "import",
+                "file",
+                traces.to_str().unwrap(),
+                "--dataset",
+                "support-prod",
+            ],
+        ),
+        0,
+    );
+    expect(
+        &run(
+            sb.grad(u),
+            &[
+                "datasets",
+                "filter",
+                "support-prod",
+                "--score",
+                "resolved>=0.8",
+                "--name",
+                "good-view",
+            ],
+        ),
+        0,
+    );
+    assert_eq!(
+        srv.last("POST", "/v1/datasets/support-prod/filter")
+            .unwrap()
+            .json()["name"],
+        "good-view"
+    );
+
+    // 5. imports get, artifacts get / get-import / wait-import, sources create / get / delete, trainers get, usage summary, config get
+    expect(&run(sb.grad(u), &["imports", "get", "imp_1"]), 0);
+    expect(&run(sb.grad(u), &["artifacts", "get", "art_1"]), 0);
+    expect(
+        &run(
+            sb.grad(u),
+            &["artifacts", "list-imports", "--status", "completed"],
+        ),
+        0,
+    );
+    expect(&run(sb.grad(u), &["artifacts", "get-import", "aimp_1"]), 0);
+    expect(&run(sb.grad(u), &["artifacts", "wait-import", "aimp_1"]), 0);
+    expect(&run(sb.grad(u), &["checkpoints", "get", "ckpt_1"]), 0);
+    expect(&run(sb.grad(u), &["keys", "get", "key_1"]), 0);
+    expect(
+        &run(
+            sb.grad(u),
+            &[
+                "sources",
+                "create",
+                "langfuse",
+                "--dataset",
+                "support-prod",
+                "--secret",
+                "lf",
+            ],
+        ),
+        0,
+    );
+    expect(&run(sb.grad(u), &["sources", "get", "src_1"]), 0);
+    expect(&run(sb.grad(u), &["sources", "rm", "src_1"]), 0);
+    expect(
+        &run(sb.grad(u), &["trainers", "get", "trn_1", "--ops", "0"]),
+        0,
+    );
+    expect(
+        &run(sb.grad(u), &["usage", "summary", "--group-by", "day"]),
+        0,
+    );
+    expect(&run(sb.grad(None), &["config", "get"]), 0);
+
+    // 6. Help text documents --plan (not --dry-run) as the canonical flag.
+    let help = run(sb.grad(None), &["train", "--help"]);
+    expect(&help, 0);
+    assert!(help.stdout.contains("--plan"), "{}", help.stdout);
+    assert!(!help.stdout.contains("--dry-run"), "{}", help.stdout);
 }

@@ -102,7 +102,7 @@ The same loop from the CLI (for a server of your own, `grad login --base-url htt
 
 ```bash
 grad import ./examples/support_traces.jsonl --dataset support-prod
-grad train --dataset support-prod --name support-router --recipe router --set rubric=resolved --dry-run
+grad train --dataset support-prod --name support-router --recipe router --set rubric=resolved --plan
 grad train --dataset support-prod --name support-router --recipe router --set rubric=resolved --max-cost-usd 20 --wait
 grad artifacts download support-router@latest --output ./support-router
 ```
@@ -176,7 +176,7 @@ grad eval --name sft-vs-base --models support-sft@latest,test/tiny-qwen3 --datas
   --rubric rubric.yaml --limit 20 --baseline test/tiny-qwen3 --wait
 ```
 
-Don't expect the adapter to beat its base here: four steps on a tiny random model change nothing, and the example only shows the loop working. `grad eval` prints the report when the eval finishes (`grad eval status EVAL_ID` shows it again); the SDKs have `ev.summary_table()` and the web UI an Evals page (`grad ui`). New to it? The [training overview](https://gradiated.com/docs/training/) walks the full loop, and the [router guide](https://gradiated.com/docs/training/recipes/router/) covers the data a router needs.
+Don't expect the adapter to beat its base here: four steps on a tiny random model change nothing, and the example only shows the loop working. `grad eval` prints the report when the eval finishes (`grad evals get EVAL_ID` shows it again); the SDKs have `ev.summary_table()` and the web UI an Evals page (`grad ui`). New to it? The [training overview](https://gradiated.com/docs/training/) walks the full loop, and the [router guide](https://gradiated.com/docs/training/recipes/router/) covers the data a router needs.
 
 ## What you can train
 
@@ -210,7 +210,7 @@ with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
 What every run gives you:
 
 - **Datasets from anywhere.** Push records or a `.jsonl`/`.json`/`.parquet` file (trace exports from OpenAI, OTel, Langfuse, PostHog, Braintrust and LangSmith are detected automatically), or pull a Hugging Face dataset server-side with `client.datasets.from_hf(...)`. Datasets are versioned, and every run pins the version it trained on.
-- **Cost before compute.** `runs.plan(...)` (`grad train --dry-run`) returns the resolved recipe, data warnings, token count and price. `max_cost_usd` is a hard cap: the run stops and keeps its checkpoint, and it is never billed past the cap (the step that crosses it is billed only up to it).
+- **Cost before compute.** `runs.plan(...)` (`grad runs plan` or `grad train --plan`) returns the resolved recipe, data warnings, token count and price. `max_cost_usd` is a hard cap: the run stops and keeps its checkpoint, and it is never billed past the cap (the step that crosses it is billed only up to it).
 - **Real weights.** LLM runs train LoRA adapters (or PrefixKV cartridges). Downloads are SHA-256-verified PEFT directories (`adapter_config.json`, `adapter_model.safetensors`) that load straight into vLLM or SGLang. `SFTRecipe(model="qwen/qwen3-1.7b", merge_on_export=True)` exports merged safetensors instead (bases up to about 2B parameters: a bundle is at most 5 GiB).
 - **Checkpoints and resume.** A run keeps its last three checkpoints and its best for 30 days (its best and final forever); `runs.resume(...)` continues a stopped run, and any checkpoint can be promoted to an artifact.
 

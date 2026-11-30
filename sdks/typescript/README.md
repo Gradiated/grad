@@ -66,13 +66,13 @@ real `grad-server` started by `tests/harness/stack.ts`.
 
 | Area | API |
 | --- | --- |
-| Datasets | `grad.datasets.create/get/list/push/records/render/fromHf`, `dataset.importFile(path).wait()` |
+| Datasets | `grad.datasets.create/get/list/count/push/records/render/fromHf/fromBenchmark`, `dataset.importFile(path).wait()` |
 | Runs | `grad.runs.plan/create/get/list/cancel/resume`, `run.wait({ onEvent, onMetric, onStatus })`, `run.events({ follow: true })` (typed lifecycle events: phase, metric, checkpoint, attempt, warning, log, completed), `run.metrics({ follow: true })` (SSE with reconnect), `run.checkpoints()`, `checkpoint.promote()` |
 | Recipes | `recipes.sft/dpo/router/decisionModel/cartridge/embedding/distill/rewardModel`, `rollouts`, `adapters`, `splits`, `Context` |
-| Artifacts | `grad.artifacts.get/list/stream`, `artifact.download(dest)` (streams to disk, verifies SHA-256), `grad.artifacts.upload(path, { base }).wait()` and `grad.artifacts.fromHf("hf://owner/name@rev", { base }).wait()` (an `ArtifactImportFailedError`, `code` `invalid_artifact` and `status` 422, names the file that failed validation), `artifact.provenance` |
+| Artifacts | `grad.artifacts.get/list/stream/listImports/getImport/waitImport`, `artifact.download(dest)` (streams to disk, verifies SHA-256), `grad.artifacts.upload(path, { base }).wait()` and `grad.artifacts.fromHf("hf://owner/name@rev", { base }).wait()` (an `ArtifactImportFailedError`, `code` `invalid_artifact` and `status` 422, names the file that failed validation), `artifact.provenance` |
 | Evals | `grad.evals.plan/create/get/list`, `ev.wait()` (runs local scorers), `ev.summaryTable()`, `(await ev.failures()).toDataset(name)`; `Rubric`, `Scorer`, `Judge`, `validators` |
 | Trainers | `grad.trainers.create/resume/get/list/close`, `trainer.forwardBackward/forward/optimStep/sample/saveState/export/render/close` (each an `OpFuture`), `Datum.fromSample`, `losses.crossEntropy/linear`, `optim.adamW` |
-| Keys, models | `grad.keys.create/list/revoke`, `grad.models.list()` |
+| Keys, models | `grad.keys.create/get/list/revoke`, `grad.models.list/get` |
 | Low level | `grad.api`: one typed method per OpenAPI operation |
 
 List calls return a `Paginator`: `await` it for the first page, `for await`

@@ -304,6 +304,29 @@ func (s *ModelsService) List(ctx context.Context) ([]TrainableModel, error) {
 	return resp.Data, nil
 }
 
+// Get returns one catalog model by id, or *NotFoundError (code "model_not_found") if absent.
+func (s *ModelsService) Get(ctx context.Context, modelID string) (*TrainableModel, error) {
+	models, err := s.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range models {
+		if models[i].ID == modelID {
+			m := models[i]
+			return &m, nil
+		}
+	}
+	detail := fmt.Sprintf("Model %q is not in this server's catalog (see client.Models.List).", modelID)
+	return nil, &NotFoundError{APIError: &APIError{
+		GradError: &GradError{Status: 404, Code: "model_not_found", Message: "grad: " + detail},
+		Title:     "Model not found",
+		Detail:    detail,
+		Type:      "https://gradiated.com/problems/model_not_found",
+		Method:    "GET",
+		URL:       s.c.baseURL + "/v1/base-models",
+	}}
+}
+
 // KeysService manages scoped API keys.
 type KeysService struct{ c *Client }
 
@@ -318,6 +341,15 @@ func (s *KeysService) Create(ctx context.Context, name string, scopes ...string)
 		req.Scopes[i] = generated.APIKeyScope(sc)
 	}
 	return api.CreateAPIKey(ctx, req)
+}
+
+// Get fetches a workspace API key by id (metadata only).
+func (s *KeysService) Get(ctx context.Context, id string) (*APIKey, error) {
+	api, err := s.c.api()
+	if err != nil {
+		return nil, err
+	}
+	return api.GetAPIKey(ctx, id)
 }
 
 // List iterates over keys.

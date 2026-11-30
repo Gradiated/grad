@@ -101,6 +101,7 @@ describe("grad-server HTTP API", () => {
       for (const [path, method] of [
         ["/v1/keys", "GET"],
         ["/v1/keys", "POST"],
+        ["/v1/keys/key_1", "GET"],
         ["/v1/keys/key_1", "DELETE"],
       ] as const) {
         const res = await cloud.json(path, {
@@ -355,6 +356,20 @@ describe("grad-server HTTP API", () => {
     expect(clamped.status).toBe(200);
     expect(clamped.body).toMatchObject({ next_cursor: null });
     expect((await t.json("/v1/keys?limit=0")).status).toBe(422);
+    const fetched = await t.json<{
+      id: string;
+      name: string;
+      scopes: string[];
+    }>(`/v1/keys/${created.body.key.id}`);
+    expect(fetched.status).toBe(200);
+    expect(fetched.body).toMatchObject({
+      id: created.body.key.id,
+      name: "reader",
+      scopes: ["datasets:read"],
+    });
+    expect(fetched.body).not.toHaveProperty("secret");
+    expect((await t.json("/v1/keys/key_missing")).status).toBe(404);
+
     expect(
       (await t.json(`/v1/keys/${created.body.key.id}`, { method: "DELETE" }))
         .status,

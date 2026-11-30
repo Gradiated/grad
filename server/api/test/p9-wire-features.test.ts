@@ -515,7 +515,7 @@ describe("Phase 9 Wave 1B wire features", () => {
     expect(oversized.status).toBe(422);
 
     // Cross-workspace isolation -> 404 (not leaked)
-    const keyB = await t.mintKey("ws_b", ["artifacts:write"]);
+    const keyB = await t.mintKey("ws_b", ["artifacts:write", "runs:read"]);
     const otherWs = await t.json<{ code: string }>(
       `/v1/checkpoints/${ckptId}`,
       {
@@ -525,6 +525,19 @@ describe("Phase 9 Wave 1B wire features", () => {
       },
     );
     expect(otherWs.status).toBe(404);
+    expect(
+      (await t.json(`/v1/checkpoints/${ckptId}`, { token: keyB })).status,
+    ).toBe(404);
+
+    // GET /v1/checkpoints/{id} returns 410 on an expired checkpoint and 404 for unknown
+    const expiredGet = await t.json<{ code: string }>(
+      `/v1/checkpoints/${ckptId}`,
+    );
+    expect([expiredGet.status, expiredGet.body.code]).toEqual([
+      410,
+      "checkpoint_expired",
+    ]);
+    expect((await t.json("/v1/checkpoints/ckpt_missing")).status).toBe(404);
 
     // Run checkpoint PATCH preserves internal metric_name / metric_mode against user clobber
     await seedDataset(t, "ds-run-ckpt", qaRecords(2));
@@ -545,6 +558,12 @@ describe("Phase 9 Wave 1B wire features", () => {
     });
     expect(reg.status).toBe(201);
     const runCkptId = (reg.body as { id: string }).id;
+
+    const fetchedRunCkpt = await t.json<{ id: string; step: number }>(
+      `/v1/checkpoints/${runCkptId}`,
+    );
+    expect(fetchedRunCkpt.status).toBe(200);
+    expect(fetchedRunCkpt.body).toMatchObject({ id: runCkptId, step: 10 });
 
     const patchedRunCkpt = await t.json<{
       metadata: Record<string, unknown>;

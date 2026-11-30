@@ -23,6 +23,7 @@ import { artifactKey } from "./uploads.js";
  * expired ones. Registering one is part of the worker protocol (runs.ts).
  */
 export interface CheckpointService {
+  get(workspaceId: string, checkpointId: string): Promise<Checkpoint>;
   list(
     workspaceId: string,
     runId: string,
@@ -158,6 +159,32 @@ export const createCheckpointService = (
   return {
     applyRetention,
     pinBestAndFinal,
+
+    get: async (workspaceId, checkpointId) => {
+      const checkpoint = await store.artifacts.getCheckpoint(
+        workspaceId,
+        checkpointId,
+      );
+      if (!checkpoint) throw notFound("checkpoint", checkpointId);
+
+      const now = clock.now();
+      const expiredAt =
+        checkpoint.expired_at ??
+        (checkpoint.expires_at !== null &&
+        Date.parse(checkpoint.expires_at) <= now.getTime()
+          ? checkpoint.expires_at
+          : null);
+      if (expiredAt !== null) {
+        throw new ApiError(
+          410,
+          "checkpoint_expired",
+          "Checkpoint expired",
+          `Checkpoint '${checkpointId}' expired at ${expiredAt}.`,
+        );
+      }
+
+      return toPublicCheckpoint(checkpoint, deps.settings.consoleUrl);
+    },
 
     list: async (workspaceId, runId, page) => {
       await loadRun(workspaceId, runId);

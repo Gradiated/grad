@@ -1,5 +1,5 @@
 import type { ApiKey, ApiKeyScope, CreatedApiKey, MediaObject, TrainableModel, UploadMediaRequest, UsageGroupBy, UsageKind, UsageRecord, UsageSummary } from "../generated/models.js";
-import type { RequestOptions } from "../transport.js";
+import { NotFoundError, type RequestOptions } from "../transport.js";
 import type { Core } from "../core.js";
 import { Paginator } from "../pagination.js";
 
@@ -10,6 +10,30 @@ export class ModelsResource {
   async list(options?: RequestOptions): Promise<TrainableModel[]> {
     return (await this.core.api.listBaseModels(options)).data;
   }
+
+  /** One catalog model by id; throws `NotFoundError` (`model_not_found`) if the server does not offer it. */
+  async get(modelId: string, options?: RequestOptions): Promise<TrainableModel> {
+    const models = await this.list(options);
+    const found = models.find((m) => m.id === modelId);
+    if (found !== undefined) return found;
+
+    const baseURL = await this.core.baseURL();
+    const detail = `Model '${modelId}' is not in this server's catalog (see grad.models.list()).`;
+    throw new NotFoundError(detail, {
+      status: 404,
+      code: "model_not_found",
+      title: "Model not found",
+      detail,
+      type: "https://gradiated.com/problems/model_not_found",
+      requestId: undefined,
+      method: "GET",
+      url: `${baseURL}/v1/base-models`,
+      headers: new Headers(),
+      body: undefined,
+      fieldErrors: [],
+      retryAfterMs: undefined,
+    });
+  }
 }
 
 export class KeysResource {
@@ -18,6 +42,11 @@ export class KeysResource {
   /** Mints a scoped key; `secret` is shown only once. */
   create(input: { name: string; scopes: ApiKeyScope[] }, options?: RequestOptions): Promise<CreatedApiKey> {
     return this.core.api.createApiKey(input, options);
+  }
+
+  /** Fetches a workspace API key by id (metadata only). */
+  get(id: string, options?: RequestOptions): Promise<ApiKey> {
+    return this.core.api.getApiKey(id, options);
   }
 
   list(options: { limit?: number } & RequestOptions = {}): Paginator<ApiKey> {

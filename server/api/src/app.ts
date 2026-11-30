@@ -9,6 +9,7 @@ import { ApiError, bodyInvalid, parseBearer } from "./errors.js";
 import { largeBodyGate, unauthenticatedGuard } from "./http-guards.js";
 import { documentIdempotencyHeader } from "./idempotency.js";
 import { registerArtifactRoutes } from "./routes/artifacts.js";
+import { registerBaseModelRoutes } from "./routes/base-models.js";
 import { registerCheckpointRoutes } from "./routes/checkpoints.js";
 import { registerDatasetRoutes } from "./routes/datasets.js";
 import { registerEvalRoutes } from "./routes/evals.js";
@@ -19,7 +20,7 @@ import {
   securityHeaders,
   type AppEnv,
 } from "./routes/helpers.js";
-import { registerModelsAndKeysRoutes } from "./routes/keys.js";
+import { registerKeyRoutes } from "./routes/keys.js";
 import { registerMediaRoutes } from "./routes/media.js";
 import { registerRunRoutes } from "./routes/runs.js";
 import { registerSecretRoutes } from "./routes/secrets.js";
@@ -319,7 +320,8 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
 
   documentIdempotencyHeader(app);
 
-  registerModelsAndKeysRoutes(app, deps);
+  registerBaseModelRoutes(app, deps);
+  registerKeyRoutes(app, deps);
   registerDatasetRoutes(app, services);
   registerRunRoutes(app, deps, services);
   registerCheckpointRoutes(app, services);

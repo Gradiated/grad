@@ -11,13 +11,15 @@ use std::time::{Duration, Instant};
 use super::{
     in_range, more_hint, on_interrupt, page, positive, resolve_run, resolve_run_to_change, Ctx,
 };
-use crate::cli::{CheckpointsCmd, RunsCmd, TrainArgs};
-use crate::output::{self, compact, num, opt, pct, thousands, usd, when, CliError, CliResult, Out};
+use crate::cli::{CheckpointsCmd, RunSpecArgs, RunsCmd, TrainArgs};
+use crate::output::{
+    self, bytes, compact, num, opt, pct, thousands, usd, when, CliError, CliResult, Out,
+};
 use crate::trainfile::{self, RunFile};
 use crate::tui;
 
 /// Merge `-f FILE` with flags (flags win) into a typed request.
-pub fn build_request(a: &TrainArgs) -> CliResult<PlanRunRequest> {
+pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
     let mut rf = match &a.file {
         Some(p) => trainfile::parse(p)?,
         None => RunFile::default(),
@@ -130,7 +132,7 @@ pub fn build_request(a: &TrainArgs) -> CliResult<PlanRunRequest> {
     trainfile::build_request(rf)
 }
 
-fn print_plan(out: &Out, req: &PlanRunRequest, plan: &PlanRunResponse) {
+fn print_plan(out: &Out, req: &PlanRunRequest, plan: &PlanRunResponse, from_flag: bool) {
     let rc = &plan.resolved_config;
     out.line(format!(
         "Plan for {} ({} on {}, dataset {} v{})",
@@ -241,7 +243,11 @@ fn print_plan(out: &Out, req: &PlanRunRequest, plan: &PlanRunResponse) {
             out.line(format!("    - {}", w));
         }
     }
-    out.line("  Start it by re-running without --dry-run (add --wait to follow it).");
+    if from_flag {
+        out.line("  Start it by re-running without --plan (add --wait to follow it).");
+    } else {
+        out.line("  Start it with `grad runs create` or `grad train` (add --wait to follow it).");
+    }
 }
 
 fn compact_json(v: &Value) -> String {
@@ -264,15 +270,22 @@ fn compact_json(v: &Value) -> String {
     }
 }
 
-pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
-    let req = build_request(&a)?;
+pub async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
+    let req = build_request(&spec)?;
     let c = ctx.client().await?;
     let out = &ctx.out;
-    if a.dry_run {
-        let plan = c.runs().plan(&req).await?;
-        print_plan(out, &req, &plan);
-        return out.done(&plan);
+    let plan = c.runs().plan(&req).await?;
+    print_plan(out, &req, &plan, from_flag);
+    out.done(&plan)
+}
+
+pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
+    if a.plan {
+        return plan(ctx, a.spec, true).await;
     }
+    let req = build_request(&a.spec)?;
+    let c = ctx.client().await?;
+    let out = &ctx.out;
     if a.wait && !out.json {
         match c.datasets().get(&req.dataset).await {
             Ok(d) => out.line(format!(
@@ -545,7 +558,7 @@ async fn follow_run(ctx: &Ctx, c: &Client, run: &Run, timeout: Duration) -> CliR
                 ),
                 RunStatus::Cancelled => format!("Resume it with: grad runs resume {}", r.id),
                 _ => format!(
-                    "Inspect it with `grad runs inspect {}`; resume from the last checkpoint with `grad runs resume {}`",
+                    "Inspect it with `grad runs get {}`; resume from the last checkpoint with `grad runs resume {}`",
                     r.id, r.id
                 ),
             });
@@ -1050,9 +1063,15 @@ const METRIC_HEADERS: [&str; 7] = [
 ];
 
 pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
+    match action {
+        RunsCmd::Plan(spec) => return plan(ctx, *spec, false).await,
+        RunsCmd::Create(args) => return train(ctx, *args).await,
+        _ => {}
+    }
     let c = ctx.client().await?;
     let out = &ctx.out;
     match action {
+        RunsCmd::Plan(_) | RunsCmd::Create(_) => unreachable!(),
         RunsCmd::List {
             status,
             search,
@@ -1097,7 +1116,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             );
             out.done(&n)
         }
-        RunsCmd::Inspect { run, yaml } => {
+        RunsCmd::Get { run, yaml } => {
             let r = resolve_run(&c, out, &run).await?;
             if yaml {
                 let text = trainfile::export(&r)?;
@@ -1110,7 +1129,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             print_run(out, &r);
             out.done(&r)
         }
-        RunsCmd::Logs {
+        RunsCmd::Metrics {
             run,
             follow,
             after_step,
@@ -1210,6 +1229,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             latest,
             max_cost_usd,
             wait,
+            timeout,
         } => {
             let cap = positive(max_cost_usd, "--max-cost-usd")?;
             let r = resolve_run_to_change(&c, &run, latest, "resume", |r| {
@@ -1227,13 +1247,13 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             if !wait {
                 return out.done(&r);
             }
-            let finished = follow_run(ctx, &c, &r, Duration::from_secs(86_400)).await?;
+            let finished = follow_run(ctx, &c, &r, Duration::from_secs(timeout)).await?;
             let art = report_finished(ctx, &c, &finished).await;
             out.done(&json!({ "run": finished, "artifact": art }))
         }
-        RunsCmd::Checkpoints { run } => {
+        RunsCmd::Checkpoints { run, page: p } => {
             let r = resolve_run(&c, out, &run).await?;
-            let res = c.runs().checkpoints(&r.id, &Default::default()).await?;
+            let res = c.runs().checkpoints(&r.id, &page(&p)).await?;
             out.table(
                 &[
                     "id",
@@ -1288,6 +1308,33 @@ pub async fn checkpoints(ctx: &Ctx, action: CheckpointsCmd) -> CliResult {
     let c = ctx.client().await?;
     let out = &ctx.out;
     match action {
+        CheckpointsCmd::Get { checkpoint } => {
+            let ck = c.checkpoints().get(&checkpoint).await?;
+            let mut rows = vec![
+                ("id", ck.id.clone()),
+                ("step", ck.step.to_string()),
+                ("size", bytes(ck.size_bytes)),
+                (
+                    "expires",
+                    ck.expires_at
+                        .as_deref()
+                        .map(when)
+                        .unwrap_or_else(|| "never".into()),
+                ),
+                ("created", when(&ck.created_at)),
+            ];
+            if let Some(run_id) = &ck.run_id {
+                rows.insert(1, ("run", run_id.clone()));
+            }
+            if let Some(trainer_id) = &ck.trainer_id {
+                rows.insert(1, ("trainer", trainer_id.clone()));
+            }
+            if let Some(url) = &ck.console_url {
+                rows.push(("console", url.clone()));
+            }
+            out.kv(&rows);
+            out.done(&ck)
+        }
         CheckpointsCmd::Update {
             checkpoint,
             ttl_s,
@@ -1521,7 +1568,7 @@ mod tests {
 
     #[test]
     fn flags_override_the_run_file() {
-        let a = TrainArgs {
+        let a = RunSpecArgs {
             dataset: Some("d".into()),
             name: Some("n".into()),
             recipe: Some("router".into()),
@@ -1552,9 +1599,9 @@ mod tests {
         );
         assert_eq!(v["max_cost_usd"], json!(3.0));
         // --rubric takes a score name, or a rubric file (as grad eval does).
-        let named = TrainArgs {
+        let named = RunSpecArgs {
             rubric: Some("resolved".into()),
-            ..TrainArgs {
+            ..RunSpecArgs {
                 dataset: a.dataset.clone(),
                 name: a.name.clone(),
                 recipe: a.recipe.clone(),
@@ -1572,9 +1619,9 @@ mod tests {
             "- name: ok\n  kind: validator\n  validator: non_empty\n",
         )
         .unwrap();
-        let filed = TrainArgs {
+        let filed = RunSpecArgs {
             rubric: Some(file.display().to_string()),
-            ..TrainArgs {
+            ..RunSpecArgs {
                 dataset: a.dataset.clone(),
                 name: a.name.clone(),
                 recipe: a.recipe.clone(),
@@ -1589,12 +1636,12 @@ mod tests {
             "{}",
             v
         );
-        let bad = TrainArgs {
+        let bad = RunSpecArgs {
             lr: Some("fast".into()),
             ..a
         };
         assert!(build_request(&bad).is_err());
-        let neg = TrainArgs {
+        let neg = RunSpecArgs {
             dataset: Some("d".into()),
             name: Some("n".into()),
             recipe: Some("sft".into()),

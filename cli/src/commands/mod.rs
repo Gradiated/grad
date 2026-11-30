@@ -167,7 +167,7 @@ pub async fn resolve_eval(c: &Client, out: &Out, arg: &str) -> CliResult<String>
             "eval_not_found",
             format!("no eval with id or name '{}'", arg),
         )
-        .hint("List evals with `grad eval list`."));
+        .hint("List evals with `grad evals list`."));
     };
     if named.len() > 1 {
         out.warn(format!(

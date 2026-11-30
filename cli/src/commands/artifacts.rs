@@ -1,4 +1,4 @@
-//! `grad artifacts`: list, inspect, download, upload and import.
+//! `grad artifacts`: list, get, download, upload and import.
 
 use std::time::Duration;
 
@@ -79,7 +79,7 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
             );
             out.done(&res)
         }
-        ArtifactsCmd::Inspect { reference } => {
+        ArtifactsCmd::Get { reference } => {
             let a = c.artifacts().get(&reference).await?;
             print_artifact(out, &a);
             out.done(&a)
@@ -197,7 +197,30 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
                 .await?;
             finish_import(ctx, &c, job, &import.wait).await
         }
-        ArtifactsCmd::ImportStatus { id } => {
+        ArtifactsCmd::ListImports { status, page: p } => {
+            let res = c
+                .artifacts()
+                .list_imports(status.as_deref(), &page(&p))
+                .await?;
+            out.table(
+                &["id", "name", "status", "base model", "artifact", "created"],
+                res.data
+                    .iter()
+                    .map(|j| {
+                        vec![
+                            j.id.clone(),
+                            j.name.clone(),
+                            j.status.to_string(),
+                            j.base_model.clone(),
+                            j.artifact_id.clone().unwrap_or_else(|| "-".into()),
+                            when(&j.created_at),
+                        ]
+                    })
+                    .collect(),
+            );
+            out.done(&res)
+        }
+        ArtifactsCmd::GetImport { id } => {
             let j = c.artifacts().get_import(&id).await?;
             out.kv(&[
                 ("id", j.id.clone()),
@@ -212,6 +235,13 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
                 ("error", j.error.clone().unwrap_or_else(|| "-".into())),
             ]);
             out.done(&j)
+        }
+        ArtifactsCmd::WaitImport { id, timeout } => {
+            let opts = WaitOptions::default().timeout(Duration::from_secs(timeout));
+            let a = c.artifacts().wait_import(&id, &opts).await?;
+            out.line(format!("✓ Registered artifact {}", a.reference()));
+            print_artifact(out, &a);
+            out.done(&a)
         }
     }
 }
@@ -229,7 +259,7 @@ async fn finish_import(
             job.id, job.name
         ));
         out.line(format!(
-            "  Check it with: grad artifacts import-status {}",
+            "  Check it with: grad artifacts get-import {}",
             job.id
         ));
         return out.done(&job);

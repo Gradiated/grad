@@ -161,10 +161,13 @@ func TestArtifactsGetListAndHelpers(t *testing.T) {
 func TestKeysModels(t *testing.T) {
 	ctx := context.Background()
 	f := newFake(t, map[string]route{
-		"POST /v1/keys":         jsonBody(201, wire(t, "api-key-created.json")),
-		"GET /v1/keys":          jsonBody(200, wire(t, "api-keys-page.json")),
-		"DELETE /v1/keys/key_1": jsonValue(200, wireMap(t, "api-key-created.json")["key"]),
-		"GET /v1/base-models":   jsonBody(200, wire(t, "models.json")),
+		"POST /v1/keys":              jsonBody(201, wire(t, "api-key-created.json")),
+		"GET /v1/keys":               jsonBody(200, wire(t, "api-keys-page.json")),
+		"GET /v1/keys/key_1":         jsonValue(200, wireMap(t, "api-key-created.json")["key"]),
+		"DELETE /v1/keys/key_1":      jsonValue(200, wireMap(t, "api-key-created.json")["key"]),
+		"GET /v1/base-models":        jsonBody(200, wire(t, "models.json")),
+		"GET /v1/checkpoints/ckpt_1": jsonValue(200, map[string]any{"id": "ckpt_1", "step": 10, "size_bytes": 1024, "created_at": "2026-11-28T00:00:00Z"}),
+		"GET /v1/artifact-imports":   jsonValue(200, map[string]any{"data": []any{map[string]any{"id": "aimp_1", "name": "my-lora", "status": "completed", "base_model": "qwen/qwen3-8b", "format": "peft_lora", "attempt": 1, "created_at": "2026-11-28T00:00:00Z", "updated_at": "2026-11-28T00:00:01Z"}}, "next_cursor": nil}),
 	})
 	c, _ := f.client()
 
@@ -175,11 +178,20 @@ func TestKeysModels(t *testing.T) {
 	if body := f.last("POST", "/v1/keys").JSON(t); len(body["scopes"].([]any)) != 2 {
 		t.Fatalf("key body %v", body)
 	}
+	if got, err := c.Keys.Get(ctx, "key_1"); err != nil || got.ID == "" {
+		t.Fatalf("keys.get %v", err)
+	}
 	if keys, err := grad.Collect(c.Keys.List(ctx)); err != nil || len(keys) == 0 {
 		t.Fatalf("keys %v", err)
 	}
 	if _, err := c.Keys.Revoke(ctx, "key_1"); err != nil {
 		t.Fatal(err)
+	}
+	if ck, err := c.Checkpoints.Get(ctx, "ckpt_1"); err != nil || ck.ID != "ckpt_1" {
+		t.Fatalf("checkpoints.get %v", err)
+	}
+	if imps, err := grad.Collect(c.Artifacts.ListImports(ctx, grad.ArtifactImportListOptions{Status: []grad.ImportStatus{"completed"}})); err != nil || len(imps) != 1 || imps[0].ID != "aimp_1" {
+		t.Fatalf("artifacts.listImports %v %v", imps, err)
 	}
 	models, err := c.Models.List(ctx)
 	if err != nil || len(models) < 2 {
@@ -233,6 +245,8 @@ func TestEverythingSurfacesConfigErrors(t *testing.T) {
 	check("get import", err)
 	_, err = c.Models.List(ctx)
 	check("models", err)
+	_, err = c.Models.Get(ctx, "qwen/qwen3-8b")
+	check("models get", err)
 	_, err = c.Keys.Create(ctx, "k")
 	check("key", err)
 	_, err = c.Keys.Revoke(ctx, "k")
@@ -261,5 +275,26 @@ func TestEverythingSurfacesConfigErrors(t *testing.T) {
 		"keys":      func() error { _, err := grad.Collect(c.Keys.List(ctx)); return err },
 	} {
 		check(name, seq())
+	}
+}
+
+func TestModelsGetFoundAndNotFound(t *testing.T) {
+	ctx := context.Background()
+	f := newFake(t, map[string]route{
+		"GET /v1/base-models": jsonBody(200, wire(t, "models.json")),
+	})
+	c, _ := f.client()
+	models, err := c.Models.List(ctx)
+	if err != nil || len(models) == 0 {
+		t.Fatalf("list: %v %d", err, len(models))
+	}
+	got, err := c.Models.Get(ctx, models[0].ID)
+	if err != nil || got.ID != models[0].ID {
+		t.Fatalf("get: %+v %v", got, err)
+	}
+	_, err = c.Models.Get(ctx, "no/such-model")
+	var nf *grad.NotFoundError
+	if !errors.As(err, &nf) || nf.Code != "model_not_found" {
+		t.Fatalf("missing model err: %T %v", err, err)
 	}
 }

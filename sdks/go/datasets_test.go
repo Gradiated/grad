@@ -61,6 +61,9 @@ func TestDatasetsCreateGetListPushRecordsRender(t *testing.T) {
 	if n, err := got.Count(ctx); err != nil || n != 3 {
 		t.Fatalf("count %d %v", n, err)
 	}
+	if n, err := c.Datasets.Count(ctx, "support-prod"); err != nil || n != 3 {
+		t.Fatalf("service count %d %v", n, err)
+	}
 
 	traj := grad.TrajectoryFromMessages([]grad.Message{{Role: "user", Content: "hi"}, {Role: "assistant", Content: "hello"}}, grad.WithSessionID("s1"), grad.WithGroupID("g"), grad.WithMetadata(map[string]any{"model": "m"}))
 	traj.Scores["tests_passed"] = 1.0
@@ -358,5 +361,11 @@ func TestUploadRetriesAndRewindsTheFile(t *testing.T) {
 	}
 	if len(clk.Sleeps()) != 1 {
 		t.Fatalf("retry sleeps %v", clk.Sleeps())
+	}
+	if _, err := c.Datasets.ImportFile(ctx, "support-prod", path).Result(); err != nil {
+		t.Fatal(err)
+	}
+	if len(bodies) != 3 {
+		t.Fatalf("service ImportFile upload attempts %d, want 3", len(bodies))
 	}
 }

@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from .._transport import Transport
 
-__all__ = ["GeneratedApiClient", "GradApiError", "LIST_API_KEYS_LIMIT_MAX", "LIST_ARTIFACTS_LIMIT_MAX", "LIST_DATASETS_LIMIT_MAX", "LIST_DATASET_RECORDS_LIMIT_MAX", "LIST_EVALS_LIMIT_MAX", "LIST_EVAL_FAILURES_LIMIT_MAX", "LIST_EVAL_OUTPUTS_LIMIT_MAX", "LIST_EVAL_RESULTS_LIMIT_MAX", "LIST_IMPORTS_LIMIT_MAX", "LIST_RUNS_LIMIT_MAX", "LIST_RUN_CHECKPOINTS_LIMIT_MAX", "LIST_RUN_EVENTS_LIMIT_MAX", "LIST_RUN_METRICS_LIMIT_MAX", "LIST_RUN_METRICS_MAX_POINTS_MAX", "LIST_SECRETS_LIMIT_MAX", "LIST_SOURCES_LIMIT_MAX", "LIST_TRAINERS_LIMIT_MAX", "LIST_TRAINER_OPS_LIMIT_MAX", "LIST_USAGE_LIMIT_MAX", "OPERATIONS", "SCHEMA_ENUMS", "SCHEMA_FIELDS"]
+__all__ = ["GeneratedApiClient", "GradApiError", "LIST_API_KEYS_LIMIT_MAX", "LIST_ARTIFACTS_LIMIT_MAX", "LIST_ARTIFACT_IMPORTS_LIMIT_MAX", "LIST_DATASETS_LIMIT_MAX", "LIST_DATASET_RECORDS_LIMIT_MAX", "LIST_EVALS_LIMIT_MAX", "LIST_EVAL_FAILURES_LIMIT_MAX", "LIST_EVAL_OUTPUTS_LIMIT_MAX", "LIST_EVAL_RESULTS_LIMIT_MAX", "LIST_IMPORTS_LIMIT_MAX", "LIST_RUNS_LIMIT_MAX", "LIST_RUN_CHECKPOINTS_LIMIT_MAX", "LIST_RUN_EVENTS_LIMIT_MAX", "LIST_RUN_METRICS_LIMIT_MAX", "LIST_RUN_METRICS_MAX_POINTS_MAX", "LIST_SECRETS_LIMIT_MAX", "LIST_SOURCES_LIMIT_MAX", "LIST_TRAINERS_LIMIT_MAX", "LIST_TRAINER_OPS_LIMIT_MAX", "LIST_USAGE_LIMIT_MAX", "OPERATIONS", "SCHEMA_ENUMS", "SCHEMA_FIELDS"]
 
 AdapterSpec: TypeAlias = "dict[str, Any]"
 
@@ -2388,6 +2388,14 @@ ListApiKeysResponse = TypedDict(
     },
 )
 
+ListArtifactImportsResponse = TypedDict(
+    "ListArtifactImportsResponse",
+    {
+        "data": "list[ArtifactImport]",
+        "next_cursor": "str | None",
+    },
+)
+
 ListArtifactsResponse = TypedDict(
     "ListArtifactsResponse",
     {
@@ -2752,9 +2760,11 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "delete_source": ("DELETE", "/v1/sources/{id}"),
     "download_artifact": ("GET", "/v1/artifacts/{id}/download"),
     "filter_dataset": ("POST", "/v1/datasets/{name}/filter"),
+    "get_api_key": ("GET", "/v1/keys/{id}"),
     "get_artifact": ("GET", "/v1/artifacts/{id}"),
     "get_artifact_download_url": ("GET", "/v1/artifacts/{id}/download-url"),
     "get_artifact_import": ("GET", "/v1/artifact-imports/{id}"),
+    "get_checkpoint": ("GET", "/v1/checkpoints/{id}"),
     "get_dataset": ("GET", "/v1/datasets/{name}"),
     "get_eval": ("GET", "/v1/evals/{id}"),
     "get_import": ("GET", "/v1/imports/{id}"),
@@ -2766,6 +2776,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "get_trainer_op": ("GET", "/v1/trainers/{id}/ops/{op_id}"),
     "get_usage_summary": ("GET", "/v1/usage/summary"),
     "list_api_keys": ("GET", "/v1/keys"),
+    "list_artifact_imports": ("GET", "/v1/artifact-imports"),
     "list_artifacts": ("GET", "/v1/artifacts"),
     "list_base_models": ("GET", "/v1/base-models"),
     "list_dataset_records": ("GET", "/v1/datasets/{name}/records"),
@@ -2817,6 +2828,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
 
 # Page-size maxima from spec/openapi.yaml (the server clamps larger values).
 LIST_API_KEYS_LIMIT_MAX = 200
+LIST_ARTIFACT_IMPORTS_LIMIT_MAX = 200
 LIST_ARTIFACTS_LIMIT_MAX = 200
 LIST_DATASET_RECORDS_LIMIT_MAX = 1000
 LIST_DATASETS_LIMIT_MAX = 200
@@ -2915,6 +2927,10 @@ class GeneratedApiClient:
         """Save a filtered view of a dataset version."""
         return cast("Dataset", self._t.request("POST", f"/v1/datasets/{quote_path_param(name, 'name')}/filter", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
+    def get_api_key(self, id: str, *, timeout: float | None = None) -> ApiKey:
+        """Get a workspace API key by id (metadata only)."""
+        return cast("ApiKey", self._t.request("GET", f"/v1/keys/{quote_path_param(id, 'id')}", timeout=timeout))
+
     def get_artifact(self, id: str, *, timeout: float | None = None) -> Artifact:
         """Get an artifact by id or name@latest."""
         return cast("Artifact", self._t.request("GET", f"/v1/artifacts/{quote_path_param(id, 'id')}", timeout=timeout))
@@ -2926,6 +2942,10 @@ class GeneratedApiClient:
     def get_artifact_import(self, id: str, *, timeout: float | None = None) -> ArtifactImport:
         """Get an artifact import."""
         return cast("ArtifactImport", self._t.request("GET", f"/v1/artifact-imports/{quote_path_param(id, 'id')}", timeout=timeout))
+
+    def get_checkpoint(self, id: str, *, timeout: float | None = None) -> Checkpoint:
+        """Get an active checkpoint by id."""
+        return cast("Checkpoint", self._t.request("GET", f"/v1/checkpoints/{quote_path_param(id, 'id')}", timeout=timeout))
 
     def get_dataset(self, name: str, *, timeout: float | None = None) -> Dataset:
         """Get a dataset by name."""
@@ -2970,6 +2990,10 @@ class GeneratedApiClient:
     def list_api_keys(self, *, limit: int | None = None, cursor: str | None = None, timeout: float | None = None) -> ListApiKeysResponse:
         """List workspace API keys."""
         return cast("ListApiKeysResponse", self._t.request("GET", "/v1/keys", query={"limit": limit, "cursor": cursor}, timeout=timeout))
+
+    def list_artifact_imports(self, *, limit: int | None = None, cursor: str | None = None, status: str | None = None, timeout: float | None = None) -> ListArtifactImportsResponse:
+        """List artifact imports (newest first)."""
+        return cast("ListArtifactImportsResponse", self._t.request("GET", "/v1/artifact-imports", query={"limit": limit, "cursor": cursor, "status": status}, timeout=timeout))
 
     def list_artifacts(self, *, limit: int | None = None, cursor: str | None = None, name: str | None = None, q: str | None = None, timeout: float | None = None) -> ListArtifactsResponse:
         """List immutable artifacts (newest first)."""

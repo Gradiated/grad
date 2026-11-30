@@ -277,6 +277,16 @@ describe("artifact registry: layout, provenance, uploads, imports, pins", () => 
       status: "completed",
       artifact_id: artifact.id,
     });
+    const listedImports = await t.json<{
+      data: Array<{ id: string; status: string }>;
+    }>("/v1/artifact-imports?status=completed");
+    expect(listedImports.status).toBe(200);
+    expect(listedImports.body.data.map((j) => j.id)).toContain(created.body.id);
+    const listedQueued = await t.json<{ data: unknown[] }>(
+      "/v1/artifact-imports?status=queued",
+    );
+    expect(listedQueued.status).toBe(200);
+    expect(listedQueued.body.data).toHaveLength(0);
     // A retried completion answers the same.
     const retry = await worker.call<Json>(
       `/v1/trainer-jobs/${job.id}/complete`,
