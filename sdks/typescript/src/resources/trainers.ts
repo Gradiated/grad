@@ -16,14 +16,15 @@ import type {
   TrainerOpType,
 } from "../generated/models.js";
 import { CODEC } from "../generated/client.js";
-import { APIError, convertKeys, GradError, type RequestOptions } from "../transport.js";
+import { APIConnectionError, APIError, convertKeys, GradError, type RequestOptions } from "../transport.js";
 import type { Core } from "../core.js";
-import { GradUsageError } from "../errors.js";
+import { GradUsageError, WaitTimeoutError } from "../errors.js";
 import { extractMedia } from "../media.js";
 import { Paginator } from "../pagination.js";
 import { isTransient } from "../polling.js";
 import { type losses, type optim } from "../recipes.js";
 import { Artifact, artifactRef, type ArtifactRef } from "./artifacts.js";
+import { Checkpoint } from "./runs.js";
 
 // ---------------------------------------------------------------- tensors
 
@@ -317,8 +318,12 @@ export interface SampleOutput {
     reset: boolean;
     samples: Sample[];
   }[];
+  /** Every prompt's samples, flattened in prompt order (parity with Python's `SampleResult.samples`). */
+  readonly samples: Sample[];
 }
-export type SaveStateOutput = Omit<SaveStateResult, "type">;
+export interface SaveStateOutput {
+  checkpoint: Checkpoint;
+}
 export interface ExportOutput {
   artifact: Artifact;
 }
@@ -328,13 +333,15 @@ export interface RenderOutput {
 
 /** A trainer op that finished `failed`: `code` is the op error's (`trainer_lost`, `invalid_datum`, ...). */
 export class TrainerOpError extends GradError {
+  readonly op: TrainerOp;
   /** The op error's extra fields (`trainer_lost`: `checkpointId`, `step`, `lastAppliedSeq`, as sent). */
   readonly details: Record<string, unknown>;
 
-  constructor(readonly op: TrainerOp) {
+  constructor(op: TrainerOp) {
     const { code, message, ...details } = op.error ?? { code: "op_failed", message: "The op failed." };
     const where = op.seq !== null && op.seq !== undefined ? `seq ${op.seq}` : "sample lane";
     super(`Trainer op ${op.id} (${op.type}, ${where}) failed: ${code}: ${message}`, { code });
+    this.op = op;
     this.details = details;
   }
 }
@@ -358,6 +365,7 @@ export interface SampleStream extends AsyncIterable<SampleDelta> {
  * It is a `PromiseLike`: `await fut` and `Promise.all([a, b])` work like `result()`.
  */
 export class OpFuture<T> implements PromiseLike<T> {
+  readonly type: TrainerOpType;
   #done = false;
   #op: TrainerOp | undefined;
   readonly #promise: Promise<T>;
@@ -368,7 +376,8 @@ export class OpFuture<T> implements PromiseLike<T> {
   #rejectTracked!: (error: unknown) => void;
 
   /** @internal */
-  constructor(readonly type: TrainerOpType) {
+  constructor(type: TrainerOpType) {
+    this.type = type;
     this.#promise = new Promise<T>((resolve, reject) => {
       this.#resolve = resolve;
       this.#reject = reject;
@@ -448,6 +457,8 @@ const SAMPLE_DEADLINE_S = 900;
 const CLOSE_POLL_MS = 1_000;
 /** Consecutive failed long-polls (each already retried by the transport) before the futures fail: about 3 minutes. */
 const MAX_POLL_FAILURES = 20;
+/** Dropped or transiently failed SSE connections before `sampleStream` gives up (matches Python `SampleStream`). */
+const MAX_SAMPLE_STREAM_RECONNECTS = 10;
 
 /** A definite refusal: the server answered 4xx (not 408/429), so the op was not created and its seq is free. */
 const isDefinite = (error: unknown): boolean =>
@@ -469,6 +480,7 @@ export class Trainer {
   readonly #outstanding = new Map<number, Entry>();
   /** Snapshot samples by op id: they have no seq. */
   readonly #lane = new Map<string, Entry>();
+  readonly #entries = new WeakMap<OpFuture<unknown>, Entry>();
   #polling = false;
 
   constructor(core: Core, data: TrainerData) {
@@ -551,49 +563,121 @@ export class Trainer {
   /** @internal */
   _streamSample(future: OpFuture<SampleOutput>, signal?: AbortSignal): SampleStream {
     const core = this.#core;
+    const trainer = this;
     const trainerId = this.id;
     async function* iterate(): AsyncGenerator<SampleDelta, void, undefined> {
       const op = await future._tracked();
       let lastSeq = 0;
       let lastStreamId: readonly [number, number] | undefined;
       let lastEventId: string | undefined;
-      for await (const sse of core.api.streamTrainerOp(trainerId, op.id, { ...(signal ? { signal } : {}) })) {
-        if (!sse.data) continue;
-        const payload = JSON.parse(sse.data) as Record<string, unknown>;
-        const ev = sse.event || "delta";
-        if (ev === "delta") {
-          const rawId = sse.id?.trim() ?? "";
-          let seq: number;
-          const streamMatch = /^(\d+)-(\d+)$/.exec(rawId);
-          if (streamMatch) {
-            const cur: readonly [number, number] = [Number(streamMatch[1]), Number(streamMatch[2])];
-            if (lastStreamId && (cur[0] < lastStreamId[0] || (cur[0] === lastStreamId[0] && cur[1] <= lastStreamId[1]))) {
-              continue;
+      let failures = 0;
+      let connected = false;
+      let lastError: unknown;
+      const onOpen = () => {
+        connected = true;
+      };
+      while (true) {
+        try {
+          for await (const sse of core.api.streamTrainerOp(trainerId, op.id, {
+            ...(signal ? { signal } : {}),
+            onOpen,
+            ...(lastEventId !== undefined ? { lastEventId } : {}),
+          })) {
+            failures = 0;
+            lastError = undefined;
+            if (!sse.data) continue;
+            const payload = JSON.parse(sse.data) as Record<string, unknown>;
+            const ev = sse.event || "delta";
+            if (ev === "delta") {
+              const rawId = sse.id?.trim() ?? "";
+              let seq: number;
+              const streamMatch = /^(\d+)-(\d+)$/.exec(rawId);
+              if (streamMatch) {
+                const cur: readonly [number, number] = [Number(streamMatch[1]), Number(streamMatch[2])];
+                if (lastStreamId && (cur[0] < lastStreamId[0] || (cur[0] === lastStreamId[0] && cur[1] <= lastStreamId[1]))) {
+                  continue;
+                }
+                lastStreamId = cur;
+                lastEventId = rawId;
+                seq = lastSeq + 1;
+              } else if (rawId && /^\d+$/.test(rawId)) {
+                seq = Number(rawId);
+                if (seq <= lastSeq) continue;
+                lastEventId = rawId;
+              } else {
+                if (rawId && rawId === lastEventId) continue;
+                if (rawId) lastEventId = rawId;
+                seq = lastSeq + 1;
+              }
+              lastSeq = seq;
+              yield {
+                index: Number(payload.index ?? 0),
+                text: String(payload.delta_text ?? ""),
+                tokens: Array.isArray(payload.delta_tokens) ? payload.delta_tokens.map(Number) : [],
+                logprobs: Array.isArray(payload.delta_logprobs) ? payload.delta_logprobs.map(Number) : [],
+                done: Boolean(payload.done ?? false),
+                seq,
+              };
+            } else if (ev === "done") {
+              if (
+                typeof payload === "object" &&
+                payload !== null &&
+                ("status" in payload || "result" in payload || "result_url" in payload)
+              ) {
+                const doneOp = convertKeys(CODEC, "TrainerOp", payload, "decode") as TrainerOp;
+                await trainer.#settleFromStream(future, doneOp);
+              }
+              return;
+            } else if (ev === "error") {
+              let errOp: TrainerOp;
+              if (
+                typeof payload === "object" &&
+                payload !== null &&
+                (payload.status === "failed" || (typeof payload.error === "object" && payload.error !== null))
+              ) {
+                errOp = convertKeys(CODEC, "TrainerOp", payload, "decode") as TrainerOp;
+              } else {
+                const base = future.op ?? op;
+                const rawErr =
+                  typeof payload === "object" && payload !== null
+                    ? payload
+                    : { code: "op_failed", message: String(payload) };
+                errOp = {
+                  ...base,
+                  id: op.id,
+                  trainerId,
+                  type: future.type,
+                  status: "failed",
+                  error: {
+                    code: typeof rawErr.code === "string" && rawErr.code !== "" ? rawErr.code : "op_failed",
+                    message: typeof rawErr.message === "string" && rawErr.message !== "" ? rawErr.message : "The op failed.",
+                    ...rawErr,
+                  },
+                };
+              }
+              await trainer.#settleFromStream(future, errOp);
+              throw new TrainerOpError(errOp);
             }
-            lastStreamId = cur;
-            lastEventId = rawId;
-            seq = lastSeq + 1;
-          } else if (rawId && /^\d+$/.test(rawId)) {
-            seq = Number(rawId);
-            if (seq <= lastSeq) continue;
-            lastEventId = rawId;
-          } else {
-            if (rawId && rawId === lastEventId) continue;
-            if (rawId) lastEventId = rawId;
-            seq = lastSeq + 1;
           }
-          lastSeq = seq;
-          yield {
-            index: Number(payload.index ?? 0),
-            text: String(payload.delta_text ?? ""),
-            tokens: Array.isArray(payload.delta_tokens) ? payload.delta_tokens.map(Number) : [],
-            logprobs: Array.isArray(payload.delta_logprobs) ? payload.delta_logprobs.map(Number) : [],
-            done: Boolean(payload.done ?? false),
-            seq,
-          };
-        } else if (ev === "done" || ev === "error") {
-          return;
+          if (future.done) {
+            await future.result();
+            return;
+          }
+        } catch (error) {
+          if (error instanceof TrainerOpError) throw error;
+          if (signal?.aborted || !connected || !isTransient(error)) throw error;
+          lastError = error;
         }
+        failures += 1;
+        if (failures > MAX_SAMPLE_STREAM_RECONNECTS) {
+          throw (
+            lastError ??
+            new APIConnectionError(`Lost the sample stream for op ${op.id} ${failures} times in a row.`, {
+              code: "connection_error",
+            })
+          );
+        }
+        await core.poll.sleep(Math.min(250 * failures, 2_000), signal);
       }
     }
     return {
@@ -601,6 +685,16 @@ export class Trainer {
       [Symbol.asyncIterator]: () => iterate(),
       result: () => future.result(),
     };
+  }
+
+  async #settleFromStream(future: OpFuture<SampleOutput>, op: TrainerOp): Promise<void> {
+    if (op.seq !== null && op.seq !== undefined) this.#outstanding.delete(op.seq);
+    this.#lane.delete(op.id);
+    const entry = this.#entries.get(future as OpFuture<unknown>) ?? {
+      future: future as OpFuture<unknown>,
+      decode: (r: unknown) => decodeSample(r),
+    };
+    await this.#settle(entry, op);
   }
 
   /**
@@ -629,6 +723,7 @@ export class Trainer {
   _submitLane(snapshotSeq: Promise<number>, body: Record<string, unknown>, media: MediaItem[][] = []): OpFuture<SampleOutput> {
     const future = new OpFuture<SampleOutput>("sample");
     const entry: Entry = { future: future as OpFuture<unknown>, decode: (r) => decodeSample(r, media) };
+    this.#entries.set(entry.future, entry);
     void (async () => {
       try {
         const seq = await snapshotSeq;
@@ -660,7 +755,7 @@ export class Trainer {
     return this.#core;
   }
 
-  /** Saves the full state (weights, AdamW state, pending gradients, step) as a checkpoint to resume from. */
+  /** Saves the full state (weights, AdamW state, pending gradients, step) as a bound Checkpoint to resume from, update, or promote. */
   saveState(options: { name?: string; ttlS?: number | null; metadata?: Record<string, unknown> } = {}): OpFuture<SaveStateOutput> {
     return this.#submit(
       "save_state",
@@ -669,7 +764,28 @@ export class Trainer {
         ...(options.ttlS !== undefined ? { ttlS: options.ttlS } : {}),
         ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
       }),
-      (r) => strip(r as SaveStateResult),
+      (r) => {
+        const raw = (r as SaveStateResult).checkpoint;
+        return {
+          checkpoint: new Checkpoint(this.#core, {
+            workspaceId: "",
+            runId: null,
+            trainerId: this.id,
+            attempt: 0,
+            evalScore: null,
+            format: null,
+            sha256: "",
+            sizeBytes: 0,
+            metadata: raw.metadata ?? {},
+            best: false,
+            final: false,
+            expiresAt: raw.expiresAt ?? null,
+            createdAt: "",
+            id: raw.id,
+            step: raw.step,
+          }),
+        };
+      },
     );
   }
 
@@ -697,18 +813,36 @@ export class Trainer {
   /**
    * Closes the trainer once every op method called so far has been sent: the server runs them,
    * saves the final state (`lastCheckpoint`) and releases the GPU, and this waits until it has
-   * (`status` closed or failed; `signal` stops waiting, not closing). `abort: true` fails the
-   * ops the worker has not taken yet instead and returns at once (the ones it took finish). Idempotent. Pending futures still resolve.
+   * (`status` closed or failed; `signal` stops waiting, not closing; `timeoutMs` bounds the total wait).
+   * `abort: true` fails the ops the worker has not taken yet instead and returns at once (the ones it took finish).
+   * Idempotent. Pending futures still resolve.
    */
-  async close(options: { abort?: boolean } & RequestOptions = {}): Promise<this> {
-    const { abort, ...request } = options;
+  async close(options: { abort?: boolean; timeoutMs?: number } & RequestOptions = {}): Promise<this> {
+    const { abort, timeoutMs, ...request } = options;
+    const deadline = timeoutMs !== undefined ? this.#core.poll.now() + timeoutMs : undefined;
+    const remaining = (): number | undefined => {
+      if (deadline === undefined) return undefined;
+      const left = deadline - this.#core.poll.now();
+      if (left <= 0) throw new WaitTimeoutError(`trainer ${this.id} to close`, timeoutMs as number);
+      return left;
+    };
+    const reqWithBudget = (left: number | undefined): RequestOptions =>
+      left === undefined ? request : { ...request, timeoutMs: left };
     await this.#tail;
-    Object.assign(this, await this.#core.api.closeTrainer(this.id, { abort: abort ?? false }, request));
+    const firstLeft = remaining();
+    Object.assign(this, await this.#core.api.closeTrainer(this.id, { abort: abort ?? false }, reqWithBudget(firstLeft)));
     while (!abort && this.status !== "closed" && this.status !== "failed") {
-      await this.#core.poll.sleep(CLOSE_POLL_MS, request.signal);
-      await this.refresh(request);
+      const left = remaining();
+      const sleepMs = left === undefined ? CLOSE_POLL_MS : Math.min(CLOSE_POLL_MS, left);
+      await this.#core.poll.sleep(sleepMs, request.signal);
+      const refreshLeft = remaining();
+      await this.refresh(reqWithBudget(refreshLeft));
     }
     return this;
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 
   #submit<T>(
@@ -725,6 +859,7 @@ export class Trainer {
       return future;
     }
     const entry: Entry = { future: future as OpFuture<unknown>, decode };
+    this.#entries.set(entry.future, entry);
     this.#tail = this.#tail.then(() => this.#post(type, payload, entry));
     return future;
   }
@@ -967,6 +1102,8 @@ type SampleOutputWire = {
   }[];
 };
 
+export type SampleWeights = string | Checkpoint | Artifact | SaveStateOutput | ExportOutput;
+
 export interface SampleOptions {
   maxTokens: number;
   numSamples?: number;
@@ -977,29 +1114,47 @@ export interface SampleOptions {
   promptLogprobs?: boolean;
   stop?: (string | number)[];
   seed?: number;
-  /** Weights selector (`"current"`, `"base"`, `"initial"`, or on `mode: "sample"` sessions `"checkpoint:<id>"` / `"artifact:<id>"`). */
-  weights?: string;
+  /** Weights selector (`"current"`, `"base"`, `"initial"`, `"checkpoint:<id>"`, `"artifact:<id>"`, or a `Checkpoint`, `Artifact`, `SaveStateOutput`, or `ExportOutput`). */
+  weights?: SampleWeights;
   /** Stream token-by-token deltas over `GET /v1/trainers/{id}/ops/{op_id}/stream`. */
   stream?: boolean;
 }
 
-const sampleBody = (prompts: readonly PromptInput[] | TokenArray, options: SampleOptions): Record<string, unknown> => ({
-  prompts: onePrompt(prompts) ? [encodePrompt(prompts, 0)] : (prompts as readonly PromptInput[]).map(encodePrompt),
-  numSamples: options.numSamples ?? 1,
-  maxTokens: options.maxTokens,
-  temperature: options.temperature ?? 1,
-  topP: options.topP ?? 1,
-  ...(options.topK !== undefined && options.topK !== null ? { topK: options.topK } : {}),
-  ...(options.topLogprobs !== undefined && options.topLogprobs !== 0 ? { topLogprobs: options.topLogprobs } : {}),
-  ...(options.promptLogprobs ? { promptLogprobs: true } : {}),
-  ...(options.stop !== undefined ? { stop: options.stop } : {}),
-  ...(options.seed !== undefined ? { seed: options.seed } : {}),
-  ...(options.weights !== undefined ? { weights: options.weights } : {}),
-  ...(options.stream ? { stream: true } : {}),
-});
+const resolveSampleWeights = (weights: SampleWeights | undefined): string | undefined => {
+  if (weights === undefined) return undefined;
+  if (typeof weights === "string") return weights;
+  if (weights instanceof Checkpoint) return `checkpoint:${weights.id}`;
+  if (weights instanceof Artifact) return `artifact:${weights.id}`;
+  if (typeof weights === "object" && weights !== null) {
+    if ("checkpoint" in weights && weights.checkpoint?.id) return `checkpoint:${weights.checkpoint.id}`;
+    if ("artifact" in weights && weights.artifact?.id) return `artifact:${weights.artifact.id}`;
+  }
+  throw new GradUsageError(
+    "weights must be 'current', 'base', 'initial', 'checkpoint:<id>', 'artifact:<id>', Checkpoint, Artifact, SaveStateOutput, or ExportOutput.",
+    "invalid_weights",
+  );
+};
 
-const decodeSample = (r: unknown, promptMedia: readonly MediaItem[][] = []): SampleOutput => ({
-  results: (r as SampleOutputWire).results.map((res, idx) => {
+const sampleBody = (prompts: readonly PromptInput[] | TokenArray, options: SampleOptions): Record<string, unknown> => {
+  const weights = resolveSampleWeights(options.weights);
+  return {
+    prompts: onePrompt(prompts) ? [encodePrompt(prompts, 0)] : (prompts as readonly PromptInput[]).map(encodePrompt),
+    numSamples: options.numSamples ?? 1,
+    maxTokens: options.maxTokens,
+    temperature: options.temperature ?? 1,
+    topP: options.topP ?? 1,
+    ...(options.topK !== undefined && options.topK !== null ? { topK: options.topK } : {}),
+    ...(options.topLogprobs !== undefined && options.topLogprobs !== 0 ? { topLogprobs: options.topLogprobs } : {}),
+    ...(options.promptLogprobs ? { promptLogprobs: true } : {}),
+    ...(options.stop !== undefined ? { stop: options.stop } : {}),
+    ...(options.seed !== undefined ? { seed: options.seed } : {}),
+    ...(weights !== undefined ? { weights } : {}),
+    ...(options.stream ? { stream: true } : {}),
+  };
+};
+
+const decodeSample = (r: unknown, promptMedia: readonly MediaItem[][] = []): SampleOutput => {
+  const results = (r as SampleOutputWire).results.map((res, idx) => {
     const media = promptMedia[idx];
     return {
       promptTokens: ints(res.promptTokens),
@@ -1016,8 +1171,15 @@ const decodeSample = (r: unknown, promptMedia: readonly MediaItem[][] = []): Sam
         parsed: s.parsed ?? true,
       })),
     };
-  }),
-});
+  });
+  const out = { results } as SampleOutput;
+  Object.defineProperty(out, "samples", {
+    get: (): Sample[] => results.flatMap((item) => item.samples),
+    enumerable: false,
+    configurable: true,
+  });
+  return out;
+};
 
 const randomKey = (): string => {
   const bytes = new Uint8Array(16);
@@ -1032,16 +1194,18 @@ const randomKey = (): string => {
  * `{ continue: { tokens, messages } }` prompts. Release it when done.
  */
 export class Snapshot {
+  readonly trainer: Trainer;
+  readonly op: OpFuture<{ seq: number; step: number }>;
+  readonly posted: Promise<number>;
   /** The snapshot op's seq (its id in the trainer), once its POST is answered. */
   seq: number | undefined;
   #released = false;
 
   /** @internal */
-  constructor(
-    readonly trainer: Trainer,
-    readonly op: OpFuture<{ seq: number; step: number }>,
-    readonly posted: Promise<number>,
-  ) {
+  constructor(trainer: Trainer, op: OpFuture<{ seq: number; step: number }>, posted: Promise<number>) {
+    this.trainer = trainer;
+    this.op = op;
+    this.posted = posted;
     void posted.then((seq) => {
       this.seq = seq;
     }, () => {});
@@ -1179,14 +1343,18 @@ const trainerBody = (options: TrainerOptions, withAdapter: boolean) => {
 
 export type OpenSamplerParams =
   | ({ model: string | ArtifactRef | ExportOutput; checkpoint?: undefined } & Omit<TrainerOptions, "mode" | "adapter" | "autosaveEvery" | "checkpointTtlS">)
-  | ({ checkpoint: string | { id: string } | SaveStateOutput; model?: undefined } & Omit<TrainerOptions, "mode" | "adapter" | "autosaveEvery" | "checkpointTtlS">);
+  | ({ checkpoint: string | { id: string } | { checkpoint: { id: string } } | SaveStateOutput; model?: undefined } & Omit<TrainerOptions, "mode" | "adapter" | "autosaveEvery" | "checkpointTtlS">);
 
 /**
  * Decoupled sample-only client wrapping a `mode: "sample"` trainer.
  * Allocates no optimizer or gradient buffers; supports `await using sampler = await grad.openSampler(...)`.
  */
 export class SamplingClient {
-  constructor(readonly trainer: Trainer) {}
+  readonly trainer: Trainer;
+
+  constructor(trainer: Trainer) {
+    this.trainer = trainer;
+  }
 
   get id(): string {
     return this.trainer.id;
@@ -1256,7 +1424,11 @@ export class SamplingClient {
 }
 
 export class TrainersResource {
-  constructor(private readonly core: Core) {}
+  private readonly core: Core;
+
+  constructor(core: Core) {
+    this.core = core;
+  }
 
   /**
    * Starts a trainer (queued until a GPU worker loads it; ops can be sent right away). `model` is
@@ -1272,7 +1444,7 @@ export class TrainersResource {
   }
 
   /** A new trainer from a saved state (`saveState()`, an autosave, or a lost trainer's checkpoint): weights, AdamW state, pending gradients and step. */
-  async resume(checkpoint: string | { id: string } | SaveStateOutput, params: Omit<TrainerOptions, "adapter">, options?: RequestOptions): Promise<Trainer> {
+  async resume(checkpoint: string | { id: string } | { checkpoint: { id: string } } | SaveStateOutput, params: Omit<TrainerOptions, "adapter">, options?: RequestOptions): Promise<Trainer> {
     const fromCheckpoint = typeof checkpoint === "string" ? checkpoint : "checkpoint" in checkpoint ? checkpoint.checkpoint.id : checkpoint.id;
     return new Trainer(this.core, await this.core.api.createTrainer({ fromCheckpoint, ...trainerBody(params, false) }, options));
   }

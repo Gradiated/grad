@@ -63,11 +63,16 @@ export const collect = async <T>(source: AsyncIterable<Page<T>>, maxItems = DEFA
  */
 export class Paginator<T> implements PromiseLike<Page<T>>, AsyncIterable<T> {
   private first: Promise<Page<T>> | undefined;
+  private readonly fetchPage: (cursor: string | undefined) => Promise<Page<T>>;
+  private readonly signal: AbortSignal | undefined;
 
   constructor(
-    private readonly fetchPage: (cursor: string | undefined) => Promise<Page<T>>,
-    private readonly signal?: AbortSignal | undefined,
-  ) {}
+    fetchPage: (cursor: string | undefined) => Promise<Page<T>>,
+    signal?: AbortSignal | undefined,
+  ) {
+    this.fetchPage = fetchPage;
+    this.signal = signal;
+  }
 
   private firstPage(): Promise<Page<T>> {
     this.first ??= this.fetchPage(undefined);

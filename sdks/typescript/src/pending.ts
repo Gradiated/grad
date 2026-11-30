@@ -3,7 +3,11 @@
  * block until it finishes (`grad.runs.create({...}).wait()`).
  */
 export class Pending<T extends { wait(options?: O): Promise<R> }, R, O> implements PromiseLike<T> {
-  constructor(private readonly promise: Promise<T>) {}
+  private readonly promise: Promise<T>;
+
+  constructor(promise: Promise<T>) {
+    this.promise = promise;
+  }
 
   then<R1 = T, R2 = never>(
     onfulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,

@@ -50,11 +50,19 @@ export const liveSkipReason = (worker = "none"): string | undefined => {
 };
 
 export class Stack {
+  readonly info: StackInfo;
+  private readonly child: ChildProcess;
+  private readonly log: () => string;
+
   private constructor(
-    readonly info: StackInfo,
-    private readonly child: ChildProcess,
-    private readonly log: () => string,
-  ) {}
+    info: StackInfo,
+    child: ChildProcess,
+    log: () => string,
+  ) {
+    this.info = info;
+    this.child = child;
+    this.log = log;
+  }
 
   static async start(options: { cloud?: boolean; worker?: "none" | "reference" | "torch"; timeoutMs?: number } = {}): Promise<Stack> {
     const args = [harness, "--worker", options.worker ?? "none", "--auth", "api_key", ...(options.cloud ? ["--cloud"] : [])];

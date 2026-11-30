@@ -520,8 +520,9 @@ describe("models, keys, low-level api", () => {
     const models = await grad.models.list();
     expect(models.length).toBeGreaterThan(3);
     expect(models[0]).toHaveProperty("pricePerMillionTokensUsd");
+    expect(models[0]?.pricePerMillionTokens).toBe(models[0]?.pricePerMillionTokensUsd);
     const first = models[0]!;
-    expect((await grad.models.get(first.id)).id).toBe(first.id);
+    expect((await grad.models.get(first.id)).pricePerMillionTokens).toBe(first.pricePerMillionTokensUsd);
     const missing = await grad.models.get("no/such-model").catch((e: unknown) => e);
     expect(missing).toBeInstanceOf(NotFoundError);
     expect((missing as NotFoundError).code).toBe("model_not_found");

@@ -306,7 +306,11 @@ export class DatasetScoring {
 export type PendingScoring = Pending<DatasetScoring, Dataset, EvalWaitOptions>;
 
 export class EvalsResource {
-  constructor(private readonly core: Core) {}
+  private readonly core: Core;
+
+  constructor(core: Core) {
+    this.core = core;
+  }
 
   /** Estimates tasks, model and judge calls, and cost; nothing runs. */
   async plan(params: EvalParams, options?: RequestOptions): Promise<PlanEvalResponse> {

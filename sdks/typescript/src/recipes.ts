@@ -98,7 +98,11 @@ export const pooling = {
 
 /** Text baked into a cartridge. */
 export class Context {
-  private constructor(private readonly source: { text: string } | { file: string }) {}
+  private readonly source: { text: string } | { file: string };
+
+  private constructor(source: { text: string } | { file: string }) {
+    this.source = source;
+  }
 
   static fromText(text: string): Context {
     return new Context({ text });
@@ -183,11 +187,19 @@ const COMMON_KEYS = [
 
 /** A recipe ready to submit; build one with `recipes.*`. */
 export class Recipe {
+  readonly kind: RecipeKind;
+  private readonly fields: Partial<RecipeSpec>;
+  private readonly context: Context | undefined;
+
   constructor(
-    readonly kind: RecipeKind,
-    private readonly fields: Partial<RecipeSpec>,
-    private readonly context?: Context,
-  ) {}
+    kind: RecipeKind,
+    fields: Partial<RecipeSpec>,
+    context?: Context,
+  ) {
+    this.kind = kind;
+    this.fields = fields;
+    this.context = context;
+  }
 
   /** The wire RecipeSpec (only the fields you set; the server applies documented defaults). */
   async toSpec(): Promise<RecipeSpec> {

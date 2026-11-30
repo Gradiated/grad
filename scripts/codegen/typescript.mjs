@@ -384,7 +384,11 @@ ${clientTypes.join("\n\n")}
 
 ${maxima.join("\n")}${maxima.length ? "\n\n" : ""}/** Low-level client: one typed method per OpenAPI operation. */
 export class ApiClient {
-  constructor(readonly transport: TransportLike) {}
+  readonly transport: TransportLike;
+
+  constructor(transport: TransportLike) {
+    this.transport = transport;
+  }
 
 ${methods.join("\n\n")}
 }

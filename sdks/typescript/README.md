@@ -2,13 +2,15 @@
 
 TypeScript SDK for `grad`: push datasets, preview and launch fine-tuning runs, stream lifecycle events, evaluate models, download or upload verified artifacts, and drive interactive GPU trainers.
 
-- **ESM with full TypeScript types**, Node 20+.
-- **Browser-safe** except file helpers (`importFile`, `download`, `Context.fromFile`), which load `node:fs` lazily.
+- **ESM with full TypeScript types**, Node 20+ (and erasable-syntax-only for Node 22+/24+ native type stripping).
+- **Browser-safe** except file helpers (`importFile`, `download`, `Context.fromFile`) and config-file persistence, which load `node:fs` lazily.
 
 ```bash
 npm install @gradiated/grad
+grad login                        # OAuth 2.1 sign-in (PKCE / device code); SDK auto-refreshes tokens
+# or for a local dev stack:
 grad local up --dev-models        # local stack with tiny CPU test models (brew install gradiated/tap/grad)
-export GRADIATED_PROFILE=local    # or run `grad login` / set GRADIATED_BASE_URL + GRADIATED_API_KEY
+export GRADIATED_PROFILE=local    # or set GRADIATED_BASE_URL + GRADIATED_API_KEY (or GRAD_API_KEY)
 ```
 
 ## Quickstart
@@ -68,46 +70,45 @@ await run.wait({
 | Recipes | `recipes.sft/dpo/router/decisionModel/cartridge/embedding/distill/rewardModel`, `rollouts`, `adapters`, `splits`, `Context` |
 | Artifacts | `grad.artifacts.get/list/stream/downloadUrl/upload/fromHf/listImports/getImport/waitImport`, `artifact.download(dest)` |
 | Evals | `grad.evals.plan/create/get/list/cancel/results/failures`, `ev.wait()`, `ev.summaryTable()`, `(await ev.failures()).toDataset(name)`; `Rubric`, `Scorer`, `Judge`, `validators` |
-| Trainers & samplers | `grad.trainers.create/resume/get/list/close`, `grad.openSampler(...)`, `trainer.forwardBackward/forward/optimStep/sample/sampleStream/snapshot/saveState/export/render/close`, `Datum.fromSample`, `losses`, `optim.adamW` |
-| Usage, keys, models | `grad.usage.summary/list`, `grad.keys.create/get/list/revoke`, `grad.models.list/get` |
+| Trainers & samplers | `grad.trainers.create/resume/get/list/close`, `grad.openSampler(...)`, `trainer.forwardBackward/forward/optimStep/sample/sampleStream/snapshot/saveState/export/render/close` (supports `await using`), `Datum.fromSample`, `losses`, `optim.adamW` |
+| Usage, keys, models | `grad.usage.summary/list`, `grad.keys.create/get/list/revoke`, `grad.models.list/get` (`pricePerMillionTokens` / `pricePerMillionTokensUsd`) |
 | Low-level API | `grad.api` (one typed method per OpenAPI operation) |
 
 List calls return a `Paginator`: `await` it for the first page, iterate with `for await`, or collect with `.all()`.
 
 ## Interactive trainers
 
-Drive a LoRA on a GPU op by op ([docs/TRAINER_API.md](../../docs/TRAINER_API.md)). Every op returns an `OpFuture` immediately (`PromiseLike`, so `await fb` or `await fb.result()` both work) and executes strictly in `seq` order:
+Drive a LoRA on a GPU op by op ([docs/TRAINER_API.md](../../docs/TRAINER_API.md)). Every op returns an `OpFuture` immediately (`PromiseLike`, so `await fb` or `await fb.result()` both work) and executes strictly in `seq` order. Both `Trainer` and `SamplingClient` implement `Symbol.asyncDispose` for `await using`:
 
 ```ts
 import { Datum, Grad, optim } from "@gradiated/grad";
 
 const grad = new Grad();
-const trainer = await grad.trainers.create({ model: "qwen/qwen3-8b", maxCostUsd: 20 });
-try {
-  const chat = { messages: [{ role: "user", content: "Hi" }, { role: "assistant", content: "Hello!" }] } as const;
-  const fb = trainer.forwardBackward([chat]); // default: cross-entropy on the assistant turn
-  trainer.optimStep(optim.adamW({ lr: 5e-4 }));
-  console.log((await fb.result()).loss);
+await using trainer = await grad.trainers.create({ model: "qwen/qwen3-8b", maxCostUsd: 20 });
+const chat = { messages: [{ role: "user", content: "Hi" }, { role: "assistant", content: "Hello!" }] } as const;
+const fb = trainer.forwardBackward([chat]); // default: cross-entropy on the assistant turn
+trainer.optimStep(optim.adamW({ lr: 5e-4 }));
+console.log((await fb.result()).loss);
 
-  const { results } = await trainer.sample([{ messages: [{ role: "user", content: "Hi" }] }], { maxTokens: 64 }).result();
-  const sample = results[0]!.samples[0]!; // tokens: Int32Array, logprobs: Float32Array
-  trainer.forwardBackward([Datum.fromSample(results[0]!, sample)]);
+const sampled = await trainer.sample([{ messages: [{ role: "user", content: "Hi" }] }], { maxTokens: 64 }).result();
+const sample = sampled.samples[0]!; // flattened across prompts; tokens: Int32Array, logprobs: Float32Array
+trainer.forwardBackward([Datum.fromSample(sampled.results[0]!, sample)]);
 
-  const { checkpoint } = await trainer.saveState().result();
-  const { artifact } = await trainer.export({ name: "my-lora" }).result();
-  console.log(checkpoint.id, artifact.ref);
-} finally {
-  await trainer.close(); // drains pending ops, saves final state, releases the GPU
-}
+const { checkpoint } = await trainer.saveState().result(); // bound Checkpoint (.update(), .promote())
+const { artifact } = await trainer.export({ name: "my-lora" }).result();
+console.log(checkpoint.id, artifact.ref);
+// Block exit calls trainer.close() automatically (or call await trainer.close({ timeoutMs: 60_000 }) explicitly).
 ```
 
 - **RL & snapshots:** `losses.ppo`, `losses.stableReinforce`, `losses.importanceSampling`, `losses.cispo`, `losses.dro`, `losses.linear`, and `trainer.snapshot()` for frozen concurrent sampling (see [docs/TRAINER_API.md](../../docs/TRAINER_API.md) for a multi-turn `continue` loop).
-- **Decoupled sampling & streaming:** use `await grad.openSampler({ model: "qwen/qwen3-8b", maxCostUsd: 10 })` for sample-only sessions with adapter hot-swap, and `for await (const delta of trainer.sampleStream(...))` for live token streaming.
+- **Decoupled sampling & streaming:** use `await using sampler = await grad.openSampler({ model: "qwen/qwen3-8b", maxCostUsd: 10 })` for sample-only sessions with adapter hot-swap (`weights` accepts `"current"`, `"base"`, `"initial"`, `"checkpoint:<id>"`, `"artifact:<id>"`, or `Checkpoint`, `Artifact`, `SaveStateOutput`, and `ExportOutput` objects directly), and `for await (const delta of trainer.sampleStream(...))` for live token streaming (reconnects with `Last-Event-ID`, settles `.result()` on `done`, and throws `TrainerOpError` on SSE `error` events).
 - **Custom gradients:** PyTorch `CustomLoss` is Python-only; in TypeScript, pass your per-token gradients as `coefficients` with `losses.linear()`.
 
-## Configuration, retries, and errors
+## Configuration, OAuth 2.1, retries, and errors
 
-Configuration resolves in the standard order: constructor options (`new Grad({ baseURL, apiKey, profile, timeoutMs, maxRetries })`) → `GRADIATED_PROFILE` → `GRADIATED_API_KEY`/`GRADIATED_BASE_URL` → `default` profile from `grad login` → `https://api.gradiated.com`. Every method accepts `{ signal }` (`AbortSignal`).
+Configuration resolves in the standard order: constructor options (`new Grad({ baseURL, apiKey, profile, timeoutMs, maxRetries })`) → selected profile `api_key` (`profile` / `GRADIATED_PROFILE`) → `GRADIATED_API_KEY` / `GRAD_API_KEY` and `GRADIATED_BASE_URL` → profile `api_key` or OAuth `access_token` from `grad login` (`~/.config/gradiated/config.json`, bound to the profile's `base_url`) → `https://api.gradiated.com`. Every method accepts `{ signal }` (`AbortSignal`).
+
+Profiles created by `grad login` refresh expiring OAuth 2.1 access tokens automatically (within 60 s of expiry or on `401`), deduplicate concurrent refreshes, and atomically persist rotated refresh tokens with `0600` permissions while preserving unrelated config entries.
 
 Requests default to a 60 s per-attempt timeout (downloads and SSE streams use an idle timeout) and retry twice on `408`/`429`/`5xx` with jittered backoff honoring `Retry-After`. Every `POST` reuses one `Idempotency-Key` across retries (or `{ idempotencyKey }` on creates). Redirects leaving the API origin are refused.
 

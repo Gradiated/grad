@@ -149,6 +149,20 @@ class ErrorMappingTests(unittest.TestCase):
         client, _, _ = make_client({"GET /v1/base-models": Reply(200, b"plain", {"content-type": "text/plain"})})
         self.assertEqual(client.wire.list_base_models(), b"plain")
 
+    def test_presigned_result_url_decodes_json_with_octet_stream_or_missing_content_type(self) -> None:
+        payload = {"type": "forward", "loss": 0.42, "logprobs": []}
+        raw = json.dumps(payload).encode("utf-8")
+        for headers in ({"content-type": "application/octet-stream"}, {}):
+            with self.subTest(headers=headers):
+                client, sender, _ = make_client({"GET /bucket/ops/1.json": Reply(200, raw, headers)})
+                got = client._transport.request("GET", "https://s3.example/bucket/ops/1.json?X-Amz-Signature=abc", auth=False)
+                self.assertEqual(got, payload)
+                self.assertIsNone(sender.sent[0].header("Authorization"))
+        # Invalid JSON on a presigned result_url raises InvalidResponseError rather than returning bytes.
+        client, _, _ = make_client({"GET /bucket/ops/bad.json": Reply(200, b"not-json", {"content-type": "application/octet-stream"})})
+        with self.assertRaises(grad.InvalidResponseError):
+            client._transport.request("GET", "https://s3.example/bucket/ops/bad.json", auth=False)
+
     def test_empty_success_body(self) -> None:
         client, _, _ = make_client({"GET /v1/base-models": Reply(204, b"")})
         self.assertIsNone(client.wire.list_base_models())

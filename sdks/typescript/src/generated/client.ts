@@ -533,7 +533,11 @@ export const LIST_USAGE_LIMIT_MAX = 200;
 
 /** Low-level client: one typed method per OpenAPI operation. */
 export class ApiClient {
-  constructor(readonly transport: TransportLike) {}
+  readonly transport: TransportLike;
+
+  constructor(transport: TransportLike) {
+    this.transport = transport;
+  }
 
   /**
    * Cancel a queued, running, awaiting_outputs or awaiting_scores evaluation

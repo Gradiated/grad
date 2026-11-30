@@ -23,19 +23,29 @@ from __future__ import annotations
 
 import json
 import random
+import threading
 import time
 import urllib.parse
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import IO, Any
 
 import httpx
 
-from ._config import ResolvedConfig, is_loopback
+from ._config import (
+    DEFAULT_OAUTH_CLIENT_ID,
+    ResolvedConfig,
+    format_rfc3339,
+    is_loopback,
+    oauth_needs_refresh,
+    save_oauth_tokens,
+)
 from ._errors import (
     APIConnectionError,
     APITimeoutError,
+    AuthenticationError,
     GradAPIError,
     InvalidResponseError,
     error_from_response,
@@ -58,6 +68,7 @@ class Clock:
     monotonic: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
     random: Callable[[], float] = random.random
+    wall_time: Callable[[], float] = time.time
 
 
 @dataclass(frozen=True)
@@ -143,6 +154,16 @@ class Transport:
         self.retry = retry or RetryPolicy()
         self.clock = clock or Clock()
         self._default_headers = dict(default_headers or {})
+        self._oauth_lock = threading.Lock()
+        oauth = config.oauth
+        self._oauth_access_token: str | None = oauth.access_token if oauth else None
+        self._oauth_refresh_token: str | None = oauth.refresh_token if oauth else None
+        self._oauth_expires_at: str | None = oauth.expires_at if oauth else None
+        self._oauth_token_endpoint: str | None = oauth.token_endpoint if oauth else None
+        self._oauth_client_id: str = (oauth.oauth_client_id or DEFAULT_OAUTH_CLIENT_ID) if oauth else DEFAULT_OAUTH_CLIENT_ID
+        self._oauth_resource: str | None = oauth.oauth_resource if oauth else None
+        self._oauth_profile: str = oauth.profile if oauth else config.profile
+        self._oauth_config_path: Path | None = oauth.config_path if oauth else None
         # Idle connections close after 4 s, below the 5 s keep-alive of grad-server (Node),
         # so a pooled connection is never reused just as the server closes it.
         self.http = httpx.Client(
@@ -163,13 +184,170 @@ class Transport:
             return base
         return f"{base}{'&' if '?' in base else '?'}{encoded}"
 
-    def _headers(self, *, accept: str, content_type: str | None, extra: Mapping[str, str] | None, auth: bool) -> dict[str, str]:
+    def _can_refresh_oauth(self) -> bool:
+        return self.config.oauth is not None and bool(self._oauth_refresh_token) and bool(self._oauth_token_endpoint)
+
+    def _has_bearer_credential(self) -> bool:
+        if self.config.oauth is not None:
+            return bool(self._oauth_access_token or self._oauth_refresh_token)
+        return bool(self.config.api_key)
+
+    def _resolve_bearer_token(self) -> str | None:
+        if self.config.oauth is None:
+            return self.config.api_key
+        with self._oauth_lock:
+            token = self._oauth_access_token
+            expires_at = self._oauth_expires_at
+            can_refresh = bool(self._oauth_refresh_token and self._oauth_token_endpoint)
+        if can_refresh and oauth_needs_refresh(token, expires_at, now=self.clock.wall_time()):
+            return self._refresh_oauth(failed_token=None)
+        return token
+
+    def _refresh_oauth(self, *, failed_token: str | None) -> str:
+        with self._oauth_lock:
+            if failed_token is not None:
+                if self._oauth_access_token and self._oauth_access_token != failed_token:
+                    return self._oauth_access_token
+            elif self._oauth_access_token and not oauth_needs_refresh(
+                self._oauth_access_token,
+                self._oauth_expires_at,
+                now=self.clock.wall_time(),
+            ):
+                return self._oauth_access_token
+
+            endpoint = self._oauth_token_endpoint
+            refresh_token = self._oauth_refresh_token
+            if not endpoint or not refresh_token:
+                raise AuthenticationError(
+                    status=401,
+                    code="oauth_refresh_failed",
+                    title="OAuth refresh failed",
+                    detail="OAuth session cannot be refreshed (missing refresh_token or token_endpoint).",
+                    request_id=None,
+                    method="POST",
+                    url=endpoint or self.base_url,
+                    hint="Run `grad login` to sign in again.",
+                )
+
+            form: list[tuple[str, str]] = [
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+                ("client_id", self._oauth_client_id),
+            ]
+            if self._oauth_resource:
+                form.append(("resource", self._oauth_resource))
+            body = urllib.parse.urlencode(form).encode("utf-8")
+            hdrs = {
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json",
+                "Accept-Encoding": "identity",
+                "Content-Type": "application/x-www-form-urlencoded",
+            }
+            req = self.http.build_request("POST", endpoint, headers=hdrs, content=body, timeout=httpx.Timeout(min(30.0, self.timeout)))
+            try:
+                resp = self.http.send(req)
+            except httpx.TransportError as exc:
+                raise self.connection_error("POST", endpoint, exc) from exc
+            try:
+                raw = resp.read()
+            except httpx.TransportError as exc:
+                raise self.connection_error("POST", endpoint, exc) from exc
+            finally:
+                resp.close()
+
+            if not resp.is_success:
+                err_code = "oauth_refresh_failed"
+                detail = f"OAuth token refresh failed (HTTP {resp.status_code})."
+                try:
+                    err_obj = json.loads(raw.decode("utf-8-sig"))
+                except ValueError:
+                    err_obj = None
+                if isinstance(err_obj, dict):
+                    oauth_err = err_obj.get("error")
+                    oauth_desc = err_obj.get("error_description")
+                    if isinstance(oauth_err, str) and oauth_err:
+                        err_code = oauth_err
+                        detail = f"OAuth token refresh rejected ({oauth_err}: {oauth_desc})" if isinstance(oauth_desc, str) and oauth_desc else f"OAuth token refresh rejected ({oauth_err})"
+                raise AuthenticationError(
+                    status=resp.status_code,
+                    code=err_code,
+                    title="OAuth refresh failed",
+                    detail=detail,
+                    request_id=resp.headers.get("x-request-id"),
+                    method="POST",
+                    url=endpoint,
+                    headers=resp.headers,
+                    body=err_obj if err_obj is not None else raw.decode("utf-8", errors="replace"),
+                    hint="Session expired or revoked. Run `grad login` to sign in again.",
+                )
+
+            try:
+                payload = json.loads(raw.decode("utf-8-sig"))
+            except ValueError as exc:
+                raise InvalidResponseError(
+                    f"OAuth token refresh at {endpoint} returned invalid JSON: {exc}",
+                    method="POST",
+                    url=endpoint,
+                    status=resp.status_code,
+                    request_id=resp.headers.get("x-request-id"),
+                ) from None
+
+            access = payload.get("access_token") if isinstance(payload, dict) else None
+            if not isinstance(access, str) or not access.strip():
+                raise AuthenticationError(
+                    status=resp.status_code,
+                    code="oauth_refresh_failed",
+                    title="OAuth refresh failed",
+                    detail="OAuth server returned an empty access_token during refresh.",
+                    request_id=resp.headers.get("x-request-id"),
+                    method="POST",
+                    url=endpoint,
+                    hint="Run `grad login` to sign in again.",
+                )
+            access = access.strip()
+
+            rotated = payload.get("refresh_token") if isinstance(payload, dict) else None
+            new_refresh = rotated.strip() if isinstance(rotated, str) and rotated.strip() else None
+            if new_refresh:
+                self._oauth_refresh_token = new_refresh
+
+            expires_in = payload.get("expires_in") if isinstance(payload, dict) else None
+            new_expires_at: str | None = None
+            if isinstance(expires_in, (int, float)) and not isinstance(expires_in, bool) and expires_in > 0:
+                new_expires_at = format_rfc3339(self.clock.wall_time() + float(expires_in))
+
+            scope = payload.get("scope") if isinstance(payload, dict) else None
+            new_scope = scope.strip() if isinstance(scope, str) and scope.strip() else None
+
+            self._oauth_access_token = access
+            self._oauth_expires_at = new_expires_at
+            if self._oauth_config_path is not None:
+                save_oauth_tokens(
+                    self._oauth_config_path,
+                    self._oauth_profile,
+                    access_token=access,
+                    refresh_token=new_refresh,
+                    expires_at=new_expires_at,
+                    oauth_scope=new_scope,
+                )
+            return access
+
+    def _headers(
+        self,
+        *,
+        accept: str,
+        content_type: str | None,
+        extra: Mapping[str, str] | None,
+        auth: bool,
+        bearer: str | None = None,
+    ) -> dict[str, str]:
         out = {"User-Agent": USER_AGENT, "Accept": accept, "Accept-Encoding": "identity", "x-request-id": _new_request_id()}
         out.update(self._default_headers)
         if content_type:
             out["Content-Type"] = content_type
-        if auth and self.config.api_key:
-            out["Authorization"] = f"Bearer {self.config.api_key}"
+        token = bearer if bearer is not None else (self.config.api_key if auth else None)
+        if auth and token:
+            out["Authorization"] = f"Bearer {token}"
         if extra:
             out.update(extra)
         return out
@@ -228,15 +406,28 @@ class Transport:
             )
             body = json.dumps({"code": "unexpected_redirect", "title": "Unexpected redirect", "detail": detail}).encode()
         hint = None
-        if resp.status_code == 401 and not self.config.api_key:
+        if resp.status_code == 401 and not self._has_bearer_credential():
             hint = "No API key was sent: set GRADIATED_API_KEY, pass Grad(api_key=...), or run `grad login`."
         return error_from_response(status=resp.status_code, headers=resp.headers, body=body, method=method, url=url, hint=hint)
 
-    def _execute(self, method: str, url: str, *, headers: dict[str, str], timeout: float, body: bytes | None = None, fileobj: IO[bytes] | None = None) -> httpx.Response:
+    def _execute(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        timeout: float,
+        body: bytes | None = None,
+        fileobj: IO[bytes] | None = None,
+        auth: bool = False,
+        bearer_token: str | None = None,
+    ) -> httpx.Response:
         """Send with retries; return the streaming 2xx response (the caller reads or closes it)."""
         keyed = any(name.lower() == "idempotency-key" for name in headers)
         start = fileobj.tell() if fileobj is not None and fileobj.seekable() else None
         attempt = 0
+        refreshed_401 = False
+        current_token = bearer_token
         while True:
             content: bytes | Iterator[bytes] | None = body
             if fileobj is not None:
@@ -261,6 +452,11 @@ class Transport:
                 data = b""
             finally:
                 resp.close()
+            if resp.status_code == 401 and auth and replayable and not refreshed_401 and self._can_refresh_oauth():
+                refreshed_401 = True
+                current_token = self._refresh_oauth(failed_token=current_token)
+                headers["Authorization"] = f"Bearer {current_token}"
+                continue
             retry_after = parse_retry_after(resp.headers.get("retry-after"))
             if (
                 replayable
@@ -293,19 +489,38 @@ class Transport:
     ) -> Any:
         """Send a JSON request and return the decoded JSON body (``None`` when empty).
 
-        ``auth=False`` sends no API key (a presigned URL is its own credential).
+        ``auth=False`` sends no API key (a presigned URL is its own credential) and always
+        decodes the response body as JSON regardless of ``Content-Type`` (e.g. S3 ``result_url``
+        spills served as ``application/octet-stream``).
         """
         url = self.url(path, query)
         body = None if json_body is None else json.dumps(json_body, separators=(",", ":"), allow_nan=False).encode()
-        hdrs = self._headers(accept="application/json", content_type="application/json" if body is not None else None, extra=headers, auth=auth)
-        resp = self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout, body=body)
+        bearer = self._resolve_bearer_token() if auth else None
+        hdrs = self._headers(
+            accept="application/json",
+            content_type="application/json" if body is not None else None,
+            extra=headers,
+            auth=auth,
+            bearer=bearer,
+        )
+        resp = self._execute(
+            method,
+            url,
+            headers=hdrs,
+            timeout=timeout or self.timeout,
+            body=body,
+            auth=auth,
+            bearer_token=bearer,
+        )
         data = self._read(method, url, resp)
         if not data.strip() or resp.status_code in (204, 205):
             return None
-        if not _is_json(resp.headers):
-            return data
+        if auth and not _is_json(resp.headers):
+            ctype = resp.headers.get("content-type", "").lower()
+            if "octet-stream" not in ctype:
+                return data
         try:
-            return json.loads(data.decode("utf-8"))
+            return json.loads(data.decode("utf-8-sig"))
         except ValueError:
             snippet = " ".join(data.decode("utf-8", errors="replace").split())[:200]
             raise InvalidResponseError(
@@ -329,8 +544,9 @@ class Transport:
     ) -> httpx.Response:
         """Open a streaming response (2xx only). The caller must read or close it."""
         url = self.url(path, query)
-        hdrs = self._headers(accept=accept, content_type=None, extra=headers, auth=True)
-        return self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout)
+        bearer = self._resolve_bearer_token()
+        hdrs = self._headers(accept=accept, content_type=None, extra=headers, auth=True, bearer=bearer)
+        return self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout, auth=True, bearer_token=bearer)
 
     def upload(
         self,

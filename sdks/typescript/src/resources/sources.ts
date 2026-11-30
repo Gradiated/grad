@@ -196,7 +196,11 @@ const updateSource = async (core: Core, id: string, options: UpdateSourceOptions
 };
 
 export class SecretsResource {
-  constructor(private readonly core: Core) {}
+  private readonly core: Core;
+
+  constructor(core: Core) {
+    this.core = core;
+  }
 
   /**
    * Creates or replaces a secret. The value is encrypted at rest and never returned.
@@ -241,7 +245,11 @@ export class SecretsResource {
 }
 
 export class SourcesResource {
-  constructor(private readonly core: Core) {}
+  private readonly core: Core;
+
+  constructor(core: Core) {
+    this.core = core;
+  }
 
   /**
    * Connects `provider` to `dataset` (see also `dataset.addSource`). A source feeds one dataset;

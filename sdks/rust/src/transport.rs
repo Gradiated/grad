@@ -492,6 +492,10 @@ impl Transport {
 
     /// Send and decode a JSON response body (body-read failures of idempotent
     /// requests are retried like transport errors).
+    ///
+    /// Intentionally ignores the response `Content-Type` so presigned S3
+    /// `result_url` spills served as `application/octet-stream` (or without a
+    /// `Content-Type` header) always decode as JSON.
     pub async fn json<T: DeserializeOwned>(&self, req: Req) -> Result<T> {
         let method = req.method.clone();
         let mut attempt = 0u32;
@@ -529,12 +533,14 @@ impl Transport {
                 }
             }
         };
-        let slice: &[u8] =
-            if bytes.iter().all(|b| b.is_ascii_whitespace()) || status == StatusCode::NO_CONTENT {
-                b"{}"
-            } else {
-                &bytes
-            };
+        let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let slice: &[u8] = if stripped.iter().all(|b| b.is_ascii_whitespace())
+            || status == StatusCode::NO_CONTENT
+        {
+            b"{}"
+        } else {
+            stripped
+        };
         serde_json::from_slice(slice).map_err(|e| Error::Decode {
             method: method.to_string(),
             url,

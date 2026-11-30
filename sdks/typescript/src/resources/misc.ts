@@ -3,16 +3,30 @@ import { NotFoundError, type RequestOptions } from "../transport.js";
 import type { Core } from "../core.js";
 import { Paginator } from "../pagination.js";
 
+/** A trainable base model with both `pricePerMillionTokens` (aligned with `Run`/`Trainer`/`RunPlan`) and the wire `pricePerMillionTokensUsd` alias. */
+export type BaseModel = TrainableModel & {
+  readonly pricePerMillionTokens: number;
+};
+
+const withPriceAlias = (model: TrainableModel): BaseModel => ({
+  ...model,
+  pricePerMillionTokens: model.pricePerMillionTokensUsd,
+});
+
 export class ModelsResource {
-  constructor(private readonly core: Core) {}
+  private readonly core: Core;
+
+  constructor(core: Core) {
+    this.core = core;
+  }
 
   /** Trainable base models with their adapters, recipes and prices. */
-  async list(options?: RequestOptions): Promise<TrainableModel[]> {
-    return (await this.core.api.listBaseModels(options)).data;
+  async list(options?: RequestOptions): Promise<BaseModel[]> {
+    return (await this.core.api.listBaseModels(options)).data.map(withPriceAlias);
   }
 
   /** One catalog model by id; throws `NotFoundError` (`model_not_found`) if the server does not offer it. */
-  async get(modelId: string, options?: RequestOptions): Promise<TrainableModel> {
+  async get(modelId: string, options?: RequestOptions): Promise<BaseModel> {
     const models = await this.list(options);
     const found = models.find((m) => m.id === modelId);
     if (found !== undefined) return found;
@@ -37,7 +51,11 @@ export class ModelsResource {
 }
 
 export class KeysResource {
-  constructor(private readonly core: Core) {}
+  private readonly core: Core;
+
+  constructor(core: Core) {
+    this.core = core;
+  }
 
   /** Mints a scoped key; `secret` is shown only once. */
   create(input: { name: string; scopes: ApiKeyScope[] }, options?: RequestOptions): Promise<CreatedApiKey> {
@@ -90,7 +108,11 @@ const bound = (value: UsageBound | undefined): string | undefined => (value inst
 const refId = (value: string | { id: string } | undefined): string | undefined => (typeof value === "object" ? value.id : value);
 
 export class UsageResource {
-  constructor(private readonly core: Core) {}
+  private readonly core: Core;
+
+  constructor(core: Core) {
+    this.core = core;
+  }
 
   /** Total cost and tokens, by kind, the top runs and evals, and `groupBy` groups. Default period: this UTC month. */
   summary(options: UsagePeriod & { groupBy?: UsageGroupBy } & RequestOptions = {}): Promise<UsageSummary> {
@@ -110,7 +132,11 @@ export class UsageResource {
 }
 
 export class MediaResource {
-  constructor(private readonly core: Core) {}
+  private readonly core: Core;
+
+  constructor(core: Core) {
+    this.core = core;
+  }
 
   /** Upload a content-addressed image or WAV audio blob (`POST /v1/media`). */
   upload(body: UploadMediaRequest, options?: RequestOptions): Promise<MediaObject> {
