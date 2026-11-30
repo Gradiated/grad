@@ -167,9 +167,9 @@ export const IconClose = () => (
   </Svg>
 );
 
-/** The GRAD SDK wordmark (docs/assets/grad-wordmark.svg) in currentColor so it adapts to light and dark themes. */
+/** The GRAD wordmark (docs/assets/grad-wordmark.svg) in currentColor so it adapts to light and dark themes. */
 export const Wordmark = ({ className = "wordmark" }: { className?: string }) => (
-  <svg className={className} viewBox="0 0 1206 273" role="img" aria-label="GRAD SDK">
+  <svg className={className} viewBox="0 0 1149 273" role="img" aria-label="GRAD">
     <g fill="currentColor">
       <path d="M79.5 0H264.2V79.5H79.5V193.2H124.7L198.4 121.1H264.2V190.5L179.2 273H79.5V211.2H0V79.5Z" />
       <path
@@ -182,14 +182,8 @@ export const Wordmark = ({ className = "wordmark" }: { className?: string }) => 
       />
       <path
         fillRule="evenodd"
-        d="M894.5 0H1075.9L1131 59.3H1205.9V214.1H1130.6L1075.9 273H894.5Z M981.1 195H1186.8V78.4H981.1Z"
+        d="M894.5 0H1075.9L1149 78.4V194.6L1075.9 273H894.5Z M977.3 194.6H1066.2V78.4H977.3Z"
       />
-      <path d="M1013.5 149.9C1011.4 159.4 1022.6 167.1 1032.2 167.1C1046.8 167.1 1054.2 159.3 1054.2 150.2C1054.2 125.5 1026.1 134.5 1026.1 123.7C1026.1 118.5 1028.9 116.6 1033.4 116.6C1038.8 116.6 1041.2 119.7 1040.9 122.7H1053.1C1053.8 113 1045.4 106 1033.1 106C1021.6 106 1013.7 113.7 1013.7 121.7C1013.7 146.7 1041.9 139 1041.9 148.6C1041.9 155.4 1038.5 156.4 1033.1 156.4C1027.7 156.4 1025.1 153.1 1025.2 149.9Z" />
-      <path
-        fillRule="evenodd"
-        d="M1064.7 106.8H1080.9C1097.8 106.8 1104.5 114 1104.5 127.6V145.2C1104.5 159.8 1097.3 166.2 1080.6 166.2H1064.7Z M1077 154.8H1082.2C1089.9 154.8 1092.4 152.5 1092.4 145.2V128C1092.4 119.8 1088.8 118.2 1082.1 118.2H1077Z"
-      />
-      <path d="M1115.2 106.8H1127.5V129.8H1133.3L1143 106.8H1156.3L1144.1 135.3L1156.8 166.2H1143.4L1133.3 141.1H1127.5V166.2H1115.2Z" />
     </g>
   </svg>
 );
