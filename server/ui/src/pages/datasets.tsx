@@ -1,14 +1,27 @@
 import { useEffect, useState, type ReactNode } from "react";
 
-import type { DatasetRecord, ImportJob, Source } from "@sdk/generated/models.js";
+import type { Dataset, DatasetRecord, ImportJob, Source } from "@sdk/generated/models.js";
 
 import { IconChevron, IconDatasets, IconImport, IconRefresh, IconSearch } from "../components/icons.js";
-import { Banner, Card, Confirm, Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
+import { Badge, Banner, Card, Confirm, Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
 import { errorMessage, useApi } from "../lib/api.js";
-import { ago, dateTime, int, num } from "../lib/format.js";
+import { ago, benchmarkLabel, dateTime, int, num, validatorLabel } from "../lib/format.js";
 import { Turns } from "../components/record.js";
 import { useDebounced, useNow, usePagedList, useResource } from "../lib/hooks.js";
 import { Link, setQuery, useLocation } from "../lib/router.js";
+
+const datasetBenchmark = (d: Pick<Dataset, "name" | "metadata">): { label: string; validators: string[] } | null => {
+  const meta = d.metadata as Record<string, unknown> | undefined;
+  const benchObj = meta && typeof meta.benchmark === "object" && meta.benchmark !== null ? (meta.benchmark as Record<string, unknown>) : null;
+  const benchName = typeof benchObj?.name === "string" ? benchObj.name : d.name;
+  const label = benchmarkLabel(benchName);
+  if (!label) return null;
+  const rawRubric = Array.isArray(meta?.rubric) ? meta.rubric : [];
+  const validators = rawRubric
+    .filter((r): r is Record<string, unknown> => typeof r === "object" && r !== null && (r as Record<string, unknown>).kind === "validator" && typeof (r as Record<string, unknown>).validator === "string")
+    .map((r) => validatorLabel(String(r.validator)));
+  return { label, validators };
+};
 
 export const DatasetsPage = () => {
   const { client } = useApi();
@@ -46,11 +59,15 @@ export const DatasetsPage = () => {
               {list.loading && <SkeletonRows cols={5} />}
               {list.items.map((d) => {
                 const href = `/datasets/${encodeURIComponent(d.name)}`;
+                const bench = datasetBenchmark(d);
                 return (
                   <tr key={d.id} {...rowLink(href)}>
                     <td>
                       <div className="cell-main">
-                        <RowTitle href={href}>{d.name}</RowTitle>
+                        <span className="actions">
+                          <RowTitle href={href}>{d.name}</RowTitle>
+                          {bench && <Badge tone="accent">{bench.label}</Badge>}
+                        </span>
                         <span className="sub">{d.id}</span>
                       </div>
                     </td>
@@ -91,6 +108,7 @@ export const DatasetDetailPage = ({ name }: { name: string }) => {
   const now = useNow();
   const ds = useResource((signal) => client.getDataset(name, { signal }), [name], { pollMs: 10_000 });
   const d = ds.data;
+  const bench = d ? datasetBenchmark(d) : null;
   const version = Number(query.get("version")) || d?.version || 0;
   const pick = (v: string) => {
     const n = Math.trunc(Number(v));
@@ -105,7 +123,10 @@ export const DatasetDetailPage = ({ name }: { name: string }) => {
       </div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">{name}</h1>
+          <h1 className="page-title">
+            {name}
+            {bench && <Badge tone="accent">{bench.label}</Badge>}
+          </h1>
           {d && (
             <div className="page-sub">
               <span className="mono">{d.id}</span>
@@ -140,6 +161,13 @@ export const DatasetDetailPage = ({ name }: { name: string }) => {
             <Stat label="Latest version" value={`v${d.version}`} />
             <Stat label="Records" value={int(d.recordCount)} hint="merged, latest version" />
             <Stat label="Created" value={ago(d.createdAt, now)} hint={dateTime(d.createdAt)} />
+            {bench && (
+              <Stat
+                label="Benchmark"
+                value={bench.label}
+                hint={bench.validators.length > 0 ? `validator: ${bench.validators.join(", ")}` : "built-in benchmark"}
+              />
+            )}
             {typeof (d.metadata as Record<string, unknown>).view === "object" && <Stat label="View of" value={String(((d.metadata as Record<string, unknown>).view as Record<string, unknown>).source ?? "—")} hint="filtered dataset" />}
           </div>
           <div className="split">

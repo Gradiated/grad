@@ -5,9 +5,9 @@ import type { EvalGateResult, EvalModelSummary, EvalOutput, EvalRun } from "@sdk
 import { IconChevron, IconEvals, IconSearch } from "../components/icons.js";
 import { Message, Turns } from "../components/record.js";
 import { TrajectoryViewer } from "../components/trajectory.js";
-import { Badge, Banner, Card, CopyButton, Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge } from "../components/ui.js";
+import { Badge, Banner, Card, CopyButton, CopyLinkButton, Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge } from "../components/ui.js";
 import { useApi } from "../lib/api.js";
-import { ago, compact, dateTime, int, num, usd } from "../lib/format.js";
+import { ago, benchmarkLabel, compact, dateTime, int, num, usd, validatorLabel } from "../lib/format.js";
 import { useDebounced, useNow, usePagedList, useResource, useTitle } from "../lib/hooks.js";
 import { Link, setQuery, useLocation } from "../lib/router.js";
 
@@ -54,6 +54,7 @@ export const EvalsPage = () => {
                 const href = `/evals/${encodeURIComponent(e.id)}`;
                 const frac = e.progress.totalOutputs > 0 ? e.progress.generated / e.progress.totalOutputs : 0;
                 const modeLabel = e.mode === "score" ? "scoring" : e.mode === "env" ? (e.env ? `env · ${e.env.name}` : "env") : "eval";
+                const bench = benchmarkLabel(e.taskSource.dataset);
                 return (
                   <tr key={e.id} {...rowLink(href)}>
                     <td>
@@ -77,7 +78,7 @@ export const EvalsPage = () => {
                           {e.models.length > 1 && <span className="faint"> +{e.models.length - 1}</span>}
                         </span>
                         <span className="sub">
-                          {modeLabel} · {e.taskSource.dataset} v{e.taskSource.version}
+                          {modeLabel} · {bench ?? e.taskSource.dataset} v{e.taskSource.version}
                         </span>
                       </div>
                     </td>
@@ -137,6 +138,7 @@ export const EvalDetailPage = ({ id }: { id: string }) => {
               <h1 className="page-title">
                 {e.name}
                 <StatusBadge status={e.status} />
+                {benchmarkLabel(e.taskSource.dataset) && <Badge tone="accent">{benchmarkLabel(e.taskSource.dataset)}</Badge>}
               </h1>
               <div className="page-sub">
                 <span className="mono">{e.id}</span>
@@ -188,6 +190,9 @@ export const EvalDetailPage = ({ id }: { id: string }) => {
                 )}
               </div>
             </div>
+            <div className="actions">
+              <CopyLinkButton url={e.consoleUrl} label="Copy link" />
+            </div>
           </div>
           {e.error && <Banner>{e.error}</Banner>}
           {e.status === "awaiting_outputs" && (
@@ -203,6 +208,23 @@ export const EvalDetailPage = ({ id }: { id: string }) => {
             <Stat label="Cost" value={usd(e.totalCostUsd)} />
             <Stat label="Pass threshold" value={num(e.passThreshold)} />
             <Stat label="Judges" value={e.judgeModels.length ? e.judgeModels.join(", ") : "none"} hint={e.localScorers.length ? `local: ${e.localScorers.join(", ")}` : undefined} />
+            {(() => {
+              const validators = e.rubric.filter((r) => r.kind === "validator" && r.validator).map((r) => validatorLabel(r.validator as string));
+              return validators.length > 0 ? (
+                <Stat
+                  label="Validators"
+                  value={
+                    <span className="chips">
+                      {validators.map((v, i) => (
+                        <Badge key={`${v}-${i}`} tone="accent">
+                          {v}
+                        </Badge>
+                      ))}
+                    </span>
+                  }
+                />
+              ) : null;
+            })()}
             {e.scoredDatasetVersion !== null && <Stat label="Scored version" value={`v${e.scoredDatasetVersion}`} />}
           </div>
           <Summary run={e} />

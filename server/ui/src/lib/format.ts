@@ -94,6 +94,36 @@ export const plural = (n: number, noun: string): string => `${int(n)} ${noun}${n
 
 export const humanize = (s: string): string => s.replace(/_/g, " ");
 
+export const BENCHMARK_LABELS: Record<string, string> = {
+  gsm8k: "GSM8K",
+  mmlu: "MMLU",
+  mmlu_pro: "MMLU-Pro",
+  arc_challenge: "ARC-Challenge",
+  arc_easy: "ARC-Easy",
+  hellaswag: "HellaSwag",
+  winogrande: "WinoGrande",
+  truthfulqa_mc1: "TruthfulQA MC1",
+  boolq: "BoolQ",
+  openbookqa: "OpenBookQA",
+  commonsense_qa: "CommonsenseQA",
+  math500: "MATH-500",
+  ifeval: "IFEval",
+};
+
+export const VALIDATOR_LABELS: Record<string, string> = {
+  json: "JSON",
+  non_empty: "Non-empty",
+  exact_match: "Exact match",
+  final_number: "Final number",
+  choice: "Multiple choice",
+  math_equivalence: "Math equivalence",
+  ifeval: "IFEval",
+};
+
+export const benchmarkLabel = (name: string): string | null => BENCHMARK_LABELS[name] ?? null;
+
+export const validatorLabel = (name: string): string => VALIDATOR_LABELS[name] ?? humanize(name);
+
 // ------------------------------------------------------------ YAML
 
 const PLAIN = /^[A-Za-z_./@-][\w ./@:+-]*$/;

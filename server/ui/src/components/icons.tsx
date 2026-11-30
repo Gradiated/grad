@@ -138,6 +138,34 @@ export const IconInbox = () => (
     <path d="M2 9.5h3.5l1 1.5h3l1-1.5H14" />
   </Svg>
 );
+export const IconPlayground = () => (
+  <Svg>
+    <path d="M2.5 3.75A1.75 1.75 0 0 1 4.25 2h7.5a1.75 1.75 0 0 1 1.75 1.75v5.5A1.75 1.75 0 0 1 11.75 11H6.5L3.25 13.75V11h-.75V3.75Z" />
+    <path d="M5.75 5.75h4.5M5.75 8h3" />
+  </Svg>
+);
+export const IconLink = () => (
+  <Svg>
+    <path d="M6.75 9.25 9.25 6.75" />
+    <path d="M8.5 11.25 7.25 12.5a2.5 2.5 0 0 1-3.54-3.54L5 7.75" />
+    <path d="M7.5 4.75 8.75 3.5a2.5 2.5 0 0 1 3.54 3.54L11 8.25" />
+  </Svg>
+);
+export const IconEdit = () => (
+  <Svg>
+    <path d="M11 2.75 13.25 5 6 12.25 3.25 12.75l.5-2.75L11 2.75Z" />
+  </Svg>
+);
+export const IconPaperclip = () => (
+  <Svg>
+    <path d="m12.25 7.5-5.3 5.3a3 3 0 0 1-4.24-4.24l6.36-6.36a2 2 0 0 1 2.83 2.83L5.54 11.4a1 1 0 0 1-1.41-1.41l5.3-5.3" />
+  </Svg>
+);
+export const IconClose = () => (
+  <Svg>
+    <path d="m4 4 8 8M12 4l-8 8" />
+  </Svg>
+);
 
 /** The grad wordmark (docs/assets/grad-wordmark.svg): strokes in currentColor, the dot in --mark. */
 export const Wordmark = ({ className = "wordmark" }: { className?: string }) => (

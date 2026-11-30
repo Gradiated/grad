@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from "react";
 
 import type { Snapshot, Trainer, TrainerOp } from "@sdk/generated/models.js";
 
-import { IconChevron, IconSearch, IconStop, IconTrainers } from "../components/icons.js";
-import { Badge, Banner, Card, Confirm, CopyButton, Empty, ErrorBanner, LoadMore, Meter, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
+import { CheckpointEditor } from "../components/checkpoint-editor.js";
+import { IconChevron, IconEdit, IconPlayground, IconSearch, IconStop, IconTrainers } from "../components/icons.js";
+import { Badge, Banner, Card, Confirm, CopyButton, CopyLinkButton, Empty, ErrorBanner, LoadMore, Meter, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
 import { useApi } from "../lib/api.js";
 import { ago, compact, dateTime, duration, int, num, pct, time, usd } from "../lib/format.js";
 import { useDebounced, useNow, usePagedList, useResource, useTitle } from "../lib/hooks.js";
@@ -107,6 +108,7 @@ export const TrainersPage = () => {
                       <div className="cell-stack">
                         <span className="actions">
                           <StatusBadge status={t.status} />
+                          <Badge tone={(t.mode ?? "train") === "sample" ? "accent" : ""}>{t.mode ?? "train"}</Badge>
                           {t.closing && !isEndedTrainer(t) && <Badge tone="amber">closing</Badge>}
                         </span>
                         <span className="small muted">{note}</span>
@@ -168,6 +170,7 @@ export const opOutcome = (op: TrainerOp): string => {
     case "forward_backward": {
       const parts = [`loss ${num(r.loss)}`, `${compact(r.metrics.trainedTokens)} trained tokens`];
       if (r.metrics.klSampleTrain !== undefined) parts.push(`kl ${num(r.metrics.klSampleTrain, 3)}`);
+      if (r.metrics.entropy !== undefined) parts.push(`entropy ${num(r.metrics.entropy, 3)}`);
       if (r.metrics.clipFraction !== undefined) parts.push(`clip ${pct(r.metrics.clipFraction)}`);
       return parts.join(" · ");
     }
@@ -207,6 +210,7 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
   });
   const t = res.data;
   const [closingDialog, setClosingDialog] = useState(false);
+  const [editingLastCkpt, setEditingLastCkpt] = useState(false);
   useTitle(t?.name);
 
   if (!t) {
@@ -219,12 +223,14 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
   }
 
   const ended = isEndedTrainer(t);
+  const mode = t.mode ?? "train";
   const committed = t.usage.costUsd + t.reservedCostUsd;
   const util = t.utilization ?? { trainS: 0, sampleS: 0, readyS: 0 };
   const busy = busyFraction(util);
   const sq = t.sampleQueue ?? { queued: 0, running: 0 };
   const sqTotal = sq.queued + sq.running;
   const utilTitle = `train ${formatSecs(util.trainS)} · sample ${formatSecs(util.sampleS)} · ready ${formatSecs(util.readyS)}`;
+  const showSampled = mode === "sample" || (t.usage.sampledTokens !== undefined && t.usage.sampledTokens > 0);
 
   return (
     <div className="page">
@@ -234,6 +240,7 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
           <h1 className="page-title">
             {t.name}
             <StatusBadge status={t.status} />
+            <Badge tone={mode === "sample" ? "accent" : ""}>{mode}</Badge>
             {t.closing && !ended && <Badge tone="amber">closing</Badge>}
           </h1>
           <div className="page-sub">
@@ -276,6 +283,7 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
           </div>
         </div>
         <div className="actions">
+          <CopyLinkButton url={t.consoleUrl} label="Copy link" />
           {!ended && (
             <button type="button" className="btn danger" onClick={() => setClosingDialog(true)}>
               <IconStop /> Close
@@ -318,6 +326,13 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
           </div>
         </div>
         <Stat label="Tokens" value={compact(t.usage.tokens)} hint={`${usd(t.pricePerMillionTokens)} / M`} />
+        {showSampled && (
+          <Stat
+            label="Sampled tokens"
+            value={compact(t.usage.sampledTokens ?? 0)}
+            hint={t.usage.promptTokens !== undefined ? `${compact(t.usage.promptTokens)} prompt` : "completions"}
+          />
+        )}
         <div className="stat">
           <div className="stat-label">Cost</div>
           <div className="stat-value">{usd(t.usage.costUsd)}</div>
@@ -335,6 +350,12 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
                 resume with from_checkpoint
                 {t.checkpointTtlS ? ` · auto TTL ${formatTtl(t.checkpointTtlS)}` : ""}
                 <CopyButton text={t.lastCheckpoint} label="Copy checkpoint id" />
+                <button type="button" className="btn ghost sm icon" title="Edit TTL / Metadata" aria-label="Edit last checkpoint TTL / Metadata" onClick={() => setEditingLastCkpt(true)}>
+                  <IconEdit />
+                </button>
+                <Link className="btn ghost sm icon" href={`/playground?checkpoint=${encodeURIComponent(t.lastCheckpoint)}`} title="Chat in Playground" aria-label="Chat with last checkpoint in Playground">
+                  <IconPlayground />
+                </Link>
               </span>
             ) : t.checkpointTtlS ? (
               `auto TTL ${formatTtl(t.checkpointTtlS)}`
@@ -349,6 +370,9 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
       <Ops trainer={t} onChange={res.reload} />
 
       {closingDialog && <CloseDialog trainer={t} onDone={res.reload} onClose={() => setClosingDialog(false)} />}
+      {editingLastCkpt && t.lastCheckpoint && (
+        <CheckpointEditor checkpointId={t.lastCheckpoint} onSaved={() => res.reload()} onClose={() => setEditingLastCkpt(false)} />
+      )}
     </div>
   );
 };
@@ -466,6 +490,7 @@ const Ops = ({ trainer, onChange }: { trainer: Trainer; onChange: () => void }) 
   const list = usePagedList((cursor, signal) => client.listTrainerOps(trainer.id, { limit: 20, cursor }, { signal }), [trainer.id], {
     pollMs: (page) => (ended && !page?.data.some((o) => o.status === "queued" || o.status === "running") ? undefined : isBusy(trainer) ? 2000 : 10_000),
   });
+  const [editingCkpt, setEditingCkpt] = useState<{ id: string; expiresAt?: string | null | undefined; metadata?: Record<string, unknown> | undefined } | null>(null);
   // An op finishing changes the trainer's step, usage and pending count.
   const finished = list.items.filter((o) => o.status === "done" || o.status === "failed").length;
   const seen = useRef(finished);
@@ -495,6 +520,7 @@ const Ops = ({ trainer, onChange }: { trainer: Trainer; onChange: () => void }) 
             {list.loading && <SkeletonRows rows={3} cols={8} />}
             {list.items.map((op) => {
               const lane = op.lane ?? "train";
+              const savedCkpt = op.result?.type === "save_state" ? op.result.checkpoint : null;
               return (
                 <tr key={op.id}>
                   <td className="right num muted">{op.seq !== null && op.seq !== undefined ? int(op.seq) : "-"}</td>
@@ -509,9 +535,32 @@ const Ops = ({ trainer, onChange }: { trainer: Trainer; onChange: () => void }) 
                     <StatusBadge status={op.status} />
                   </td>
                   <td className={`clip${op.error ? " error-text" : ""}`} title={opOutcome(op)}>
-                    {opOutcome(op)}
+                    <span className="actions">
+                      <span>{opOutcome(op)}</span>
+                      {savedCkpt && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => setEditingCkpt({ id: savedCkpt.id, expiresAt: savedCkpt.expiresAt, metadata: savedCkpt.metadata })}
+                          >
+                            <IconEdit /> Edit TTL / Metadata
+                          </button>
+                          <Link className="btn sm" href={`/playground?checkpoint=${encodeURIComponent(savedCkpt.id)}`}>
+                            <IconPlayground /> Chat in Playground
+                          </Link>
+                        </>
+                      )}
+                    </span>
                   </td>
-                  <td className="right num">{op.usage.tokens > 0 ? compact(op.usage.tokens) : "—"}</td>
+                  <td className="right num">
+                    <div className="cell-main">
+                      <span>{op.usage.tokens > 0 ? compact(op.usage.tokens) : "—"}</span>
+                      {op.usage.sampledTokens !== undefined && op.usage.sampledTokens > 0 && (
+                        <span className="faint small">{compact(op.usage.sampledTokens)} sampled</span>
+                      )}
+                    </div>
+                  </td>
                   <td className="right num muted" title={op.computeMs !== null && op.computeMs !== undefined ? `${int(op.computeMs)} ms` : undefined}>
                     {formatComputeMs(op.computeMs)}
                   </td>
@@ -530,6 +579,18 @@ const Ops = ({ trainer, onChange }: { trainer: Trainer; onChange: () => void }) 
         </Empty>
       )}
       <LoadMore list={list} label="Load older ops" />
+      {editingCkpt && (
+        <CheckpointEditor
+          checkpointId={editingCkpt.id}
+          expiresAt={editingCkpt.expiresAt}
+          metadata={editingCkpt.metadata}
+          onSaved={() => {
+            list.reload();
+            onChange();
+          }}
+          onClose={() => setEditingCkpt(null)}
+        />
+      )}
     </Card>
   );
 };

@@ -1,11 +1,34 @@
 import { createContext, useContext } from "react";
 
 import { ApiClient, CODEC } from "@sdk/generated/client.js";
-import type { Run } from "@sdk/generated/models.js";
+import type { Checkpoint, Run, UpdateCheckpointRequest } from "@sdk/generated/models.js";
 import { APIError, convertKeys, Transport, type TransportLike } from "@sdk/transport.js";
 
 export { APIError, CODEC, convertKeys };
 export type { TransportLike };
+
+/** Bounds for checkpoint TTLs (5 min to 90 days) and user metadata size (16 KiB). */
+export const MIN_CHECKPOINT_TTL_S = 300;
+export const MAX_CHECKPOINT_TTL_S = 7_776_000;
+export const MAX_CHECKPOINT_METADATA_BYTES = 16 * 1024;
+
+export interface UpdateCheckpointInput {
+  ttl_s?: number | null | undefined;
+  ttlS?: number | null | undefined;
+  metadata?: Record<string, unknown> | undefined;
+}
+
+/** Updates an active checkpoint's TTL (`ttl_s`: seconds or null for permanent) and/or metadata via `PATCH /v1/checkpoints/{id}`. */
+export const updateCheckpoint = (api: Pick<Api, "client">, id: string, input: UpdateCheckpointInput): Promise<Checkpoint> => {
+  const ttlS = input.ttl_s !== undefined ? input.ttl_s : input.ttlS;
+  const body: UpdateCheckpointRequest = {
+    ...(ttlS !== undefined ? { ttlS } : {}),
+    ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+  };
+  return api.client.updateCheckpoint(id, body);
+};
+
+export const isCheckpointExpired = (error: unknown): boolean => error instanceof APIError && (error.status === 410 || error.code === "checkpoint_expired");
 
 /** The generated REST client plus its transport (for the run events stream). */
 export interface Api {

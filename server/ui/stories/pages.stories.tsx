@@ -95,6 +95,7 @@ export const TrainerReady: Story = { name: "Trainer / running a loop", args: { p
 export const TrainerQueued: Story = { name: "Trainer / queued", args: { path: `/trainers/${idOf(TRAINERS.queued)}` } };
 export const TrainerParked: Story = { name: "Trainer / parked near its cap", args: { path: `/trainers/${idOf(TRAINERS.parked)}` } };
 export const TrainerFailed: Story = { name: "Trainer / failed", args: { path: `/trainers/${idOf(TRAINERS.failed)}` } };
+export const Playground: Story = { args: { path: "/playground" } };
 export const Evals: Story = { args: { path: "/evals" } };
 export const EvalDetail: Story = { name: "Eval / summary and failures", args: { path: "/evals/eval_5a7c9e1b3d2f40688a6c4e20" } };
 export const EvalRunning: Story = { name: "Eval / running", args: { path: "/evals/eval_8c0e2a4b6d1f39577e9b1d3f" } };

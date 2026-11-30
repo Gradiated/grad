@@ -422,6 +422,7 @@ const curveOf = (stream: string): Wire[] => {
 const trainer = (over: Wire): Wire => ({
   workspace_id: "ws_demo",
   model: "qwen/qwen3-8b",
+  mode: "train",
   adapter: { kind: "lora", rank: 32, alpha: 32 },
   step: 0,
   next_seq: 1,
@@ -574,7 +575,15 @@ export const workspace = (over: Routes = {}): Routes => {
       next_cursor: null,
     },
     "GET /v1/usage": usage as Wire,
-    "GET /v1/usage/summary": usageSummary as Wire,
+    "GET /v1/usage/summary": { ...(usageSummary as Wire), sampled_tokens: 1_240 },
+    "GET /v1/base-models": {
+      data: [
+        { id: "qwen/qwen3-8b", hf_repo: "Qwen/Qwen3-8B", family: "llm", adapters: ["lora"], recipes: ["sft", "dpo", "grpo"], default_for: ["sft"], price_per_million_tokens_usd: 1.2, max_context_tokens: 32768, template_revision: "qwen3-2026-11", calibrated_lrs: { sft: 2e-4 }, min_gpu_memory_gb: 24 },
+        { id: "qwen/qwen3-32b", hf_repo: "Qwen/Qwen3-32B", family: "llm", adapters: [], recipes: [], default_for: [], price_per_million_tokens_usd: 3.6, max_context_tokens: 32768, template_revision: "qwen3-2026-11", calibrated_lrs: {}, min_gpu_memory_gb: 80 },
+      ],
+    },
+    "PATCH /v1/checkpoints/:id": (url) => json({ ...(checkpoints as { data: Wire[] }).data[0], id: url.pathname.split("/").pop(), expires_at: null, metadata: { updated: true } }),
+    "POST /v1/trainers": () => json(trainer({ id: "trn_playground_demo", name: "playground-a", mode: "sample", status: "ready", created_at: iso(Date.now()) })),
     "GET /health/ready": { status: "ready" },
     ...over,
   };

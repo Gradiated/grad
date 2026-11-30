@@ -3,8 +3,9 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Artifact, Checkpoint, Run } from "@sdk/generated/models.js";
 
 import { ChartCard, LineChart, smooth } from "../components/chart.js";
-import { IconChevron, IconDownload, IconPlay, IconRuns as IconChart, IconStop } from "../components/icons.js";
-import { Badge, Banner, Card, Command, Confirm, CopyButton, Empty, ErrorBanner, Kv, LoadMore, Meter, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
+import { CheckpointEditor } from "../components/checkpoint-editor.js";
+import { IconChevron, IconDownload, IconEdit, IconPlay, IconPlayground, IconRuns as IconChart, IconStop } from "../components/icons.js";
+import { Badge, Banner, Card, Command, Confirm, CopyButton, CopyLinkButton, Empty, ErrorBanner, Kv, LoadMore, Meter, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
 import { CODEC, convertKeys, errorMessage, isTerminalRun, useApi, type RunPhase } from "../lib/api.js";
 import { evalLossOf, foldCheckpoints, PHASE_LABEL, REASON_LABEL, type RunStreamState, type TimelineItem } from "../lib/events.js";
 import { ago, bytes, compact, dateTime, duration, int, num, plural, time, toYaml, usd } from "../lib/format.js";
@@ -80,6 +81,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
           </div>
         </div>
         <div className="actions">
+          <CopyLinkButton url={run.consoleUrl} label="Copy link" />
           {active && (
             <button type="button" className="btn danger" onClick={() => setDialog("cancel")}>
               <IconStop /> Cancel
@@ -374,6 +376,7 @@ const Checkpoints = ({ run, checkpointEvents, onPromoted }: { run: Run; checkpoi
     reload();
   }, [checkpointEvents, run.status, reload]);
   const [promote, setPromote] = useState<Checkpoint | null>(null);
+  const [editing, setEditing] = useState<Checkpoint | null>(null);
   const [name, setName] = useState("");
   const rows = [...list.items].sort((a, b) => b.step - a.step);
   return (
@@ -409,18 +412,29 @@ const Checkpoints = ({ run, checkpointEvents, onPromoted }: { run: Run; checkpoi
                 <td className="right num">{num(c.evalScore)}</td>
                 <td className="muted">{c.format ?? "—"}</td>
                 <td className="right num muted">{bytes(c.sizeBytes)}</td>
-                <td className="muted">{c.expiresAt ? ago(c.expiresAt) : "never"}</td>
+                <td className="muted" title={c.expiresAt ? dateTime(c.expiresAt) : "permanent"}>
+                  {c.expiresAt ? ago(c.expiresAt) : "never"}
+                </td>
                 <td className="right">
-                  <button
-                    type="button"
-                    className="btn sm"
-                    onClick={() => {
-                      setName(run.name);
-                      setPromote(c);
-                    }}
-                  >
-                    Promote
-                  </button>
+                  <span className="actions right-actions">
+                    <CopyLinkButton url={c.consoleUrl} label="Copy link" />
+                    <button type="button" className="btn sm" onClick={() => setEditing(c)}>
+                      <IconEdit /> Edit TTL / Metadata
+                    </button>
+                    <Link className="btn sm" href={`/playground?checkpoint=${encodeURIComponent(c.id)}`}>
+                      <IconPlayground /> Chat in Playground
+                    </Link>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => {
+                        setName(run.name);
+                        setPromote(c);
+                      }}
+                    >
+                      Promote
+                    </button>
+                  </span>
                 </td>
               </tr>
             ))}
@@ -429,6 +443,15 @@ const Checkpoints = ({ run, checkpointEvents, onPromoted }: { run: Run; checkpoi
       </div>
       <LoadMore list={list} label="Older checkpoints" />
       {!list.loading && !list.error && rows.length === 0 && <Empty title="No checkpoints yet">{isTerminalRun(run) ? "This run saved no checkpoints." : `Checkpoints appear every ${plural(run.resolvedConfig.checkpointEverySteps, "step")}.`}</Empty>}
+      {editing && (
+        <CheckpointEditor
+          checkpointId={editing.id}
+          expiresAt={editing.expiresAt}
+          metadata={editing.metadata}
+          onSaved={() => list.reload()}
+          onClose={() => setEditing(null)}
+        />
+      )}
       {promote && (
         <Confirm
           title={`Promote step ${promote.step}?`}

@@ -4,7 +4,7 @@ import { APIError, errorMessage } from "../lib/api.js";
 import { humanize } from "../lib/format.js";
 import type { PagedList } from "../lib/hooks.js";
 import { Link, navigate } from "../lib/router.js";
-import { IconAlert, IconCheck, IconCopy, IconInbox, IconInfo, IconRefresh, IconSearch } from "./icons.js";
+import { IconAlert, IconCheck, IconCopy, IconInbox, IconInfo, IconLink, IconRefresh, IconSearch } from "./icons.js";
 
 // ------------------------------------------------------------ status
 
@@ -247,6 +247,28 @@ export const CopyButton = ({ text, label = "Copy" }: { text: string; label?: str
   return (
     <button type="button" className="btn ghost sm icon" onClick={() => void copy()} aria-label={label} title={label}>
       {done ? <IconCheck /> : <IconCopy />}
+    </button>
+  );
+};
+
+/** Subtle button for copying a resource's `console_url` deep-link when configured. */
+export const CopyLinkButton = ({ url, label = "Copy link" }: { url: string | null | undefined; label?: string }) => {
+  const [done, setDone] = useState(false);
+  const toast = useToast();
+  if (!url) return null;
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setDone(true);
+      setTimeout(() => setDone(false), 1200);
+    } catch {
+      toast("Copy failed: select the URL and copy it manually");
+    }
+  };
+  return (
+    <button type="button" className="btn ghost sm" onClick={() => void copy()} aria-label={label} title={url}>
+      {done ? <IconCheck /> : <IconLink />}
+      {done ? "Copied" : label}
     </button>
   );
 };

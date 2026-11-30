@@ -146,7 +146,16 @@ export const UsagePage = () => {
       <ErrorBanner error={summary.error} onRetry={summary.reload} />
       <div className="stats">
         <Stat label="Total cost" value={s ? usd(s.costUsd) : "—"} hint={s ? `${int(s.records)} billed rows` : undefined} />
-        <Stat label="Tokens billed" value={s ? compact(s.tokens) : "—"} />
+        <Stat
+          label="Tokens billed"
+          value={s ? compact(s.tokens) : "—"}
+          hint={
+            s && (s.sampledTokens ?? 0) > 0
+              ? `${compact(Math.max(0, s.tokens - (s.sampledTokens ?? 0)))} training/other · ${compact(s.sampledTokens)} sampled`
+              : undefined
+          }
+        />
+        <Stat label="Sampled tokens" value={s ? compact(s.sampledTokens ?? 0) : "—"} hint="trainer completions" />
         {(s?.byKind ?? []).map((k) => (
           <Stat key={k.kind} label={KIND_LABEL[k.kind] ?? k.kind} value={usd(k.costUsd)} hint={`${compact(k.tokens)} tokens`} />
         ))}
@@ -209,11 +218,12 @@ export const UsagePage = () => {
                 <th>Run / eval</th>
                 <th className="right">Attempt</th>
                 <th className="right">Tokens</th>
+                <th className="right">Sampled</th>
                 <th className="right">Cost</th>
               </tr>
             </thead>
             <tbody>
-              {rows.loading && <SkeletonRows cols={6} />}
+              {rows.loading && <SkeletonRows cols={7} />}
               {rows.items.map((r) => (
                 <tr key={r.id}>
                   <td className="muted">{dateTime(r.createdAt, { utc: true })}</td>
@@ -225,6 +235,12 @@ export const UsagePage = () => {
                   </td>
                   <td className="right num muted">{r.attempt}</td>
                   <td className="right num">{int(r.tokens)}</td>
+                  <td
+                    className="right num muted"
+                    title={r.promptTokens ? `${int(r.promptTokens)} prompt · ${int(r.sampledTokens ?? 0)} sampled` : undefined}
+                  >
+                    {r.sampledTokens ? int(r.sampledTokens) : "—"}
+                  </td>
                   <td className="right num">{usd(r.costUsd)}</td>
                 </tr>
               ))}
