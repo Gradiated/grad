@@ -1,10 +1,12 @@
-# Following a run in the terminal
+# Terminal UI & Trainer Inspection
 
-`grad train --wait`, `grad runs watch RUN`, `grad runs wait` and `grad runs resume --wait` open this view when stdin and stdout are a terminal. The phase line says what the run is doing and for how long: waiting for a GPU (with the number of workers online once the server reports it), starting (on a named GPU when known), loading the model, training, evaluating, uploading. After an interruption (the GPU was reclaimed, the worker was lost) the event log carries the server's message and the phase line says where the next attempt resumes. Servers that don't report lifecycle phases yet get the same view, with the phase derived from the run's status and metric stream.
+Running `grad train --wait`, `grad runs watch RUN`, `grad runs wait RUN`, or `grad runs resume RUN --wait` in an interactive terminal opens a live full-screen monitor.
 
-The screen is calm on purpose: plain text in your terminal's own colours, secondary text dimmed, one accent (cyan) for what is moving, magenta for the eval series, and green, yellow and red only for state. It never paints a background, so it reads the same on light and dark themes; `NO_COLOR` turns colour off. Frames are drawn inside synchronized updates and only changed cells are written, so nothing flickers, over SSH and in tmux too. The plain eval loss lives in the chart and the checkpoints table; the event log keeps to phases, attempts, warnings, worker messages and recipe metrics (offload and saving for the router, accuracy and ECE for decision models, recall@k for embeddings).
+It displays the active phase and elapsed time (queued with queue position or GPU requirements, starting, loading weights, training, evaluating, uploading), step and budget progress bars, train/eval loss curves with a learning-rate sparkline, checkpoints, and the event log. When a run is interrupted by a spot reclaim or worker loss, the event log records the reason and the phase line tracks the new attempt.
 
-The capture below is a `TestBackend` dump of a recorded run from the test harness (reference worker, `test/tiny-qwen3`, hence the tiny model and the high throughput), at step 640 of 1,062 in a 100x30 terminal. It is the `wide` render snapshot in `cli/tests/snapshots/tui/`, and a test keeps this page in sync with it.
+The display uses only your terminal's native ANSI palette with no painted background, so it adapts cleanly to light and dark themes (`NO_COLOR=1` disables color entirely). Updates render cleanly over SSH and inside tmux without flicker.
+
+## Wide layout (≥ 80×24)
 
 ```text
  support-sft  run_c0eec7e24c43a921208e88c2                             started 2026-11-27 14:11 UTC
@@ -39,7 +41,7 @@ The capture below is a `TestBackend` dump of a recorded run from the test harnes
  q detach  c cancel  l logs  ? help                                                          ● live
 ```
 
-Below 80x24 the view drops the panels for a compact layout:
+## Compact layout (< 80×24)
 
 ```text
 support-sft  run_c0eec7e24c43a921208e88c2
@@ -62,22 +64,30 @@ loss  0.6194  best 0.6195 @ 640  █▇▇▆▆▆▅▅▅▄▄▄▃▃▃�
 q detach  c cancel  l logs  ? help
 ```
 
-| Key            | Action                                                                     |
-| -------------- | -------------------------------------------------------------------------- |
-| `q` / `Esc` / `Ctrl-C` | Detach (exit `130`). The run keeps going; reattach with `grad runs watch`. |
-| `c`            | Cancel the run, after a `y` to confirm.                                    |
-| `l`            | Show or hide the full event log.                                           |
-| `?` / `h`      | Help.                                                                      |
+## Keybindings
 
-Attaching to a run that's already going (`grad runs watch`, or `grad train --wait` again) replays its event stream from the first event, so the chart and the log show the whole run, then follows it live; a dropped connection resumes after the last event id. The phase clock starts when the server says the phase began (`phase_since`, or the phase event), not when you attached. The chart always spans step 0 to the run's total steps: each series is cut to the plot's width with the lowest and highest point per column, and the y axis covers the 1st to 99th percentile once there are 100 points, so a few spikes don't flatten the curve; a clipped spike is a yellow dot on the edge. Before the first step the chart says what the run is doing ("Waiting for a GPU (2 workers online, all busy)…", "Loading the model…"). While the run is queued, the phase line shows the server's reason when it gives one (`queue_message`, live from the polled run): "Queued behind 3 runs", "Queued: workspace concurrency limit (8 running)", or "Waiting for a GPU with ≥46 GB; online workers have 24 GB".
+| Key | Action |
+| --- | --- |
+| `q` / `Esc` / `Ctrl-C` | Detach (exit `130`). The run continues on the server; reattach anytime with `grad runs watch RUN`. |
+| `c` | Cancel the run (press `y` to confirm). |
+| `l` | Toggle the full-screen event log. |
+| `?` / `h` | Toggle the help overlay. |
 
-When the run ends, the view closes and the usual summary prints on the normal screen: time, tokens and cost, the eval report, the artifact, and the download command. `--json`, `--plain` or `GRAD_NO_TUI=1`, and any non-terminal output (CI logs, pipes), keep the plain line readout.
+## Attaching, reconnecting, and non-interactive output
 
-The view is `cli/src/tui.rs`. Its render tests replay `cli/tests/fixtures/tui/sft-reference-run.json` (a recording of the run events stream) into the wide, standard (80x24), narrow, waiting, interrupted and finished layouts, plus a 1,691-step run attached at step 845 (`attached`); `GRAD_UPDATE_SNAPSHOTS=1 cargo test -p grad-cli tui` rewrites the snapshots and the two captures on this page.
+- **Reattaching:** `grad runs watch RUN` replays the run's event stream from the start so the chart and log show the full run before switching to live updates. Dropped connections resume seamlessly from the last event ID.
+- **Readable scales:** the loss chart spans step `0` to total steps and auto-scales to the 1st–99th percentile once 100+ points arrive, marking clipped spikes as yellow dots on the edge so outliers never flatten the curve.
+- **Queue visibility:** while waiting for compute, the phase line shows the server's queue reason (for example `"Queued behind 3 runs"`, `"Queued: workspace concurrency limit (8 running)"`, or `"Waiting for a GPU with ≥46 GB; online workers have 24 GB"`).
+- **Completion & scripting:** when the run finishes, the view closes and prints the final summary (duration, tokens, cost, eval report, artifact ID, and download command). Pass `--plain`, `--json`, or set `GRAD_NO_TUI=1` (or pipe output in CI) for line-oriented output instead.
 
-## Trainers
+## Inspecting interactive trainers
 
-A [trainer](TRAINER_API.md) is driven from an SDK op by op, so it has no full-screen view: `grad trainers get TRAINER` prints a snapshot of it and its latest ops (`--ops N`, 20 by default, at most 200; `--json` for `{trainer, ops}`), and `grad ui trn_…` opens its page in the web UI, which refreshes while it has ops pending. `grad trainers list` lists them newest first (`--search`, `--limit`, `--cursor`), and `grad trainers close TRAINER` runs the pending ops, saves the final state as a checkpoint and releases the GPU (`--abort` fails the pending ops instead). A name several trainers share shows the newest; `close` takes a name only when exactly one open trainer has it.
+Interactive [trainers](TRAINER_API.md) are driven op by op from an SDK, so the CLI provides snapshot inspection and lifecycle controls:
+
+- `grad trainers list [--search TEXT] [--limit N]` — list trainers newest first.
+- `grad trainers get TRAINER [--ops N]` — print status, budget, latest checkpoint, and the newest `N` ops (default 20, max 200; `--json` outputs `{trainer, ops}`).
+- `grad trainers close TRAINER [--abort]` — drain pending ops, save the final checkpoint, and release the GPU (`--abort` fails queued ops immediately).
+- `grad ui trn_...` — open the live trainer page in the Web UI.
 
 ```text
 $ grad trainers get grpo-math --ops 6
@@ -107,4 +117,4 @@ SEQ  TYPE              STATUS   RESULT                                    TOKENS
 more: grad trainers get trn_7c2e4a91b03d5f6e8a1c2b3d --ops 12
 ```
 
-The result column is an op's headline: the loss of a `forward_backward` (or a `forward` with weights), an `optim_step`'s grad norm, the number of samples, the checkpoint a `save_state` wrote, the artifact an `export` made, or a failed op's `code: message`. A result over 256 KiB lives behind its `result_url`; fetch it with an SDK.
+When a trainer name matches multiple sessions, `get` shows the newest; `close` requires a name to match a single open trainer (or pass its `trn_...` ID). Results over 256 KiB are stored behind `result_url` and fetched via an SDK.
