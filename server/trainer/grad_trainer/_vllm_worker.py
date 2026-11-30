@@ -227,6 +227,8 @@ def _create_vllm_engine(cfg: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
         "enable_sleep_mode": bool(cfg.get("enable_sleep_mode", False)),
         "gpu_memory_utilization": float(cfg["gpu_memory_utilization"]),
     }
+    if cfg.get("limit_mm_per_prompt"):
+        raw_kwargs["limit_mm_per_prompt"] = dict(cfg["limit_mm_per_prompt"])
     accepted = _accepted_kwargs(EngineArgs)
     if accepted is not None:
         missing = [k for k in _REQUIRED_ENGINE_ARGS if k not in accepted]
@@ -275,6 +277,87 @@ def _poll_abort(sock: socket.socket, req_seq: int) -> bool:
                 return True
 
 
+_PCM_GUID = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+_IEEE_FLOAT_GUID = b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+
+
+def _load_wav_file(path: str) -> tuple[Any, int]:
+    """Standalone RIFF/WAVE loader (no grad_trainer imports): returns ``(float32_mono, sr)``."""
+    import numpy as np
+
+    with open(path, "rb") as f:
+        raw = f.read()
+    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise ValueError(f"Invalid WAV file: {path}")
+    fmt_info: tuple[int, int, int, int] | None = None
+    data_bytes: bytes | None = None
+    pos = 12
+    end = len(raw)
+    while pos + 8 <= end:
+        cid, csize = struct.unpack_from("<4sI", raw, pos)
+        pos += 8
+        if pos + csize > end:
+            raise ValueError(f"Truncated WAV chunk {cid!r}")
+        chunk = raw[pos : pos + csize]
+        pos += csize + (csize & 1)
+        if cid == b"fmt " and csize >= 16:
+            afmt, ch, sr, _br, _ba, bits = struct.unpack_from("<HHIIHH", chunk, 0)
+            if afmt == 0xFFFE and csize >= 40:
+                sub = chunk[24:40]
+                afmt = 1 if sub == _PCM_GUID else (3 if sub == _IEEE_FLOAT_GUID else afmt)
+            fmt_info = (afmt, ch, sr, bits)
+        elif cid == b"data":
+            data_bytes = chunk
+            if fmt_info is not None:
+                break
+    if fmt_info is None or data_bytes is None:
+        raise ValueError(f"WAV missing fmt or data chunk: {path}")
+    afmt, ch, sr, bits = fmt_info
+    if afmt == 1 and bits == 8:
+        arr = (np.frombuffer(data_bytes, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif afmt == 1 and bits == 16:
+        arr = np.frombuffer(data_bytes, dtype="<i2").astype(np.float32) / 32768.0
+    elif afmt == 1 and bits == 24:
+        b = np.frombuffer(data_bytes, dtype=np.uint8).reshape(-1, 3)
+        raw_i32 = b[:, 0].astype(np.int32) | (b[:, 1].astype(np.int32) << 8) | (b[:, 2].astype(np.int32) << 16)
+        raw_i32 = np.where(raw_i32 & 0x800000, raw_i32 - 0x1000000, raw_i32)
+        arr = raw_i32.astype(np.float32) / 8388608.0
+    elif afmt == 1 and bits == 32:
+        arr = np.frombuffer(data_bytes, dtype="<i4").astype(np.float32) / 2147483648.0
+    elif afmt == 3 and bits == 32:
+        arr = np.clip(np.frombuffer(data_bytes, dtype="<f4").copy(), -1.0, 1.0)
+    else:
+        raise ValueError(f"Unsupported WAV format={afmt} bits={bits}")
+    if ch == 2:
+        arr = arr.reshape(-1, 2).mean(axis=1).astype(np.float32)
+    return arr.astype(np.float32, copy=False), int(sr)
+
+
+def _load_media_data(refs: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Load staged ``/dev/shm`` media descriptors into vLLM's ``multi_modal_data`` dict."""
+    images: list[Any] = []
+    audios: list[tuple[Any, int]] = []
+    for ref in refs:
+        kind = ref.get("kind")
+        path = str(ref["path"])
+        if kind == "image":
+            from PIL import Image, ImageOps
+
+            with Image.open(path) as img:
+                img.load()
+                images.append(ImageOps.exif_transpose(img).convert("RGB"))
+        elif kind == "audio":
+            audios.append(_load_wav_file(path))
+        else:
+            raise ValueError(f"Unsupported media kind in IPC payload: {kind!r}")
+    mm_data: dict[str, Any] = {}
+    if images:
+        mm_data["image"] = images
+    if audios:
+        mm_data["audio"] = audios
+    return mm_data
+
+
 def _run_sample(
     sock: socket.socket,
     engine: Any,
@@ -299,7 +382,14 @@ def _run_sample(
     try:
         for idx, item in enumerate(items):
             rid = f"r{req_seq}-{idx}"
-            prompt = tokens_prompt_cls(prompt_token_ids=[int(t) for t in item["prompt_tokens"]])
+            media_refs = item.get("media")
+            if media_refs:
+                prompt = tokens_prompt_cls(
+                    prompt_token_ids=[int(t) for t in item["prompt_tokens"]],
+                    multi_modal_data=_load_media_data(media_refs),
+                )
+            else:
+                prompt = tokens_prompt_cls(prompt_token_ids=[int(t) for t in item["prompt_tokens"]])
             params = _build_sampling_params(item, sampling_params_cls)
             engine.add_request(rid, prompt, params, lora_request=lora_req)
             pending[rid] = idx

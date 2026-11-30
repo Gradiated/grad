@@ -33,6 +33,7 @@ class CatalogModel:
     repo: str | None
     family: str  # "causal_lm" | "encoder"
     template_revision: str
+    modalities: tuple[str, ...] = ("text",)
 
 
 BUILTIN_MODELS: dict[str, CatalogModel] = {
@@ -42,18 +43,18 @@ BUILTIN_MODELS: dict[str, CatalogModel] = {
     "qwen/qwen3-8b": CatalogModel("Qwen/Qwen3-8B", "causal_lm", "qwen3@3"),
     "qwen/qwen3-14b": CatalogModel("Qwen/Qwen3-14B", "causal_lm", "qwen3@3"),
     "qwen/qwen3-32b": CatalogModel("Qwen/Qwen3-32B", "causal_lm", "qwen3@3"),
-    # Multimodal checkpoints, trained as language models (torch_common.load_causal_lm).
-    "qwen/qwen3.5-0.8b": CatalogModel("Qwen/Qwen3.5-0.8B", "causal_lm", "qwen3.5@1"),
-    "qwen/qwen3.5-2b": CatalogModel("Qwen/Qwen3.5-2B", "causal_lm", "qwen3.5@1"),
-    "qwen/qwen3.5-4b": CatalogModel("Qwen/Qwen3.5-4B", "causal_lm", "qwen3.5@1"),
-    "qwen/qwen3.5-9b": CatalogModel("Qwen/Qwen3.5-9B", "causal_lm", "qwen3.5@1"),
-    "qwen/qwen3.8-27b": CatalogModel("Qwen/Qwen3.8-27B", "causal_lm", "qwen3.8@1"),
-    "qwen/qwen3.6-35b-a3b": CatalogModel("Qwen/Qwen3.6-35B-A3B", "causal_lm", "qwen3.6@1"),
-    "google/gemma-4-e2b-it": CatalogModel("google/gemma-4-E2B-it", "causal_lm", "gemma4-e@1"),
-    "google/gemma-4-e4b-it": CatalogModel("google/gemma-4-E4B-it", "causal_lm", "gemma4-e@1"),
-    "google/gemma-4-12b-it": CatalogModel("google/gemma-4-12B-it", "causal_lm", "gemma4@1"),
-    "google/gemma-4-26b-a4b-it": CatalogModel("google/gemma-4-26B-A4B-it", "causal_lm", "gemma4@1"),
-    "google/gemma-4-31b-it": CatalogModel("google/gemma-4-31B-it", "causal_lm", "gemma4@1"),
+    # Multimodal checkpoints (LoRA on language decoder; frozen vision/audio towers).
+    "qwen/qwen3.5-0.8b": CatalogModel("Qwen/Qwen3.5-0.8B", "causal_lm", "qwen3.5@1", ("text", "image")),
+    "qwen/qwen3.5-2b": CatalogModel("Qwen/Qwen3.5-2B", "causal_lm", "qwen3.5@1", ("text", "image")),
+    "qwen/qwen3.5-4b": CatalogModel("Qwen/Qwen3.5-4B", "causal_lm", "qwen3.5@1", ("text", "image")),
+    "qwen/qwen3.5-9b": CatalogModel("Qwen/Qwen3.5-9B", "causal_lm", "qwen3.5@1", ("text", "image")),
+    "qwen/qwen3.8-27b": CatalogModel("Qwen/Qwen3.8-27B", "causal_lm", "qwen3.8@1", ("text", "image")),
+    "qwen/qwen3.6-35b-a3b": CatalogModel("Qwen/Qwen3.6-35B-A3B", "causal_lm", "qwen3.6@1", ("text", "image")),
+    "google/gemma-4-e2b-it": CatalogModel("google/gemma-4-E2B-it", "causal_lm", "gemma4-e@1", ("text", "image", "audio")),
+    "google/gemma-4-e4b-it": CatalogModel("google/gemma-4-E4B-it", "causal_lm", "gemma4-e@1", ("text", "image", "audio")),
+    "google/gemma-4-12b-it": CatalogModel("google/gemma-4-12B-it", "causal_lm", "gemma4@1", ("text", "image")),
+    "google/gemma-4-26b-a4b-it": CatalogModel("google/gemma-4-26B-A4B-it", "causal_lm", "gemma4@1", ("text", "image")),
+    "google/gemma-4-31b-it": CatalogModel("google/gemma-4-31B-it", "causal_lm", "gemma4@1", ("text", "image")),
     # linden-1 weights are not public; self-hosted installs must provide them.
     "gradiated/linden-1": CatalogModel(None, "causal_lm", "systemone@1"),
     "baai/bge-small-en-v1.5": CatalogModel("BAAI/bge-small-en-v1.5", "encoder", "bge@1"),
@@ -71,6 +72,7 @@ class ResolvedModel:
     family: str
     template_revision: str
     source: str  # "path" | "mirror" | "hub" | "dev"
+    modalities: tuple[str, ...] = ("text",)
 
 
 def is_offline() -> bool:
@@ -101,6 +103,19 @@ def _family_from_config(path: Path, default: str) -> str:
     return "encoder" if str(cfg.get("model_type", "")).lower() in _ENCODER_TYPES else "causal_lm"
 
 
+def _modalities_from_config(path: Path, default: tuple[str, ...]) -> tuple[str, ...]:
+    try:
+        cfg = json.loads((path / "config.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return default
+    mods = ["text"]
+    if isinstance(cfg.get("vision_config"), dict):
+        mods.append("image")
+    if isinstance(cfg.get("audio_config"), dict):
+        mods.append("audio")
+    return tuple(mods)
+
+
 def _revision_from_path(path: Path) -> str | None:
     # huggingface_hub snapshots live in .../snapshots/<commit sha>/
     if path.parent.name == "snapshots":
@@ -113,6 +128,7 @@ def _resolved(model_id: str, path: Path, repo: str, source: str) -> ResolvedMode
     catalog = BUILTIN_MODELS.get(model_id)
     family = _family_from_config(path, catalog.family if catalog else "causal_lm")
     template = catalog.template_revision if catalog else ("bge@1" if family == "encoder" else "qwen3@3")
+    modalities = catalog.modalities if catalog else _modalities_from_config(path, ("text",))
     return ResolvedModel(
         model_id=model_id,
         path=path,
@@ -121,6 +137,7 @@ def _resolved(model_id: str, path: Path, repo: str, source: str) -> ResolvedMode
         family=family,
         template_revision=template,
         source=source,
+        modalities=modalities,
     )
 
 

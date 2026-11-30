@@ -26,13 +26,13 @@
   ],
   "use_clipped_linears": true
  },
- "audio_token_id": 486,
- "boa_token_id": 488,
+ "audio_token_id": 487,
+ "boa_token_id": 490,
  "boi_token_id": 488,
  "dtype": "bfloat16",
- "eoa_token_id": 488,
- "eoa_token_index": 485,
- "eoi_token_id": 488,
+ "eoa_token_id": 491,
+ "eoa_token_index": 491,
+ "eoi_token_id": 489,
  "eos_token_id": [
   1,
   106
@@ -103,7 +103,7 @@
   "vocab_size_per_layer_input": 512
  },
  "tie_word_embeddings": true,
- "video_token_id": 486,
+ "video_token_id": 492,
  "vision_config": {
   "attention_bias": false,
   "attention_dropout": 0.0,

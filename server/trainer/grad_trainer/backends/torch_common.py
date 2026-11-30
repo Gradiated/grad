@@ -446,7 +446,14 @@ def check_merged_export_fits(base_lm: Any) -> None:
         )
 
 
-def export_merged(model: Any, tokenizer: Any, directory: Path, resolved: ResolvedModel) -> None:
+def export_merged(
+    model: Any,
+    tokenizer: Any,
+    directory: Path,
+    resolved: ResolvedModel,
+    *,
+    processor: Any = None,
+) -> None:
     """Merge LoRA into the base weights and save standalone safetensors (destroys the adapter)."""
     directory.mkdir(parents=True, exist_ok=True)
     merged = model.merge_and_unload()
@@ -456,6 +463,8 @@ def export_merged(model: Any, tokenizer: Any, directory: Path, resolved: Resolve
     merged.config.use_cache = True
     merged.save_pretrained(str(directory), safe_serialization=True, max_shard_size="5GB")
     tokenizer.save_pretrained(str(directory))
+    if processor is not None:
+        processor.save_pretrained(str(directory))
 
 
 # -- packing --------------------------------------------------------------------------------
@@ -473,6 +482,8 @@ class PackedBatch:
     max_seqlen: int = 0
     # Per-token float inputs laid out like input_ids (a loss's weights or coefficients).
     values: dict[str, torch.Tensor] = field(default_factory=dict)
+    # Multimodal inputs (pixel_values, image_grid_thw, input_features, mm_token_type_ids, ...).
+    mm_inputs: dict[str, torch.Tensor] = field(default_factory=dict)
 
 
 def pack_rows(lengths: Sequence[int], max_len: int) -> list[list[int]]:
@@ -665,12 +676,22 @@ def packed_token_logprobs(lm: Any, batch: PackedBatch, temperature: float = 1.0)
             "max_length_q": batch.max_seqlen,
             "max_length_k": batch.max_seqlen,
         }
-    hidden = lm.model(
-        input_ids=batch.input_ids,
-        attention_mask=batch.attention_mask,
-        position_ids=batch.position_ids,
-        **varlen,
-    ).last_hidden_state
+    text_config = lm.config.get_text_config()
+    saved_attn = getattr(text_config, "_attn_implementation", None)
+    swap_attn = batch.cu_seqlens is None and saved_attn == VARLEN_ATTENTION
+    if swap_attn:
+        text_config._attn_implementation = "sdpa"
+    try:
+        hidden = lm.model(
+            input_ids=batch.input_ids,
+            attention_mask=batch.attention_mask,
+            position_ids=None if batch.mm_inputs else batch.position_ids,
+            **varlen,
+            **batch.mm_inputs,
+        ).last_hidden_state
+    finally:
+        if swap_attn:
+            text_config._attn_implementation = saved_attn
     seg = batch.segment_ids
     target_mask = batch.trained[:, 1:] & (seg[:, 1:] == seg[:, :-1])
     h = hidden[:, :-1][target_mask]
@@ -698,6 +719,7 @@ def generate(
     pad_id: int,
     device: torch.device,
     config: Any,
+    extra_inputs: dict[str, torch.Tensor] | None = None,
     **kwargs: Any,
 ) -> tuple[Any, int]:
     """``model.generate`` over left-padded ``prompts`` in eval mode (gradient checkpointing keeps
@@ -726,7 +748,13 @@ def generate(
         text_config._attn_implementation = "sdpa"
     try:
         with torch.no_grad():
-            out = model.generate(input_ids=ids.to(device), attention_mask=mask.to(device), generation_config=config, **kwargs)
+            out = model.generate(
+                input_ids=ids.to(device),
+                attention_mask=mask.to(device),
+                generation_config=config,
+                **(extra_inputs or {}),
+                **kwargs,
+            )
     finally:
         text_config._attn_implementation = attention
         lm.generation_config = defaults

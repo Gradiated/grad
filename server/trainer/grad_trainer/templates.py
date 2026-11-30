@@ -40,6 +40,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from .errors import RecipeConfigError, RecipeDataError
+from .multimodal import MediaItem, check_media_counts, expand_rendered
 
 # systemone@1 (linden-1) uses ChatML framing identical to qwen3@3 for the prompts it reads.
 CHATML_REVISIONS = ("qwen3@3", "systemone@1")
@@ -60,6 +61,7 @@ class Segment:
 class RenderedChat:
     segments: tuple[Segment, ...]
     template_revision: str
+    media: tuple[MediaItem, ...] = ()
 
     @property
     def text(self) -> str:
@@ -75,10 +77,124 @@ class TokenizedExample:
     input_ids: np.ndarray  # int32 [T]
     trained: np.ndarray  # bool [T]
     truncated: bool
+    media: tuple[MediaItem, ...] = ()
 
     @property
     def num_trained(self) -> int:
         return int(np.count_nonzero(self.trained))
+
+
+_ALLOWED_MEDIA_ROLES = frozenset({"user", "tool"})
+
+
+def _render_content_parts(
+    content: Any,
+    *,
+    role: str,
+    record_id: str,
+    template_revision: str,
+    media_out: list[MediaItem],
+    trim_text_parts: bool = False,
+) -> str:
+    """Render message content, validating and extracting multimodal parts in appearance order."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return str(content)
+
+    out: list[str] = []
+    for part_idx, part in enumerate(content):
+        if isinstance(part, str):
+            out.append(part.strip() if trim_text_parts else part)
+            continue
+        if not isinstance(part, dict):
+            continue
+        where = f"Record '{record_id}' ({role}) content[{part_idx}]"
+        ptype = part.get("type")
+        if ptype is None or ptype == "text":
+            txt = str(part.get("text", ""))
+            out.append(txt.strip() if trim_text_parts else txt)
+            continue
+        if ptype in ("video", "video_url"):
+            raise RecipeDataError(f"{where}: video inputs are not supported.")
+        if ptype in ("image", "audio"):
+            raise RecipeDataError(
+                f"{where}: unsupported content part type {ptype!r}; use OpenAI 'image_url' or 'input_audio'."
+            )
+        if ptype == "image_url":
+            if role not in _ALLOWED_MEDIA_ROLES:
+                raise RecipeDataError(f"{where}: image parts are only allowed in 'user' and 'tool' messages.")
+            img_obj = part.get("image_url")
+            url = img_obj.get("url") if isinstance(img_obj, dict) else None
+            item = MediaItem.from_data_uri(url, where=where)
+            if template_revision in QWEN35_REVISIONS:
+                out.append("<|vision_start|><|image_pad|><|vision_end|>")
+            elif template_revision in GEMMA4_REVISIONS:
+                out.append("<|image|>")
+            else:
+                raise RecipeDataError(f"{where}: template '{template_revision}' does not support image inputs.")
+            media_out.append(item)
+            continue
+        if ptype == "input_audio":
+            if role not in _ALLOWED_MEDIA_ROLES:
+                raise RecipeDataError(f"{where}: audio parts are only allowed in 'user' and 'tool' messages.")
+            item = MediaItem.from_audio_part(part.get("input_audio"), where=where)
+            if template_revision == "gemma4-e@1":
+                out.append("<|audio|>")
+            else:
+                raise RecipeDataError(f"{where}: template '{template_revision}' does not support audio inputs.")
+            media_out.append(item)
+            continue
+        if "text" in part:
+            txt = str(part.get("text", ""))
+            out.append(txt.strip() if trim_text_parts else txt)
+    return "".join(out)
+
+
+def _render_gemma4_tool_content(
+    content: Any,
+    *,
+    record_id: str,
+    template_revision: str,
+    media_out: list[MediaItem],
+) -> tuple[str, str]:
+    """Gemma 4 tool response: text goes inside ``format_tool_response_block``, media placeholders follow."""
+    if not isinstance(content, list):
+        return message_text(content), ""
+    texts: list[str] = []
+    media_tokens: list[str] = []
+    for part_idx, part in enumerate(content):
+        if isinstance(part, str):
+            texts.append(part)
+            continue
+        if not isinstance(part, dict):
+            continue
+        where = f"Record '{record_id}' (tool) content[{part_idx}]"
+        ptype = part.get("type")
+        if ptype is None or ptype == "text":
+            texts.append(str(part.get("text", "")))
+        elif ptype in ("video", "video_url"):
+            raise RecipeDataError(f"{where}: video inputs are not supported.")
+        elif ptype in ("image", "audio"):
+            raise RecipeDataError(
+                f"{where}: unsupported content part type {ptype!r}; use OpenAI 'image_url' or 'input_audio'."
+            )
+        elif ptype == "image_url":
+            img_obj = part.get("image_url")
+            url = img_obj.get("url") if isinstance(img_obj, dict) else None
+            media_out.append(MediaItem.from_data_uri(url, where=where))
+            media_tokens.append("<|image|>")
+        elif ptype == "input_audio":
+            item = MediaItem.from_audio_part(part.get("input_audio"), where=where)
+            if template_revision != "gemma4-e@1":
+                raise RecipeDataError(f"{where}: template '{template_revision}' does not support audio inputs.")
+            media_out.append(item)
+            media_tokens.append("<|audio|>")
+        elif "text" in part:
+            texts.append(str(part.get("text", "")))
+    return "".join(texts), "".join(media_tokens)
 
 
 def message_text(content: Any) -> str:
@@ -169,25 +285,29 @@ def render_chat(
         if not isinstance(msg, dict) or msg.get("role") not in ("system", "user", "assistant", "tool"):
             raise RecipeDataError(f"Record '{record_id}' has a message with an invalid role: {msg!r}.")
     turns = _assistant_turns(messages, record_id, train_on, thinking)
+    media_out: list[MediaItem] = []
     if template_revision in QWEN35_REVISIONS:
         segs = _render_qwen35(
             messages, turns, record_id=record_id, tools=tools, version=QWEN35_REVISIONS[template_revision],
             preserve_thinking=preserve_thinking, add_generation_prompt=add_generation_prompt,
             enable_thinking=_enable_thinking(turns, thinking, add_generation_prompt, enable_thinking),
+            template_revision=template_revision, media_out=media_out,
         )
     elif template_revision in GEMMA4_REVISIONS:
         segs = _render_gemma4(
             messages, turns, record_id=record_id, tools=tools, small=GEMMA4_REVISIONS[template_revision],
             preserve_thinking=preserve_thinking, add_generation_prompt=add_generation_prompt,
             enable_thinking=_enable_thinking(turns, thinking, add_generation_prompt, enable_thinking),
+            template_revision=template_revision, media_out=media_out,
         )
     else:
         segs = _render_qwen3(
             messages, record_id=record_id, tools=tools, train_on=train_on, thinking=thinking,
             preserve_thinking=preserve_thinking, add_generation_prompt=add_generation_prompt,
-            enable_thinking=enable_thinking,
+            enable_thinking=enable_thinking, template_revision=template_revision, media_out=media_out,
         )
-    return RenderedChat(segments=tuple(segs), template_revision=template_revision)
+    check_media_counts(media_out, where=record_id)
+    return RenderedChat(segments=tuple(segs), template_revision=template_revision, media=tuple(media_out))
 
 
 @dataclass(frozen=True)
@@ -257,8 +377,20 @@ def _render_qwen3(
     preserve_thinking: bool,
     add_generation_prompt: bool,
     enable_thinking: bool,
+    template_revision: str = "qwen3@3",
+    media_out: list[MediaItem] | None = None,
 ) -> list[Segment]:
     segs: list[Segment] = []
+    media_sink = media_out if media_out is not None else []
+    for msg in messages:
+        if isinstance(msg.get("content"), list):
+            _render_content_parts(
+                msg.get("content"),
+                role=msg["role"],
+                record_id=record_id,
+                template_revision=template_revision,
+                media_out=media_sink,
+            )
 
     def emit(text: str, trained: bool = False) -> None:
         if text:
@@ -383,16 +515,28 @@ def _render_qwen35(
     preserve_thinking: bool,
     add_generation_prompt: bool,
     enable_thinking: bool,
+    template_revision: str = "qwen3.5@1",
+    media_out: list[MediaItem] | None = None,
 ) -> list[Segment]:
     """Qwen3.5 / 3.6 / 3.8 ``chat_template.jinja``: every content is trimmed, an assistant turn after
     the last user query always carries a ``<think>`` block, tool calls are XML parameters."""
     segs: list[Segment] = []
+    media_sink = media_out if media_out is not None else []
 
     def emit(text: str, trained: bool = False) -> None:
         if text:
             segs.append(Segment(text, trained))
 
-    text = [message_text(m.get("content")).strip() for m in messages]
+    text = [
+        _render_content_parts(
+            m.get("content"),
+            role=m["role"],
+            record_id=record_id,
+            template_revision=template_revision,
+            media_out=media_sink,
+        ).strip()
+        for m in messages
+    ]
     instructions = QWEN38_REASONING if version >= 38 and enable_thinking else ""
     first_is_system = messages[0]["role"] == "system"
     system = text[0] if first_is_system else ""
@@ -562,11 +706,14 @@ def _render_gemma4(
     preserve_thinking: bool,
     add_generation_prompt: bool,
     enable_thinking: bool,
+    template_revision: str = "gemma4@1",
+    media_out: list[MediaItem] | None = None,
 ) -> list[Segment]:
     """Gemma 4's ``chat_template.jinja``: ``<|turn>role ... <turn|>`` turns, the assistant is
     ``model``, reasoning in a ``thought`` channel, tool results folded into the model's turn.
     A tool message is rendered by the assistant message whose tool call it answers (as upstream)."""
     segs: list[Segment] = []
+    media_sink = media_out if media_out is not None else []
 
     def emit(text: str, trained: bool = False) -> None:
         if text:
@@ -575,6 +722,14 @@ def _render_gemma4(
     emit("<bos>")
     loop = list(enumerate(messages))
     first_is_system = messages[0]["role"] == "system"
+    if first_is_system and isinstance(messages[0].get("content"), list):
+        _render_content_parts(
+            messages[0].get("content"),
+            role="system",
+            record_id=record_id,
+            template_revision=template_revision,
+            media_out=media_sink,
+        )
     if enable_thinking or tools or first_is_system:
         emit(
             "<|turn>system\n" + ("<|think|>\n" if enable_thinking else "")
@@ -633,13 +788,39 @@ def _render_gemma4(
                 for call_id, call_name in names:
                     if call_id == follow.get("tool_call_id"):
                         name = call_name
-                block = _gemma_tool_response(name, message_text(follow.get("content")))
+                tool_text, tool_media = _render_gemma4_tool_content(
+                    follow.get("content"),
+                    record_id=record_id,
+                    template_revision=template_revision,
+                    media_out=media_sink,
+                )
+                block = _gemma_tool_response(name, tool_text)
                 # The model stops on <|tool_response>: it is trained, the tool's answer is not.
                 emit(block[: len("<|tool_response>")], trained)
-                emit(block[len("<|tool_response>") :])
+                emit(block[len("<|tool_response>") :] + tool_media)
                 answered = True
                 prev_type = "tool_response"
-        content = _gemma_strip_thinking(turn.content) if turn is not None else message_text(msg.get("content")).strip()
+        if turn is not None:
+            if isinstance(msg.get("content"), list):
+                _render_content_parts(
+                    msg.get("content"),
+                    role="assistant",
+                    record_id=record_id,
+                    template_revision=template_revision,
+                    media_out=media_sink,
+                )
+            content = _gemma_strip_thinking(turn.content)
+        elif isinstance(msg.get("content"), list):
+            content = _render_content_parts(
+                msg.get("content"),
+                role=role,
+                record_id=record_id,
+                template_revision=template_revision,
+                media_out=media_sink,
+                trim_text_parts=True,
+            )
+        else:
+            content = message_text(msg.get("content")).strip()
         next_role = next((m["role"] for _, m in loop[k + 1 :] if m["role"] != "tool"), None)
         continues = role == "assistant" and next_role == "assistant" and (not calls or answered)
         if prev_type == "tool_call" and not answered:
@@ -1061,7 +1242,7 @@ class InvalidContinuation(RecipeDataError):
     """A ``continue`` prompt that can't extend its trajectory (op error ``invalid_continuation``)."""
 
 
-def render_continuation(
+def render_continuation_with_media(
     tokenizer: Any,
     prefix: Sequence[int],
     messages: Sequence[dict[str, Any]],
@@ -1070,18 +1251,10 @@ def render_continuation(
     tools: Sequence[dict[str, Any]] | None = None,
     thinking: str = "auto",
     preserve_thinking: bool = False,
-) -> tuple[list[int], bool]:
-    """The next turn's prompt for a rollout whose tokens so far are ``prefix`` (ending with the
-    last sampled turn's end-of-turn token) and whose conversation is ``messages`` (ending with the
-    environment's new messages): ``(prompt_tokens, reset)``.
-
-    One rule (design p7 §14): render ``messages`` with the generation header and no trained turn
-    (so no training validation can fail mid-rollout); when it starts with ``prefix`` decoded
-    (special tokens kept), the prompt is ``prefix`` plus the rest tokenized. Sampled tokens are
-    never re-tokenized, and the history is byte for byte what a deployment renders. Otherwise
-    the template rewrote history (Qwen3 drops reasoning before a new user turn; with thinking
-    off, Qwen3 and Gemma 4 render the generation prompt's empty thinking differently once the
-    turn is history) and the prompt is the fresh render, ``reset`` True."""
+    processor: Any = None,
+) -> tuple[list[int], bool, tuple[MediaItem, ...]]:
+    """Like ``render_continuation``, also expanding multimodal placeholders via ``processor`` and
+    returning the ordered ``MediaItem`` tuple extracted from ``messages``."""
     if not prefix:
         raise InvalidContinuation("continue.tokens is empty.")
     vocab = len(tokenizer) if hasattr(tokenizer, "__len__") else None
@@ -1099,7 +1272,7 @@ def render_continuation(
         )
     if not messages or messages[-1].get("role") not in ("tool", "user"):
         raise InvalidContinuation("continue.messages must end with the environment's new messages (tool or user).")
-    rendered = render_chat(
+    chat = render_chat(
         [{**m, "train": False} for m in messages],
         record_id="continue",
         tools=tools,
@@ -1108,9 +1281,39 @@ def render_continuation(
         add_generation_prompt=True,
         enable_thinking=thinking != "off",
         template_revision=template_revision,
-    ).text
+    )
+    if chat.media:
+        chat = expand_rendered(chat, processor)
+    rendered = chat.text
     history = decode_raw(tokenizer, prefix)
     if rendered.startswith(history):
         delta = tokenizer(rendered[len(history) :], add_special_tokens=False)["input_ids"]
-        return [*map(int, prefix), *map(int, delta)], False
-    return list(map(int, tokenizer(rendered, add_special_tokens=False)["input_ids"])), True
+        return [*map(int, prefix), *map(int, delta)], False, chat.media
+    return list(map(int, tokenizer(rendered, add_special_tokens=False)["input_ids"])), True, chat.media
+
+
+def render_continuation(
+    tokenizer: Any,
+    prefix: Sequence[int],
+    messages: Sequence[dict[str, Any]],
+    *,
+    template_revision: str,
+    tools: Sequence[dict[str, Any]] | None = None,
+    thinking: str = "auto",
+    preserve_thinking: bool = False,
+    processor: Any = None,
+) -> tuple[list[int], bool]:
+    """The next turn's prompt for a rollout whose tokens so far are ``prefix`` (ending with the
+    last sampled turn's end-of-turn token) and whose conversation is ``messages`` (ending with the
+    environment's new messages): ``(prompt_tokens, reset)``."""
+    tokens, reset, _ = render_continuation_with_media(
+        tokenizer,
+        prefix,
+        messages,
+        template_revision=template_revision,
+        tools=tools,
+        thinking=thinking,
+        preserve_thinking=preserve_thinking,
+        processor=processor,
+    )
+    return tokens, reset

@@ -24,6 +24,7 @@ from typing import Any, Protocol, Sequence
 import numpy as np
 
 from .errors import RecipeDataError
+from .multimodal import MediaItem
 
 # Clamp log-ratio before exp() so extreme off-policy divergence never overflows fp32 to inf/NaN
 # (exp(20) ~= 4.85e8 is far beyond any PPO clip bound and stays finite under multiplication and JSON).
@@ -42,6 +43,7 @@ class Datum:
     coefficients: np.ndarray | None = None  # float32 [T]
     sampling_logprobs: np.ndarray | None = None  # float32 [T]
     advantages: np.ndarray | None = None  # float32 [T]
+    media: tuple[MediaItem, ...] = ()
 
 
 @dataclass

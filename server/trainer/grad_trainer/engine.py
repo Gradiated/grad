@@ -26,7 +26,7 @@ import contextlib
 import json
 import math
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
@@ -38,9 +38,10 @@ from .backends import torch_common as tc
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import CrossEntropy, Datum, Loss
 from .models import ResolvedModel, describe_model, resolve_model
+from .multimodal import MediaItem, build_mm_inputs, group_mm_rows, load_processor, tokenize_multimodal
 from .sampler import SampleItem, Sampler, make_sampler
 from .telemetry import setup_step
-from .templates import end_of_turn_ids, render_chat, tokenize_rendered
+from .templates import end_of_turn_ids, render_chat
 
 STATE_DIR = "trainer_state"
 STATE_FILE = "engine.json"
@@ -87,9 +88,11 @@ class LoraEngine:
         template_revision: str,
         work_dir: Path | None = None,
         sample_only: bool = False,
+        processor: Any = None,
     ) -> None:
         self.resolved = resolved
         self.tokenizer = tokenizer
+        self.processor = processor
         self.model = model
         self.lm = tc.base_causal_lm(model)
         self.lora = lora
@@ -159,6 +162,7 @@ class LoraEngine:
         if resolved.family != "causal_lm":
             raise RecipeConfigError(f"Model '{model_id}' is a {resolved.family} model; a trainer needs a causal LM.")
         tokenizer = tc.load_tokenizer(resolved)
+        processor = load_processor(resolved, tokenizer=tokenizer)
         with setup_step("model_load"):
             base = tc.load_causal_lm(resolved, device, packed=True)
         max_len = tc.text_max_len(base.config, max_seq_len)
@@ -175,6 +179,7 @@ class LoraEngine:
         engine = cls(
             resolved=resolved,
             tokenizer=tokenizer,
+            processor=processor,
             model=model,
             lora=lora,
             device=device,
@@ -210,10 +215,10 @@ class LoraEngine:
             preserve_thinking=preserve_thinking,
             template_revision=self.template_revision,
         )
-        tok = tokenize_rendered(rendered, self.tokenizer, max_len=self.max_len)
+        tok = tokenize_multimodal(rendered, self.processor, self.tokenizer, max_len=self.max_len)
         weights = tok.trained.astype(np.float32)
         weights[:1] = 0.0
-        return Datum(tokens=tok.input_ids, weights=weights), tok.truncated
+        return Datum(tokens=tok.input_ids, weights=weights, media=tok.media), tok.truncated
 
     def prompt_tokens(
         self, messages: Sequence[dict[str, Any]], *, tools: Sequence[dict[str, Any]] | None = None, thinking: str = "auto"
@@ -227,7 +232,7 @@ class LoraEngine:
             enable_thinking=thinking != "off",
             template_revision=self.template_revision,
         )
-        return tokenize_rendered(rendered, self.tokenizer).input_ids.tolist()
+        return tokenize_multimodal(rendered, self.processor, self.tokenizer).input_ids.tolist()
 
     def check_tokens(
         self, sequences: Sequence[Sequence[int] | np.ndarray], what: str = "data", *, check_max_len: bool = True
@@ -265,11 +270,36 @@ class LoraEngine:
         keep = [i for i, m in enumerate(mask) if np.any(m[1:])]
         lengths = [len(d.tokens) for d in datums]
         examples = {i: (datums[i].tokens, mask[i] != 0) for i in keep}
-        rows = [[keep[j] for j in row] for row in tc.batch_rows([lengths[i] for i in keep], self.max_len, self.varlen)]
-        for group in tc.group_rows(rows, lengths, self.micro_batch_tokens):
+        has_media = any(datums[i].media for i in keep)
+        if not has_media:
+            rows = [[keep[j] for j in row] for row in tc.batch_rows([lengths[i] for i in keep], self.max_len, self.varlen)]
+            for group in tc.group_rows(rows, lengths, self.micro_batch_tokens):
+                if abort is not None and abort():
+                    raise OpAborted()
+                batch = tc.collate_packed(group, examples, self.pad_id, self.device, varlen=self.varlen, values=values)
+                with torch.set_grad_enabled(grad):
+                    yield tc.packed_token_logprobs(self.lm, batch, temperature)
+            return
+        rows = [[keep[j] for j in row] for row in tc.batch_rows([lengths[i] for i in keep], self.max_len, False)]
+        media_counts = [
+            (
+                sum(1 for m in d.media if m.kind == "image"),
+                sum(1 for m in d.media if m.kind == "audio"),
+            )
+            for d in datums
+        ]
+        for group in group_mm_rows(rows, lengths, media_counts, self.micro_batch_tokens):
             if abort is not None and abort():
                 raise OpAborted()
-            batch = tc.collate_packed(group, examples, self.pad_id, self.device, varlen=self.varlen, values=values)
+            batch = tc.collate_packed(group, examples, self.pad_id, self.device, varlen=False, values=values)
+            mm_inputs = build_mm_inputs(
+                self.processor,
+                self.lm,
+                batch.input_ids,
+                [datums[row[0]].media for row in group],
+                device=self.device,
+            )
+            batch = replace(batch, mm_inputs=mm_inputs)
             with torch.set_grad_enabled(grad):
                 yield tc.packed_token_logprobs(self.lm, batch, temperature)
 
@@ -393,11 +423,21 @@ class LoraEngine:
                     p.copy_(saved[n])
             del saved
 
-    def _prompt_logprobs(self, prompts: Sequence[Sequence[int]], *, abort: Abort = None) -> list[np.ndarray]:
+    def _prompt_logprobs(
+        self,
+        prompts: Sequence[Sequence[int]],
+        *,
+        media: Sequence[tuple[MediaItem, ...]] | None = None,
+        abort: Abort = None,
+    ) -> list[np.ndarray]:
         """Per-token log-probs ``[T]`` for each prompt under the currently active weights (index 0
         is 0: nothing predicts it), matching ``forward`` at ``temperature=1.0``."""
         self._sampler.on_train_start()
-        datums = [Datum(tokens=np.asarray(p, dtype=np.int64)) for p in prompts]
+        media_seq = media if media is not None else [() for _ in prompts]
+        datums = [
+            Datum(tokens=np.asarray(p, dtype=np.int64), media=m)
+            for p, m in zip(prompts, media_seq)
+        ]
         mask = []
         for d in datums:
             m = np.ones(len(d.tokens), dtype=np.float32)
@@ -563,6 +603,7 @@ class LoraEngine:
         seed: int | None = None,
         abort: Abort = None,
         weights: str = "current",
+        media: Sequence[tuple[MediaItem, ...]] | None = None,
     ) -> list[list[dict[str, Any]]]:
         """``num_samples`` continuations of each prompt with the current weights, batched to
         ``sample_batch_tokens`` (longest first, so rows pad little): tokens (a stop token
@@ -588,6 +629,7 @@ class LoraEngine:
             top_logprobs=top_logprobs,
         )
         ids, strings = self.resolve_stops(stop)
+        media_seq = media if media is not None else [() for _ in prompts]
         items = [
             SampleItem(
                 prompt_tokens=list(p),
@@ -601,8 +643,9 @@ class LoraEngine:
                 top_k=top_k,
                 top_logprobs=top_logprobs,
                 prompt_logprobs=prompt_logprobs,
+                media=m,
             )
-            for p in prompts
+            for p, m in zip(prompts, media_seq)
         ]
         return self.sample_many(items, weights=weights, abort=abort)
 

@@ -23,6 +23,7 @@ from ..config import TrainSpec
 from ..engine import AdamW, LoraEngine
 from ..errors import RecipeDataError
 from ..losses import CrossEntropy, Datum
+from ..multimodal import MediaItem, MediaTruncationError, tokenize_multimodal
 from ..runner_types import BaseArtifact
 from ..telemetry import setup_step
 from ..trainer import EvalResult
@@ -73,32 +74,65 @@ class SFTTask(TorchTask):
         self.merge = bool(spec.adapter.get("merge_on_export", False))
         if self.merge:
             tc.check_merged_export_fits(self.lm)
-        self.stats = {"skipped_no_messages": 0, "skipped_no_trained_tokens": 0, "truncated": 0}
+        self.stats = {
+            "skipped_no_messages": 0,
+            "skipped_no_trained_tokens": 0,
+            "skipped_media_truncated": 0,
+            "truncated": 0,
+        }
+        self.observed_modalities: set[str] = {"text"}
         with setup_step("tokenize"):
-            self.train_examples = self._encode(train)
-            self.eval_examples = self._encode(held_out)
+            self.train_examples, self.train_media = self._encode(train)
+            self.eval_examples, self.eval_media = self._encode(held_out)
         if not self.train_examples:
             raise RecipeDataError("SFT needs at least one training record with a trained assistant turn.")
         self.artifact_format = "peft_lora"
 
-    def _encode(self, records: list[dict[str, Any]]) -> list[tuple[np.ndarray, np.ndarray]]:
+    def _encode(
+        self, records: list[dict[str, Any]]
+    ) -> tuple[list[tuple[np.ndarray, np.ndarray]], list[tuple[MediaItem, ...]]]:
         out: list[tuple[np.ndarray, np.ndarray]] = []
-        rendered = []
+        media_out: list[tuple[MediaItem, ...]] = []
+        text_batch = []
+
+        def flush_text() -> None:
+            if not text_batch:
+                return
+            for tok in self.tokenize_batch(text_batch, self.max_len):
+                self.stats["truncated"] += int(tok.truncated)
+                if not tok.trained[1:].any():
+                    self.stats["skipped_no_trained_tokens"] += 1
+                    continue
+                out.append((tok.input_ids, tok.trained))
+                media_out.append(())
+            text_batch.clear()
+
         for index, rec in enumerate(records):
             messages = record_messages(rec)
             if not messages:
                 self.stats["skipped_no_messages"] += 1
             else:
-                rendered.append(self.render(messages, record_id(rec, index), tools=rec.get("tools")))
-            if len(rendered) == ENCODE_BATCH or (rendered and index == len(records) - 1):
-                for tok in self.tokenize_batch(rendered, self.max_len):
+                chat = self.render(messages, record_id(rec, index), tools=rec.get("tools"))
+                if chat.media:
+                    flush_text()
+                    try:
+                        tok = tokenize_multimodal(chat, self.engine.processor, self.tokenizer, max_len=self.max_len)
+                    except MediaTruncationError:
+                        self.stats["skipped_media_truncated"] += 1
+                        continue
                     self.stats["truncated"] += int(tok.truncated)
                     if not tok.trained[1:].any():
                         self.stats["skipped_no_trained_tokens"] += 1
                         continue
+                    for m in tok.media:
+                        self.observed_modalities.add(m.kind)
                     out.append((tok.input_ids, tok.trained))
-                rendered = []
-        return out
+                    media_out.append(tok.media)
+                else:
+                    text_batch.append(chat)
+            if len(text_batch) == ENCODE_BATCH or index == len(records) - 1:
+                flush_text()
+        return out, media_out
 
     def num_train_items(self) -> int:
         return len(self.train_examples)
@@ -106,28 +140,43 @@ class SFTTask(TorchTask):
     def item_tokens(self, index: int) -> int:
         return len(self.train_examples[index][0])
 
-    def datums(self, examples: list[tuple[np.ndarray, np.ndarray]]) -> list[Datum]:
+    def datums(
+        self,
+        examples: list[tuple[np.ndarray, np.ndarray]],
+        media: list[tuple[MediaItem, ...]] | None = None,
+    ) -> list[Datum]:
         """The batch as engine datums: cross-entropy weights for the configured reduction.
         ``per_token`` weighs every trained token 1; ``per_example`` weighs each example's
         trained tokens 1/count, so each example's weights add up to 1."""
         out = []
-        for ids, mask in examples:
+        media_items = media if media is not None else [() for _ in examples]
+        for (ids, mask), ex_media in zip(examples, media_items):
             weights = mask.astype(np.float32)
             weights[:1] = 0.0
             if self.spec.reduction == "per_example":
                 weights /= float(weights.sum())
-            out.append(Datum(tokens=ids, weights=weights))
+            out.append(Datum(tokens=ids, weights=weights, media=ex_media))
         return out
 
-    def _losses(self, examples: list[tuple[np.ndarray, np.ndarray]], *, grad: bool) -> tuple[float, float, int]:
+    def _losses(
+        self,
+        examples: list[tuple[np.ndarray, np.ndarray]],
+        media: list[tuple[MediaItem, ...]],
+        *,
+        grad: bool,
+    ) -> tuple[float, float, int]:
         """Batch loss under the configured reduction (backward when ``grad``): the mean over
         trained tokens (``per_token``, CrossEntropy's default scale) or over examples."""
         scale = 1.0 / len(examples) if self.spec.reduction == "per_example" else None
-        stats = self.engine.forward_backward(self.datums(examples), CrossEntropy(scale), backward=grad)
+        stats = self.engine.forward_backward(self.datums(examples, media), CrossEntropy(scale), backward=grad)
         return stats["loss"], stats["token_accuracy"], int(stats["trained_tokens"])
 
     def accumulate(self, indices: list[int]) -> dict[str, float]:
-        loss, accuracy, trained = self._losses([self.train_examples[i] for i in indices], grad=True)
+        loss, accuracy, trained = self._losses(
+            [self.train_examples[i] for i in indices],
+            [self.train_media[i] for i in indices],
+            grad=True,
+        )
         return {"loss": loss, "token_accuracy": accuracy, "trained_tokens": float(trained)}
 
     def train_step(self, indices: list[int], lr: float) -> dict[str, float]:
@@ -149,7 +198,8 @@ class SFTTask(TorchTask):
         chunk = self.spec.batch_size
         for start in range(0, len(self.eval_examples), chunk):
             part = self.eval_examples[start : start + chunk]
-            loss, acc, trained = self._losses(part, grad=False)
+            part_media = self.eval_media[start : start + chunk]
+            loss, acc, trained = self._losses(part, part_media, grad=False)
             weight = len(part) if self.spec.reduction == "per_example" else trained
             loss_sum += loss * weight
             acc_weighted += acc * trained
@@ -165,7 +215,7 @@ class SFTTask(TorchTask):
 
     def export_final(self, directory: Path) -> None:
         if self.merge:
-            tc.export_merged(self.model, self.tokenizer, directory, self.resolved)
+            tc.export_merged(self.model, self.tokenizer, directory, self.resolved, processor=self.engine.processor)
             self.artifact_format = "merged_safetensors"
         else:
             self.export(directory)
@@ -177,6 +227,7 @@ class SFTTask(TorchTask):
             "max_seq_len": self.max_len,
             "adapter": {**self.lora, "kind": "lora", "merge_on_export": self.merge},
             "packing": "varlen" if self.varlen else "padded",
+            "modalities": [m for m in ("text", "image", "audio") if m in self.observed_modalities],
         }
 
     def final_report(self) -> dict[str, Any]:
@@ -202,6 +253,11 @@ class SFTTask(TorchTask):
             report["warnings"].append(
                 f"{self.stats['skipped_no_trained_tokens']} records had no trained tokens left (train_on='{self.spec.train_on}', "
                 f"max_seq_len {self.max_len}) and were skipped."
+            )
+        if self.stats["skipped_media_truncated"]:
+            report["warnings"].append(
+                f"{self.stats['skipped_media_truncated']} multimodal records exceeded max_seq_len {self.max_len} "
+                "and could not be truncated without splitting media tokens, so they were skipped."
             )
         if self.stats["truncated"]:
             report["warnings"].append(

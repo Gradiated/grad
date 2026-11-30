@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import math
 import os
@@ -27,6 +28,13 @@ from ._vllm_worker import recv_msg as _recv_msg
 from ._vllm_worker import send_msg as _send_msg
 from .backends import torch_common as tc
 from .errors import RecipeConfigError, RecipeDataError
+from .multimodal import (
+    MAX_AUDIO_PER_DATUM,
+    MAX_IMAGES_PER_DATUM,
+    MediaItem,
+    build_mm_inputs,
+    group_mm_rows,
+)
 
 if TYPE_CHECKING:
     from .engine import LoraEngine
@@ -60,6 +68,7 @@ class SampleItem:
     top_k: int | None = None
     top_logprobs: int = 0
     prompt_logprobs: bool = False
+    media: tuple[MediaItem, ...] = ()
 
 
 class Sampler(Protocol):
@@ -195,7 +204,11 @@ class HFSampler:
                 prompt_lp_map: dict[int, list[float]] = {}
                 plp_indices = [idx for idx, item in enumerate(items) if item.prompt_logprobs]
                 if plp_indices:
-                    plps = e._prompt_logprobs([items[idx].prompt_tokens for idx in plp_indices], abort=abort)
+                    plps = e._prompt_logprobs(
+                        [items[idx].prompt_tokens for idx in plp_indices],
+                        media=[items[idx].media for idx in plp_indices],
+                        abort=abort,
+                    )
                     for idx, plp in zip(plp_indices, plps):
                         prompt_lp_map[idx] = plp.tolist()
                 for (
@@ -250,15 +263,46 @@ class HFSampler:
                             return done
 
                     flat = [list(items[idx].prompt_tokens) for idx in indices for _ in range(items[idx].num_samples)]
+                    flat_media = [items[idx].media for idx in indices for _ in range(items[idx].num_samples)]
                     order = sorted(range(len(flat)), key=lambda i: (-len(flat[i]), i))
                     out: list[dict[str, Any]] = [{} for _ in flat]
+                    has_media = any(flat_media)
+                    if has_media:
+                        mm_counts = [
+                            (
+                                sum(1 for m in med if m.kind == "image"),
+                                sum(1 for m in med if m.kind == "audio"),
+                            )
+                            for med in flat_media
+                        ]
+                        chunks = [
+                            [row[0] for row in grp]
+                            for grp in group_mm_rows(
+                                [[i] for i in order],
+                                [len(p) + max_tokens for p in flat],
+                                mm_counts,
+                                e.sample_batch_tokens,
+                            )
+                        ]
+                    else:
+                        chunks = tc.chunk_by_tokens(order, [len(p) + max_tokens for p in flat], e.sample_batch_tokens)
                     forked = torch.random.fork_rng(devices=[e.device] if e.device.type == "cuda" else [])
                     with forked if seed is not None else contextlib.nullcontext():
                         if seed is not None:
                             torch.manual_seed(seed)
-                        for chunk in tc.chunk_by_tokens(order, [len(p) + max_tokens for p in flat], e.sample_batch_tokens):
+                        for chunk in chunks:
                             rows = [flat[i] for i in chunk]
-                            stops = _Stops(max(len(p) for p in rows))
+                            chunk_media = [flat_media[i] for i in chunk]
+                            width_in = max(len(p) for p in rows)
+                            extra_inputs: dict[str, torch.Tensor] | None = None
+                            if any(chunk_media):
+                                left_ids = torch.full((len(rows), width_in), e.pad_id, dtype=torch.long)
+                                for r, prompt_seq in enumerate(rows):
+                                    left_ids[r, width_in - len(prompt_seq) :] = torch.tensor(prompt_seq, dtype=torch.long)
+                                extra_inputs = build_mm_inputs(
+                                    e.processor, e.lm, left_ids, chunk_media, device=e.device
+                                )
+                            stops = _Stops(width_in)
                             scorer = _SampledLogprobs(temperature, top_p, top_k, top_logprobs)
                             # generate's own warpers stay off (temperature 1, top_p 1, top_k 0): the scorer
                             # applies them, so what it records is exactly what generate samples from.
@@ -278,6 +322,7 @@ class HFSampler:
                                 pad_id=e.pad_id,
                                 device=e.device,
                                 config=config,
+                                extra_inputs=extra_inputs,
                                 stopping_criteria=StoppingCriteriaList([stops]),
                                 logits_processor=LogitsProcessorList([scorer]),
                             )
@@ -832,20 +877,26 @@ class VLLMSampler:
         self._sock = parent_sock
         self._refresh_finalizer()
         try:
-            self._rpc(
-                {
-                    "cmd": "init",
-                    "model": str(self.engine.resolved.path),
-                    "dtype": "bfloat16",
-                    "lora_dtype": "bfloat16",
-                    "max_loras": 2,
-                    "max_cpu_loras": 4,
-                    "max_lora_rank": max(64, int(self.engine.lora["rank"])),
-                    "max_model_len": int(self.engine.max_len),
-                    "enable_sleep_mode": self.memory_mode == "sleep",
-                    "gpu_memory_utilization": self.gpu_memory_utilization,
-                }
-            )
+            init_msg: dict[str, Any] = {
+                "cmd": "init",
+                "model": str(self.engine.resolved.path),
+                "dtype": "bfloat16",
+                "lora_dtype": "bfloat16",
+                "max_loras": 2,
+                "max_cpu_loras": 4,
+                "max_lora_rank": max(64, int(self.engine.lora["rank"])),
+                "max_model_len": int(self.engine.max_len),
+                "enable_sleep_mode": self.memory_mode == "sleep",
+                "gpu_memory_utilization": self.gpu_memory_utilization,
+            }
+            mm_limits: dict[str, int] = {}
+            if "image" in self.engine.resolved.modalities:
+                mm_limits["image"] = MAX_IMAGES_PER_DATUM
+            if "audio" in self.engine.resolved.modalities:
+                mm_limits["audio"] = MAX_AUDIO_PER_DATUM
+            if mm_limits:
+                init_msg["limit_mm_per_prompt"] = mm_limits
+            self._rpc(init_msg)
         except BaseException:
             self._cleanup_worker(graceful=False)
             raise
@@ -950,7 +1001,9 @@ class VLLMSampler:
         if zero_plp_indices:
             with self.engine._weights(weights):
                 plps = self.engine._prompt_logprobs(
-                    [items[idx].prompt_tokens for idx in zero_plp_indices], abort=abort
+                    [items[idx].prompt_tokens for idx in zero_plp_indices],
+                    media=[items[idx].media for idx in zero_plp_indices],
+                    abort=abort,
                 )
             for idx, plp in zip(zero_plp_indices, plps):
                 plp_list = plp.tolist()
@@ -972,8 +1025,15 @@ class VLLMSampler:
 
         lora_spec = self._resolve_lora(weights)
         any_unseeded = any(item.seed is None for item in active_items)
+        any_media = any(item.media for item in active_items)
         rng = tc.rng_state() if any_unseeded else None
+        mm_dir: Path | None = None
         try:
+            self._req_seq += 1
+            staged_files: dict[str, Path] = {}
+            if any_media:
+                mm_dir = self._ensure_lora_root() / "mm" / f"req-{self._req_seq}"
+                mm_dir.mkdir(parents=True, exist_ok=True)
             wire_items: list[dict[str, Any]] = []
             seed_counts: dict[int, int] = {}
             used_seeds: set[int] = set()
@@ -1000,31 +1060,58 @@ class VLLMSampler:
                             cand = (seed + step * 1_000_003) % (2**31)
                         seed = cand
                 used_seeds.add(seed)
-                wire_items.append(
+                wire_entry: dict[str, Any] = {
+                    "prompt_tokens": list(item.prompt_tokens),
+                    "num_samples": item.num_samples,
+                    "max_tokens": item.max_tokens,
+                    "temperature": item.temperature,
+                    "top_p": item.top_p,
+                    "top_k": item.top_k,
+                    "top_logprobs": item.top_logprobs,
+                    "prompt_logprobs": item.prompt_logprobs,
+                    "stop_ids": list(item.stop_ids),
+                    "stop_strings": list(item.stop_strings),
+                    "seed": seed,
+                }
+                if item.media and mm_dir is not None:
+                    refs: list[dict[str, str]] = []
+                    for m in item.media:
+                        digest = hashlib.sha256(m.raw_bytes).hexdigest()
+                        cache_key = f"{m.kind}:{digest}"
+                        path = staged_files.get(cache_key)
+                        if path is None:
+                            ext = "wav" if m.kind == "audio" else "bin"
+                            path = mm_dir / f"{digest}.{ext}"
+                            path.write_bytes(m.raw_bytes)
+                            staged_files[cache_key] = path
+                        refs.append({"kind": m.kind, "path": str(path)})
+                    wire_entry["media"] = refs
+                wire_items.append(wire_entry)
+            try:
+                reply = self._sample_rpc(
                     {
-                        "prompt_tokens": list(item.prompt_tokens),
-                        "num_samples": item.num_samples,
-                        "max_tokens": item.max_tokens,
-                        "temperature": item.temperature,
-                        "top_p": item.top_p,
-                        "top_k": item.top_k,
-                        "top_logprobs": item.top_logprobs,
-                        "prompt_logprobs": item.prompt_logprobs,
-                        "stop_ids": list(item.stop_ids),
-                        "stop_strings": list(item.stop_strings),
-                        "seed": seed,
-                    }
+                        "cmd": "sample",
+                        "req_seq": self._req_seq,
+                        "items": wire_items,
+                        "lora": lora_spec,
+                    },
+                    abort=abort,
                 )
-            self._req_seq += 1
-            reply = self._sample_rpc(
-                {
-                    "cmd": "sample",
-                    "req_seq": self._req_seq,
-                    "items": wire_items,
-                    "lora": lora_spec,
-                },
-                abort=abort,
-            )
+            except RuntimeError as exc:
+                if any_media and not self.strict:
+                    logs.log(
+                        "warn",
+                        f"vLLM multimodal sample failed; falling back to HFSampler: {exc}",
+                        sampler="vllm",
+                        fallback="hf",
+                    )
+                    self._cleanup_worker(graceful=False)
+                    self.engine.sample_batch_tokens = self._hf_sample_batch_tokens
+                    self._fallback = HFSampler(self.engine)
+                    if rng is not None:
+                        tc.set_rng_state(rng)
+                    return self._fallback.sample_many(items, weights=weights, abort=abort)
+                raise
             raw_groups = reply["results"]
             raw_prompt_lps = reply.get("prompt_logprobs")
             if len(raw_groups) != len(active_items):
@@ -1077,6 +1164,9 @@ class VLLMSampler:
             if rng is not None:
                 tc.set_rng_state(rng)
             raise
+        finally:
+            if mm_dir is not None:
+                shutil.rmtree(mm_dir, ignore_errors=True)
         return results
 
     def on_train_start(self) -> None:

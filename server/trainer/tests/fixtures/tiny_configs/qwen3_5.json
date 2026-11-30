@@ -57,7 +57,7 @@
   "vocab_size": 512
  },
  "tie_word_embeddings": false,
- "video_token_id": 486,
+ "video_token_id": 487,
  "vision_config": {
   "deepstack_visual_indexes": [],
   "depth": 1,

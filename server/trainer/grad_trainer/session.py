@@ -28,8 +28,15 @@ import numpy as np
 from .engine import AdamW, LoraEngine, OpAborted, SnapshotReleased
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import Datum, from_wire
+from .multimodal import MediaItem, check_op_media_bytes, load_processor, parse_media_list, tokenize_multimodal
 from .sampler import SampleItem
-from .templates import InvalidContinuation, decode_raw, parse_assistant, render_chat, render_continuation, tokenize_rendered
+from .templates import (
+    InvalidContinuation,
+    decode_raw,
+    parse_assistant,
+    render_chat,
+    render_continuation_with_media,
+)
 
 _DTYPES = {"int32": "<i4", "float32": "<f4"}
 PER_TOKEN_FIELDS = ("weights", "coefficients", "sampling_logprobs", "advantages")
@@ -139,8 +146,9 @@ class TokenizerRenderer:
     loading model weights; produces bitwise-identical tokens and weights to ``LoraEngine``.
     """
 
-    def __init__(self, tokenizer: Any, template_revision: str, max_len: int) -> None:
+    def __init__(self, tokenizer: Any, template_revision: str, max_len: int, *, processor: Any = None) -> None:
         self.tokenizer = tokenizer
+        self.processor = processor
         self.template_revision = template_revision
         self.max_len = max_len
         self._lock = threading.Lock()
@@ -163,9 +171,10 @@ class TokenizerRenderer:
         if resolved.family != "causal_lm":
             raise RecipeConfigError(f"Model '{model_id}' is a {resolved.family} model; a trainer needs a causal LM.")
         tokenizer = tc.load_tokenizer(resolved)
+        processor = load_processor(resolved, tokenizer=tokenizer)
         config = AutoConfig.from_pretrained(str(resolved.path), trust_remote_code=False)
         max_len = tc.text_max_len(config, max_seq_len)
-        return cls(tokenizer, template_revision or resolved.template_revision, max_len)
+        return cls(tokenizer, template_revision or resolved.template_revision, max_len, processor=processor)
 
     def render(
         self,
@@ -187,10 +196,10 @@ class TokenizerRenderer:
             template_revision=self.template_revision,
         )
         with self._lock:
-            tok = tokenize_rendered(rendered, self.tokenizer, max_len=self.max_len)
+            tok = tokenize_multimodal(rendered, self.processor, self.tokenizer, max_len=self.max_len)
         weights = tok.trained.astype(np.float32)
         weights[:1] = 0.0
-        return Datum(tokens=tok.input_ids, weights=weights), tok.truncated
+        return Datum(tokens=tok.input_ids, weights=weights, media=tok.media), tok.truncated
 
     def datums(self, data: list[dict[str, Any]]) -> tuple[list[Datum], int]:
         out, truncated = [], 0
@@ -207,16 +216,19 @@ class TokenizerRenderer:
                 truncated += int(cut)
                 continue
             fields = {k: decode(d[k]) for k in PER_TOKEN_FIELDS if d.get(k) is not None}
-            out.append(Datum(tokens=decode(d["tokens"]).astype(np.int64), **fields))
+            media = parse_media_list(d.get("media"), where=f"data[{i}].media")
+            out.append(Datum(tokens=decode(d["tokens"]).astype(np.int64), media=media, **fields))
+        check_op_media_bytes((d.media for d in out), where="data")
         return out, truncated
 
-    def prompt(self, p: dict[str, Any]) -> tuple[list[int], bool]:
+    def prompt(self, p: dict[str, Any]) -> tuple[list[int], bool, tuple[MediaItem, ...]]:
         if "tokens" in p:
-            return decode(p["tokens"]).astype(np.int64).tolist(), False
+            media = parse_media_list(p.get("media"), where="prompt.media")
+            return decode(p["tokens"]).astype(np.int64).tolist(), False, media
         if "continue" in p:
             c = p["continue"]
             with self._lock:
-                return render_continuation(
+                return render_continuation_with_media(
                     self.tokenizer,
                     decode(c["tokens"]).astype(np.int64).tolist(),
                     c["messages"],
@@ -224,6 +236,7 @@ class TokenizerRenderer:
                     tools=c.get("tools"),
                     thinking=c.get("thinking", "auto"),
                     preserve_thinking=bool(c.get("preserve_thinking", False)),
+                    processor=self.processor,
                 )
         rendered = render_chat(
             p["messages"],
@@ -234,10 +247,12 @@ class TokenizerRenderer:
             template_revision=self.template_revision,
         )
         with self._lock:
-            return tokenize_rendered(rendered, self.tokenizer).input_ids.tolist(), False
+            tok = tokenize_multimodal(rendered, self.processor, self.tokenizer)
+        return tok.input_ids.tolist(), False, tok.media
 
     def render_op(self, request: dict[str, Any]) -> Outcome:
         out = []
+        media_groups: list[tuple[MediaItem, ...]] = []
         for i, d in enumerate(request["data"]):
             datum, cut = self.render(
                 d["messages"],
@@ -246,7 +261,16 @@ class TokenizerRenderer:
                 thinking=d.get("thinking", "auto"),
                 record_id=f"data[{i}]",
             )
-            out.append({"tokens": encode(datum.tokens, "int32"), "weights": encode(datum.weights, "float32"), "truncated": cut})
+            media_groups.append(datum.media)
+            entry: dict[str, Any] = {
+                "tokens": encode(datum.tokens, "int32"),
+                "weights": encode(datum.weights, "float32"),
+                "truncated": cut,
+            }
+            if datum.media:
+                entry["media"] = [m.to_wire() for m in datum.media]
+            out.append(entry)
+        check_op_media_bytes(media_groups, where="render")
         return Outcome({"data": out}, 0)
 
     def prepare(self, op_type: str, request: dict[str, Any]) -> Any:
@@ -267,14 +291,16 @@ class Session:
     def __init__(self, engine: LoraEngine, *, applied_seq: int = 0) -> None:
         self.engine = engine
         self.applied_seq = applied_seq
-        self.renderer = TokenizerRenderer(engine.tokenizer, engine.template_revision, engine.max_len)
+        self.renderer = TokenizerRenderer(
+            engine.tokenizer, engine.template_revision, engine.max_len, processor=engine.processor
+        )
 
     def datums(self, data: list[dict[str, Any]]) -> tuple[list[Datum], int]:
         """Wire datums as engine datums (chats rendered); and how many were cut to max_seq_len."""
         return self.renderer.datums(data)
 
-    def prompt(self, p: dict[str, Any]) -> tuple[list[int], bool]:
-        """A wire prompt's tokens, and whether a ``continue`` reset (its template rewrote history)."""
+    def prompt(self, p: dict[str, Any]) -> tuple[list[int], bool, tuple[MediaItem, ...]]:
+        """A wire prompt's tokens, whether a ``continue`` reset, and its ordered media items."""
         return self.renderer.prompt(p)
 
     def sample(
@@ -284,7 +310,7 @@ class Session:
         abort: Callable[[], bool] | None = None,
         weights: str = "current",
         seed: int | None = None,
-        pre_prompts: list[tuple[list[int], bool]] | None = None,
+        pre_prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None = None,
     ) -> Outcome:
         """A ``sample`` request's result. A ``continue`` prompt's ``max_tokens`` is clamped to
         the room left in ``max_seq_len`` (none left: ``context_full``, no tokens); other prompts
@@ -308,7 +334,7 @@ class Session:
         )
 
     def validate_sample_prompts(
-        self, request: dict[str, Any], prompts: list[tuple[list[int], bool]]
+        self, request: dict[str, Any], prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]]
     ) -> None:
         """Validate one sample request's rendered prompts and generation parameters before batching,
         so a single bad prompt/op never poisons healthy sibling ops in a sample batch."""
@@ -330,8 +356,9 @@ class Session:
             top_k=raw_top_k,
             top_logprobs=0 if raw_top_lp is None else raw_top_lp,
         )
-        e.check_tokens([tokens for tokens, _ in prompts], "prompts", check_max_len=False)
-        for i, (p, (tokens, _)) in enumerate(zip(wire, prompts)):
+        check_op_media_bytes((media for _, _, media in prompts), where="sample")
+        e.check_tokens([tokens for tokens, _, _ in prompts], "prompts", check_max_len=False)
+        for i, (p, (tokens, _, _)) in enumerate(zip(wire, prompts)):
             if "continue" not in p and len(tokens) + asked > e.max_len:
                 raise RecipeDataError(
                     f"prompts[{i}] has {len(tokens)} tokens; with max_tokens {asked} that is over this trainer's {e.max_len}."
@@ -344,7 +371,7 @@ class Session:
         abort: Callable[[], bool] | None,
         weights: str,
         seed: int | None,
-        pre_prompts: list[tuple[list[int], bool]] | None = None,
+        pre_prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None = None,
     ) -> list[tuple[dict[str, Any], int, int]]:
         """Per prompt: its wire result, prompt tokens (``num_samples × len(prompt)``), and
         sampled (completion) tokens."""
@@ -361,13 +388,16 @@ class Session:
         top_logprobs = int(request.get("top_logprobs", 0) or 0)
         prompt_logprobs = bool(request.get("prompt_logprobs", False))
         stop_ids, stop_strings = e.resolve_stops(request.get("stop"))
-        budgets = [min(asked, e.max_len - len(tokens)) if "continue" in p else asked for p, (tokens, _) in zip(wire, prompts)]
+        budgets = [
+            min(asked, e.max_len - len(tokens)) if "continue" in p else asked
+            for p, (tokens, _, _) in zip(wire, prompts)
+        ]
         budget_rank = {b: idx for idx, b in enumerate(sorted(set(budgets)))}
         groups: list[list[dict[str, Any]]] = [[] for _ in prompts]
         active_indices: list[int] = []
         active_items: list[SampleItem] = []
         full_plp_indices: list[int] = []
-        for i, ((tokens, _), budget) in enumerate(zip(prompts, budgets)):
+        for i, ((tokens, _, media), budget) in enumerate(zip(prompts, budgets)):
             if budget <= 0:
                 empty: dict[str, Any] = {"tokens": [], "logprobs": [], "text": "", "finish_reason": "context_full"}
                 if top_logprobs > 0:
@@ -391,11 +421,16 @@ class Session:
                     top_k=top_k,
                     top_logprobs=top_logprobs,
                     prompt_logprobs=prompt_logprobs,
+                    media=media,
                 )
             )
         if full_plp_indices:
             with e._weights(weights):
-                plps = e._prompt_logprobs([prompts[i][0] for i in full_plp_indices], abort=abort)
+                plps = e._prompt_logprobs(
+                    [prompts[i][0] for i in full_plp_indices],
+                    media=[prompts[i][2] for i in full_plp_indices],
+                    abort=abort,
+                )
             for i, plp in zip(full_plp_indices, plps):
                 plp_list = plp.tolist()
                 for s in groups[i]:
@@ -405,7 +440,7 @@ class Session:
             for i, samples in zip(active_indices, out):
                 groups[i] = samples
         results = []
-        for p, (prompt, reset), samples in zip(wire, prompts, groups):
+        for p, (prompt, reset, _media), samples in zip(wire, prompts, groups):
             tools = (p.get("continue") or p).get("tools")
             with self.renderer._lock:
                 raws = [decode_raw(e.tokenizer, s["tokens"]) for s in samples]
@@ -437,7 +472,7 @@ class Session:
         requests: list[dict[str, Any]],
         *,
         abort: Callable[[], bool] | None = None,
-        pre_prompts: list[tuple[list[int], bool]] | None = None,
+        pre_prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None = None,
     ) -> list[Outcome]:
         """One ``generate`` for sample-lane ops of snapshot ``snapshot_seq`` that share a
         generation config (grad-server groups them; a seeded op comes alone): their prompts
@@ -784,7 +819,10 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
 
         # Download, render, and validate each op's prompts individually so one bad continue,
         # oversized chat, or out-of-vocab prompt fails only that op without poisoning siblings.
-        grouped: dict[Any, tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[tuple[list[int], bool]]]] = {}
+        grouped: dict[
+            Any,
+            tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[tuple[list[int], bool, tuple[MediaItem, ...]]]],
+        ] = {}
         for idx, sop in enumerate(sample_ops):
             op_id = str(sop["id"])
             try:
