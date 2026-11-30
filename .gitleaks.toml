@@ -3,7 +3,7 @@
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "Fake credentials in test fixtures (provider stubs, wire fixtures captured from the throwaway test stack)"
 paths = [
   '''^server/trainer/tests/fixtures/providers/''',
@@ -17,3 +17,10 @@ stopwords = ["0123456789"]
 # assignment and reports the argument name itself as the secret.
 # It also reads a test's `coefficients=-d.advantages` (a keyword argument) as one.
 regexes = ['''^idempotency_key=?$''', '''^coefficients=-d\.advantages$''']
+
+[[allowlists]]
+description = "Synthetic base64('user:secret') fixture in historical redaction test commit"
+condition = "AND"
+commits = ["a4b8ec0530e5c9d8bac46271790e13bb1e8e1748"]
+paths = ['''^server/trainer/tests/test_logs\.py$''']
+regexes = ['''^dXNlcjpzZWNyZXQ=$''']

@@ -51,13 +51,16 @@ class LogsTests(unittest.TestCase):
         self.assertIn("Traceback (most recent call last)", line["stack"])
 
     def test_credentials_are_masked(self) -> None:
+        import base64
+
         key = "grad_" + "ab" * 24
+        basic = base64.b64encode(b"user:secret").decode()
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             logs.log(
                 "warn",
                 f"PUT 'https://s3/x?X-Amz-Signature=deadbeef&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE/1' "
-                f"with Bearer {key} Basic dXNlcjpzZWNyZXQ= "
+                f"with Bearer {key} Basic {basic} "
                 "and gradwt_abcdefghijklmnopqrstuvwxyz0123 and hf_abcdefghijklmnopqrstuvwxyz "
                 "and lsv2_pt_abcdefghijklmnopqrstuv and phx_abcdefghijklmnopqrstuv "
                 "and postgres://grad:s3cr3tpass@db.internal:5432/grad",
@@ -67,7 +70,7 @@ class LogsTests(unittest.TestCase):
             "deadbeef",
             "AKIAIOSFODNN7EXAMPLE",
             key,
-            "dXNlcjpzZWNyZXQ=",
+            basic,
             "gradwt_abcdefghij",
             "hf_abcdefghijkl",
             "lsv2_pt_abcdefghij",
@@ -83,17 +86,19 @@ class LogsTests(unittest.TestCase):
         self.assertIn("grad_job_oldest_queued_age_seconds grad_schema_migrations", out.getvalue())
 
     def test_worker_and_session_scrub_outbound_errors(self) -> None:
+        import base64
         from unittest import mock
 
         from grad_trainer import session, worker
 
+        basic = base64.b64encode(b"user:secret").decode()
         err_msg = (
             "GET 'https://s3/bucket/x?X-Amz-Signature=supersecret99' failed: "
-            "Authorization Basic dXNlcjpzZWNyZXQ= hf_secretvalue1234567890 "
+            f"Authorization Basic {basic} hf_secretvalue1234567890 "
             "postgres://grad:dbpass@pg:5432/grad"
         )
         op_err = session.failed_op("forward", RuntimeError(err_msg), device=mock.Mock(type="cpu"))
-        for secret in ("supersecret99", "dXNlcjpzZWNyZXQ=", "hf_secretvalue1234567890", "dbpass"):
+        for secret in ("supersecret99", basic, "hf_secretvalue1234567890", "dbpass"):
             self.assertNotIn(secret, op_err["message"])
 
         posted: list[tuple[str, dict]] = []
@@ -106,7 +111,7 @@ class LogsTests(unittest.TestCase):
         self.assertEqual([s for s, _ in posted], ["events", "complete", "complete"])
         for _, body in posted:
             text = str(body.get("message") or body.get("error") or "")
-            for secret in ("supersecret99", "dXNlcjpzZWNyZXQ=", "hf_secretvalue1234567890", "dbpass"):
+            for secret in ("supersecret99", basic, "hf_secretvalue1234567890", "dbpass"):
                 self.assertNotIn(secret, text)
 
     def test_install_routes_library_logging_and_warnings(self) -> None:
