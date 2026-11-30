@@ -172,7 +172,6 @@ describe("continued training from an artifact", () => {
         uri: null,
       },
       eval_report: null,
-      pins: [],
       created_at: "2026-11-27T00:00:00Z",
       ...over,
     });

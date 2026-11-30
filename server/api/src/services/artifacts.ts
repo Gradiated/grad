@@ -1,12 +1,7 @@
 import { addSeconds } from "../clock.js";
-import type {
-  Artifact,
-  ArtifactDownloadUrl,
-  ArtifactPin,
-} from "../contracts.js";
+import type { Artifact, ArtifactDownloadUrl } from "../contracts.js";
 import type { AppDependencies } from "../deps.js";
-import { ApiError, notFound } from "../errors.js";
-import { log } from "../telemetry/log.js";
+import { notFound } from "../errors.js";
 import type {
   ArtifactRecord,
   ListFilter,
@@ -15,11 +10,10 @@ import type {
 } from "../store/types.js";
 
 /**
- * The artifact registry: reading a release, deleting it and pinning it.
- * A pin (Gradiated Cloud publishing a model version, say) makes a release
- * undeletable: grad_artifact_pins references it ON DELETE RESTRICT, so no
- * path removes its row, and the orphaned-blob sweep keeps every object a row
- * references.
+ * The immutable artifact registry: reading and downloading releases.
+ * Releases are immutable and never deleted individually (only whole-workspace
+ * purge removes a deleted workspace's artifacts); the orphaned-blob sweep
+ * keeps every object a row references.
  */
 export interface ArtifactService {
   /** A release (or checkpoint) by id or `name@version|latest`, else 404. */
@@ -44,15 +38,6 @@ export interface ArtifactService {
     filename: string;
     stream: ReadableStream<Uint8Array>;
   }>;
-  /** 409 `artifact_pinned` (naming the holders) while it is pinned. */
-  delete(workspaceId: string, reference: string): Promise<void>;
-  pin(
-    workspaceId: string,
-    reference: string,
-    holder: string,
-    reason: string,
-  ): Promise<{ pin: ArtifactPin; created: boolean }>;
-  unpin(workspaceId: string, reference: string, holder: string): Promise<void>;
 }
 
 export const toPublicArtifact = ({
@@ -66,17 +51,6 @@ const bundleFilename = (a: { name: string; version: string }): string =>
 
 /** How long a download URL stays valid. */
 const DOWNLOAD_URL_SECONDS = 900;
-
-const describePins = (pins: readonly ArtifactPin[]): string =>
-  pins.map((p) => `${p.holder} (${p.reason})`).join(", ");
-
-const artifactPinned = (id: string, pins: readonly ArtifactPin[]): ApiError =>
-  new ApiError(
-    409,
-    "artifact_pinned",
-    "Artifact is pinned",
-    `Artifact '${id}' is pinned by ${describePins(pins)}, so it can't be deleted. Unpublish it there first (that removes the pin).`,
-  );
 
 /**
  * Call inside the transaction that inserts a row referencing the blob `key`
@@ -108,10 +82,6 @@ export const deleteUnreferencedBlob = (
 
     return true;
   });
-
-/** Postgres foreign_key_violation: the row a pin names was deleted meanwhile. */
-const isForeignKeyViolation = (error: unknown): boolean =>
-  (error as { code?: unknown } | null)?.code === "23503";
 
 export const createArtifactService = (
   deps: AppDependencies,
@@ -168,50 +138,6 @@ export const createArtifactService = (
         filename: bundleFilename(artifact),
         stream: await storage.getStream(artifact.storage_key),
       };
-    },
-
-    delete: async (workspaceId, reference) => {
-      const { id } = await get(workspaceId, reference);
-      const result = await store.transaction(() =>
-        store.artifacts.deleteRelease(workspaceId, id),
-      );
-      if (!result) throw notFound("artifact", reference);
-      if (result.pins.length > 0) throw artifactPinned(id, result.pins);
-      // Only once the row's delete committed (a failed commit must not leave
-      // a release without its bundle), and kept if a release created on the
-      // same bundle since references it. Best effort: the orphaned-blob
-      // sweep deletes what this misses.
-      if (result.orphanKey) {
-        await deleteUnreferencedBlob(deps, result.orphanKey).catch(
-          (error: unknown) => {
-            log("warn", "artifact blob delete failed", {
-              artifact: id,
-              error,
-            });
-          },
-        );
-      }
-    },
-
-    pin: async (workspaceId, reference, holder, reason) => {
-      const { id } = await get(workspaceId, reference);
-      const pinned = await store.artifacts
-        .pin({ workspaceId, artifactId: id, holder, reason })
-        .catch((error: unknown) => {
-          if (isForeignKeyViolation(error)) return null;
-          throw error;
-        });
-      // Deleted between the read and the pin.
-      if (!pinned) throw notFound("artifact", reference);
-
-      return pinned;
-    },
-
-    unpin: async (workspaceId, reference, holder) => {
-      const { id } = await get(workspaceId, reference);
-      if (!(await store.artifacts.unpin(workspaceId, id, holder))) {
-        throw notFound("artifact_pin", `${id} ${holder}`);
-      }
     },
   };
 };

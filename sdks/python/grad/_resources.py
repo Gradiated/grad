@@ -1135,10 +1135,6 @@ class Artifacts(_Resource):
             raise exc
         return self.get(job.artifact_id)
 
-    def delete(self, ref: Any) -> None:
-        """Delete an artifact and its bundle. A pinned one (a published Cloud model version) raises ``ConflictError`` ``artifact_pinned``."""
-        self._wire.delete_artifact(model_ref(ref))
-
     def download_url(self, ref: Any, *, timeout: float | None = None) -> ArtifactDownloadUrl:
         """A presigned URL of the artifact's bundle, valid 15 minutes: ``{url, expires_at, sha256, size_bytes, filename}``.
 

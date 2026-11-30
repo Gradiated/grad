@@ -278,11 +278,6 @@ func (a *Artifact) Download(ctx context.Context, dest string, opts ...DownloadOp
 	return a.c.Artifacts.Download(ctx, a.ID, dest, opts...)
 }
 
-// Delete deletes this artifact and its bundle (a *ConflictError with code
-// artifact_pinned while a published model version pins it).
-func (a *Artifact) Delete(ctx context.Context) error { return a.c.Artifacts.Delete(ctx, a.Ref()) }
-
-// Delete deletes an artifact and its bundle; see Artifact.Delete.
 // DownloadURL returns a presigned URL of the artifact's bundle (valid 15 minutes), to
 // download straight from storage; verify the bundle against SHA256.
 func (s *ArtifactsService) DownloadURL(ctx context.Context, ref string) (*ArtifactDownloadURL, error) {
@@ -291,14 +286,6 @@ func (s *ArtifactsService) DownloadURL(ctx context.Context, ref string) (*Artifa
 		return nil, err
 	}
 	return api.GetArtifactDownloadURL(ctx, ref)
-}
-
-func (s *ArtifactsService) Delete(ctx context.Context, ref string) error {
-	api, err := s.c.api()
-	if err != nil {
-		return err
-	}
-	return api.DeleteArtifact(ctx, ref)
 }
 
 // ModelsService lists trainable models.

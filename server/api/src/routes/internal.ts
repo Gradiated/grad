@@ -79,7 +79,7 @@ export const createInternalApp = (deps: {
   clock: Clock;
   /** Empty: no lease-token routes. */
   orchestratorKeys: readonly TrainerKey[];
-  /** Cloud: the product API's routes (workspace state, artifact pins). */
+  /** Cloud: the product API's artifact resolve route. */
   cloud?: CloudInternalDeps | undefined;
 }): Hono<InternalEnv> => {
   const app = new Hono<InternalEnv>();

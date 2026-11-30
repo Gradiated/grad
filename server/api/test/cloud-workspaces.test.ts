@@ -15,7 +15,7 @@ import {
 import { createSftRun, FakeWorker } from "./fixtures/worker.js";
 import { createEval, qaRecords, seedDataset } from "./fixtures/evals.js";
 import { PlanEvalRequestSchema } from "../src/contracts.js";
-import { ledgerOf } from "./fixtures/postgres.js";
+import { ledgerOf, sql } from "./fixtures/postgres.js";
 
 const LANGFUSE = {
   kind: "langfuse",
@@ -43,7 +43,6 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
       settings: {
         maxAttempts: 3,
         workspacePurgeDelaySeconds: 0,
-        inferencePinsManagedByCloud: true,
       },
     });
     internal = createInternalApp({
@@ -63,46 +62,60 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
     });
   };
 
-  const setState = (
-    state: string,
-    token = cloud.serviceJwt(WORKSPACE_A, ["workspaces:admin"]),
-    ws = WORKSPACE_A,
-  ) =>
-    internal.request(`/internal/v1/workspaces/${ws}/state`, {
-      method: "PUT",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ state }),
-    });
-
-  it("accepts only service JWTs for the path's workspace with workspaces:admin", async () => {
+  it("accepts only service JWTs for the path's workspace with artifacts:read or artifacts:pin; workspace state push routes are removed", async () => {
     await setup();
-    const get = (token?: string) =>
-      internal.request(`/internal/v1/workspaces/${WORKSPACE_A}/state`, {
+    const resolve = (token?: string, ws = WORKSPACE_A) =>
+      internal.request(`/internal/v1/workspaces/${ws}/artifacts/missing%401`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
-    expect((await get()).status).toBe(401);
-    expect((await get(cloud.consoleToken(WORKSPACE_A))).status).toBe(401);
+    expect((await resolve()).status).toBe(401);
+    expect((await resolve(cloud.consoleToken(WORKSPACE_A))).status).toBe(401);
     expect(
-      (await get(cloud.serviceJwt("ws_other", ["workspaces:admin"]))).status,
+      (await resolve(cloud.serviceJwt("ws_other", ["artifacts:read"]))).status,
     ).toBe(403);
     expect(
-      (await get(cloud.serviceJwt(WORKSPACE_A, ["artifacts:pin"]))).status,
+      (await resolve(cloud.serviceJwt(WORKSPACE_A, ["workspaces:admin"])))
+        .status,
     ).toBe(403);
-    const ok = await get(cloud.serviceJwt(WORKSPACE_A, ["workspaces:admin"]));
-    expect(ok.status).toBe(200);
-    expect(await ok.json()).toMatchObject({
-      workspace_id: WORKSPACE_A,
-      state: "active",
-    });
-    expect((await setState("archived")).status).toBe(422);
+    expect(
+      (await resolve(cloud.serviceJwt(WORKSPACE_A, ["artifacts:read"]), "bad!"))
+        .status,
+    ).toBe(422);
+    // Authorized calls reach the handler (404 because missing@1 does not exist).
+    expect(
+      (await resolve(cloud.serviceJwt(WORKSPACE_A, ["artifacts:read"]))).status,
+    ).toBe(404);
+    expect(
+      (await resolve(cloud.serviceJwt(WORKSPACE_A, ["artifacts:pin"]))).status,
+    ).toBe(404);
+
+    // Workspace state push endpoints were removed.
+    const adminJwt = cloud.serviceJwt(WORKSPACE_A, ["workspaces:admin"]);
+    expect(
+      (
+        await internal.request(`/internal/v1/workspaces/${WORKSPACE_A}/state`, {
+          headers: { Authorization: `Bearer ${adminJwt}` },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await internal.request(`/internal/v1/workspaces/${WORKSPACE_A}/state`, {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${adminJwt}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ state: "suspended" }),
+        })
+      ).status,
+    ).toBe(404);
+
     // No lease auth configured: the lease-token routes are not mounted.
     const mint = await internal.request("/internal/v1/worker-tokens", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${cloud.serviceJwt(WORKSPACE_A, ["workspaces:admin"])}`,
+        Authorization: `Bearer ${adminJwt}`,
       },
     });
     expect(mint.status).toBe(404);
@@ -125,11 +138,16 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
     expect(job.id).toBe(running.id);
     const queued = await createSftRun(t, { name: "queued" });
 
-    const suspended = await setState("suspended");
-    expect(suspended.status).toBe(200);
-    expect(await suspended.json()).toMatchObject({ state: "suspended" });
+    expect(await t.services.workspaces.get(WORKSPACE_A)).toMatchObject({
+      workspace_id: WORKSPACE_A,
+      state: "active",
+    });
+    const suspended = await t.services.workspaces.set(WORKSPACE_A, "suspended");
+    expect(suspended).toMatchObject({ state: "suspended" });
     // Idempotent.
-    expect((await setState("suspended")).status).toBe(200);
+    expect(
+      await t.services.workspaces.set(WORKSPACE_A, "suspended"),
+    ).toMatchObject({ state: "suspended" });
 
     expect((await t.json(`/v1/runs/${queued.id}`)).body).toMatchObject({
       status: "stopped_balance",
@@ -164,7 +182,9 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
       paused_reason: "workspace_suspended",
     });
 
-    expect((await setState("active")).status).toBe(200);
+    expect(
+      await t.services.workspaces.set(WORKSPACE_A, "active"),
+    ).toMatchObject({ state: "active" });
     expect((await t.json(`/v1/sources/${source.body.id}`)).body).toMatchObject({
       status: "active",
     });
@@ -196,12 +216,15 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
       Buffer.from("x"),
     );
 
-    expect((await setState("deleted")).status).toBe(200);
+    expect(
+      await t.services.workspaces.set(WORKSPACE_A, "deleted"),
+    ).toMatchObject({ state: "deleted" });
     expect((await t.json(`/v1/runs/${queued.id}`)).body).toMatchObject({
       status: "cancelled",
     });
-    const reinstate = await setState("active");
-    expect(reinstate.status).toBe(409);
+    expect(
+      await t.services.workspaces.set(WORKSPACE_A, "active"),
+    ).toMatchObject({ state: "deleted" });
 
     const ticks = [];
     for (let i = 0; i < 5; i += 1) {
@@ -226,7 +249,7 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
     expect((await ledgerOf(run.id)).length).toBe(1);
   });
 
-  it("resolves and pins artifacts for serving; a delete keeps pinned bundles until they are unpinned", async () => {
+  it("resolves artifacts for serving with artifacts:read or legacy artifacts:pin, and workspace delete purges artifacts cleanly", async () => {
     await setup();
     const sha = createHash("sha256").update("bundle").digest("hex");
     const key = `artifacts/${WORKSPACE_A}/${sha}`;
@@ -248,12 +271,13 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
       });
     const artifact = await release("support-sft", "peft_lora");
     const reference = await release("support-ref", "reference");
-    const token = cloud.serviceJwt(WORKSPACE_A, ["artifacts:pin"]);
+    const readToken = cloud.serviceJwt(WORKSPACE_A, ["artifacts:read"]);
+    const legacyPinToken = cloud.serviceJwt(WORKSPACE_A, ["artifacts:pin"]);
     const call = (
       method: string,
       path: string,
       body?: unknown,
-      bearer = token,
+      bearer = readToken,
     ) =>
       internal.request(
         `/internal/v1/workspaces/${WORKSPACE_A}/artifacts/${encodeURIComponent(path)}`,
@@ -266,20 +290,9 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         },
       );
-    const pinPath = (id: string, holder: string) =>
-      `${encodeURIComponent(id)}/pins/${encodeURIComponent(holder)}`;
-    const pin = (id: string, holder: string, bearer = token) =>
-      internal.request(
-        `/internal/v1/workspaces/${WORKSPACE_A}/artifacts/${pinPath(id, holder)}`,
-        { method: "PUT", headers: { Authorization: `Bearer ${bearer}` } },
-      );
-    const unpin = (id: string, holder: string) =>
-      internal.request(
-        `/internal/v1/workspaces/${WORKSPACE_A}/artifacts/${pinPath(id, holder)}`,
-        { method: "DELETE", headers: { Authorization: `Bearer ${token}` } },
-      );
 
-    const resolved = await call("GET", artifact.id);
+    // Both artifacts:read and legacy artifacts:pin resolve cleanly.
+    const resolved = await call("GET", artifact.id, undefined, readToken);
     expect(resolved.status).toBe(200);
     const body = (await resolved.json()) as {
       artifact: { id: string; sha256: string; manifest: unknown };
@@ -287,6 +300,7 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
       download_url: string;
     };
     expect(body.artifact).toMatchObject({ id: artifact.id, sha256: sha });
+    expect(body.artifact).not.toHaveProperty("pins");
     // The stored object's full-object checksum is the recorded sha256.
     expect(body.object).toEqual({
       key,
@@ -297,6 +311,15 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
     });
     expect(body.artifact).not.toHaveProperty("storage_key");
     expect(await (await fetch(body.download_url)).text()).toBe("bundle");
+
+    const resolvedLegacy = await call(
+      "GET",
+      artifact.id,
+      undefined,
+      legacyPinToken,
+    );
+    expect(resolvedLegacy.status).toBe(200);
+
     expect((await call("GET", "missing@1")).status).toBe(404);
     // A bundle whose stored checksum isn't the recorded sha256 is never handed out.
     const tampered = await t.deps.store.artifacts.createRelease({
@@ -330,75 +353,38 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
       ).status,
     ).toBe(403);
 
-    const holder = "inference:version:7b1c";
-    const pinned = await pin(artifact.id, holder);
-    expect(pinned.status).toBe(201);
-    // The artifact it returns already lists the new pin.
-    const pinnedBody = (await pinned.json()) as {
-      artifact: { pins: { holder: string }[] };
-    };
-    expect(pinnedBody.artifact.pins.map((p) => p.holder)).toEqual([holder]);
-    expect((await pin(artifact.id, holder)).status).toBe(200);
-    expect((await pin(artifact.id, "bad holder")).status).toBe(422);
-    // An optional body: a reason, or nothing usable (never a 500).
-    const withBody = (body: string) =>
-      internal.request(
-        `/internal/v1/workspaces/${WORKSPACE_A}/artifacts/${pinPath(artifact.id, "inference:version:v2")}`,
-        {
-          method: "PUT",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-          body,
-        },
-      );
-    const reasoned = await withBody('{"reason":"published v2"}');
-    expect(reasoned.status).toBe(201);
+    // Internal pin endpoints and public artifact delete are gone.
+    const pinPath = `/internal/v1/workspaces/${WORKSPACE_A}/artifacts/${encodeURIComponent(artifact.id)}/pins/inference%3Aversion%3A7b1c`;
     expect(
-      ((await reasoned.json()) as { pin: { reason: string } }).pin,
-    ).toMatchObject({
-      reason: "published v2",
-    });
-    expect((await withBody("null")).status).toBe(422);
-    expect((await withBody("{nope")).status).toBe(400);
-    expect((await unpin(artifact.id, "inference:version:v2")).status).toBe(204);
+      (
+        await internal.request(pinPath, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${legacyPinToken}` },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await internal.request(pinPath, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${legacyPinToken}` },
+        })
+      ).status,
+    ).toBe(404);
     expect(
       (await t.json(`/v1/artifacts/${artifact.id}`, { method: "DELETE" }))
         .status,
-    ).toBe(409);
-    // A workspace admin can't drop serving's pin through the public API.
-    const publicUnpin = await t.json<{ code: string; detail: string }>(
-      `/v1/artifacts/${artifact.id}/pins/${encodeURIComponent(holder)}`,
-      { method: "DELETE" },
+    ).toBe(404);
+
+    // Legacy pin rows in grad_artifact_pins do not block or break workspace purge.
+    await sql(
+      `INSERT INTO grad_artifact_pins (workspace_id, artifact_id, holder, reason, created_at)
+       VALUES ($1, $2, 'inference:version:legacy', 'pre-upgrade pin', now())`,
+      [WORKSPACE_A, artifact.id],
     );
-    expect(publicUnpin.status).toBe(403);
-    expect(publicUnpin.body.code).toBe("pin_managed_by_cloud");
-    expect(publicUnpin.body.detail).toMatch(/published model version/);
-    // Other holders and pinning stay public.
-    const own = await t.json(`/v1/artifacts/${artifact.id}/pins`, {
-      body: { holder: "team:keep", reason: "kept by hand" },
-    });
-    expect(own.status).toBe(201);
     expect(
-      (
-        await t.json(`/v1/artifacts/${artifact.id}/pins/team:keep`, {
-          method: "DELETE",
-        })
-      ).status,
-    ).toBe(204);
-
-    expect((await setState("deleted")).status).toBe(200);
-    await t.services.maintenance.tick();
-    await t.services.maintenance.tick();
-    const pending = await t.deps.store.workspaces.get(WORKSPACE_A);
-    expect(pending?.purged_at).toBeNull();
-    expect(pending?.last_error).toMatch(/1 pinned artifacts/);
-    expect(await t.deps.storage.head(key)).not.toBeNull();
-
-    expect((await unpin(artifact.id, holder)).status).toBe(204);
-    expect((await unpin(artifact.id, holder)).status).toBe(204);
-    clock.advanceSeconds(3601);
+      await t.services.workspaces.set(WORKSPACE_A, "deleted"),
+    ).toMatchObject({ state: "deleted" });
     await t.services.maintenance.tick();
     await t.services.maintenance.tick();
     expect(

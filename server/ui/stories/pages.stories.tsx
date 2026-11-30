@@ -65,26 +65,9 @@ export const ArtifactsError: Story = {
   args: { path: "/artifacts", routes: workspace({ "GET /v1/artifacts": () => problem(403, "forbidden", "This key may not read artifacts in workspace ws_demo.") }) },
 };
 const artifactPath = (i: number) => `/artifacts/${encodeURIComponent(String(ARTIFACTS[i]?.id))}`;
-export const ArtifactPinned: Story = { name: "Artifact / pinned upload", args: { path: artifactPath(0) } };
+export const ArtifactUploaded: Story = { name: "Artifact / uploaded", args: { path: artifactPath(0) } };
 export const ArtifactFromRun: Story = { name: "Artifact / trained by a run", args: { path: artifactPath(1) } };
 export const ArtifactImported: Story = { name: "Artifact / imported from the Hub", args: { path: artifactPath(2) } };
-/** Delete on a pinned artifact: the dialog shows the server's 409 naming the holders. */
-export const ArtifactDeleteRefused: Story = {
-  name: "Artifact / delete refused (pinned)",
-  args: { path: artifactPath(0) },
-  play: async ({ canvasElement }) => {
-    const button = async (scope: string, label: string) => {
-      for (let i = 0; i < 100; i++) {
-        const found = [...canvasElement.querySelectorAll<HTMLButtonElement>(`${scope} button`)].find((b) => b.textContent?.trim() === label);
-        if (found) return found;
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      throw new Error(`no ${label} button`);
-    };
-    (await button(".page-header", "Delete")).click();
-    (await button(".dialog", "Delete")).click();
-  },
-};
 export const ArtifactNotFound: Story = {
   name: "Artifact / not found",
   args: { path: "/artifacts/missing%401", routes: workspace({ "GET /v1/artifacts/:id": () => problem(404, "artifact_not_found", "Artifact 'missing@1' not found.") }) },

@@ -1,24 +1,17 @@
 /**
- * Gradiated Cloud's internal routes on the internal listener (INTERNAL_PORT):
+ * Gradiated Cloud's internal route on the internal listener (INTERNAL_PORT):
  * what the product API calls on grad, never on the public port. Callers send
  * a service JWT signed by the control plane (the same JWKS as console
  * tokens): `sub` = `service:<name>`, `ws` = the path's workspace, and the
  * route's scope in `scopes`.
  *
- *   GET    /internal/v1/workspaces/{ws}/state                       workspaces:admin
- *   PUT    /internal/v1/workspaces/{ws}/state {state}               workspaces:admin
- *   GET    /internal/v1/workspaces/{ws}/artifacts/{id}               artifacts:pin
- *          -> {artifact, download_url (presigned GET, 15 min), expires_at}
- *   PUT    /internal/v1/workspaces/{ws}/artifacts/{id}/pins/{holder} {reason?} artifacts:pin
- *          -> 201 (200 when it existed) {pin, artifact}
- *   DELETE /internal/v1/workspaces/{ws}/artifacts/{id}/pins/{holder} artifacts:pin -> 204
+ *   GET    /internal/v1/workspaces/{ws}/artifacts/{id}               artifacts:read | artifacts:pin
+ *          -> {artifact, object, download_url (presigned GET, 15 min), expires_at}
  */
 import { Hono, type Context } from "hono";
-import { z } from "zod";
 
 import { addSeconds } from "../clock.js";
 import type { JwtVerifier } from "../cloud/jwt.js";
-import { PinHolderSchema } from "../contracts.js";
 import type { AppDependencies } from "../deps.js";
 import {
   ApiError,
@@ -29,25 +22,16 @@ import {
 } from "../errors.js";
 import { toPublicArtifact } from "../services/artifacts.js";
 import type { Services } from "../services/index.js";
-import { log } from "../telemetry/log.js";
-import { optionalJson, readJson } from "./helpers.js";
 
-const CLOUD_SERVICE_SCOPES = ["workspaces:admin", "artifacts:pin"] as const;
+const CLOUD_SERVICE_SCOPES = ["artifacts:read", "artifacts:pin"] as const;
 type ServiceScope = (typeof CLOUD_SERVICE_SCOPES)[number];
 
 const WORKSPACE_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
-/** PUT …/pins/{holder}'s optional body: a reason (anything else is ignored). */
-const PinBodySchema = z.looseObject({ reason: z.unknown().optional() });
-
-const StateSchema = z.strictObject({
-  state: z.enum(["active", "suspended", "deleted"]),
-});
-
 export interface CloudInternalDeps {
   jwt: JwtVerifier;
   deps: Pick<AppDependencies, "storage" | "clock">;
-  services: Pick<Services, "workspaces" | "artifacts">;
+  services: Pick<Services, "artifacts">;
 }
 
 /** How long a resolve's presigned GET stays valid. */
@@ -57,7 +41,7 @@ const RESOLVE_URL_SECONDS = 900;
 const authorize = async (
   c: Context,
   jwt: JwtVerifier,
-  scope: ServiceScope,
+  requiredScopes: ServiceScope | readonly ServiceScope[],
 ): Promise<{ workspaceId: string; service: string }> => {
   const workspaceId = c.req.param("ws") ?? "";
   if (!WORKSPACE_RE.test(workspaceId)) {
@@ -71,9 +55,11 @@ const authorize = async (
     );
   }
   const scopes = Array.isArray(claims.scopes) ? claims.scopes : [];
-  if (claims.ws !== workspaceId || !scopes.includes(scope)) {
+  const allowed =
+    typeof requiredScopes === "string" ? [requiredScopes] : requiredScopes;
+  if (claims.ws !== workspaceId || !allowed.some((s) => scopes.includes(s))) {
     throw insufficientScope(
-      `This route needs a service token for workspace '${workspaceId}' with scope '${scope}'.`,
+      `This route needs a service token for workspace '${workspaceId}' with scope '${allowed.join("' or '")}'.`,
       "insufficient_scope",
     );
   }
@@ -84,19 +70,8 @@ const authorize = async (
 /** The Cloud routes, mounted on the internal app (routes/internal.ts). */
 export const createCloudInternalRoutes = (deps: CloudInternalDeps): Hono => {
   const app = new Hono();
-  const { workspaces, artifacts } = deps.services;
+  const { artifacts } = deps.services;
   const { storage, clock } = deps.deps;
-
-  const holderOf = (c: Context): string => {
-    const holder = PinHolderSchema.safeParse(c.req.param("holder"));
-    if (!holder.success) {
-      throw validationFailed(
-        "holder: letters, digits and . _ : @ - (e.g. inference:version:<id>).",
-      );
-    }
-
-    return holder.data;
-  };
 
   /** A release of the workspace (checkpoints are not found) that can be served. */
   const release = async (workspaceId: string, reference: string) => {
@@ -116,9 +91,13 @@ export const createCloudInternalRoutes = (deps: CloudInternalDeps): Hono => {
   // Serving's view of an artifact: its metadata and manifest, the stored
   // object (key and its full-object SHA-256 checksum, which S3 recorded on
   // the checksummed PUT or copy and HEAD reports), and a short-lived
-  // presigned GET of the bundle.
+  // presigned GET of the bundle. Accepts both artifacts:read and legacy
+  // artifacts:pin for rolling-upgrade compatibility with Cloud callers.
   app.get("/internal/v1/workspaces/:ws/artifacts/:id", async (c) => {
-    const { workspaceId } = await authorize(c, deps.jwt, "artifacts:pin");
+    const { workspaceId } = await authorize(c, deps.jwt, [
+      "artifacts:read",
+      "artifacts:pin",
+    ]);
     const artifact = await release(workspaceId, c.req.param("id"));
     const head = await storage.head(artifact.storage_key);
     if (!head || head.sha256 !== artifact.sha256) {
@@ -153,88 +132,6 @@ export const createCloudInternalRoutes = (deps: CloudInternalDeps): Hono => {
       200,
       { "Cache-Control": "no-store" },
     );
-  });
-
-  app.put(
-    "/internal/v1/workspaces/:ws/artifacts/:id/pins/:holder",
-    async (c) => {
-      const { workspaceId, service } = await authorize(
-        c,
-        deps.jwt,
-        "artifacts:pin",
-      );
-      const holder = holderOf(c);
-      const artifact = await release(workspaceId, c.req.param("id"));
-      const body = await optionalJson(c, PinBodySchema);
-      const reason =
-        typeof body.reason === "string" && body.reason.trim()
-          ? body.reason.trim().slice(0, 500)
-          : `published by ${service}`;
-      const { pin, created } = await artifacts.pin(
-        workspaceId,
-        artifact.id,
-        holder,
-        reason,
-      );
-
-      // Re-read: the artifact's pins include this one.
-      const pinned = await release(workspaceId, artifact.id);
-
-      return c.json(
-        { pin, artifact: toPublicArtifact(pinned) },
-        created ? 201 : 200,
-      );
-    },
-  );
-
-  // Idempotent: a pin that is already gone is a success.
-  app.delete(
-    "/internal/v1/workspaces/:ws/artifacts/:id/pins/:holder",
-    async (c) => {
-      const { workspaceId } = await authorize(c, deps.jwt, "artifacts:pin");
-      const holder = holderOf(c);
-      try {
-        await artifacts.unpin(workspaceId, c.req.param("id"), holder);
-      } catch (error) {
-        if (!(error instanceof ApiError) || error.status !== 404) throw error;
-      }
-
-      return c.body(null, 204);
-    },
-  );
-
-  app.get("/internal/v1/workspaces/:ws/state", async (c) => {
-    const { workspaceId } = await authorize(c, deps.jwt, "workspaces:admin");
-
-    return c.json(await workspaces.get(workspaceId), 200);
-  });
-
-  app.put("/internal/v1/workspaces/:ws/state", async (c) => {
-    const { workspaceId, service } = await authorize(
-      c,
-      deps.jwt,
-      "workspaces:admin",
-    );
-    const parsed = StateSchema.safeParse(await readJson(c));
-    if (!parsed.success) {
-      throw validationFailed("state: one of active, suspended, deleted.");
-    }
-    const record = await workspaces.set(workspaceId, parsed.data.state);
-    if (record.state !== parsed.data.state) {
-      throw new ApiError(
-        409,
-        "workspace_deleted",
-        "Conflict",
-        `Workspace '${workspaceId}' was deleted; it cannot become ${parsed.data.state} again.`,
-      );
-    }
-    log("info", "workspace state set by Cloud", {
-      workspace_id: workspaceId,
-      state: record.state,
-      service,
-    });
-
-    return c.json(record, 200);
   });
 
   return app;

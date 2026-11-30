@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { createNoopBillingAdapter } from "../src/adapters.js";
 import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
+import { sql } from "./fixtures/postgres.js";
 import { datum, tensor, trainerClient } from "./fixtures/trainer.js";
 import { FakeWorker } from "./fixtures/worker.js";
 
@@ -216,10 +217,9 @@ describe("trainer races", () => {
     const state = await c.saveState(job, 1);
     expect((await c.park(job, state)).body.parked).toBe(true);
 
-    const deleted = await t.request(`/v1/artifacts/${exported.artifact.id}`, {
-      method: "DELETE",
-    });
-    expect(deleted.status).toBe(204);
+    await sql("DELETE FROM grad_artifacts WHERE id = $1", [
+      exported.artifact.id,
+    ]);
     await c.submit(trainer.id, "optim_step", { seq: 2, lr: 1e-4 });
     const resumed = await c.claim();
     expect(resumed.resume?.checkpoint_id).toBe(state);
@@ -422,13 +422,9 @@ describe("trainer races", () => {
       from_artifact: exported.artifact.id,
     });
     await c.submit(staged.id, "optim_step", { seq: 1, lr: 1e-4 });
-    expect(
-      (
-        await t.request(`/v1/artifacts/${exported.artifact.id}`, {
-          method: "DELETE",
-        })
-      ).status,
-    ).toBe(204);
+    await sql("DELETE FROM grad_artifacts WHERE id = $1", [
+      exported.artifact.id,
+    ]);
     const claimRes = await c.worker.call<{ job: unknown }>(
       "/v1/trainer-jobs/claim",
       { worker_id: "w-1", kinds: ["trainer"] },

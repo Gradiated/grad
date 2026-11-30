@@ -462,10 +462,6 @@ describe("grad-server HTTP API", () => {
       },
     );
     expect(artifactImport.status).toBe(202);
-    const pin = await t.json(`/v1/artifacts/${artifactId}/pins`, {
-      body: { holder: "inference:version:v1", reason: "test" },
-    });
-    expect(pin.status).toBe(201);
 
     const other = await t.mintKey("ws_b", ["admin"]);
     const notFound: Array<[string, string, unknown?]> = [
@@ -481,13 +477,6 @@ describe("grad-server HTTP API", () => {
       ["GET", `/v1/artifacts/${artifactId}`],
       ["GET", `/v1/artifacts/${artifactId}/download`],
       ["GET", `/v1/artifacts/${artifactId}/download-url`],
-      [
-        "POST",
-        `/v1/artifacts/${artifactId}/pins`,
-        { holder: "x", reason: "r" },
-      ],
-      ["DELETE", `/v1/artifacts/${artifactId}/pins/inference:version:v1`],
-      ["DELETE", `/v1/artifacts/${artifactId}`],
       ["GET", `/v1/artifact-imports/${artifactImport.body.id}`],
       ["GET", `/v1/runs/${run.id}/events`],
       ["GET", "/v1/artifacts/support-sft@latest"],

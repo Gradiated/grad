@@ -24,7 +24,7 @@ pub const CLOUD_TRAINING_UNAVAILABLE: &str = "Gradiated Cloud training isn't ava
 pub struct ApiErrorBody {
     /// HTTP status code.
     pub status: u16,
-    /// Machine-readable problem code (`run_not_found`, `artifact_pinned`, ...).
+    /// Machine-readable problem code (`run_not_found`, `secret_in_use`, ...).
     pub code: String,
     /// Short problem title.
     pub title: String,

@@ -3,7 +3,6 @@ import type {
   CheckpointEvalResult,
   ApiKeyScope,
   Artifact,
-  ArtifactPin,
   ArtifactProvenance,
   ArtifactFormat,
   ChatMessage,
@@ -812,22 +811,6 @@ export interface ArtifactRepository {
   /** `reference` is a release id or `name@latest`. */
   get(workspaceId: string, reference: string): Promise<ArtifactRecord | null>;
   /**
-   * Pins a release for `holder`; a repeat keeps the first pin (`created`
-   * false). Null when the release doesn't exist.
-   */
-  pin(input: {
-    workspaceId: string;
-    artifactId: string;
-    holder: string;
-    reason: string;
-  }): Promise<{ pin: ArtifactPin; created: boolean } | null>;
-  /** False when `holder` held no pin on it. */
-  unpin(
-    workspaceId: string,
-    artifactId: string,
-    holder: string,
-  ): Promise<boolean>;
-  /**
    * The blob lock on `key` until the enclosing transaction ends (call inside
    * one). A row that will reference a blob takes it shared and then checks
    * the object exists; deleting an unreferenced blob takes it exclusively
@@ -835,17 +818,6 @@ export interface ArtifactRepository {
    * a row committed alongside it references.
    */
   lockBlob(key: string, mode: "shared" | "exclusive"): Promise<void>;
-  /**
-   * Deletes an unpinned release (and clears its run's artifact_id). Returns
-   * null when it doesn't exist, its pins when it is pinned (nothing is
-   * deleted), else its storage key when no other row references the object.
-   * It holds that key's blob lock exclusively, so delete the object before
-   * the enclosing transaction commits.
-   */
-  deleteRelease(
-    workspaceId: string,
-    id: string,
-  ): Promise<null | { pins: ArtifactPin[]; orphanKey: string | null }>;
   list(
     workspaceId: string,
     filter: ListFilter & { name?: string | undefined },
@@ -1835,11 +1807,9 @@ interface PurgePass {
   deletedRows: number;
   /** Jobs still running (they stop at their next heartbeat or lease expiry). */
   runningJobs: number;
-  /** Artifacts kept because a holder (a published model version) pins them. */
-  pinnedArtifacts: number;
   /** Rows of any kind still left to delete after this pass. */
   remainingRows: number;
-  /** Storage keys of the artifacts kept: the bucket sweep leaves them. */
+  /** Storage keys of artifacts not yet deleted in this pass: the bucket sweep leaves them. */
   keepKeys: string[];
 }
 

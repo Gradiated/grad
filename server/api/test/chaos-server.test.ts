@@ -388,12 +388,6 @@ describe("a replica killed after the commit: the client's retry", () => {
       "cancel run",
       await twice(`/v1/runs/${run.id}/cancel`, { body: {} }),
     );
-    record(
-      "delete artifact",
-      await twice(`/v1/artifacts/${promotes[0]!.body.id}`, {
-        method: "DELETE",
-      }),
-    );
 
     await t.json("/v1/secrets", {
       body: { name: "lf", value: "pk-lf-a:sk-lf-b" },
@@ -437,7 +431,6 @@ describe("a replica killed after the commit: the client's retry", () => {
     // SDKs retry DELETEs; a 404 on a retry means the first one landed).
     expect(statuses).toEqual({
       "cancel run": [200, 200],
-      "delete artifact": [204, 404],
       "create source (same key)": [201, 201],
       "sync source": [202, 202],
       "delete source": [204, 404],

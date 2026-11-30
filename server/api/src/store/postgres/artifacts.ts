@@ -3,7 +3,7 @@ import { newId } from "../../ids.js";
 import { decodeCursor, toPage } from "../cursor.js";
 import type { ArtifactRepository } from "../types.js";
 import { jsonParam, Params, type Db } from "./db.js";
-import { toArtifact, toArtifactPin, toCheckpoint } from "./mappers.js";
+import { toArtifact, toCheckpoint } from "./mappers.js";
 import { filterSql, first, listNewest, nowIso } from "./shared.js";
 
 const UNEXPIRED = "(expires_at IS NULL OR expires_at > $NOW::timestamptz)";
@@ -17,21 +17,6 @@ const lockBlob = async (db: Db, key: string, mode: "shared" | "exclusive") => {
     [`blob:${key}`],
   );
 };
-
-/** A release row's pins as a JSON array (oldest first), selected as `pins`. */
-const PINS = `COALESCE((SELECT json_agg(p ORDER BY p.created_at, p.holder)
-    FROM grad_artifact_pins p
-    WHERE p.workspace_id = grad_artifacts.workspace_id AND p.artifact_id = grad_artifacts.id),
-  '[]'::json) AS pins`;
-
-const pinsOf = async (db: Db, workspaceId: string, artifactId: string) =>
-  (
-    await db.query(
-      `SELECT * FROM grad_artifact_pins WHERE workspace_id = $1 AND artifact_id = $2
-       ORDER BY created_at, holder`,
-      [workspaceId, artifactId],
-    )
-  ).map(toArtifactPin);
 
 export const createArtifactRepository = (
   db: Db,
@@ -372,7 +357,7 @@ export const createArtifactRepository = (
          VALUES ($1, $2, 'release', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
                  $15::jsonb, $16::jsonb, $17::timestamptz)
          ON CONFLICT (workspace_id, source_id, name) WHERE kind = 'release' DO NOTHING
-         RETURNING *, ${PINS}`,
+         RETURNING *`,
         [
           `${input.name}@${version}`,
           input.workspaceId,
@@ -398,7 +383,7 @@ export const createArtifactRepository = (
         rows[0] ??
         first(
           await db.query(
-            `SELECT *, ${PINS} FROM grad_artifacts
+            `SELECT * FROM grad_artifacts
              WHERE kind = 'release' AND workspace_id = $1 AND source_id = $2 AND name = $3`,
             [input.workspaceId, input.sourceId, input.name],
           ),
@@ -411,7 +396,7 @@ export const createArtifactRepository = (
     const row = reference.endsWith("@latest")
       ? first(
           await db.query(
-            `SELECT *, ${PINS} FROM grad_artifacts
+            `SELECT * FROM grad_artifacts
              WHERE kind = 'release' AND workspace_id = $1 AND name = $2
              ORDER BY version_day DESC, version_seq DESC LIMIT 1`,
             [workspaceId, reference.slice(0, -"@latest".length)],
@@ -419,88 +404,14 @@ export const createArtifactRepository = (
         )
       : first(
           await db.query(
-            `SELECT *, ${PINS} FROM grad_artifacts WHERE kind = 'release' AND workspace_id = $1 AND id = $2`,
+            `SELECT * FROM grad_artifacts WHERE kind = 'release' AND workspace_id = $1 AND id = $2`,
             [workspaceId, reference],
           ),
         );
 
     return row ? toArtifact(row) : null;
   },
-  pin: (input) =>
-    db.atomic(async () => {
-      const inserted = first(
-        await db.query(
-          `INSERT INTO grad_artifact_pins (workspace_id, artifact_id, holder, reason, created_at)
-           SELECT $1, $2, $3, $4, $5::timestamptz
-           WHERE EXISTS (SELECT 1 FROM grad_artifacts
-                         WHERE kind = 'release' AND workspace_id = $1 AND id = $2)
-           ON CONFLICT DO NOTHING
-           RETURNING *`,
-          [
-            input.workspaceId,
-            input.artifactId,
-            input.holder,
-            input.reason,
-            nowIso(clock),
-          ],
-        ),
-      );
-      if (inserted) return { pin: toArtifactPin(inserted), created: true };
-      const existing = first(
-        await db.query(
-          "SELECT * FROM grad_artifact_pins WHERE workspace_id = $1 AND artifact_id = $2 AND holder = $3",
-          [input.workspaceId, input.artifactId, input.holder],
-        ),
-      );
-
-      return existing ? { pin: toArtifactPin(existing), created: false } : null;
-    }),
-  unpin: async (workspaceId, artifactId, holder) =>
-    (
-      await db.query(
-        `DELETE FROM grad_artifact_pins
-         WHERE workspace_id = $1 AND artifact_id = $2 AND holder = $3 RETURNING holder`,
-        [workspaceId, artifactId, holder],
-      )
-    ).length > 0,
   lockBlob: (key, mode) => lockBlob(db, key, mode),
-  deleteRelease: (workspaceId, id) =>
-    db.atomic(async () => {
-      // The row lock serializes with a concurrent pin (its FK check takes a
-      // KEY SHARE lock on this row): a pin either commits first and is seen
-      // here, or fails its FK check once the row is gone.
-      const row = first(
-        await db.query<{ storage_key: string }>(
-          `SELECT storage_key FROM grad_artifacts
-           WHERE kind = 'release' AND workspace_id = $1 AND id = $2 FOR UPDATE`,
-          [workspaceId, id],
-        ),
-      );
-      if (!row) return null;
-      const pins = await pinsOf(db, workspaceId, id);
-      if (pins.length > 0) return { pins, orphanKey: null };
-      // Before the reference check: a release being created on the same
-      // bundle (it holds the lock shared) commits first and is seen below.
-      await lockBlob(db, row.storage_key, "exclusive");
-      await db.query(
-        "DELETE FROM grad_artifacts WHERE kind = 'release' AND workspace_id = $1 AND id = $2",
-        [workspaceId, id],
-      );
-      await db.query(
-        `UPDATE grad_runs r SET artifact_id = NULL FROM grad_jobs j
-         WHERE j.id = r.id AND j.workspace_id = $1 AND r.artifact_id = $2`,
-        [workspaceId, id],
-      );
-      const shared = await db.query(
-        "SELECT 1 FROM grad_artifacts WHERE storage_key = $1 AND expired_at IS NULL LIMIT 1",
-        [row.storage_key],
-      );
-
-      return {
-        pins: [],
-        orphanKey: shared.length > 0 ? null : row.storage_key,
-      };
-    }),
   list: (workspaceId, filter, page) => {
     const params = new Params();
     let where = `kind = 'release' AND workspace_id = ${params.add(workspaceId)}`;
@@ -509,7 +420,7 @@ export const createArtifactRepository = (
 
     return listNewest(db, {
       table: "grad_artifacts",
-      columns: `*, ${PINS}`,
+      columns: "*",
       where,
       params,
       page,

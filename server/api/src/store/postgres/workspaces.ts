@@ -26,10 +26,6 @@ const count = async (db: Db, sql: string, params: unknown[]) =>
 const deleted = async (db: Db, sql: string, params: unknown[]) =>
   (await db.query(sql, params)).length;
 
-/** Artifacts no holder pins (the pin guard every deletion path runs). */
-const UNPINNED = `NOT EXISTS (SELECT 1 FROM grad_artifact_pins p
-  WHERE p.workspace_id = a.workspace_id AND p.artifact_id = a.id)`;
-
 export const createWorkspaceRepository = (db: Db): WorkspaceRepository => ({
   get: async (workspaceId) => {
     const row = first(
@@ -130,6 +126,8 @@ export const createWorkspaceRepository = (db: Db): WorkspaceRepository => ({
         "grad_secrets",
         "grad_api_keys",
         "grad_media",
+        // Legacy table kept expand-only for rolling upgrades (FK ON DELETE RESTRICT to grad_artifacts).
+        "grad_artifact_pins",
       ]) {
         rows += await deleted(
           db,
@@ -150,7 +148,7 @@ export const createWorkspaceRepository = (db: Db): WorkspaceRepository => ({
         db,
         `DELETE FROM grad_artifacts a WHERE (a.workspace_id, a.id) IN (
            SELECT a.workspace_id, a.id FROM grad_artifacts a
-            WHERE a.workspace_id = $1 AND ${UNPINNED} LIMIT $2) RETURNING 1`,
+            WHERE a.workspace_id = $1 LIMIT $2) RETURNING 1`,
         [workspaceId, limit],
       );
       rows += await deleted(
@@ -169,7 +167,7 @@ export const createWorkspaceRepository = (db: Db): WorkspaceRepository => ({
         ws,
       );
       const kept = await db.query(
-        `SELECT a.storage_key, ${UNPINNED} AS unpinned FROM grad_artifacts a
+        `SELECT a.storage_key FROM grad_artifacts a
           WHERE a.workspace_id = $1`,
         ws,
       );
@@ -179,12 +177,11 @@ export const createWorkspaceRepository = (db: Db): WorkspaceRepository => ({
           `SELECT ((SELECT COUNT(*) FROM grad_jobs WHERE workspace_id = $1)
                  + (SELECT COUNT(*) FROM grad_datasets WHERE workspace_id = $1))::int AS n`,
           ws,
-        )) + kept.filter((k) => k.unpinned === true).length;
+        )) + kept.length;
 
       return {
         deletedRows: rows,
         runningJobs,
-        pinnedArtifacts: kept.filter((k) => k.unpinned !== true).length,
         remainingRows: remaining,
         keepKeys: kept
           .map((k) => k.storage_key)

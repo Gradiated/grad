@@ -1,6 +1,5 @@
 import type {
   ApiKey,
-  ArtifactPin,
   ArtifactProvenance,
   Dataset,
   EvalReport,
@@ -223,13 +222,6 @@ const provenanceOf = (
   };
 };
 
-export const toArtifactPin = (r: Row): ArtifactPin => ({
-  artifact_id: s(r.artifact_id),
-  holder: s(r.holder),
-  reason: s(r.reason),
-  created_at: iso(r.created_at),
-});
-
 export const toArtifact = (r: Row): ArtifactRecord => ({
   id: s(r.id),
   workspace_id: s(r.workspace_id),
@@ -246,7 +238,6 @@ export const toArtifact = (r: Row): ArtifactRecord => ({
   manifest: j(r.manifest, {}),
   provenance: provenanceOf(j(r.manifest, {}), sn(r.run_id)),
   eval_report: j<EvalReport | null>(r.eval_report, null),
-  pins: j<Row[]>(r.pins, []).map(toArtifactPin),
   created_at: iso(r.created_at),
 });
 

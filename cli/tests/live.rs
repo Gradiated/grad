@@ -924,7 +924,6 @@ fn live_router_quickstart_with_torch_worker() {
         "{}",
         o.stdout
     );
-    ok(&grad(&home, &["artifacts", "delete", &uploaded], &[]));
 
     // docs: recipes/distillation.mdx (YAML) and recipes/reward-models.mdx (flags), tiny models.
     let prompts: String = (0..12)

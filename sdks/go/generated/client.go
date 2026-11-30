@@ -304,18 +304,6 @@ func (c *Client) CreateUpload(ctx context.Context, body *CreateUploadRequest, op
 	return &out, nil
 }
 
-// DeleteArtifact calls DELETE /v1/artifacts/{id}.
-//
-// Delete a released artifact and its bundle (409 artifact_pinned while a holder pins it).
-func (c *Client) DeleteArtifact(ctx context.Context, id string, opts ...RequestOption) error {
-	p0, err := EscapePathParam("id", id)
-	if err != nil {
-		return err
-	}
-	spec := RequestSpec{Method: "DELETE", Path: "/v1/artifacts/" + p0}
-	return c.T.DoJSON(ctx, spec, nil, opts...)
-}
-
 // DeleteSecret calls DELETE /v1/secrets/{name}.
 //
 // Delete a secret (409 while a source uses it).

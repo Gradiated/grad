@@ -210,10 +210,9 @@ components:
         - deployments:write
         - feedback:write
         - env:serve
-      description: "`x:write` implies `x:read`; `admin` implies every workspace scope. `artifacts:pin` (pin and unpin
-        artifacts; Gradiated Cloud's publishing calls it) is implied by `admin` only. `deployments:write`,
-        `feedback:write` and `env:serve` are Gradiated Cloud scopes: grad-server accepts them on a key but none of its
-        endpoints checks them."
+      description: "`x:write` implies `x:read`; `admin` implies every workspace scope. `artifacts:pin`, `deployments:write`,
+        `feedback:write` and `env:serve` are Gradiated Cloud or compatibility scopes: grad-server accepts them on a key
+        but none of its public endpoints checks them."
     CreateApiKeyRequest:
       type: object
       properties:
@@ -3712,11 +3711,6 @@ components:
           anyOf:
             - $ref: "#/components/schemas/EvalReport"
             - type: "null"
-        pins:
-          type: array
-          items:
-            $ref: "#/components/schemas/ArtifactPin"
-          description: Holders keeping it (a published model version, say), oldest first. A pinned artifact can't be deleted.
         created_at:
           type: string
           format: date-time
@@ -3736,7 +3730,6 @@ components:
         - manifest
         - provenance
         - eval_report
-        - pins
         - created_at
     ArtifactProvenance:
       type: object
@@ -3776,25 +3769,6 @@ components:
         - trainer_id
         - uploader
         - uri
-    ArtifactPin:
-      type: object
-      properties:
-        artifact_id:
-          type: string
-          minLength: 1
-        holder:
-          type: string
-          minLength: 1
-        reason:
-          type: string
-        created_at:
-          type: string
-          format: date-time
-      required:
-        - artifact_id
-        - holder
-        - reason
-        - created_at
     PromoteCheckpointRequest:
       type: object
       properties:
@@ -5473,21 +5447,6 @@ components:
         - sha256
         - size_bytes
         - filename
-    PinArtifactRequest:
-      type: object
-      properties:
-        holder:
-          type: string
-          minLength: 1
-          maxLength: 200
-          pattern: ^[A-Za-z0-9][A-Za-z0-9._:@-]*$
-        reason:
-          type: string
-          minLength: 1
-          maxLength: 500
-      required:
-        - holder
-        - reason
     CreateArtifactImportRequest:
       type: object
       properties:
@@ -11943,69 +11902,6 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
-    delete:
-      operationId: deleteArtifact
-      summary: Delete a released artifact and its bundle (409 artifact_pinned while a holder pins it)
-      tags: *a5
-      parameters:
-        - schema:
-            type: string
-            minLength: 1
-            maxLength: 200
-          required: true
-          name: id
-          in: path
-      responses:
-        "204":
-          description: Deleted.
-        "400":
-          description: Malformed request.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "401":
-          description: Authentication required.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "403":
-          description: Insufficient scope.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "404":
-          description: Resource not found.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "409":
-          description: Conflict.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "422":
-          description: Validation failed.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "500":
-          description: Internal error.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "503":
-          description: Dependency unavailable.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
   /v1/artifacts/{id}/download-url:
     get:
       operationId: getArtifactDownloadUrl
@@ -12095,164 +11991,6 @@ paths:
               schema:
                 type: string
                 format: binary
-        "400":
-          description: Malformed request.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "401":
-          description: Authentication required.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "403":
-          description: Insufficient scope.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "404":
-          description: Resource not found.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "409":
-          description: Conflict.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "422":
-          description: Validation failed.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "500":
-          description: Internal error.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "503":
-          description: Dependency unavailable.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-  /v1/artifacts/{id}/pins:
-    post:
-      operationId: pinArtifact
-      summary: "Pin an artifact for a holder (artifacts:pin): a pinned artifact is never deleted"
-      description: Gradiated Cloud pins the artifact a published model version references. Pinning again with the same holder
-        returns the existing pin (200).
-      tags: *a5
-      x-internal: true
-      parameters:
-        - schema:
-            type: string
-            minLength: 1
-            maxLength: 200
-          required: true
-          name: id
-          in: path
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/PinArtifactRequest"
-      responses:
-        "200":
-          description: Existing pin.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ArtifactPin"
-        "201":
-          description: Pinned.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ArtifactPin"
-        "400":
-          description: Malformed request.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "401":
-          description: Authentication required.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "403":
-          description: Insufficient scope.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "404":
-          description: Resource not found.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "409":
-          description: Conflict.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "422":
-          description: Validation failed.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "500":
-          description: Internal error.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "503":
-          description: Dependency unavailable.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-  /v1/artifacts/{id}/pins/{holder}:
-    delete:
-      operationId: unpinArtifact
-      summary: Remove a holder's pin (artifacts:pin)
-      description: "On Gradiated Cloud, `inference:` holders (published model versions) are removed only by Cloud itself: this
-        answers 403 `pin_managed_by_cloud` for them."
-      tags: *a5
-      x-internal: true
-      parameters:
-        - schema:
-            type: string
-            minLength: 1
-            maxLength: 200
-          required: true
-          name: id
-          in: path
-        - schema:
-            type: string
-            minLength: 1
-            maxLength: 200
-            pattern: ^[A-Za-z0-9][A-Za-z0-9._:@-]*$
-          required: true
-          name: holder
-          in: path
-      responses:
-        "204":
-          description: Unpinned.
         "400":
           description: Malformed request.
           content:

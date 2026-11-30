@@ -3,18 +3,13 @@ import { createRoute, type OpenAPIHono, z } from "@hono/zod-openapi";
 import {
   ArtifactDownloadUrlSchema,
   ArtifactImportSchema,
-  ArtifactPinSchema,
   ArtifactSchema,
   CreateArtifactImportRequestSchema,
   pageOf,
   PageQuerySchema,
   SearchQuerySchema,
-  PinArtifactRequestSchema,
-  PinHolderSchema,
   SlugSchema,
 } from "../contracts.js";
-import type { AppDependencies } from "../deps.js";
-import { forbidden } from "../errors.js";
 import { idempotencyOf, replayAware } from "../idempotency.js";
 import { toPublicArtifact } from "../services/artifacts.js";
 import type { Services } from "../services/index.js";
@@ -30,12 +25,8 @@ import {
   type AppEnv,
 } from "./helpers.js";
 
-/** Holders Gradiated Cloud's inference side pins with (model versions). */
-const INFERENCE_HOLDER_PREFIX = "inference:";
-
 export const registerArtifactRoutes = (
   app: OpenAPIHono<AppEnv>,
-  deps: AppDependencies,
   services: Services,
 ): void => {
   const tags = ["Artifacts"];
@@ -160,100 +151,6 @@ export const registerArtifactRoutes = (
           "Content-Disposition": attachmentDisposition(filename),
         },
       });
-    },
-  );
-
-  app.openapi(
-    createRoute({
-      method: "delete",
-      path: "/v1/artifacts/{id}",
-      operationId: "deleteArtifact",
-      summary:
-        "Delete a released artifact and its bundle (409 artifact_pinned while a holder pins it)",
-      tags,
-      request: { params: IdParamSchema },
-      responses: {
-        204: { description: "Deleted." },
-        ...defaultErrors,
-      },
-    }),
-    async (c) => {
-      await services.artifacts.delete(
-        workspaceOf(c, "artifacts:write"),
-        c.req.valid("param").id,
-      );
-
-      return c.body(null, 204);
-    },
-  );
-
-  app.openapi(
-    createRoute({
-      method: "post",
-      path: "/v1/artifacts/{id}/pins",
-      operationId: "pinArtifact",
-      summary:
-        "Pin an artifact for a holder (artifacts:pin): a pinned artifact is never deleted",
-      description:
-        "Gradiated Cloud pins the artifact a published model version references. Pinning again with the same holder returns the existing pin (200).",
-      tags,
-      "x-internal": true,
-      request: { params: IdParamSchema, ...jsonBody(PinArtifactRequestSchema) },
-      responses: {
-        200: jsonResponse(ArtifactPinSchema, "Existing pin."),
-        201: jsonResponse(ArtifactPinSchema, "Pinned."),
-        ...defaultErrors,
-      },
-    }),
-    async (c) => {
-      const { workspaceId } = requireScope(c, "artifacts:pin");
-      const body = c.req.valid("json");
-      const { pin, created } = await services.artifacts.pin(
-        workspaceId,
-        c.req.valid("param").id,
-        body.holder,
-        body.reason,
-      );
-
-      return created ? c.json(pin, 201) : c.json(pin, 200);
-    },
-  );
-
-  app.openapi(
-    createRoute({
-      method: "delete",
-      path: "/v1/artifacts/{id}/pins/{holder}",
-      operationId: "unpinArtifact",
-      summary: "Remove a holder's pin (artifacts:pin)",
-      description:
-        "On Gradiated Cloud, `inference:` holders (published model versions) are removed only by Cloud itself: this answers 403 `pin_managed_by_cloud` for them.",
-      tags,
-      "x-internal": true,
-      request: {
-        params: IdParamSchema.extend({ holder: PinHolderSchema }),
-      },
-      responses: {
-        204: { description: "Unpinned." },
-        ...defaultErrors,
-      },
-    }),
-    async (c) => {
-      const { workspaceId } = requireScope(c, "artifacts:pin");
-      const { id, holder } = c.req.valid("param");
-      // A published model version's pin: removing it here would let the
-      // artifact be deleted under a live version.
-      if (
-        deps.settings.inferencePinsManagedByCloud &&
-        holder.startsWith(INFERENCE_HOLDER_PREFIX)
-      ) {
-        throw forbidden(
-          "pin_managed_by_cloud",
-          `Pin '${holder}' belongs to a published model version on Gradiated Cloud; it goes away when that version is retired in the Gradiated console or API, not through this endpoint.`,
-        );
-      }
-      await services.artifacts.unpin(workspaceId, id, holder);
-
-      return c.body(null, 204);
     },
   );
 

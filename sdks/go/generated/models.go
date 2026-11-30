@@ -20,7 +20,7 @@ type APIKey struct {
 	RevokedAt *string `json:"revoked_at"`
 }
 
-// APIKeyScope `x:write` implies `x:read`; `admin` implies every workspace scope. `artifacts:pin` (pin and unpin artifacts; Gradiated Cloud's publishing calls it) is implied by `admin` only. `deployments:write`, `feedback:write` and `env:serve` are Gradiated Cloud scopes: grad-server accepts them on a key but none of its endpoints checks them.
+// APIKeyScope `x:write` implies `x:read`; `admin` implies every workspace scope. `artifacts:pin`, `deployments:write`, `feedback:write` and `env:serve` are Gradiated Cloud or compatibility scopes: grad-server accepts them on a key but none of its public endpoints checks them.
 type APIKeyScope string
 
 // Values of APIKeyScope.
@@ -88,8 +88,6 @@ type Artifact struct {
 	Manifest   map[string]any     `json:"manifest"`
 	Provenance ArtifactProvenance `json:"provenance"`
 	EvalReport *EvalReport        `json:"eval_report"`
-	// Pins Holders keeping it (a published model version, say), oldest first. A pinned artifact can't be deleted.
-	Pins []ArtifactPin `json:"pins"`
 	// CreatedAt When it was released.
 	CreatedAt string `json:"created_at"`
 }
@@ -189,14 +187,6 @@ const (
 	ArtifactImportStatusCompleted ArtifactImportStatus = "completed"
 	ArtifactImportStatusFailed    ArtifactImportStatus = "failed"
 )
-
-// ArtifactPin is generated from the OpenAPI schema.
-type ArtifactPin struct {
-	ArtifactID string `json:"artifact_id"`
-	Holder     string `json:"holder"`
-	Reason     string `json:"reason"`
-	CreatedAt  string `json:"created_at"`
-}
 
 // ArtifactProvenance is generated from the OpenAPI schema.
 type ArtifactProvenance struct {

@@ -143,7 +143,6 @@ const calls = (grad: Grad): Record<string, () => Promise<unknown>> => ({
       idempotencyKey: "parity-artifact-import-key",
     }),
   artifact_download_url: () => grad.artifacts.downloadUrl("support-sft@2026-11-27-1"),
-  delete_artifact: () => grad.artifacts.delete("support-sft@2026-11-27-1"),
   set_secret: () => grad.secrets.set("langfuse-prod", "pk-lf-1:sk-lf-2"),
   set_secret_hosts: () =>
     grad.secrets.set("langfuse-self", "pk-lf-1:sk-lf-2", { allowedHosts: ["langfuse.internal:3000"] }),

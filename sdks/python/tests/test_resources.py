@@ -747,7 +747,6 @@ class ArtifactRegistryTests(unittest.TestCase):
             {
                 "POST /v1/artifact-imports": json_reply(hf, 202),
                 "GET /v1/artifact-imports/imp_1": json_reply({**hf, "status": "running"}),
-                "DELETE /v1/artifacts/my-lora@2026-11-27-1": json_reply(None, 204),
             }
         )
         job = client.artifacts.from_hf("hf://acme/lora@main", base="test/tiny-qwen3", secret="hf-token")
@@ -763,8 +762,6 @@ class ArtifactRegistryTests(unittest.TestCase):
             client.artifacts.from_hf("hf://../x", base="b")
         with self.assertRaises(grad.WaitTimeoutError):
             job.wait(timeout=3)
-        grad.Artifact.from_api({**fixture("python-artifact.json"), **self.ARTIFACT}, client).delete()
-        self.assertEqual(sender.paths()[-1], "DELETE /v1/artifacts/my-lora@2026-11-27-1")
 
     def test_artifacts_list(self) -> None:
         client, sender, _ = make_client({"GET /v1/artifacts": json_reply(fixture("python-artifacts-page.json"))})

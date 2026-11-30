@@ -24,8 +24,8 @@ import type { TrainerService } from "./trainers.js";
  * - deleted: like suspended, but runs are cancelled and trainers closed, and after
  *   GRAD_WORKSPACE_PURGE_DELAY_SECONDS the maintenance tick purges the
  *   workspace in bounded passes: sources, secrets, jobs (runs, evals,
- *   imports), datasets, every artifact no holder pins, and the workspace's
- *   `ws/<ws>/` and `artifacts/<ws>/` objects (pinned artifacts' bundles stay).
+ *   imports), datasets, artifacts, and the workspace's `ws/<ws>/` and
+ *   `artifacts/<ws>/` objects.
  *   The usage ledger is kept: it is the billing record.
  */
 export interface WorkspaceLifecycle {
@@ -42,7 +42,7 @@ export interface WorkspaceLifecycle {
 const PURGE_PAGE = 500;
 /** A pass leases its workspace this long (another replica skips it). */
 const PURGE_LEASE_SECONDS = 300;
-/** Pinned artifacts or running jobs left: look again this much later. */
+/** Running jobs left: look again this much later. */
 const PURGE_RETRY_SECONDS = 3600;
 
 const activeRecord = (workspaceId: string): WorkspaceStateRecord => ({
@@ -104,8 +104,8 @@ export const createWorkspaceLifecycle = (
   ): Promise<number> => {
     // Listed without the trailing slash (object keys have no empty
     // segment), so keep only this workspace's keys, not `ws/<ws>x/`.
-    // Kept (pinned) objects count against the page, so list past them: else
-    // a workspace whose first PURGE_PAGE keys are all pinned never purges.
+    // Kept objects (artifacts not yet deleted in this pass) count against
+    // the page, so list past them.
     const keys = await storage.listOlder(
       prefix.slice(0, -1),
       addSeconds(clock.now(), 86_400),
@@ -155,13 +155,13 @@ export const createWorkspaceLifecycle = (
           (await sweepPrefix(`ws/${workspaceId}/`, keep)) +
           (await sweepPrefix(`artifacts/${workspaceId}/`, keep));
         const more = pass.remainingRows > 0 || objects > 0;
-        const blocked = pass.runningJobs > 0 || pass.pinnedArtifacts > 0;
+        const blocked = pass.runningJobs > 0;
         await store.workspaces.finishPurge(workspaceId, {
           done: !more && !blocked,
-          // More to delete: next tick. Only pinned or running left: hourly.
+          // More to delete: next tick. Only running jobs left: hourly.
           nextAt: more ? now : addSeconds(now, PURGE_RETRY_SECONDS),
           error: blocked
-            ? `waiting for ${pass.runningJobs} running jobs and ${pass.pinnedArtifacts} pinned artifacts`
+            ? `waiting for ${pass.runningJobs} running jobs`
             : null,
           now,
         });
@@ -170,7 +170,6 @@ export const createWorkspaceLifecycle = (
           rows: pass.deletedRows,
           objects,
           running_jobs: pass.runningJobs,
-          pinned_artifacts: pass.pinnedArtifacts,
           done: !more && !blocked,
         });
       } catch (error) {

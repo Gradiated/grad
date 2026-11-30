@@ -489,10 +489,9 @@ describe("artifacts", () => {
     await expect(grad.artifacts.waitImport("imp_1")).rejects.toBeInstanceOf(ArtifactImportFailedError);
   });
 
-  it("imports from the Hub, parses hf:// URIs and deletes artifacts", async () => {
+  it("imports from the Hub and parses hf:// URIs", async () => {
     const server = new FakeServer()
       .on("POST", "/v1/artifact-imports", json({ ...IMPORT, source: { kind: "hf", upload_id: null, repo: "acme/lora", revision: "main" } }, 202))
-      .on("DELETE", `/v1/artifacts/${encodeURIComponent(artifactFixture.id)}`, new Response(null, { status: 204 }))
       .on("GET", `/v1/artifacts/${encodeURIComponent(artifactFixture.id)}`, json(artifactFixture));
     const { grad } = makeGrad(server);
     const job = await grad.artifacts.fromHf("hf://acme/lora@main", { base: "test/tiny-qwen3", secret: "hf-token" });
@@ -506,9 +505,7 @@ describe("artifacts", () => {
     expect(server.lastBody("POST", "/v1/artifact-imports")).toMatchObject({ source: { kind: "hf", repo: "acme/lora", revision: "v1" }, name: "x", format: "cartridge" });
     expect(() => parseHfUri("hf://acme/lora@a", "b")).toThrow(/pins revision/);
     expect(() => parseHfUri("hf://../x")).toThrow(/not a Hugging Face repo/);
-    await (await grad.artifacts.get(artifactFixture.id)).delete();
-    await grad.artifacts.delete({ name: artifactFixture.name, version: artifactFixture.version });
-    expect(server.callsTo("DELETE", `/v1/artifacts/${encodeURIComponent(artifactFixture.id)}`)).toHaveLength(2);
+    expect((await grad.artifacts.get(artifactFixture.id)).id).toBe(artifactFixture.id);
   });
 });
 

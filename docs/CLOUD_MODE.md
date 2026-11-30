@@ -279,35 +279,9 @@ route's scope in `scopes`.
 
 | Route | Scope | What it does |
 | --- | --- | --- |
-| `GET /internal/v1/workspaces/{ws}/state` | `workspaces:admin` | The workspace's state. |
-| `PUT /internal/v1/workspaces/{ws}/state {state}` | `workspaces:admin` | `active`, `suspended` or `deleted`; idempotent. |
-| `GET /internal/v1/workspaces/{ws}/artifacts/{id}` | `artifacts:pin` | Serving's resolve: `{artifact, object, download_url, expires_at}`: the artifact (format, `sha256`, `size_bytes`, base model, manifest, provenance); `object` = `{key, sha256, checksum_sha256, checksum_type: "FULL_OBJECT", size_bytes}`, the bundle's key under `artifacts/` and its full-object SHA-256 (hex, and base64 as S3 returns `x-amz-checksum-sha256` on a `ChecksumMode=ENABLED` HEAD or GET), equal to the recorded `sha256` and checked against the store on every resolve; and a presigned GET of the bundle valid 15 minutes. 404 when the workspace has no such release; 409 `artifact_not_servable` for a `reference` bundle, 409 `artifact_checksum_mismatch` when the stored object's checksum isn't the recorded one. |
-| `PUT /internal/v1/workspaces/{ws}/artifacts/{id}/pins/{holder}` `{reason?}` | `artifacts:pin` | Pins it for `holder` (e.g. `inference:version:<version id>`): 201, or 200 when that holder already pinned it, with `{pin, artifact}`. A pinned artifact is never deleted (409 `artifact_pinned` on delete; retention, purges and sweeps skip it). |
-| `DELETE /internal/v1/workspaces/{ws}/artifacts/{id}/pins/{holder}` | `artifacts:pin` | Removes the pin; 204, also when there was none. |
+| `GET /internal/v1/workspaces/{ws}/artifacts/{id}` | `artifacts:read` (or legacy `artifacts:pin`) | Serving's resolve: `{artifact, object, download_url, expires_at}`: the artifact (format, `sha256`, `size_bytes`, base model, manifest, provenance); `object` = `{key, sha256, checksum_sha256, checksum_type: "FULL_OBJECT", size_bytes}`, the bundle's key under `artifacts/` and its full-object SHA-256 (hex, and base64 as S3 returns `x-amz-checksum-sha256` on a `ChecksumMode=ENABLED` HEAD or GET), equal to the recorded `sha256` and checked against the store on every resolve; and a presigned GET of the bundle valid 15 minutes. 404 when the workspace has no such release; 409 `artifact_not_servable` for a `reference` bundle, 409 `artifact_checksum_mismatch` when the stored object's checksum isn't the recorded one. |
 
-Only these routes remove an `inference:` pin. The public `DELETE
-/v1/artifacts/{id}/pins/{holder}` answers 403 `pin_managed_by_cloud` for an
-`inference:` holder with `AUTH_MODE=cloud` (a workspace admin could otherwise
-unpin a published version's artifact and delete it); other holders, and
-pinning, are unchanged. Self-hosted servers don't refuse it.
-
-Workspace states (`services/workspaces.ts`, table `grad_workspace_states`; no
-row is `active`):
-
-- `suspended`: new jobs (runs, evals, imports, syncs) and resumes get 403
-  `workspace_suspended`; queued runs become `stopped_balance`; running runs
-  stop at their next heartbeat (checkpoint, `stopped_balance`); evals are
-  cancelled; sources pause.
-- `active`: jobs are accepted again; the sources the suspension paused resume;
-  stopped runs wait for a resume.
-- `deleted`: terminal (a later `active` is 409 `workspace_deleted`). Runs and
-  evals are cancelled; after `GRAD_WORKSPACE_PURGE_DELAY_SECONDS` the
-  maintenance tick purges in bounded passes, one workspace at a time across
-  replicas: sources, secrets, keys, jobs (runs, evals, imports with their
-  events and outputs), datasets, every artifact no holder pins, and the
-  objects under `ws/<ws>/` and `artifacts/<ws>/` except pinned artifacts'
-  bundles. Pinned artifacts and running jobs are retried hourly until gone.
-  The usage ledger is kept.
+Released artifacts are immutable (there is no artifact delete or pin/unpin API), so serving can rely on any released artifact remaining available for the life of the workspace. Both `artifacts:read` and legacy `artifacts:pin` service JWT scopes are accepted on resolve for rolling-upgrade compatibility. Workspace access control is enforced directly by the auth view (`auth_principals_v1` `status='active'`) and console JWTs rather than a workspace-state push endpoint.
 
 ## Secrets on KMS
 

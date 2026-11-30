@@ -882,8 +882,6 @@ class Artifact(APIObject):
     provenance: AttrDict = field(default_factory=AttrDict)
     """Where it came from: ``source`` is ``run`` (with ``run_id``), ``upload`` (``uploader``) or ``import`` (``uri``, ``hf://owner/name@<commit>``)."""
     eval_report: EvalReport | None = None
-    pins: list[AttrDict] = field(default_factory=list)
-    """Holders keeping it (``holder``, ``reason``, ``created_at``); a pinned artifact can't be deleted."""
     created_at: str | None = None
 
     _repr_fields = ("id", "format", "base_model", "size_bytes")
@@ -891,7 +889,6 @@ class Artifact(APIObject):
         "manifest": _attrdict,
         "provenance": _attrdict,
         "eval_report": _eval_report,
-        "pins": lambda value, client: [_attrdict(v, client) for v in value] if isinstance(value, list) else value,
     }
 
     @property
@@ -907,10 +904,6 @@ class Artifact(APIObject):
         """Reload from the server (in place)."""
         self._update_from(self._need_client().artifacts.get(self.id))
         return self
-
-    def delete(self) -> None:
-        """Delete this artifact and its bundle (``ConflictError`` ``artifact_pinned`` while a published model version pins it)."""
-        self._need_client().artifacts.delete(self.ref)
 
     def download(self, path: str | Path, *, format: str = "peft", overwrite: bool = False) -> Path:
         """Download and verify (SHA-256); ``format="peft"`` extracts a vLLM-loadable directory."""

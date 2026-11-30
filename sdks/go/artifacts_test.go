@@ -149,9 +149,6 @@ func TestArtifactsGetListAndHelpers(t *testing.T) {
 	if string(a.Provenance.Source) != "run" || a.Provenance.RunID == nil || *a.Provenance.RunID != art["run_id"] {
 		t.Fatalf("provenance %+v", a.Provenance)
 	}
-	if err := a.Delete(ctx); err != nil || f.count("DELETE", "/v1/artifacts/"+id) != 1 {
-		t.Fatalf("delete %v", err)
-	}
 	run, err := c.Runs.Get(ctx, art["run_id"].(string))
 	if err != nil {
 		t.Fatal(err)
@@ -228,7 +225,6 @@ func TestEverythingSurfacesConfigErrors(t *testing.T) {
 	check("download", err)
 	_, err = c.Artifacts.Open(ctx, "a")
 	check("open", err)
-	check("delete artifact", c.Artifacts.Delete(ctx, "a"))
 	_, err = c.Artifacts.FromHF(ctx, "acme/lora", grad.FromHFParams{Base: "b"})
 	check("from hf", err)
 	_, err = c.Artifacts.Upload(ctx, t.TempDir(), grad.UploadParams{Base: "b"})

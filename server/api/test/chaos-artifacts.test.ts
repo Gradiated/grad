@@ -1,12 +1,11 @@
 import { AsyncResource } from "node:async_hooks";
 
-import pg from "pg";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { ObjectStore } from "../src/storage/types.js";
+import { deleteUnreferencedBlob } from "../src/services/artifacts.js";
 import { artifactKey } from "../src/services/uploads.js";
 import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
-import { fileSchemaName, postgresUrl } from "./fixtures/postgres.js";
 import { testObjectStore } from "./fixtures/s3.js";
 import { createSftRun, FakeWorker, sha256Hex } from "./fixtures/worker.js";
 
@@ -87,36 +86,9 @@ describe("chaos: artifacts", () => {
     return row ? t.deps.storage.head(row.storage_key) : null;
   };
 
-  it("a delete racing a promote of the same bundle never leaves a release without its bundle", async () => {
-    const { ckpt } = await checkpoint("shared-bundle");
-    const a = await promote(ckpt.id, "a");
-    expect(a.status).toBe(201);
-
-    // Delete `a`; between its reference check and the S3 delete, `b` is
-    // promoted from the same checkpoint (the same content-addressed key).
-    let pending: Promise<{ status: number; body: Json }> | undefined;
-    const start = concurrently(() => promote(ckpt.id, "b"));
-    hooks.beforeDelete = async () => {
-      ({ pending } = await start());
-    };
-    const deleted = await t.request(`/v1/artifacts/${a.body.id}`, {
-      method: "DELETE",
-    });
-    expect(deleted.status).toBe(204);
-    let b = await pending;
-
-    // Either b was refused (and a retry recreates its bundle) or b has its bundle.
-    if (b?.status !== 201) b = await promote(ckpt.id, "b");
-    expect(b.status).toBe(201);
-    expect(await bundleOf(b.body.id)).not.toBeNull();
-    expect(
-      await (await t.request(`/v1/artifacts/${b.body.id}/download`)).text(),
-    ).toBe("shared-bundle");
-  });
-
   it("the orphan sweep racing a promote that reuses an old orphaned bundle keeps the bundle", async () => {
     const { ckpt } = await checkpoint("reused-bundle");
-    // An old, unreferenced copy at the release key (a delete whose S3 call failed).
+    // An old, unreferenced copy at the release key (e.g. an abandoned upload).
     const key = artifactKey(WORKSPACE_A, sha256Hex("reused-bundle"));
     await t.deps.storage.put(key, Buffer.from("reused-bundle"));
     t.clock.advanceDays(8);
@@ -133,16 +105,11 @@ describe("chaos: artifacts", () => {
     expect(await bundleOf(promoted.body.id)).not.toBeNull();
   });
 
-  it("an import publishing the bundle a delete is removing is refused, then succeeds on re-upload", async () => {
-    // A trained release on bundle X.
-    await createSftRun(t);
-    const run = (await worker.claim())!;
-    const trained = await worker.complete(
-      run,
-      { status: "completed", format: "peft_lora", manifest: LORA },
-      "same-bytes",
-    );
-    const releaseA = String((trained.body.artifact as Json).id);
+  it("an import publishing the bundle the orphan sweep is removing is refused, then succeeds on re-upload", async () => {
+    // An old unreferenced blob at the release key X.
+    const key = artifactKey(WORKSPACE_A, sha256Hex("same-bytes"));
+    await t.deps.storage.put(key, Buffer.from("same-bytes"));
+    t.clock.advanceDays(8);
 
     // An upload import whose bundle is X too (the same content-addressed key).
     const data = Buffer.from("user-file");
@@ -189,13 +156,10 @@ describe("chaos: artifacts", () => {
 
     let pending: Promise<{ status: number; body: Json }> | undefined;
     const start = concurrently(complete);
-    hooks.beforeDelete = async () => {
-      ({ pending } = await start());
+    hooks.beforeDelete = async (k) => {
+      if (k === key) ({ pending } = await start());
     };
-    expect(
-      (await t.request(`/v1/artifacts/${releaseA}`, { method: "DELETE" }))
-        .status,
-    ).toBe(204);
+    await deleteUnreferencedBlob(t.deps, key);
     let done = await pending!;
     if (done.status !== 200) {
       expect(done.body.code).toBe("upload_incomplete");
@@ -352,39 +316,5 @@ describe("chaos: artifacts", () => {
     const res = await promote(ckpt.id, "late");
     expect(res.status).toBe(404);
     expect(res.body.code).toBe("checkpoint_not_found");
-  });
-
-  it("a pin racing a delete answers 404 or 409, never 500", async () => {
-    await createSftRun(t);
-    const job = (await worker.claim())!;
-    const done = await worker.complete(
-      job,
-      { status: "completed", format: "peft_lora", manifest: LORA },
-      "pin-race",
-    );
-    const id = String((done.body.artifact as Json).id);
-    const schema = await fileSchemaName();
-
-    // A delete holds the row (FOR UPDATE) when the pin's insert arrives.
-    const client = new pg.Client({ connectionString: postgresUrl() });
-    await client.connect();
-    try {
-      await client.query(`SET search_path TO "${schema}"`);
-      await client.query("BEGIN");
-      await client.query(
-        "SELECT 1 FROM grad_artifacts WHERE id = $1 FOR UPDATE",
-        [id],
-      );
-      const pin = t.json<Json>(`/v1/artifacts/${id}/pins`, {
-        body: { holder: "inference:mv_1", reason: "v1" },
-      });
-      await new Promise((r) => setTimeout(r, 300));
-      await client.query("DELETE FROM grad_artifacts WHERE id = $1", [id]);
-      await client.query("COMMIT");
-      const res = await pin;
-      expect([404, 409]).toContain(res.status);
-    } finally {
-      await client.end();
-    }
   });
 });

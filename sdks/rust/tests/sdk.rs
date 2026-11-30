@@ -1027,10 +1027,6 @@ async fn resources_send_documented_wire_shapes() {
         _ => Reply::problem(404, "nf", &format!("{} {}", r.method, r.path())),
     });
     let c = client(&srv.url);
-    c.artifacts()
-        .delete("support-router@2026-11-27-1")
-        .await
-        .unwrap();
     assert_eq!(
         c.checkpoints()
             .promote("ck_1", Some("n"))

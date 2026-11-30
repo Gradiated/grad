@@ -364,10 +364,6 @@ export const ARTIFACTS: Wire[] = [
     base_model: "qwen/qwen3-8b",
     size_bytes: 84_000_000,
     provenance: { source: "upload", run_id: null, uploader: "key_7f3a9c21", uri: null },
-    pins: [
-      { artifact_id: "sql-lora@2026-11-27-2", holder: "inference:version:7b1c", reason: "acme/sql v3", created_at: iso(NOW - 20 * 60_000) },
-      { artifact_id: "sql-lora@2026-11-27-2", holder: "inference:version:9d2e", reason: "acme/sql-eval (eval lane)", created_at: iso(NOW - 5 * 60_000) },
-    ],
     created_at: iso(NOW - 26 * 60 * 60_000),
   },
   TRAINED_ARTIFACT,
@@ -521,10 +517,6 @@ export const workspace = (over: Routes = {}): Routes => {
     "GET /v1/artifacts": listed(ARTIFACTS as Wire[]),
     "GET /v1/artifacts/:id": (url) => json(ARTIFACTS.find((a) => url.pathname.endsWith(`/${encodeURIComponent(String(a.id))}`)) ?? TRAINED_ARTIFACT),
     "GET /v1/artifacts/:id/download-url": (url) => json({ url: `${location.origin}/story-download${url.pathname}`, expires_at: iso(NOW + 15 * 60_000), sha256: TRAINED_ARTIFACT.sha256, size_bytes: 84_000_000, filename: "artifact.grad.tar.gz" }),
-    "DELETE /v1/artifacts/:id": (url) =>
-      ARTIFACTS.find((a) => url.pathname.endsWith(`/${encodeURIComponent(String(a.id))}`) && (a.pins as unknown[]).length > 0)
-        ? problem(409, "artifact_pinned", "Artifact 'sql-lora@2026-11-27-2' is pinned by inference:version:7b1c (acme/sql v3), inference:version:9d2e (acme/sql-eval (eval lane)), so it can't be deleted. Unpublish it there first (that removes the pin).")
-        : new Response(null, { status: 204 }),
     "GET /v1/trainers": listed(Object.values(TRAINERS)),
     ...Object.fromEntries(Object.values(TRAINERS).map((t) => [`GET /v1/trainers/${t.id}`, t])),
     [`GET /v1/trainers/${LIVE_TRAINER_ID}/ops`]: (url) => {

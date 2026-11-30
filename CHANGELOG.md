@@ -14,6 +14,16 @@ Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Mig
 
 - **Breaking (API):** `Checkpoint.run_id` is nullable (a trainer's checkpoints have `trainer_id`), and
   `ArtifactProvenance` has `trainer_id` and the `source` value `trainer`.
+- **Breaking (API, SDKs, CLI, Web UI):** released artifacts are now strictly immutable — removed
+  artifact deletion (`DELETE /v1/artifacts/{id}`, `artifacts.delete`, `grad artifacts delete`, UI
+  Delete button) and artifact pinning (`POST/DELETE /v1/artifacts/{id}/pins`,
+  `PUT/DELETE /internal/v1/workspaces/{ws}/artifacts/{id}/pins/{holder}`, `Artifact.pins`,
+  `ArtifactPin`), as well as the internal workspace-state push endpoints
+  (`GET/PUT /internal/v1/workspaces/{ws}/state`). `GET /internal/v1/workspaces/{ws}/artifacts/{id}`
+  continues to work and accepts both `artifacts:read` and legacy `artifacts:pin` JWT scopes for
+  zero-downtime rolling upgrades; Postgres tables remain expand-only (no destructive `DROP TABLE`),
+  and checkpoint expiration (`ttl_s`, `PATCH /v1/checkpoints/{id}`, `410 checkpoint_expired`) is
+  unchanged.
 - **Upgrade grad-server before trainer workers:** a worker of this release claims `trainer` jobs by default
   (`GRAD_WORKER_KINDS` now defaults to `train,import,trainer`; the Helm GPU pool's `kinds` are
   `[train, trainer]`), and an older server refuses that kind in a claim.

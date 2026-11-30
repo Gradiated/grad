@@ -44,7 +44,6 @@ export const uploadArtifact = async () => {
   const artifact = await grad.artifacts.upload("./my-lora", { base: "qwen/qwen3-8b" }).wait();
   const imported = await grad.artifacts.fromHf("hf://acme/support-lora@main", { base: "qwen/qwen3-8b" }).wait();
   console.log(artifact.id, artifact.provenance.source, imported.provenance.uri);
-  await artifact.delete();
 };
 
 export const evaluations = async () => {

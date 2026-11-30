@@ -291,7 +291,7 @@ describe("lease tokens over HTTP: mint, claim, revoke", () => {
 
   it("a lease-only listener has no Cloud routes", async () => {
     const res = await internal.request(
-      `/internal/v1/workspaces/${WORKSPACE_A}/state`,
+      `/internal/v1/workspaces/${WORKSPACE_A}/artifacts/x@1`,
       { headers: { Authorization: `Bearer ${FLEET_KEY}` } },
     );
     expect(res.status).toBe(404);

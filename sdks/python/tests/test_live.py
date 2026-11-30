@@ -414,9 +414,7 @@ class CloudTorchLiveTests(_LiveCase):
         ds = client.datasets.push("sql-sft-upload", SQL_RECORDS)
         plan = client.runs.plan(dataset=ds, name="sft-from-upload", recipe=SFTRecipe(model=art))
         self.assertEqual(plan.resolved_config["base_artifact"]["id"], art.id)
-        art.delete()
-        with self.assertRaises(grad.NotFoundError):
-            client.artifacts.get(art.id)
+        self.assertEqual(client.artifacts.get(art.id).id, art.id)
 
     def test_root_readme_quickstart_on_the_sample_traces(self) -> None:
         # The repository README's router quickstart on examples/support_traces.jsonl, with only the

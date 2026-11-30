@@ -134,130 +134,43 @@ describe("artifact registry: layout, provenance, uploads, imports, pins", () => 
     expect(res.body.provenance.run_id).toBe(artifact.run_id);
   });
 
-  it("deletes an unpinned artifact, its bundle and its run's artifact_id", async () => {
+  it("artifacts are immutable: delete and pin endpoints are absent and maintenance keeps releases", async () => {
     const artifact = await trained();
     const key = artifactKey(WORKSPACE_A, sha256Hex("trained-bundle"));
-    const deleted = await t.request(`/v1/artifacts/${artifact.id}`, {
-      method: "DELETE",
-    });
-    expect(deleted.status).toBe(204);
-    expect((await t.json(`/v1/artifacts/${artifact.id}`)).status).toBe(404);
-    expect(await t.deps.storage.head(key)).toBeNull();
-    const run = await t.json<Json>(`/v1/runs/${artifact.run_id}`);
-    expect(run.body.artifact_id).toBeNull();
-    // Needs artifacts:write.
-    const reader = await t.mintKey(WORKSPACE_A, ["artifacts:read"]);
-    const other = await trained("second-bundle");
+
+    const read = await t.json<Json>(`/v1/artifacts/${artifact.id}`);
+    expect(read.status).toBe(200);
+    expect(read.body).not.toHaveProperty("pins");
+
     expect(
-      (
-        await t.request(`/v1/artifacts/${other.id}`, {
-          method: "DELETE",
-          token: reader,
-        })
-      ).status,
-    ).toBe(403);
-  });
-
-  it("keeps the bundle of a release whose delete didn't commit", async () => {
-    const artifact = await trained();
-    const key = artifactKey(WORKSPACE_A, sha256Hex("trained-bundle"));
-    // The delete's transaction fails at its end (a lost connection at COMMIT).
-    const transaction = t.deps.store.transaction;
-    t.deps.store.transaction = (fn) =>
-      transaction(async () => {
-        await fn();
-        throw new Error("connection lost at commit");
-      });
-    const failed = await t.request(`/v1/artifacts/${artifact.id}`, {
-      method: "DELETE",
-    });
-    t.deps.store.transaction = transaction;
-    expect(failed.status).toBe(500);
-    expect((await t.json(`/v1/artifacts/${artifact.id}`)).status).toBe(200);
-    expect(await t.deps.storage.head(key)).not.toBeNull();
-  });
-
-  it("a pinned artifact can't be deleted by users, retention, sweeps or workspace cleanup", async () => {
-    const artifact = await trained();
-    const key = artifactKey(WORKSPACE_A, sha256Hex("trained-bundle"));
-    const pinPath = `/v1/artifacts/${artifact.id}/pins`;
-    const pin = {
-      holder: "inference:model-version:mv_1",
-      reason: "acme/sql v3",
-    };
-
-    // artifacts:pin (or admin); artifacts:write is not enough.
-    const writer = await t.mintKey(WORKSPACE_A, ["artifacts:write"]);
-    expect((await t.json(pinPath, { body: pin, token: writer })).status).toBe(
-      403,
-    );
-    const pinner = await t.mintKey(WORKSPACE_A, ["artifacts:pin"]);
-    const first = await t.json<Json>(pinPath, { body: pin, token: pinner });
-    expect(first.status).toBe(201);
-    expect(first.body).toMatchObject({ artifact_id: artifact.id, ...pin });
-    const again = await t.json<Json>(pinPath, {
-      body: { ...pin, reason: "other" },
-    });
-    expect(again.status).toBe(200);
-    expect(again.body.reason).toBe("acme/sql v3");
-    expect(
-      (await t.json(`/v1/artifacts/nope@2026-01-01-1/pins`, { body: pin }))
+      (await t.request(`/v1/artifacts/${artifact.id}`, { method: "DELETE" }))
         .status,
     ).toBe(404);
+    expect(
+      (
+        await t.json(`/v1/artifacts/${artifact.id}/pins`, {
+          body: {
+            holder: "inference:model-version:mv_1",
+            reason: "acme/sql v3",
+          },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await t.request(
+          `/v1/artifacts/${artifact.id}/pins/inference:model-version:mv_1`,
+          { method: "DELETE" },
+        )
+      ).status,
+    ).toBe(404);
 
-    // Reads list the holders, so the console can say why delete is refused.
-    const read = await t.json<Json>(`/v1/artifacts/${artifact.id}`);
-    expect(read.body.pins).toEqual([first.body]);
-    const listed = await t.json<{ data: Json[] }>(
-      `/v1/artifacts?name=${artifact.name}`,
-    );
-    expect(listed.body.data.find((a) => a.id === artifact.id)?.pins).toEqual([
-      first.body,
-    ]);
-
-    // User delete: 409 naming the holder.
-    const refused = await t.json<Json>(`/v1/artifacts/${artifact.id}`, {
-      method: "DELETE",
-    });
-    expect(refused.status).toBe(409);
-    expect(refused.body.code).toBe("artifact_pinned");
-    expect(refused.body.detail).toContain("inference:model-version:mv_1");
-
-    // Any other path that deletes the row hits the foreign key.
-    await expect(
-      sql("DELETE FROM grad_artifacts WHERE workspace_id = $1", [WORKSPACE_A]),
-    ).rejects.toThrow(/foreign key|grad_artifact_pins/);
-
-    // Retention and the orphan sweep keep it: its row references the bundle.
+    // Retention and the orphan sweep keep releases: their rows reference the bundle.
     t.clock.set(new Date(Date.now() + 40 * 86_400_000));
     await t.services.maintenance.tick();
     await t.services.maintenance.tick();
     expect(await t.deps.storage.head(key)).not.toBeNull();
     expect((await t.json(`/v1/artifacts/${artifact.id}`)).status).toBe(200);
-
-    // Unpinning lets it go.
-    expect(
-      (
-        await t.request(`${pinPath}/inference:model-version:mv_1`, {
-          method: "DELETE",
-          token: pinner,
-        })
-      ).status,
-    ).toBe(204);
-    expect(
-      (
-        await t.request(`${pinPath}/inference:model-version:mv_1`, {
-          method: "DELETE",
-        })
-      ).status,
-    ).toBe(404);
-    expect(
-      (await t.json<Json>(`/v1/artifacts/${artifact.id}`)).body.pins,
-    ).toEqual([]);
-    expect(
-      (await t.request(`/v1/artifacts/${artifact.id}`, { method: "DELETE" }))
-        .status,
-    ).toBe(204);
   });
 
   it("sweeps a released bundle no row references", async () => {

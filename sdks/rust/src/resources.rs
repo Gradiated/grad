@@ -1488,14 +1488,6 @@ impl Artifacts<'_> {
         .await
     }
 
-    /// Delete an artifact and its bundle ([`Error::Conflict`] `artifact_pinned`
-    /// while a published model version pins it).
-    pub async fn delete(&self, reference: &str) -> Result<()> {
-        check_path_param("artifact reference", reference)?;
-        let req = Req::new(Method::DELETE, format!("/v1/artifacts/{}", seg(reference)));
-        self.c.t().send(&req).await.map(drop)
-    }
-
     /// Register local weights (a directory, a file or a `.tar.gz`) as an
     /// artifact: the files go up through a presigned PUT and an import worker
     /// checks them against the format spec and `opts.base` (for `peft_lora`:

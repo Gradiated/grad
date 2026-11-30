@@ -30,7 +30,7 @@ export interface ApiKey {
   revokedAt: string | null;
 }
 
-/** `x:write` implies `x:read`; `admin` implies every workspace scope. `artifacts:pin` (pin and unpin artifacts; Gradiated Cloud's publishing calls it) is implied by `admin` only. `deployments:write`, `feedback:write` and `env:serve` are Gradiated Cloud scopes: grad-server accepts them on a key but none of its endpoints checks them. */
+/** `x:write` implies `x:read`; `admin` implies every workspace scope. `artifacts:pin`, `deployments:write`, `feedback:write` and `env:serve` are Gradiated Cloud or compatibility scopes: grad-server accepts them on a key but none of its public endpoints checks them. */
 export type ApiKeyScope = "admin" | "datasets:read" | "datasets:write" | "runs:read" | "runs:write" | "artifacts:read" | "artifacts:write" | "artifacts:pin" | "secrets:read" | "secrets:write" | "sources:read" | "sources:write" | "deployments:write" | "feedback:write" | "env:serve";
 
 export const ApiKeyScopeValues = ["admin", "datasets:read", "datasets:write", "runs:read", "runs:write", "artifacts:read", "artifacts:write", "artifacts:pin", "secrets:read", "secrets:write", "sources:read", "sources:write", "deployments:write", "feedback:write", "env:serve"] as const;
@@ -59,8 +59,6 @@ export interface Artifact {
   manifest: Record<string, unknown>;
   provenance: ArtifactProvenance;
   evalReport: EvalReport | null;
-  /** Holders keeping it (a published model version, say), oldest first. A pinned artifact can't be deleted. */
-  pins: Array<ArtifactPin>;
   /** When it was released. */
   createdAt: string;
 }
@@ -119,13 +117,6 @@ export type ArtifactImportSource = {
 export type ArtifactImportStatus = "queued" | "running" | "completed" | "failed";
 
 export const ArtifactImportStatusValues = ["queued", "running", "completed", "failed"] as const;
-
-export interface ArtifactPin {
-  artifactId: string;
-  holder: string;
-  reason: string;
-  createdAt: string;
-}
 
 export interface ArtifactProvenance {
   /** run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`. */

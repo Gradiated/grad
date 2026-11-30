@@ -124,20 +124,6 @@ export const ArtifactImportSchema = z
 
 export type ArtifactImport = z.infer<typeof ArtifactImportSchema>;
 
-/** Holders look like `inference:model-version:mv_123` (no '/'). */
-export const PinHolderSchema = z
-  .string()
-  .min(1)
-  .max(200)
-  .regex(/^[A-Za-z0-9][A-Za-z0-9._:@-]*$/, "Letters, digits and . _ : @ -.");
-
-export const PinArtifactRequestSchema = z
-  .object({
-    holder: PinHolderSchema,
-    reason: z.string().min(1).max(500),
-  })
-  .openapi("PinArtifactRequest");
-
 export const ArtifactDownloadUrlSchema = z
   .object({
     url: z.string().url().openapi({

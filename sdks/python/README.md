@@ -45,9 +45,8 @@ base="qwen/qwen3-8b").wait()` uploads a directory (tarred first in `TMPDIR`, so 
 `client.artifacts.from_hf("hf://acme/support-lora@main", base="qwen/qwen3-8b").wait()` imports a
 Hugging Face repo at a pinned commit. An import worker checks the files against the artifact
 format spec and the base model; a failure raises `grad.ArtifactImportFailedError` (`code`
-`invalid_artifact`, `status` 422) naming the file. The result is a normal `Artifact` (with
+`invalid_artifact`, `status` 422) naming the file. The result is an immutable `Artifact` (with
 `provenance.source` `upload` or `import`) that you can download, evaluate or pass as `model=`.
-`artifact.delete()` deletes one (a `ConflictError` while a published Cloud model version pins it).
 
 ## Following a run
 

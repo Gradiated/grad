@@ -29,11 +29,6 @@ interface AppSettings {
   usageFlushSeconds: number;
   /** AUTH_MODE=cloud: /v1/keys answers 501 keys_managed_by_cloud. */
   keysManagedByCloud: boolean;
-  /**
-   * AUTH_MODE=cloud: the public unpin refuses `inference:` holders (403
-   * pin_managed_by_cloud); only the internal service-JWT routes remove them.
-   */
-  inferencePinsManagedByCloud: boolean;
   /** AUTH_MODE=cloud: block loopback/RFC1918/CGNAT/ULA IPs in user-supplied URLs. */
   blockPrivateUrls: boolean;
   /** AUTH_MODE=none: refuse public Host names and cross-site browser requests. */
@@ -86,7 +81,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   usageFlushTokens: 1_000_000,
   usageFlushSeconds: 300,
   keysManagedByCloud: false,
-  inferencePinsManagedByCloud: false,
   blockPrivateUrls: false,
   unauthenticated: false,
   corsOrigins: [],

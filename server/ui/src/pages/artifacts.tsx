@@ -4,11 +4,11 @@ import type { Artifact, Checkpoint } from "@sdk/generated/models.js";
 
 import { CheckpointEditor } from "../components/checkpoint-editor.js";
 import { IconArtifacts, IconChevron, IconClose, IconDownload, IconEdit, IconPlayground, IconSearch } from "../components/icons.js";
-import { Badge, Card, Command, Confirm, CopyButton, CopyLinkButton, Empty, ErrorBanner, Kv, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows, useToast } from "../components/ui.js";
+import { Card, Command, CopyButton, CopyLinkButton, Empty, ErrorBanner, Kv, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows } from "../components/ui.js";
 import { useApi } from "../lib/api.js";
 import { ago, bytes, dateTime } from "../lib/format.js";
 import { useDebounced, useNow, usePagedList, useResource } from "../lib/hooks.js";
-import { Link, navigate, setQuery, useLocation } from "../lib/router.js";
+import { Link, setQuery, useLocation } from "../lib/router.js";
 
 const hrefOf = (a: Pick<Artifact, "id">) => `/artifacts/${encodeURIComponent(a.id)}`;
 
@@ -25,15 +25,6 @@ const ProvenanceValue = ({ artifact }: { artifact: Artifact }) => {
   const detail = p.source === "upload" ? p.uploader : p.uri;
   return <span className="mono faint">{detail ?? "—"}</span>;
 };
-
-const Pinned = ({ artifact }: { artifact: Artifact }) =>
-  artifact.pins.length > 0 ? (
-    <span title={artifact.pins.map((p) => p.holder).join(", ")}>
-      <Badge tone="accent">pinned{artifact.pins.length > 1 ? ` ×${artifact.pins.length}` : ""}</Badge>
-    </span>
-  ) : (
-    <span className="faint">—</span>
-  );
 
 export const ArtifactsPage = () => {
   const { client } = useApi();
@@ -60,7 +51,7 @@ export const ArtifactsPage = () => {
       <div className="page-header">
         <div>
           <h1 className="page-title">Artifacts</h1>
-          <div className="page-sub">Immutable weights, trained by runs, uploaded or imported from Hugging Face. A pinned artifact can't be deleted.</div>
+          <div className="page-sub">Immutable weights, trained by runs, uploaded or imported from Hugging Face.</div>
         </div>
       </div>
       {checkpointParam && (
@@ -142,11 +133,10 @@ export const ArtifactsPage = () => {
                 <th>Provenance</th>
                 <th className="right">Size</th>
                 <th className="right">Created</th>
-                <th className="right">Pinned</th>
               </tr>
             </thead>
             <tbody aria-busy={list.loading}>
-              {list.loading && <SkeletonRows cols={7} />}
+              {list.loading && <SkeletonRows cols={6} />}
               {list.items.map((a) => {
                 const linkProps = rowLink(hrefOf(a));
                 const highlighted = Boolean(checkpointParam && a.checkpointId === checkpointParam);
@@ -171,9 +161,6 @@ export const ArtifactsPage = () => {
                     <td className="right num">{bytes(a.sizeBytes)}</td>
                     <td className="right muted" title={dateTime(a.createdAt)}>
                       {ago(a.createdAt, now)}
-                    </td>
-                    <td className="right">
-                      <Pinned artifact={a} />
                     </td>
                   </tr>
                 );
@@ -205,12 +192,10 @@ export const openUrl = (url: string): void => {
 
 export const ArtifactDetailPage = ({ id }: { id: string }) => {
   const { client } = useApi();
-  const toast = useToast();
   const now = useNow();
   const res = useResource((signal) => client.getArtifact(id, { signal }), [id]);
   const [busy, setBusy] = useState(false);
   const [downloadError, setDownloadError] = useState<unknown>(null);
-  const [confirm, setConfirm] = useState(false);
   const a = res.data;
 
   const download = async () => {
@@ -255,9 +240,6 @@ export const ArtifactDetailPage = ({ id }: { id: string }) => {
             <button type="button" className="btn" onClick={() => void download()} disabled={busy}>
               {busy ? <span className="spinner" /> : <IconDownload />}
               Download {bytes(a.sizeBytes)}
-            </button>
-            <button type="button" className="btn danger" onClick={() => setConfirm(true)}>
-              Delete
             </button>
           </div>
         )}
@@ -308,46 +290,10 @@ export const ArtifactDetailPage = ({ id }: { id: string }) => {
                 {a.provenance.source === "import" && <Kv label="From" value={<ProvenanceValue artifact={a} />} />}
               </dl>
             </Card>
-            <Card title="Pins" count={a.pins.length || undefined} tight>
-              {a.pins.length === 0 ? (
-                <Empty title="Not pinned">Nothing published depends on it, so it can be deleted.</Empty>
-              ) : (
-                a.pins.map((p) => (
-                  <div key={p.holder} className="item">
-                    <div className="truncate">
-                      <div className="item-name mono">{p.holder}</div>
-                      <div className="item-sub">
-                        {p.reason} · {ago(p.createdAt, now)}
-                      </div>
-                    </div>
-                  </div>
-                ))
-              )}
-            </Card>
           </div>
         </div>
       )}
       {!a && !res.error && <div className="skeleton" aria-label="Loading artifact" />}
-      {a && confirm && (
-        <Confirm
-          title={`Delete ${a.name}@${a.version}?`}
-          confirm="Delete"
-          danger
-          body={
-            a.pins.length > 0 ? (
-              <p>It is pinned by {a.pins.map((p) => p.holder).join(", ")}: the server keeps a pinned artifact until it is unpublished.</p>
-            ) : (
-              <p>Deletes the artifact and its bundle. Runs and evals that used it keep their results. This can't be undone.</p>
-            )
-          }
-          onConfirm={async () => {
-            await client.deleteArtifact(a.id);
-            toast(`Deleted ${a.name}@${a.version}`);
-            navigate("/artifacts");
-          }}
-          onClose={() => setConfirm(false)}
-        />
-      )}
     </div>
   );
 };

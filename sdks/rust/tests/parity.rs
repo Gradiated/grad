@@ -275,7 +275,6 @@ async fn call(c: &Client, case: &str) -> Result<()> {
             .download_url("support-sft@2026-11-27-1")
             .await
             .map(drop),
-        "delete_artifact" => c.artifacts().delete("support-sft@2026-11-27-1").await,
         "score_dataset" => {
             let req = ScoreDatasetRequest {
                 rubric: vec![judge()],

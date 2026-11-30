@@ -433,12 +433,6 @@ fn handler(r: &Recorded) -> Reply {
         ("GET", "/v1/artifacts/art_1") | ("GET", "/v1/artifacts/support-router%40latest") => {
             Reply::json(200, artifact_obj())
         }
-        ("DELETE", "/v1/artifacts/support-router%40latest") => Reply::problem(
-            409,
-            "artifact_pinned",
-            "Artifact 'support-router@2026-11-26-1' is pinned by inference:mv_1 (acme/support v3).",
-        ),
-        ("DELETE", "/v1/artifacts/art_1") => Reply::bytes(204, vec![], vec![]),
         ("POST", "/v1/artifact-imports") => Reply::json(
             202,
             json!({"id": "imp_9", "name": r.json()["name"].as_str().unwrap_or("support-lora"), "status": "queued"}),
@@ -2700,17 +2694,7 @@ fn artifact_upload_import_delete_and_keys() {
     );
     expect(&r, 2);
     let r = run(sb.grad(u), &["artifacts", "delete", "art_1"]);
-    expect(&r, 0);
-    let r = run(
-        sb.grad(u),
-        &["artifacts", "delete", "support-router@latest"],
-    );
-    expect(&r, 5);
-    assert!(
-        r.stderr.contains("pinned by inference:mv_1"),
-        "{}",
-        r.stderr
-    );
+    expect(&r, 2);
 
     let r = run(
         sb.grad(u),

@@ -451,7 +451,4 @@ func TestLiveCloudDistillAndRewardWithTorch(t *testing.T) {
 	if base := dpo.ResolvedConfig.BaseArtifact; base == nil || base.ID != uploaded.ID {
 		t.Fatalf("continued training from the upload: %+v", base)
 	}
-	if err := uploaded.Delete(ctx); err != nil {
-		t.Fatal(err)
-	}
 }

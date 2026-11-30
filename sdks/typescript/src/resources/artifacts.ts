@@ -231,11 +231,6 @@ export class Artifact {
     return `${this.name}@${this.version}`;
   }
 
-  /** Deletes this artifact and its bundle (ConflictError `artifact_pinned` while a published model version pins it). */
-  async delete(options?: RequestOptions): Promise<void> {
-    await this.#core.api.deleteArtifact(this.id, options);
-  }
-
   /** Streams the bundle to `dest` (a file, or a directory for the server's file name), verifying SHA-256. */
   async download(dest: string, options?: DownloadOptions): Promise<DownloadResult> {
     return downloadArtifact(this.#core, this.id, dest, options);
@@ -303,11 +298,6 @@ export class ArtifactsResource {
   /** Polls an upload or HF import until it finishes; the same as `(await getImport(id)).wait()`. */
   async waitImport(id: string, options: WaitOptions = {}): Promise<Artifact> {
     return (await this.getImport(id, { signal: options.signal })).wait(options);
-  }
-
-  /** Deletes an artifact and its bundle (ConflictError `artifact_pinned` while pinned). */
-  async delete(ref: ArtifactRef, options?: RequestOptions): Promise<void> {
-    await this.core.api.deleteArtifact(artifactRef(ref), options);
   }
 
   stream(ref: ArtifactRef, options?: StreamOptions): Promise<ArtifactStream> {

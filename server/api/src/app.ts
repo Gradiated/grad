@@ -324,7 +324,7 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
   registerRunRoutes(app, deps, services);
   registerCheckpointRoutes(app, services);
   registerTrainerJobRoutes(app, services);
-  registerArtifactRoutes(app, deps, services);
+  registerArtifactRoutes(app, services);
   registerUsageRoutes(app, services);
   registerEvalRoutes(app, services);
   registerSecretRoutes(app, services);

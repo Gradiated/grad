@@ -2,7 +2,7 @@
 // The torch worker trains a tiny distilled student and a reward model.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { ArtifactImportFailedError, AuthenticationError, Grad, NotFoundError, recipes, Rubric, rollouts, Scorer, validators } from "../../src/index.js";
+import { ArtifactImportFailedError, AuthenticationError, Grad, recipes, Rubric, rollouts, Scorer, validators } from "../../src/index.js";
 import { liveSkipReason, Stack } from "./stack.js";
 
 const skipReference = liveSkipReason("reference");
@@ -41,15 +41,6 @@ describe.skipIf(skipReference !== undefined)("live: cloud auth with the referenc
     expect(res.status).toBe(200);
     return (await res.json()) as T;
   };
-  const setState = async (state: string) => {
-    const ws = stack.info.workspace_id;
-    const { token } = await control<{ token: string }>("service-token", { workspace_id: ws, scopes: ["workspaces:admin"] });
-    return fetch(`${stack.info.internal_url}/internal/v1/workspaces/${ws}/state`, {
-      method: "PUT",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ state }),
-    });
-  };
   const waitFor = async (check: () => Promise<boolean>, what: string) => {
     for (let i = 0; i < 300; i += 1) {
       if (await check()) return;
@@ -58,7 +49,7 @@ describe.skipIf(skipReference !== undefined)("live: cloud auth with the referenc
     throw new Error(`timed out waiting for ${what}`);
   };
 
-  it("console JWT -> train -> eval on the gateway -> usage pushed -> suspend -> delete", async () => {
+  it("console JWT -> train -> eval on the gateway -> usage pushed", async () => {
     const ws = stack.info.workspace_id;
     // The console calls with a short-lived JWT instead of a key.
     const { token } = await control<{ token: string }>("console-token", { workspace_id: ws, role: "member" });
@@ -94,16 +85,6 @@ describe.skipIf(skipReference !== undefined)("live: cloud auth with the referenc
     }, "usage events");
     const { events } = await control<{ events: Array<{ subject_id: string }> }>("usage-events");
     expect(events.some((e) => e.subject_id === ev.id)).toBe(false);
-
-    // Suspended: no new work, until reinstated.
-    expect((await setState("suspended")).status).toBe(200);
-    await expect(grad.runs.create({ dataset, name: "cloud-flow-2", recipe: recipes.sft({ model: "test/tiny-qwen3", batchSize: 4 }) })).rejects.toMatchObject({ status: 403 });
-    expect((await setState("active")).status).toBe(200);
-
-    // Deleted: purged by the maintenance tick (no delay on the test stack).
-    expect((await setState("deleted")).status).toBe(200);
-    await waitFor(async () => (await grad.runs.list().all()).length === 0, "the purge");
-    expect(await grad.datasets.list().all()).toEqual([]);
   });
 });
 
@@ -159,30 +140,24 @@ describe.skipIf(skipTorch !== undefined)("live: cloud distillation and reward mo
     const plan = await grad.runs.plan({ dataset: pairs, name: "dpo-from-upload", recipe: recipes.dpo({ model: art.id }) });
     expect(plan.resolvedConfig.baseArtifact?.id).toBe(art.id);
 
-    // Publishing pins it (the product API on grad's internal listener):
-    // a pinned artifact can't be deleted; serving resolves it to a presigned bundle.
+    // Serving resolves immutable artifacts on grad's internal listener (accepting
+    // both artifacts:read and legacy artifacts:pin for rolling upgrades).
     const ws = stack.info.workspace_id;
-    const service = await fetch(`${stack.info.cloud_url}/_control/service-token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ workspace_id: ws, scopes: ["artifacts:pin"] }),
-    }).then((r) => r.json() as Promise<{ token: string }>);
-    const internal = (method: string, suffix = "") =>
-      fetch(`${stack.info.internal_url}/internal/v1/workspaces/${ws}/artifacts/${encodeURIComponent(art.id)}${suffix}`, {
-        method,
+    for (const scope of ["artifacts:read", "artifacts:pin"]) {
+      const service = await fetch(`${stack.info.cloud_url}/_control/service-token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workspace_id: ws, scopes: [scope] }),
+      }).then((r) => r.json() as Promise<{ token: string }>);
+      const res = await fetch(`${stack.info.internal_url}/internal/v1/workspaces/${ws}/artifacts/${encodeURIComponent(art.id)}`, {
         headers: { Authorization: `Bearer ${service.token}` },
       });
-    const holder = "/pins/inference%3Aversion%3A7b1c";
-    expect((await internal("PUT", holder)).status).toBe(201);
-    const resolved = (await (await internal("GET")).json()) as { artifact: { sha256: string }; download_url: string };
-    expect(resolved.artifact.sha256).toBe(art.sha256);
-    expect((await fetch(resolved.download_url)).status).toBe(200);
-    await expect(art.delete()).rejects.toMatchObject({ status: 409 });
+      expect(res.status).toBe(200);
+      const resolved = (await res.json()) as { artifact: { sha256: string }; download_url: string };
+      expect(resolved.artifact.sha256).toBe(art.sha256);
+      expect((await fetch(resolved.download_url)).status).toBe(200);
+    }
     const link = await grad.artifacts.downloadUrl(art.id);
     expect(link.sha256).toBe(art.sha256);
-    expect((await internal("DELETE", holder)).status).toBe(204);
-    await art.delete();
-    await expect(grad.artifacts.get(art.id)).rejects.toThrow();
-    await expect(art.delete()).rejects.toBeInstanceOf(NotFoundError);
   });
 });

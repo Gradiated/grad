@@ -275,13 +275,6 @@
       "body": null
     },
     {
-      "case": "delete_artifact",
-      "method": "DELETE",
-      "path": "/v1/artifacts/support-sft@2026-11-27-1",
-      "idempotency_key": null,
-      "body": null
-    },
-    {
       "case": "score_dataset",
       "method": "POST",
       "path": "/v1/datasets/support-logs/score",
@@ -1551,7 +1544,6 @@
         "uri": null
       },
       "eval_report": null,
-      "pins": [],
       "created_at": "2026-11-27T12:00:00.000Z"
     },
     "artifact_import": {

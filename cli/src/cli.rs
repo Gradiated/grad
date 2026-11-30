@@ -219,7 +219,7 @@ Code scorers run in your process: use the Python SDK for those."
     )]
     Eval(Box<EvalTop>),
 
-    /// List, inspect, download, upload, import and delete immutable artifacts
+    /// List, inspect, download, upload and import immutable artifacts
     Artifacts {
         #[command(subcommand)]
         action: ArtifactsCmd,
@@ -1203,11 +1203,6 @@ revision resolved to (its provenance uri).")]
         /// Artifact import id
         id: String,
     },
-    /// Delete an artifact and its bundle (refused while a published model version pins it)
-    Delete {
-        /// Artifact reference (NAME@VERSION or NAME@latest)
-        reference: String,
-    },
 }
 
 #[derive(Args, Debug)]
@@ -1242,7 +1237,7 @@ Examples:
   grad keys create --name inference-cd --scopes artifacts:read
 
 Scopes: admin, datasets:read, datasets:write, runs:read, runs:write,
-artifacts:read, artifacts:write, artifacts:pin, secrets:read, secrets:write,
+artifacts:read, artifacts:write, secrets:read, secrets:write,
 sources:read, sources:write")]
     Create {
         /// Key name

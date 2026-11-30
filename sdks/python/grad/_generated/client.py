@@ -55,7 +55,6 @@ Artifact = TypedDict(
         "manifest": "dict[str, Any]",
         "provenance": "ArtifactProvenance",
         "eval_report": "EvalReport | None",
-        "pins": "list[ArtifactPin]",
         "created_at": "str",
     },
 )
@@ -95,16 +94,6 @@ ArtifactImport = TypedDict(
 ArtifactImportSource: TypeAlias = "dict[str, Any]"
 
 ArtifactImportStatus: TypeAlias = "Literal['queued', 'running', 'completed', 'failed']"
-
-ArtifactPin = TypedDict(
-    "ArtifactPin",
-    {
-        "artifact_id": "str",
-        "holder": "str",
-        "reason": "str",
-        "created_at": "str",
-    },
-)
 
 ArtifactProvenance = TypedDict(
     "ArtifactProvenance",
@@ -979,14 +968,6 @@ PhaseEvent = TypedDict(
         "queue_position": "int | None",
         "message": "str | None",
         "gpu": "GpuInfo | None",
-    },
-)
-
-PinArtifactRequest = TypedDict(
-    "PinArtifactRequest",
-    {
-        "holder": "str",
-        "reason": "str",
     },
 )
 
@@ -2543,10 +2524,9 @@ WaitTrainerOpsResponse = TypedDict(
 
 SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ApiKey": frozenset({"created_at", "id", "name", "prefix", "revoked_at", "scopes", "workspace_id"}),
-    "Artifact": frozenset({"base_model", "checkpoint_id", "created_at", "eval_report", "format", "id", "manifest", "name", "pins", "provenance", "recipe_kind", "run_id", "sha256", "size_bytes", "version", "workspace_id"}),
+    "Artifact": frozenset({"base_model", "checkpoint_id", "created_at", "eval_report", "format", "id", "manifest", "name", "provenance", "recipe_kind", "run_id", "sha256", "size_bytes", "version", "workspace_id"}),
     "ArtifactDownloadUrl": frozenset({"expires_at", "filename", "sha256", "size_bytes", "url"}),
     "ArtifactImport": frozenset({"artifact_id", "attempt", "base_model", "created_at", "error", "error_code", "format", "id", "name", "source", "status", "updated_at", "workspace_id"}),
-    "ArtifactPin": frozenset({"artifact_id", "created_at", "holder", "reason"}),
     "ArtifactProvenance": frozenset({"run_id", "source", "trainer_id", "uploader", "uri"}),
     "AttemptEvent": frozenset({"attempt", "event", "max_attempts", "message", "reason", "resume_step", "run_id", "seq", "step", "timestamp", "type"}),
     "BaseArtifact": frozenset({"format", "id", "recipe_kind", "sha256"}),
@@ -2609,7 +2589,6 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "OptimStepResult": frozenset({"grad_norm", "lr", "skipped", "step", "type"}),
     "OptimizerSpec": frozenset({"betas", "grad_clip", "kind", "weight_decay"}),
     "PhaseEvent": frozenset({"attempt", "autoscaling", "gpu", "message", "phase", "queue_position", "run_id", "seq", "step", "timestamp", "type", "workers_online"}),
-    "PinArtifactRequest": frozenset({"holder", "reason"}),
     "PlanCostBreakdown": frozenset({"eval_usd", "teacher_usd", "train_usd"}),
     "PlanEvalRequest": frozenset({"baseline", "baseline_eval", "dataset", "dataset_version", "env", "gate", "limit", "max_tokens", "models", "name", "pass_threshold", "rubric", "samples", "temperature"}),
     "PlanEvalResponse": frozenset({"dataset_version", "estimated_cost_usd", "estimated_judge_calls", "estimated_model_calls", "estimated_tasks", "judge_models", "local_scorers", "pass_threshold", "task_source_kind", "warnings"}),
@@ -2769,7 +2748,6 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "create_run": ("POST", "/v1/runs"),
     "create_trainer": ("POST", "/v1/trainers"),
     "create_upload": ("POST", "/v1/uploads"),
-    "delete_artifact": ("DELETE", "/v1/artifacts/{id}"),
     "delete_secret": ("DELETE", "/v1/secrets/{name}"),
     "delete_source": ("DELETE", "/v1/sources/{id}"),
     "download_artifact": ("GET", "/v1/artifacts/{id}/download"),
@@ -2920,10 +2898,6 @@ class GeneratedApiClient:
     def create_upload(self, body: CreateUploadRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> UploadTicket:
         """Get an upload URL for a file to import (PUT the bytes, then create a dataset or artifact import)."""
         return cast("UploadTicket", self._t.request("POST", "/v1/uploads", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
-
-    def delete_artifact(self, id: str, *, timeout: float | None = None) -> Any:
-        """Delete a released artifact and its bundle (409 artifact_pinned while a holder pins it)."""
-        return self._t.request("DELETE", f"/v1/artifacts/{quote_path_param(id, 'id')}", timeout=timeout)
 
     def delete_secret(self, name: str, *, timeout: float | None = None) -> Any:
         """Delete a secret (409 while a source uses it)."""

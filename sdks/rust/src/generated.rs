@@ -112,7 +112,7 @@ pub struct ApiKey {
 }
 
 string_enum! {
-    /// `x:write` implies `x:read`; `admin` implies every workspace scope. `artifacts:pin` (pin and unpin artifacts; Gradiated Cloud's publishing calls it) is implied by `admin` only. `deployments:write`, `feedback:write` and `env:serve` are Gradiated Cloud scopes: grad-server accepts them on a key but none of its endpoints checks them.
+    /// `x:write` implies `x:read`; `admin` implies every workspace scope. `artifacts:pin`, `deployments:write`, `feedback:write` and `env:serve` are Gradiated Cloud or compatibility scopes: grad-server accepts them on a key but none of its public endpoints checks them.
     ApiKeyScope {
         Admin => "admin",
         DatasetsRead => "datasets:read",
@@ -159,8 +159,6 @@ pub struct Artifact {
     pub manifest: BTreeMap<String, Value>,
     pub provenance: ArtifactProvenance,
     pub eval_report: Option<EvalReport>,
-    /// Holders keeping it (a published model version, say), oldest first. A pinned artifact can't be deleted.
-    pub pins: Vec<ArtifactPin>,
     /// When it was released.
     pub created_at: String,
 }
@@ -267,16 +265,6 @@ string_enum! {
         Completed => "completed",
         Failed => "failed",
     }
-}
-
-/// Generated from the OpenAPI schema `ArtifactPin`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ArtifactPin {
-    pub artifact_id: String,
-    pub holder: String,
-    pub reason: String,
-    pub created_at: String,
 }
 
 /// Generated from the OpenAPI schema `ArtifactProvenance`.

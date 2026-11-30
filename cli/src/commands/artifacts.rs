@@ -1,4 +1,4 @@
-//! `grad artifacts`: list, inspect, download, upload, import and delete.
+//! `grad artifacts`: list, inspect, download, upload and import.
 
 use std::time::Duration;
 
@@ -212,11 +212,6 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
                 ("error", j.error.clone().unwrap_or_else(|| "-".into())),
             ]);
             out.done(&j)
-        }
-        ArtifactsCmd::Delete { reference } => {
-            c.artifacts().delete(&reference).await?;
-            out.line(format!("✓ Deleted artifact {}", reference));
-            out.done(&serde_json::json!({ "deleted": reference }))
         }
     }
 }
