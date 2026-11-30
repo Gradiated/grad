@@ -143,8 +143,9 @@ textarea {
 }
 
 .brand .wordmark {
-  height: 25px;
+  height: 20px;
   width: auto;
+  flex-shrink: 0;
 }
 
 .brand-sub {
@@ -1892,7 +1893,7 @@ details.disclosure:not([open]) > summary.card-header {
 }
 
 .login-card .wordmark {
-  height: 28px;
+  height: 26px;
   width: auto;
   color: var(--text);
 }
