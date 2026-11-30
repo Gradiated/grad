@@ -66,7 +66,8 @@ class TorchTask:
         checkpointing = tc.use_gradient_checkpointing(self.spec, self.device)
         with setup_step("adapter"):
             if base is None:
-                return tc.apply_lora(base_lm, self.spec.adapter, checkpointing), tc.lora_settings(self.spec.adapter)
+                peft_model = tc.apply_lora(base_lm, self.spec.adapter, checkpointing)
+                return peft_model, tc.applied_lora_settings(peft_model, self.spec.adapter)
             return tc.load_lora(base_lm, base.directory, self.spec.adapter, resolved, checkpointing)
 
     def template_revision(self, resolved: ResolvedModel) -> str:

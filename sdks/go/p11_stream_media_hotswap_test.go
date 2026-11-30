@@ -182,3 +182,54 @@ func TestP11SampleStreamAndHotSwapWeights(t *testing.T) {
 		t.Fatalf("expected weights & stream in request body, got %#v", sampleBody)
 	}
 }
+
+func TestP11TrainMultimodalProjector(t *testing.T) {
+	ctx := context.Background()
+	spec, err := (grad.DPORecipe{
+		Common: grad.Common{
+			Model:   "qwen/qwen3.5-4b",
+			Adapter: grad.LoRA{Rank: 16, Alpha: 32, TrainMultimodalProjector: true},
+		},
+	}).RecipeSpec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Adapter == nil || spec.Adapter.TrainMultimodalProjector == nil || !*spec.Adapter.TrainMultimodalProjector {
+		t.Fatalf("expected train_multimodal_projector=true on recipe adapter, got %#v", spec.Adapter)
+	}
+
+	var createBody map[string]any
+	f := newFake(t, map[string]route{
+		"POST /v1/trainers": func(w http.ResponseWriter, r *http.Request, raw []byte) {
+			if err := json.Unmarshal(raw, &createBody); err != nil {
+				t.Fatal(err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "trn_proj1", "name": "mm-proj", "model": "qwen/qwen3.5-4b", "mode": "train",
+				"modalities": []string{"text", "image"},
+				"adapter":    map[string]any{"kind": "lora", "rank": 16, "alpha": 32, "train_multimodal_projector": true},
+				"status":     "ready", "step": 0, "next_seq": 1, "pending_ops": 0, "closing": false,
+				"max_cost_usd": 5.0, "reserved_cost_usd": 0.0, "price_per_million_tokens": 1.0,
+				"idle_timeout_s": 300, "max_seq_len": 32768,
+			})
+		},
+	})
+	c, _ := f.client()
+	trn, err := c.Trainers.Create(ctx, grad.TrainerParams{
+		Model:      "qwen/qwen3.5-4b",
+		MaxCostUSD: 5,
+		Adapter:    &grad.LoRA{Rank: 16, Alpha: 32, TrainMultimodalProjector: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter, _ := createBody["adapter"].(map[string]any)
+	if adapter["train_multimodal_projector"] != true {
+		t.Fatalf("expected train_multimodal_projector=true in POST /v1/trainers, got %#v", createBody)
+	}
+	if trn.Adapter.TrainMultimodalProjector == nil || !*trn.Adapter.TrainMultimodalProjector {
+		t.Fatalf("expected TrainMultimodalProjector=true in trainer adapter, got %#v", trn.Adapter)
+	}
+}

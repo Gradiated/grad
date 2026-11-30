@@ -96,7 +96,8 @@ const qwen = (
 
 /**
  * Qwen3.5+ and Gemma 4 bases: multimodal checkpoints the trainer trains as language models
- * (LoRA on the text decoder), SFT and DPO only. Eval-only entries (`lrs` empty) don't fit
+ * (LoRA on the text decoder, with optional multimodal projector/merger LoRA adaptation),
+ * supporting SFT, DPO, off-policy distill, and reward modeling. Eval-only entries (`lrs` empty) don't fit
  * training on one 80 GB GPU. Qwen3.6-35B-A3B fits with 9 GiB to spare (69.8 GiB reserved), so it
  * gets 6 GB of headroom instead of 20%: an "80 GB" H100 reports 79.6, and a run asking for 80 would
  * never be claimed. min_gpu_memory_gb: measured peak reserved + max(4 GB, 20%), rounded
@@ -155,16 +156,16 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
   qwen("qwen/qwen3-32b", "Qwen/Qwen3-32B", 1.2, 96, ["lora", "prefix_kv"], []),
   // prettier-ignore
   ...[
-    base("qwen/qwen3.5-0.8b", "Qwen/Qwen3.5-0.8B", "qwen3.5@1", 262_144, 0.15, 12, { sft: 8e-4, rl: 5e-5, dpo: 3e-5 }, 4.5, ["text", "image"]),
-    base("qwen/qwen3.5-2b", "Qwen/Qwen3.5-2B", "qwen3.5@1", 262_144, 0.22, 16, { sft: 7e-4, rl: 4e-5, dpo: 3e-5 }, 4.5, ["text", "image"]),
-    base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.3, 28, { sft: 6e-4, rl: 3e-5, dpo: 2.5e-5 }, 4.5, ["text", "image"]),
-    base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 0.45, 40, { sft: 5e-4, rl: 2.5e-5, dpo: 2e-5 }, 4.5, ["text", "image"]),
-    base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 1.0, 76, { sft: 3e-4, rl: 1.5e-5, dpo: 1e-5 }, 4.5, ["text", "image"]),
-    base("qwen/qwen3.6-35b-a3b", "Qwen/Qwen3.6-35B-A3B", "qwen3.6@1", 262_144, 1.2, 76, { sft: 3e-4, rl: 1.5e-5, dpo: 1e-5 }, 4.5, ["text", "image"]),
-    base("google/gemma-4-e2b-it", "google/gemma-4-E2B-it", "gemma4-e@1", 131_072, 0.22, 24, { sft: 1e-3, rl: 4e-5, dpo: 3e-5 }, 4.5, ["text", "image", "audio"]),
-    base("google/gemma-4-e4b-it", "google/gemma-4-E4B-it", "gemma4-e@1", 131_072, 0.3, 32, { sft: 9e-4, rl: 3e-5, dpo: 2.5e-5 }, 4.5, ["text", "image", "audio"]),
-    base("google/gemma-4-12b-it", "google/gemma-4-12B-it", "gemma4@1", 262_144, 0.6, 48, { sft: 6e-4, rl: 2e-5, dpo: 1.5e-5 }, 4.5, ["text", "image"]),
-    base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 0.9, 68, { sft: 4.5e-4, rl: 1.5e-5, dpo: 1e-5 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.5-0.8b", "Qwen/Qwen3.5-0.8B", "qwen3.5@1", 262_144, 0.15, 12, { sft: 8e-4, rl: 5e-5, dpo: 3e-5, distill: 3e-4, reward: 1.5e-4 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.5-2b", "Qwen/Qwen3.5-2B", "qwen3.5@1", 262_144, 0.22, 16, { sft: 7e-4, rl: 4e-5, dpo: 3e-5, distill: 2.5e-4, reward: 1.2e-4 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.3, 28, { sft: 6e-4, rl: 3e-5, dpo: 2.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 0.45, 40, { sft: 5e-4, rl: 2.5e-5, dpo: 2e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 1.0, 76, { sft: 3e-4, rl: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.6-35b-a3b", "Qwen/Qwen3.6-35B-A3B", "qwen3.6@1", 262_144, 1.2, 76, { sft: 3e-4, rl: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
+    base("google/gemma-4-e2b-it", "google/gemma-4-E2B-it", "gemma4-e@1", 131_072, 0.22, 24, { sft: 1e-3, rl: 4e-5, dpo: 3e-5, distill: 3.5e-4, reward: 1.5e-4 }, 4.5, ["text", "image", "audio"]),
+    base("google/gemma-4-e4b-it", "google/gemma-4-E4B-it", "gemma4-e@1", 131_072, 0.3, 32, { sft: 9e-4, rl: 3e-5, dpo: 2.5e-5, distill: 3e-4, reward: 1.2e-4 }, 4.5, ["text", "image", "audio"]),
+    base("google/gemma-4-12b-it", "google/gemma-4-12B-it", "gemma4@1", 262_144, 0.6, 48, { sft: 6e-4, rl: 2e-5, dpo: 1.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
+    base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 0.9, 68, { sft: 4.5e-4, rl: 1.5e-5, dpo: 1e-5, distill: 1.5e-4, reward: 8e-5 }, 4.5, ["text", "image"]),
     base("google/gemma-4-31b-it", "google/gemma-4-31B-it", "gemma4@1", 262_144, 1.2, 96, {}, 4.5, ["text", "image"]),
   ],
   {

@@ -159,6 +159,7 @@ from .specs import adapters, advantages, heads, loggers, losses, mergers, optim,
 from .recipes import EvalSpec
 
 StableReinforce = losses.StableReinforce
+Lora = adapters.LoRA
 
 __all__ = [
     "Audio",
@@ -171,6 +172,7 @@ __all__ = [
     "GateResult",
     "Image",
     "KL",
+    "Lora",
     "MCP",
     "MCPClient",
     "MCPError",

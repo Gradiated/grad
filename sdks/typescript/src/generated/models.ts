@@ -6,6 +6,8 @@ export type AdapterSpec = {
   rank?: number | undefined;
   alpha?: number | undefined;
   mergeOnExport?: boolean | undefined;
+  /** Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false). */
+  trainMultimodalProjector?: boolean | undefined;
 } | {
   kind: "prefix_kv";
   numTokens?: number | undefined;
@@ -1328,6 +1330,8 @@ export interface ResolvedRunConfig {
     rank?: number | undefined;
     alpha?: number | undefined;
     mergeOnExport?: boolean | undefined;
+    /** Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false). */
+    trainMultimodalProjector?: boolean | undefined;
   } | {
     kind: "prefix_kv";
     numTokens?: number | undefined;
@@ -1851,6 +1855,7 @@ export interface Trainer {
     kind: "lora";
     rank: number;
     alpha: number;
+    trainMultimodalProjector?: boolean | undefined;
   };
   status: TrainerStatus;
   /** Optimizer steps taken. */
@@ -1907,11 +1912,13 @@ export interface Trainer {
   consoleUrl?: string | null | undefined;
 }
 
-/** The LoRA a trainer trains (on every linear layer of the language model, like recipes). A trainer from an artifact or checkpoint keeps that adapter's settings. */
+/** The LoRA a trainer trains (on every linear layer of the language model, plus multimodal projector/merger layers when `train_multimodal_projector` is true). A trainer from an artifact or checkpoint keeps that adapter's settings. */
 export interface TrainerAdapter {
   kind?: "lora" | undefined;
   rank?: number | undefined;
   alpha?: number | undefined;
+  /** Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false). */
+  trainMultimodalProjector?: boolean | undefined;
 }
 
 export interface TrainerExportRequest {

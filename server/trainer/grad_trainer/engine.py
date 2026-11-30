@@ -175,7 +175,8 @@ class LoraEngine:
                 if sample_only:
                     model, lora = base, tc.lora_settings(adapter)
                 else:
-                    model, lora = tc.apply_lora(base, adapter, checkpointing), tc.lora_settings(adapter)
+                    model = tc.apply_lora(base, adapter, checkpointing)
+                    lora = tc.applied_lora_settings(model, adapter)
             else:
                 model, lora = tc.load_lora(base, adapter_dir, adapter, resolved, checkpointing)
         engine = cls(

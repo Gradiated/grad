@@ -122,6 +122,9 @@ func fmtAdapter(a generated.ResolvedRunConfigAdapter) string {
 			alpha = *a.Alpha
 		}
 		s := fmt.Sprintf("LoRA(rank=%d, alpha=%d)", rank, alpha)
+		if a.TrainMultimodalProjector != nil && *a.TrainMultimodalProjector {
+			s += " · projector"
+		}
 		if a.MergeOnExport != nil && *a.MergeOnExport {
 			s += " · merge_on_export"
 		}

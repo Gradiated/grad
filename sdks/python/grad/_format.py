@@ -48,6 +48,8 @@ def _adapter(adapter: Mapping[str, Any] | None) -> str:
     kind = adapter.get("kind")
     if kind == "lora":
         text = f"LoRA(rank={adapter.get('rank', 32)}, alpha={adapter.get('alpha', 32)})"
+        if adapter.get("train_multimodal_projector"):
+            text += " · projector"
         return text + " · merge_on_export" if adapter.get("merge_on_export") else text
     if kind == "prefix_kv":
         return f"PrefixKV(num_tokens={adapter.get('num_tokens', 256)})"

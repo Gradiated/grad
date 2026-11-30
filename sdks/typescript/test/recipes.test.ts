@@ -82,6 +82,23 @@ describe("recipes", () => {
     ).toEqual({ kind: "cartridge", numTokens: 512, teacher: "qwen/qwen3-32b", adapter: { kind: "prefix_kv", numTokens: 512 }, contextText: "API docs" });
     expect(await spec(recipes.cartridge({ context: Context.fromText("x") }))).toEqual({ kind: "cartridge", contextText: "x" });
     expect(adapters.lora()).toEqual({ kind: "lora" });
+    expect(adapters.lora({ rank: 16, trainMultimodalProjector: true })).toEqual({
+      kind: "lora",
+      rank: 16,
+      trainMultimodalProjector: true,
+    });
+    expect(
+      await spec(
+        recipes.dpo({
+          model: "qwen/qwen3.5-4b",
+          adapter: adapters.lora({ rank: 16, trainMultimodalProjector: true }),
+        }),
+      ),
+    ).toEqual({
+      kind: "dpo",
+      model: "qwen/qwen3.5-4b",
+      adapter: { kind: "lora", rank: 16, trainMultimodalProjector: true },
+    });
   });
 
   it("builds distillation and reward-model recipes", async () => {

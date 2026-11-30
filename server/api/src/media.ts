@@ -222,7 +222,9 @@ const recordMediaRef = (
 export const validateMessagesMedia = (
   messages: readonly ChatMessage[],
   where: string,
+  options: { allowMediaRefs?: boolean } = {},
 ): MediaSummary => {
+  const allowMediaRefs = options.allowMediaRefs ?? true;
   const modalities = new Set<Modality>(["text"]);
   const mediaIds = new Map<string, MediaKind>();
   let images = 0;
@@ -270,6 +272,12 @@ export const validateMessagesMedia = (
           );
         }
         if (url.startsWith("grad://")) {
+          if (!allowMediaRefs) {
+            throw invalid(
+              "invalid_media_uri",
+              `${partWhere}: dataset records must embed inline base64 data URIs (data:image/png;base64,...); grad://media/med_... references are supported in the Trainer API.`,
+            );
+          }
           const mediaMatch = GRAD_MEDIA_URI_RE.exec(url);
           if (!mediaMatch?.[1]) {
             throw invalid(
@@ -339,6 +347,12 @@ export const validateMessagesMedia = (
           );
         }
         if (hasMediaId) {
+          if (!allowMediaRefs) {
+            throw invalid(
+              "invalid_media_uri",
+              `${partWhere}: dataset records must embed inline base64 audio (input_audio.data); input_audio.media_id references are supported in the Trainer API.`,
+            );
+          }
           if (
             typeof audio.media_id !== "string" ||
             !MEDIA_ID_RE.test(audio.media_id)
@@ -550,24 +564,46 @@ export const validateTrainerOpMedia = (
   return total;
 };
 
-/** Collects all chat messages inside a dataset record for modality scanning. */
-const recordChatMessages = (record: DatasetRecord): ChatMessage[] => {
-  const out: ChatMessage[] = [...recordConversation(record)];
-  const pushField = (value: unknown) => {
-    if (!Array.isArray(value)) return;
+const extractChatField = (value: unknown): ChatMessage[] => {
+  if (Array.isArray(value)) {
+    const out: ChatMessage[] = [];
     for (const item of value) {
       if (isRecord(item) && typeof item.role === "string") {
         out.push(item as ChatMessage);
       }
     }
-  };
-  if (out.length === 0) {
-    pushField(record.prompt);
-    pushField(record.chosen);
-    pushField(record.rejected);
+    return out;
   }
+  if (isRecord(value)) {
+    if (typeof value.role === "string") return [value as ChatMessage];
+    if (Array.isArray(value.messages)) return extractChatField(value.messages);
+  }
+  return [];
+};
 
-  return out;
+/** Collects per-datum chat message sequences inside a dataset record for modality scanning. */
+const recordChatGroups = (record: DatasetRecord): ChatMessage[][] => {
+  const hasPair = record.chosen !== undefined || record.rejected !== undefined;
+  if (hasPair) {
+    const prompt =
+      extractChatField(record.prompt).length > 0
+        ? extractChatField(record.prompt)
+        : recordConversation(record);
+    const chosen = extractChatField(record.chosen);
+    const rejected = extractChatField(record.rejected);
+    const groups: ChatMessage[][] = [];
+    if (prompt.length > 0 || chosen.length > 0) {
+      groups.push([...prompt, ...chosen]);
+    }
+    if (prompt.length > 0 || rejected.length > 0) {
+      groups.push([...prompt, ...rejected]);
+    }
+    return groups;
+  }
+  const conv = recordConversation(record);
+  if (conv.length > 0) return [conv];
+  const prompt = extractChatField(record.prompt);
+  return prompt.length > 0 ? [prompt] : [];
 };
 
 /** Validates media across dataset records and returns the union of observed modalities. */
@@ -576,13 +612,16 @@ export const validateRecordsMedia = (
 ): Set<Modality> => {
   const modalities = new Set<Modality>(["text"]);
   records.forEach((record, i) => {
-    const messages = recordChatMessages(record);
-    if (messages.length === 0) return;
-    const summary = validateMessagesMedia(
-      messages,
-      `records[${record.id ?? i}]`,
-    );
-    for (const m of summary.modalities) modalities.add(m);
+    const groups = recordChatGroups(record);
+    for (const messages of groups) {
+      if (messages.length === 0) continue;
+      const summary = validateMessagesMedia(
+        messages,
+        `records[${record.id ?? i}]`,
+        { allowMediaRefs: false },
+      );
+      for (const m of summary.modalities) modalities.add(m);
+    }
   });
 
   return modalities;

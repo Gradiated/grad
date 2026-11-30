@@ -136,10 +136,15 @@ fn print_trainer(out: &Out, t: &Trainer) {
         (
             "adapter",
             format!(
-                "{} rank {} alpha {}",
+                "{} rank {} alpha {}{}",
                 t.adapter.kind.as_str(),
                 t.adapter.rank,
-                t.adapter.alpha
+                t.adapter.alpha,
+                if t.adapter.train_multimodal_projector == Some(true) {
+                    " projector"
+                } else {
+                    ""
+                }
             ),
         ),
         ("from", from.unwrap_or_else(|| "-".into())),

@@ -20,6 +20,10 @@ export const AdapterSpecSchema = z
       rank: z.number().int().min(1).max(256).default(32),
       alpha: z.number().int().min(1).max(512).default(32),
       merge_on_export: z.boolean().default(false),
+      train_multimodal_projector: z.boolean().default(false).openapi({
+        description:
+          "Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false).",
+      }),
     }),
     z.strictObject({
       kind: z.literal("prefix_kv"),

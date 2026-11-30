@@ -324,6 +324,7 @@ const resolveAdapter = (
       rank: 32,
       alpha: 32,
       merge_on_export: false,
+      train_multimodal_projector: false,
     };
   }
 
@@ -331,6 +332,17 @@ const resolveAdapter = (
     throw invalid(
       "adapter_not_supported",
       `Model '${model.id}' does not support adapter '${adapter.kind}' (supported: ${model.adapters.join(", ")}).`,
+    );
+  }
+
+  if (
+    adapter.kind === "lora" &&
+    adapter.train_multimodal_projector &&
+    !model.modalities.some((m) => m !== "text")
+  ) {
+    throw invalid(
+      "unsupported_modality",
+      `Model '${model.id}' is text-only (modalities: [${model.modalities.join(", ")}]); train_multimodal_projector requires a multimodal model.`,
     );
   }
 
@@ -587,10 +599,19 @@ export const planRun = (
 
   const observedModalities = validateRecordsMedia(records);
   if (observedModalities.has("image") || observedModalities.has("audio")) {
-    if (recipe.kind !== "sft") {
+    const isMultimodalDistill =
+      recipe.kind === "distill" && recipe.rollout?.kind === "off_policy";
+    const supportsMultimodal =
+      recipe.kind === "sft" ||
+      recipe.kind === "dpo" ||
+      recipe.kind === "reward" ||
+      isMultimodalDistill;
+    if (!supportsMultimodal) {
       throw invalid(
         "unsupported_modality",
-        `Recipe '${recipe.kind}' only supports text records; use 'sft' or the Trainer API for multimodal data.`,
+        recipe.kind === "distill"
+          ? "On-policy distillation only supports text records; pass rollout.kind='off_policy' for multimodal distillation."
+          : `Recipe '${recipe.kind}' only supports text records; use 'sft', 'dpo', 'reward', off-policy 'distill', or the Trainer API for multimodal data.`,
       );
     }
     assertModalitiesSupported(model.id, model.modalities, observedModalities);

@@ -10,11 +10,21 @@ const modelId = (model: ModelRef): string => (typeof model === "string" ? model 
 
 export const adapters = {
   /** LoRA adapter (`rank` default 32; `alpha` is fixed at 32 by the server's lr table). */
-  lora: (options: { rank?: number; alpha?: number; mergeOnExport?: boolean } = {}): AdapterSpec => ({
+  lora: (
+    options: {
+      rank?: number;
+      alpha?: number;
+      mergeOnExport?: boolean;
+      trainMultimodalProjector?: boolean;
+    } = {},
+  ): AdapterSpec => ({
     kind: "lora",
     ...(options.rank !== undefined ? { rank: options.rank } : {}),
     ...(options.alpha !== undefined ? { alpha: options.alpha } : {}),
     ...(options.mergeOnExport !== undefined ? { mergeOnExport: options.mergeOnExport } : {}),
+    ...(options.trainMultimodalProjector !== undefined
+      ? { trainMultimodalProjector: options.trainMultimodalProjector }
+      : {}),
   }),
   /** Trainable prefix KV tokens (cartridges); default 256 tokens. */
   prefixKv: (options: { numTokens?: number } = {}): AdapterSpec => ({

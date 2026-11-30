@@ -11,7 +11,8 @@
       "kind": "lora",
       "rank": 32,
       "alpha": 32,
-      "merge_on_export": false
+      "merge_on_export": false,
+      "train_multimodal_projector": false
     },
     "lr": 0.000177,
     "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
@@ -59,7 +60,8 @@
       "kind": "lora",
       "rank": 32,
       "alpha": 32,
-      "merge_on_export": false
+      "merge_on_export": false,
+      "train_multimodal_projector": false
     },
     "lr": 0.0000177,
     "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
@@ -112,7 +114,8 @@
       "kind": "lora",
       "rank": 32,
       "alpha": 32,
-      "merge_on_export": false
+      "merge_on_export": false,
+      "train_multimodal_projector": false
     },
     "lr": 0.000177,
     "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
@@ -228,7 +231,8 @@
       "kind": "lora",
       "rank": 32,
       "alpha": 32,
-      "merge_on_export": false
+      "merge_on_export": false,
+      "train_multimodal_projector": false
     },
     "lr": 0.000177,
     "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
@@ -288,7 +292,8 @@
       "kind": "lora",
       "rank": 8,
       "alpha": 16,
-      "merge_on_export": false
+      "merge_on_export": false,
+      "train_multimodal_projector": false
     },
     "lr": 0.000177,
     "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",

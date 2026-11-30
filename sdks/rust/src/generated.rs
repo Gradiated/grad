@@ -72,13 +72,16 @@ pub struct AdapterSpec {
     pub alpha: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_on_export: Option<bool>,
+    /// Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub train_multimodal_projector: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub num_tokens: Option<i64>,
 }
 
 impl AdapterSpec {
     /// Every property name in the schema.
-    pub const FIELDS: &'static [&'static str] = &["kind", "rank", "alpha", "merge_on_export", "num_tokens"];
+    pub const FIELDS: &'static [&'static str] = &["kind", "rank", "alpha", "merge_on_export", "train_multimodal_projector", "num_tokens"];
 }
 
 string_enum! {
@@ -2044,6 +2047,9 @@ pub struct ResolvedRunConfigAdapter {
     pub alpha: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_on_export: Option<bool>,
+    /// Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub train_multimodal_projector: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub num_tokens: Option<i64>,
 }
@@ -2634,6 +2640,8 @@ pub struct TrainerAdapter {
     pub kind: TrainerAdapterKind,
     pub rank: i64,
     pub alpha: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub train_multimodal_projector: Option<bool>,
 }
 
 string_enum! {

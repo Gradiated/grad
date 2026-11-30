@@ -250,6 +250,7 @@ const addTask = (
       const summary = validateMessagesMedia(
         task.promptMessages,
         `records[${record.id ?? index}]`,
+        { allowMediaRefs: false },
       );
       for (const m of summary.modalities) built.modalities.add(m);
       mediaTokens =
@@ -274,6 +275,7 @@ const addTask = (
     const summary = validateMessagesMedia(
       pr.prompt,
       `records[${record.id ?? index}]`,
+      { allowMediaRefs: false },
     );
     for (const m of summary.modalities) built.modalities.add(m);
     mediaTokens =
@@ -338,6 +340,7 @@ const countTasks = async (
         const summary = validateMessagesMedia(
           pr.prompt,
           `records[${record.id ?? idx}]`,
+          { allowMediaRefs: false },
         );
         for (const m of summary.modalities) built.modalities.add(m);
         const mediaTokens =

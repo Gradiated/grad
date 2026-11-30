@@ -37,7 +37,7 @@ class RecipeTests(unittest.TestCase):
     def assert_contract(self, spec: dict) -> None:
         self.assertTrue(set(spec) <= RECIPE_FIELDS, set(spec) - RECIPE_FIELDS)
         if "adapter" in spec:
-            self.assertTrue(set(spec["adapter"]) <= {"kind", "rank", "alpha", "merge_on_export", "num_tokens"})
+            self.assertTrue(set(spec["adapter"]) <= {"kind", "rank", "alpha", "merge_on_export", "train_multimodal_projector", "num_tokens"})
 
     def test_only_set_fields_are_sent(self) -> None:
         self.assertEqual(SFTRecipe().to_spec(), {"kind": "sft"})
@@ -56,6 +56,28 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(spec["adapter"]["rank"], 64)
         self.assertFalse(spec["adapter"]["merge_on_export"])
         self.assertEqual(SFTRecipe(adapter=adapters.LoRA(rank=8, merge_on_export=True)).to_spec()["adapter"]["merge_on_export"], True)
+        self.assertIs(grad.Lora, adapters.LoRA)
+        mm_adapter = grad.Lora(rank=16, alpha=32, train_multimodal_projector=True)
+        for recipe in (
+            SFTRecipe(adapter=mm_adapter),
+            DPORecipe(adapter=mm_adapter),
+            DistillRecipe(teacher="qwen/qwen3.5-9b", rollout=OffPolicy(), adapter=mm_adapter),
+            RewardModelRecipe(adapter=mm_adapter),
+        ):
+            r_spec = recipe.to_spec()
+            self.assert_contract(r_spec)
+            self.assertEqual(
+                r_spec["adapter"],
+                {"kind": "lora", "rank": 16, "alpha": 32, "merge_on_export": False, "train_multimodal_projector": True},
+            )
+        from grad import _format as fmt
+        from grad import trainers as tr
+
+        self.assertEqual(
+            tr._adapter(mm_adapter),
+            {"kind": "lora", "rank": 16, "alpha": 32, "train_multimodal_projector": True},
+        )
+        self.assertIn("projector", fmt._adapter({"kind": "lora", "rank": 16, "alpha": 32, "train_multimodal_projector": True}))
         with self.assertRaises(ValueError):
             SFTRecipe(adapter=adapters.PrefixKV(), merge_on_export=True)
         self.assertEqual(SFTRecipe(loss=losses.CrossEntropy("per_token")).to_spec()["reduction"], "per_token")

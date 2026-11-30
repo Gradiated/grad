@@ -21,13 +21,16 @@ interface Continuation {
   base: BaseArtifact;
 }
 
-const loraOf = (artifact: Artifact): { rank: number; alpha: number } => {
+const loraOf = (
+  artifact: Artifact,
+): { rank: number; alpha: number; train_multimodal_projector: boolean } => {
   const adapter = artifact.manifest.adapter as
     | {
         kind?: unknown;
         rank?: unknown;
         alpha?: unknown;
         merge_on_export?: unknown;
+        train_multimodal_projector?: unknown;
       }
     | undefined;
   if (
@@ -47,7 +50,11 @@ const loraOf = (artifact: Artifact): { rank: number; alpha: number } => {
     );
   }
 
-  return { rank: adapter.rank, alpha: adapter.alpha };
+  return {
+    rank: adapter.rank,
+    alpha: adapter.alpha,
+    train_multimodal_projector: adapter.train_multimodal_projector === true,
+  };
 };
 
 const toBaseArtifact = (artifact: Artifact): BaseArtifact => ({
@@ -106,11 +113,13 @@ export const resolveContinuation = (
     requested !== undefined &&
     (requested.kind !== "lora" ||
       requested.rank !== inherited.rank ||
-      requested.alpha !== inherited.alpha)
+      requested.alpha !== inherited.alpha ||
+      requested.train_multimodal_projector !==
+        inherited.train_multimodal_projector)
   ) {
     throw invalid(
       "adapter_conflict",
-      `Continued training keeps the starting adapter (LoRA rank ${inherited.rank}, alpha ${inherited.alpha}); omit recipe.adapter or match it.`,
+      `Continued training keeps the starting adapter (LoRA rank ${inherited.rank}, alpha ${inherited.alpha}, train_multimodal_projector=${inherited.train_multimodal_projector}); omit recipe.adapter or match it.`,
     );
   }
 

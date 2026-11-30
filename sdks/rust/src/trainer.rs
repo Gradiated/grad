@@ -828,6 +828,9 @@ pub struct TrainerOptions {
     pub mode: Option<TrainerMode>,
     /// LoRA `(rank, alpha)` (the server's default: 32, 32). Refused on `resume`.
     pub lora: Option<(u32, u32)>,
+    /// Also attach LoRA adapters to multimodal-to-language projector/merger linear layers
+    /// (multimodal models only; default false). Refused on `resume`.
+    pub train_multimodal_projector: Option<bool>,
     /// Park after this long with no op (default 300; 30 to 900).
     pub idle_timeout_s: Option<u32>,
     /// Save the state every N optimizer steps.
@@ -866,11 +869,17 @@ impl TrainerOptions {
         if let Some(mode) = &self.mode {
             body.insert("mode".into(), json!(mode));
         }
-        if let Some((rank, alpha)) = self.lora {
-            body.insert(
-                "adapter".into(),
-                json!({ "kind": "lora", "rank": rank, "alpha": alpha }),
-            );
+        if self.lora.is_some() || self.train_multimodal_projector.is_some() {
+            let mut adapter = Map::new();
+            adapter.insert("kind".into(), json!("lora"));
+            if let Some((rank, alpha)) = self.lora {
+                adapter.insert("rank".into(), json!(rank));
+                adapter.insert("alpha".into(), json!(alpha));
+            }
+            if let Some(proj) = self.train_multimodal_projector {
+                adapter.insert("train_multimodal_projector".into(), json!(proj));
+            }
+            body.insert("adapter".into(), Value::Object(adapter));
         }
         if let Some(v) = self.idle_timeout_s {
             body.insert("idle_timeout_s".into(), json!(v));
@@ -2198,7 +2207,7 @@ impl<'c> Trainers<'c> {
     /// A new trainer from a saved state (`save_state`, an autosave, or a lost trainer's
     /// checkpoint): weights, AdamW state, pending gradients and step.
     pub async fn resume(&self, checkpoint: &str, o: &TrainerOptions) -> Result<TrainerSession<'c>> {
-        if o.lora.is_some() {
+        if o.lora.is_some() || o.train_multimodal_projector.is_some() {
             return Err(Error::InvalidInput(
                 "a resumed trainer keeps its checkpoint's adapter; lora is refused".into(),
             ));

@@ -9,7 +9,7 @@ adapter, so the artifact runs on the base model plus the heads.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 from safetensors.torch import save_file
@@ -18,6 +18,7 @@ from ..backends import torch_common as tc
 from ..backends.torch_task import TorchTask
 from ..config import TrainSpec
 from ..errors import RecipeConfigError
+from ..multimodal import MediaItem, build_mm_inputs, load_processor
 
 
 class PooledLMTask(TorchTask):
@@ -28,9 +29,10 @@ class PooledLMTask(TorchTask):
         self.resolved = self.resolve(spec.model, "causal_lm")
         self._template = self.template_revision(self.resolved)
         self.tokenizer = tc.load_tokenizer(self.resolved)
+        self.processor = load_processor(self.resolved, tokenizer=self.tokenizer)
         self.base = self.load_lm(self.resolved)
         self.max_len = tc.model_max_len(self.base, spec)
-        self.hidden_size = int(self.base.config.hidden_size)
+        self.hidden_size = int(self.base.config.get_text_config().hidden_size)
         self.pad_id = int(self.tokenizer.pad_token_id)
         self.adapter_kind = spec.adapter.get("kind", "lora")
         if self.adapter_kind not in ("lora", "frozen_head"):
@@ -39,8 +41,8 @@ class PooledLMTask(TorchTask):
     def build_backbone(self, heads: torch.nn.Module) -> None:
         torch.manual_seed(self.spec.seed)
         if self.adapter_kind == "lora":
-            self.lora = tc.lora_settings(self.spec.adapter)
             self.model = tc.apply_lora(self.base, self.spec.adapter, tc.use_gradient_checkpointing(self.spec, self.device))
+            self.lora = tc.applied_lora_settings(self.model, self.spec.adapter)
         else:
             self.lora = None
             self.base.requires_grad_(False)
@@ -50,10 +52,26 @@ class PooledLMTask(TorchTask):
         container = torch.nn.ModuleDict({"backbone": self.model, "heads": self.heads})
         self.init_optimizer(container)
 
-    def pooled(self, sequences: list[list[int]], *, grad: bool) -> torch.Tensor:
+    def pooled(
+        self,
+        sequences: list[list[int]],
+        *,
+        grad: bool,
+        media: Sequence[tuple[MediaItem, ...]] | None = None,
+    ) -> torch.Tensor:
         ids, mask = tc.padded_batch(sequences, self.pad_id, self.device)
+        mm_inputs = (
+            build_mm_inputs(self.processor, self.lm, ids, media, device=self.device)
+            if media and any(media)
+            else {}
+        )
         with torch.set_grad_enabled(grad and self.adapter_kind == "lora"):
-            hidden = self.lm.model(input_ids=ids, attention_mask=mask).last_hidden_state
+            hidden = self.lm.model(
+                input_ids=ids,
+                attention_mask=mask,
+                **({"position_ids": None} if mm_inputs else {}),
+                **mm_inputs,
+            ).last_hidden_state
         return tc.last_token_pool(hidden, mask).float()
 
     def head_tensors(self) -> dict[str, torch.Tensor]:

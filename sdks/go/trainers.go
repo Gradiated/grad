@@ -1599,7 +1599,11 @@ func (p TrainerParams) wire(withAdapter bool) (*generated.CreateTrainerRequest, 
 		if p.Adapter.MergeOnExport {
 			return nil, newError("invalid_request", "LoRA.MergeOnExport is a recipe option; a trainer exports its adapter")
 		}
-		req.Adapter = &generated.TrainerAdapter{Kind: ptr(generated.TrainerAdapterKind("lora")), Rank: optInt(p.Adapter.Rank), Alpha: optInt(p.Adapter.Alpha)}
+		adapter := &generated.TrainerAdapter{Kind: ptr(generated.TrainerAdapterKind("lora")), Rank: optInt(p.Adapter.Rank), Alpha: optInt(p.Adapter.Alpha)}
+		if p.Adapter.TrainMultimodalProjector {
+			adapter.TrainMultimodalProjector = ptr(true)
+		}
+		req.Adapter = adapter
 	}
 	return req, nil
 }

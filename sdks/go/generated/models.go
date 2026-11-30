@@ -48,7 +48,9 @@ type AdapterSpec struct {
 	Rank          *int            `json:"rank,omitempty"`
 	Alpha         *int            `json:"alpha,omitempty"`
 	MergeOnExport *bool           `json:"merge_on_export,omitempty"`
-	NumTokens     *int            `json:"num_tokens,omitempty"`
+	// TrainMultimodalProjector Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false).
+	TrainMultimodalProjector *bool `json:"train_multimodal_projector,omitempty"`
+	NumTokens                *int  `json:"num_tokens,omitempty"`
 }
 
 // AdapterSpecKind is an enumeration of allowed values.
@@ -2656,7 +2658,9 @@ type ResolvedRunConfigAdapter struct {
 	Rank          *int                         `json:"rank,omitempty"`
 	Alpha         *int                         `json:"alpha,omitempty"`
 	MergeOnExport *bool                        `json:"merge_on_export,omitempty"`
-	NumTokens     *int                         `json:"num_tokens,omitempty"`
+	// TrainMultimodalProjector Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false).
+	TrainMultimodalProjector *bool `json:"train_multimodal_projector,omitempty"`
+	NumTokens                *int  `json:"num_tokens,omitempty"`
 }
 
 // ResolvedRunConfigAdapterKind is an enumeration of allowed values.
@@ -3599,11 +3603,13 @@ type Trainer struct {
 	ConsoleURL *string `json:"console_url,omitempty"`
 }
 
-// TrainerAdapter The LoRA a trainer trains (on every linear layer of the language model, like recipes). A trainer from an artifact or checkpoint keeps that adapter's settings.
+// TrainerAdapter The LoRA a trainer trains (on every linear layer of the language model, plus multimodal projector/merger layers when `train_multimodal_projector` is true). A trainer from an artifact or checkpoint keeps that adapter's settings.
 type TrainerAdapter struct {
 	Kind  *TrainerAdapterKind `json:"kind,omitempty"`
 	Rank  *int                `json:"rank,omitempty"`
 	Alpha *int                `json:"alpha,omitempty"`
+	// TrainMultimodalProjector Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false).
+	TrainMultimodalProjector *bool `json:"train_multimodal_projector,omitempty"`
 }
 
 // TrainerAdapterKind is an enumeration of allowed values.
@@ -3616,9 +3622,10 @@ const (
 
 // TrainerAdapterType is generated from the OpenAPI schema.
 type TrainerAdapterType struct {
-	Kind  TrainerAdapterTypeKind `json:"kind"`
-	Rank  int                    `json:"rank"`
-	Alpha int                    `json:"alpha"`
+	Kind                     TrainerAdapterTypeKind `json:"kind"`
+	Rank                     int                    `json:"rank"`
+	Alpha                    int                    `json:"alpha"`
+	TrainMultimodalProjector *bool                  `json:"train_multimodal_projector,omitempty"`
 }
 
 // TrainerAdapterTypeKind is an enumeration of allowed values.

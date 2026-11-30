@@ -71,10 +71,14 @@ export const TrainerAdapterSchema = z
     kind: z.literal("lora").default("lora"),
     rank: z.number().int().min(1).max(256).default(32),
     alpha: z.number().int().min(1).max(512).default(32),
+    train_multimodal_projector: z.boolean().default(false).openapi({
+      description:
+        "Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false).",
+    }),
   })
   .openapi("TrainerAdapter", {
     description:
-      "The LoRA a trainer trains (on every linear layer of the language model, like recipes). A trainer from an artifact or checkpoint keeps that adapter's settings.",
+      "The LoRA a trainer trains (on every linear layer of the language model, plus multimodal projector/merger layers when `train_multimodal_projector` is true). A trainer from an artifact or checkpoint keeps that adapter's settings.",
   });
 export type TrainerAdapter = z.infer<typeof TrainerAdapterSchema>;
 
@@ -190,6 +194,7 @@ export const TrainerSchema = z
       kind: z.literal("lora"),
       rank: z.number().int().min(1),
       alpha: z.number().int().min(1),
+      train_multimodal_projector: z.boolean().optional(),
     }),
     status: TrainerStatusSchema,
     step: z.number().int().min(0).openapi({
@@ -1095,6 +1100,7 @@ export const TrainerJobSpecSchema = z
       kind: z.literal("lora"),
       rank: z.number().int(),
       alpha: z.number().int(),
+      train_multimodal_projector: z.boolean().optional(),
     }),
     idle_timeout_s: z.number().int().min(1),
     max_seq_len: z.number().int().min(1),

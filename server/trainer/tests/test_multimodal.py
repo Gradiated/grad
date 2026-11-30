@@ -1214,5 +1214,511 @@ class VLLMMultimodalIPCTests(TempDirCase):
         self.assertEqual(eng.added[0].kwargs["prompt_token_ids"], [10, 479, 486, 481, 11])
 
 
+class MultimodalProjectorAndRecipesTests(TorchCase):
+    """Opt-in LoRA multimodal projector adaptation and multimodal DPO / Distill / Reward recipes."""
+
+    _root: Path
+    _qwen_dir: Path
+    _gemma_dir: Path
+    _text_dir: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._root = Path(tempfile.mkdtemp(prefix="grad-mm-proj-rec-"))
+        cls._qwen_dir = _build_tiny_vlm_dir(cls._root, "qwen3_5")
+        cls._gemma_dir = _build_tiny_vlm_dir(cls._root, "gemma4_e")
+        # Build a tiny text-only model fixture for negative projector validation
+        import torch
+        from tokenizers import Tokenizer, decoders, models as tok_models, pre_tokenizers, trainers
+        from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
+
+        cls._text_dir = cls._root / "tiny_text"
+        cls._text_dir.mkdir(parents=True, exist_ok=True)
+        tok = Tokenizer(tok_models.BPE())
+        tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tok.decoder = decoders.ByteLevel()
+        tok.train_from_iterator(
+            ["user assistant hello world cat dog"] * 4,
+            trainers.BpeTrainer(
+                vocab_size=256,
+                special_tokens=["<|endoftext|>", "<|im_start|>", "<|im_end|>"],
+                initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+                show_progress=False,
+            ),
+        )
+        hf_tok = PreTrainedTokenizerFast(tokenizer_object=tok, eos_token="<|im_end|>", pad_token="<|endoftext|>")
+        hf_tok.add_special_tokens({"additional_special_tokens": ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]})
+        cfg = Qwen3Config(
+            vocab_size=len(hf_tok),
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=256,
+        )
+        torch.manual_seed(0)
+        Qwen3ForCausalLM(cfg).save_pretrained(cls._text_dir)
+        hf_tok.save_pretrained(cls._text_dir)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls._root, ignore_errors=True)
+        super().tearDownClass()
+
+    def _env_paths(self) -> dict[str, str]:
+        return {
+            "GRAD_MODEL_PATHS": json.dumps(
+                {
+                    "qwen/qwen3.5-2b": str(self._qwen_dir),
+                    "google/gemma-4-e2b-it": str(self._gemma_dir),
+                    "qwen/qwen3-0.6b": str(self._text_dir),
+                }
+            )
+        }
+
+    def test_projector_lora_targeting_gradients_frozen_encoders_and_sampler_fallback(self) -> None:
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.engine import AdamW, LoraEngine
+        from grad_trainer.errors import RecipeConfigError
+        from grad_trainer.losses import CrossEntropy
+        from grad_trainer.sampler import HFSampler, _plan_vllm, make_sampler
+
+        img_uri = f"data:image/png;base64,{_make_img_b64(width=32, height=32, color=(210, 40, 20))}"
+        wav_b64 = _make_wav_b64(duration_s=0.25, sample_rate=16000)
+
+        with mock.patch.dict(os.environ, self._env_paths()):
+            # 1. Text-only model rejects train_multimodal_projector=True
+            with self.assertRaisesRegex(RecipeConfigError, "train_multimodal_projector"):
+                LoraEngine.load(
+                    "qwen/qwen3-0.6b",
+                    {"kind": "lora", "rank": 4, "alpha": 8, "train_multimodal_projector": True},
+                    device=torch.device("cpu"),
+                    seed=0,
+                )
+
+            # 2. Qwen3.5: visual.merger.{linear_fc1,linear_fc2} get LoRA + grads; visual.blocks stay frozen
+            for grad_ckpt in (False, True):
+                q_eng = LoraEngine.load(
+                    "qwen/qwen3.5-2b",
+                    {"kind": "lora", "rank": 4, "alpha": 8, "train_multimodal_projector": True},
+                    device=torch.device("cpu"),
+                    seed=1,
+                    gradient_checkpointing=grad_ckpt,
+                )
+                self.assertTrue(q_eng.lora["train_multimodal_projector"])
+                self.assertIn("model.visual.merger.linear_fc1", q_eng.lora["target_modules"])
+                self.assertIn("model.visual.merger.linear_fc2", q_eng.lora["target_modules"])
+                for name, param in q_eng.model.named_parameters():
+                    if ".visual.blocks." in name:
+                        self.assertFalse(param.requires_grad, f"encoder param must stay frozen: {name}")
+                datum, _ = q_eng.render(
+                    [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": img_uri}},
+                                {"type": "text", "text": "Describe"},
+                            ],
+                        },
+                        {"role": "assistant", "content": "red square"},
+                    ]
+                )
+                stats = q_eng.forward_backward([datum], CrossEntropy())
+                self.assertTrue(math.isfinite(stats["loss"]))
+                merger_grads = [
+                    p.grad
+                    for n, p in q_eng.params.items()
+                    if "visual.merger." in n and p.grad is not None and float(p.grad.abs().sum()) > 0
+                ]
+                self.assertGreater(len(merger_grads), 0, f"merger LoRA must receive gradients (grad_ckpt={grad_ckpt})")
+                for name, param in q_eng.model.named_parameters():
+                    if ".visual.blocks." in name:
+                        self.assertIsNone(param.grad)
+                q_eng.optim_step(AdamW(lr=1e-2))
+
+                if not grad_ckpt:
+                    # Save state -> reload state preserves train_multimodal_projector=True and exact weights
+                    state_dir = self.tmpdir() / "qwen_proj_state"
+                    q_eng.save_state(state_dir, last_applied_seq=3)
+                    saved_lora = LoraEngine.saved_lora(state_dir)
+                    self.assertTrue(saved_lora["train_multimodal_projector"])
+                    self.assertIn("model.visual.merger.linear_fc1", saved_lora["target_modules"])
+                    reloaded = LoraEngine.load(
+                        "qwen/qwen3.5-2b",
+                        {"kind": "lora", **saved_lora},
+                        device=torch.device("cpu"),
+                        seed=2,
+                        adapter_dir=state_dir,
+                    )
+                    reloaded.load_state(state_dir)
+                    self.assertTrue(reloaded.lora["train_multimodal_projector"])
+                    self.assertEqual(set(reloaded.params), set(q_eng.params))
+                    # Explicit mismatch raises RecipeConfigError
+                    with self.assertRaisesRegex(RecipeConfigError, "train_multimodal_projector"):
+                        LoraEngine.load(
+                            "qwen/qwen3.5-2b",
+                            {"kind": "lora", "rank": 4, "alpha": 8, "train_multimodal_projector": False},
+                            device=torch.device("cpu"),
+                            seed=2,
+                            adapter_dir=state_dir,
+                        )
+                    # Sampler policy on mocked CUDA: auto falls back cleanly to HFSampler; vllm raises
+                    fake_cuda_eng = mock.Mock(
+                        device=torch.device("cuda:0"),
+                        lora={"rank": 4, "alpha": 8, "train_multimodal_projector": True},
+                        lm=q_eng.lm,
+                    )
+                    plan, reason = _plan_vllm(fake_cuda_eng)
+                    self.assertIsNone(plan)
+                    self.assertIn("train_multimodal_projector", reason)
+                    with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "auto"}):
+                        self.assertIsInstance(make_sampler(fake_cuda_eng), HFSampler)
+                    with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "vllm"}):
+                        with self.assertRaisesRegex(RecipeConfigError, "train_multimodal_projector"):
+                            make_sampler(fake_cuda_eng)
+
+            # 3. Gemma 4 E: embed_vision + embed_audio get LoRA + grads; vision_tower & audio_tower stay frozen
+            g_eng = LoraEngine.load(
+                "google/gemma-4-e2b-it",
+                {"kind": "lora", "rank": 4, "alpha": 8, "train_multimodal_projector": True},
+                device=torch.device("cpu"),
+                seed=3,
+            )
+            self.assertTrue(g_eng.lora["train_multimodal_projector"])
+            self.assertIn("model.embed_vision.embedding_projection", g_eng.lora["target_modules"])
+            self.assertIn("model.embed_audio.embedding_projection", g_eng.lora["target_modules"])
+            self.assertTrue(tc.adapter_has_projector_targets(g_eng.model, g_eng.lora["target_modules"]))
+            for name, param in g_eng.model.named_parameters():
+                if ".vision_tower." in name or ".audio_tower." in name:
+                    self.assertFalse(param.requires_grad, f"encoder param must stay frozen: {name}")
+            g_datum, _ = g_eng.render(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": img_uri}},
+                            {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}},
+                            {"type": "text", "text": "Describe"},
+                        ],
+                    },
+                    {"role": "assistant", "content": "red chime"},
+                ]
+            )
+            g_stats = g_eng.forward_backward([g_datum], CrossEntropy())
+            self.assertTrue(math.isfinite(g_stats["loss"]))
+            vis_grads = [
+                p.grad
+                for n, p in g_eng.params.items()
+                if "embed_vision." in n and p.grad is not None and float(p.grad.abs().sum()) > 0
+            ]
+            aud_grads = [
+                p.grad
+                for n, p in g_eng.params.items()
+                if "embed_audio." in n and p.grad is not None and float(p.grad.abs().sum()) > 0
+            ]
+            self.assertGreater(len(vis_grads), 0)
+            self.assertGreater(len(aud_grads), 0)
+            for name, param in g_eng.model.named_parameters():
+                if ".vision_tower." in name or ".audio_tower." in name:
+                    self.assertIsNone(param.grad)
+
+    def test_multimodal_dpo_distill_and_reward_recipes_e2e(self) -> None:
+        img_red = f"data:image/png;base64,{_make_img_b64(width=32, height=32, color=(220, 30, 30))}"
+        img_blue = f"data:image/png;base64,{_make_img_b64(width=32, height=32, color=(30, 40, 220))}"
+        wav_b64 = _make_wav_b64(duration_s=0.25, sample_rate=16000)
+
+        dpo_qwen_records = [
+            {
+                "id": f"dpo-{i}",
+                "prompt": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": img_red if i % 2 == 0 else img_blue}},
+                            {"type": "text", "text": "What color?"},
+                        ],
+                    }
+                ],
+                "chosen": [{"role": "assistant", "content": "red" if i % 2 == 0 else "blue"}],
+                "rejected": [{"role": "assistant", "content": "blue" if i % 2 == 0 else "red"}],
+            }
+            for i in range(4)
+        ]
+
+        dpo_gemma_records = [
+            {
+                "id": f"g-dpo-{i}",
+                "prompt": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": img_red}},
+                            {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}},
+                            {"type": "text", "text": "What did you see and hear?"},
+                        ],
+                    }
+                ],
+                "chosen": [{"role": "assistant", "content": "red chime"}],
+                "rejected": [{"role": "assistant", "content": "blue dog"}],
+            }
+            for i in range(4)
+        ]
+
+        distill_records = [
+            {
+                "id": f"dist-{i}",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": img_red if i % 2 == 0 else img_blue}},
+                            {"type": "text", "text": "Describe"},
+                        ],
+                    },
+                    {"role": "assistant", "content": "red square" if i % 2 == 0 else "blue square"},
+                ],
+            }
+            for i in range(4)
+        ]
+
+        reward_records = [
+            {
+                "id": f"rew-pair-{i}",
+                "prompt": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": img_red}},
+                            {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}},
+                            {"type": "text", "text": "Describe"},
+                        ],
+                    }
+                ],
+                "chosen": [{"role": "assistant", "content": "red chime"}],
+                "rejected": [{"role": "assistant", "content": "blue cat"}],
+            }
+            for i in range(3)
+        ] + [
+            {
+                "id": f"rew-pt-{i}",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": img_blue}},
+                            {"type": "text", "text": "Describe"},
+                        ],
+                    },
+                    {"role": "assistant", "content": "blue square"},
+                ],
+                "scores": {"quality": 1.0 if i % 2 == 0 else 0.0},
+            }
+            for i in range(3)
+        ]
+
+        with mock.patch.dict(os.environ, self._env_paths()):
+            # 1. Multimodal DPO on Qwen3.5 (images + train_multimodal_projector=True)
+            dpo_q = run_recipe(
+                "dpo",
+                {
+                    "model": "qwen/qwen3.5-2b",
+                    "batch_size": 2,
+                    "epochs": 1,
+                    "lr": 1e-2,
+                    "adapter": {"kind": "lora", "rank": 4, "alpha": 8, "train_multimodal_projector": True},
+                    "split": {"eval_fraction": 0.25, "seed": 1},
+                },
+                dpo_qwen_records,
+                self.tmpdir() / "dpo_qwen",
+            )
+            self.assertEqual(dpo_q.status, "completed")
+            self.assertEqual(dpo_q.manifest["modalities"], ["text", "image"])
+            self.assertTrue(dpo_q.manifest["adapter"]["train_multimodal_projector"])
+            self.assertIn("model.visual.merger.linear_fc1", dpo_q.manifest["adapter"]["target_modules"])
+            self.assertIsNotNone(dpo_q.eval_report["eval_loss"])
+            self.assertTrue(math.isfinite(dpo_q.eval_report["eval_loss"]))
+
+            # 2. Multimodal DPO on Gemma 4 E (images + audio + train_multimodal_projector=True)
+            dpo_g = run_recipe(
+                "dpo",
+                {
+                    "model": "google/gemma-4-e2b-it",
+                    "batch_size": 2,
+                    "epochs": 1,
+                    "lr": 1e-2,
+                    "adapter": {"kind": "lora", "rank": 4, "alpha": 8, "train_multimodal_projector": True},
+                    "split": {"eval_fraction": 0.25, "seed": 1},
+                },
+                dpo_gemma_records,
+                self.tmpdir() / "dpo_gemma",
+            )
+            self.assertEqual(dpo_g.status, "completed")
+            self.assertEqual(dpo_g.manifest["modalities"], ["text", "image", "audio"])
+            self.assertTrue(dpo_g.manifest["adapter"]["train_multimodal_projector"])
+            self.assertIsNotNone(dpo_g.eval_report["eval_loss"])
+
+            # 3. Multimodal DPO media-truncation guard
+            long_mm_dpo = {
+                "id": "dpo-mm-long",
+                "prompt": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "describe image color " * 25},
+                            {"type": "image_url", "image_url": {"url": img_red}},
+                        ],
+                    }
+                ],
+                "chosen": [{"role": "assistant", "content": "red"}],
+                "rejected": [{"role": "assistant", "content": "blue"}],
+            }
+            dpo_trunc = run_recipe(
+                "dpo",
+                {
+                    "model": "qwen/qwen3.5-2b",
+                    "batch_size": 2,
+                    "epochs": 1,
+                    "lr": 1e-2,
+                    "max_seq_len": 48,
+                    "adapter": {"kind": "lora", "rank": 4, "alpha": 8},
+                    "split": {"eval_fraction": 0.0, "seed": 1},
+                },
+                [
+                    long_mm_dpo,
+                    {
+                        "id": "text-ok",
+                        "prompt": [{"role": "user", "content": "hi"}],
+                        "chosen": [{"role": "assistant", "content": "red"}],
+                        "rejected": [{"role": "assistant", "content": "blue"}],
+                    },
+                ],
+                self.tmpdir() / "dpo_trunc",
+            )
+            self.assertEqual(dpo_trunc.eval_report["skipped_media_truncated"], 1)
+
+            # 4. Multimodal Off-Policy Distill on Qwen3.5 (with train_multimodal_projector=True)
+            dist_off = run_recipe(
+                "distill",
+                {
+                    "model": "qwen/qwen3.5-2b",
+                    "batch_size": 2,
+                    "epochs": 1,
+                    "lr": 1e-2,
+                    "adapter": {"kind": "lora", "rank": 4, "alpha": 8, "train_multimodal_projector": True},
+                    "recipe_params": {"teacher": "qwen/qwen3.5-9b", "rollout": {"kind": "off_policy"}},
+                    "split": {"eval_fraction": 0.25, "seed": 1},
+                },
+                distill_records,
+                self.tmpdir() / "dist_off",
+            )
+            self.assertEqual(dist_off.status, "completed")
+            self.assertEqual(dist_off.manifest["modalities"], ["text", "image"])
+            self.assertTrue(dist_off.manifest["adapter"]["train_multimodal_projector"])
+            self.assertEqual(dist_off.eval_report["rollout"], "off_policy")
+            self.assertIsNotNone(dist_off.eval_report["eval_loss"])
+
+            # 5. On-Policy Distill rejects multimodal records cleanly
+            with self.assertRaisesRegex(RecipeDataError, "OffPolicy"):
+                run_recipe(
+                    "distill",
+                    {
+                        "model": "qwen/qwen3.5-2b",
+                        "batch_size": 2,
+                        "epochs": 1,
+                        "lr": 1e-2,
+                        "adapter": {"kind": "lora", "rank": 4, "alpha": 8},
+                        "recipe_params": {
+                            "teacher": "qwen/qwen3.5-2b",
+                            "context_text": "secret",
+                            "rollout": {"kind": "on_policy", "max_new_tokens": 8},
+                        },
+                        "split": {"eval_fraction": 0.0, "seed": 1},
+                    },
+                    distill_records,
+                    self.tmpdir() / "dist_on_bad",
+                )
+
+            # 6. Multimodal Reward (pairwise + pointwise on Gemma 4 E with images + audio + projector LoRA)
+            rew_g = run_recipe(
+                "reward",
+                {
+                    "model": "google/gemma-4-e2b-it",
+                    "batch_size": 2,
+                    "epochs": 1,
+                    "lr": 1e-2,
+                    "adapter": {"kind": "lora", "rank": 4, "alpha": 8, "train_multimodal_projector": True},
+                    "recipe_params": {"rubric": "quality"},
+                    "split": {"eval_fraction": 0.25, "seed": 1},
+                },
+                reward_records,
+                self.tmpdir() / "rew_gemma",
+            )
+            self.assertEqual(rew_g.status, "completed")
+            self.assertEqual(rew_g.artifact_format, "reward_bundle")
+            self.assertEqual(rew_g.manifest["modalities"], ["text", "image", "audio"])
+            self.assertTrue(rew_g.manifest["adapter"]["train_multimodal_projector"])
+            rew_cfg = json.loads((rew_g.artifact_dir / "reward_config.json").read_text())
+            self.assertEqual(rew_cfg["modalities"], ["text", "image", "audio"])
+            self.assertTrue(rew_cfg["adapter"]["train_multimodal_projector"])
+            self.assertIsNotNone(rew_g.eval_report["eval_loss"])
+
+            # 7. Multimodal Reward left-truncation guard skips records whose media tokens would be dropped
+            rew_trunc = run_recipe(
+                "reward",
+                {
+                    "model": "qwen/qwen3.5-2b",
+                    "batch_size": 2,
+                    "epochs": 1,
+                    "lr": 1e-2,
+                    "max_seq_len": 48,
+                    "adapter": {"kind": "lora", "rank": 4, "alpha": 8},
+                    "recipe_params": {"rubric": "quality"},
+                    "split": {"eval_fraction": 0.0, "seed": 1},
+                },
+                [
+                    {
+                        "id": "rew-mm-pair-long",
+                        "prompt": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "image_url", "image_url": {"url": img_red}},
+                                    {"type": "text", "text": "describe image color " * 25},
+                                ],
+                            }
+                        ],
+                        "chosen": [{"role": "assistant", "content": "red"}],
+                        "rejected": [{"role": "assistant", "content": "blue"}],
+                    },
+                    {
+                        "id": "rew-mm-pt-long",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "image_url", "image_url": {"url": img_red}},
+                                    {"type": "text", "text": "describe image color " * 25},
+                                ],
+                            },
+                            {"role": "assistant", "content": "red square"},
+                        ],
+                        "scores": {"quality": 1.0},
+                    },
+                    {
+                        "id": "rew-text-ok",
+                        "prompt": [{"role": "user", "content": "hi"}],
+                        "chosen": [{"role": "assistant", "content": "red"}],
+                        "rejected": [{"role": "assistant", "content": "blue"}],
+                    },
+                ],
+                self.tmpdir() / "rew_trunc",
+            )
+            self.assertEqual(rew_trunc.eval_report["skipped_media_truncated"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

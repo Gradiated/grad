@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractMedia, Grad, type SampleDelta } from "../src/index.js";
+import { adapters, extractMedia, Grad, type SampleDelta } from "../src/index.js";
 
 const TINY_PNG_B64 = Buffer.from(
   "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de" +
@@ -190,5 +190,62 @@ describe("p11 Wave 1B TypeScript SDK: media, streaming, hot-swap weights", () =>
     expect(out.results[0]!.samples[0]!.text).toBe("Hello");
     expect(bodies[0]!.weights).toBe("checkpoint:ckpt_1");
     expect(bodies[0]!.stream).toBe(true);
+  });
+
+  it("forwards train_multimodal_projector on trainer create", async () => {
+    let createdBody: Record<string, unknown> | undefined;
+    const client = new Grad({
+      apiKey: "test",
+      baseURL: "http://127.0.0.1:9999",
+      fetch: async (input, init) => {
+        const url = new URL(typeof input === "string" ? input : input.toString());
+        if (init?.method === "POST" && url.pathname === "/v1/trainers") {
+          createdBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              id: "trn_proj1",
+              name: "mm-proj",
+              model: "qwen/qwen3.5-4b",
+              modalities: ["text", "image"],
+              mode: "train",
+              adapter: { kind: "lora", rank: 16, alpha: 32, train_multimodal_projector: true },
+              status: "ready",
+              step: 0,
+              next_seq: 1,
+              pending_ops: 0,
+              closing: false,
+              max_snapshots: 4,
+              snapshot_ttl_s: 600,
+              sample_queue: { queued: 0, running: 0 },
+              utilization: { train_s: 0, sample_s: 0, ready_s: 0 },
+              usage: { tokens: 0, cost_usd: 0 },
+              max_cost_usd: 5,
+              reserved_cost_usd: 0,
+              price_per_million_tokens: 1,
+              calibrated_lrs: {},
+              idle_timeout_s: 300,
+              max_seq_len: 32768,
+              tokenizer: null,
+              template_revision: null,
+              stop_token_ids: null,
+              last_checkpoint: null,
+              error: null,
+              created_at: "2026-01-01T00:00:00Z",
+              closed_at: null,
+            }),
+            { status: 202, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected ${init?.method} ${url.pathname}`);
+      },
+    });
+
+    const trainer = await client.trainers.create({
+      model: "qwen/qwen3.5-4b",
+      maxCostUsd: 5,
+      adapter: adapters.lora({ rank: 16, alpha: 32, trainMultimodalProjector: true }),
+    });
+    expect(createdBody?.adapter).toEqual({ kind: "lora", rank: 16, alpha: 32, train_multimodal_projector: true });
+    expect(trainer.adapter.trainMultimodalProjector).toBe(true);
   });
 });

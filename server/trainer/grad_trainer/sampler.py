@@ -761,6 +761,12 @@ def _plan_vllm(engine: LoraEngine) -> tuple[_VLLMPlan | None, str]:
     if engine.device.type != "cuda":
         return None, "device is not CUDA"
 
+    if bool((getattr(engine, "lora", None) or {}).get("train_multimodal_projector", False)):
+        return (
+            None,
+            "train_multimodal_projector=True is enabled (vLLM LoRA hot-swap only targets language decoder modules)",
+        )
+
     archs = _model_architectures(engine)
     allowed = _allowed_vllm_archs()
     if not any(a in allowed for a in archs):

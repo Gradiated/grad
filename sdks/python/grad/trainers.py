@@ -1889,7 +1889,10 @@ def _adapter(adapter: Any) -> dict[str, Any]:
         raise NotAvailableInV0Error(f"adapters.{spec.get('kind')} on a trainer", "trainers train a LoRA (adapters.LoRA(rank=, alpha=)).")
     if spec.pop("merge_on_export", False):
         raise ValueError("merge_on_export is a recipe setting; a trainer's export() writes a PEFT LoRA.")
-    return {"kind": "lora", **{k: spec[k] for k in ("rank", "alpha") if spec.get(k) is not None}}
+    return {
+        "kind": "lora",
+        **{k: spec[k] for k in ("rank", "alpha", "train_multimodal_projector") if spec.get(k) is not None},
+    }
 
 
 class SamplingClient:

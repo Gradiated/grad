@@ -603,7 +603,7 @@ describe("planRun", () => {
         );
         continue;
       }
-      expect(model.recipes).toEqual(["dpo", "sft"]);
+      expect(model.recipes).toEqual(["distill", "dpo", "reward", "sft"]);
       expect(model.adapters).toEqual(["lora"]);
       // An "80 GB" H100 reports 79.6 GB to the claim: asking for 80 would never be claimed.
       expect(model.min_gpu_memory_gb).toBeLessThan(79.6);

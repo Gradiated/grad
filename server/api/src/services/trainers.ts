@@ -1230,10 +1230,13 @@ export const createTrainerService = (
         async (id) => publicOne(await load(workspaceId, id)),
         async () => {
           let model = body.model;
-          let adapter = {
+          let adapter: TrainerRecord["adapter"] = {
             kind: "lora" as const,
             rank: body.adapter?.rank ?? 32,
             alpha: body.adapter?.alpha ?? 32,
+            ...(body.adapter?.train_multimodal_projector
+              ? { train_multimodal_projector: true }
+              : {}),
           };
           let fromArtifact: string | null = null;
           let state: string | null = null;
@@ -1259,6 +1262,9 @@ export const createTrainerService = (
               kind: "lora",
               rank: Number(a.rank ?? adapter.rank),
               alpha: Number(a.alpha ?? adapter.alpha),
+              ...(a.train_multimodal_projector === true
+                ? { train_multimodal_projector: true }
+                : {}),
             };
             fromArtifact = artifact.id;
           }
@@ -1303,6 +1309,15 @@ export const createTrainerService = (
               mode === "sample"
                 ? `'${model}' is not a causal LM in this catalog; GET /v1/base-models lists them.`
                 : `'${model}' is not a trainable causal LM here; GET /v1/base-models lists them.`,
+            );
+          }
+          if (
+            adapter.train_multimodal_projector &&
+            !entry.modalities.some((m) => m !== "text")
+          ) {
+            throw invalid(
+              "unsupported_modality",
+              `Model '${entry.id}' is text-only (modalities: [${entry.modalities.join(", ")}]); train_multimodal_projector requires a multimodal model.`,
             );
           }
           // Cloud: the workspace must have balance for what the trainer may spend.

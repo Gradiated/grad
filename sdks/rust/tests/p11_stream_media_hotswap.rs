@@ -208,3 +208,63 @@ async fn sample_stream_and_hotswap_weights() {
     assert_eq!(body["weights"], "checkpoint:ckpt_1");
     assert_eq!(body["stream"], true);
 }
+
+#[tokio::test]
+async fn train_multimodal_projector_create_and_resume_guard() {
+    let srv = MockServer::start(|req| match (req.method.as_str(), req.path()) {
+        ("POST", "/v1/trainers") => Reply::json(
+            202,
+            json!({
+                "id": "trn_proj1",
+                "name": "mm-proj",
+                "model": "qwen/qwen3.5-4b",
+                "mode": "train",
+                "modalities": ["text", "image"],
+                "adapter": {
+                    "kind": "lora",
+                    "rank": 16,
+                    "alpha": 32,
+                    "train_multimodal_projector": true
+                },
+                "status": "ready",
+                "step": 0,
+                "next_seq": 1,
+                "pending_ops": 0,
+                "closing": false,
+                "max_cost_usd": 5.0,
+                "reserved_cost_usd": 0.0,
+                "price_per_million_tokens": 1.0,
+                "idle_timeout_s": 300,
+                "max_seq_len": 32768
+            }),
+        ),
+        _ => Reply::json(404, json!({ "detail": "not found" })),
+    });
+
+    let c = client(&srv.url);
+    let mut opts = TrainerOptions::new(5.0);
+    opts.lora = Some((16, 32));
+    opts.train_multimodal_projector = Some(true);
+
+    let trainer = c.trainers().create("qwen/qwen3.5-4b", &opts).await.unwrap();
+    assert_eq!(
+        trainer.trainer().adapter.train_multimodal_projector,
+        Some(true)
+    );
+
+    let recorded = srv.requests();
+    let body: Value = serde_json::from_slice(&recorded[0].body).unwrap();
+    assert_eq!(body["adapter"]["train_multimodal_projector"], true);
+
+    assert!(c.trainers().resume("ckpt_1", &opts).await.is_err());
+
+    let adapter_spec = AdapterSpec {
+        kind: AdapterSpecKind::Lora,
+        rank: Some(16),
+        alpha: Some(32),
+        train_multimodal_projector: Some(true),
+        ..Default::default()
+    };
+    let wire = serde_json::to_value(&adapter_spec).unwrap();
+    assert_eq!(wire["train_multimodal_projector"], true);
+}

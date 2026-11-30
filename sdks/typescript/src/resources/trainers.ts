@@ -1127,13 +1127,22 @@ const trainerBody = (options: TrainerOptions, withAdapter: boolean) => {
   if (mode !== undefined && mode !== "train" && mode !== "sample") {
     throw new GradUsageError(`trainer mode must be "train" or "sample", got ${String(mode)}.`, "invalid_trainer");
   }
-  let wireAdapter: { kind: "lora"; rank?: number; alpha?: number } | undefined;
+  let wireAdapter:
+    | { kind: "lora"; rank?: number; alpha?: number; trainMultimodalProjector?: boolean }
+    | undefined;
   if (adapter !== undefined) {
     if (!withAdapter) throw new GradUsageError("A resumed trainer keeps its checkpoint's adapter; adapter is refused.", "invalid_trainer");
-    const { kind, rank, alpha, ...other } = adapter as AdapterSpec & Record<string, unknown>;
+    const { kind, rank, alpha, trainMultimodalProjector, ...other } = adapter as AdapterSpec & Record<string, unknown>;
     const extra = Object.keys(other).filter((k) => other[k] !== undefined);
-    if (kind !== "lora" || extra.length > 0) throw new GradUsageError(`A trainer's adapter is adapters.lora({ rank, alpha }) (no ${extra.join(", ") || kind}).`, "invalid_trainer");
-    wireAdapter = { kind, ...(rank !== undefined ? { rank } : {}), ...(alpha !== undefined ? { alpha } : {}) };
+    if (kind !== "lora" || extra.length > 0) throw new GradUsageError(`A trainer's adapter is adapters.lora({ rank, alpha, trainMultimodalProjector }) (no ${extra.join(", ") || kind}).`, "invalid_trainer");
+    wireAdapter = {
+      kind,
+      ...(rank !== undefined ? { rank } : {}),
+      ...(alpha !== undefined ? { alpha } : {}),
+      ...(trainMultimodalProjector !== undefined
+        ? { trainMultimodalProjector: Boolean(trainMultimodalProjector) }
+        : {}),
+    };
   }
   return {
     maxCostUsd,

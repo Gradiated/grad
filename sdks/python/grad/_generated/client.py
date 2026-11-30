@@ -1811,6 +1811,7 @@ TrainerAdapter = TypedDict(
         "kind": "NotRequired[Literal['lora']]",
         "rank": "NotRequired[int]",
         "alpha": "NotRequired[int]",
+        "train_multimodal_projector": "NotRequired[bool]",
     },
 )
 
@@ -2672,7 +2673,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TopLogprob": frozenset({"logprob", "token_id"}),
     "TrainableModel": frozenset({"adapters", "calibrated_lrs", "default_for", "family", "hf_repo", "id", "max_context_tokens", "min_gpu_memory_gb", "modalities", "price_per_million_tokens_usd", "recipes", "template_revision"}),
     "Trainer": frozenset({"adapter", "calibrated_lrs", "checkpoint_ttl_s", "closed_at", "closing", "console_url", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "max_cost_usd", "max_seq_len", "max_snapshots", "modalities", "mode", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "usage", "utilization"}),
-    "TrainerAdapter": frozenset({"alpha", "kind", "rank"}),
+    "TrainerAdapter": frozenset({"alpha", "kind", "rank", "train_multimodal_projector"}),
     "TrainerCheckpointRequest": frozenset({"attempt", "metadata", "name", "reason", "seq", "step", "ttl_s", "upload_id", "worker_id"}),
     "TrainerCheckpointResponse": frozenset({"checkpoint_id", "expires_at", "metadata", "step"}),
     "TrainerEvalCallCounts": frozenset({"judge_error", "judge_errors", "judge_ok", "model_error", "model_errors", "model_ok"}),

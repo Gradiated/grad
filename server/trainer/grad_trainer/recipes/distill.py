@@ -146,7 +146,14 @@ class OnPolicyDistillTask(TorchTask):
                 self.skipped += 1
                 continue
             rid = record_id(rec, index)
-            student = self.generation_ids(messages, rid)
+            student_ren = self.render(
+                messages, rid, add_generation_prompt=True, enable_thinking=self.spec.thinking != "off"
+            )
+            if student_ren.media:
+                raise RecipeDataError(
+                    "On-policy distillation only supports text records; use rollout=OffPolicy() for multimodal distillation."
+                )
+            student = self.tokenize(student_ren, None).input_ids.tolist()
             teacher = self.generation_ids(self._teacher_messages(messages), rid)
             if len(teacher) > budget or len(student) > budget:
                 raise RecipeDataError(

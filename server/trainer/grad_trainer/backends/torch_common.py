@@ -31,6 +31,20 @@ DEFAULT_LORA_TARGETS = (
     "down_proj",
 )
 
+# Multimodal-to-language projector/merger submodule path segments (Qwen3.5 visual.merger,
+# Gemma 4 embed_vision/embed_audio, LLaVA/standard multi_modal_projector/mm_projector).
+# Heavy vision/audio encoder backbones (visual.blocks, vision_tower, audio_tower) stay frozen.
+MULTIMODAL_PROJECTOR_SUBMODULES = (
+    "merger",
+    "embed_vision",
+    "embed_audio",
+    "multi_modal_projector",
+    "mm_projector",
+    "vision_projection",
+    "audio_projection",
+)
+_PEFT_INTERNAL_SEGMENTS = frozenset({"base_layer", "lora_A", "lora_B", "lora_embedding_A", "lora_embedding_B"})
+
 
 def setup_torch(seed: int) -> None:
     threads = os.environ.get("GRAD_TORCH_THREADS")
@@ -229,7 +243,57 @@ def lora_settings(adapter: dict[str, Any]) -> dict[str, Any]:
     if rank < 1 or alpha < 1:
         raise RecipeConfigError("LoRA rank and alpha must be positive.")
     targets = adapter.get("target_modules") or list(DEFAULT_LORA_TARGETS)
-    return {"rank": rank, "alpha": alpha, "target_modules": sorted(str(t) for t in targets)}
+    return {
+        "rank": rank,
+        "alpha": alpha,
+        "target_modules": sorted(str(t) for t in targets),
+        "train_multimodal_projector": bool(adapter.get("train_multimodal_projector", False)),
+    }
+
+
+def _is_linear_or_lora(mod: torch.nn.Module) -> bool:
+    if isinstance(mod, torch.nn.Linear):
+        return True
+    return isinstance(getattr(mod, "base_layer", None), torch.nn.Linear)
+
+
+def multimodal_projector_modules(model: Any, decoder: str | None = None) -> list[str]:
+    """Dotted paths of multimodal-to-language projector/merger Linear modules on ``model``
+    (excluding the text decoder, ``lm_head``, and frozen vision/audio encoder backbones)."""
+    base = base_causal_lm(model)
+    dec = decoder if decoder is not None else language_model_prefix(base)
+    out: list[str] = []
+    for name, mod in base.named_modules():
+        if not name or not _is_linear_or_lora(mod):
+            continue
+        if name == "lm_head" or name.startswith(dec + "."):
+            continue
+        parts = name.split(".")
+        if any(p in _PEFT_INTERNAL_SEGMENTS for p in parts):
+            continue
+        if any(p in MULTIMODAL_PROJECTOR_SUBMODULES for p in parts):
+            out.append(name)
+    return sorted(out)
+
+
+def adapter_has_projector_targets(model: Any, targets: Iterable[str]) -> bool:
+    """Whether ``targets`` includes any multimodal projector/merger module of ``model``."""
+    target_set = {str(t) for t in targets}
+    if not target_set:
+        return False
+    return bool(target_set & set(multimodal_projector_modules(model)))
+
+
+def applied_lora_settings(model: Any, adapter: dict[str, Any]) -> dict[str, Any]:
+    """Resolved LoRA settings from an adapted ``PeftModel`` (including projector targets)."""
+    settings = lora_settings(adapter)
+    peft_cfg = (getattr(model, "peft_config", None) or {}).get("default")
+    if peft_cfg is not None and getattr(peft_cfg, "target_modules", None):
+        targets = sorted(str(t) for t in peft_cfg.target_modules)
+        settings["target_modules"] = targets
+        if adapter_has_projector_targets(model, targets):
+            settings["train_multimodal_projector"] = True
+    return settings
 
 
 def _enable_gradient_checkpointing(model: Any) -> None:
@@ -253,13 +317,23 @@ def apply_lora(model: Any, adapter: dict[str, Any], gradient_checkpointing: bool
     missing = [t for t in settings["target_modules"] if t not in present]
     if missing:
         raise RecipeConfigError(f"LoRA target modules not found in the base model: {missing}.")
+    target_modules = list(settings["target_modules"])
+    allowed_patterns = [rf"{re.escape(decoder)}\."]
+    if settings["train_multimodal_projector"]:
+        projectors = multimodal_projector_modules(model, decoder)
+        if not projectors:
+            raise RecipeConfigError(
+                "train_multimodal_projector=True requires a multimodal model with projector/merger linear layers."
+            )
+        target_modules = sorted(set(target_modules) | set(projectors))
+        allowed_patterns.extend(rf"{re.escape(p)}$" for p in projectors)
     config = LoraConfig(
         r=settings["rank"],
         lora_alpha=settings["alpha"],
-        target_modules=settings["target_modules"],
-        # Only the language model trains: a multimodal base's vision/audio towers reuse names
-        # like q_proj for modules PEFT can't (and vLLM wouldn't) adapt.
-        exclude_modules=rf"(?!{re.escape(decoder)}\.).*",
+        target_modules=target_modules,
+        # Only the language model (plus multimodal projector/merger layers when
+        # train_multimodal_projector=True) trains; vision/audio encoder backbones stay frozen.
+        exclude_modules=rf"(?!({'|'.join(allowed_patterns)})).*",
         lora_dropout=0.0,
         bias="none",
         task_type="CAUSAL_LM",
@@ -284,7 +358,8 @@ def load_lora(
 ) -> tuple[Any, dict[str, Any]]:
     """Continued training: load a saved PEFT LoRA adapter onto its base model, trainable.
 
-    Returns the model and the adapter's LoRA settings (rank, alpha and target modules).
+    Returns the model and the adapter's LoRA settings (rank, alpha, target modules and
+    train_multimodal_projector).
     """
     from peft import PeftModel
 
@@ -304,12 +379,23 @@ def load_lora(
         raise RecipeConfigError(
             f"The starting adapter was trained on '{config.get('base_model_name_or_path')}', not '{resolved.repo}'."
         )
+    saved_targets = sorted(config.get("target_modules") or [])
+    has_projector = adapter_has_projector_targets(model, saved_targets)
+    if "train_multimodal_projector" in adapter and bool(adapter["train_multimodal_projector"]) != has_projector:
+        raise RecipeConfigError(
+            f"The starting adapter has train_multimodal_projector={has_projector}, "
+            f"not {bool(adapter['train_multimodal_projector'])}."
+        )
     if gradient_checkpointing:
         _enable_gradient_checkpointing(model)
     peft_model = PeftModel.from_pretrained(model, str(adapter_dir), is_trainable=True)
     if gradient_checkpointing:
         peft_model.train()
-    return peft_model, {**expected, "target_modules": sorted(config.get("target_modules") or [])}
+    return peft_model, {
+        **expected,
+        "target_modules": saved_targets,
+        "train_multimodal_projector": has_projector,
+    }
 
 
 def use_gradient_checkpointing(spec: TrainSpec, device: torch.device) -> bool:

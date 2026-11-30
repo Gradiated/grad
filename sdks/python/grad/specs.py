@@ -57,6 +57,7 @@ class AdapterSpec(_Spec):
     rank: int | None = None
     alpha: int | None = None
     merge_on_export: bool | None = None
+    train_multimodal_projector: bool | None = None
     num_tokens: int | None = None
 
 
@@ -64,16 +65,30 @@ class adapters:
     """Parameter-efficient adapters. LLMs always train an adapter (there is no full fine-tune)."""
 
     @staticmethod
-    def LoRA(rank: int = 32, *, alpha: int = 32, merge_on_export: bool = False) -> AdapterSpec:
+    def LoRA(
+        rank: int = 32,
+        *,
+        alpha: int = 32,
+        merge_on_export: bool = False,
+        train_multimodal_projector: bool = False,
+    ) -> AdapterSpec:
         """LoRA adapter. ``alpha`` stays at 32 so changing ``rank`` keeps the right ``lr``.
 
         ``merge_on_export=True`` exports standalone merged safetensors instead of a PEFT adapter.
+        ``train_multimodal_projector=True`` also attaches LoRA adapters to multimodal-to-language
+        projector/merger linear layers while keeping vision/audio encoder backbones frozen.
         """
         if not 1 <= rank <= 256:
             raise ValueError(f"LoRA rank must be between 1 and 256, got {rank}.")
         if not 1 <= alpha <= 512:
             raise ValueError(f"LoRA alpha must be between 1 and 512, got {alpha}.")
-        return AdapterSpec(kind="lora", rank=rank, alpha=alpha, merge_on_export=merge_on_export)
+        return AdapterSpec(
+            kind="lora",
+            rank=rank,
+            alpha=alpha,
+            merge_on_export=merge_on_export,
+            train_multimodal_projector=True if train_multimodal_projector else None,
+        )
 
     @staticmethod
     def PrefixKV(num_tokens: int = 256) -> AdapterSpec:

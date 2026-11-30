@@ -20,7 +20,7 @@ const duration = (s: number): string =>
 const adapter = (a: Record<string, unknown> | undefined): string => {
   switch (a?.kind) {
     case "lora":
-      return `LoRA(rank=${a.rank ?? 32}, alpha=${a.alpha ?? 32})${a.mergeOnExport ? " · merge_on_export" : ""}`;
+      return `LoRA(rank=${a.rank ?? 32}, alpha=${a.alpha ?? 32})${a.trainMultimodalProjector ? " · projector" : ""}${a.mergeOnExport ? " · merge_on_export" : ""}`;
     case "prefix_kv":
       return `PrefixKV(num_tokens=${a.numTokens ?? 256})`;
     case "encoder_full":

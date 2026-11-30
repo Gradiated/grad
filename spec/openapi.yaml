@@ -1583,6 +1583,11 @@ components:
                 merge_on_export:
                   type: boolean
                   default: false
+                train_multimodal_projector:
+                  type: boolean
+                  default: false
+                  description: Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping
+                    vision/audio encoder backbones frozen (multimodal models only; default false).
               required:
                 - kind
               additionalProperties: false
@@ -2161,6 +2166,11 @@ components:
             merge_on_export:
               type: boolean
               default: false
+            train_multimodal_projector:
+              type: boolean
+              default: false
+              description: Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping
+                vision/audio encoder backbones frozen (multimodal models only; default false).
           required:
             - kind
           additionalProperties: false
@@ -4131,6 +4141,8 @@ components:
                   type: integer
                 alpha:
                   type: integer
+                train_multimodal_projector:
+                  type: boolean
               required:
                 - kind
                 - rank
@@ -5108,6 +5120,8 @@ components:
             alpha:
               type: integer
               minimum: 1
+            train_multimodal_projector:
+              type: boolean
           required:
             - kind
             - rank
@@ -6778,9 +6792,15 @@ components:
           minimum: 1
           maximum: 512
           default: 32
+        train_multimodal_projector:
+          type: boolean
+          default: false
+          description: Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping
+            vision/audio encoder backbones frozen (multimodal models only; default false).
       additionalProperties: false
-      description: The LoRA a trainer trains (on every linear layer of the language model, like recipes). A trainer from an
-        artifact or checkpoint keeps that adapter's settings.
+      description: The LoRA a trainer trains (on every linear layer of the language model, plus multimodal projector/merger
+        layers when `train_multimodal_projector` is true). A trainer from an artifact or checkpoint keeps that adapter's
+        settings.
     CloseTrainerRequest:
       type: object
       properties:

@@ -173,9 +173,14 @@ fn duration(s: i64) -> String {
 fn adapter(a: &ResolvedRunConfigAdapter) -> String {
     match a.kind.as_str() {
         "lora" => format!(
-            "LoRA(rank={}, alpha={}){}",
+            "LoRA(rank={}, alpha={}){}{}",
             a.rank.unwrap_or(32),
             a.alpha.unwrap_or(32),
+            if a.train_multimodal_projector == Some(true) {
+                " · projector"
+            } else {
+                ""
+            },
             if a.merge_on_export == Some(true) {
                 " · merge_on_export"
             } else {

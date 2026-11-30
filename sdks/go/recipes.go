@@ -25,15 +25,19 @@ type Adapter interface {
 
 // LoRA trains a low-rank adapter. Rank 0 means the default (32).
 type LoRA struct {
-	Rank          int
-	Alpha         int
-	MergeOnExport bool
+	Rank                     int
+	Alpha                    int
+	MergeOnExport            bool
+	TrainMultimodalProjector bool
 }
 
 func (a LoRA) adapterSpec() generated.AdapterSpec {
 	spec := generated.AdapterSpec{Kind: generated.AdapterSpecKindLora, Rank: optInt(a.Rank), Alpha: optInt(a.Alpha)}
 	if a.MergeOnExport {
 		spec.MergeOnExport = ptr(true)
+	}
+	if a.TrainMultimodalProjector {
+		spec.TrainMultimodalProjector = ptr(true)
 	}
 	return spec
 }

@@ -543,7 +543,7 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
     expect(okAudioPlan.status).toBe(200);
     expect(okAudioPlan.body.estimated_tokens).toBeGreaterThan(250);
 
-    // Non-SFT recipe (DPO) rejects multimodal dataset
+    // Multimodal DPO, Reward, and off-policy Distill succeed on multimodal models
     await seedDataset(t, "mm-dpo", [
       {
         schema: "grad.trajectory/1",
@@ -563,17 +563,326 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
           { role: "assistant", content: "dog" },
         ],
       },
+      {
+        prompt: [
+          {
+            role: "user",
+            content: [imagePart(), { type: "text", text: "What is shown?" }],
+          },
+        ],
+        chosen: [{ role: "assistant", content: "A red square." }],
+        rejected: [{ role: "assistant", content: "A blue circle." }],
+      },
+      {
+        prompt: [
+          {
+            role: "user",
+            content: [imagePart(), { type: "text", text: "Count shapes." }],
+          },
+        ],
+        chosen: [{ role: "assistant", content: "One." }],
+        rejected: [{ role: "assistant", content: "Ten." }],
+      },
     ]);
-    const badDpo = await t.json<{ code: string }>("/v1/runs/plan", {
+    const okDpo = await t.json<{
+      estimated_tokens: number;
+      resolved_config: { adapter: { train_multimodal_projector: boolean } };
+    }>("/v1/runs/plan", {
       method: "POST",
       body: {
-        name: "mm-dpo-bad",
+        name: "mm-dpo-ok",
         dataset: "mm-dpo",
-        recipe: { kind: "dpo", model: "qwen/qwen3.5-2b" },
+        recipe: {
+          kind: "dpo",
+          model: "qwen/qwen3.5-2b",
+          adapter: { kind: "lora", train_multimodal_projector: true },
+        },
       },
     });
-    expect(badDpo.status).toBe(422);
-    expect(badDpo.body.code).toBe("unsupported_modality");
+    expect(okDpo.status).toBe(200);
+    expect(okDpo.body.estimated_tokens).toBeGreaterThan(500);
+    expect(okDpo.body.resolved_config.adapter.train_multimodal_projector).toBe(
+      true,
+    );
+
+    const badDpoTextModel = await t.json<{ code: string }>("/v1/runs/plan", {
+      method: "POST",
+      body: {
+        name: "mm-dpo-text-model",
+        dataset: "mm-dpo",
+        recipe: { kind: "dpo", model: "qwen/qwen3-8b" },
+      },
+    });
+    expect(badDpoTextModel.status).toBe(422);
+    expect(badDpoTextModel.body.code).toBe("unsupported_modality");
+
+    // Multimodal Reward (pairwise + pointwise with image & audio)
+    await seedDataset(t, "mm-reward", [
+      {
+        prompt: [
+          {
+            role: "user",
+            content: [
+              imagePart(),
+              audioPart(),
+              { type: "text", text: "Rate." },
+            ],
+          },
+        ],
+        chosen: [{ role: "assistant", content: "Great answer." }],
+        rejected: [{ role: "assistant", content: "Wrong answer." }],
+      },
+      {
+        messages: [
+          {
+            role: "user",
+            content: [audioPart(), { type: "text", text: "Score this." }],
+          },
+          { role: "assistant", content: "Clear chime." },
+        ],
+        scores: { quality: 0.9 },
+      },
+    ]);
+    const okReward = await t.json<{ estimated_tokens: number }>(
+      "/v1/runs/plan",
+      {
+        method: "POST",
+        body: {
+          name: "mm-reward-ok",
+          dataset: "mm-reward",
+          recipe: {
+            kind: "reward",
+            model: "google/gemma-4-e2b-it",
+            rubric: "quality",
+            adapter: { kind: "lora", train_multimodal_projector: true },
+          },
+        },
+      },
+    );
+    expect(okReward.status).toBe(200);
+    expect(okReward.body.estimated_tokens).toBeGreaterThan(250);
+
+    const badRewardVisionOnly = await t.json<{ code: string }>(
+      "/v1/runs/plan",
+      {
+        method: "POST",
+        body: {
+          name: "mm-reward-no-audio",
+          dataset: "mm-reward",
+          recipe: {
+            kind: "reward",
+            model: "qwen/qwen3.5-2b",
+            rubric: "quality",
+          },
+        },
+      },
+    );
+    expect(badRewardVisionOnly.status).toBe(422);
+    expect(badRewardVisionOnly.body.code).toBe("unsupported_modality");
+
+    // On-policy distill rejects multimodal dataset cleanly
+    const badOnPolicyDistill = await t.json<{ code: string; detail: string }>(
+      "/v1/runs/plan",
+      {
+        method: "POST",
+        body: {
+          name: "mm-distill-on",
+          dataset: "mm-vision",
+          recipe: {
+            kind: "distill",
+            model: "qwen/qwen3.5-2b",
+            teacher: "qwen/qwen3.5-9b",
+          },
+        },
+      },
+    );
+    expect(badOnPolicyDistill.status).toBe(422);
+    expect(badOnPolicyDistill.body.code).toBe("unsupported_modality");
+    expect(badOnPolicyDistill.body.detail).toMatch(/off_policy/);
+
+    // Incompatible recipes (router, decision, cartridge, embedding) reject multimodal datasets
+    for (const badRecipe of [
+      { kind: "router", model: "qwen/qwen3-0.6b", models: ["a", "b"] },
+      { kind: "decision", model: "qwen/qwen3-0.6b" },
+      { kind: "cartridge", model: "qwen/qwen3-4b", context_text: "doc" },
+      { kind: "embedding", model: "baai/bge-small-en-v1.5" },
+    ]) {
+      const res = await t.json<{ code: string }>("/v1/runs/plan", {
+        method: "POST",
+        body: {
+          name: `mm-bad-${badRecipe.kind}`,
+          dataset: "mm-vision",
+          recipe: badRecipe,
+        },
+      });
+      expect(res.status).toBe(422);
+      expect(res.body.code).toBe("unsupported_modality");
+    }
+
+    // train_multimodal_projector=true rejected on text-only model (runs & trainers)
+    const badProjRun = await t.json<{ code: string }>("/v1/runs/plan", {
+      method: "POST",
+      body: {
+        name: "proj-text-only",
+        dataset: "mm-vision",
+        recipe: {
+          kind: "sft",
+          model: "qwen/qwen3-8b",
+          adapter: { kind: "lora", train_multimodal_projector: true },
+        },
+      },
+    });
+    expect(badProjRun.status).toBe(422);
+    expect(badProjRun.body.code).toBe("unsupported_modality");
+
+    const badProjTrainer = await t.json<{ code: string }>("/v1/trainers", {
+      method: "POST",
+      body: {
+        model: "qwen/qwen3-8b",
+        max_cost_usd: 2,
+        adapter: { kind: "lora", train_multimodal_projector: true },
+      },
+    });
+    expect(badProjTrainer.status).toBe(422);
+    expect(badProjTrainer.body.code).toBe("unsupported_modality");
+
+    const okProjTrainer = await t.json<{
+      id: string;
+      adapter: { train_multimodal_projector?: boolean };
+    }>("/v1/trainers", {
+      method: "POST",
+      body: {
+        model: "qwen/qwen3.5-2b",
+        max_cost_usd: 2,
+        adapter: { kind: "lora", rank: 16, train_multimodal_projector: true },
+      },
+    });
+    expect(okProjTrainer.status).toBe(202);
+    expect(okProjTrainer.body.adapter.train_multimodal_projector).toBe(true);
+
+    // Dataset records reject grad://media/med_... and input_audio.media_id consistently
+    await seedDataset(t, "mm-media-ref-img", [
+      {
+        messages: [
+          {
+            role: "user",
+            content: [imagePart("grad://media/med_0123456789abcdef01234567")],
+          },
+          { role: "assistant", content: "ok" },
+        ],
+      },
+    ]);
+    await seedDataset(t, "mm-media-ref-aud", [
+      {
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "input_audio",
+                input_audio: {
+                  format: "wav",
+                  media_id: "med_0123456789abcdef01234567",
+                },
+              },
+            ],
+          },
+          { role: "assistant", content: "ok" },
+        ],
+      },
+    ]);
+    for (const [ds, kind] of [
+      ["mm-media-ref-img", "sft"],
+      ["mm-media-ref-img", "dpo"],
+      ["mm-media-ref-aud", "reward"],
+    ] as const) {
+      const refRes = await t.json<{ code: string }>("/v1/runs/plan", {
+        method: "POST",
+        body: {
+          name: `ref-${kind}`,
+          dataset: ds,
+          recipe: { kind, model: "google/gemma-4-e2b-it" },
+        },
+      });
+      expect(refRes.status).toBe(422);
+      expect(refRes.body.code).toBe("invalid_media_uri");
+    }
+
+    // 5-image implicit-prompt DPO pair does NOT double-count shared prompt images across chosen+rejected
+    const fiveImgs = Array.from({ length: 5 }, () => imagePart());
+    const observedFive = validateRecordsMedia([
+      {
+        chosen: [
+          { role: "user", content: fiveImgs },
+          { role: "assistant", content: "good" },
+        ],
+        rejected: [
+          { role: "user", content: fiveImgs },
+          { role: "assistant", content: "bad" },
+        ],
+      },
+    ]);
+    expect(observedFive.has("image")).toBe(true);
+  });
+
+  it("plans off-policy multimodal distillation with inference endpoint configured", async () => {
+    const h = await makeEvalHarness();
+    try {
+      await seedDataset(h.t, "mm-distill-off", [
+        {
+          messages: [
+            {
+              role: "user",
+              content: [imagePart(), { type: "text", text: "What is this?" }],
+            },
+            { role: "assistant", content: "A cat." },
+          ],
+        },
+      ]);
+      const okOff = await h.t.json<{
+        estimated_tokens: number;
+        resolved_config: { adapter: { train_multimodal_projector: boolean } };
+      }>("/v1/runs/plan", {
+        method: "POST",
+        body: {
+          name: "mm-distill-off-ok",
+          dataset: "mm-distill-off",
+          recipe: {
+            kind: "distill",
+            model: "qwen/qwen3.5-2b",
+            teacher: "qwen/qwen3.5-9b",
+            rollout: { kind: "off_policy", max_new_tokens: 64 },
+            adapter: { kind: "lora", train_multimodal_projector: true },
+          },
+        },
+      });
+      expect(okOff.status).toBe(200);
+      expect(okOff.body.estimated_tokens).toBeGreaterThan(500);
+      expect(
+        okOff.body.resolved_config.adapter.train_multimodal_projector,
+      ).toBe(true);
+
+      const badOffTextTeacher = await h.t.json<{ code: string }>(
+        "/v1/runs/plan",
+        {
+          method: "POST",
+          body: {
+            name: "mm-distill-off-bad-teacher",
+            dataset: "mm-distill-off",
+            recipe: {
+              kind: "distill",
+              model: "qwen/qwen3.5-2b",
+              teacher: "qwen/qwen3-8b",
+              rollout: { kind: "off_policy", max_new_tokens: 64 },
+            },
+          },
+        },
+      );
+      expect(badOffTextTeacher.status).toBe(422);
+      expect(badOffTextTeacher.body.code).toBe("unsupported_modality");
+    } finally {
+      await h.close();
+    }
   });
 
   it("renders exact Qwen3.5 and Gemma 4 multimodal placeholders", () => {

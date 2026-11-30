@@ -1465,7 +1465,12 @@ export interface TrainerRecord extends JobFields {
   name: string;
   model: string;
   mode: "train" | "sample";
-  adapter: { kind: "lora"; rank: number; alpha: number };
+  adapter: {
+    kind: "lora";
+    rank: number;
+    alpha: number;
+    train_multimodal_projector?: boolean;
+  };
   step: number;
   tokens: number;
   prompt_tokens: number;

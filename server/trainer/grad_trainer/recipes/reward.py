@@ -27,6 +27,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -34,6 +35,13 @@ from ..artifact_formats import FORMAT_VERSIONS
 from ..backends.torch_common import chunk_by_tokens
 from ..config import TrainSpec
 from ..errors import RecipeConfigError, RecipeDataError
+from ..multimodal import (
+    MediaItem,
+    MediaTruncationError,
+    _media_special_token_ids,
+    group_mm_rows,
+    tokenize_multimodal,
+)
 from ..trainer import EvalResult
 from .base import RecipeRunner
 from .classifier import PooledLMTask
@@ -64,6 +72,8 @@ class RewardTask(PooledLMTask):
         self.score_name: str | None = score
         self.dropped = 0
         self.truncated = 0
+        self.skipped_media_truncated = 0
+        self.observed_modalities: set[str] = {"text"}
         self.train = self._encode(train)
         self.held_out = self._encode(held_out)
         if not self.train:
@@ -80,19 +90,53 @@ class RewardTask(PooledLMTask):
 
     # -- encoding -----------------------------------------------------------------------------
     def _ids(self, messages: list[dict[str, Any]], rid: str) -> list[int]:
-        ids = list(self.tokenize(self.render(messages, rid, train_on="all_assistant"), None).input_ids)
-        if len(ids) > self.max_len:
-            self.truncated += 1
-            ids = ids[-self.max_len :]  # the pooled last token must survive
+        ids, _ = self._ids_with_media(messages, rid)
         return ids
+
+    def _ids_with_media(self, messages: list[dict[str, Any]], rid: str) -> tuple[list[int], tuple[MediaItem, ...]]:
+        rendered = self.render(messages, rid, train_on="all_assistant")
+        if rendered.media:
+            tok = tokenize_multimodal(rendered, self.processor, self.tokenizer, max_len=None)
+            ids = tok.input_ids
+            if len(ids) > self.max_len:
+                mm_ids = _media_special_token_ids(self.processor)
+                if mm_ids and np.isin(ids[: -self.max_len], list(mm_ids)).any():
+                    raise MediaTruncationError(
+                        f"Record '{rid}' exceeds max_seq_len ({self.max_len}) and cannot be left-truncated without splitting media tokens."
+                    )
+                self.truncated += 1
+                ids = ids[-self.max_len :]
+            for m in tok.media:
+                self.observed_modalities.add(m.kind)
+            return ids.tolist(), tok.media
+        ids_list = self.tokenize(rendered, None).input_ids.tolist()
+        if len(ids_list) > self.max_len:
+            self.truncated += 1
+            ids_list = ids_list[-self.max_len :]  # the pooled last token must survive
+        return ids_list, ()
 
     def _encode(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         pair_records, point_records = split_pointwise(records, self.score_name)
         pairs, dropped = extract_pairs(pair_records)
         self.dropped += dropped
-        items: list[dict[str, Any]] = [
-            {"kind": "pair", "chosen": self._ids(p + c, rid), "rejected": self._ids(p + r, rid)} for p, c, r, rid in pairs
-        ]
+        items: list[dict[str, Any]] = []
+        for p, c, r, rid in pairs:
+            try:
+                c_ids, c_media = self._ids_with_media(p + c, rid)
+                r_ids, r_media = self._ids_with_media(p + r, rid)
+            except MediaTruncationError:
+                self.skipped_media_truncated += 1
+                self.dropped += 1
+                continue
+            items.append(
+                {
+                    "kind": "pair",
+                    "chosen": c_ids,
+                    "chosen_media": c_media,
+                    "rejected": r_ids,
+                    "rejected_media": r_media,
+                }
+            )
         for index, rec in enumerate(point_records):
             messages = scored_messages(rec)
             value = rec["scores"][self.score_name]
@@ -101,17 +145,32 @@ class RewardTask(PooledLMTask):
                 continue
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= float(value) <= 1.0:
                 raise RecipeDataError(f"Record '{record_id(rec, index)}': score '{self.score_name}' must be in [0, 1].")
-            items.append({"kind": "point", "ids": self._ids(messages, record_id(rec, index)), "score": float(value)})
+            try:
+                ids, media = self._ids_with_media(messages, record_id(rec, index))
+            except MediaTruncationError:
+                self.skipped_media_truncated += 1
+                self.dropped += 1
+                continue
+            items.append({"kind": "point", "ids": ids, "media": media, "score": float(value)})
         return items
 
     @staticmethod
     def _sequences(item: dict[str, Any]) -> list[list[int]]:
         return [item["chosen"], item["rejected"]] if item["kind"] == "pair" else [item["ids"]]
 
+    @staticmethod
+    def _item_media(item: dict[str, Any]) -> list[tuple[MediaItem, ...]]:
+        return (
+            [item.get("chosen_media", ()), item.get("rejected_media", ())]
+            if item["kind"] == "pair"
+            else [item.get("media", ())]
+        )
+
     # -- loss -----------------------------------------------------------------------------------
     def _rewards(self, items: list[dict[str, Any]], *, grad: bool) -> torch.Tensor:
         sequences = [s for it in items for s in self._sequences(it)]
-        return self.heads(self.pooled(sequences, grad=grad))[:, 0]
+        media = [m for it in items for m in self._item_media(it)]
+        return self.heads(self.pooled(sequences, grad=grad, media=media))[:, 0]
 
     def _losses(self, items: list[dict[str, Any]], rewards: torch.Tensor) -> tuple[torch.Tensor, list[dict[str, float]]]:
         losses, rows, cursor = [], [], 0
@@ -131,7 +190,18 @@ class RewardTask(PooledLMTask):
 
     def _chunks(self, indices: list[int], items: list[dict[str, Any]]) -> list[list[int]]:
         lengths = [max(len(s) for s in self._sequences(it)) for it in items]
-        return chunk_by_tokens(indices, lengths, max(1, self.micro_batch_tokens // 2))
+        budget = max(1, self.micro_batch_tokens // 2)
+        if not any(any(self._item_media(items[i])) for i in indices):
+            return chunk_by_tokens(indices, lengths, budget)
+        media_counts = [
+            (
+                sum(1 for seq_m in self._item_media(it) for m in seq_m if m.kind == "image"),
+                sum(1 for seq_m in self._item_media(it) for m in seq_m if m.kind == "audio"),
+            )
+            for it in items
+        ]
+        groups = group_mm_rows([[i] for i in indices], lengths, media_counts, budget)
+        return [[row[0] for row in grp] for grp in groups]
 
     def num_train_items(self) -> int:
         return len(self.train)
@@ -193,6 +263,7 @@ class RewardTask(PooledLMTask):
             "score": "sigmoid",
             "objectives": objectives,
             "score_name": self.score_name,
+            "modalities": [m for m in ("text", "image", "audio") if m in self.observed_modalities],
         }
 
     def export(self, directory: Path, params: dict[str, Any] | None = None) -> None:
@@ -201,7 +272,12 @@ class RewardTask(PooledLMTask):
 
     def manifest(self) -> dict[str, Any]:
         objectives = self.reward_config()["objectives"]
-        return {**self.backbone_manifest(), "objectives": objectives, "score_name": self.score_name}
+        return {
+            **self.backbone_manifest(),
+            "objectives": objectives,
+            "score_name": self.score_name,
+            "modalities": [m for m in ("text", "image", "audio") if m in self.observed_modalities],
+        }
 
     def final_report(self) -> dict[str, Any]:
         metrics = self._held_out() if self.held_out else {}
@@ -210,6 +286,11 @@ class RewardTask(PooledLMTask):
             warnings.append("No held-out pairs or scored answers: eval metrics are null.")
         elif metrics.get("preference_accuracy") is None:
             warnings.append("No held-out pairs: preference_accuracy is null; selected by eval_loss.")
+        if self.skipped_media_truncated:
+            warnings.append(
+                f"{self.skipped_media_truncated} multimodal records exceeded max_seq_len {self.max_len} "
+                "and could not be truncated without splitting media tokens, so they were skipped."
+            )
         count = lambda kind, items: sum(it["kind"] == kind for it in items)  # noqa: E731
         return {
             "preference_accuracy": metrics.get("preference_accuracy"),
@@ -221,6 +302,7 @@ class RewardTask(PooledLMTask):
             "train_points": count("point", self.train),
             "eval_points": count("point", self.held_out),
             "dropped_records": self.dropped,
+            "skipped_media_truncated": self.skipped_media_truncated,
             "truncated": self.truncated,
             "warnings": warnings,
         }

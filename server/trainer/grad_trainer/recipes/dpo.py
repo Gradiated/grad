@@ -23,8 +23,9 @@ from __future__ import annotations
 
 import contextlib
 import math
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable
 
 import numpy as np
 import torch
@@ -32,27 +33,17 @@ import torch.nn.functional as F
 
 from ..backends import torch_common as tc
 from ..backends.torch_task import TorchTask
-from ..telemetry import setup_step
 from ..config import TrainSpec
 from ..errors import RecipeConfigError, RecipeDataError
+from ..multimodal import MediaItem, MediaTruncationError, build_mm_inputs, group_mm_rows, load_processor, tokenize_multimodal
 from ..runner_types import BaseArtifact
+from ..telemetry import setup_step
 from ..trainer import EvalResult
 from .base import RecipeRunner
 from .data import Pair, iter_pairs
 
 # Pairs per tokenizer call (two chats each).
 ENCODE_BATCH = 128
-
-
-def _batched(items: Iterable[Any], size: int) -> Iterator[list[Any]]:
-    chunk: list[Any] = []
-    for item in items:
-        chunk.append(item)
-        if len(chunk) == size:
-            yield chunk
-            chunk = []
-    if chunk:
-        yield chunk
 
 
 def dpo_loss(
@@ -104,17 +95,20 @@ class DPOTask(TorchTask):
         self.resolved = self.resolve(spec.model, "causal_lm")
         self._template = self.template_revision(self.resolved)
         self.tokenizer = tc.load_tokenizer(self.resolved)
+        self.processor = load_processor(self.resolved, tokenizer=self.tokenizer)
         base_lm = self.load_lm(self.resolved, packed=True)
         self.max_len = tc.model_max_len(base_lm, spec)
         # CUDA: a micro-batch's sequences run as one unpadded varlen row (no padding, no mask).
         self.varlen = tc.uses_varlen(base_lm)
         self.truncated = 0
-        # Pairs are encoded as they are read: only their tokens are kept.
+        self.skipped_media_truncated = 0
+        self.observed_modalities: set[str] = {"text"}
+        # Pairs are encoded as they are read: only their tokens (and media) are kept.
         self.dropped = 0  # _encode_all adds pairs with nothing left to train
         dropped = [0]
         with setup_step("tokenize"):
-            self.train_pairs = self._encode_all(iter_pairs(train, dropped))
-            self.eval_pairs = self._encode_all(iter_pairs(held_out, dropped))
+            self.train_pairs, self.train_media = self._encode_all(iter_pairs(train, dropped))
+            self.eval_pairs, self.eval_media = self._encode_all(iter_pairs(held_out, dropped))
         self.dropped += dropped[0]
         if not self.train_pairs:
             raise RecipeDataError(
@@ -134,28 +128,64 @@ class DPOTask(TorchTask):
         if base is not None:
             self.reference_model = f"starting artifact {base.artifact_id}"
             with setup_step("reference"):
-                self._score_reference("train", self.train_pairs)
-                self._score_reference("eval", self.eval_pairs)
+                self._score_reference("train", self.train_pairs, self.train_media)
+                self._score_reference("eval", self.eval_pairs, self.eval_media)
 
     def _render_side(self, prompt: list[dict[str, Any]], completion: list[dict[str, Any]], rid: str) -> Any:
         messages = [{**m, "train": False} if m.get("role") == "assistant" else dict(m) for m in prompt]
         messages += [{**m, "train": True} for m in completion]
         return self.render(messages, rid)
 
-    def _encode_all(self, pairs: Iterable[Pair]) -> list[tuple[Any, Any]]:
-        """Each pair's (chosen, rejected) tokens, ENCODE_BATCH pairs per tokenizer call; a pair
-        with nothing left to train on either side is dropped."""
+    def _encode_all(
+        self, pairs: Iterable[Pair]
+    ) -> tuple[list[tuple[Any, Any]], list[tuple[tuple[MediaItem, ...], tuple[MediaItem, ...]]]]:
+        """Each pair's (chosen, rejected) tokens and parallel media, ENCODE_BATCH pairs per tokenizer
+        call for text-only pairs; multimodal pairs expand placeholders individually. A pair with nothing
+        left to train on either side (or whose media would be truncated) is dropped."""
         out: list[tuple[Any, Any]] = []
-        for chunk in _batched(pairs, ENCODE_BATCH):
-            rendered = [self._render_side(prompt, side, rid) for prompt, chosen, rejected, rid in chunk for side in (chosen, rejected)]
-            toks = self.tokenize_batch(rendered, self.max_len)
+        media_out: list[tuple[tuple[MediaItem, ...], tuple[MediaItem, ...]]] = []
+        text_rendered: list[Any] = []
+
+        def flush_text() -> None:
+            if not text_rendered:
+                return
+            toks = self.tokenize_batch(text_rendered, self.max_len)
             for c, r in zip(toks[0::2], toks[1::2]):
                 self.truncated += int(c.truncated) + int(r.truncated)
                 if not (c.trained[1:].any() and r.trained[1:].any()):
                     self.dropped += 1
                     continue
                 out.append(((c.input_ids, c.trained), (r.input_ids, r.trained)))
-        return out
+                media_out.append(((), ()))
+            text_rendered.clear()
+
+        for prompt, chosen, rejected, rid in pairs:
+            c_ren = self._render_side(prompt, chosen, rid)
+            r_ren = self._render_side(prompt, rejected, rid)
+            if c_ren.media or r_ren.media:
+                flush_text()
+                try:
+                    c_tok = tokenize_multimodal(c_ren, self.processor, self.tokenizer, max_len=self.max_len)
+                    r_tok = tokenize_multimodal(r_ren, self.processor, self.tokenizer, max_len=self.max_len)
+                except MediaTruncationError:
+                    self.skipped_media_truncated += 1
+                    self.dropped += 1
+                    continue
+                self.truncated += int(c_tok.truncated) + int(r_tok.truncated)
+                if not (c_tok.trained[1:].any() and r_tok.trained[1:].any()):
+                    self.dropped += 1
+                    continue
+                for m in (*c_tok.media, *r_tok.media):
+                    self.observed_modalities.add(m.kind)
+                out.append(((c_tok.input_ids, c_tok.trained), (r_tok.input_ids, r_tok.trained)))
+                media_out.append((c_tok.media, r_tok.media))
+            else:
+                text_rendered.append(c_ren)
+                text_rendered.append(r_ren)
+                if len(text_rendered) >= 2 * ENCODE_BATCH:
+                    flush_text()
+        flush_text()
+        return out, media_out
 
     def num_train_items(self) -> int:
         return len(self.train_pairs)
@@ -164,45 +194,93 @@ class DPOTask(TorchTask):
         c, r = self.train_pairs[index]
         return len(c[0]) + len(r[0])
 
-    def _sequence_logps(self, sequences: list[tuple[np.ndarray, np.ndarray]]) -> torch.Tensor:
-        if self.varlen:
-            batch = tc.collate_packed([list(range(len(sequences)))], sequences, self.pad_id, self.device, varlen=True)
+    def _sequence_logps(
+        self,
+        sequences: list[tuple[np.ndarray, np.ndarray]],
+        media: list[tuple[MediaItem, ...]] | None = None,
+    ) -> torch.Tensor:
+        seq_media = media if media is not None else [() for _ in sequences]
+        has_media = any(seq_media)
+        if self.varlen and not has_media:
+            batch = tc.collate_packed(
+                [list(range(len(sequences)))],
+                sequences,
+                self.pad_id,
+                self.device,
+                varlen=True,
+            )
             losses, seg, _ = tc.packed_token_losses(self.lm, batch)
             return torch.zeros(len(sequences), device=self.device).index_add(0, seg, -losses)
-        ids, mask = tc.padded_batch([s[0] for s in sequences], self.pad_id, self.device)
-        trained = torch.zeros_like(ids, dtype=torch.bool)
-        for i, (_, t) in enumerate(sequences):
-            trained[i, : len(t)] = torch.tensor(t, dtype=torch.bool)
-        hidden = self.lm.model(input_ids=ids, attention_mask=mask).last_hidden_state
-        target = trained[:, 1:]
-        losses, _ = tc.chunked_cross_entropy(
-            self.lm.lm_head, hidden[:, :-1][target], ids[:, 1:][target], softcap=tc.logit_softcap(self.lm)
+        batch = tc.collate_packed(
+            [[i] for i in range(len(sequences))],
+            sequences,
+            self.pad_id,
+            self.device,
+            varlen=False,
         )
-        token_logp = -losses
-        rows = torch.arange(ids.shape[0], device=self.device)[:, None].expand_as(target)[target]
-        return torch.zeros(ids.shape[0], device=self.device).index_add(0, rows, token_logp)
+        if has_media:
+            mm_inputs = build_mm_inputs(
+                self.processor,
+                self.lm,
+                batch.input_ids,
+                seq_media,
+                device=self.device,
+            )
+            batch = replace(batch, mm_inputs=mm_inputs)
+        losses, seg, _ = tc.packed_token_losses(self.lm, batch)
+        return torch.zeros(len(sequences), device=self.device).index_add(0, seg, -losses)
 
-    def _chunks(self, indices: Any, pairs: list[Any]) -> list[list[int]]:
-        """Micro-batches of pairs within ``micro_batch_tokens``: their tokens (varlen), else
-        their padded size (two sequences per pair, padded to the longest)."""
-        if self.varlen:
+    def _chunks(
+        self,
+        indices: Any,
+        pairs: list[Any],
+        media: list[tuple[tuple[MediaItem, ...], tuple[MediaItem, ...]]],
+    ) -> list[list[int]]:
+        """Micro-batches of pairs within ``micro_batch_tokens``: their tokens (varlen, text-only),
+        else their padded size (two sequences per pair, padded to the longest, plus media caps)."""
+        idx_list = list(indices)
+        has_media = any(media[i][0] or media[i][1] for i in idx_list)
+        if self.varlen and not has_media:
             lengths = [len(c[0]) + len(r[0]) for c, r in pairs]
-            return tc.chunk_by_tokens(indices, lengths, self.micro_batch_tokens, padded=False)
+            return tc.chunk_by_tokens(idx_list, lengths, self.micro_batch_tokens, padded=False)
         lengths = [max(len(c[0]), len(r[0])) for c, r in pairs]
-        return tc.chunk_by_tokens(indices, lengths, max(1, self.micro_batch_tokens // 2))
+        budget = max(1, self.micro_batch_tokens // 2)
+        if not has_media:
+            return tc.chunk_by_tokens(idx_list, lengths, budget)
+        media_counts = [
+            (
+                sum(1 for m in (*cm, *rm) if m.kind == "image"),
+                sum(1 for m in (*cm, *rm) if m.kind == "audio"),
+            )
+            for cm, rm in media
+        ]
+        groups = group_mm_rows([[i] for i in idx_list], lengths, media_counts, budget)
+        return [[row[0] for row in grp] for grp in groups]
 
-    def _score_reference(self, split: str, pairs: list[Any]) -> None:
-        for chunk in self._chunks(range(len(pairs)), pairs):
-            self._reference(split, chunk, pairs, adapter=True)
+    def _score_reference(
+        self,
+        split: str,
+        pairs: list[Any],
+        media: list[tuple[tuple[MediaItem, ...], tuple[MediaItem, ...]]],
+    ) -> None:
+        for chunk in self._chunks(range(len(pairs)), pairs, media):
+            self._reference(split, chunk, pairs, media, adapter=True)
 
     def _reference(
-        self, split: str, indices: list[int], pairs: list[Any], *, adapter: bool = False
+        self,
+        split: str,
+        indices: list[int],
+        pairs: list[Any],
+        media: list[tuple[tuple[MediaItem, ...], tuple[MediaItem, ...]]],
+        *,
+        adapter: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         missing = [i for i in indices if (split, i) not in self._ref_cache]
         if missing:
             seqs = [s for i in missing for s in pairs[i]]
+            seq_media = [m for i in missing for m in media[i]]
             with torch.no_grad(), contextlib.nullcontext() if adapter else self.model.disable_adapter():
-                logps = self._sequence_logps(seqs).tolist()
+                logps = self._sequence_logps(seqs, seq_media).tolist()
             for k, i in enumerate(missing):
                 self._ref_cache[(split, i)] = (logps[2 * k], logps[2 * k + 1])
         ref = [self._ref_cache[(split, i)] for i in indices]
@@ -213,12 +291,15 @@ class DPOTask(TorchTask):
 
     def _run(self, split: str, indices: list[int], *, grad: bool) -> dict[str, float]:
         pairs = self.train_pairs if split == "train" else self.eval_pairs
+        media = self.train_media if split == "train" else self.eval_media
         n = len(indices)
         totals = {"loss": 0.0, "margin": 0.0, "accuracy": 0.0, "chosen_reward": 0.0, "rejected_reward": 0.0}
-        for chunk in self._chunks(indices, pairs):
-            ref_c, ref_r = self._reference(split, chunk, pairs)
+        for chunk in self._chunks(indices, pairs, media):
+            ref_c, ref_r = self._reference(split, chunk, pairs, media)
             with torch.set_grad_enabled(grad):
-                logps = self._sequence_logps([s for i in chunk for s in pairs[i]])
+                seqs = [s for i in chunk for s in pairs[i]]
+                seq_media = [m for i in chunk for m in media[i]]
+                logps = self._sequence_logps(seqs, seq_media)
                 pol_c, pol_r = logps[0::2], logps[1::2]
                 losses, margins = dpo_loss(pol_c, pol_r, ref_c, ref_r, self.beta)
                 loss = losses.sum() / n
@@ -260,10 +341,17 @@ class DPOTask(TorchTask):
             "reference_model": self.reference_model,
             "max_seq_len": self.max_len,
             "adapter": {**self.lora, "kind": "lora"},
+            "modalities": [m for m in ("text", "image", "audio") if m in self.observed_modalities],
         }
 
     def final_report(self) -> dict[str, Any]:
         result = self.evaluate()
+        warnings = [] if result else ["No held-out pairs: preference_accuracy is null."]
+        if self.skipped_media_truncated:
+            warnings.append(
+                f"{self.skipped_media_truncated} multimodal pairs exceeded max_seq_len {self.max_len} "
+                "and could not be truncated without splitting media tokens, so they were skipped."
+            )
         report: dict[str, Any] = {
             "preference_accuracy": None if result is None else result.score,
             "eval_loss": None if result is None else result.metrics["eval_loss"],
@@ -272,8 +360,9 @@ class DPOTask(TorchTask):
             "train_pairs": len(self.train_pairs),
             "eval_pairs": len(self.eval_pairs),
             "dropped_records": self.dropped,
+            "skipped_media_truncated": self.skipped_media_truncated,
             "truncated": self.truncated,
-            "warnings": [] if result else ["No held-out pairs: preference_accuracy is null."],
+            "warnings": warnings,
         }
         return report
 
