@@ -1,7 +1,16 @@
-import { Client, Pool } from "pg";
+import { Pool } from "pg";
 
+import {
+  createMemoryNotifyBus,
+  createMemoryWorkerPresence,
+  MemoryCacheBackend,
+  type CacheBackend,
+  type NotifyBus,
+  type WorkerPresence,
+} from "../../cache/index.js";
 import type { Clock } from "../../clock.js";
 import { log } from "../../telemetry/log.js";
+import { watchPool } from "../../telemetry/metrics.js";
 import { migrate } from "../migrate.js";
 import type { Repositories, Store } from "../types.js";
 import { createArtifactRepository } from "./artifacts.js";
@@ -11,14 +20,13 @@ import { createEvalRepository } from "./evals.js";
 import { createJobRepository } from "./jobs.js";
 import { createMediaRepository } from "./media.js";
 import { createImportJobRepository, createRunRepository } from "./runs.js";
-import { createTrainerRepository } from "./trainers.js";
 import { createSecretRepository, createSourceRepository } from "./sources.js";
 import { createTelemetryRepository } from "./telemetry.js";
-import { createUsageRepository } from "./usage.js";
-import { createWorkspaceRepository } from "./workspaces.js";
-import { createWorkerTokenRepository } from "./worker-tokens.js";
 import { postgresConnection } from "./tls.js";
-import { watchPool } from "../../telemetry/metrics.js";
+import { createTrainerRepository } from "./trainers.js";
+import { createUsageRepository } from "./usage.js";
+import { createWorkerTokenRepository } from "./worker-tokens.js";
+import { createWorkspaceRepository } from "./workspaces.js";
 
 interface PostgresStoreOptions {
   connectionString: string;
@@ -27,8 +35,12 @@ interface PostgresStoreOptions {
   schema?: string;
   /** Client-side bound on one query (default QUERY_TIMEOUT_MS); tests shorten it. */
   queryTimeoutMs?: number;
-  /** How often a LISTEN connection proves it is alive (default LISTEN_PING_MS). */
-  listenPingMs?: number;
+  /** Shared cache backend for read-through auth/token caches (defaults to memory). */
+  cache?: CacheBackend | undefined;
+  /** Ephemeral worker presence + heartbeat stats backend (defaults to memory). */
+  workers?: WorkerPresence | undefined;
+  /** Cross-replica post-commit wake-up bus (defaults to memory). */
+  notify?: NotifyBus | undefined;
 }
 
 const SCHEMA_RE = /^[a-z_][a-z0-9_]{0,62}$/;
@@ -52,12 +64,6 @@ const POOL_TIMEOUTS = {
 const STATEMENT_TIMEOUT_MS = 30_000;
 const QUERY_TIMEOUT_MS = STATEMENT_TIMEOUT_MS + 5_000;
 const IDLE_IN_TRANSACTION_TIMEOUT_MS = 60_000;
-/**
- * A LISTEN connection only reads, so a dead peer that sent no RST would go
- * unnoticed for the kernel's keepalive (minutes): it runs `SELECT 1` this
- * often and counts as lost when that fails.
- */
-const LISTEN_PING_MS = 30_000;
 
 /**
  * PostgreSQL-backed Store. Repositories share one pool; `transaction` runs on
@@ -94,26 +100,30 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
   const unwatch = watchPool(pool);
   const db = createDb(pool);
   const { clock } = options;
+  const cache = options.cache ?? new MemoryCacheBackend({ clock });
+  const workers = options.workers ?? createMemoryWorkerPresence(clock);
+  const notify = options.notify ?? createMemoryNotifyBus();
+
   const repos: Repositories = {
-    apiKeys: createApiKeyRepository(db, clock),
+    apiKeys: createApiKeyRepository(db, clock, cache),
     datasets: createDatasetRepository(db, clock),
-    jobs: createJobRepository(db, clock),
-    imports: createImportJobRepository(db, clock),
-    runs: createRunRepository(db, clock),
-    trainers: createTrainerRepository(db, clock),
+    jobs: createJobRepository(db, clock, workers, notify),
+    imports: createImportJobRepository(db, clock, workers, notify),
+    runs: createRunRepository(db, clock, workers, notify),
+    trainers: createTrainerRepository(db, clock, workers, notify),
     media: createMediaRepository(db, clock),
     artifacts: createArtifactRepository(db, clock),
-    evals: createEvalRepository(db, clock),
+    evals: createEvalRepository(db, clock, workers, notify),
     usage: createUsageRepository(db, clock),
     secrets: createSecretRepository(db, clock),
     sources: createSourceRepository(db, clock),
-    workerTokens: createWorkerTokenRepository(db),
+    workerTokens: createWorkerTokenRepository(db, clock, cache),
     workspaces: createWorkspaceRepository(db),
   };
 
   return {
     ...repos,
-    telemetry: createTelemetryRepository(db),
+    telemetry: createTelemetryRepository(db, workers),
     transaction: (fn) => db.atomic(fn),
     migrate: async () => {
       // Its own connection: the serving pool's client-side query timeout
@@ -157,57 +167,6 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
               [[...keys]],
             )
           ).map((r) => r.key),
-    listen: async (channel, onPayload, onLost) => {
-      if (!/^[a-z_][a-z0-9_]*$/.test(channel)) {
-        throw new Error(`Invalid channel name '${channel}'.`);
-      }
-      const pingMs = options.listenPingMs ?? LISTEN_PING_MS;
-      const client = new Client({
-        ...connection,
-        ...POOL_TIMEOUTS,
-        query_timeout: pingMs,
-      });
-      let open = true;
-      let ping: NodeJS.Timeout | undefined;
-      const lost = (error: Error) => {
-        if (!open) return;
-        open = false;
-        clearInterval(ping);
-        onLost(error);
-        // A dead peer never answers the terminate message: drop the socket.
-        void client.end().catch(() => undefined);
-        (
-          client as unknown as { connection?: { stream?: { destroy(): void } } }
-        ).connection?.stream?.destroy();
-      };
-      client.on("notification", (message) => {
-        if (message.channel === channel) onPayload(message.payload ?? "");
-      });
-      client.on("error", lost);
-      client.on("end", () => lost(new Error("LISTEN connection ended")));
-      try {
-        await client.connect();
-        await client.query(`LISTEN ${channel}`);
-      } catch (error) {
-        open = false;
-        await client.end().catch(() => undefined);
-        throw error;
-      }
-      ping = setInterval(() => {
-        client
-          .query("SELECT 1")
-          .catch((error: unknown) =>
-            lost(error instanceof Error ? error : new Error(String(error))),
-          );
-      }, pingMs);
-      ping.unref();
-
-      return async () => {
-        open = false;
-        clearInterval(ping);
-        await client.end().catch(() => undefined);
-      };
-    },
     close: () => {
       unwatch();
 

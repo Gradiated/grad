@@ -1,4 +1,5 @@
 import { createStaticWorkerAuth, type TrainerKey } from "../adapters.js";
+import type { CacheBackend } from "../cache/index.js";
 import type { Clock } from "../clock.js";
 import type { WorkerTokenRepository } from "../store/types.js";
 import type { WorkerAuthConfig } from "./config.js";
@@ -21,6 +22,7 @@ export const buildWorkerAuthenticator = (
     tokens: WorkerTokenRepository;
     clock: Clock;
     review?: TokenReviewer | undefined;
+    cacheBackend?: CacheBackend | undefined;
   },
 ): WorkerAuthenticator =>
   chainWorkerAuthenticators(
@@ -33,6 +35,7 @@ export const buildWorkerAuthenticator = (
             serviceAccounts: config.serviceAccounts,
             review: deps.review ?? inClusterTokenReviewer(),
             clock: deps.clock,
+            cacheBackend: deps.cacheBackend,
           });
         case "lease":
           return createLeaseWorkerAuth({

@@ -105,35 +105,6 @@ describe("Postgres black-holed (a failover that leaves dead peers, no RST)", () 
     }
     expect(after).toEqual(Array(8).fill("ok"));
   }, 40_000);
-
-  it("a LISTEN connection behind the black hole counts as lost (the SSE hub listens again)", async () => {
-    const url = new URL(postgresUrl());
-    proxy = await startTcpProxy(url.hostname, Number(url.port));
-    url.host = proxy.address;
-    store = createPostgresStore({
-      connectionString: url.toString(),
-      clock: new ManualClock(),
-      schema: await fileSchemaName(),
-      queryTimeoutMs: 1_000,
-      listenPingMs: 300,
-    });
-    let lostAt = 0;
-    const stop = await store.listen(
-      "grad_chaos_probe",
-      () => undefined,
-      () => {
-        lostAt = Date.now();
-      },
-    );
-    await sleep(700);
-    expect(lostAt).toBe(0); // a healthy LISTEN stays up
-    const holed = Date.now();
-    proxy.blackhole();
-    for (let i = 0; i < 40 && lostAt === 0; i += 1) await sleep(100);
-    expect(lostAt).toBeGreaterThan(0);
-    expect(lostAt - holed).toBeLessThan(2_000);
-    await stop();
-  });
 });
 
 describe("migrations under the pool's statement_timeout (MIGRATE_ON_BOOT)", () => {

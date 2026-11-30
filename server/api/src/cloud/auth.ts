@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 
 import type { AuthAdapter, AuthPrincipal } from "../adapters.js";
+import {
+  MemoryCacheBackend,
+  ReadThroughCache,
+  type CacheBackend,
+} from "../cache/index.js";
 import type { Clock } from "../clock.js";
 import { ApiError } from "../errors.js";
 import { log } from "../telemetry/log.js";
@@ -27,6 +32,7 @@ interface CloudAuthOptions {
   /** Worker credentials are grad-local (static, Kubernetes, lease) and never touch the view. */
   workers: WorkerAuthenticator;
   cache?: {
+    backend?: CacheBackend | undefined;
     positiveTtlMs?: number;
     negativeTtlMs?: number;
     /** With the view unreachable, a key's last answer is reused this long (default 5 min). */
@@ -35,16 +41,9 @@ interface CloudAuthOptions {
   };
 }
 
-interface CacheEntry {
-  principal: AuthPrincipal | null;
-  /** A key whose principal is not active (403). */
-  refused?: ApiError | undefined;
-  expiresAt: number;
-  /** Until when the answer may stand in for an unreachable view. */
-  staleUntil: number;
-  /** The key's own `expires_at` (ms), never served past. */
-  keyExpiresAt: number | null;
-}
+type CloudAuthCached =
+  | { kind: "ok"; principal: AuthPrincipal; keyExpiresAtMs: number | null }
+  | { kind: "suspended" };
 
 const keySuspended = () =>
   new ApiError(
@@ -109,36 +108,25 @@ export const createCloudAuth = (options: CloudAuthOptions): AuthAdapter => {
   const negativeTtlMs = options.cache?.negativeTtlMs ?? 5_000;
   const staleTtlMs = options.cache?.staleTtlMs ?? 300_000;
   const maxEntries = options.cache?.maxEntries ?? 10_000;
-  const cache = new Map<string, CacheEntry>();
-  const inFlight = new Map<string, Promise<AuthPrincipal | null>>();
 
-  const remember = (
-    key: string,
-    principal: AuthPrincipal | null,
-    refused?: ApiError,
-    keyExpiresAt: Date | null = null,
-  ): void => {
-    const now = clock.now().getTime();
-    const ttl = principal ? positiveTtlMs : negativeTtlMs;
-    cache.delete(key);
-    cache.set(key, {
-      principal,
-      refused,
-      // A key expiring sooner is looked up again then (and found expired).
-      expiresAt: Math.min(now + ttl, keyExpiresAt?.getTime() ?? Infinity),
-      staleUntil: now + staleTtlMs,
-      keyExpiresAt: keyExpiresAt?.getTime() ?? null,
-    });
-    while (cache.size > maxEntries) {
-      const oldest = cache.keys().next().value as string;
-      cache.delete(oldest);
-    }
-  };
+  const cache = new ReadThroughCache<CloudAuthCached>({
+    namespace: "cloud-auth",
+    backend:
+      options.cache?.backend ?? new MemoryCacheBackend({ clock, maxEntries }),
+    clock,
+    ttlMs: positiveTtlMs,
+    ttlFor: (entry) => (entry.kind === "ok" ? positiveTtlMs : negativeTtlMs),
+    negativeTtlMs,
+    staleTtlMs,
+    maxStaleEntries: maxEntries,
+    serveStaleOnError: isUnavailable,
+    expiresAt: (entry) => (entry.kind === "ok" ? entry.keyExpiresAtMs : null),
+    onHit: () => metrics.authCache.inc({ mode: "cloud_key", result: "hit" }),
+    onMiss: () => metrics.authCache.inc({ mode: "cloud_key", result: "miss" }),
+    onStale: () => metrics.cloudAuthLookups.inc({ result: "stale" }),
+  });
 
-  const lookup = async (
-    digest: Buffer,
-    key: string,
-  ): Promise<AuthPrincipal | null> => {
+  const lookup = async (digest: Buffer): Promise<CloudAuthCached | null> => {
     let row: AuthViewRow | null;
     try {
       row = await view.find(digest);
@@ -151,48 +139,28 @@ export const createCloudAuth = (options: CloudAuthOptions): AuthAdapter => {
     }
     if (row && row.status !== "active") {
       metrics.cloudAuthLookups.inc({ result: "inactive" });
-      const refused = keySuspended();
-      remember(key, null, refused);
-      throw refused;
+
+      return { kind: "suspended" };
     }
     const principal = row ? principalOfRow(row, clock.now()) : null;
     metrics.cloudAuthLookups.inc({ result: principal ? "found" : "not_found" });
-    remember(key, principal, undefined, row?.expires_at ?? null);
+    if (!principal) return null;
 
-    return principal;
+    return {
+      kind: "ok",
+      principal,
+      keyExpiresAtMs: row?.expires_at ? row.expires_at.getTime() : null,
+    };
   };
 
   const apiKey = async (token: string): Promise<AuthPrincipal | null> => {
     const digest = createHash("sha256").update(token).digest();
     const key = digest.toString("hex");
-    const hit = cache.get(key);
-    if (hit && hit.expiresAt > clock.now().getTime()) {
-      metrics.authCache.inc({ mode: "cloud_key", result: "hit" });
-      // Refresh recency: the LRU evicts the least recently used key.
-      cache.delete(key);
-      cache.set(key, hit);
-      if (hit.refused) throw hit.refused;
-      return hit.principal;
-    }
-    metrics.authCache.inc({ mode: "cloud_key", result: "miss" });
-    // Concurrent requests with one key share one query.
-    let pending = inFlight.get(key);
-    if (!pending) {
-      pending = lookup(digest, key).finally(() => inFlight.delete(key));
-      inFlight.set(key, pending);
-    }
+    const entry = await cache.get(key, () => lookup(digest));
+    if (!entry) return null;
+    if (entry.kind === "suspended") throw keySuspended();
 
-    try {
-      return await pending;
-    } catch (error) {
-      const now = clock.now().getTime();
-      if (!hit || !isUnavailable(error) || hit.staleUntil <= now) throw error;
-      // The view is down: its last answer stands (revocations apply when it is back).
-      metrics.cloudAuthLookups.inc({ result: "stale" });
-      if (hit.refused) throw hit.refused;
-      if (hit.keyExpiresAt !== null && hit.keyExpiresAt <= now) return null;
-      return hit.principal;
-    }
+    return entry.principal;
   };
 
   return {

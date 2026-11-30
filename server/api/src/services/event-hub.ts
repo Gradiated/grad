@@ -1,5 +1,6 @@
 import { AsyncResource } from "node:async_hooks";
 
+import type { NotifyBus } from "../cache/index.js";
 import type { Clock } from "../clock.js";
 import type { JobEvent, Store } from "../store/types.js";
 import { log } from "../telemetry/log.js";
@@ -12,12 +13,10 @@ import { isSettled } from "./jobs.js";
  * last seq; the hub fetches new events for all subscribed jobs in one query
  * (per JOBS_PER_QUERY jobs) and queues them on each subscription.
  *
- * It fetches when Postgres NOTIFYs `grad_job_events` with a job id (migration
- * 0004's triggers fire on every event insert and on job status/worker
- * changes), and on a safety poll of every subscribed job (`pollMs`), which
- * delivers whatever a missed notification (a dropped LISTEN connection, a
- * transaction-mode pooler) would have. Postgres stays the source of truth, so
- * events written through any replica reach streams on every replica.
+ * Wake-ups arrive per-job over `NotifyBus` (Redis Pub/Sub when `REDIS_URL` is
+ * set, or in-process memory otherwise), published post-commit by the store.
+ * A safety poll (`pollMs`) still covers any missed wake-up across a Redis
+ * reconnect. Postgres stays the durable source of truth.
  */
 
 /** Rows per job per fetch; a subscription with this many queued is skipped until it drains. */
@@ -26,8 +25,6 @@ export const HUB_BATCH = 500;
 const JOBS_PER_QUERY = 100;
 /** Fetches start at most this often, however fast notifications arrive. */
 const MIN_FETCH_GAP_MS = 25;
-const RELISTEN_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
-const CHANNEL = "grad_job_events";
 
 interface HubBatch {
   /** New events of every type, ascending by seq. */
@@ -68,18 +65,21 @@ interface EventHubOptions {
   /** Safety poll interval (SSE_POLL_MS). */
   pollMs: number;
   clock: Clock;
+  notify: NotifyBus;
 }
 
 export const createEventHub = (
-  store: Pick<Store, "jobs" | "listen">,
+  store: Pick<Store, "jobs">,
   options: EventHubOptions,
 ): EventHub => {
+  const { notify } = options;
   const jobs = new Map<string, Set<Sub>>();
+  const topicUnsubs = new Map<string, () => void>();
   const dirty = new Set<string>();
   // Highest seq fetched per job: rows above it are live (timed on
   // grad_sse_dispatch_latency_seconds), rows below are a backfill.
   const fetched = new Map<string, number>();
-  // Ticks and the listener run in the hub's own async context, not in that
+  // Ticks and notifications run in the hub's own async context, not in that
   // of the request whose subscription started them.
   const detached = new AsyncResource("grad-event-hub");
   let closed = false;
@@ -89,10 +89,8 @@ export const createEventHub = (
   let timer: NodeJS.Timeout | null = null;
   let lastFetch = 0;
   let poller: NodeJS.Timeout | null = null;
-  let unlisten: (() => Promise<void>) | null = null;
-  let listening = false;
-  let relistens = 0;
-  let relistenTimer: NodeJS.Timeout | null = null;
+  let unwatchConn: (() => void) | null = null;
+  let started = false;
 
   const wake = (sub: Sub) => {
     const fn = sub.wake;
@@ -210,66 +208,21 @@ export const createEventHub = (
     }
   };
 
-  const relisten = () => {
-    if (closed || relistenTimer) return;
-    const delay =
-      RELISTEN_MS[Math.min(relistens, RELISTEN_MS.length - 1)] ?? 30_000;
-    relistens += 1;
-    relistenTimer = setTimeout(() => {
-      relistenTimer = null;
-      detached.runInAsyncScope(() => void startListening());
-    }, delay);
-    relistenTimer.unref();
-  };
-
-  const startListening = async () => {
-    if (closed) return;
-    try {
-      const close = await store.listen(
-        CHANNEL,
-        (jobId) => {
-          metrics.sseHubNotifications.inc();
-          if (!jobs.has(jobId)) return;
-          dirty.add(jobId);
-          schedule(false);
-        },
-        (error) => {
-          listening = false;
-          unlisten = null;
-          metrics.sseHubListening.set(0);
-          log("warn", "event hub LISTEN connection lost", {
-            error: error.message,
-          });
-          relisten();
-        },
-      );
-      if (closed) {
-        await close();
-        return;
-      }
-      unlisten = close;
-      listening = true;
-      relistens = 0;
-      metrics.sseHubListening.set(1);
-      // Whatever was written while not listening.
-      schedule(true);
-    } catch (error) {
-      log("warn", "event hub LISTEN failed; streams use the safety poll", {
-        error,
-      });
-      relisten();
-    }
-  };
-
-  let started = false;
   const start = () => {
     if (started) return;
     started = true;
+    metrics.sseHubListening.set(notify.isConnected() ? 1 : 0);
+    unwatchConn = notify.onConnectionChange((connected) => {
+      metrics.sseHubListening.set(connected ? 1 : 0);
+      if (connected && jobs.size > 0) {
+        // Catch up on anything written while disconnected.
+        detached.runInAsyncScope(() => schedule(true));
+      }
+    });
     poller = setInterval(() => {
       if (jobs.size > 0) detached.runInAsyncScope(() => schedule(true));
     }, options.pollMs);
     poller.unref();
-    detached.runInAsyncScope(() => void startListening());
   };
 
   const remove = (sub: Sub) => {
@@ -282,6 +235,9 @@ export const createEventHub = (
       jobs.delete(sub.jobId);
       dirty.delete(sub.jobId);
       fetched.delete(sub.jobId);
+      const unsub = topicUnsubs.get(sub.jobId);
+      topicUnsubs.delete(sub.jobId);
+      unsub?.();
     }
     wake(sub);
   };
@@ -298,9 +254,19 @@ export const createEventHub = (
       };
       if (!closed) {
         start();
-        const subs = jobs.get(jobId) ?? new Set<Sub>();
+        let subs = jobs.get(jobId);
+        if (!subs) {
+          subs = new Set<Sub>();
+          jobs.set(jobId, subs);
+          const unsub = notify.subscribe("job", jobId, () => {
+            metrics.sseHubNotifications.inc();
+            if (!jobs.has(jobId)) return;
+            dirty.add(jobId);
+            detached.runInAsyncScope(() => schedule(false));
+          });
+          topicUnsubs.set(jobId, unsub);
+        }
         subs.add(sub);
-        jobs.set(jobId, subs);
         dirty.add(jobId);
         detached.runInAsyncScope(() => schedule(false));
       }
@@ -346,14 +312,14 @@ export const createEventHub = (
       closed = true;
       if (timer) clearTimeout(timer);
       if (poller) clearInterval(poller);
-      if (relistenTimer) clearTimeout(relistenTimer);
+      unwatchConn?.();
+      unwatchConn = null;
       for (const subs of [...jobs.values()])
         for (const sub of [...subs]) remove(sub);
+      for (const unsub of topicUnsubs.values()) unsub();
+      topicUnsubs.clear();
       dirty.clear();
-      if (listening) metrics.sseHubListening.set(0);
-      listening = false;
-      await unlisten?.();
-      unlisten = null;
+      metrics.sseHubListening.set(0);
     },
   };
 };

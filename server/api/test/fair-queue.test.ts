@@ -338,12 +338,11 @@ describe("fair claims (store)", () => {
     expect(
       (await store.telemetry.snapshot(now, { byWorkspace: false })).unfit,
     ).toBe(1);
-    // Unseen for a minute and holding no lease: offline, then forgotten.
+    // Unseen for a minute and holding no lease: offline automatically (no PG prune needed).
     clock.advanceSeconds(61);
     expect(
       (await store.jobs.queueSnapshot("train", [], clock.now())).workerGpus,
     ).toEqual([]);
-    expect(await store.jobs.pruneWorkers(clock.now())).toBe(2);
   });
 
   it("gauges: jobs held back by a cap, and the fair-share wait", async () => {

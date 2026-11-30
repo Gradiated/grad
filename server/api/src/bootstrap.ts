@@ -13,6 +13,7 @@ import { createJwtVerifier } from "./cloud/jwt.js";
 import { createKmsKeyWrapper } from "./cloud/kms.js";
 import { createCloudPrices, pricedCatalog } from "./cloud/prices.js";
 import { createCloudTracesAdapter } from "./cloud/traces.js";
+import { createEphemeralRuntime } from "./cache/index.js";
 import { createModelCatalog } from "./catalog.js";
 import { createDbAnchoredClock } from "./clock.js";
 import { resolveSettings, type AppDependencies } from "./deps.js";
@@ -21,7 +22,6 @@ import { assertMigrated } from "./migrations.js";
 import { resolveUiBundle, type UiBundle } from "./ui.js";
 import { S3ObjectStore } from "./storage/s3.js";
 import { createSecretsCipher } from "./secrets.js";
-import { createOpStreamBus } from "./services/op-stream-bus.js";
 import { createPostgresStore } from "./store/postgres/index.js";
 import { log } from "./telemetry/log.js";
 import { instrumentObjectStore } from "./telemetry/storage.js";
@@ -31,9 +31,17 @@ export const buildDependencies = async (
   env: ServerEnvironment,
 ): Promise<AppDependencies> => {
   const clock = createDbAnchoredClock();
+  const ephemeral = createEphemeralRuntime({
+    redisUrl: env.REDIS_URL,
+    caFile: env.REDIS_CA_FILE,
+    clock,
+  });
   const store = createPostgresStore({
     connectionString: env.DATABASE_URL,
     clock,
+    cache: ephemeral.cache,
+    workers: ephemeral.workers,
+    notify: ephemeral.notify,
   });
   if (env.MIGRATE_ON_BOOT) await store.migrate();
   else await assertMigrated(env.DATABASE_URL);
@@ -62,6 +70,7 @@ export const buildDependencies = async (
     staticKeys: trainerKeysOf(trainerKeyHash, env.trainerKeys),
     tokens: store.workerTokens,
     clock,
+    cacheBackend: ephemeral.cache,
   });
   const jwt =
     env.AUTH_MODE === "cloud" && env.GRAD_CLOUD_JWKS_URL
@@ -79,6 +88,7 @@ export const buildDependencies = async (
           jwt: jwt as NonNullable<typeof jwt>,
           workers,
           clock,
+          cache: { backend: ephemeral.cache },
         })
       : env.AUTH_MODE === "api_key"
         ? createLocalApiKeyAuth({
@@ -115,16 +125,12 @@ export const buildDependencies = async (
   // The first price list before serving; an outage keeps going (creates 503).
   await prices?.refresh(true);
 
-  const opStreamBus = createOpStreamBus({
-    redisUrl: env.REDIS_URL,
-    caFile: env.REDIS_CA_FILE,
-  });
-
   return {
     store,
     storage,
     ui,
-    opStreamBus,
+    ephemeral,
+    opStreamBus: ephemeral.opStreamBus,
     auth,
     jwt,
     prices,
@@ -134,6 +140,7 @@ export const buildDependencies = async (
           token: env.CLOUD_SERVICE_TOKEN as string,
           prices,
           clock,
+          cacheBackend: ephemeral.cache,
           gatewayBillsEvals: env.GRAD_CLOUD_GATEWAY_URL !== undefined,
         })
       : createNoopBillingAdapter(),

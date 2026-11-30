@@ -1,4 +1,5 @@
 import type { AuthAdapter, BillingAdapter, TracesAdapter } from "./adapters.js";
+import type { EphemeralRuntime } from "./cache/index.js";
 import type { EvalModelResolver } from "./cloud/gateway.js";
 import type { JwtVerifier } from "./cloud/jwt.js";
 import type { CloudPrices } from "./cloud/prices.js";
@@ -161,6 +162,8 @@ export interface AppDependencies {
   traces?: TracesAdapter | null | undefined;
   /** The built web UI, served at `/` (null or absent: UI disabled or not built). */
   ui?: UiBundle | null | undefined;
-  /** Ephemeral stream bus for trainer sample SSE (defaults to in-memory when omitted). */
+  /** Ephemeral stream bus for trainer sample SSE (defaults to `ephemeral.opStreamBus` or in-memory). */
   opStreamBus?: OpStreamBus | undefined;
+  /** Shared ephemeral Redis/Valkey (or in-memory) runtime for cache, worker presence, pub/sub, and leader locks. */
+  ephemeral?: EphemeralRuntime | undefined;
 }

@@ -1,3 +1,4 @@
+import type { NotifyBus, WorkerPresence } from "../../cache/index.js";
 import type { Clock } from "../../clock.js";
 import { decodeCursor, toPage } from "../cursor.js";
 import type { EvalRecord, EvalRepository, EvalResultRow } from "../types.js";
@@ -16,10 +17,17 @@ const toResult = (r: Row): EvalResultRow => ({
   record: (r.record ?? {}) as EvalResultRow["record"],
 });
 
-export const createEvalRepository = (db: Db, clock: Clock): EvalRepository => {
+export const createEvalRepository = (
+  db: Db,
+  clock: Clock,
+  workers?: WorkerPresence,
+  notify?: NotifyBus,
+): EvalRepository => {
   const repo = createJobBackedRepository<EvalRecord>(db, clock, {
     kind: "eval",
     table: "grad_evals",
+    workers,
+    notify,
     types: {
       json: new Set([
         "models",

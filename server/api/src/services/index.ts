@@ -1,4 +1,6 @@
+import { createEphemeralRuntime, ReadThroughCache } from "../cache/index.js";
 import type { AppDependencies } from "../deps.js";
+import type { TelemetrySnapshot } from "../store/types.js";
 import {
   createArtifactImportService,
   type ArtifactImportService,
@@ -19,7 +21,7 @@ import { createImportService, type ImportService } from "./imports.js";
 import { createJobQueue, type JobQueue } from "./jobs.js";
 import { createMaintenance, type Maintenance } from "./maintenance.js";
 import { createMediaService, type MediaService } from "./media.js";
-import { createMemoryOpStreamBus, type OpStreamBus } from "./op-stream-bus.js";
+import type { OpStreamBus } from "./op-stream-bus.js";
 import { createRunLifecycle, type RunLifecycle } from "./runs.js";
 import {
   createTrainerSignals,
@@ -90,12 +92,19 @@ export const createServices = (deps: AppDependencies): Services => {
     checkpoints,
     secrets,
   });
-  const trainerSignals = createTrainerSignals(deps.store);
-  const opStreamBus = deps.opStreamBus ?? createMemoryOpStreamBus();
+  const ephemeral =
+    deps.ephemeral ??
+    createEphemeralRuntime({
+      clock: deps.clock,
+      opStreamBus: deps.opStreamBus,
+    });
+  const trainerSignals = createTrainerSignals(ephemeral.notify);
+  const opStreamBus = deps.opStreamBus ?? ephemeral.opStreamBus;
   const trainers = createTrainerService(deps, {
     uploads,
     signals: trainerSignals,
     opStreamBus,
+    cacheBackend: ephemeral.cache,
   });
   const media = createMediaService(deps);
   const queue = createJobQueue(deps, {
@@ -104,15 +113,26 @@ export const createServices = (deps: AppDependencies): Services => {
     eval: evals.handler,
     trainer: trainers.handler,
   });
+  const telemetryCache =
+    ephemeral.mode === "redis"
+      ? new ReadThroughCache<TelemetrySnapshot>({
+          namespace: "telemetry",
+          backend: ephemeral.cache,
+          clock: deps.clock,
+          ttlMs: 10_000,
+        })
+      : undefined;
   const telemetry = createTelemetrySampler(deps.store, {
     workspaceLabel: deps.settings.metrics?.workspaceLabel === true,
     maxRunning: deps.settings.queue.maxRunning,
+    cache: telemetryCache,
   });
   const workspaces = createWorkspaceLifecycle(deps, { runs, evals, trainers });
   const maintenance = createMaintenance(deps, {
     trainers,
     workspaces,
     telemetry,
+    leader: ephemeral.leader,
     queue,
     runs,
     checkpoints,
@@ -146,6 +166,7 @@ export const createServices = (deps: AppDependencies): Services => {
     events: createEventHub(deps.store, {
       pollMs: deps.settings.ssePollMs,
       clock: deps.clock,
+      notify: ephemeral.notify,
     }),
   };
 };

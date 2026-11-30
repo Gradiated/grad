@@ -1,3 +1,4 @@
+import type { NotifyBus, WorkerPresence } from "../../cache/index.js";
 import type { Clock } from "../../clock.js";
 import type {
   ImportJobRecord,
@@ -28,11 +29,18 @@ const RUNS_FROM = `grad_jobs JOIN grad_runs USING (id)
   ${latestEvent("ph", "e.type = 'phase'")}
   ${latestEvent("it", "e.type = 'attempt' AND e.key = 'interrupted'")}`;
 
-export const createRunRepository = (db: Db, clock: Clock): RunRepository => {
+export const createRunRepository = (
+  db: Db,
+  clock: Clock,
+  workers?: WorkerPresence,
+  notify?: NotifyBus,
+): RunRepository => {
   const repo = createJobBackedRepository<RunRecord>(db, clock, {
     kind: "train",
     table: "grad_runs",
     from: RUNS_FROM,
+    workers,
+    notify,
     types: {
       json: new Set([
         "latest_metric",
@@ -119,10 +127,14 @@ export const createRunRepository = (db: Db, clock: Clock): RunRepository => {
 export const createImportJobRepository = (
   db: Db,
   clock: Clock,
+  workers?: WorkerPresence,
+  notify?: NotifyBus,
 ): ImportJobRepository => {
   const repo = createJobBackedRepository<ImportJobRecord>(db, clock, {
     kind: "import",
     table: null,
+    workers,
+    notify,
     types: { json: new Set(), timestamps: new Set() },
     map: (row) => ({ ...toJob(row), ...toImportPayload(row) }),
   });

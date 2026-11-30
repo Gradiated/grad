@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import pg from "pg";
 import { inject } from "vitest";
 
+import type { EphemeralRuntime } from "../../src/cache/index.js";
 import type { Clock } from "../../src/clock.js";
 import { migrate } from "../../src/store/migrate.js";
 import { createPostgresStore } from "../../src/store/postgres/index.js";
@@ -62,13 +63,19 @@ export interface TestStore {
 }
 
 /** A store over this test file's schema, emptied first. */
-export const createTestStore = async (clock: Clock): Promise<TestStore> => {
+export const createTestStore = async (
+  clock: Clock,
+  ephemeral?: EphemeralRuntime,
+): Promise<TestStore> => {
   fileSchema ??= migrateFileSchema();
   const { schema, truncate } = await fileSchema;
   const store = createPostgresStore({
     connectionString: postgresUrl(),
     clock,
     schema,
+    cache: ephemeral?.cache,
+    workers: ephemeral?.workers,
+    notify: ephemeral?.notify,
   });
   const client = new pg.Client({ connectionString: postgresUrl() });
   await client.connect();

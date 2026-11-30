@@ -1,9 +1,16 @@
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
 
-import { Redis } from "ioredis";
+import type { Redis } from "ioredis";
 
-import { log, redactSecrets } from "../telemetry/log.js";
+import {
+  closeRedisClient,
+  createRedisClient,
+  sanitizeRedisError,
+  validateRedisUrl,
+} from "../cache/backend.js";
+import { log } from "../telemetry/log.js";
+
+export { validateRedisUrl };
 
 /** One streaming token delta (or an internal `eof` wake-up marker). */
 export interface StreamChunk {
@@ -21,8 +28,19 @@ export interface StreamEntry {
   chunk: StreamChunk;
 }
 
+export interface AppendChunkOptions {
+  /** Optional 1-based monotonic start sequence for atomic cross-replica dedup. */
+  startSeq?: number | undefined;
+  /** Optional max total chunks accepted for this op across all batches. */
+  maxChunks?: number | undefined;
+}
+
 export interface OpStreamBus {
-  append(opId: string, chunks: readonly StreamChunk[]): Promise<string[]>;
+  append(
+    opId: string,
+    chunks: readonly StreamChunk[],
+    options?: AppendChunkOptions,
+  ): Promise<string[]>;
   read(
     opId: string,
     afterId: string,
@@ -38,10 +56,70 @@ export const DEFAULT_OP_STREAM_READ_COUNT = 64;
 export const DEFAULT_MEMORY_MAX_OPS = 4_096;
 
 const STREAM_KEY_PREFIX = "grad:op-stream:";
+const STATE_KEY_PREFIX = "grad:op-stream-seq:";
 const REDIS_STREAM_ID_RE = /^(\d{1,20})-(\d{1,20})$/;
 const UINT64_MAX = 0xffff_ffff_ffff_ffffn;
 const MAX_IDLE_READERS = 16;
 const CLOSE_EVENT = "__close__";
+
+/**
+ * Atomic cross-replica `start_seq` deduplication + `maxChunks` cap + `XADD` + `EXPIRE`.
+ *
+ * KEYS[1] = stream key (`grad:op-stream:<opId>`)
+ * KEYS[2] = state hash key (`grad:op-stream-seq:<opId>`)
+ * ARGV[1] = maxLen (string for XADD MAXLEN ~)
+ * ARGV[2] = ttlSeconds
+ * ARGV[3] = startSeq ("-1" when omitted)
+ * ARGV[4] = maxChunks ("-1" when unbounded)
+ * ARGV[5..] = JSON-serialized StreamChunk payloads
+ */
+const APPEND_DEDUP_LUA = `
+local streamKey = KEYS[1]
+local stateKey = KEYS[2]
+local maxLen = ARGV[1]
+local ttl = tonumber(ARGV[2])
+local startSeq = tonumber(ARGV[3])
+local maxChunks = tonumber(ARGV[4])
+
+local cur = redis.call("HMGET", stateKey, "maxSeq", "count")
+local maxSeq = tonumber(cur[1]) or 0
+local count = tonumber(cur[2]) or 0
+
+local ids = {}
+local n = #ARGV - 4
+
+if startSeq >= 0 then
+  for i = 1, n do
+    local seq = startSeq + (i - 1)
+    if seq > maxSeq and (maxChunks < 0 or seq <= maxChunks) then
+      local id = redis.call("XADD", streamKey, "MAXLEN", "~", maxLen, "*", "payload", ARGV[4 + i])
+      table.insert(ids, id)
+      maxSeq = seq
+      count = count + 1
+    end
+  end
+else
+  for i = 1, n do
+    if maxChunks >= 0 and count >= maxChunks then
+      break
+    end
+    local id = redis.call("XADD", streamKey, "MAXLEN", "~", maxLen, "*", "payload", ARGV[4 + i])
+    table.insert(ids, id)
+    count = count + 1
+    if count > maxSeq then
+      maxSeq = count
+    end
+  end
+end
+
+if #ids > 0 then
+  redis.call("HSET", stateKey, "maxSeq", tostring(maxSeq), "count", tostring(count))
+  redis.call("EXPIRE", streamKey, ttl)
+  redis.call("EXPIRE", stateKey, ttl)
+end
+
+return ids
+`;
 
 /** True iff `value` is a valid Redis/Valkey Stream ID (`<u64>-<u64>`). */
 export const isValidRedisStreamId = (value: string): boolean => {
@@ -49,34 +127,6 @@ export const isValidRedisStreamId = (value: string): boolean => {
   if (!match?.[1] || !match[2]) return false;
 
   return BigInt(match[1]) <= UINT64_MAX && BigInt(match[2]) <= UINT64_MAX;
-};
-
-export const validateRedisUrl = (raw: string): URL => {
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    throw new Error("REDIS_URL must be a valid redis:// or rediss:// URL.");
-  }
-  if (
-    (parsed.protocol !== "redis:" && parsed.protocol !== "rediss:") ||
-    !parsed.hostname
-  ) {
-    throw new Error("REDIS_URL must be a valid redis:// or rediss:// URL.");
-  }
-
-  return parsed;
-};
-
-const sanitizeError = (error: unknown): Error => {
-  if (error instanceof Error) {
-    const clean = new Error(redactSecrets(error.message));
-    clean.name = error.name;
-
-    return clean;
-  }
-
-  return new Error(redactSecrets(String(error)));
 };
 
 const parseMemoryAfterSeq = (afterId: string): number => {
@@ -143,6 +193,8 @@ const parseXReadEntries = (raw: RawXReadResponse): StreamEntry[] => {
 interface MemoryBucket {
   entries: StreamEntry[];
   nextSeq: number;
+  maxClientSeq: number;
+  acceptedCount: number;
   expiresAt: number;
 }
 
@@ -202,7 +254,7 @@ export const createMemoryOpStreamBus = (
   };
 
   return {
-    append: async (opId, chunks) => {
+    append: async (opId, chunks, appendOptions) => {
       if (closed || chunks.length === 0) return [];
       const t = now();
       let bucket = buckets.get(opId);
@@ -219,7 +271,13 @@ export const createMemoryOpStreamBus = (
             buckets.delete(oldest);
           }
         }
-        bucket = { entries: [], nextSeq: 0, expiresAt: t + ttlMs };
+        bucket = {
+          entries: [],
+          nextSeq: 0,
+          maxClientSeq: 0,
+          acceptedCount: 0,
+          expiresAt: t + ttlMs,
+        };
       } else {
         buckets.delete(opId);
         bucket.expiresAt = t + ttlMs;
@@ -227,12 +285,58 @@ export const createMemoryOpStreamBus = (
       buckets.set(opId, bucket);
 
       const ids: string[] = [];
-      for (const chunk of chunks) {
-        bucket.nextSeq += 1;
-        const id = String(bucket.nextSeq);
-        bucket.entries.push({ id, chunk });
-        ids.push(id);
+      const tracked =
+        appendOptions !== undefined &&
+        (appendOptions.startSeq !== undefined ||
+          appendOptions.maxChunks !== undefined);
+
+      if (tracked) {
+        const maxChunks = appendOptions.maxChunks;
+        if (appendOptions.startSeq !== undefined) {
+          for (let i = 0; i < chunks.length; i += 1) {
+            const seq = appendOptions.startSeq + i;
+            const chunk = chunks[i];
+            if (
+              !chunk ||
+              seq <= bucket.maxClientSeq ||
+              (maxChunks !== undefined && seq > maxChunks)
+            ) {
+              continue;
+            }
+            bucket.nextSeq += 1;
+            const id = String(bucket.nextSeq);
+            bucket.entries.push({ id, chunk });
+            ids.push(id);
+            bucket.maxClientSeq = seq;
+            bucket.acceptedCount += 1;
+          }
+        } else {
+          for (const chunk of chunks) {
+            if (maxChunks !== undefined && bucket.acceptedCount >= maxChunks) {
+              break;
+            }
+            bucket.nextSeq += 1;
+            const id = String(bucket.nextSeq);
+            bucket.entries.push({ id, chunk });
+            ids.push(id);
+            bucket.acceptedCount += 1;
+            bucket.maxClientSeq = Math.max(
+              bucket.maxClientSeq,
+              bucket.acceptedCount,
+            );
+          }
+        }
+      } else {
+        for (const chunk of chunks) {
+          bucket.nextSeq += 1;
+          const id = String(bucket.nextSeq);
+          bucket.entries.push({ id, chunk });
+          ids.push(id);
+        }
       }
+
+      if (ids.length === 0) return [];
+
       if (bucket.entries.length > maxLen) {
         bucket.entries = bucket.entries.slice(bucket.entries.length - maxLen);
       }
@@ -289,7 +393,9 @@ export const createMemoryOpStreamBus = (
 };
 
 export interface RedisOpStreamBusOptions {
-  url: string;
+  /** Existing shared Redis client; when omitted, `url` creates an owned client. */
+  client?: Redis | undefined;
+  url?: string | undefined;
   caFile?: string | undefined;
   ttlSeconds?: number | undefined;
   maxLen?: number | undefined;
@@ -299,44 +405,38 @@ export interface RedisOpStreamBusOptions {
 
 /**
  * Redis / Valkey Streams implementation of `OpStreamBus` (`XADD` + `XREAD BLOCK`).
- * Safe across multi-replica API deployments; credentials in `url` are scrubbed
- * from all logs and errors.
+ * Safe across multi-replica API deployments (including atomic `start_seq`
+ * deduplication via Lua); credentials in `url` are scrubbed from all logs and
+ * errors.
  */
 export const createRedisOpStreamBus = (
   options: RedisOpStreamBusOptions,
 ): OpStreamBus => {
-  const parsed = validateRedisUrl(options.url);
   const ttlSeconds = options.ttlSeconds ?? DEFAULT_OP_STREAM_TTL_SECONDS;
   const maxLen = options.maxLen ?? DEFAULT_OP_STREAM_MAX_LEN;
   const readCount = options.readCount ?? DEFAULT_OP_STREAM_READ_COUNT;
   const keyPrefix = options.keyPrefix ?? STREAM_KEY_PREFIX;
 
-  const tls =
-    parsed.protocol === "rediss:"
-      ? options.caFile
-        ? { ca: readFileSync(options.caFile) }
-        : {}
-      : undefined;
-
-  const baseOptions = {
-    enableReadyCheck: true,
-    maxRetriesPerRequest: 3,
-    retryStrategy: (times: number) => Math.min(times * 200, 5_000),
-    ...(tls ? { tls } : {}),
-  };
-
   const attachErrorHandler = (conn: Redis, role: string) => {
     conn.on("error", (error: unknown) => {
       if (closed) return;
       log("warn", `redis op-stream ${role} error`, {
-        error: sanitizeError(error),
+        error: sanitizeRedisError(error),
       });
     });
   };
 
   let closed = false;
-  const client = new Redis(options.url, baseOptions);
-  attachErrorHandler(client, "client");
+  const ownsClient = options.client === undefined;
+  const client =
+    options.client ??
+    (() => {
+      if (!options.url) {
+        throw new Error("RedisOpStreamBus requires either `client` or `url`.");
+      }
+
+      return createRedisClient({ url: options.url, caFile: options.caFile });
+    })();
 
   const idleReaders: Redis[] = [];
   const activeReaders = new Set<Redis>();
@@ -373,11 +473,50 @@ export const createRedisOpStreamBus = (
   };
 
   const keyOf = (opId: string): string => `${keyPrefix}${opId}`;
+  const stateKeyOf = (opId: string): string => `${STATE_KEY_PREFIX}${opId}`;
 
   return {
-    append: async (opId, chunks) => {
+    append: async (opId, chunks, appendOptions) => {
       if (closed || chunks.length === 0) return [];
       const key = keyOf(opId);
+
+      const tracked =
+        appendOptions !== undefined &&
+        (appendOptions.startSeq !== undefined ||
+          appendOptions.maxChunks !== undefined);
+
+      if (tracked) {
+        const startSeq =
+          appendOptions.startSeq !== undefined
+            ? String(appendOptions.startSeq)
+            : "-1";
+        const maxChunks =
+          appendOptions.maxChunks !== undefined
+            ? String(appendOptions.maxChunks)
+            : "-1";
+        const payloads = chunks.map((chunk) => JSON.stringify(chunk));
+
+        try {
+          const rawIds = (await client.eval(
+            APPEND_DEDUP_LUA,
+            2,
+            key,
+            stateKeyOf(opId),
+            String(maxLen),
+            String(ttlSeconds),
+            startSeq,
+            maxChunks,
+            ...payloads,
+          )) as unknown;
+
+          return Array.isArray(rawIds)
+            ? rawIds.filter((id): id is string => typeof id === "string")
+            : [];
+        } catch (error) {
+          throw sanitizeRedisError(error);
+        }
+      }
+
       const pipe = client.pipeline();
       for (const chunk of chunks) {
         pipe.xadd(
@@ -396,7 +535,7 @@ export const createRedisOpStreamBus = (
       try {
         results = await pipe.exec();
       } catch (error) {
-        throw sanitizeError(error);
+        throw sanitizeRedisError(error);
       }
       if (!results) return [];
 
@@ -405,11 +544,11 @@ export const createRedisOpStreamBus = (
         const pair = results[i];
         if (!pair) continue;
         const [err, id] = pair;
-        if (err) throw sanitizeError(err);
+        if (err) throw sanitizeRedisError(err);
         if (typeof id === "string") ids.push(id);
       }
       const expirePair = results[chunks.length];
-      if (expirePair?.[0]) throw sanitizeError(expirePair[0]);
+      if (expirePair?.[0]) throw sanitizeRedisError(expirePair[0]);
 
       return ids;
     },
@@ -432,7 +571,7 @@ export const createRedisOpStreamBus = (
           return parseXReadEntries(raw);
         } catch (error) {
           if (closed || signal?.aborted) return [];
-          throw sanitizeError(error);
+          throw sanitizeRedisError(error);
         }
       }
 
@@ -467,7 +606,7 @@ export const createRedisOpStreamBus = (
       } catch (error) {
         releaseReader(reader, false);
         if (aborted || closed || signal?.aborted) return [];
-        throw sanitizeError(error);
+        throw sanitizeRedisError(error);
       } finally {
         signal?.removeEventListener("abort", onAbort);
       }
@@ -481,19 +620,9 @@ export const createRedisOpStreamBus = (
       while (idleReaders.length > 0) {
         idleReaders.pop()?.disconnect(false);
       }
-      if (client.status === "ready") {
-        try {
-          await Promise.race([
-            client.quit(),
-            new Promise<void>((resolve) => {
-              setTimeout(resolve, 1_000).unref();
-            }),
-          ]);
-        } catch {
-          // Fall through to disconnect below.
-        }
+      if (ownsClient) {
+        await closeRedisClient(client);
       }
-      client.disconnect(false);
     },
   };
 };

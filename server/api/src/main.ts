@@ -94,6 +94,7 @@ const main = async () => {
         await services.opStreamBus.close();
       },
       closeResources: async () => {
+        await deps.ephemeral?.close();
         await deps.store.close();
         await stopTracing();
       },

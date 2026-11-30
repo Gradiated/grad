@@ -11,6 +11,11 @@ import { readFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 
+import {
+  MemoryCacheBackend,
+  ReadThroughCache,
+  type CacheBackend,
+} from "../cache/index.js";
 import type { JobKind } from "../contracts.js";
 import type { Clock } from "../clock.js";
 import { b64json } from "../cloud/jwt.js";
@@ -166,6 +171,8 @@ export const createKubernetesWorkerAuth = (options: {
   serviceAccounts: Readonly<Record<string, readonly JobKind[]>>;
   review: TokenReviewer;
   clock: Clock;
+  /** Shared cache backend for positive reviews across replicas (defaults to memory). */
+  cacheBackend?: CacheBackend | undefined;
   /** Longest a positive review is reused (default 60 s; never past the token's exp). */
   cacheTtlMs?: number;
   maxCacheEntries?: number;
@@ -183,13 +190,43 @@ export const createKubernetesWorkerAuth = (options: {
   const maxEntries = options.maxCacheEntries ?? 1_000;
   const maxInFlight = options.maxInFlight ?? 8;
   let inFlight = 0;
-  const cache = new Map<
-    string,
-    { principal: WorkerPrincipal; until: number; staleUntil: number }
-  >();
-  // One review per token at a time: a pod's concurrent requests share it.
-  const pending = new Map<string, Promise<WorkerPrincipal | null>>();
   const warned = new Set<string>();
+
+  const cache = new ReadThroughCache<WorkerPrincipal>({
+    namespace: "k8s-token-review",
+    backend:
+      options.cacheBackend ??
+      new MemoryCacheBackend({ clock: options.clock, maxEntries }),
+    clock: options.clock,
+    ttlMs,
+    staleTtlMs: staleMs,
+    maxStaleEntries: maxEntries,
+    serveStaleOnError: () => true,
+    expiresAt: (principal) => principal.expiresAt?.getTime() ?? null,
+    serialize: (principal) =>
+      JSON.stringify({
+        ...principal,
+        expiresAt: principal.expiresAt?.toISOString(),
+      }),
+    deserialize: (raw) => {
+      try {
+        const parsed = JSON.parse(raw) as WorkerPrincipal & {
+          expiresAt?: string;
+        };
+
+        return {
+          ...parsed,
+          ...(parsed.expiresAt !== undefined
+            ? { expiresAt: new Date(parsed.expiresAt) }
+            : {}),
+        };
+      } catch {
+        return undefined;
+      }
+    },
+    onHit: () => metrics.authCache.inc({ mode: "kubernetes", result: "hit" }),
+    onMiss: () => metrics.authCache.inc({ mode: "kubernetes", result: "miss" }),
+  });
 
   const unavailable = (detail: string) =>
     new ApiError(
@@ -275,42 +312,9 @@ export const createKubernetesWorkerAuth = (options: {
       const claims = b64json(token.split(".")[1] ?? "") ?? undefined;
       if (!worthReviewing(claims, options.serviceAccounts, now)) return null;
       const key = createHash("sha256").update(token).digest("hex");
-      const hit = cache.get(key);
-      if (hit && hit.until > now) {
-        metrics.authCache.inc({ mode: "kubernetes", result: "hit" });
-        return hit.principal;
-      }
-      metrics.authCache.inc({ mode: "kubernetes", result: "miss" });
-
       const exp = (claims?.exp as number) * 1000;
-      let reviewing = pending.get(key);
-      if (!reviewing) {
-        reviewing = review(token, exp).finally(() => pending.delete(key));
-        pending.set(key, reviewing);
-      }
-      let principal: WorkerPrincipal | null;
-      try {
-        principal = await reviewing;
-      } catch (error) {
-        // Down or busy: a token the API server accepted lately still holds.
-        if (hit && hit.staleUntil > now) return hit.principal;
-        throw error;
-      }
 
-      cache.delete(key);
-      if (principal) {
-        if (cache.size >= maxEntries) {
-          const oldest = cache.keys().next().value;
-          if (oldest !== undefined) cache.delete(oldest);
-        }
-        cache.set(key, {
-          principal,
-          until: Math.min(exp, now + ttlMs),
-          staleUntil: Math.min(exp, now + staleMs),
-        });
-      }
-
-      return principal;
+      return cache.get(key, () => review(token, exp));
     },
   };
 };

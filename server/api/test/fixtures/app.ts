@@ -4,6 +4,7 @@ import {
   hashApiKey,
 } from "../../src/adapters.js";
 import { createGradApp } from "../../src/app.js";
+import { createEphemeralRuntime } from "../../src/cache/index.js";
 import { createModelCatalog } from "../../src/catalog.js";
 import {
   resolveSettings,
@@ -96,13 +97,17 @@ export const makeTestApp = async (
     overrides.clock instanceof ManualClock
       ? overrides.clock
       : new ManualClock();
+  const ephemeral =
+    overrides.ephemeral ??
+    createEphemeralRuntime({ clock, opStreamBus: overrides.opStreamBus });
   const s3 = testObjectStore();
   const { store, dispose } = overrides.store
     ? { store: overrides.store, dispose: async () => undefined }
-    : await createTestStore(clock);
+    : await createTestStore(clock, ephemeral);
   const deps: AppDependencies = {
     store,
     storage: s3.storage,
+    ephemeral,
     auth: createLocalApiKeyAuth({
       adminKeyHash: hashApiKey(ADMIN_KEY),
       trainerKeyHash: hashApiKey(TRAINER_KEY),
@@ -173,7 +178,11 @@ export const makeTestApp = async (
     },
     close: async () => {
       await services.events.close();
-      await services.opStreamBus.close();
+      await services.trainerSignals.close();
+      if (!overrides.ephemeral) {
+        await services.opStreamBus.close();
+        await ephemeral.close();
+      }
       await dispose();
       s3.close();
     },
