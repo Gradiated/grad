@@ -212,10 +212,12 @@ export const createRunPlanner = (
     const warnings: string[] = [];
     for (const logger of request.recipe.loggers ?? []) {
       const url = loggerUrl(logger);
+      const urlOptions = { blockPrivate: deps.settings.blockPrivateUrls };
       assertSafeExternalUrl(
         url,
         "logger_url_invalid",
         `Logger '${logger.kind}' URL`,
+        urlOptions,
       );
       if (logger.secret === undefined) continue;
       const secret = deps.secrets
@@ -230,7 +232,7 @@ export const createRunPlanner = (
           `Logger '${logger.kind}': no secret named '${logger.secret}' (store it with 'grad secrets set ${logger.secret}'); the run trains without it.`,
         );
       } else {
-        assertSecretHost(secret, url, `${logger.kind} logger`);
+        assertSecretHost(secret, url, `${logger.kind} logger`, urlOptions);
       }
     }
 

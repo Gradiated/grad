@@ -26,8 +26,8 @@ import { ManualClock } from "./fixtures/clock.js";
 import { sftRecords } from "./fixtures/worker.js";
 
 describe("URL & SSRF validation (secret-hosts)", () => {
-  it("blocks non-http(s) schemes, embedded credentials, loopback, metadata, and private IPs", () => {
-    const blocked = [
+  it("always blocks non-http(s) schemes, embedded credentials, unspecified, link-local, and cloud metadata", () => {
+    const alwaysBlocked = [
       "file:///etc/passwd",
       "sqlite:///tmp/mlflow.db",
       "postgresql://user:pass@db.internal/app",
@@ -35,30 +35,14 @@ describe("URL & SSRF validation (secret-hosts)", () => {
       "ftp://cloud.langfuse.com",
       "https://user:pass@cloud.langfuse.com",
       "https://user@cloud.langfuse.com",
-      "http://localhost:5000",
-      "http://app.localhost:5000",
-      "http://127.0.0.1:8788",
-      "http://127.255.255.254",
       "http://0.0.0.0:8080",
-      "http://0x7f000001",
-      "http://2130706433",
-      "http://0177.0.0.1",
       "http://169.254.169.254/latest/meta-data/",
       "http://0xA9FEA9FE/latest/meta-data/",
-      "http://10.0.0.1:5000",
-      "http://172.16.0.1:5000",
-      "http://172.31.255.255",
-      "http://192.168.1.10:5000",
-      "http://100.64.0.1:5000",
       "http://100.100.100.200/latest/meta-data/",
-      "http://[::1]:5000",
       "http://[::]:5000",
       "http://[fe80::1]/",
       "http://[fd00:ec2::254]/latest/meta-data/",
-      "http://[fc00::1]/",
       "http://[::ffff:169.254.169.254]/latest/meta-data/",
-      "http://[::ffff:127.0.0.1]:8788",
-      "http://[::ffff:10.0.0.1]/",
       "http://[64:ff9b::169.254.169.254]/",
       "http://metadata.google.internal/computeMetadata/v1/",
       "http://metadata.google.internal./computeMetadata/v1/",
@@ -66,26 +50,57 @@ describe("URL & SSRF validation (secret-hosts)", () => {
       "http://instance-data/",
       "not a url",
     ];
-    for (const url of blocked) {
+    for (const url of alwaysBlocked) {
       expect(
         () => assertSafeExternalUrl(url, "url_invalid", "Target URL"),
         url,
       ).toThrow(ApiError);
     }
 
-    const allowed = [
-      "https://cloud.langfuse.com",
-      "https://api.wandb.ai",
+    // Local/self-hosted deployments may target localhost or self-hosted hosts.
+    for (const url of [
+      "http://127.0.0.1:41637",
+      "http://localhost:5000",
       "http://phoenix.internal:6006",
       "http://mlflow.internal:5000",
+      "https://cloud.langfuse.com",
+      "https://api.wandb.ai",
       "https://203.0.113.10:8443/api",
       "https://[2001:db8::1]:8443/api",
-    ];
-    for (const url of allowed) {
+    ]) {
       expect(
         () => assertSafeExternalUrl(url, "url_invalid", "Target URL"),
         url,
       ).not.toThrow();
+    }
+
+    // Cloud mode (blockPrivate: true) also blocks loopback, RFC1918, CGNAT, and IPv6 ULA.
+    const cloudBlocked = [
+      "http://localhost:5000",
+      "http://app.localhost:5000",
+      "http://127.0.0.1:8788",
+      "http://127.255.255.254",
+      "http://0x7f000001",
+      "http://2130706433",
+      "http://0177.0.0.1",
+      "http://10.0.0.1:5000",
+      "http://172.16.0.1:5000",
+      "http://172.31.255.255",
+      "http://192.168.1.10:5000",
+      "http://100.64.0.1:5000",
+      "http://[::1]:5000",
+      "http://[fc00::1]/",
+      "http://[::ffff:127.0.0.1]:8788",
+      "http://[::ffff:10.0.0.1]/",
+    ];
+    for (const url of cloudBlocked) {
+      expect(
+        () =>
+          assertSafeExternalUrl(url, "url_invalid", "Target URL", {
+            blockPrivate: true,
+          }),
+        url,
+      ).toThrow(ApiError);
     }
   });
 
@@ -95,13 +110,21 @@ describe("URL & SSRF validation (secret-hosts)", () => {
       "https://user:pass@cloud.langfuse.com",
       "cloud.langfuse.com#fragment",
       "169.254.169.254",
-      "127.0.0.1:8788",
-      "localhost",
       "metadata.google.internal",
       "[::ffff:169.254.169.254]",
-      "10.0.0.5",
     ]) {
       expect(() => normaliseAllowedHosts([bad]), bad).toThrow(ApiError);
+    }
+    // Self-hosted/local mode allows loopback allowed_hosts (live tests, local Langfuse);
+    // Cloud mode (blockPrivate: true) rejects them.
+    expect(normaliseAllowedHosts(["http://127.0.0.1:41637"])).toEqual([
+      "127.0.0.1:41637",
+    ]);
+    for (const cloudBad of ["127.0.0.1:8788", "localhost", "10.0.0.5"]) {
+      expect(
+        () => normaliseAllowedHosts([cloudBad], { blockPrivate: true }),
+        cloudBad,
+      ).toThrow(ApiError);
     }
 
     const secret = { name: "lf", allowed_hosts: ["cloud.langfuse.com"] };
@@ -218,6 +241,7 @@ describe("HTTP security hardening, SSRF routes, headers, IDOR & NUL-byte safety"
   it("blocks SSRF URLs on sources and run loggers, and closes the /v1/runs/plan secret oracle", async () => {
     t = await makeTestApp({
       secrets: createSecretsCipher({ key: randomBytes(32).toString("base64") }),
+      settings: { blockPrivateUrls: true },
     });
     await t.json("/v1/datasets/s/records", {
       body: { records: sftRecords(20) },

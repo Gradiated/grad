@@ -445,7 +445,9 @@ export const createSourceService = (
 
     const host = provider.host ?? null;
     if (host !== null) {
-      assertSafeExternalUrl(host, "source_host_invalid", "The source host");
+      assertSafeExternalUrl(host, "source_host_invalid", "The source host", {
+        blockPrivate: deps.settings.blockPrivateUrls,
+      });
     }
     if (kind === "phoenix" && host === null) {
       throw invalid(

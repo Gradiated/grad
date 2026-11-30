@@ -34,6 +34,8 @@ interface AppSettings {
    * pin_managed_by_cloud); only the internal service-JWT routes remove them.
    */
   inferencePinsManagedByCloud: boolean;
+  /** AUTH_MODE=cloud: block loopback/RFC1918/CGNAT/ULA IPs in user-supplied URLs. */
+  blockPrivateUrls: boolean;
   /** AUTH_MODE=none: refuse public Host names and cross-site browser requests. */
   unauthenticated: boolean;
   /** Browser origins allowed cross-origin on /v1 (GRAD_CORS_ORIGINS; empty: none). */
@@ -85,6 +87,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   usageFlushSeconds: 300,
   keysManagedByCloud: false,
   inferencePinsManagedByCloud: false,
+  blockPrivateUrls: false,
   unauthenticated: false,
   corsOrigins: [],
   consoleUrl: null,

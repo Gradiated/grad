@@ -67,11 +67,13 @@ export const createSecretService = (deps: AppDependencies): SecretService => {
       `No secret named '${name}' in this workspace. Store it first with 'grad secrets set ${name}' (the value is read from stdin).`,
     );
 
+  const urlOptions = { blockPrivate: deps.settings.blockPrivateUrls };
+
   const reveal = async (workspaceId: string, name: string, to: SecretUse) => {
     const secret = await store.secrets.get(workspaceId, name);
     const sealed = await store.secrets.getSealed(workspaceId, name);
     if (!secret || !sealed) throw missing(name);
-    assertSecretHost(secret, to.url, to.use);
+    assertSecretHost(secret, to.url, to.use, urlOptions);
 
     return await cipher().open(workspaceId, name, sealed);
   };
@@ -80,7 +82,7 @@ export const createSecretService = (deps: AppDependencies): SecretService => {
     cipher();
     const secret = await store.secrets.get(workspaceId, name);
     if (!secret) throw missing(name);
-    assertSecretHost(secret, to.url, to.use);
+    assertSecretHost(secret, to.url, to.use, urlOptions);
   };
 
   return {
@@ -89,7 +91,7 @@ export const createSecretService = (deps: AppDependencies): SecretService => {
         workspaceId,
         name,
         sealed: await cipher().seal(workspaceId, name, value),
-        allowedHosts: normaliseAllowedHosts(allowedHosts),
+        allowedHosts: normaliseAllowedHosts(allowedHosts, urlOptions),
       });
       // A new key is the usual fix for a paused source: resume its users.
       for (const id of await store.sources.usingSecret(workspaceId, name)) {
