@@ -213,5 +213,52 @@ describe("continued training from an artifact", () => {
         ),
       ).toBe("continued_training_unsupported");
     });
+
+    it("allows continued training for embedding runs from encoder_safetensors artifacts", () => {
+      const embRecipe = RecipeSpecSchema.parse({
+        kind: "embedding",
+        model: "emb@latest",
+      });
+      const embArt = artifact({
+        id: "emb@2026-11-27-1",
+        name: "emb",
+        base_model: "baai/bge-small-en-v1.5",
+        recipe_kind: "embedding",
+        format: "encoder_safetensors",
+        manifest: { adapter: { kind: "encoder_full" } },
+      });
+      const cont = resolveContinuation(embRecipe, embArt, catalog);
+      expect(cont).toMatchObject({
+        model: { id: "baai/bge-small-en-v1.5" },
+        adapter: { kind: "encoder_full" },
+        base: {
+          id: embArt.id,
+          recipe_kind: "embedding",
+          format: "encoder_safetensors",
+          sha256: embArt.sha256,
+        },
+      });
+
+      // Rejects peft_lora for embedding, encoder_safetensors for sft, and explicit adapter on embedding.
+      expect(
+        code(() => resolveContinuation(embRecipe, artifact(), catalog)),
+      ).toBe("continued_training_unsupported");
+      expect(code(() => resolveContinuation(recipe, embArt, catalog))).toBe(
+        "continued_training_unsupported",
+      );
+      expect(
+        code(() =>
+          resolveContinuation(
+            RecipeSpecSchema.parse({
+              kind: "embedding",
+              model: "emb@latest",
+              adapter: { kind: "lora", rank: 8 },
+            }),
+            embArt,
+            catalog,
+          ),
+        ),
+      ).toBe("adapter_not_supported");
+    });
   });
 });

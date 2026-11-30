@@ -131,6 +131,31 @@ const base = (
   chars_per_token: charsPerToken,
 });
 
+const encoder = (
+  id: string,
+  hfRepo: string,
+  price: number,
+  maxContextTokens: number,
+  minGpuMemoryGb: number,
+  lr: number,
+  defaultPooling: NonNullable<TrainableModel["default_pooling"]>,
+  templateRevision = "bge@1",
+  defaultFor: RecipeKind[] = [],
+): CatalogEntry => ({
+  id,
+  hf_repo: hfRepo,
+  family: "encoder",
+  modalities: ["text"],
+  adapters: ["encoder_full"],
+  default_for: defaultFor,
+  price_per_million_tokens_usd: price,
+  max_context_tokens: maxContextTokens,
+  template_revision: templateRevision,
+  calibrated_lrs: { embedding: lr },
+  min_gpu_memory_gb: minGpuMemoryGb,
+  default_pooling: defaultPooling,
+});
+
 const BUILTIN_MODELS: readonly CatalogEntry[] = [
   // min_gpu_memory_gb: peak reserved memory at the defaults (SFT, the most demanding
   // recipe), measured on an H100 80 GB, plus headroom; see server/trainer/README.md.
@@ -181,19 +206,58 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     calibrated_lrs: { decision: 3e-4 },
     min_gpu_memory_gb: null,
   },
-  {
-    id: "baai/bge-small-en-v1.5",
-    hf_repo: "BAAI/bge-small-en-v1.5",
-    family: "encoder",
-    modalities: ["text"],
-    adapters: ["encoder_full"],
-    default_for: ["embedding"],
-    price_per_million_tokens_usd: 0.08,
-    max_context_tokens: 512,
-    template_revision: "bge@1",
-    calibrated_lrs: { embedding: 2e-5 },
-    min_gpu_memory_gb: 4,
-  },
+  encoder(
+    "baai/bge-small-en-v1.5",
+    "BAAI/bge-small-en-v1.5",
+    0.08,
+    512,
+    4,
+    2e-5,
+    "cls",
+    "bge@1",
+    ["embedding"],
+  ),
+  encoder(
+    "baai/bge-base-en-v1.5",
+    "BAAI/bge-base-en-v1.5",
+    0.1,
+    512,
+    4,
+    2e-5,
+    "cls",
+    "bge@1",
+  ),
+  encoder(
+    "baai/bge-large-en-v1.5",
+    "BAAI/bge-large-en-v1.5",
+    0.15,
+    512,
+    8,
+    1.5e-5,
+    "cls",
+    "bge@1",
+  ),
+  encoder("baai/bge-m3", "BAAI/bge-m3", 0.2, 8192, 16, 1e-5, "cls", "bge@1"),
+  encoder(
+    "nomic-ai/nomic-embed-text-v1.5",
+    "nomic-ai/nomic-embed-text-v1.5",
+    0.1,
+    8192,
+    8,
+    2e-5,
+    "mean",
+    "nomic@1",
+  ),
+  encoder(
+    "qwen/qwen3-embedding-0.6b",
+    "Qwen/Qwen3-Embedding-0.6B",
+    0.2,
+    32_768,
+    16,
+    1e-5,
+    "last_token",
+    "qwen3-embedding@1",
+  ),
 ];
 
 // Ids are lowercased for lookups and prices; the casing as configured is the

@@ -60,6 +60,7 @@ export const RetrievalMetricsSchema = z
     recall_at_1: score,
     recall_at_5: score,
     recall_at_10: score,
+    ndcg_at_10: score.optional(),
     mrr: score,
   })
   .openapi("RetrievalMetrics");
@@ -73,11 +74,11 @@ export const EvalReportSchema = z
   .looseObject({
     metric_name: z.string().openapi({
       description:
-        "Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), recall_at_10 (embedding).",
+        "Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding).",
     }),
     metric_mode: z.enum(["min", "max"]).optional().openapi({
       description:
-        "Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, recall_at_10). best_step and the pinned best checkpoint follow it.",
+        "Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr). best_step and the pinned best checkpoint follow it.",
     }),
     selected_step: count,
     best_step: count.nullable(),
@@ -145,6 +146,7 @@ export const EvalReportSchema = z
     recall_at_1: score.optional().openapi(recipes("embedding")),
     recall_at_5: score.optional().openapi(recipes("embedding")),
     recall_at_10: score.optional().openapi(recipes("embedding")),
+    ndcg_at_10: score.optional().openapi(recipes("embedding")),
     mrr: score.optional().openapi(recipes("embedding")),
     corpus_size: count.optional().openapi(recipes("embedding")),
     baseline: nullable(RetrievalMetricsSchema).optional().openapi({

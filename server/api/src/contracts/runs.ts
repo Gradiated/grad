@@ -139,7 +139,7 @@ export const RolloutSpecSchema = z
 export type RolloutSpec = z.infer<typeof RolloutSpecSchema>;
 
 export const PoolingSpecSchema = z
-  .object({ kind: z.enum(["mean", "cls"]) })
+  .object({ kind: z.enum(["mean", "cls", "last_token"]) })
   .strict()
   .openapi("PoolingSpec");
 
@@ -217,11 +217,20 @@ export const RecipeSpecSchema = z
     epochs: z.number().int().min(1).max(20).default(1),
     schedule: z.enum(["linear", "cosine", "constant"]).default("linear"),
     warmup: z.number().min(0).max(0.5).default(0.03),
-    train_on: z.enum(["last", "all_assistant"]).default("last"),
-    thinking: z.enum(["auto", "on", "off"]).default("auto"),
-    preserve_thinking: z.boolean().default(false),
+    train_on: z.enum(["last", "all_assistant"]).optional().openapi({
+      description:
+        "Which assistant turns are trained (default 'last'; LLM recipes only).",
+    }),
+    thinking: z.enum(["auto", "on", "off"]).optional().openapi({
+      description:
+        "Thinking mode for chat rendering (default 'auto'; LLM recipes only).",
+    }),
+    preserve_thinking: z.boolean().optional().openapi({
+      description:
+        "Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only).",
+    }),
     reduction: z.enum(["per_example", "per_token"]).optional().openapi({
-      description: "Default per_example.",
+      description: "Default per_example (LLM recipes only).",
     }),
     select: z.enum(["best", "last"]).default("best"),
     checkpoint_ttl_days: z.number().int().min(1).max(365).default(30),
@@ -246,6 +255,27 @@ export const RecipeSpecSchema = z
       }),
     loss: LossSpecSchema.optional(),
     pool: PoolingSpecSchema.optional(),
+    matryoshka_dims: z
+      .array(z.number().int().min(16).max(8192))
+      .min(1)
+      .max(16)
+      .optional()
+      .openapi({
+        description:
+          "EmbeddingRecipe: Matryoshka Representation Learning truncation dimensions (e.g. [64, 128, 256, 512]).",
+      }),
+    query_prefix: z.string().max(512).optional().openapi({
+      description:
+        "EmbeddingRecipe: text prepended to every query before tokenization.",
+    }),
+    doc_prefix: z.string().max(512).optional().openapi({
+      description:
+        "EmbeddingRecipe: text prepended to every positive and negative document before tokenization.",
+    }),
+    max_seq_len: z.number().int().min(16).max(32_768).optional().openapi({
+      description:
+        "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window).",
+    }),
     rubric: z
       .union([
         z.string().min(1).max(80),
@@ -321,7 +351,7 @@ export const BaseArtifactSchema = z
   .object({
     id: z.string().min(1),
     recipe_kind: RecipeKindSchema,
-    format: z.literal("peft_lora"),
+    format: z.enum(["peft_lora", "encoder_safetensors"]),
     sha256: Sha256HexSchema,
   })
   .openapi("BaseArtifact");

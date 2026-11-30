@@ -39,7 +39,7 @@ import {
 } from "../contracts.js";
 import type { AppDependencies } from "../deps.js";
 import { idempotencyOf, replayAware } from "../idempotency.js";
-import { conflict } from "../errors.js";
+import { conflict, invalid } from "../errors.js";
 import { jobKindOf } from "../ids.js";
 import type { Services } from "../services/index.js";
 import {
@@ -236,9 +236,20 @@ export const registerTrainerRoutes = (
       },
     }),
     async (c) => {
+      const workspaceId = workspaceOf(c, "runs:write");
+      const body = c.req.valid("json");
+      if (body.model) {
+        const entry = deps.catalog.find(body.model);
+        if (entry?.family === "encoder") {
+          throw invalid(
+            "trainer_unsupported_model",
+            `Model '${entry.id}' is an embedding encoder; the interactive Trainer API only supports causal LMs. Use EmbeddingRecipe to fine-tune encoders.`,
+          );
+        }
+      }
       const created = await services.trainers.create(
-        workspaceOf(c, "runs:write"),
-        c.req.valid("json"),
+        workspaceId,
+        body,
         await idempotencyOf(c),
       );
 

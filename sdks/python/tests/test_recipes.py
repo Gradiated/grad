@@ -164,17 +164,51 @@ class RecipeTests(unittest.TestCase):
             Context.from_text("x" * (MAX_CONTEXT_CHARS + 1))
 
     def test_embedding(self) -> None:
-        self.assertEqual(EmbeddingRecipe(pool=pooling.Mean(), loss=losses.InfoNCE(temp=0.03)).to_spec(), {"kind": "embedding", "temp": 0.03})
+        self.assertEqual(EmbeddingRecipe().to_spec(), {"kind": "embedding"})
+        self.assertEqual(
+            EmbeddingRecipe(pool=pooling.Mean(), loss=losses.InfoNCE(temp=0.03)).to_spec(),
+            {"kind": "embedding", "temp": 0.03, "pool": {"kind": "mean"}},
+        )
         self.assertEqual(EmbeddingRecipe(temp=0.1).to_spec()["temp"], 0.1)
         self.assertEqual(EmbeddingRecipe(pool=pooling.CLS()).to_spec(), {"kind": "embedding", "pool": {"kind": "cls"}})
+        self.assertEqual(EmbeddingRecipe(pool=pooling.LastToken()).to_spec(), {"kind": "embedding", "pool": {"kind": "last_token"}})
+        full = EmbeddingRecipe(
+            model="baai/bge-m3",
+            matryoshka_dims=[64, 128, 256],
+            query_prefix="query: ",
+            doc_prefix="passage: ",
+            max_seq_len=1024,
+        ).to_spec()
+        self.assert_contract(full)
+        self.assertEqual(
+            full,
+            {
+                "kind": "embedding",
+                "model": "baai/bge-m3",
+                "matryoshka_dims": [64, 128, 256],
+                "query_prefix": "query: ",
+                "doc_prefix": "passage: ",
+                "max_seq_len": 1024,
+            },
+        )
         with self.assertRaises(grad.NotAvailableInV0Error):
-            EmbeddingRecipe(pool=pooling.LastToken())
+            EmbeddingRecipe(pool={"kind": "max"})
         with self.assertRaises(grad.NotAvailableInV0Error):
             EmbeddingRecipe(loss=losses.DPO())
         with self.assertRaises(ValueError):
             EmbeddingRecipe(loss=losses.InfoNCE(temp=0.03), temp=0.05)
         with self.assertRaises(ValueError):
             EmbeddingRecipe(temp=0)
+        for bad in (
+            lambda: EmbeddingRecipe(matryoshka_dims=[]),
+            lambda: EmbeddingRecipe(matryoshka_dims=[64, 64]),
+            lambda: EmbeddingRecipe(matryoshka_dims=[8]),
+            lambda: EmbeddingRecipe(max_seq_len=8),
+            lambda: EmbeddingRecipe(query_prefix="x" * 513),
+            lambda: EmbeddingRecipe(doc_prefix="x" * 513),
+        ):
+            with self.assertRaises(ValueError):
+                bad()
 
     def test_optimizer(self) -> None:
         self.assertEqual(SFTRecipe(optimizer=optim.AdamW(lr=5e-4)).to_spec()["lr"], 5e-4)

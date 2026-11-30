@@ -1,12 +1,12 @@
-"""Embeddings: full fine-tune of a small encoder (bge-small class) with InfoNCE.
+"""Embeddings: full fine-tune of an encoder with InfoNCE (and optional Matryoshka dims).
 
 Each query is scored against every positive in the batch plus every explicit negative in the
 batch (in-batch negatives); identical texts are not counted as negatives of each other.
 ``losses.InfoNCE(temp=0.05)`` is cross-entropy over cosine similarities / ``temp``. Pooling is
-``mean`` (default, over non-padding tokens) or ``cls``, and vectors are L2-normalized.
+``mean``, ``cls``, or ``last_token``, and vectors are L2-normalized.
 
 Held-out retrieval ranks every eval query against the corpus of all eval positives and
-negatives: ``recall_at_1/5/10`` (top-10 hit rate is the selection metric) and MRR. The report
+negatives: ``mrr`` (selection metric), ``ndcg_at_10``, and ``recall_at_1/5/10``. The report
 includes the same metrics for the starting encoder. With no held-out pairs they are null.
 
 The artifact is a standard transformers model directory (``config.json``,
@@ -17,23 +17,26 @@ The artifact is a standard transformers model directory (``config.json``,
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 
+from ..artifact_formats import FORMAT_VERSIONS
 from ..backends import torch_common as tc
 from ..backends.torch_task import TorchTask
 from ..config import TrainSpec
 from ..errors import RecipeConfigError, RecipeDataError
-from ..artifact_formats import FORMAT_VERSIONS
 from ..models import describe_model
+from ..runner_types import BaseArtifact
 from ..trainer import EvalResult
 from .base import RecipeRunner
 
-POOLING = ("mean", "cls")
+POOLING = ("mean", "cls", "last_token")
 RECALL_KS = (1, 5, 10)
+MIN_CONTRASTIVE_REMAINDER = 8
 
 
 def pooling_name(params: dict[str, Any]) -> str:
@@ -44,6 +47,39 @@ def pooling_name(params: dict[str, Any]) -> str:
     if pool not in POOLING:
         raise RecipeConfigError(f"Unsupported pooling '{pool}'; use one of {list(POOLING)}.")
     return pool
+
+
+def _tokenizer_do_lower_case(tokenizer: Any) -> bool:
+    if hasattr(tokenizer, "do_lower_case"):
+        return bool(getattr(tokenizer, "do_lower_case"))
+    init_kwargs = getattr(tokenizer, "init_kwargs", None)
+    if isinstance(init_kwargs, dict) and "do_lower_case" in init_kwargs:
+        return bool(init_kwargs["do_lower_case"])
+    normalizer = getattr(getattr(tokenizer, "backend_tokenizer", None), "normalizer", None)
+    if normalizer is not None and hasattr(normalizer, "lowercase"):
+        return bool(getattr(normalizer, "lowercase"))
+    return False
+
+
+def _parse_matryoshka_dims(raw: Any, hidden_size: int) -> tuple[int, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise RecipeConfigError("matryoshka_dims must be a non-empty list of positive integers.")
+    dims: list[int] = []
+    seen: set[int] = set()
+    for val in raw:
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            raise RecipeConfigError(f"matryoshka_dims entries must be positive integers, got {val!r}.")
+        if val > hidden_size:
+            raise RecipeConfigError(
+                f"matryoshka_dims entry {val} exceeds encoder hidden_size {hidden_size}."
+            )
+        if val in seen:
+            raise RecipeConfigError(f"matryoshka_dims contains duplicate dimension {val}.")
+        seen.add(val)
+        dims.append(val)
+    return tuple(sorted(dims))
 
 
 def info_nce(query: torch.Tensor, docs: torch.Tensor, positives: list[int], same: torch.Tensor, temp: float) -> torch.Tensor:
@@ -59,10 +95,17 @@ def info_nce(query: torch.Tensor, docs: torch.Tensor, positives: list[int], same
 class EmbeddingTask(TorchTask):
     kind = "embedding"
     artifact_format = "encoder_safetensors"
-    metric_name = "recall_at_10"
+    metric_name = "mrr"
     metric_mode = "max"
 
-    def __init__(self, spec: TrainSpec, train: list[dict[str, Any]], held_out: list[dict[str, Any]], workdir: Path) -> None:
+    def __init__(
+        self,
+        spec: TrainSpec,
+        train: list[dict[str, Any]],
+        held_out: list[dict[str, Any]],
+        workdir: Path,
+        base: BaseArtifact | None = None,
+    ) -> None:
         super().__init__(spec, workdir)
         if spec.adapter.get("kind", "encoder_full") != "encoder_full":
             raise RecipeConfigError("EmbeddingRecipe trains all encoder weights (adapter kind 'encoder_full').")
@@ -72,25 +115,59 @@ class EmbeddingTask(TorchTask):
         if self.temp <= 0:
             raise RecipeConfigError("InfoNCE temp must be positive.")
         self.pooling = pooling_name(params)
+        self.query_prefix = str(params.get("query_prefix") or "")
+        self.doc_prefix = str(params.get("doc_prefix") or "")
         self.resolved = self.resolve(spec.model, "encoder")
+        load_path = self.resolved.path
+        if base is not None:
+            has_weights = (base.directory / "model.safetensors").is_file() or (
+                base.directory / "model.safetensors.index.json"
+            ).is_file()
+            if not (base.directory / "config.json").is_file() or not has_weights:
+                raise RecipeConfigError(
+                    f"Starting artifact '{base.artifact_id}' is not a valid encoder_safetensors artifact."
+                )
+            load_path = base.directory
         self.tokenizer = tc.load_tokenizer(self.resolved)
         from transformers import AutoModel
 
         # Full fine-tuning keeps fp32 master weights (bf16 weights would round away small
         # updates); CUDA forwards run under bf16 autocast.
         self.model = AutoModel.from_pretrained(
-            str(self.resolved.path), dtype=torch.float32, trust_remote_code=False
+            str(load_path), dtype=torch.float32, trust_remote_code=False
         ).to(self.device)
-        self.max_len = min(
-            spec.max_seq_len or 512,
-            int(getattr(self.model.config, "max_position_embeddings", 512)),
-            int(getattr(self.tokenizer, "model_max_length", 512) or 512),
-        )
+        hidden_size = int(self.model.config.hidden_size)
+        self.matryoshka_dims = _parse_matryoshka_dims(params.get("matryoshka_dims"), hidden_size)
+        model_max = int(getattr(self.model.config, "max_position_embeddings", 512) or 512)
+        tok_max = int(getattr(self.tokenizer, "model_max_length", 512) or 512)
+        req_max = params.get("max_seq_len", spec.max_seq_len)
+        if req_max is not None:
+            if isinstance(req_max, bool) or not isinstance(req_max, int) or req_max < 8:
+                raise RecipeConfigError(f"max_seq_len must be an integer >= 8, got {req_max!r}.")
+            self.max_len = min(req_max, model_max, tok_max, 32768)
+        else:
+            self.max_len = min(model_max, tok_max, 32768)
         self.dropped = 0
         self.train = self._pairs(train)
         self.held_out = self._pairs(held_out)
         if not self.train:
             raise RecipeDataError("EmbeddingRecipe needs records with non-empty 'query' and 'positive'.")
+
+        n = len(self.train)
+        bs = spec.batch_size
+        rem = n % bs
+        floor = min(MIN_CONTRASTIVE_REMAINDER, bs)
+        if n > bs and 0 < rem < floor:
+            self._effective_train_len = n - rem
+            self.warnings.append(
+                f"Dropped {rem} remainder training pair(s) so every contrastive batch has at least {floor} examples."
+            )
+        else:
+            self._effective_train_len = n
+
+        self._step = 0
+        self._total_steps = max(1, math.ceil(self._effective_train_len / bs)) * spec.epochs
+
         self.model.train()
         self.init_optimizer(self.model)
         self.pad_id = int(self.tokenizer.pad_token_id)
@@ -102,18 +179,21 @@ class EmbeddingTask(TorchTask):
     def _pairs(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out = []
         for rec in records:
-            query, positive = rec.get("query"), rec.get("positive")
+            query = rec.get("query")
+            if query is None and isinstance(rec.get("prompt"), str):
+                query = rec.get("prompt")
+            positive = rec.get("positive")
             if not isinstance(query, str) or not isinstance(positive, str) or not query.strip() or not positive.strip():
                 self.dropped += 1
                 continue
             negatives = [n for n in rec.get("negatives") or [] if isinstance(n, str) and n.strip() and n != positive]
             out.append(
                 {
-                    "query": self._tok(query),
+                    "query": self._tok(f"{self.query_prefix}{query}"),
                     "positive_text": positive,
-                    "positive": self._tok(positive),
+                    "positive": self._tok(f"{self.doc_prefix}{positive}"),
                     "negative_texts": negatives,
-                    "negatives": [self._tok(n) for n in negatives],
+                    "negatives": [self._tok(f"{self.doc_prefix}{n}") for n in negatives],
                 }
             )
         return out
@@ -126,6 +206,8 @@ class EmbeddingTask(TorchTask):
                 hidden = self.model(input_ids=ids, attention_mask=mask).last_hidden_state.float()
                 if self.pooling == "cls":
                     pooled = hidden[:, 0]
+                elif self.pooling == "last_token":
+                    pooled = tc.last_token_pool(hidden, mask)
                 else:
                     m = mask[..., None].float()
                     pooled = (hidden * m).sum(1) / m.sum(1).clamp(min=1.0)
@@ -133,7 +215,7 @@ class EmbeddingTask(TorchTask):
         return torch.cat(outs)
 
     def num_train_items(self) -> int:
-        return len(self.train)
+        return self._effective_train_len
 
     def item_tokens(self, index: int) -> int:
         p = self.train[index]
@@ -149,10 +231,47 @@ class EmbeddingTask(TorchTask):
         same = torch.tensor(
             [[doc == p["positive_text"] for doc in doc_texts] for p in pairs], dtype=torch.bool, device=self.device
         )
-        losses = info_nce(q, d, list(range(len(pairs))), same, self.temp)
-        loss = losses.mean()
+        positives = list(range(len(pairs)))
+        if self.matryoshka_dims:
+            full_dim = q.shape[-1]
+            dims = list(self.matryoshka_dims)
+            if full_dim not in dims:
+                dims.append(full_dim)
+            dim_losses = [
+                info_nce(F.normalize(q[:, :dim], dim=-1), F.normalize(d[:, :dim], dim=-1), positives, same, self.temp).mean()
+                for dim in dims
+            ]
+            loss = torch.stack(dim_losses).mean()
+        else:
+            loss = info_nce(q, d, positives, same, self.temp).mean()
         loss.backward()
         return {"loss": float(loss.detach())}
+
+    def train_step(self, indices: list[int], lr: float) -> dict[str, float]:
+        stats = super().train_step(indices, lr)
+        self._step += 1
+        return stats
+
+    def load_state(self, directory: Path) -> None:
+        super().load_state(directory)
+        assert self.optimizer is not None
+        self._step = max((int(s.get("step", 0)) for s in self.optimizer.state.values()), default=0)
+
+    def snapshot(self) -> dict[str, Any]:
+        """Skip copying full optimizer state once the run reaches its final planned step."""
+        assert self.optimizer is not None
+        final_step = self._step >= self._total_steps
+        return {
+            "params": {n: p.detach().to("cpu", copy=True) for n, p in self.params.items()},
+            "optimizer": None if final_step else tc.to_cpu(self.optimizer.state_dict()),
+            "rng": None if final_step else tc.rng_state(),
+        }
+
+    def write_snapshot(self, snapshot: dict[str, Any], directory: Path, weights_dir: Path, state_dir: Path) -> None:
+        self.export(directory, params=snapshot["params"])
+        if snapshot["optimizer"] is not None:
+            tc.save_named(snapshot["params"], weights_dir)
+            tc.save_state_dict(snapshot["optimizer"], snapshot["rng"], state_dir)
 
     def _retrieval(self) -> dict[str, Any]:
         corpus_texts: list[str] = []
@@ -175,6 +294,8 @@ class EmbeddingTask(TorchTask):
         target_score = scores.gather(1, target[:, None])
         ranks = (scores > target_score).sum(1) + 1  # ties count in the query's favour
         metrics: dict[str, Any] = {f"recall_at_{k}": float((ranks <= k).float().mean()) for k in RECALL_KS}
+        ndcg = torch.where(ranks <= 10, 1.0 / torch.log2(ranks.float() + 1.0), torch.zeros_like(ranks, dtype=torch.float32))
+        metrics["ndcg_at_10"] = float(ndcg.mean())
         metrics["mrr"] = float((1.0 / ranks.float()).mean())
         metrics["corpus_size"] = len(corpus_texts)
         return metrics
@@ -183,7 +304,7 @@ class EmbeddingTask(TorchTask):
         if not self.held_out:
             return None
         metrics = self._retrieval()
-        return EvalResult(score=metrics.pop("recall_at_10"), metrics=metrics)
+        return EvalResult(score=metrics.pop("mrr"), metrics=metrics)
 
     def export(self, directory: Path, params: dict[str, Any] | None = None) -> None:
         directory.mkdir(parents=True, exist_ok=True)
@@ -191,24 +312,26 @@ class EmbeddingTask(TorchTask):
         self.model.save_pretrained(str(directory), safe_serialization=True, **({} if state is None else {"state_dict": state}))
         self.tokenizer.save_pretrained(str(directory))
         dim = int(self.model.config.hidden_size)
-        (directory / "grad_embedding.json").write_text(
-            json.dumps(
-                {
-                    "format": self.artifact_format,
-                    "format_version": FORMAT_VERSIONS[self.artifact_format],
-                    "pooling": self.pooling,
-                    "normalize": True,
-                    "dimensions": dim,
-                    "max_seq_length": self.max_len,
-                    "temp": self.temp,
-                    **describe_model(self.resolved),
-                },
-                indent=2,
-                sort_keys=True,
-            )
-        )
+        embedding_meta: dict[str, Any] = {
+            "format": self.artifact_format,
+            "format_version": FORMAT_VERSIONS[self.artifact_format],
+            "pooling": self.pooling,
+            "normalize": True,
+            "dimensions": dim,
+            "max_seq_length": self.max_len,
+            "temp": self.temp,
+            **describe_model(self.resolved),
+        }
+        if self.matryoshka_dims:
+            embedding_meta["matryoshka_dims"] = list(self.matryoshka_dims)
+        if self.query_prefix:
+            embedding_meta["query_prefix"] = self.query_prefix
+        if self.doc_prefix:
+            embedding_meta["doc_prefix"] = self.doc_prefix
+        (directory / "grad_embedding.json").write_text(json.dumps(embedding_meta, indent=2, sort_keys=True))
+        do_lower_case = _tokenizer_do_lower_case(self.tokenizer)
         (directory / "sentence_bert_config.json").write_text(
-            json.dumps({"max_seq_length": self.max_len, "do_lower_case": False}, indent=2)
+            json.dumps({"max_seq_length": self.max_len, "do_lower_case": do_lower_case}, indent=2)
         )
         (directory / "modules.json").write_text(
             json.dumps(
@@ -229,6 +352,7 @@ class EmbeddingTask(TorchTask):
                     "pooling_mode_mean_tokens": self.pooling == "mean",
                     "pooling_mode_max_tokens": False,
                     "pooling_mode_mean_sqrt_len_tokens": False,
+                    "pooling_mode_lasttoken": self.pooling == "last_token",
                 },
                 indent=2,
             )
@@ -237,22 +361,30 @@ class EmbeddingTask(TorchTask):
         (directory / "2_Normalize" / ".keep").write_text("")
 
     def manifest(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             **describe_model(self.resolved),
             "template_revision": self.resolved.template_revision,
             "adapter": {"kind": "encoder_full"},
             "pooling": self.pooling,
             "normalize": True,
             "dimensions": int(self.model.config.hidden_size),
+            "max_seq_length": self.max_len,
             "loss": {"kind": "infonce", "temp": self.temp},
             "versions": tc.library_versions(),
             "deployable": True,
         }
+        if self.matryoshka_dims:
+            out["matryoshka_dims"] = list(self.matryoshka_dims)
+        if self.query_prefix:
+            out["query_prefix"] = self.query_prefix
+        if self.doc_prefix:
+            out["doc_prefix"] = self.doc_prefix
+        return out
 
     def final_report(self) -> dict[str, Any]:
         metrics = self._retrieval() if self.held_out else None
         report: dict[str, Any] = {f"recall_at_{k}": None for k in RECALL_KS}
-        report.update({"mrr": None})
+        report.update({"ndcg_at_10": None, "mrr": None})
         if metrics:
             report.update({k: v for k, v in metrics.items() if k != "corpus_size"})
             report["corpus_size"] = metrics["corpus_size"]
@@ -273,6 +405,7 @@ class EmbeddingTask(TorchTask):
 
 class EmbeddingRunner(RecipeRunner):
     kind = "embedding"
+    continues_adapters = True
 
     def build_task(self, spec, train, held_out, workdir, base):  # type: ignore[no-untyped-def]
-        return EmbeddingTask(spec, train, held_out, workdir)
+        return EmbeddingTask(spec, train, held_out, workdir, base)

@@ -128,7 +128,7 @@ BaseArtifact = TypedDict(
     {
         "id": "str",
         "recipe_kind": "RecipeKind",
-        "format": "Literal['peft_lora']",
+        "format": "Literal['peft_lora', 'encoder_safetensors']",
         "sha256": "str",
     },
 )
@@ -607,6 +607,7 @@ EvalReport = TypedDict(
         "recall_at_1": "NotRequired[float | None]",
         "recall_at_5": "NotRequired[float | None]",
         "recall_at_10": "NotRequired[float | None]",
+        "ndcg_at_10": "NotRequired[float | None]",
         "mrr": "NotRequired[float | None]",
         "corpus_size": "NotRequired[int]",
         "baseline": "NotRequired[RetrievalMetrics | None]",
@@ -1051,7 +1052,7 @@ PlanRunResponse = TypedDict(
 PoolingSpec = TypedDict(
     "PoolingSpec",
     {
-        "kind": "Literal['mean', 'cls']",
+        "kind": "Literal['mean', 'cls', 'last_token']",
     },
 )
 
@@ -1203,6 +1204,10 @@ RecipeSpec = TypedDict(
         "eval_every": "NotRequired[Literal['auto'] | int]",
         "loss": "NotRequired[LossSpec]",
         "pool": "NotRequired[PoolingSpec]",
+        "matryoshka_dims": "NotRequired[list[int]]",
+        "query_prefix": "NotRequired[str]",
+        "doc_prefix": "NotRequired[str]",
+        "max_seq_len": "NotRequired[int]",
         "rubric": "NotRequired[str | list[EvalRubricItem]]",
         "pricing": "NotRequired[dict[str, float]]",
         "fallback": "NotRequired[str]",
@@ -1358,6 +1363,7 @@ RetrievalMetrics = TypedDict(
         "recall_at_1": "float | None",
         "recall_at_5": "float | None",
         "recall_at_10": "float | None",
+        "ndcg_at_10": "NotRequired[float | None]",
         "mrr": "float | None",
     },
 )
@@ -1743,6 +1749,7 @@ TrainableModel = TypedDict(
         "template_revision": "str",
         "calibrated_lrs": "dict[str, float]",
         "min_gpu_memory_gb": "float | None",
+        "default_pooling": "NotRequired[Literal['mean', 'cls', 'last_token']]",
     },
 )
 
@@ -2571,7 +2578,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "EvalGateResult": frozenset({"max_drop", "min_detectable_drop", "paired_tasks", "passed", "regressed", "rule"}),
     "EvalModelSummary": frozenset({"ci_high", "ci_low", "cost_per_1k_tasks_usd", "errors", "model", "overall", "pass_at_k", "tasks", "tokens_per_task", "vs_baseline"}),
     "EvalOutput": frozenset({"error", "eval_id", "expected_output", "id", "input", "model", "output", "record", "sample_index", "scores", "task_id", "task_index", "trajectory", "trajectory_url", "usage"}),
-    "EvalReport": frozenset({"base_kl", "baseline", "best_step", "beta", "candidates", "corpus_size", "dropped_records", "ece", "eval_examples", "eval_kl", "eval_loss", "eval_pairs", "eval_points", "eval_records", "eval_token_accuracy", "fallback_model", "fallback_quality", "final_step", "heads", "kl_reduction", "metric_mode", "metric_name", "mrr", "no_context_kl", "num_tokens", "pareto_summary", "pointwise_brier", "preference_accuracy", "recall_at_1", "recall_at_10", "recall_at_5", "reward_margin", "rollout", "routes_any_traffic", "selected_step", "selection_examples", "teacher", "train_examples", "train_pairs", "train_points", "train_records", "trained_token_fraction", "truncated", "warnings"}),
+    "EvalReport": frozenset({"base_kl", "baseline", "best_step", "beta", "candidates", "corpus_size", "dropped_records", "ece", "eval_examples", "eval_kl", "eval_loss", "eval_pairs", "eval_points", "eval_records", "eval_token_accuracy", "fallback_model", "fallback_quality", "final_step", "heads", "kl_reduction", "metric_mode", "metric_name", "mrr", "ndcg_at_10", "no_context_kl", "num_tokens", "pareto_summary", "pointwise_brier", "preference_accuracy", "recall_at_1", "recall_at_10", "recall_at_5", "reward_margin", "rollout", "routes_any_traffic", "selected_step", "selection_examples", "teacher", "train_examples", "train_pairs", "train_points", "train_records", "trained_token_fraction", "truncated", "warnings"}),
     "EvalRubricItem": frozenset({"flags", "kind", "model", "name", "pattern", "prompt", "runtime", "validator", "weight"}),
     "EvalRun": frozenset({"baseline", "baseline_eval", "completed_at", "console_url", "created_at", "env", "error", "gate", "id", "judge_models", "last_output_at", "local_scorers", "max_tokens", "mode", "models", "name", "pass_threshold", "progress", "rubric", "samples", "scored_dataset_version", "status", "summary", "task_source", "temperature", "total_cost_usd", "updated_at", "waiting_reason", "workspace_id"}),
     "EvalTaskOutcome": frozenset({"judge_model", "model", "passed", "record", "sample_scores", "score", "task_id"}),
@@ -2616,7 +2623,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PromoteCheckpointRequest": frozenset({"name"}),
     "PushDatasetRequest": frozenset({"metadata", "records"}),
     "RecipeEval": frozenset({"dataset", "limit", "name", "rubric", "version"}),
-    "RecipeSpec": frozenset({"adapter", "batch_size", "beta", "checkpoint_ttl_days", "context_text", "epochs", "eval_every", "evals", "fallback", "kind", "loggers", "loss", "lr", "lr_scale", "max_new_tokens", "max_quality_drop", "model", "models", "num_tokens", "optimizer", "pool", "preserve_thinking", "pricing", "reduction", "rollout", "rubric", "schedule", "select", "slot_token", "teacher", "temp", "thinking", "train_on", "warmup"}),
+    "RecipeSpec": frozenset({"adapter", "batch_size", "beta", "checkpoint_ttl_days", "context_text", "doc_prefix", "epochs", "eval_every", "evals", "fallback", "kind", "loggers", "loss", "lr", "lr_scale", "matryoshka_dims", "max_new_tokens", "max_quality_drop", "max_seq_len", "model", "models", "num_tokens", "optimizer", "pool", "preserve_thinking", "pricing", "query_prefix", "reduction", "rollout", "rubric", "schedule", "select", "slot_token", "teacher", "temp", "thinking", "train_on", "warmup"}),
     "RegisterImportPartRequest": frozenset({"attempt", "count", "detected_scores", "records", "resets", "score_updates", "seq", "sha256", "upload_id", "worker_id"}),
     "RegisterImportPartResponse": frozenset({"staged"}),
     "RegisterTrainerCheckpointRequest": frozenset({"attempt", "eval_score", "format", "metadata", "step", "upload_id", "worker_id"}),
@@ -2628,7 +2635,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ReportTrainerProgressResponse": frozenset({"cost_usd", "should_stop", "status", "stop_reason"}),
     "ResolvedRunConfig": frozenset({"adapter", "base_artifact", "batch_size", "checkpoint_evals", "checkpoint_every_steps", "checkpoint_ttl_days", "dataset", "dataset_version", "epochs", "eval_every_steps", "label_eval_id", "loggers", "lr", "lr_source", "model", "name", "optimizer", "preserve_thinking", "recipe_kind", "recipe_params", "reduction", "rule_version", "schedule", "select", "split", "template_revision", "thinking", "train_on", "warmup"}),
     "ResumeRunRequest": frozenset({"max_cost_usd"}),
-    "RetrievalMetrics": frozenset({"mrr", "recall_at_1", "recall_at_10", "recall_at_5"}),
+    "RetrievalMetrics": frozenset({"mrr", "ndcg_at_10", "recall_at_1", "recall_at_10", "recall_at_5"}),
     "RouterParetoSummary": frozenset({"cost_savings_pct", "ece", "offload_rate", "quality_drop", "quality_drop_ci95", "routed_quality", "target_max_drop", "temperature", "threshold"}),
     "Run": frozenset({"artifact_id", "attempt", "autoscaling", "checkpoint_evals", "console_url", "cost_usd", "created_at", "current_step", "dataset_id", "dataset_name", "dataset_version", "error", "eval_report", "finished_at", "id", "last_interruption", "latest_metric", "max_attempts", "max_cost_usd", "min_gpu_memory_gb", "name", "phase", "phase_since", "price_per_million_tokens", "queue_message", "queue_position", "recipe_kind", "resolved_config", "status", "tokens_processed", "total_steps", "updated_at", "warnings", "workers_online", "workspace_id"}),
     "RunCounts": frozenset({"by_status", "total"}),
@@ -2658,7 +2665,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "SyncSourceRequest": frozenset({"full"}),
     "Tensor": frozenset({"b64", "dtype"}),
     "TopLogprob": frozenset({"logprob", "token_id"}),
-    "TrainableModel": frozenset({"adapters", "calibrated_lrs", "default_for", "family", "hf_repo", "id", "max_context_tokens", "min_gpu_memory_gb", "modalities", "price_per_million_tokens_usd", "recipes", "template_revision"}),
+    "TrainableModel": frozenset({"adapters", "calibrated_lrs", "default_for", "default_pooling", "family", "hf_repo", "id", "max_context_tokens", "min_gpu_memory_gb", "modalities", "price_per_million_tokens_usd", "recipes", "template_revision"}),
     "Trainer": frozenset({"adapter", "calibrated_lrs", "checkpoint_ttl_s", "closed_at", "closing", "console_url", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "max_cost_usd", "max_seq_len", "max_snapshots", "modalities", "mode", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "usage", "utilization"}),
     "TrainerAdapter": frozenset({"alpha", "kind", "rank", "train_multimodal_projector"}),
     "TrainerCheckpointRequest": frozenset({"attempt", "metadata", "name", "reason", "seq", "step", "ttl_s", "upload_id", "worker_id"}),

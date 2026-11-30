@@ -63,20 +63,37 @@ def format_plan(plan: Any, max_cost_usd: float | None = None) -> str:
     cfg: Mapping[str, Any] = plan.resolved_config or {}
     split: Mapping[str, Any] = cfg.get("split") or {}
     strategy = {"by_session": "BySession", "by_group": "ByGroup", "random": "Random"}.get(str(split.get("strategy")), str(split.get("strategy")))
+    recipe_kind = cfg.get("recipe_kind")
     thinking = cfg.get("thinking")
     thinking_text = "on" if thinking is True else "off" if thinking is False else str(thinking)
+    opt: Mapping[str, Any] = cfg.get("optimizer") or {}
+    betas_raw = opt.get("betas")
+    betas = tuple(betas_raw) if isinstance(betas_raw, (list, tuple)) and len(betas_raw) == 2 else (0.9, 0.95)
+    weight_decay = opt.get("weight_decay", 0)
+    grad_clip = opt.get("grad_clip", 1.0)
+    opt_parts = [f"lr={_num(cfg.get('lr'))}", f"betas=({_num(betas[0])}, {_num(betas[1])})"]
+    if weight_decay:
+        opt_parts.append(f"weight_decay={_num(weight_decay)}")
+    opt_parts.append(f"grad_clip={_num(grad_clip)}")
     lines = [
         f"Dataset     {cfg.get('dataset')} v{plan.dataset_version} ({_num(plan.usable_records)} of {_num(plan.total_records)} records usable)",
         f"Split       {strategy}({split.get('eval_fraction')}, seed={split.get('seed')}): "
         f"{_num(split.get('train_records', 0))} train / {_num(split.get('eval_records', 0))} eval",
-        f"Recipe      {cfg.get('recipe_kind')} · model {cfg.get('model')} · {_adapter(cfg.get('adapter'))}",
-        f"Template    {cfg.get('template_revision')} (pinned) · thinking={thinking_text} · train_on={cfg.get('train_on')} "
-        f"({plan.trained_token_fraction:.0%} of tokens trained)",
-        f"Optimizer   AdamW(lr={_num(cfg.get('lr'))}, betas=(0.9, 0.95), grad_clip=1.0) · {cfg.get('lr_source')}",
-        f"Schedule    {cfg.get('schedule')}, warmup {_num(cfg.get('warmup'))} · batch {cfg.get('batch_size')} · "
-        f"{cfg.get('epochs')} epoch(s) -> {_num(plan.estimated_steps)} steps",
-        f"Checkpoints every {cfg.get('checkpoint_every_steps')} steps · keep {cfg.get('select')} · ttl {cfg.get('checkpoint_ttl_days')}d",
+        f"Recipe      {recipe_kind} · model {cfg.get('model')} · {_adapter(cfg.get('adapter'))}",
     ]
+    if recipe_kind != "embedding":
+        lines.append(
+            f"Template    {cfg.get('template_revision')} (pinned) · thinking={thinking_text} · train_on={cfg.get('train_on')} "
+            f"({plan.trained_token_fraction:.0%} of tokens trained)"
+        )
+    lines.extend(
+        [
+            f"Optimizer   AdamW({', '.join(opt_parts)}) · {cfg.get('lr_source')}",
+            f"Schedule    {cfg.get('schedule')}, warmup {_num(cfg.get('warmup'))} · batch {cfg.get('batch_size')} · "
+            f"{cfg.get('epochs')} epoch(s) -> {_num(plan.estimated_steps)} steps",
+            f"Checkpoints every {cfg.get('checkpoint_every_steps')} steps · keep {cfg.get('select')} · ttl {cfg.get('checkpoint_ttl_days')}d",
+        ]
+    )
     params = cfg.get("recipe_params") or {}
     shown = {k: v for k, v in params.items() if k not in ("context_text",)}
     if "context_text" in params:

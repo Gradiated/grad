@@ -633,4 +633,19 @@ describe("trainers", () => {
     const job = await worker.claim({ kinds: ["train", "trainer"] });
     expect(job?.kind).toBe("trainer");
   });
+
+  it("returns 422 trainer_unsupported_model when opening a Trainer on an encoder model", async () => {
+    for (const model of ["baai/bge-small-en-v1.5", "baai/bge-m3"]) {
+      const res = await t.json<{ code: string; detail: string }>(
+        "/v1/trainers",
+        {
+          method: "POST",
+          body: { model, max_cost_usd: 1 },
+        },
+      );
+      expect(res.status).toBe(422);
+      expect(res.body.code).toBe("trainer_unsupported_model");
+      expect(res.body.detail).toContain("EmbeddingRecipe");
+    }
+  });
 });

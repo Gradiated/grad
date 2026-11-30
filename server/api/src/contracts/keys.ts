@@ -103,6 +103,10 @@ export const TrainableModelSchema = z
       description:
         "GPU memory (GB) training this base needs at the recipe defaults, measured on an H100 80 GB. v0 trains on one GPU, and runs.plan refuses (422 model_exceeds_gpu_memory) a run that needs more than 80 GB. Null when unknown.",
     }),
+    default_pooling: z.enum(["mean", "cls", "last_token"]).optional().openapi({
+      description:
+        "Encoder models only: native pooling mode used when recipe.pool is omitted ('cls' for BGE, 'mean' for mean-pooled encoders, 'last_token' for causal-architecture encoders).",
+    }),
   })
   .openapi("TrainableModel");
 

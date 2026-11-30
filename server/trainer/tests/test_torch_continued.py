@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from helpers import QWEN_ID, Recorder, TorchCase, run_recipe
+from helpers import BERT_ID, QWEN_ID, Recorder, TorchCase, run_recipe
 
 from grad_trainer.errors import RecipeConfigError
 from grad_trainer.runner_types import BaseArtifact
@@ -82,6 +82,34 @@ class ContinuedTrainingTests(TorchCase):
         self.assertLess(first, previous[0]["loss"] - 0.3)
         self.assertAlmostEqual(first, previous[-1]["loss"], delta=0.1)
 
+    def test_embedding_continues_encoder_safetensors(self) -> None:
+        from safetensors.torch import load_file
+        import torch
+
+        from grad_trainer.config import parse_train_spec
+        from grad_trainer.recipes.embedding import EmbeddingTask
+
+        triplets = [
+            {"id": f"e{i}", "query": f"rotate key {i}", "positive": f"open settings regenerate {i}", "negatives": [f"billing {i}"]}
+            for i in range(16)
+        ]
+        emb_cfg = {"model": BERT_ID, "batch_size": 8, "epochs": 1, "lr": 1e-3, "warmup": 0.0, "split": {"eval_fraction": 0.25, "seed": 2}}
+        first = run_recipe("embedding", emb_cfg, triplets, self.tmpdir())
+        emb_base = BaseArtifact(artifact_id="emb@1", directory=first.artifact_dir)
+
+        cont_cfg = {**emb_cfg, "base_artifact": {"id": "emb@1"}}
+        task = EmbeddingTask(parse_train_spec("embedding", cont_cfg), triplets[:8], [], self.tmpdir(), emb_base)
+        saved = load_file(str(first.artifact_dir / "model.safetensors"))
+        loaded = task.model.state_dict()
+        for name, tensor in saved.items():
+            if name in loaded:
+                self.assertTrue(torch.equal(loaded[name].detach().cpu(), tensor), name)
+
+        second = run_recipe("embedding", cont_cfg, triplets, self.tmpdir(), base=emb_base)
+        self.assertEqual((second.status, second.manifest["base_artifact"]), ("completed", "emb@1"))
+        updated = load_file(str(second.artifact_dir / "model.safetensors"))
+        self.assertTrue(any(not torch.equal(updated[n], saved[n]) for n in saved if n in updated))
+
     def test_mismatches_fail_before_training(self) -> None:
         with self.assertRaisesRegex(RecipeConfigError, "don't match"):
             run_recipe("dpo", {**DPO, "base_artifact": None}, PAIRS, self.tmpdir(), base=self.base)
@@ -90,6 +118,8 @@ class ContinuedTrainingTests(TorchCase):
         with self.assertRaisesRegex(RecipeConfigError, "rank 8"):
             run_recipe("dpo", {**DPO, "adapter": {"kind": "lora", "rank": 8, "alpha": 8}}, PAIRS, self.tmpdir(), base=self.base)
         with self.assertRaisesRegex(RecipeConfigError, "can't continue"):
-            run_recipe("embedding", {"base_artifact": {"id": "sft@1"}}, [], self.tmpdir(), base=self.base)
+            run_recipe("router", {"base_artifact": {"id": "sft@1"}}, [], self.tmpdir(), base=self.base)
+        with self.assertRaisesRegex(RecipeConfigError, "encoder_safetensors"):
+            run_recipe("embedding", {"model": BERT_ID, "base_artifact": {"id": "sft@1"}}, [], self.tmpdir(), base=self.base)
         with self.assertRaisesRegex(RecipeConfigError, "base_artifact"):
             run_recipe("sft", {**SFT, "base_artifact": "sft@1"}, CHATS, self.tmpdir())

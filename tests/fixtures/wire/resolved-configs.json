@@ -398,7 +398,7 @@
     "preserve_thinking": false,
     "reduction": "per_example",
     "select": "best",
-    "checkpoint_every_steps": 1,
+    "checkpoint_every_steps": 5,
     "eval_every_steps": 5,
     "optimizer": {
       "kind": "adamw",
@@ -424,7 +424,14 @@
         "kind": "infonce",
         "temp": 0.1
       },
-      "pool": "cls"
+      "pool": "cls",
+      "matryoshka_dims": [
+        16,
+        32
+      ],
+      "query_prefix": "query: ",
+      "doc_prefix": "doc: ",
+      "max_seq_len": 128
     }
   }
 }

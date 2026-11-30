@@ -434,20 +434,35 @@ class EmbeddingRecipe(Recipe):
 
     Attributes:
         model: ``baai/bge-small-en-v1.5``, chosen by the recipe.
-        pool: ``pooling.Mean()`` (default) or ``pooling.CLS()``.
+        pool: ``pooling.CLS()``, ``pooling.Mean()``, or ``pooling.LastToken()`` (default: the
+            model's native pooling from the catalog).
         loss: ``losses.InfoNCE(temp=0.05)``.
         temp: Shorthand for ``loss=losses.InfoNCE(temp=...)``.
+        matryoshka_dims: Matryoshka Representation Learning truncation dimensions
+            (e.g. ``[64, 128, 256, 512]``).
+        query_prefix: Text prepended to every query before tokenization.
+        doc_prefix: Text prepended to every positive and negative document before tokenization.
+        max_seq_len: Maximum token length per text (capped at the encoder's context window).
     """
 
     kind: ClassVar[str] = "embedding"
     pool: PoolingSpec | Mapping[str, Any] | None = None
     loss: LossSpec | Mapping[str, Any] | None = None
     temp: float | None = None
+    matryoshka_dims: Sequence[int] | None = None
+    query_prefix: str | None = None
+    doc_prefix: str | None = None
+    max_seq_len: int | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self._pool_kind() not in (None, "mean", "cls"):
-            raise _unsupported("EmbeddingRecipe", "pool=", "the v0 server trains embeddings with mean or CLS pooling.", "Use pooling.Mean() or pooling.CLS().")
+        if self._pool_kind() not in (None, "mean", "cls", "last_token"):
+            raise _unsupported(
+                "EmbeddingRecipe",
+                "pool=",
+                "the v0 server trains embeddings with mean, CLS, or last-token pooling.",
+                "Use pooling.Mean(), pooling.CLS(), or pooling.LastToken().",
+            )
         if self.loss is not None:
             loss = _dict_of(self.loss, "loss")
             if loss.get("kind") != "infonce":
@@ -458,11 +473,38 @@ class EmbeddingRecipe(Recipe):
                 self.temp = float(loss["temp"])
         if self.temp is not None and self.temp <= 0:
             raise ValueError(f"InfoNCE temp must be positive, got {self.temp}.")
+        if self.matryoshka_dims is not None:
+            dims = list(self.matryoshka_dims)
+            if not dims or len(dims) > 16:
+                raise ValueError(f"matryoshka_dims must have 1-16 dimensions, got {len(dims)}.")
+            for dim in dims:
+                if isinstance(dim, bool) or not isinstance(dim, int) or not 16 <= dim <= 8192:
+                    raise ValueError(f"matryoshka_dims entries must be integers in 16-8192, got {dim!r}.")
+            if len(set(dims)) != len(dims):
+                raise ValueError("matryoshka_dims must not contain duplicate dimensions.")
+            self.matryoshka_dims = dims
+        if self.query_prefix is not None and (not isinstance(self.query_prefix, str) or len(self.query_prefix) > 512):
+            raise ValueError("query_prefix must be a string of at most 512 characters.")
+        if self.doc_prefix is not None and (not isinstance(self.doc_prefix, str) or len(self.doc_prefix) > 512):
+            raise ValueError("doc_prefix must be a string of at most 512 characters.")
+        if self.max_seq_len is not None and (
+            isinstance(self.max_seq_len, bool) or not isinstance(self.max_seq_len, int) or not 16 <= self.max_seq_len <= 32768
+        ):
+            raise ValueError(f"max_seq_len must be an integer in 16-32768, got {self.max_seq_len!r}.")
 
     def _extra_spec(self) -> dict[str, Any]:
         out: dict[str, Any] = {} if self.temp is None else {"temp": self.temp}
-        if self._pool_kind() == "cls":
-            out["pool"] = {"kind": "cls"}
+        pool_kind = self._pool_kind()
+        if pool_kind is not None:
+            out["pool"] = {"kind": pool_kind}
+        if self.matryoshka_dims is not None:
+            out["matryoshka_dims"] = list(self.matryoshka_dims)
+        if self.query_prefix is not None:
+            out["query_prefix"] = self.query_prefix
+        if self.doc_prefix is not None:
+            out["doc_prefix"] = self.doc_prefix
+        if self.max_seq_len is not None:
+            out["max_seq_len"] = self.max_seq_len
         return out
 
     def _pool_kind(self) -> str | None:
