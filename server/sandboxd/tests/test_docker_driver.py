@@ -1,0 +1,357 @@
+"""Unit and live integration tests for DockerSandboxDriver (single container & Compose)."""
+
+from __future__ import annotations
+
+import base64
+import io
+import os
+import subprocess
+import tarfile
+from pathlib import Path
+
+import httpx
+import pytest
+
+from grad_sandboxd.app import DaemonConfig, create_app
+from grad_sandboxd.archive import single_file_tar
+from grad_sandboxd.drivers.docker import CommandResult, DockerSandboxDriver
+from grad_sandboxd.models import (
+    ExecRequest,
+    FileNotFoundSandboxError,
+    SandboxSpec,
+)
+
+from .conftest import make_tar_gz
+
+
+def _docker_available() -> bool:
+    try:
+        res = subprocess.run(
+            ["docker", "info"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+async def test_docker_driver_single_container_commands(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    async def fake_runner(
+        cmd: list[str],
+        stdin_bytes: bytes | None,
+        timeout_s: float | None,
+        cwd: str | None,
+    ) -> CommandResult:
+        calls.append(cmd)
+        if cmd[:2] == ["docker", "info"]:
+            return CommandResult(0, b"27.0.0\n", b"")
+        if cmd[:2] == ["docker", "run"]:
+            return CommandResult(0, b"cid_abc123\n", b"")
+        if cmd[:2] == ["docker", "exec"]:
+            return CommandResult(0, b"ok-out\n", b"", duration_s=0.02)
+        if cmd[:2] == ["docker", "cp"] and cmd[2].startswith("cid_abc123:"):
+            if "missing" in cmd[2]:
+                return CommandResult(1, b"", b"Could not find the file")
+            return CommandResult(0, single_file_tar("hello.txt", b"hello-docker"), b"")
+        if cmd[:2] == ["docker", "cp"] and cmd[2] == "-":
+            return CommandResult(0, b"", b"")
+        if cmd[:2] == ["docker", "commit"]:
+            return CommandResult(0, b"sha256:snap\n", b"")
+        return CommandResult(0, b"", b"")
+
+    driver = DockerSandboxDriver(work_dir=tmp_path, runner=fake_runner)
+    assert await driver.is_available() is True
+
+    spec = SandboxSpec(
+        image="alpine:3.20",
+        cpu=1.5,
+        memory_mb=512,
+        gpu=1,
+        network="none",
+        env={"A": "1"},
+        workdir="/work",
+        labels={"team": "rl"},
+    )
+    handle = await driver.create("sbx_test1", spec)
+    assert handle.metadata["container_id"] == "cid_abc123"
+
+    run_cmd = calls[1]
+    assert "--network" in run_cmd and run_cmd[run_cmd.index("--network") + 1] == "none"
+    assert "--cpus" in run_cmd and run_cmd[run_cmd.index("--cpus") + 1] == "1.5"
+    assert "--memory" in run_cmd and run_cmd[run_cmd.index("--memory") + 1] == "512m"
+    assert "--gpus" in run_cmd and run_cmd[run_cmd.index("--gpus") + 1] == "count=1"
+    assert "no-new-privileges:true" in run_cmd
+
+    ex = await driver.exec(handle, ExecRequest(command=["echo", "hi"], env={"B": "2"}))
+    assert ex.exit_code == 0
+    assert ex.stdout == "ok-out\n"
+
+    data = await driver.read_file(handle, "/work/hello.txt")
+    assert data == b"hello-docker"
+
+    with pytest.raises(FileNotFoundSandboxError):
+        await driver.read_file(handle, "/work/missing.txt")
+
+    await driver.write_file(handle, "/work/out.bin", b"\x00\xff")
+    await driver.upload_archive(handle, "/work/dir", make_tar_gz({"x.txt": b"x"}))
+
+    snap = await driver.snapshot(handle, "snap_001", name="warm")
+    assert snap.snapshot_id == "snap_001"
+    assert driver.owns_snapshot("snap_001") is True
+
+    # Restore from snapshot uses committed image
+    handle2 = await driver.create("sbx_test2", SandboxSpec(snapshot_id="snap_001"))
+    assert handle2.metadata["image"] == "grad-sbx-snap-snap_001:latest"
+
+    await driver.destroy(handle)
+    assert any(c[:3] == ["docker", "rm", "-f"] for c in calls)
+
+
+async def test_docker_driver_compose_stack_commands(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    async def fake_runner(
+        cmd: list[str],
+        stdin_bytes: bytes | None,
+        timeout_s: float | None,
+        cwd: str | None,
+    ) -> CommandResult:
+        calls.append(cmd)
+        if "ps" in cmd and "-q" in cmd:
+            return CommandResult(0, b"cid_primary_999\n", b"")
+        if "exec" in cmd:
+            return CommandResult(0, b"compose-exec-ok\n", b"")
+        return CommandResult(0, b"", b"")
+
+    compose_yaml = """
+services:
+  db:
+    image: postgres:17-alpine
+  web:
+    image: alpine:3.20
+    command: ["sleep", "3600"]
+"""
+    files_b64 = base64.b64encode(make_tar_gz({"init.sql": b"SELECT 1;"})).decode("ascii")
+
+    driver = DockerSandboxDriver(work_dir=tmp_path, runner=fake_runner)
+    spec = SandboxSpec(
+        compose_yaml=compose_yaml,
+        compose_files_tar_b64=files_b64,
+        primary_service="web",
+        network="none",
+    )
+    handle = await driver.create("sbx_comp1", spec)
+    assert handle.metadata["mode"] == "compose"
+    assert handle.metadata["primary_service"] == "web"
+    assert handle.metadata["container_id"] == "cid_primary_999"
+
+    project_dir = Path(handle.metadata["project_dir"])
+    assert (project_dir / "init.sql").read_text() == "SELECT 1;"
+    # network=none injects an internal: true override file
+    override = project_dir / "docker-compose.grad-override.yml"
+    assert override.is_file()
+    assert "internal: true" in override.read_text()
+
+    ex = await driver.exec(handle, ExecRequest(command="id"))
+    assert ex.exit_code == 0
+    assert ex.stdout == "compose-exec-ok\n"
+    exec_call = [c for c in calls if "exec" in c][0]
+    assert "web" in exec_call and "-T" in exec_call
+
+    await driver.destroy(handle)
+    assert any("down" in c and "-v" in c for c in calls)
+    assert not project_dir.exists()
+
+
+@pytest.mark.docker_live
+@pytest.mark.skipif(not _docker_available(), reason="Docker daemon not available")
+async def test_docker_live_single_container_and_snapshot_e2e(tmp_path: Path) -> None:
+    """Real end-to-end test against the local Docker daemon through the FastAPI v1 API."""
+    image = os.environ.get("GRAD_TEST_DOCKER_IMAGE", "alpine:3.20")
+    driver = DockerSandboxDriver(work_dir=tmp_path)
+    app = create_app(
+        config=DaemonConfig(token="live-docker-tok", max_sandboxes=4),
+        drivers=[driver],
+    )
+    headers = {"Authorization": "Bearer live-docker-tok"}
+    created_ids: list[str] = []
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+        timeout=120.0,
+    ) as client:
+        try:
+            r = await client.post(
+                "/v1/sandboxes",
+                headers=headers,
+                json={
+                    "spec": {
+                        "image": image,
+                        "cpu": 1.0,
+                        "memory_mb": 256,
+                        "network": "none",
+                        "env": {"GRAD_TEST_VAR": "hello-live"},
+                        "workdir": "/workspace",
+                    },
+                    "driver": "docker",
+                    "ttl_s": 120,
+                },
+            )
+            assert r.status_code == 201, r.text
+            sid = r.json()["id"]
+            created_ids.append(sid)
+
+            # Exec verifies env and workdir
+            ex = await client.post(
+                f"/v1/sandboxes/{sid}/exec",
+                headers=headers,
+                json={"command": "pwd && echo $GRAD_TEST_VAR"},
+            )
+            assert ex.status_code == 200
+            assert ex.json()["exit_code"] == 0
+            assert "/workspace" in ex.json()["stdout"]
+            assert "hello-live" in ex.json()["stdout"]
+
+            # Verify network="none" isolates from external network (only loopback lo present)
+            net_ex = await client.post(
+                f"/v1/sandboxes/{sid}/exec",
+                headers=headers,
+                json={"command": "ls /sys/class/net"},
+            )
+            assert net_ex.json()["stdout"].strip() == "lo"
+
+            # Binary file round-trip
+            raw_bytes = b"\x00\x01\x02grad-sandboxd-live\xff"
+            w = await client.put(
+                f"/v1/sandboxes/{sid}/files",
+                headers=headers,
+                params={"path": "/workspace/nested/test.bin"},
+                content=raw_bytes,
+            )
+            assert w.status_code == 204
+            rd = await client.get(
+                f"/v1/sandboxes/{sid}/files",
+                headers=headers,
+                params={"path": "/workspace/nested/test.bin"},
+            )
+            assert rd.status_code == 200
+            assert rd.content == raw_bytes
+
+            # Archive upload + download round-trip
+            tar_bytes = make_tar_gz({"one.txt": b"111", "dir/two.txt": b"222"})
+            up = await client.post(
+                f"/v1/sandboxes/{sid}/archive/upload",
+                headers=headers,
+                params={"dest": "/workspace/bundle"},
+                content=tar_bytes,
+            )
+            assert up.status_code == 204
+
+            dl = await client.get(
+                f"/v1/sandboxes/{sid}/archive/download",
+                headers=headers,
+                params={"src": "/workspace/bundle"},
+            )
+            assert dl.status_code == 200
+            with tarfile.open(fileobj=io.BytesIO(dl.content), mode="r:gz") as tf:
+                extracted = {
+                    m.name: tf.extractfile(m).read()
+                    for m in tf.getmembers()
+                    if m.isfile()
+                }
+            assert extracted == {"one.txt": b"111", "dir/two.txt": b"222"}
+
+            # Snapshot and restore into a second sandbox
+            snap = await client.post(
+                f"/v1/sandboxes/{sid}/snapshot",
+                headers=headers,
+                json={"name": "live-snap"},
+            )
+            assert snap.status_code == 201
+            snap_id = snap.json()["snapshot_id"]
+
+            r2 = await client.post(
+                "/v1/sandboxes",
+                headers=headers,
+                json={"spec": {"snapshot_id": snap_id, "network": "none"}, "driver": "docker"},
+            )
+            assert r2.status_code == 201, r2.text
+            sid2 = r2.json()["id"]
+            created_ids.append(sid2)
+
+            rd2 = await client.get(
+                f"/v1/sandboxes/{sid2}/files",
+                headers=headers,
+                params={"path": "/workspace/nested/test.bin"},
+            )
+            assert rd2.status_code == 200
+            assert rd2.content == raw_bytes
+        finally:
+            for sid in created_ids:
+                await client.delete(f"/v1/sandboxes/{sid}", headers=headers)
+            for snap_meta in driver._snapshots.values():
+                subprocess.run(
+                    ["docker", "rmi", "-f", snap_meta["image"]],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+
+
+@pytest.mark.docker_live
+@pytest.mark.skipif(not _docker_available(), reason="Docker daemon not available")
+async def test_docker_live_compose_multi_service_e2e(tmp_path: Path) -> None:
+    """Real multi-service Docker Compose sandbox with inter-service comms on internal network."""
+    image = os.environ.get("GRAD_TEST_DOCKER_IMAGE", "alpine:3.20")
+    compose_yaml = f"""
+services:
+  backend:
+    image: {image}
+    command: ["sh", "-c", "while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 4\\r\\n\\r\\npong' | nc -l -p 8080; done"]
+  app:
+    image: {image}
+    command: ["sh", "-c", "mkdir -p /workspace && sleep 3600"]
+"""
+    driver = DockerSandboxDriver(work_dir=tmp_path)
+    app = create_app(config=DaemonConfig(max_sandboxes=4), drivers=[driver])
+    sid: str | None = None
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+        timeout=120.0,
+    ) as client:
+        try:
+            r = await client.post(
+                "/v1/sandboxes",
+                json={
+                    "spec": {
+                        "compose_yaml": compose_yaml,
+                        "primary_service": "app",
+                        "network": "none",
+                        "workdir": "/workspace",
+                    },
+                    "driver": "docker",
+                    "ttl_s": 120,
+                },
+            )
+            assert r.status_code == 201, r.text
+            sid = r.json()["id"]
+
+            # Primary service 'app' can reach sibling 'backend' over internal Compose DNS
+            ex = await client.post(
+                f"/v1/sandboxes/{sid}/exec",
+                json={"command": "wget -q -O - http://backend:8080/", "timeout_s": 15},
+            )
+            assert ex.status_code == 200
+            assert ex.json()["exit_code"] == 0
+            assert ex.json()["stdout"].strip() == "pong"
+        finally:
+            if sid:
+                await client.delete(f"/v1/sandboxes/{sid}")

@@ -1,0 +1,18 @@
+{{- if .Values.sandboxd.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "grad.fullname" . }}-sandboxd
+  labels:
+    {{- include "grad.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandboxd
+spec:
+  type: {{ .Values.sandboxd.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.sandboxd.service.port }}
+      targetPort: http
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: sandboxd
+{{- end }}

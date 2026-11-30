@@ -489,3 +489,38 @@ ingress:
         - path: /
           pathType: Prefix
   tls: []
+
+# Remote isolated environment daemon (grad-sandboxd). Disabled by default so
+# existing deployments and tests are unaffected; enable for Kubernetes/Kata/gVisor
+# or Firecracker sandbox execution.
+sandboxd:
+  enabled: false
+  replicaCount: 1
+  image:
+    repository: docker.io/gradiated/grad-sandboxd
+    tag: "0.2.0-alpha.10"
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 8790
+  driver: kubernetes
+  # Optional RuntimeClass for Pod isolation (e.g. kata-fc, kata-qemu, gvisor).
+  runtimeClassName: ""
+  # Namespace where sandbox Pods are created; empty defaults to the release namespace.
+  sandboxNamespace: ""
+  serviceAccountName: ""
+  maxSandboxes: 64
+  # Optional key in the release Secret holding GRAD_SANDBOX_TOKEN.
+  tokenSecretKey: sandboxd-token
+  env: {}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
