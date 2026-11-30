@@ -64,6 +64,8 @@ interface Complex {
 
 const ABS_TOL = 1e-9;
 const REL_TOL = 1e-6;
+const MAX_MATH_LEN = 4096;
+const MAX_MATH_DEPTH = 64;
 
 const approxEqual = (a: number, b: number): boolean => {
   if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
@@ -113,8 +115,9 @@ const extractLastBoxed = (text: string): string | null => {
       const group = readBraceGroup(text, pos);
       if (group) last = group.content;
     } else if (pos < text.length) {
-      const rest = text.slice(pos).match(/^([^\s.,;]+)/);
-      if (rest?.[1]) last = rest[1];
+      const rest = text.slice(pos).match(/^([^\s,;]+)/);
+      const token = rest?.[1]?.replace(/[.,;]+$/, "");
+      if (token) last = token;
     }
   }
 
@@ -197,8 +200,9 @@ const readLatexArg = (
   return { arg: text[pos] as string, end: pos + 1 };
 };
 
-/** Normalizes shorthand `\frac12`, `\frac 1 2`, `\sqrt2` into braced forms. */
-const normalizeLatexShorthand = (input: string): string => {
+/** Normalizes shorthand `\frac12`, `\frac 1 2`, `\sqrt2` into braced forms (recursively). */
+const normalizeLatexShorthand = (input: string, depth = 0): string => {
+  if (depth > 16) return input;
   let out = input.replace(/\\(?:d|t|c)frac\b/g, "\\frac");
 
   // Normalize \frac arguments into \frac{a}{b}
@@ -209,7 +213,9 @@ const normalizeLatexShorthand = (input: string): string => {
       const a = readLatexArg(out, i + 5);
       const b = a ? readLatexArg(out, a.end) : null;
       if (a && b) {
-        res += `\\frac{${a.arg}}{${b.arg}}`;
+        const na = normalizeLatexShorthand(a.arg, depth + 1);
+        const nb = normalizeLatexShorthand(b.arg, depth + 1);
+        res += `\\frac{${na}}{${nb}}`;
         i = b.end;
         continue;
       }
@@ -236,7 +242,8 @@ const normalizeLatexShorthand = (input: string): string => {
       }
       const arg = readLatexArg(out, pos);
       if (arg) {
-        res += `\\sqrt${opt}{${arg.arg}}`;
+        const nArg = normalizeLatexShorthand(arg.arg, depth + 1);
+        res += `\\sqrt${opt}{${nArg}}`;
         i = arg.end;
         continue;
       }
@@ -262,7 +269,12 @@ const expandMixedNumbers = (input: string): string => {
         const fracStart = i + m[0].length;
         const num = readBraceGroup(input, fracStart);
         const den = num ? readBraceGroup(input, num.end) : null;
-        if (num && den) {
+        if (
+          num &&
+          den &&
+          /^\d+$/.test(num.content.trim()) &&
+          /^\d+$/.test(den.content.trim())
+        ) {
           out += `(${whole}+\\frac{${num.content}}{${den.content}})`;
           i = den.end;
           continue;
@@ -329,10 +341,17 @@ const normalizeMathRaw = (raw: string): string => {
   s = normalizeLatexShorthand(s);
   s = expandMixedNumbers(s);
 
-  // Strip thousands separators in numbers like 1,000 or 12,345,678 when not followed by space
-  s = s.replace(/(?<![\d.])(\d{1,3}(?:,\d{3})+)(?!\d)/g, (m) =>
-    m.replace(/,/g, ""),
-  );
+  // Strip thousands separators in numbers like 1,000 or 12,345,678, without
+  // collapsing compact intervals/tuples like [0,100] or (1,200).
+  const isCompactPair =
+    /^[([\s]*-?\d{1,3},\d{3}[\s)\]]+$/.test(s) &&
+    /^[(\[]/.test(s) &&
+    /[)\]]$/.test(s);
+  if (!isCompactPair) {
+    s = s.replace(/(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)/g, (m) =>
+      m.replace(/,/g, ""),
+    );
+  }
 
   return s.trim();
 };
@@ -571,6 +590,14 @@ const evalTokens = (
   env: ReadonlyMap<string, number>,
 ): Complex | null => {
   let pos = 0;
+  let depth = 0;
+  const enter = (): boolean => {
+    depth += 1;
+    return depth <= MAX_MATH_DEPTH;
+  };
+  const leave = (): void => {
+    depth -= 1;
+  };
 
   const peek = (): MathToken | undefined => tokens[pos];
   const consume = (): MathToken | undefined => {
@@ -594,23 +621,28 @@ const evalTokens = (
   };
 
   const parseExpr = (): Complex | null => {
-    let left = parseTerm();
-    if (!left) return null;
-    while (true) {
-      if (matchOp("+")) {
-        const right = parseTerm();
-        if (!right) return null;
-        left = cAdd(left, right);
-      } else if (matchOp("-")) {
-        const right = parseTerm();
-        if (!right) return null;
-        left = cSub(left, right);
-      } else {
-        break;
+    if (!enter()) return null;
+    try {
+      let left = parseTerm();
+      if (!left) return null;
+      while (true) {
+        if (matchOp("+")) {
+          const right = parseTerm();
+          if (!right) return null;
+          left = cAdd(left, right);
+        } else if (matchOp("-")) {
+          const right = parseTerm();
+          if (!right) return null;
+          left = cSub(left, right);
+        } else {
+          break;
+        }
       }
-    }
 
-    return left;
+      return left;
+    } finally {
+      leave();
+    }
   };
 
   const parseTerm = (): Complex | null => {
@@ -640,25 +672,36 @@ const evalTokens = (
   };
 
   const parseUnary = (): Complex | null => {
-    if (matchOp("+")) return parseUnary();
-    if (matchOp("-")) {
-      const v = parseUnary();
-      return v ? { re: -v.re, im: -v.im } : null;
+    let sign = 1;
+    while (true) {
+      if (matchOp("+")) continue;
+      if (matchOp("-")) {
+        sign = -sign;
+        continue;
+      }
+      break;
     }
+    const v = parsePower();
+    if (!v) return null;
 
-    return parsePower();
+    return sign === 1 ? v : { re: -v.re, im: -v.im };
   };
 
   const parsePower = (): Complex | null => {
-    let base = parsePostfix();
-    if (!base) return null;
-    if (matchOp("^")) {
-      const exp = parseUnary();
-      if (!exp) return null;
-      base = cPow(base, exp);
-    }
+    if (!enter()) return null;
+    try {
+      let base = parsePostfix();
+      if (!base) return null;
+      if (matchOp("^")) {
+        const exp = parseUnary();
+        if (!exp) return null;
+        base = cPow(base, exp);
+      }
 
-    return base;
+      return base;
+    } finally {
+      leave();
+    }
   };
 
   const parsePostfix = (): Complex | null => {
@@ -883,7 +926,10 @@ const mathAtomEqual = (a: string, b: string): boolean => {
 
   // Infinity handling
   const normInf = (x: string) =>
-    x.replace(/^\\+/, "\\").replace(/\\infty|infinity/gi, "INF");
+    x
+      .replace(/^\+/, "")
+      .replace(/^\\+/, "\\")
+      .replace(/\\infty|infinity/gi, "INF");
   if (normInf(ca).includes("INF") || normInf(cb).includes("INF")) {
     return normInf(ca) === normInf(cb);
   }
@@ -920,9 +966,9 @@ const mathAtomEqual = (a: string, b: string): boolean => {
   return false;
 };
 
-/** Strips a leading `var =` from an expression when comparing against a plain RHS. */
+/** Strips a leading `var =` from a single assignment when comparing against a plain RHS. */
 const stripLeadingAssignment = (s: string): string => {
-  const m = /^[A-Za-z](?:_\{?[A-Za-z0-9]+\}?)?\s*=\s*(.+)$/.exec(s);
+  const m = /^[A-Za-z](?:_\{?[A-Za-z0-9]+\}?)?\s*=\s*([^=]+)$/.exec(s);
   return m?.[1]?.trim() ?? s;
 };
 
@@ -930,13 +976,14 @@ const stripLeadingAssignment = (s: string): string => {
 const unorderedListEqual = (
   a: readonly string[],
   b: readonly string[],
+  depth: number,
 ): boolean => {
   if (a.length !== b.length || a.length > 12) return false;
   const used = new Array<boolean>(b.length).fill(false);
   for (const itemA of a) {
     let found = false;
     for (let j = 0; j < b.length; j += 1) {
-      if (!used[j] && mathEqualNormalized(itemA, b[j] as string)) {
+      if (!used[j] && mathEqualNormalized(itemA, b[j] as string, depth + 1)) {
         used[j] = true;
         found = true;
         break;
@@ -948,25 +995,32 @@ const unorderedListEqual = (
   return true;
 };
 
-const mathEqualNormalized = (a: string, b: string): boolean => {
-  if (!a || !b) return false;
+const mathEqualNormalized = (a: string, b: string, depth = 0): boolean => {
+  if (!a || !b || depth > MAX_MATH_DEPTH) return false;
 
   // Strip one-sided variable assignment like "x = 5" vs "5"
   const aHasEq = a.includes("=");
   const bHasEq = b.includes("=");
   if (aHasEq !== bHasEq) {
-    return mathEqualNormalized(
-      stripLeadingAssignment(a),
-      stripLeadingAssignment(b),
-    );
+    const sa = stripLeadingAssignment(a);
+    const sb = stripLeadingAssignment(b);
+    if (sa !== a || sb !== b) {
+      return mathEqualNormalized(sa, sb, depth + 1);
+    }
+
+    return false;
   }
   if (aHasEq && bHasEq) {
     const [aL, ...aRest] = a.split("=");
     const [bL, ...bRest] = b.split("=");
     if (aRest.length === 1 && bRest.length === 1) {
       return (
-        mathEqualNormalized((aL ?? "").trim(), (bL ?? "").trim()) &&
-        mathEqualNormalized((aRest[0] ?? "").trim(), (bRest[0] ?? "").trim())
+        mathEqualNormalized((aL ?? "").trim(), (bL ?? "").trim(), depth + 1) &&
+        mathEqualNormalized(
+          (aRest[0] ?? "").trim(),
+          (bRest[0] ?? "").trim(),
+          depth + 1,
+        )
       );
     }
   }
@@ -983,7 +1037,7 @@ const mathEqualNormalized = (a: string, b: string): boolean => {
   ) {
     const pa = splitTopLevelCommas(ba.inner);
     const pb = splitTopLevelCommas(bb.inner);
-    return unorderedListEqual(pa, pb);
+    return unorderedListEqual(pa, pb, depth);
   }
 
   // Tuples and intervals: brackets must match and order matters
@@ -998,7 +1052,9 @@ const mathEqualNormalized = (a: string, b: string): boolean => {
       ) {
         return false;
       }
-      return pa.every((el, idx) => mathEqualNormalized(el, pb[idx] as string));
+      return pa.every((el, idx) =>
+        mathEqualNormalized(el, pb[idx] as string, depth + 1),
+      );
     }
   }
 
@@ -1007,10 +1063,34 @@ const mathEqualNormalized = (a: string, b: string): boolean => {
   const listB = splitTopLevelCommas(b);
   if (listA.length > 1 || listB.length > 1) {
     if (listA.length !== listB.length) return false;
-    return unorderedListEqual(listA, listB);
+    return unorderedListEqual(listA, listB, depth);
   }
 
   return mathAtomEqual(a, b);
+};
+
+/** Strips a trailing unit suffix (e.g. `\text{ cm}`, ` cm`, ` m/s`) when preceded by a math expression. */
+const stripTrailingUnit = (raw: string): string | null => {
+  const trimmed = raw
+    .trim()
+    .replace(/[.;]+$/, "")
+    .trim();
+  const latexUnit =
+    /^([\s\S]+?)\s*\\(?:text|textrm|textsf|mathrm|mbox|hbox)\s*\{\s*[A-Za-z][A-Za-z\s/^0-9.-]*\}\s*$/.exec(
+      trimmed,
+    );
+  if (latexUnit?.[1]?.trim()) {
+    return latexUnit[1].trim();
+  }
+  const plainUnit =
+    /^([\s\S]*[\d})%])\s+[A-Za-z]{2,}(?:\s*\/\s*[A-Za-z]+)?(?:\s*\^\s*\{?\d+\}?)?\s*$/.exec(
+      trimmed,
+    );
+  if (plainUnit?.[1]?.trim()) {
+    return plainUnit[1].trim();
+  }
+
+  return null;
 };
 
 /**
@@ -1024,9 +1104,33 @@ export const mathEquivalenceMatches = (
   reference: string | null,
 ): boolean => {
   if (reference === null) return false;
-  const got = normalizeMathRaw(extractMathAnswer(output));
-  const want = normalizeMathRaw(extractMathAnswer(reference));
+  const rawGot = extractMathAnswer(output);
+  const rawWant = extractMathAnswer(reference);
+  if (
+    !rawGot ||
+    !rawWant ||
+    rawGot.length > MAX_MATH_LEN ||
+    rawWant.length > MAX_MATH_LEN
+  ) {
+    return false;
+  }
+  const got = normalizeMathRaw(rawGot);
+  const want = normalizeMathRaw(rawWant);
   if (!got || !want) return false;
+  if (mathEqualNormalized(got, want)) return true;
 
-  return mathEqualNormalized(got, want);
+  // Retry when exactly one side carries a trailing unit suffix (e.g. `5\text{ cm}` vs `5`),
+  // never equating two different explicit units (`5 cm` vs `5 m`).
+  const strippedGot = stripTrailingUnit(rawGot);
+  const strippedWant = stripTrailingUnit(rawWant);
+  if ((strippedGot !== null) !== (strippedWant !== null)) {
+    const nextGot = strippedGot !== null ? normalizeMathRaw(strippedGot) : got;
+    const nextWant =
+      strippedWant !== null ? normalizeMathRaw(strippedWant) : want;
+    if (nextGot && nextWant) {
+      return mathEqualNormalized(nextGot, nextWant);
+    }
+  }
+
+  return false;
 };

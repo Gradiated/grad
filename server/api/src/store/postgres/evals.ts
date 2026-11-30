@@ -92,6 +92,18 @@ export const createEvalRepository = (db: Db, clock: Clock): EvalRepository => {
 
     insertOutputs: async (outputs) => {
       if (outputs.length === 0) return 0;
+      const stripNul = (value: unknown): unknown => {
+        if (typeof value === "string") {
+          return value.includes("\0") ? value.replace(/\0/g, "") : value;
+        }
+        if (Array.isArray(value)) return value.map(stripNul);
+        if (value && typeof value === "object") {
+          const out: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(value)) out[k] = stripNul(v);
+          return out;
+        }
+        return value;
+      };
       const rows = await db.query(
         `INSERT INTO grad_eval_outputs
            (id, eval_id, attempt, task_index, task_id, model, sample_index, record, input, output,
@@ -110,12 +122,14 @@ export const createEvalRepository = (db: Db, clock: Clock): EvalRepository => {
          RETURNING id`,
         [
           JSON.stringify(
-            outputs.map((o) => ({
-              ...o,
-              expected_output: o.expected_output ?? null,
-              trajectory: o.trajectory ?? null,
-              trajectory_key: o.trajectory_key ?? null,
-            })),
+            outputs.map((o) =>
+              stripNul({
+                ...o,
+                expected_output: o.expected_output ?? null,
+                trajectory: o.trajectory ?? null,
+                trajectory_key: o.trajectory_key ?? null,
+              }),
+            ),
           ),
         ],
       );

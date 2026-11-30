@@ -40,6 +40,9 @@ const countWords = (text: string): number => {
 const ABBREVIATIONS =
   /\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|U\.S|U\.K|Inc|Ltd|Co|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\./gi;
 
+const SENTENCE_TERMINATOR = new Set([".", "!", "?", "…"]);
+const TRAILING_CLOSERS = new Set(['"', "'", "”", "’", ")", "]"]);
+
 const countSentences = (text: string): number => {
   const cleaned = text
     .trim()
@@ -47,13 +50,40 @@ const countSentences = (text: string): number => {
     .replace(/(\d)\.(\d)/g, "$1_$2");
   if (!cleaned) return 0;
 
-  // Split on sentence-ending punctuation followed by whitespace or end-of-string.
-  const parts = cleaned
-    .split(/[.!?…]+(?:\s+["'”’)\]]*|\s*$)/)
-    .map((p) => p.trim())
-    .filter((p) => /[\p{L}\p{N}]/u.test(p));
+  // Linear scan over sentence-ending punctuation followed by whitespace or end-of-string
+  // (avoids quadratic regex backtracking on long punctuation runs).
+  let count = 0;
+  let segStart = 0;
+  let i = 0;
+  while (i < cleaned.length) {
+    if (SENTENCE_TERMINATOR.has(cleaned[i] as string)) {
+      const punctStart = i;
+      while (
+        i < cleaned.length &&
+        SENTENCE_TERMINATOR.has(cleaned[i] as string)
+      ) {
+        i += 1;
+      }
+      while (i < cleaned.length && TRAILING_CLOSERS.has(cleaned[i] as string)) {
+        i += 1;
+      }
+      if (i === cleaned.length || /\s/.test(cleaned[i] as string)) {
+        const segment = cleaned.slice(segStart, punctStart).trim();
+        if (/[\p{L}\p{N}]/u.test(segment)) count += 1;
+        while (i < cleaned.length && /\s/.test(cleaned[i] as string)) i += 1;
+        segStart = i;
+        continue;
+      }
+    } else {
+      i += 1;
+    }
+  }
+  if (segStart < cleaned.length) {
+    const tail = cleaned.slice(segStart).trim();
+    if (/[\p{L}\p{N}]/u.test(tail)) count += 1;
+  }
 
-  return parts.length;
+  return count;
 };
 
 // -- Lightweight language detector covering all 22 IFEval languages + major ones --
@@ -683,8 +713,8 @@ export const detectLanguage = (text: string): string => {
     return scoreStopwords(words, ["ru", "bg", "uk"]);
   }
 
-  // Latin script: check Vietnamese distinctive diacritics first
-  if (/[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỷỹ]/i.test(trimmed)) {
+  // Latin script: check Vietnamese-unique diacritics (excluding bare â/ê/ô shared with French/Portuguese)
+  if (/[ăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỷỹ]/i.test(trimmed)) {
     return "vi";
   }
 
@@ -816,16 +846,16 @@ const checkNumberPlaceholders = (output: string, kw: Kwargs): boolean => {
 
 const checkPostscript = (output: string, kw: Kwargs): boolean => {
   const marker = str(kw.postscript_marker, "P.S.").trim();
+  if (!marker) return false;
   const lower = output.toLowerCase();
   if (marker.toUpperCase() === "P.P.S" || marker.toUpperCase() === "P.P.S.") {
-    return /\s*p\.\s?p\.\s?s\.?.*$/im.test(lower);
+    return /p\.\s?p\.\s?s\.?/i.test(lower);
   }
   if (marker.toUpperCase() === "P.S." || marker.toUpperCase() === "P.S") {
-    return /\s*p\.\s?s\..*$/im.test(lower);
+    return /p\.\s?s\./i.test(lower);
   }
-  const re = new RegExp(`\\s*${escapeRegex(marker.toLowerCase())}.*$`, "im");
 
-  return re.test(lower);
+  return lower.includes(marker.toLowerCase());
 };
 
 const checkKeywordsExistence = (output: string, kw: Kwargs): boolean => {
@@ -836,7 +866,7 @@ const checkKeywordsExistence = (output: string, kw: Kwargs): boolean => {
   return keywords.every((k) => {
     const trimmed = k.trim().toLowerCase();
     if (!trimmed) return true;
-    return new RegExp(escapeRegex(trimmed), "i").test(lower);
+    return lower.includes(trimmed);
   });
 };
 
@@ -855,7 +885,10 @@ const checkForbiddenWords = (output: string, kw: Kwargs): boolean => {
   return forbidden.every((word) => {
     const trimmed = word.trim();
     if (!trimmed) return true;
-    return !new RegExp(`\\b${escapeRegex(trimmed)}\\b`, "i").test(output);
+    return !new RegExp(
+      `(?<![\\p{L}\\p{N}_])${escapeRegex(trimmed)}(?![\\p{L}\\p{N}_])`,
+      "iu",
+    ).test(output);
   });
 };
 
@@ -930,7 +963,7 @@ const checkEnglishLowercase = (output: string): boolean => {
 };
 
 const checkCapitalWordFrequency = (output: string, kw: Kwargs): boolean => {
-  const words = output.match(/[\p{L}]+/gu) ?? [];
+  const words = output.match(/[\p{L}]+(?:['’][\p{L}]+)*/gu) ?? [];
   let capCount = 0;
   for (const w of words) {
     if (w === w.toUpperCase() && w !== w.toLowerCase()) capCount += 1;
@@ -973,12 +1006,18 @@ const checkRepeatPrompt = (output: string, kw: Kwargs): boolean => {
 };
 
 const checkTwoResponses = (output: string): boolean => {
-  const parts = output
-    .split("******")
-    .map((p) => p.trim())
-    .filter(Boolean);
+  const raw = output.split("******");
+  const valid: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const trimmed = (raw[i] ?? "").trim();
+    if (!trimmed) {
+      if (i !== 0 && i !== raw.length - 1) return false;
+    } else {
+      valid.push(trimmed);
+    }
+  }
 
-  return parts.length === 2 && parts[0] !== parts[1];
+  return valid.length === 2 && valid[0] !== valid[1];
 };
 
 const checkResponseLanguage = (output: string, kw: Kwargs): boolean => {
@@ -1029,6 +1068,7 @@ export const verifyIFEvalInstruction = (
   output: string,
   kwargs: Kwargs = {},
 ): boolean => {
+  if (!output.trim()) return false;
   const fn = INSTRUCTION_VERIFIERS[instructionId];
   if (!fn) return false;
 

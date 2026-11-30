@@ -397,6 +397,145 @@ describe("benchmark answer checks", () => {
     expect(ifevalScore("anything", null)).toBe(0);
     expect(ifevalScore("anything", "not-json")).toBe(0);
   });
+
+  it("hardens math_equivalence against infinite recursion, malformed LaTeX DoS, units, mixed fractions, and compact intervals", () => {
+    // Non-assignment equations must not infinitely recurse
+    expect(mathEquivalenceMatches("x + 1 = 2", "2")).toBe(false);
+    expect(mathEquivalenceMatches("2 = 2", "2")).toBe(false);
+    expect(mathEquivalenceMatches("x = 1 = 2", "2")).toBe(false);
+    expect(mathEquivalenceMatches("a = b = c", "c")).toBe(false);
+
+    // Deeply nested / oversized malformed LaTeX must terminate fast without stack overflow
+    const t0 = Date.now();
+    expect(
+      mathEquivalenceMatches(`${"(".repeat(3000)}1${")".repeat(3000)}`, "1"),
+    ).toBe(false);
+    expect(mathEquivalenceMatches(`${"-".repeat(1001)}1`, "1")).toBe(false);
+    expect(mathEquivalenceMatches(`${"-".repeat(5000)}1`, "1")).toBe(false);
+    expect(
+      mathEquivalenceMatches(
+        `${"\\frac{".repeat(200)}1${"}{2}".repeat(200)}`,
+        "1",
+      ),
+    ).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(200);
+
+    // Non-integer fractions next to a coefficient multiply (not mixed-number addition)
+    expect(
+      mathEquivalenceMatches("\\boxed{2\\frac{\\pi}{3}}", "\\frac{2\\pi}{3}"),
+    ).toBe(true);
+    expect(
+      mathEquivalenceMatches("\\boxed{2\\frac{\\sqrt{3}}{2}}", "\\sqrt{3}"),
+    ).toBe(true);
+    expect(
+      mathEquivalenceMatches("\\boxed{2\\frac{x}{5}}", "\\frac{2x}{5}"),
+    ).toBe(true);
+    expect(
+      mathEquivalenceMatches("\\boxed{2\\frac{1}{3}}", "\\frac{7}{3}"),
+    ).toBe(true);
+
+    // Trailing units vs unitless references (and never matching mismatched units or variables)
+    expect(mathEquivalenceMatches("\\boxed{5\\text{ cm}}", "5")).toBe(true);
+    expect(mathEquivalenceMatches("\\boxed{5\\text{cm}}", "5")).toBe(true);
+    expect(
+      mathEquivalenceMatches("\\boxed{\\frac{1}{2}\\text{ cm}}", "0.5"),
+    ).toBe(true);
+    expect(
+      mathEquivalenceMatches("\\boxed{5\\text{ cm}}", "\\boxed{5\\text{ m}}"),
+    ).toBe(false);
+    expect(mathEquivalenceMatches("\\boxed{5x}", "5")).toBe(false);
+
+    // Compact intervals/tuples, nested shorthand, +\infty, unbraced decimal \boxed
+    expect(mathEquivalenceMatches("\\boxed{[0,100]}", "[0, 100]")).toBe(true);
+    expect(mathEquivalenceMatches("\\boxed{(1,200)}", "(1, 200)")).toBe(true);
+    expect(
+      mathEquivalenceMatches("\\boxed{[0, +\\infty)}", "[0, \\infty)"),
+    ).toBe(true);
+    expect(
+      mathEquivalenceMatches("\\boxed{\\frac{\\frac12}{3}}", "\\frac{1}{6}"),
+    ).toBe(true);
+    expect(
+      mathEquivalenceMatches("\\boxed{\\sqrt{\\sqrt4}}", "\\sqrt{2}"),
+    ).toBe(true);
+    expect(mathEquivalenceMatches("Therefore \\boxed 3.14.", "3.14")).toBe(
+      true,
+    );
+  });
+
+  it("hardens ifeval against empty outputs, ReDoS, French/Portuguese misclassification, Unicode forbidden words, and contractions", () => {
+    // Empty / whitespace outputs must fail every constraint (matches Google IFEval)
+    expect(verifyIFEvalInstruction("punctuation:no_comma", "", {})).toBe(false);
+    expect(
+      verifyIFEvalInstruction("punctuation:no_comma", "   \n\t ", {}),
+    ).toBe(false);
+    expect(
+      verifyIFEvalInstruction("keywords:forbidden_words", "", {
+        forbidden_words: ["apple"],
+      }),
+    ).toBe(false);
+    expect(
+      verifyIFEvalInstruction("length_constraints:number_words", "", {
+        num_words: 50,
+        relation: "less than",
+      }),
+    ).toBe(false);
+
+    // French and Portuguese with circumflexes must not be misclassified as Vietnamese
+    expect(
+      detectLanguage("C'est même très bien d'être à l'hôtel dans la forêt."),
+    ).toBe("fr");
+    expect(
+      detectLanguage("Você tem três livros para ler com seu avô hoje."),
+    ).toBe("pt");
+
+    // Unicode forbidden words, contractions in capital frequency, empty interior two_responses
+    expect(
+      verifyIFEvalInstruction(
+        "keywords:forbidden_words",
+        "We visited the café today.",
+        { forbidden_words: ["café"] },
+      ),
+    ).toBe(false);
+    expect(
+      verifyIFEvalInstruction(
+        "change_case:capital_word_frequency",
+        "I'M SURE.",
+        { capital_frequency: 2, capital_relation: "at least" },
+      ),
+    ).toBe(true);
+    expect(
+      verifyIFEvalInstruction(
+        "change_case:capital_word_frequency",
+        "DON'T stop.",
+        { capital_frequency: 2, capital_relation: "at least" },
+      ),
+    ).toBe(false);
+    expect(
+      verifyIFEvalInstruction(
+        "combination:two_responses",
+        "First answer\n******\n\n******\nSecond answer",
+        {},
+      ),
+    ).toBe(false);
+
+    // ReDoS safety: 50k whitespace/dots must complete in milliseconds
+    const t0 = Date.now();
+    expect(
+      verifyIFEvalInstruction(
+        "detectable_content:postscript",
+        `${" ".repeat(50_000)}hello`,
+        { postscript_marker: "P.S." },
+      ),
+    ).toBe(false);
+    expect(
+      verifyIFEvalInstruction(
+        "length_constraints:number_sentences",
+        `${".".repeat(50_000)}a`,
+        { num_sentences: 1, relation: "at least" },
+      ),
+    ).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(200);
+  });
 });
 
 describe("datasets.from_benchmark", () => {
