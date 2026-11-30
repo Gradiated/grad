@@ -14,8 +14,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .media import Audio, Image, MediaItem, audio_part, extract_media, image_part
+
 __all__ = [
+    "Audio",
     "Context",
+    "Image",
+    "MediaItem",
     "PreferencePair",
     "Record",
     "Task",
@@ -24,7 +29,10 @@ __all__ = [
     "TrajectoryInput",
     "TrajectoryOutput",
     "Triplet",
+    "audio_part",
     "coerce_record",
+    "extract_media",
+    "image_part",
 ]
 
 MAX_CONTEXT_CHARS = 4_000_000
@@ -81,6 +89,7 @@ class TokenSegment:
     weights: list[float] = field(default_factory=list)
     sampling_logprobs: list[float] = field(default_factory=list)
     turn_ids: list[int] = field(default_factory=list)
+    media: list[MediaItem] = field(default_factory=list)
 
     def add(self, tokens: Sequence[int], turn: int | None = None, logprobs: Sequence[float] | None = None) -> None:
         """Append prompt/environment tokens (``turn=None``) or one sampled turn's tokens."""

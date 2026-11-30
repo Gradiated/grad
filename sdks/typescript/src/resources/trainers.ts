@@ -3,6 +3,7 @@ import type {
   ChatMessage,
   ForwardBackwardResult,
   ForwardResult as ForwardResultData,
+  MediaItem,
   OptimStepResult,
   SaveStateResult,
   SampledAssistantMessage,
@@ -18,6 +19,7 @@ import { CODEC } from "../generated/client.js";
 import { APIError, convertKeys, GradError, type RequestOptions } from "../transport.js";
 import type { Core } from "../core.js";
 import { GradUsageError } from "../errors.js";
+import { extractMedia } from "../media.js";
 import { Paginator } from "../pagination.js";
 import { isTransient } from "../polling.js";
 import { type losses, type optim } from "../recipes.js";
@@ -101,6 +103,8 @@ export interface TokenDatum {
   coefficients?: FloatArray | undefined;
   samplingLogprobs?: FloatArray | undefined;
   advantages?: FloatArray | undefined;
+  /** Multimodal payloads aligned in left-to-right appearance order with placeholder tokens in `tokens`. */
+  media?: readonly MediaItem[] | undefined;
 }
 
 /** A chat, rendered on the worker with the base's pinned chat template. */
@@ -129,22 +133,32 @@ export interface ContinuePrompt {
   };
 }
 
-/** A prompt to sample from: token ids, `{ tokens }`, a chat or a `{ continue }`. */
-export type PromptInput = TokenArray | { tokens: TokenArray } | Omit<MessagesDatum, "trainOn"> | ContinuePrompt;
+/** A prompt to sample from: token ids, `{ tokens, media? }`, a chat or a `{ continue }`. */
+export type PromptInput = TokenArray | { tokens: TokenArray; media?: readonly MediaItem[] | undefined } | Omit<MessagesDatum, "trainOn"> | ContinuePrompt;
 
 export const Datum = {
   /**
    * The datum that trains a sample exactly as it was generated: `promptTokens + sample.tokens`,
-   * weight 0 on the prompt and 1 on the sample (never re-render the messages).
+   * weight 0 on the prompt and 1 on the sample (never re-render the messages). When `prompt` is a
+   * sampled prompt result carrying `media`, those media items are preserved automatically.
    */
-  fromSample(prompt: TokenArray | { promptTokens: TokenArray }, sample: { tokens: TokenArray }): TokenDatum {
+  fromSample(
+    prompt: TokenArray | { promptTokens: TokenArray; media?: readonly MediaItem[] | undefined },
+    sample: { tokens: TokenArray },
+    options?: { media?: readonly MediaItem[] | undefined },
+  ): TokenDatum {
     const promptTokens = "promptTokens" in prompt ? prompt.promptTokens : prompt;
     const tokens = new Int32Array(promptTokens.length + sample.tokens.length);
     tokens.set(promptTokens, 0);
     tokens.set(sample.tokens, promptTokens.length);
     const weights = new Float32Array(tokens.length);
     weights.fill(1, promptTokens.length);
-    return { tokens, weights };
+    const media = options?.media ?? ("promptTokens" in prompt ? prompt.media : undefined);
+    return {
+      tokens,
+      weights,
+      ...(media !== undefined && media.length > 0 ? { media: [...media] } : {}),
+    };
   },
 };
 
@@ -172,6 +186,7 @@ const encodeDatum = (d: DatumInput, i: number) => {
     ...(d.coefficients !== undefined ? { coefficients: float32Tensor(d.coefficients, `data[${i}].coefficients`) } : {}),
     ...(d.samplingLogprobs !== undefined ? { samplingLogprobs: float32Tensor(d.samplingLogprobs, `data[${i}].samplingLogprobs`) } : {}),
     ...(d.advantages !== undefined ? { advantages: float32Tensor(d.advantages, `data[${i}].advantages`) } : {}),
+    ...(d.media !== undefined && d.media.length > 0 ? { media: [...d.media] } : {}),
   };
 };
 
@@ -183,14 +198,31 @@ const encodeData = (data: readonly DatumInput[]) => {
 const encodePrompt = (p: PromptInput, i: number) => {
   if (Array.isArray(p) || ArrayBuffer.isView(p)) return { tokens: int32Tensor(p as TokenArray, `prompts[${i}]`) };
   if (typeof p !== "object" || p === null) throw new GradUsageError(`prompts[${i}] is ${String(p)}: a prompt is token ids, { tokens } or { messages }.`, "invalid_datum");
-  const prompt = p as { tokens: TokenArray } | Omit<MessagesDatum, "trainOn"> | ContinuePrompt;
+  const prompt = p as { tokens: TokenArray; media?: readonly MediaItem[] | undefined } | Omit<MessagesDatum, "trainOn"> | ContinuePrompt;
   if ("continue" in prompt) {
     const { tokens, ...rest } = prompt.continue;
     const turns = encodeMessages(rest, ["messages", "tools", "thinking", "preserveThinking"]);
     return { continue: { tokens: int32Tensor(tokens, `prompts[${i}].continue.tokens`), ...turns } };
   }
-  if ("tokens" in prompt) return { tokens: int32Tensor(prompt.tokens, `prompts[${i}].tokens`) };
+  if ("tokens" in prompt) {
+    return {
+      tokens: int32Tensor(prompt.tokens, `prompts[${i}].tokens`),
+      ...(prompt.media !== undefined && prompt.media.length > 0 ? { media: [...prompt.media] } : {}),
+    };
+  }
   return encodeMessages(prompt, ["messages", "tools", "thinking"]);
+};
+
+const promptMediaList = (prompts: readonly PromptInput[] | TokenArray): MediaItem[][] => {
+  const items: readonly PromptInput[] = onePrompt(prompts) ? [prompts] : (prompts as readonly PromptInput[]);
+  return items.map((p) => {
+    if (Array.isArray(p) || ArrayBuffer.isView(p) || typeof p !== "object" || p === null) return [];
+    const prompt = p as { tokens?: TokenArray; media?: readonly MediaItem[] | undefined; messages?: readonly ChatMessage[]; continue?: { messages: readonly ChatMessage[] } };
+    if (prompt.continue !== undefined) return extractMedia(prompt.continue.messages);
+    if (prompt.tokens !== undefined) return prompt.media ? [...prompt.media] : [];
+    if (prompt.messages !== undefined) return extractMedia(prompt.messages);
+    return [];
+  });
 };
 
 // ---------------------------------------------------------------- losses and optimizer
@@ -276,16 +308,22 @@ export interface Sample {
   message: SampledAssistantMessage;
   parsed: boolean;
 }
-/** Per prompt: `promptTokens` (what to train on), optional `promptLogprobs` (when requested), `reset` (a continue's template rewrote history: a fresh render) and the samples. */
+/** Per prompt: `promptTokens` (what to train on), optional `promptLogprobs` (when requested), optional client-attached `media`, `reset` (a continue's template rewrote history: a fresh render) and the samples. */
 export interface SampleOutput {
-  results: { promptTokens: Int32Array; promptLogprobs?: Float32Array | undefined; reset: boolean; samples: Sample[] }[];
+  results: {
+    promptTokens: Int32Array;
+    promptLogprobs?: Float32Array | undefined;
+    media?: MediaItem[] | undefined;
+    reset: boolean;
+    samples: Sample[];
+  }[];
 }
 export type SaveStateOutput = Omit<SaveStateResult, "type">;
 export interface ExportOutput {
   artifact: Artifact;
 }
 export interface RenderOutput {
-  data: { tokens: Int32Array; weights: Float32Array; truncated: boolean }[];
+  data: { tokens: Int32Array; weights: Float32Array; truncated: boolean; media?: MediaItem[] | undefined }[];
 }
 
 /** A trainer op that finished `failed`: `code` is the op error's (`trainer_lost`, `invalid_datum`, ...). */
@@ -460,7 +498,16 @@ export class Trainer {
 
   /** Samples from the current weights, in op order. Train a sample with `Datum.fromSample(result, sample)`. */
   sample(prompts: readonly PromptInput[] | TokenArray, options: SampleOptions): OpFuture<SampleOutput> {
-    return this.#submit("sample", () => sampleBody(prompts, options), decodeSample);
+    let media: MediaItem[][] = [];
+    return this.#submit(
+      "sample",
+      () => {
+        const body = sampleBody(prompts, options);
+        media = promptMediaList(prompts);
+        return body;
+      },
+      (r) => decodeSample(r, media),
+    );
   }
 
   /**
@@ -486,9 +533,9 @@ export class Trainer {
   }
 
   /** @internal A snapshot sample: no seq, its requestKey makes a resend return the same op. Resolved through ops/wait. */
-  _submitLane(snapshotSeq: Promise<number>, body: Record<string, unknown>): OpFuture<SampleOutput> {
+  _submitLane(snapshotSeq: Promise<number>, body: Record<string, unknown>, media: MediaItem[][] = []): OpFuture<SampleOutput> {
     const future = new OpFuture<SampleOutput>("sample");
-    const entry: Entry = { future: future as OpFuture<unknown>, decode: decodeSample };
+    const entry: Entry = { future: future as OpFuture<unknown>, decode: (r) => decodeSample(r, media) };
     void (async () => {
       try {
         const seq = await snapshotSeq;
@@ -543,7 +590,14 @@ export class Trainer {
     return this.#submit(
       "render",
       () => ({ data: data.map((d) => encodeMessages(d, ["messages", "tools", "trainOn", "thinking"])) }),
-      (r) => ({ data: (r as RenderOutputWire).data.map((d) => ({ tokens: ints(d.tokens), weights: floats(d.weights), truncated: d.truncated })) }),
+      (r): RenderOutput => ({
+        data: (r as RenderOutputWire).data.map((d) => ({
+          tokens: ints(d.tokens),
+          weights: floats(d.weights),
+          truncated: d.truncated,
+          ...(d.media !== undefined && d.media.length > 0 ? { media: d.media } : {}),
+        })),
+      }),
     );
   }
 
@@ -845,21 +899,25 @@ const sampleBody = (prompts: readonly PromptInput[] | TokenArray, options: Sampl
   ...(options.seed !== undefined ? { seed: options.seed } : {}),
 });
 
-const decodeSample = (r: unknown): SampleOutput => ({
-  results: (r as SampleOutputWire).results.map((res) => ({
-    promptTokens: ints(res.promptTokens),
-    ...(res.promptLogprobs !== undefined ? { promptLogprobs: floats(res.promptLogprobs) } : {}),
-    reset: res.reset ?? false,
-    samples: res.samples.map((s) => ({
-      tokens: ints(s.tokens),
-      logprobs: floats(s.logprobs),
-      ...(s.topLogprobs !== undefined ? { topLogprobs: s.topLogprobs } : {}),
-      text: s.text,
-      finishReason: s.finishReason,
-      message: s.message ?? { role: "assistant", content: s.text },
-      parsed: s.parsed ?? true,
-    })),
-  })),
+const decodeSample = (r: unknown, promptMedia: readonly MediaItem[][] = []): SampleOutput => ({
+  results: (r as SampleOutputWire).results.map((res, idx) => {
+    const media = promptMedia[idx];
+    return {
+      promptTokens: ints(res.promptTokens),
+      ...(res.promptLogprobs !== undefined ? { promptLogprobs: floats(res.promptLogprobs) } : {}),
+      ...(media !== undefined && media.length > 0 ? { media: [...media] } : {}),
+      reset: res.reset ?? false,
+      samples: res.samples.map((s) => ({
+        tokens: ints(s.tokens),
+        logprobs: floats(s.logprobs),
+        ...(s.topLogprobs !== undefined ? { topLogprobs: s.topLogprobs } : {}),
+        text: s.text,
+        finishReason: s.finishReason,
+        message: s.message ?? { role: "assistant", content: s.text },
+        parsed: s.parsed ?? true,
+      })),
+    };
+  }),
 });
 
 const randomKey = (): string => {
@@ -911,14 +969,16 @@ export class Snapshot {
       return refused;
     }
     let body: Record<string, unknown>;
+    let mediaList: MediaItem[][];
     try {
       body = { ...sampleBody(prompts, options), requestKey: options.requestKey ?? randomKey(), deadlineS: options.deadlineS ?? SAMPLE_DEADLINE_S };
+      mediaList = promptMediaList(prompts);
     } catch (error) {
       const refused = new OpFuture<SampleOutput>("sample");
       refused._settle({ error });
       return refused;
     }
-    return this.trainer._submitLane(this.posted, body);
+    return this.trainer._submitLane(this.posted, body, mediaList);
   }
 
   /** Releases it (idempotent): its queued samples fail `snapshot_released`. */
@@ -936,7 +996,7 @@ export class Snapshot {
     return out;
   }
 }
-type RenderOutputWire = { data: { tokens: Tensor; weights: Tensor; truncated: boolean }[] };
+type RenderOutputWire = { data: { tokens: Tensor; weights: Tensor; truncated: boolean; media?: MediaItem[] | undefined }[] };
 
 const strip = <R extends { type: string }>(result: R): Omit<R, "type"> => {
   const { type: _type, ...rest } = result;
@@ -1016,6 +1076,10 @@ export class SamplingClient {
 
   get model(): string {
     return this.trainer.model;
+  }
+
+  get modalities(): TrainerData["modalities"] {
+    return this.trainer.modalities;
   }
 
   get mode(): TrainerData["mode"] {

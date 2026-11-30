@@ -110,6 +110,8 @@ type Datum struct {
 	Coefficients     []float32
 	SamplingLogprobs []float32
 	Advantages       []float32
+	// Media holds inline multimodal payloads aligned with placeholder tokens in Tokens.
+	Media []MediaItem
 
 	Messages []Message
 	Tools    []map[string]any
@@ -130,10 +132,20 @@ func DatumFromSample(promptTokens []int32, s Sample) Datum {
 	return Datum{Tokens: tokens, Weights: weights}
 }
 
-// Prompt is what Sample continues: token ids, a chat (rendered with its generation header) or
-// the Continue of a multi-turn rollout.
+// DatumFromSampleGroup is DatumFromSample for a SampleGroup, preserving client-attached Media.
+func DatumFromSampleGroup(group SampleGroup, s Sample) Datum {
+	d := DatumFromSample(group.PromptTokens, s)
+	if len(group.Media) > 0 {
+		d.Media = append([]MediaItem(nil), group.Media...)
+	}
+	return d
+}
+
+// Prompt is what Sample continues: token ids (with optional Media), a chat (rendered with its
+// generation header) or the Continue of a multi-turn rollout.
 type Prompt struct {
 	Tokens   []int32
+	Media    []MediaItem
 	Messages []Message
 	Tools    []map[string]any
 	Thinking string
@@ -181,6 +193,9 @@ func (d Datum) wire(i int) (generated.Datum, error) {
 	}
 	if d.Advantages != nil {
 		w.Advantages = ptr(Float32Tensor(d.Advantages))
+	}
+	if len(d.Media) > 0 {
+		w.Media = append([]MediaItem(nil), d.Media...)
 	}
 	return w, nil
 }
@@ -387,8 +402,10 @@ type Sample struct {
 type SampleGroup struct {
 	PromptTokens   []int32
 	PromptLogprobs []float32
-	Reset          bool
-	Samples        []Sample
+	// Media holds client-attached multimodal payloads extracted from the input prompt (not echoed by the server).
+	Media   []MediaItem
+	Reset   bool
+	Samples []Sample
 }
 
 // SampleResult holds one SampleGroup per prompt.
@@ -402,6 +419,7 @@ type RenderedDatum struct {
 	Tokens    []int32
 	Weights   []float32
 	Truncated bool
+	Media     []MediaItem
 }
 
 // TrainerRenderResult holds one RenderedDatum per chat.
@@ -597,15 +615,16 @@ func (t *Trainer) OptimStep(ctx context.Context, o AdamW) *OpFuture[OptimStepRes
 	return submit(ctx, t, "optim_step", func(seq int) (any, error) { return o.optimStep(seq) }, decodeAs[OptimStepResult])
 }
 
-// Sample generates from the current weights, in op order. Train a sample with DatumFromSample.
+// Sample generates from the current weights, in op order. Train a sample with DatumFromSample or DatumFromSampleGroup.
 func (t *Trainer) Sample(ctx context.Context, prompts []Prompt, o SampleOptions) *OpFuture[SampleResult] {
+	media := promptMediaList(prompts)
 	return submit(ctx, t, "sample", func(seq int) (any, error) {
 		req, err := sampleRequest(prompts, o)
 		if err != nil {
 			return nil, err
 		}
 		return &generated.SampleRequest{Seq: seq, Prompts: req.Prompts, NumSamples: req.NumSamples, MaxTokens: req.MaxTokens, Temperature: req.Temperature, TopP: req.TopP, TopK: req.TopK, TopLogprobs: req.TopLogprobs, PromptLogprobs: req.PromptLogprobs, Stop: req.Stop, Seed: req.Seed}, nil
-	}, decodeSample)
+	}, decodeSampleWithMedia(media))
 }
 
 func sampleRequest(prompts []Prompt, o SampleOptions) (*generated.SnapshotSampleRequest, error) {
@@ -647,7 +666,11 @@ func sampleRequest(prompts []Prompt, o SampleOptions) (*generated.SnapshotSample
 			}
 			req.Prompts = append(req.Prompts, w)
 		case p.Tokens != nil:
-			req.Prompts = append(req.Prompts, generated.SamplePrompt{Tokens: ptr(Int32Tensor(p.Tokens))})
+			w := generated.SamplePrompt{Tokens: ptr(Int32Tensor(p.Tokens))}
+			if len(p.Media) > 0 {
+				w.Media = append([]MediaItem(nil), p.Media...)
+			}
+			req.Prompts = append(req.Prompts, w)
 		default:
 			return nil, newError("invalid_request", "prompts[%d] needs Tokens, Messages or Continue", i)
 		}
@@ -655,35 +678,40 @@ func sampleRequest(prompts []Prompt, o SampleOptions) (*generated.SnapshotSample
 	return req, nil
 }
 
-func decodeSample(raw json.RawMessage) (SampleResult, error) {
-	r, err := decodeAs[generated.SampleResult](raw)
-	if err != nil {
-		return SampleResult{}, err
-	}
-	out := SampleResult{Results: make([]SampleGroup, len(r.Results))}
-	for i, g := range r.Results {
-		if out.Results[i].PromptTokens, err = DecodeInt32(g.PromptTokens); err != nil {
+func decodeSampleWithMedia(promptMedia [][]MediaItem) func(json.RawMessage) (SampleResult, error) {
+	return func(raw json.RawMessage) (SampleResult, error) {
+		r, err := decodeAs[generated.SampleResult](raw)
+		if err != nil {
 			return SampleResult{}, err
 		}
-		if g.PromptLogprobs != nil {
-			if out.Results[i].PromptLogprobs, err = DecodeFloat32(*g.PromptLogprobs); err != nil {
+		out := SampleResult{Results: make([]SampleGroup, len(r.Results))}
+		for i, g := range r.Results {
+			if out.Results[i].PromptTokens, err = DecodeInt32(g.PromptTokens); err != nil {
 				return SampleResult{}, err
+			}
+			if g.PromptLogprobs != nil {
+				if out.Results[i].PromptLogprobs, err = DecodeFloat32(*g.PromptLogprobs); err != nil {
+					return SampleResult{}, err
+				}
+			}
+			if i < len(promptMedia) && len(promptMedia[i]) > 0 {
+				out.Results[i].Media = append([]MediaItem(nil), promptMedia[i]...)
+			}
+			out.Results[i].Reset = g.Reset
+			for _, s := range g.Samples {
+				tokens, err := DecodeInt32(s.Tokens)
+				if err != nil {
+					return SampleResult{}, err
+				}
+				logprobs, err := DecodeFloat32(s.Logprobs)
+				if err != nil {
+					return SampleResult{}, err
+				}
+				out.Results[i].Samples = append(out.Results[i].Samples, Sample{Tokens: tokens, Logprobs: logprobs, TopLogprobs: s.TopLogprobs, Text: s.Text, FinishReason: string(s.FinishReason), Message: s.Message, Parsed: s.Parsed})
 			}
 		}
-		out.Results[i].Reset = g.Reset
-		for _, s := range g.Samples {
-			tokens, err := DecodeInt32(s.Tokens)
-			if err != nil {
-				return SampleResult{}, err
-			}
-			logprobs, err := DecodeFloat32(s.Logprobs)
-			if err != nil {
-				return SampleResult{}, err
-			}
-			out.Results[i].Samples = append(out.Results[i].Samples, Sample{Tokens: tokens, Logprobs: logprobs, TopLogprobs: s.TopLogprobs, Text: s.Text, FinishReason: string(s.FinishReason), Message: s.Message, Parsed: s.Parsed})
-		}
+		return out, nil
 	}
-	return out, nil
 }
 
 // Snapshot freezes the adapter as it is after the ops sent so far: frozen weights to sample from
@@ -763,7 +791,7 @@ func (s *Snapshot) Step(ctx context.Context) (int, error) {
 
 // Sample samples from the snapshot on the sample lane.
 func (s *Snapshot) Sample(ctx context.Context, prompts []Prompt, o SnapshotSampleOptions) *OpFuture[SampleResult] {
-	f := &OpFuture[SampleResult]{done: make(chan struct{}), decode: decodeSample}
+	f := &OpFuture[SampleResult]{done: make(chan struct{}), decode: decodeSampleWithMedia(promptMediaList(prompts))}
 	s.mu.Lock()
 	released := s.released
 	s.mu.Unlock()
@@ -932,6 +960,9 @@ func (t *Trainer) Render(ctx context.Context, chats []Datum) *OpFuture[TrainerRe
 				return TrainerRenderResult{}, err
 			}
 			out.Data[i].Truncated = d.Truncated
+			if len(d.Media) > 0 {
+				out.Data[i].Media = append([]MediaItem(nil), d.Media...)
+			}
 		}
 		return out, nil
 	})

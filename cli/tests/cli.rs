@@ -258,8 +258,8 @@ fn handler(r: &Recorded) -> Reply {
         ("GET", "/v1/base-models") => Reply::json(
             200,
             json!({"data": [
-                {"id": "qwen/qwen3-0.6b", "family": "llm", "adapters": ["lora"], "recipes": ["router", "sft"], "max_context_tokens": 32768, "price_per_million_tokens_usd": 0.15},
-                {"id": "baai/bge-small-en-v1.5", "family": "encoder", "adapters": ["encoder_full"], "recipes": ["embedding"], "max_context_tokens": 512, "price_per_million_tokens_usd": 0.08}
+                {"id": "qwen/qwen3-0.6b", "family": "llm", "modalities": ["text"], "adapters": ["lora"], "recipes": ["router", "sft"], "max_context_tokens": 32768, "price_per_million_tokens_usd": 0.15},
+                {"id": "baai/bge-small-en-v1.5", "family": "encoder", "modalities": ["text"], "adapters": ["encoder_full"], "recipes": ["embedding"], "max_context_tokens": 512, "price_per_million_tokens_usd": 0.08}
             ]}),
         ),
         ("GET", "/v1/datasets") => Reply::json(

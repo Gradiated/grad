@@ -175,6 +175,14 @@ export const readTextFile = async (file: string): Promise<string> => {
   return readFile(file, "utf8");
 };
 
+export const readBinaryFile = async (file: string): Promise<Uint8Array> => {
+  const { readFile } = await import("node:fs/promises");
+  const data = await readFile(file).catch(() => {
+    throw new GradUsageError(`File not found: ${file}`, "file_not_found");
+  });
+  return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+};
+
 /** Streams JSON Lines records from disk (blank lines skipped, line numbers in errors). */
 export async function* readJsonl(file: string): AsyncGenerator<Record<string, unknown>> {
   const lines = createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity });

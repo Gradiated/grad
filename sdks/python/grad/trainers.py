@@ -47,6 +47,7 @@ from ._errors import (
 )
 from ._models import APIObject, Artifact, AttrDict, Page, _attrdict
 from ._resources import DEFAULT_WAIT_TIMEOUT, _Resource
+from .media import Audio, Image, MediaItem, coerce_media_item, extract_prompt_media
 from .records import PreferencePair, Record, Trajectory
 from .specs import AdamWSpec, AdapterSpec, losses
 
@@ -185,6 +186,7 @@ class Datum:
     coefficients: Any = None
     sampling_logprobs: Any = None
     advantages: Any = None
+    media: Sequence[MediaItem | Image | Audio | Mapping[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """The wire form (tensors base64-encoded)."""
@@ -193,6 +195,8 @@ class Datum:
             value = getattr(self, name)
             if value is not None:
                 out[name] = encode_tensor(value, "float32")
+        if self.media:
+            out["media"] = [coerce_media_item(m).to_dict() for m in self.media]
         return out
 
     @classmethod
@@ -210,21 +214,34 @@ class Datum:
                 weights=list(seg.weights),
                 sampling_logprobs=list(seg.sampling_logprobs),
                 advantages=[advantage if w else 0.0 for w in seg.weights],
+                media=list(seg.media) if seg.media else None,
             )
             for seg in trajectory.segments
         ]
 
     @classmethod
-    def from_sample(cls, prompt_tokens: Any, sample: Any) -> Datum:
+    def from_sample(
+        cls,
+        prompt_tokens: Any,
+        sample: Any,
+        *,
+        media: Sequence[MediaItem | Image | Audio | Mapping[str, Any]] | None = None,
+    ) -> Datum:
         """Train on a sample exactly as it was generated: ``prompt_tokens + sample.tokens``,
         weight 0 on the prompt and 1 on the sample.
 
         ``prompt_tokens`` is the prompt's token array or the :class:`SampledPrompt` it came
-        from (``result.results[i]``); never re-render the chat.
+        from (``result.results[i]``); never re-render the chat. When passed a
+        :class:`SampledPrompt` with client-attached ``media``, it is carried automatically.
         """
         prompt = _values(getattr(prompt_tokens, "prompt_tokens", prompt_tokens))
         sampled = _values(sample["tokens"] if isinstance(sample, Mapping) else sample.tokens)
-        return cls(tokens=prompt + sampled, weights=[0.0] * len(prompt) + [1.0] * len(sampled))
+        resolved_media = media if media is not None else (getattr(prompt_tokens, "media", None) or None)
+        return cls(
+            tokens=prompt + sampled,
+            weights=[0.0] * len(prompt) + [1.0] * len(sampled),
+            media=list(resolved_media) if resolved_media else None,
+        )
 
 
 @dataclass
@@ -235,7 +252,14 @@ class RenderedDatum(Datum):
     truncated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return Datum(self.tokens, self.weights, self.coefficients, self.sampling_logprobs, self.advantages).to_dict()
+        return Datum(
+            self.tokens,
+            self.weights,
+            self.coefficients,
+            self.sampling_logprobs,
+            self.advantages,
+            self.media,
+        ).to_dict()
 
 
 #: A dataset record's fields that say nothing about how its chat trains (``dataset.records()``
@@ -300,7 +324,10 @@ def _prompt(item: Any) -> dict[str, Any]:
     if isinstance(item, (Datum, Record, Mapping)):
         wire = _datum(item)
         if "tokens" in wire:
-            return {"tokens": wire["tokens"]}
+            out: dict[str, Any] = {"tokens": wire["tokens"]}
+            if wire.get("media"):
+                out["media"] = wire["media"]
+            return out
         return {k: wire[k] for k in ("messages", "tools", "thinking") if k in wire}
     if isinstance(item, (list, tuple)) and item and isinstance(item[0], Mapping):  # a chat
         return {"messages": list(item)}
@@ -456,6 +483,7 @@ class SampledPrompt(APIObject):
     prompt_logprobs: Any = None
     reset: bool = False
     samples: list[Sample] = field(default_factory=list)
+    media: list[MediaItem] = field(default_factory=list)
 
     _repr_fields = ("samples",)
     _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {
@@ -505,7 +533,15 @@ class ExportResult(APIObject):
 
 
 def _rendered(value: Any, _client: Any) -> Any:
-    return [RenderedDatum(tokens=decode_tensor(d["tokens"]), weights=decode_tensor(d["weights"]), truncated=bool(d.get("truncated"))) for d in value]
+    return [
+        RenderedDatum(
+            tokens=decode_tensor(d["tokens"]),
+            weights=decode_tensor(d["weights"]),
+            truncated=bool(d.get("truncated")),
+            media=[MediaItem.from_dict(m) for m in d["media"]] if d.get("media") else None,
+        )
+        for d in value
+    ]
 
 
 @dataclass(kw_only=True, repr=False, eq=False)
@@ -764,7 +800,7 @@ class Snapshot:
         )
         body["request_key"] = request_key or uuid.uuid4().hex
         body["deadline_s"] = int(deadline_s)
-        return self.trainer._submit_lane(self.seq, body, self.trainer._decoder(SampleResult))
+        return self.trainer._submit_lane(self.seq, body, self.trainer._sample_decoder(body))
 
     def turn(self, request: Any) -> Any:
         """One rollout turn (the policy protocol): the chat on the first turn, then a ``continue``
@@ -811,6 +847,7 @@ class Snapshot:
             logprobs=[float(x) for x in _values(smp.logprobs)],
             reset=bool(res.reset),
             usage={"prompt_tokens": len(prompt_tokens), "completion_tokens": len(tokens), "cost_usd": float(usage.get("cost_usd") or 0.0)},
+            media=list(res.media),
         )
 
     @classmethod
@@ -887,6 +924,7 @@ class Trainer(APIObject):
     id: str
     name: str = ""
     model: str = ""
+    modalities: list[str] = field(default_factory=lambda: ["text"])
     mode: str = "train"
     adapter: AttrDict = field(default_factory=AttrDict)
     status: str = "queued"
@@ -1088,7 +1126,20 @@ class Trainer(APIObject):
             top_logprobs=top_logprobs,
             prompt_logprobs=prompt_logprobs,
         )
-        return self._submit("sample", body, self._decoder(SampleResult))
+        return self._submit("sample", body, self._sample_decoder(body))
+
+    def _sample_decoder(self, body: Mapping[str, Any]) -> Callable[[Any], SampleResult]:
+        prompt_media = [extract_prompt_media(p) for p in body["prompts"]]
+        base_decode = self._decoder(SampleResult)
+
+        def _decode(raw: Any) -> SampleResult:
+            res: SampleResult = base_decode(raw)
+            for sp, media in zip(res.results, prompt_media):
+                if media:
+                    sp.media = list(media)
+            return res
+
+        return _decode
 
     def save_state(
         self,

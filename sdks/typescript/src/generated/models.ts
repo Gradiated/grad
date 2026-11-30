@@ -423,6 +423,8 @@ export type Datum = {
   coefficients?: Tensor | undefined;
   samplingLogprobs?: Tensor | undefined;
   advantages?: Tensor | undefined;
+  /** Multimodal payloads aligned in left-to-right appearance order with expanded media placeholder tokens in `tokens`. */
+  media?: Array<MediaItem> | undefined;
 } | {
   messages: Array<ChatMessage>;
   tools?: Array<Record<string, unknown>> | undefined;
@@ -928,6 +930,13 @@ export type LossSpec = {
   topK?: number | undefined;
 };
 
+/** Inline base64-encoded image (`image/png`, `image/jpeg`, `image/webp`) or WAV audio (`audio/wav`) payload aligned with expanded media placeholder tokens in `tokens`. */
+export interface MediaItem {
+  kind: "image" | "audio";
+  mime: "image/png" | "image/jpeg" | "image/webp" | "audio/wav";
+  data: string;
+}
+
 export interface MetricEvent {
   type: "metric";
   runId: string;
@@ -965,6 +974,11 @@ export interface MetricsPage {
   /** Cursor after the newest point returned so far; pass it back as `cursor` to poll for points written later (tailing a running run). */
   tailCursor: string;
 }
+
+/** Input modality supported by a model (`text`, `image`, `audio`). */
+export type Modality = "text" | "image" | "audio";
+
+export const ModalityValues = ["text", "image", "audio"] as const;
 
 /** Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`). */
 export type OptimStepObjective = "sft" | "rl" | "dpo";
@@ -1273,6 +1287,7 @@ export interface RenderedDatum {
   tokens: Tensor;
   weights: Tensor;
   truncated: boolean;
+  media?: Array<MediaItem> | undefined;
 }
 
 export interface ResolvedRunConfig {
@@ -1515,6 +1530,7 @@ export interface SampleContinuation {
 /** Prompt tokens, a chat rendered with the generation header, or the `continue` of a multi-turn rollout (the result's `prompt_tokens` are what to train on). */
 export type SamplePrompt = {
   tokens: Tensor;
+  media?: Array<MediaItem> | undefined;
 } | {
   messages: Array<ChatMessage>;
   tools?: Array<Record<string, unknown>> | undefined;
@@ -1782,6 +1798,8 @@ export interface TrainableModel {
   id: string;
   hfRepo: string | null;
   family: "llm" | "encoder";
+  /** Input modalities the model accepts (`text`, `image`, `audio`). */
+  modalities: Array<Modality>;
   adapters: Array<"lora" | "prefix_kv" | "frozen_head" | "encoder_full">;
   recipes: Array<RecipeKind>;
   defaultFor: Array<RecipeKind>;
@@ -1799,6 +1817,8 @@ export interface Trainer {
   name: string;
   /** The base model. */
   model: string;
+  /** Input modalities accepted by this trainer's base model (`text`, `image`, `audio`). */
+  modalities: Array<Modality>;
   mode: TrainerMode;
   adapter: {
     kind: "lora";

@@ -12,25 +12,34 @@ from __future__ import annotations
 
 import argparse
 import base64
+import struct
 from typing import Any
 
 import grad
-from grad import Environment, Grad, Record, Rubric, Scorer, Task, Trajectory, advantages, losses, optim
+from grad import Audio, Environment, Grad, Image, Record, Rubric, Scorer, Task, Trajectory, advantages, losses, optim
 
-# Tiny 1x1 transparent PNG and minimal WAV header encoded as data URIs for self-contained examples.
-TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
-TINY_WAV_B64 = base64.b64encode(b"RIFF$\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00").decode("ascii")
+# Tiny 1x1 PNG and 0.1s 16 kHz PCM16 silence WAV for self-contained examples.
+TINY_PNG_BYTES = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
+_SILENCE_PCM = b"\x00\x00" * 1600
+TINY_WAV_BYTES = (
+    struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(_SILENCE_PCM), b"WAVE", b"fmt ", 16, 1, 1, 16000, 32000, 2, 16, b"data", len(_SILENCE_PCM))
+    + _SILENCE_PCM
+)
 
 
 def build_multimodal_sft_records() -> list[Record]:
     """Create SFT chat records containing both image_url and input_audio content parts."""
+    img = Image.from_bytes(TINY_PNG_BYTES)
+    aud = Audio.from_bytes(TINY_WAV_BYTES)
     image_record = Record(
         messages=[
             {
                 "role": "user",
                 "content": [
                     {"type": "text", "text": "Classify the UI status badge shown in this screenshot."},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{TINY_PNG_B64}"}},
+                    img.to_content_part(),
                 ],
             },
             {"role": "assistant", "content": "status=healthy"},
@@ -42,7 +51,7 @@ def build_multimodal_sft_records() -> list[Record]:
                 "role": "user",
                 "content": [
                     {"type": "text", "text": "Transcribe and classify the intent of this audio clip."},
-                    {"type": "input_audio", "input_audio": {"data": TINY_WAV_B64, "format": "wav"}},
+                    aud.to_content_part(),
                 ],
             },
             {"role": "assistant", "content": "intent=silence"},
@@ -53,6 +62,7 @@ def build_multimodal_sft_records() -> list[Record]:
 
 def build_multimodal_rl_tasks() -> list[Task]:
     """Create multimodal RL tasks with ``image_url`` parts in ``Task.messages``."""
+    img = Image.from_bytes(TINY_PNG_BYTES)
     return [
         Task(
             id="vlm-1",
@@ -61,7 +71,7 @@ def build_multimodal_rl_tasks() -> list[Task]:
                     "role": "user",
                     "content": [
                         {"type": "text", "text": "Report the badge state as status=<state>."},
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{TINY_PNG_B64}"}},
+                        img.to_content_part(),
                     ],
                 }
             ],

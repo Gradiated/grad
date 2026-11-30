@@ -5,6 +5,9 @@
       "id": "qwen/qwen3-0.6b",
       "hf_repo": null,
       "family": "llm",
+      "modalities": [
+        "text"
+      ],
       "adapters": [
         "lora"
       ],
@@ -23,6 +26,9 @@
       "id": "baai/bge-small-en-v1.5",
       "hf_repo": null,
       "family": "encoder",
+      "modalities": [
+        "text"
+      ],
       "adapters": [
         "encoder_full"
       ],

@@ -126,6 +126,7 @@ from .recipes import (
     RouterRecipe,
     SFTRecipe,
 )
+from .media import Audio, Image, MediaItem, audio_part, extract_media, image_part
 from .records import Context, PreferencePair, Record, Task, TokenSegment, Trajectory, Triplet
 from .rubrics import GroupScorer, Judge, Rubric, Scorer, StatefulScorer, combine
 from . import sources
@@ -157,6 +158,7 @@ from .recipes import EvalSpec
 StableReinforce = losses.StableReinforce
 
 __all__ = [
+    "Audio",
     "Batch",
     "CompactionResult",
     "ContextCompactor",
@@ -164,11 +166,13 @@ __all__ = [
     "EnvironmentHung",
     "Gate",
     "GateResult",
+    "Image",
     "KL",
     "MCP",
     "MCPClient",
     "MCPError",
     "MCPTool",
+    "MediaItem",
     "OnPolicyDistiller",
     "OpenAITeacher",
     "PromptDistiller",
@@ -180,10 +184,13 @@ __all__ = [
     "TeacherScorer",
     "TokenSegment",
     "TrainerTeacher",
+    "audio_part",
     "combine",
     "distillation",
     "distillation_advantages",
     "distillation_advantages_async",
+    "extract_media",
+    "image_part",
     "mean_reward",
     "policies",
     "recompute_logprobs",

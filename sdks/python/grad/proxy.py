@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ._errors import GradAPIError, GradError, TrainerOpError, WaitTimeoutError
+from .media import extract_media
 from .recipes import _thinking
 from .records import TokenSegment, Trajectory
 from .trainers import LONG_POLL_S, SAMPLE_DEADLINE_S, Sample, _values
@@ -115,11 +116,20 @@ def _normalize_tool_call(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _has_media_parts(content: Any) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(item, Mapping) and item.get("type") in ("image_url", "input_audio")
+        for item in content
+    )
+
+
 def _normalize_openai_message(raw: Mapping[str, Any]) -> dict[str, Any]:
     role = raw.get("role")
     if not isinstance(role, str) or not role:
         raise _ProxyHTTPError(400, "Each message must include a non-empty string 'role'.")
-    msg: dict[str, Any] = {"role": role, "content": _extract_text(raw.get("content"))}
+    raw_content = raw.get("content")
+    content: Any = copy.deepcopy(raw_content) if _has_media_parts(raw_content) else _extract_text(raw_content)
+    msg: dict[str, Any] = {"role": role, "content": content}
     if raw.get("name") is not None:
         msg["name"] = str(raw["name"])
     if raw.get("tool_call_id") is not None:
@@ -178,9 +188,10 @@ def _canonical_tool_calls(calls: Any) -> list[dict[str, Any]]:
 
 
 def _canonical_message(msg: Mapping[str, Any]) -> dict[str, Any]:
+    raw_content = msg.get("content")
     return {
         "role": str(msg.get("role") or ""),
-        "content": _extract_text(msg.get("content")),
+        "content": copy.deepcopy(raw_content) if _has_media_parts(raw_content) else _extract_text(raw_content),
         "name": msg.get("name"),
         "tool_call_id": msg.get("tool_call_id"),
         "tool_calls": _canonical_tool_calls(msg.get("tool_calls")),
@@ -533,6 +544,7 @@ def _copy_segment(seg: TokenSegment) -> TokenSegment:
         weights=list(seg.weights),
         sampling_logprobs=list(seg.sampling_logprobs),
         turn_ids=list(seg.turn_ids),
+        media=list(seg.media),
     )
 
 
@@ -1313,6 +1325,9 @@ class SnapshotProxy:
                     else:
                         seg.add(prompt_tokens[len(seg.tokens) :])
                     seg.add(sampled_tokens, turn_idx, sampled_logprobs)
+                    seg_media = extract_media(messages)
+                    if seg_media:
+                        seg.media = seg_media
 
                     if top_p != 1.0 and float(traj.sampling.get("top_p", 1.0)) == 1.0:
                         traj.sampling["top_p"] = top_p

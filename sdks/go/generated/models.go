@@ -691,15 +691,17 @@ type DatasetRecordsPage struct {
 
 // Datum is a union of object shapes; set the fields of exactly one variant.
 type Datum struct {
-	Tokens           *Tensor          `json:"tokens,omitempty"`
-	Weights          *Tensor          `json:"weights,omitempty"`
-	Coefficients     *Tensor          `json:"coefficients,omitempty"`
-	SamplingLogprobs *Tensor          `json:"sampling_logprobs,omitempty"`
-	Advantages       *Tensor          `json:"advantages,omitempty"`
-	Messages         []ChatMessage    `json:"messages,omitzero"`
-	Tools            []map[string]any `json:"tools,omitzero"`
-	TrainOn          *DatumTrainOn    `json:"train_on,omitempty"`
-	Thinking         *DatumThinking   `json:"thinking,omitempty"`
+	Tokens           *Tensor `json:"tokens,omitempty"`
+	Weights          *Tensor `json:"weights,omitempty"`
+	Coefficients     *Tensor `json:"coefficients,omitempty"`
+	SamplingLogprobs *Tensor `json:"sampling_logprobs,omitempty"`
+	Advantages       *Tensor `json:"advantages,omitempty"`
+	// Media Multimodal payloads aligned in left-to-right appearance order with expanded media placeholder tokens in `tokens`.
+	Media    []MediaItem      `json:"media,omitzero"`
+	Messages []ChatMessage    `json:"messages,omitzero"`
+	Tools    []map[string]any `json:"tools,omitzero"`
+	TrainOn  *DatumTrainOn    `json:"train_on,omitempty"`
+	Thinking *DatumThinking   `json:"thinking,omitempty"`
 }
 
 // DatumThinking is an enumeration of allowed values.
@@ -1943,6 +1945,33 @@ const (
 	LossSpecReductionPerToken   LossSpecReduction = "per_token"
 )
 
+// MediaItem Inline base64-encoded image (`image/png`, `image/jpeg`, `image/webp`) or WAV audio (`audio/wav`) payload aligned with expanded media placeholder tokens in `tokens`.
+type MediaItem struct {
+	Kind MediaItemKind `json:"kind"`
+	Mime MediaItemMime `json:"mime"`
+	Data string        `json:"data"`
+}
+
+// MediaItemKind is an enumeration of allowed values.
+type MediaItemKind string
+
+// Values of MediaItemKind.
+const (
+	MediaItemKindImage MediaItemKind = "image"
+	MediaItemKindAudio MediaItemKind = "audio"
+)
+
+// MediaItemMime is an enumeration of allowed values.
+type MediaItemMime string
+
+// Values of MediaItemMime.
+const (
+	MediaItemMimeImagePng  MediaItemMime = "image/png"
+	MediaItemMimeImageJpeg MediaItemMime = "image/jpeg"
+	MediaItemMimeImageWebp MediaItemMime = "image/webp"
+	MediaItemMimeAudioWav  MediaItemMime = "audio/wav"
+)
+
 // MetricEvent is generated from the OpenAPI schema.
 type MetricEvent struct {
 	Type  MetricEventType `json:"type"`
@@ -2029,6 +2058,16 @@ type MetricsPage struct {
 	// TailCursor Cursor after the newest point returned so far; pass it back as `cursor` to poll for points written later (tailing a running run).
 	TailCursor string `json:"tail_cursor"`
 }
+
+// Modality Input modality supported by a model (`text`, `image`, `audio`).
+type Modality string
+
+// Values of Modality.
+const (
+	ModalityText  Modality = "text"
+	ModalityImage Modality = "image"
+	ModalityAudio Modality = "audio"
+)
 
 // OptimStepObjective Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`).
 type OptimStepObjective string
@@ -2517,9 +2556,10 @@ const (
 
 // RenderedDatum is generated from the OpenAPI schema.
 type RenderedDatum struct {
-	Tokens    Tensor `json:"tokens"`
-	Weights   Tensor `json:"weights"`
-	Truncated bool   `json:"truncated"`
+	Tokens    Tensor      `json:"tokens"`
+	Weights   Tensor      `json:"weights"`
+	Truncated bool        `json:"truncated"`
+	Media     []MediaItem `json:"media,omitzero"`
 }
 
 // ResolvedRunConfig is generated from the OpenAPI schema.
@@ -3018,6 +3058,7 @@ const (
 // SamplePrompt is a union of object shapes; set the fields of exactly one variant.
 type SamplePrompt struct {
 	Tokens   *Tensor               `json:"tokens,omitempty"`
+	Media    []MediaItem           `json:"media,omitzero"`
 	Messages []ChatMessage         `json:"messages,omitzero"`
 	Tools    []map[string]any      `json:"tools,omitzero"`
 	Thinking *SamplePromptThinking `json:"thinking,omitempty"`
@@ -3427,9 +3468,11 @@ type TopLogprob struct {
 
 // TrainableModel is generated from the OpenAPI schema.
 type TrainableModel struct {
-	ID                       string                       `json:"id"`
-	HFRepo                   *string                      `json:"hf_repo"`
-	Family                   TrainableModelFamily         `json:"family"`
+	ID     string               `json:"id"`
+	HFRepo *string              `json:"hf_repo"`
+	Family TrainableModelFamily `json:"family"`
+	// Modalities Input modalities the model accepts (`text`, `image`, `audio`).
+	Modalities               []Modality                   `json:"modalities"`
 	Adapters                 []TrainableModelAdaptersItem `json:"adapters"`
 	Recipes                  []RecipeKind                 `json:"recipes"`
 	DefaultFor               []RecipeKind                 `json:"default_for"`
@@ -3467,10 +3510,12 @@ type Trainer struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	// Model The base model.
-	Model   string             `json:"model"`
-	Mode    TrainerMode        `json:"mode"`
-	Adapter TrainerAdapterType `json:"adapter"`
-	Status  TrainerStatus      `json:"status"`
+	Model string `json:"model"`
+	// Modalities Input modalities accepted by this trainer's base model (`text`, `image`, `audio`).
+	Modalities []Modality         `json:"modalities"`
+	Mode       TrainerMode        `json:"mode"`
+	Adapter    TrainerAdapterType `json:"adapter"`
+	Status     TrainerStatus      `json:"status"`
 	// Step Optimizer steps taken.
 	Step int `json:"step"`
 	// NextSeq The `seq` the next op must carry.

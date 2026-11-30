@@ -63,6 +63,7 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
         &[
             "id",
             "family",
+            "modalities",
             "adapters",
             "recipes",
             "context",
@@ -71,9 +72,15 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
         models
             .iter()
             .map(|m| {
+                let mods = if m.modalities.is_empty() {
+                    "text".to_string()
+                } else {
+                    join(&m.modalities)
+                };
                 vec![
                     m.id.clone(),
                     m.family.to_string(),
+                    mods,
                     join(&m.adapters),
                     join(&m.recipes),
                     thousands(m.max_context_tokens),

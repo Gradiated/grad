@@ -8,6 +8,17 @@ export { adapters, Context, loggers, losses, optim, pooling, Recipe, recipes, ro
 export { Judge, Rubric, Scorer, validators, type BuiltinValidator, type RubricInput, type RubricItem, type ScoreFn, type ScoreInput } from "./rubrics.js";
 export { Trajectory } from "./trajectory.js";
 export {
+  audioPart,
+  audioPartFromFile,
+  extractMedia,
+  imagePart,
+  imagePartFromFile,
+  type AudioContentPart,
+  type ImageContentPart,
+  type ImageMime,
+  type TextContentPart,
+} from "./media.js";
+export {
   Artifact,
   ArtifactImport,
   ArtifactsResource,
@@ -149,8 +160,10 @@ export type {
   GpuInfo,
   InterruptionReason,
   LogEvent,
+  MediaItem,
   MetricEvent,
   MetricPoint,
+  Modality,
   PhaseEvent,
   PlanEvalResponse,
   RecipeSpec,

@@ -280,6 +280,7 @@ class Model(APIObject):
     id: str
     hf_repo: str | None = None
     family: str | None = None
+    modalities: list[str] = field(default_factory=lambda: ["text"])
     adapters: list[str] = field(default_factory=list)
     recipes: list[str] = field(default_factory=list)
     default_for: list[str] = field(default_factory=list)

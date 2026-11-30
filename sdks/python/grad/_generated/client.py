@@ -841,6 +841,15 @@ LoggerSpec: TypeAlias = "dict[str, Any]"
 
 LossSpec: TypeAlias = "dict[str, Any]"
 
+MediaItem = TypedDict(
+    "MediaItem",
+    {
+        "kind": "Literal['image', 'audio']",
+        "mime": "Literal['image/png', 'image/jpeg', 'image/webp', 'audio/wav']",
+        "data": "str",
+    },
+)
+
 MetricEvent = TypedDict(
     "MetricEvent",
     {
@@ -898,6 +907,8 @@ MetricsPage = TypedDict(
         "tail_cursor": "str",
     },
 )
+
+Modality: TypeAlias = "Literal['text', 'image', 'audio']"
 
 OptimStepObjective: TypeAlias = "Literal['sft', 'rl', 'dpo']"
 
@@ -1276,6 +1287,7 @@ RenderedDatum = TypedDict(
         "tokens": "Tensor",
         "weights": "Tensor",
         "truncated": "bool",
+        "media": "NotRequired[list[MediaItem]]",
     },
 )
 
@@ -1710,6 +1722,7 @@ TrainableModel = TypedDict(
         "id": "str",
         "hf_repo": "str | None",
         "family": "Literal['llm', 'encoder']",
+        "modalities": "list[Modality]",
         "adapters": "list[Literal['lora', 'prefix_kv', 'frozen_head', 'encoder_full']]",
         "recipes": "list[RecipeKind]",
         "default_for": "list[RecipeKind]",
@@ -1727,6 +1740,7 @@ Trainer = TypedDict(
         "id": "str",
         "name": "str",
         "model": "str",
+        "modalities": "list[Modality]",
         "mode": "TrainerMode",
         "adapter": "dict[str, Any]",
         "status": "TrainerStatus",
@@ -2522,6 +2536,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ImportanceSamplingLoss": frozenset({"scale", "type"}),
     "LinearLoss": frozenset({"scale", "type"}),
     "LogEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
+    "MediaItem": frozenset({"data", "kind", "mime"}),
     "MetricEvent": frozenset({"attempt", "metric", "run_id", "seq", "step", "timestamp", "type"}),
     "MetricPoint": frozenset({"attempt", "cost_usd", "eval_loss", "eval_metrics", "grad_norm", "loss", "lr", "seq", "step", "timestamp", "tokens", "tokens_per_sec"}),
     "MetricPointInput": frozenset({"cost_usd", "eval_loss", "eval_metrics", "grad_norm", "loss", "lr", "step", "timestamp", "tokens", "tokens_per_sec"}),
@@ -2557,7 +2572,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RenderDatasetRequest": frozenset({"limit", "model", "preserve_thinking", "thinking", "train_on"}),
     "RenderDatasetResponse": frozenset({"dataset", "examples", "model", "template_revision", "token_counts"}),
     "RenderResult": frozenset({"data", "type"}),
-    "RenderedDatum": frozenset({"tokens", "truncated", "weights"}),
+    "RenderedDatum": frozenset({"media", "tokens", "truncated", "weights"}),
     "ReportTrainerProgressRequest": frozenset({"attempt", "metric", "worker_id"}),
     "ReportTrainerProgressResponse": frozenset({"cost_usd", "should_stop", "status", "stop_reason"}),
     "ResolvedRunConfig": frozenset({"adapter", "base_artifact", "batch_size", "checkpoint_evals", "checkpoint_every_steps", "checkpoint_ttl_days", "dataset", "dataset_version", "epochs", "eval_every_steps", "label_eval_id", "loggers", "lr", "lr_source", "model", "name", "optimizer", "preserve_thinking", "recipe_kind", "recipe_params", "reduction", "rule_version", "schedule", "select", "split", "template_revision", "thinking", "train_on", "warmup"}),
@@ -2591,8 +2606,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "SyncSourceRequest": frozenset({"full"}),
     "Tensor": frozenset({"b64", "dtype"}),
     "TopLogprob": frozenset({"logprob", "token_id"}),
-    "TrainableModel": frozenset({"adapters", "calibrated_lrs", "default_for", "family", "hf_repo", "id", "max_context_tokens", "min_gpu_memory_gb", "price_per_million_tokens_usd", "recipes", "template_revision"}),
-    "Trainer": frozenset({"adapter", "calibrated_lrs", "checkpoint_ttl_s", "closed_at", "closing", "console_url", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "max_cost_usd", "max_seq_len", "max_snapshots", "mode", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "usage", "utilization"}),
+    "TrainableModel": frozenset({"adapters", "calibrated_lrs", "default_for", "family", "hf_repo", "id", "max_context_tokens", "min_gpu_memory_gb", "modalities", "price_per_million_tokens_usd", "recipes", "template_revision"}),
+    "Trainer": frozenset({"adapter", "calibrated_lrs", "checkpoint_ttl_s", "closed_at", "closing", "console_url", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "max_cost_usd", "max_seq_len", "max_snapshots", "modalities", "mode", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "usage", "utilization"}),
     "TrainerAdapter": frozenset({"alpha", "kind", "rank"}),
     "TrainerCheckpointRequest": frozenset({"attempt", "metadata", "name", "reason", "seq", "step", "ttl_s", "upload_id", "worker_id"}),
     "TrainerCheckpointResponse": frozenset({"checkpoint_id", "expires_at", "metadata", "step"}),
@@ -2653,6 +2668,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "ImportableArtifactFormat": ("peft_lora", "merged_safetensors", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle",),
     "InterruptionReason": ("lease_lost", "compute_reclaimed", "worker_error", "oom",),
     "JobKind": ("train", "import", "eval", "trainer",),
+    "Modality": ("text", "image", "audio",),
     "OptimStepObjective": ("sft", "rl", "dpo",),
     "RecipeKind": ("sft", "dpo", "router", "decision", "cartridge", "embedding", "distill", "reward", "grpo",),
     "RunPhase": ("queued", "waiting_for_compute", "starting", "loading_model", "training", "evaluating", "checkpointing", "uploading", "completing", "stopping",),

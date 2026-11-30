@@ -29,6 +29,7 @@ from typing import Any, Protocol, runtime_checkable
 import httpx
 
 from ._errors import GradError
+from .media import MediaItem
 
 __all__ = ["OpenAI", "Policy", "PolicyError", "TurnRequest", "TurnResult"]
 
@@ -75,6 +76,7 @@ class TurnResult:
     logprobs: list[float] | None = None
     reset: bool = False
     usage: dict[str, Any] = field(default_factory=dict)
+    media: list[MediaItem] = field(default_factory=list)
 
 
 @runtime_checkable

@@ -1388,6 +1388,33 @@ string_enum! {
     }
 }
 
+/// Inline base64-encoded image (`image/png`, `image/jpeg`, `image/webp`) or WAV audio (`audio/wav`) payload aligned with expanded media placeholder tokens in `tokens`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaItem {
+    pub kind: MediaItemKind,
+    pub mime: MediaItemMime,
+    pub data: String,
+}
+
+string_enum! {
+    /// Allowed values of `MediaItemKind`.
+    MediaItemKind {
+        Image => "image",
+        Audio => "audio",
+    }
+}
+
+string_enum! {
+    /// Allowed values of `MediaItemMime`.
+    MediaItemMime {
+        ImagePng => "image/png",
+        ImageJpeg => "image/jpeg",
+        ImageWebp => "image/webp",
+        AudioWav => "audio/wav",
+    }
+}
+
 /// Generated from the OpenAPI schema `MetricPoint`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1426,6 +1453,15 @@ pub struct MetricsPage {
     pub next_cursor: Option<String>,
     /// Cursor after the newest point returned so far; pass it back as `cursor` to poll for points written later (tailing a running run).
     pub tail_cursor: String,
+}
+
+string_enum! {
+    /// Input modality supported by a model (`text`, `image`, `audio`).
+    Modality {
+        Text => "text",
+        Image => "image",
+        Audio => "audio",
+    }
 }
 
 /// Generated from the OpenAPI schema `OptimStepResult`.
@@ -1930,6 +1966,8 @@ pub struct RenderedDatum {
     pub tokens: Tensor,
     pub weights: Tensor,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<Vec<MediaItem>>,
 }
 
 /// Generated from the OpenAPI schema `ResolvedRunConfig`.
@@ -2494,6 +2532,8 @@ pub struct TrainableModel {
     pub id: String,
     pub hf_repo: Option<String>,
     pub family: TrainableModelFamily,
+    /// Input modalities the model accepts (`text`, `image`, `audio`).
+    pub modalities: Vec<Modality>,
     pub adapters: Vec<TrainableModelAdaptersItem>,
     pub recipes: Vec<RecipeKind>,
     pub default_for: Vec<RecipeKind>,
@@ -2532,6 +2572,8 @@ pub struct Trainer {
     pub name: String,
     /// The base model.
     pub model: String,
+    /// Input modalities accepted by this trainer's base model (`text`, `image`, `audio`).
+    pub modalities: Vec<Modality>,
     pub mode: TrainerMode,
     pub adapter: TrainerAdapter,
     pub status: TrainerStatus,

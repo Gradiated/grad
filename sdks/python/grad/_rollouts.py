@@ -39,6 +39,7 @@ from typing import Any
 from . import _aio
 from ._errors import AuthenticationError, GradAPIError, GradError, PermissionDeniedError, ScorerError, TrainerOpError
 from .environments import Action
+from .media import extract_media
 from .policies import TurnRequest, TurnResult, check_policies, info_of
 from .recipes import _thinking
 from .records import TokenSegment, Task, Trajectory
@@ -282,7 +283,7 @@ class _Runner:
             except Exception as exc:
                 raise _Fatal(exc) from exc
             self.check_stop(r)
-            segment = self.add_turn(r, segment, result, turn, force_reset=compacted_reset)
+            segment = self.add_turn(r, segment, result, turn, force_reset=compacted_reset, messages=messages)
             message = dict(result.message) if result.parsed else {"role": "assistant", "content": result.text}
             messages.append(message)
             with r.lock:
@@ -312,7 +313,16 @@ class _Runner:
             traj.reward = combine(_rubric_items(env.rubric, scores), scores)
         self.finish(r, reason, None)
 
-    def add_turn(self, r: _Rollout, segment: TokenSegment | None, result: TurnResult, turn: int, *, force_reset: bool = False) -> TokenSegment | None:
+    def add_turn(
+        self,
+        r: _Rollout,
+        segment: TokenSegment | None,
+        result: TurnResult,
+        turn: int,
+        *,
+        force_reset: bool = False,
+        messages: Sequence[Mapping[str, Any]] | None = None,
+    ) -> TokenSegment | None:
         usage = r.traj.usage
         for key in ("prompt_tokens", "completion_tokens"):
             usage[key] = int(usage.get(key, 0)) + int(result.usage.get(key) or 0)
@@ -335,6 +345,9 @@ class _Runner:
                 raise GradError(f"The policy's prompt_tokens for turn {turn} do not extend the trajectory's tokens (and it did not say reset).")
             segment.add(prompt[n:])
         segment.add(result.tokens, turn, result.logprobs)
+        media = list(result.media) if result.media else (extract_media(messages) if messages is not None else [])
+        if media:
+            segment.media = media
         return segment
 
     def finish(self, r: _Rollout, reason: str, error: str | None) -> None:

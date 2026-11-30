@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -115,6 +116,161 @@ pub fn decode_float32(t: &Tensor) -> Result<Vec<f32>> {
         .collect())
 }
 
+// ---------------------------------------------------------------- multimodal helpers
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<MediaItemMime> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some(MediaItemMime::ImagePng);
+    }
+    if bytes.len() >= 3 && &bytes[..3] == b"\xff\xd8\xff" {
+        return Some(MediaItemMime::ImageJpeg);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(MediaItemMime::ImageWebp);
+    }
+    None
+}
+
+fn normalize_image_mime(raw: &str) -> Result<MediaItemMime> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Ok(MediaItemMime::ImagePng),
+        "image/jpeg" | "image/jpg" => Ok(MediaItemMime::ImageJpeg),
+        "image/webp" => Ok(MediaItemMime::ImageWebp),
+        other => Err(Error::InvalidInput(format!(
+            "unsupported image MIME type '{other}'; expected image/png, image/jpeg, or image/webp"
+        ))),
+    }
+}
+
+fn is_wav_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
+}
+
+/// Builds an OpenAI-compatible `image_url` content part from PNG, JPEG, or WebP bytes.
+/// Auto-detects the MIME type from magic bytes when `mime` is `None`.
+pub fn image_part(bytes: &[u8], mime: Option<&str>) -> Result<Value> {
+    if bytes.is_empty() {
+        return Err(Error::InvalidInput("image bytes must be non-empty".into()));
+    }
+    let resolved = match mime {
+        Some(m) => normalize_image_mime(m)?,
+        None => sniff_image_mime(bytes).ok_or_else(|| {
+            Error::InvalidInput(
+                "could not detect image format from magic bytes; expected PNG, JPEG, or WebP"
+                    .into(),
+            )
+        })?,
+    };
+    let uri = format!("data:{};base64,{}", resolved.as_str(), b64_encode(bytes));
+    Ok(json!({ "type": "image_url", "image_url": { "url": uri } }))
+}
+
+/// Reads a local PNG, JPEG, or WebP file and returns an OpenAI-compatible `image_url` content part.
+pub fn image_part_from_file(path: impl AsRef<Path>, mime: Option<&str>) -> Result<Value> {
+    let bytes = std::fs::read(path.as_ref()).map_err(|e| {
+        Error::InvalidInput(format!(
+            "failed to read image {}: {e}",
+            path.as_ref().display()
+        ))
+    })?;
+    image_part(&bytes, mime)
+}
+
+/// Builds an OpenAI-compatible `input_audio` WAV content part from RIFF/WAVE bytes.
+pub fn audio_part(bytes: &[u8]) -> Result<Value> {
+    if !is_wav_bytes(bytes) {
+        return Err(Error::InvalidInput(
+            "audio bytes must be a valid RIFF/WAVE (.wav) file".into(),
+        ));
+    }
+    Ok(json!({
+        "type": "input_audio",
+        "input_audio": { "data": b64_encode(bytes), "format": "wav" }
+    }))
+}
+
+/// Reads a local RIFF/WAVE file and returns an OpenAI-compatible `input_audio` content part.
+pub fn audio_part_from_file(path: impl AsRef<Path>) -> Result<Value> {
+    let bytes = std::fs::read(path.as_ref()).map_err(|e| {
+        Error::InvalidInput(format!(
+            "failed to read audio {}: {e}",
+            path.as_ref().display()
+        ))
+    })?;
+    audio_part(&bytes)
+}
+
+fn parse_image_data_uri(uri: &str) -> Option<(MediaItemMime, String)> {
+    let rest = uri
+        .strip_prefix("data:")
+        .or_else(|| uri.strip_prefix("DATA:"))?;
+    let (header, b64) = rest.split_once(";base64,")?;
+    let mime = normalize_image_mime(header).ok()?;
+    let data: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+    if data.is_empty() {
+        return None;
+    }
+    Some((mime, data))
+}
+
+/// Extracts inline [`MediaItem`] payloads from OpenAI chat messages in left-to-right appearance order.
+pub fn extract_media(messages: &[ChatMessage]) -> Vec<MediaItem> {
+    let mut out = Vec::new();
+    for msg in messages {
+        let Some(parts) = msg.content.as_ref().and_then(Value::as_array) else {
+            continue;
+        };
+        for part in parts {
+            let Some(kind) = part.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            if kind == "image_url" {
+                if let Some(url) = part
+                    .get("image_url")
+                    .and_then(|v| v.get("url"))
+                    .and_then(Value::as_str)
+                {
+                    if let Some((mime, data)) = parse_image_data_uri(url) {
+                        out.push(MediaItem {
+                            kind: MediaItemKind::Image,
+                            mime,
+                            data,
+                        });
+                    }
+                }
+            } else if kind == "input_audio" {
+                if let Some(raw) = part
+                    .get("input_audio")
+                    .and_then(|v| v.get("data"))
+                    .and_then(Value::as_str)
+                {
+                    let data: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+                    if !data.is_empty() {
+                        out.push(MediaItem {
+                            kind: MediaItemKind::Audio,
+                            mime: MediaItemMime::AudioWav,
+                            data,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn prompt_media_list(prompts: &[Prompt]) -> Vec<Vec<MediaItem>> {
+    prompts
+        .iter()
+        .map(|p| match p {
+            Prompt::Tokens(_) => Vec::new(),
+            Prompt::TokensWithMedia { media, .. } => media.clone(),
+            Prompt::Chat { messages, .. } => extract_media(messages),
+            Prompt::Continue { messages, .. } => extract_media(messages),
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------- data
 
 /// One example: token ids with per-token `weights` (cross-entropy; the RL losses' mask),
@@ -128,6 +284,8 @@ pub struct Datum {
     pub coefficients: Option<Vec<f32>>,
     pub sampling_logprobs: Option<Vec<f32>>,
     pub advantages: Option<Vec<f32>>,
+    /// Multimodal payloads aligned in left-to-right appearance order with placeholder tokens in `tokens`.
+    pub media: Option<Vec<MediaItem>>,
     pub messages: Option<Vec<ChatMessage>>,
     pub tools: Option<Vec<Value>>,
     /// `last` (the default) or `all_assistant`.
@@ -174,6 +332,11 @@ impl Datum {
         self
     }
 
+    pub fn media(mut self, media: Vec<MediaItem>) -> Self {
+        self.media = if media.is_empty() { None } else { Some(media) };
+        self
+    }
+
     pub fn train_on(mut self, v: &str) -> Self {
         self.train_on = Some(v.into());
         self
@@ -195,6 +358,11 @@ impl Datum {
         let mut weights = vec![0.0f32; tokens.len()];
         weights[prompt_tokens.len()..].fill(1.0);
         Datum::tokens(tokens).weights(weights)
+    }
+
+    /// [`from_sample`](Self::from_sample) for a [`SampleGroup`], preserving client-attached `media`.
+    pub fn from_sample_group(group: &SampleGroup, sample: &Sample) -> Self {
+        Datum::from_sample(&group.prompt_tokens, sample).media(group.media.clone())
     }
 
     fn chat_wire(&self, keys: &[&str]) -> Value {
@@ -232,6 +400,11 @@ impl Datum {
                         m.insert(key.into(), json!(float32_tensor(v)));
                     }
                 }
+                if let Some(media) = &self.media {
+                    if !media.is_empty() {
+                        m.insert("media".into(), json!(media));
+                    }
+                }
                 Ok(Value::Object(m))
             }
             _ => Err(Error::InvalidInput(format!(
@@ -253,6 +426,10 @@ fn wire_data(data: &[Datum]) -> Result<Vec<Value>> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Prompt {
     Tokens(Vec<i32>),
+    TokensWithMedia {
+        tokens: Vec<i32>,
+        media: Vec<MediaItem>,
+    },
     Chat {
         messages: Vec<ChatMessage>,
         tools: Option<Vec<Value>>,
@@ -276,9 +453,21 @@ impl Prompt {
         }
     }
 
+    pub fn tokens_with_media(tokens: Vec<i32>, media: Vec<MediaItem>) -> Self {
+        Prompt::TokensWithMedia { tokens, media }
+    }
+
     fn wire(&self) -> Value {
         match self {
             Prompt::Tokens(t) => json!({ "tokens": int32_tensor(t) }),
+            Prompt::TokensWithMedia { tokens, media } => {
+                let mut m = Map::new();
+                m.insert("tokens".into(), json!(int32_tensor(tokens)));
+                if !media.is_empty() {
+                    m.insert("media".into(), json!(media));
+                }
+                Value::Object(m)
+            }
             Prompt::Chat {
                 messages,
                 tools,
@@ -635,12 +824,14 @@ pub struct Sample {
     pub parsed: bool,
 }
 
-/// One prompt's tokens (as rendered; train on them), optional `prompt_logprobs`, and its samples.
-/// `reset`: a continue whose template rewrote history, so `prompt_tokens` are a fresh render.
+/// One prompt's tokens (as rendered; train on them), optional `prompt_logprobs`, client-attached
+/// `media`, and its samples. `reset`: a continue whose template rewrote history, so `prompt_tokens`
+/// are a fresh render.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampleGroup {
     pub prompt_tokens: Vec<i32>,
     pub prompt_logprobs: Option<Vec<f32>>,
+    pub media: Vec<MediaItem>,
     pub reset: bool,
     pub samples: Vec<Sample>,
 }
@@ -668,11 +859,16 @@ pub struct Rendered {
     pub tokens: Vec<i32>,
     pub weights: Vec<f32>,
     pub truncated: bool,
+    pub media: Vec<MediaItem>,
 }
 
 /// What an [`OpFuture`] resolves to: decoded from the op's result JSON.
 pub trait OpOutput: Sized {
     fn decode(v: Value) -> Result<Self>;
+
+    fn decode_with_media(v: Value, _media: Option<Vec<Vec<MediaItem>>>) -> Result<Self> {
+        Self::decode(v)
+    }
 }
 
 fn from_value<T: DeserializeOwned>(v: Value) -> Result<T> {
@@ -726,13 +922,25 @@ impl OpOutput for ForwardOutput {
 
 impl OpOutput for Vec<SampleGroup> {
     fn decode(v: Value) -> Result<Self> {
+        Self::decode_with_media(v, None)
+    }
+
+    fn decode_with_media(v: Value, media: Option<Vec<Vec<MediaItem>>>) -> Result<Self> {
         let r: SampleResult = from_value(v)?;
+        let mut media_list = media.unwrap_or_default();
         r.results
             .iter()
-            .map(|g| {
+            .enumerate()
+            .map(|(idx, g)| {
+                let item_media = if idx < media_list.len() {
+                    std::mem::take(&mut media_list[idx])
+                } else {
+                    Vec::new()
+                };
                 Ok(SampleGroup {
                     prompt_tokens: decode_int32(&g.prompt_tokens)?,
                     prompt_logprobs: g.prompt_logprobs.as_ref().map(decode_float32).transpose()?,
+                    media: item_media,
                     reset: g.reset,
                     samples: g
                         .samples
@@ -765,6 +973,7 @@ impl OpOutput for Vec<Rendered> {
                     tokens: decode_int32(&d.tokens)?,
                     weights: decode_float32(&d.weights)?,
                     truncated: d.truncated,
+                    media: d.media.clone().unwrap_or_default(),
                 })
             })
             .collect()
@@ -791,6 +1000,8 @@ struct Ops {
     outstanding: BTreeMap<i64, Option<String>>,
     /// Finished ops not read yet.
     finished: HashMap<i64, TrainerOp>,
+    /// Client-side media extracted from seq-lane `sample` prompts, keyed by seq.
+    sample_media: HashMap<i64, Vec<Vec<MediaItem>>>,
     /// Snapshot samples (no seq) by op id: sent and not known finished, and finished not read.
     lane: HashSet<String>,
     lane_finished: HashMap<String, TrainerOp>,
@@ -982,13 +1193,18 @@ impl<'c> TrainerSession<'c> {
         self.submit("optim_step", Value::Object(m)).await
     }
 
-    /// Samples from the current weights, in op order (train one with [`Datum::from_sample`]).
+    /// Samples from the current weights, in op order (train one with [`Datum::from_sample`] or [`Datum::from_sample_group`]).
     pub async fn sample(
         &self,
         prompts: &[Prompt],
         o: &SampleOptions,
     ) -> Result<OpFuture<'_, Vec<SampleGroup>>> {
-        self.submit("sample", sample_body(prompts, o)).await
+        let media = prompt_media_list(prompts);
+        let fut = self.submit("sample", sample_body(prompts, o)).await?;
+        if media.iter().any(|m| !m.is_empty()) {
+            self.ops.lock().unwrap().sample_media.insert(fut.seq, media);
+        }
+        Ok(fut)
     }
 
     /// Saves the full state (weights, AdamW state, pending gradients, step) as a checkpoint
@@ -1116,7 +1332,12 @@ impl<'c> TrainerSession<'c> {
 
     /// POSTs a snapshot sample (no seq; a resend after a lost answer carries the same request
     /// key, so it returns the op it created).
-    async fn submit_lane(&self, snapshot: i64, body: Value) -> Result<SampleFuture<'_>> {
+    async fn submit_lane(
+        &self,
+        snapshot: i64,
+        body: Value,
+        media: Vec<Vec<MediaItem>>,
+    ) -> Result<SampleFuture<'_>> {
         let req =
             || Req::post(self.path(&format!("snapshots/{snapshot}/sample"))).json(body.clone());
         let op: TrainerOp = match self.c.t().json(req()).await {
@@ -1134,7 +1355,11 @@ impl<'c> TrainerSession<'c> {
         } else {
             ops.lane.insert(id.clone());
         }
-        Ok(SampleFuture { session: self, id })
+        Ok(SampleFuture {
+            session: self,
+            id,
+            media,
+        })
     }
 
     /// Waits until the snapshot sample `id` is finished.
@@ -1366,6 +1591,17 @@ impl<'c> TrainerSession<'c> {
     }
 
     async fn output<T: OpOutput>(&self, op: TrainerOp) -> Result<T> {
+        let media = op
+            .seq
+            .and_then(|seq| self.ops.lock().unwrap().sample_media.remove(&seq));
+        self.output_with_media(op, media).await
+    }
+
+    async fn output_with_media<T: OpOutput>(
+        &self,
+        op: TrainerOp,
+        media: Option<Vec<Vec<MediaItem>>>,
+    ) -> Result<T> {
         if op.status == TrainerOpStatus::Failed || op.error.is_some() {
             return Err(Error::TrainerOp(Box::new(op)));
         }
@@ -1389,7 +1625,7 @@ impl<'c> TrainerSession<'c> {
                 )))
             }
         };
-        T::decode(raw)
+        T::decode_with_media(raw, media)
     }
 
     /// A large result from its presigned URL, without the API key.
@@ -1483,10 +1719,11 @@ impl<'s> Snapshot<'s> {
         if self.released.load(Ordering::Relaxed) {
             return Err(Error::InvalidInput("this snapshot was released".into()));
         }
+        let media = prompt_media_list(prompts);
         let mut body = sample_body(prompts, &o.sample);
         body["request_key"] = json!(o.request_key.clone().unwrap_or_else(|| random_hex(16)));
         body["deadline_s"] = json!(o.deadline_s.unwrap_or(SAMPLE_DEADLINE_S));
-        self.session.submit_lane(self.seq, body).await
+        self.session.submit_lane(self.seq, body, media).await
     }
 
     /// Releases it (idempotent): its queued samples fail `snapshot_released`.
@@ -1512,6 +1749,7 @@ impl<'s> Snapshot<'s> {
 pub struct SampleFuture<'s> {
     session: &'s TrainerSession<'s>,
     id: String,
+    media: Vec<Vec<MediaItem>>,
 }
 
 impl SampleFuture<'_> {
@@ -1523,7 +1761,12 @@ impl SampleFuture<'_> {
     /// Waits for the sample and decodes it.
     pub async fn result(self) -> Result<Vec<SampleGroup>> {
         let op = self.session.wait_lane(&self.id).await?;
-        self.session.output(op).await
+        let media = if self.media.iter().any(|m| !m.is_empty()) {
+            Some(self.media)
+        } else {
+            None
+        };
+        self.session.output_with_media(op, media).await
     }
 }
 

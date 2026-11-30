@@ -29,9 +29,10 @@ pub use models::*;
 pub use resources::*;
 pub use sse::{SseEvent, SseParser};
 pub use trainer::{
-    decode_float32, decode_int32, float32_tensor, int32_tensor, AdamW, Datum, ForwardOutput, Loss,
-    OpFuture, OpOptions, OpOutput, Prompt, Rendered, Sample, SampleFuture, SampleGroup,
-    SampleOptions, SamplingClient, SaveStateOptions, Snapshot, SnapshotInfo, SnapshotOutput,
+    audio_part, audio_part_from_file, decode_float32, decode_int32, extract_media, float32_tensor,
+    image_part, image_part_from_file, int32_tensor, AdamW, Datum, ForwardOutput, Loss, OpFuture,
+    OpOptions, OpOutput, Prompt, Rendered, Sample, SampleFuture, SampleGroup, SampleOptions,
+    SamplingClient, SaveStateOptions, Snapshot, SnapshotInfo, SnapshotOutput,
     SnapshotSampleOptions, TrainerOptions, TrainerSession,
 };
 pub use usage::{UsageBound, UsageQuery, UsageSummaryQuery};
