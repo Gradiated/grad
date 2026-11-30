@@ -10,7 +10,9 @@ import {
   createMemoryOpStreamBus,
   createOpStreamBus,
   createRedisOpStreamBus,
+  isValidRedisStreamId,
   validateRedisUrl,
+  type OpStreamBus,
   type StreamChunk,
 } from "../src/services/op-stream-bus.js";
 import { redactSecrets } from "../src/telemetry/log.js";
@@ -561,6 +563,171 @@ describe("RedisOpStreamBus (live Valkey 8)", () => {
       expect((replayByInt[0]!.data as { delta_text: string }).delta_text).toBe(
         "!",
       );
+
+      // Tampered/overflowing uint64 Last-Event-ID safely resets to "0-0" instead of causing a Redis syntax error.
+      const replayOverflow = parseSse(
+        await (
+          await t.request(`/v1/trainers/${tr.body.id}/ops/${opId}/stream`, {
+            headers: { "last-event-id": "999999999999999999999999-0" },
+          })
+        ).text(),
+      );
+      expect(replayOverflow.map((f) => f.event)).toEqual([
+        "delta",
+        "delta",
+        "delta",
+        "done",
+      ]);
+    } finally {
+      await t.close();
+    }
+  });
+});
+
+describe("OpStreamBus resilience & stream ID bounds", () => {
+  it("validates Redis stream IDs within uint64 bounds", () => {
+    expect(isValidRedisStreamId("0-0")).toBe(true);
+    expect(isValidRedisStreamId("1732968000000-42")).toBe(true);
+    expect(
+      isValidRedisStreamId("18446744073709551615-18446744073709551615"),
+    ).toBe(true);
+    expect(isValidRedisStreamId("18446744073709551616-0")).toBe(false);
+    expect(isValidRedisStreamId("0-18446744073709551616")).toBe(false);
+    expect(isValidRedisStreamId("999999999999999999999999-0")).toBe(false);
+    expect(isValidRedisStreamId("-1-0")).toBe(false);
+    expect(isValidRedisStreamId("$")).toBe(false);
+    expect(isValidRedisStreamId("1-2-3")).toBe(false);
+    expect(isValidRedisStreamId("0-0\r\nFLUSHALL")).toBe(false);
+  });
+
+  it("survives transient stream bus read/append failures without losing done frames or chunk retries", async () => {
+    const inner = createMemoryOpStreamBus();
+    let failReads = 1;
+    let failAppends = 1;
+    const flakyBus: OpStreamBus = {
+      append: async (opId, chunks) => {
+        if (failAppends > 0) {
+          failAppends -= 1;
+          throw new Error("transient redis write disconnect");
+        }
+
+        return inner.append(opId, chunks);
+      },
+      read: async (opId, afterId, blockMs, signal) => {
+        if (failReads > 0) {
+          failReads -= 1;
+          throw new Error("transient redis read disconnect");
+        }
+
+        return inner.read(opId, afterId, blockMs, signal);
+      },
+      close: () => inner.close(),
+    };
+
+    const t = await makeTestApp({ opStreamBus: flakyBus });
+    const worker = new FakeWorker(t);
+    try {
+      const tr = await t.json<{ id: string }>("/v1/trainers", {
+        method: "POST",
+        body: { model: "test/tiny-qwen3", max_cost_usd: 5 },
+      });
+      const job = (await worker.claim({ kinds: ["trainer"] })) as ClaimedJob;
+      await worker.call(`/v1/trainer-jobs/${job.id}/ready`, {
+        ...worker.ref(job),
+        tokenizer_repo: "test/tiny-qwen3",
+        tokenizer_revision: "rev1",
+        template_revision: "qwen3@3",
+        stop_token_ids: [2],
+      });
+      const sub = await t.json<{ id: string }>(
+        `/v1/trainers/${tr.body.id}/sample`,
+        {
+          method: "POST",
+          body: {
+            seq: 1,
+            prompts: [{ tokens: tensor([1, 2], "int32") }],
+            max_tokens: 4,
+            stream: true,
+          },
+        },
+      );
+      const opId = sub.body.id;
+      await worker.call(`/v1/trainer-jobs/${job.id}/ops/next`, {
+        ...worker.ref(job),
+        after_seq: 0,
+        wait_s: 0,
+      });
+
+      // First chunk POST hits transient append error; retry with same start_seq must succeed (not be deduped).
+      const failedPost = await worker.call(
+        `/v1/trainer-jobs/${job.id}/ops/${opId}/chunks`,
+        {
+          ...worker.ref(job),
+          start_seq: 1,
+          chunks: [{ index: 0, delta_tokens: [10], delta_text: "ok" }],
+        },
+      );
+      expect(failedPost.status).toBe(500);
+
+      const retriedPost = await worker.call<{ accepted: number }>(
+        `/v1/trainer-jobs/${job.id}/ops/${opId}/chunks`,
+        {
+          ...worker.ref(job),
+          start_seq: 1,
+          chunks: [
+            { index: 0, delta_tokens: [10], delta_text: "ok", done: true },
+          ],
+        },
+      );
+      expect(retriedPost.status).toBe(200);
+      expect(retriedPost.body.accepted).toBe(1);
+
+      // Start SSE while op is running (first read fails transiently, then recovers).
+      const ssePromise = t
+        .request(`/v1/trainers/${tr.body.id}/ops/${opId}/stream`)
+        .then((res) => res.text());
+
+      await new Promise((r) => setTimeout(r, 80));
+      await worker.call(`/v1/trainer-jobs/${job.id}/ops/1/result`, {
+        ...worker.ref(job),
+        status: "done",
+        step: 0,
+        tokens: 3,
+        compute_ms: 5,
+        result: {
+          results: [
+            {
+              prompt_tokens: tensor([1, 2], "int32"),
+              reset: false,
+              samples: [
+                {
+                  tokens: tensor([10], "int32"),
+                  logprobs: tensor([-0.1], "float32"),
+                  text: "ok",
+                  finish_reason: "stop",
+                  message: { role: "assistant", content: "ok" },
+                  parsed: true,
+                },
+              ],
+            },
+          ],
+        },
+      });
+
+      const liveFrames = parseSse(await ssePromise);
+      expect(liveFrames.map((f) => f.event)).toEqual(["delta", "done"]);
+      expect((liveFrames[0]!.data as { delta_text: string }).delta_text).toBe(
+        "ok",
+      );
+
+      // Even if Redis is completely down for an already-terminal op, SSE still emits done from Postgres.
+      failReads = 1;
+      const terminalFrames = parseSse(
+        await (
+          await t.request(`/v1/trainers/${tr.body.id}/ops/${opId}/stream`)
+        ).text(),
+      );
+      expect(terminalFrames.map((f) => f.event)).toEqual(["done"]);
     } finally {
       await t.close();
     }

@@ -112,6 +112,37 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
         # 3 layers * (2 * 1 * 256 * 2) + 1 layer * (2 * 1 * 512 * 2) = 3072 + 2048 = 5120 bytes/tok
         self.assertEqual(_estimate_kv_bytes_per_token(_CompositeConfig()), 5120)
 
+    def test_estimate_kv_bytes_edge_cases(self) -> None:
+        from grad_trainer.sampler import _estimate_kv_bytes_per_token
+
+        # Partial per_layer_config inherits global num_attention_heads/num_key_value_heads from text_cfg.
+        partial_cfg = SimpleNamespace(
+            num_hidden_layers=2,
+            num_attention_heads=32,
+            num_key_value_heads=4,
+            hidden_size=4096,
+            per_layer_config=[
+                SimpleNamespace(head_dim=256),
+                {"head_dim": 512},
+            ],
+        )
+        # Layer 0: 2 * 4 * 256 * 2 = 4096; Layer 1: 2 * 4 * 512 * 2 = 8192 -> 12288
+        self.assertEqual(_estimate_kv_bytes_per_token(partial_cfg), 12288)
+
+        # head_dim=0 and non-divisible / tiny hidden_size < attn_heads never produce 0.
+        tiny_cfg = SimpleNamespace(
+            num_hidden_layers=2,
+            num_attention_heads=16,
+            num_key_value_heads=2,
+            hidden_size=12,
+            head_dim=0,
+        )
+        # head_dim clamps to max(1, 12 // 16) = 1 -> 2 * 2 * 2 * 1 * 2 = 16
+        self.assertEqual(_estimate_kv_bytes_per_token(tiny_cfg), 16)
+
+        # Missing attributes entirely falls back cleanly to positive estimate.
+        self.assertGreater(_estimate_kv_bytes_per_token(SimpleNamespace()), 0)
+
 
 class StreamingTests(TorchCase):
     def test_incremental_decoder_holds_incomplete_utf8(self) -> None:
@@ -188,6 +219,45 @@ class StreamingTests(TorchCase):
             )
             self.assertEqual(len(seen_zero), 1)
             self.assertTrue(seen_zero[0].get("done"))
+
+            # Mixed context_full (budget <= 0) + active prompt under stream=True must not collide chunk indices.
+            eot_id = int(eng.tokenizer.convert_tokens_to_ids("<|im_end|>"))
+            full_tokens = [1, eot_id]
+            full_b64 = {
+                "dtype": "int32",
+                "b64": base64.b64encode(torch.tensor(full_tokens, dtype=torch.int32).numpy().tobytes()).decode("ascii"),
+            }
+            seen_mixed: list[dict[str, Any]] = []
+            mixed_out = sess.sample(
+                {
+                    "prompts": [
+                        {
+                            "continue": {
+                                "tokens": full_b64,
+                                "messages": [
+                                    {"role": "user", "content": "hello " * eng.max_len},
+                                    {"role": "assistant", "content": "ok"},
+                                    {"role": "user", "content": "more"},
+                                ],
+                            }
+                        },
+                        {"tokens": b64_prompt},
+                    ],
+                    "num_samples": 1,
+                    "max_tokens": 3,
+                    "temperature": 0.0,
+                    "stream": True,
+                },
+                on_chunk=lambda batch: seen_mixed.extend(batch),
+            )
+            self.assertEqual(mixed_out.result["results"][0]["samples"][0]["finish_reason"], "context_full")
+            idx0 = [c for c in seen_mixed if c["index"] == 0]
+            idx1 = [c for c in seen_mixed if c["index"] == 1]
+            self.assertEqual(len(idx0), 1)
+            self.assertEqual(idx0[0]["delta_tokens"], [])
+            self.assertTrue(idx0[0].get("done"))
+            self.assertTrue(any(c["delta_tokens"] for c in idx1))
+            self.assertTrue(any(c.get("done") for c in idx1))
         finally:
             eng.close()
 
@@ -512,6 +582,164 @@ class HotSwapAdapterTests(TorchCase):
         self.assertIsNone(sampler._resolve_lora("base"))
         sampler.evict_adapter("checkpoint:chk_9")
         self.assertNotIn("checkpoint:chk_9", sampler._external_loras)
+
+    def test_adapter_cache_prunes_trainer_state_and_rejects_tar_slip(self) -> None:
+        import gzip
+        import json
+        import tarfile
+
+        from grad_trainer.bundles import bundle_directory
+        from grad_trainer.session import _AdapterCache
+
+        root = self.tmpdir()
+        src = root / "state-src"
+        src.mkdir()
+        (src / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 8}))
+        (src / "adapter_model.safetensors").write_bytes(b"stub")
+        (src / "trainer_state").mkdir()
+        (src / "trainer_state" / "state.pt").write_bytes(b"x" * 1024)
+        bundle = root / "ckpt.grad.tar.gz"
+        bundle_directory(src, bundle, manifest={"kind": "checkpoint", "format": "peft_lora"}, validate=False)
+
+        cache = _AdapterCache(root / "cache", max_entries=2)
+        try:
+            extracted = cache.get_or_load("checkpoint:chk_state", "https://s3/s", lambda _u, d: d.write_bytes(bundle.read_bytes()))
+            self.assertTrue((extracted / "adapter_config.json").is_file())
+            self.assertFalse((extracted / "trainer_state").exists())
+
+            # Malicious tar-slip archive must be rejected and leave no extracted files behind.
+            bad_bundle = root / "bad.grad.tar.gz"
+            buf = io.BytesIO()
+            with gzip.GzipFile(fileobj=buf, mode="wb") as gz:
+                with tarfile.open(fileobj=gz, mode="w") as tf:
+                    info = tarfile.TarInfo(name="../escape.txt")
+                    info.size = 4
+                    tf.addfile(info, io.BytesIO(b"evil"))
+            bad_bundle.write_bytes(buf.getvalue())
+            with self.assertRaises(ValueError):
+                cache.get_or_load("checkpoint:chk_bad", "https://s3/bad", lambda _u, d: d.write_bytes(bad_bundle.read_bytes()))
+            self.assertFalse((root / "escape.txt").exists())
+        finally:
+            cache.close()
+
+    def test_vllm_sampler_hotswap_projector_adapter_fallback_and_callback_cleanup(self) -> None:
+        import json
+
+        from grad_trainer import _vllm_worker as vw
+        from grad_trainer.errors import RecipeConfigError
+        from grad_trainer.sampler import SampleItem, VLLMSampler
+
+        root = self.tmpdir()
+        ext_dir = root / "ext-proj"
+        ext_dir.mkdir()
+        (ext_dir / "adapter_config.json").write_text(
+            json.dumps({"peft_type": "LORA", "target_modules": ["q_proj", "model.visual.merger.linear_fc1"]})
+        )
+
+        # Fake LM with a merger linear layer so adapter_has_projector_targets returns True.
+        class _FakeMerger(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.linear_fc1 = torch.nn.Linear(4, 4)
+
+        class _FakeVisual(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.merger = _FakeMerger()
+
+        class _FakeDecoder(torch.nn.Module):
+            pass
+
+        class _FakeInner(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.visual = _FakeVisual()
+                self.language_model = _FakeDecoder()
+
+        class _FakeLM(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.model = _FakeInner()
+
+            def get_decoder(self) -> torch.nn.Module:
+                return self.model.language_model
+
+        fake_eng = SimpleNamespace(
+            lm=_FakeLM(),
+            params={},
+            snapshots={},
+            _external_adapters={"checkpoint:chk_proj": ext_dir},
+            sample_only=True,
+            sample_batch_tokens=4096,
+            device=torch.device("cpu"),
+            work_dir=None,
+        )
+        item = SampleItem(
+            prompt_tokens=[1, 2],
+            num_samples=1,
+            max_tokens=2,
+            temperature=0.0,
+            top_p=1.0,
+            stop_ids=[],
+            stop_strings=[],
+            seed=1,
+        )
+
+        strict_sampler = VLLMSampler(
+            fake_eng,  # type: ignore[arg-type]
+            python_bin="python3",
+            memory_mode="coresident",
+            gpu_memory_utilization=0.5,
+            strict=True,
+        )
+        with self.assertRaisesRegex(RecipeConfigError, "projector"):
+            strict_sampler.sample_many([item], weights="checkpoint:chk_proj")
+
+        auto_sampler = VLLMSampler(
+            fake_eng,  # type: ignore[arg-type]
+            python_bin="python3",
+            memory_mode="coresident",
+            gpu_memory_utilization=0.5,
+            strict=False,
+        )
+        hf_calls: list[str] = []
+
+        class _FakeHF:
+            def __init__(self, _eng: Any) -> None:
+                pass
+
+            def sample_many(self, items: Any, *, weights: str, abort: Any = None, on_chunk: Any = None) -> list[list[dict[str, Any]]]:
+                hf_calls.append(weights)
+                return [[{"tokens": [7], "text": "ok", "logprobs": [-0.1], "finish_reason": "stop"}] for _ in items]
+
+        with mock.patch("grad_trainer.sampler.HFSampler", _FakeHF):
+            res = auto_sampler.sample_many([item], weights="checkpoint:chk_proj")
+        self.assertEqual(hf_calls, ["checkpoint:chk_proj"])
+        self.assertEqual(res[0][0]["tokens"], [7])
+        # Does NOT permanently downgrade the warm VLLMSampler to HFSampler.
+        self.assertIsNone(auto_sampler._fallback)
+
+        # Exception inside on_delta during _sample_rpc cleans up the worker socket so IPC cannot desync.
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        rpc_sampler = VLLMSampler(
+            fake_eng,  # type: ignore[arg-type]
+            python_bin="python3",
+            memory_mode="coresident",
+            gpu_memory_utilization=0.5,
+        )
+        rpc_sampler._sock = parent
+        try:
+            vw.send_msg(child, {"type": "delta", "req_seq": 1, "chunks": [{"item_idx": 0, "index": 0, "tokens": [5], "logprobs": [-0.1]}]})
+            with self.assertRaisesRegex(RuntimeError, "callback boom"):
+                rpc_sampler._sample_rpc(
+                    {"cmd": "sample", "req_seq": 1, "items": []},
+                    abort=None,
+                    on_delta=lambda _c: (_ for _ in ()).throw(RuntimeError("callback boom")),
+                )
+            self.assertIsNone(rpc_sampler._sock)
+        finally:
+            child.close()
+            parent.close()
 
 
 if __name__ == "__main__":

@@ -30,8 +30,8 @@ from typing import Any, Callable, Mapping
 import numpy as np
 
 from . import logs
-from .bundles import extract_bundle
-from .engine import AdamW, LoraEngine, OpAborted, SnapshotReleased
+from .bundles import MAX_UPLOAD_BYTES, extract_bundle
+from .engine import STATE_DIR, AdamW, LoraEngine, OpAborted, SnapshotReleased
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import Datum, from_wire
 from .multimodal import (
@@ -528,11 +528,25 @@ class Session:
                 for s in groups[i]:
                     s["prompt_logprobs"] = plp_list
         if active_items:
+            active_on_chunk: StreamCallback = on_chunk if want_stream else None
+            if active_on_chunk is not None and len(active_items) < len(prompts):
+                orig_cb = active_on_chunk
+
+                def _remap_chunk(batch: list[dict[str, Any]]) -> None:
+                    remapped: list[dict[str, Any]] = []
+                    for c in batch:
+                        flat_i = int(c["index"])
+                        active_pos, sample_off = divmod(flat_i, n)
+                        orig_i = active_indices[active_pos]
+                        remapped.append({**c, "index": orig_i * n + sample_off})
+                    orig_cb(remapped)
+
+                active_on_chunk = _remap_chunk
             out = e.sample_many(
                 active_items,
                 weights=weights,
                 abort=abort,
-                on_chunk=on_chunk if want_stream else None,
+                on_chunk=active_on_chunk,
             )
             for i, samples in zip(active_indices, out):
                 groups[i] = samples
@@ -790,9 +804,11 @@ class _AdapterCache:
         extract_dir = root / f"adapter-{slot}-{digest}"
         try:
             download(url, bundle_path)
-            extract_bundle(bundle_path, extract_dir)
+            extract_bundle(bundle_path, extract_dir, max_uncompressed_bytes=MAX_UPLOAD_BYTES)
             if not (extract_dir / "adapter_config.json").is_file():
                 raise RecipeDataError(f"Hot-swap adapter '{key}' is missing adapter_config.json.")
+            # Hot-swap sampling only reads the PEFT adapter; drop trainer_state/ (optimizer.pt) to save disk.
+            shutil.rmtree(extract_dir / STATE_DIR, ignore_errors=True)
             os.chmod(extract_dir, 0o700)
         except BaseException:
             shutil.rmtree(extract_dir, ignore_errors=True)
@@ -1181,9 +1197,9 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     on_chunk=chunk_sender.send if chunk_sender is not None else None,
                 )
                 batch_ms = _elapsed_ms(started, device)
+            except OpAborted:
                 if chunk_sender is not None:
                     chunk_sender.flush()
-            except OpAborted:
                 fetcher.close()
                 settle()
                 for _, rem_ops, _, _ in groups_list[g_pos:]:
@@ -1192,6 +1208,8 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 fetcher = _Fetcher(take, state.stop)
                 return True
             except Exception as exc:
+                if chunk_sender is not None:
+                    chunk_sender.flush()
                 batch_ms = _elapsed_ms(started, device)
                 err = failed_op("sample", exc, device)
                 k = len(valid_ops)
@@ -1203,6 +1221,8 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                         {"status": "failed", "tokens": 0, "compute_ms": share, "error": err},
                     )
             else:
+                if chunk_sender is not None:
+                    chunk_sender.flush()
                 k = len(valid_ops)
                 for i, (sop, outcome) in enumerate(zip(valid_ops, outcomes)):
                     share = batch_ms // k + (1 if i < batch_ms % k else 0)
@@ -1293,17 +1313,19 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                             _prepare_hotswap(op)
                             if bool(request.get("stream", False)) and op.get("id"):
                                 chunk_sender_op = _ChunkSender(chunk_pool, _post_chunks, str(op["id"]))
-                        outcome = session.run(
-                            op_type,
-                            request,
-                            abort=state.stop.is_set,
-                            seq=seq,
-                            prepared=prepared_val,
-                            media_resolver=_resolver_for(op),
-                            on_chunk=chunk_sender_op.send if chunk_sender_op is not None else None,
-                        )
-                        if chunk_sender_op is not None:
-                            chunk_sender_op.flush()
+                        try:
+                            outcome = session.run(
+                                op_type,
+                                request,
+                                abort=state.stop.is_set,
+                                seq=seq,
+                                prepared=prepared_val,
+                                media_resolver=_resolver_for(op),
+                                on_chunk=chunk_sender_op.send if chunk_sender_op is not None else None,
+                            )
+                        finally:
+                            if chunk_sender_op is not None:
+                                chunk_sender_op.flush()
                         body.update(result=outcome.result, tokens=outcome.tokens, step=engine.step)
                         if outcome.prompt_tokens or outcome.sampled_tokens:
                             body["prompt_tokens"] = outcome.prompt_tokens

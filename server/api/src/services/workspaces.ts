@@ -24,8 +24,8 @@ import type { TrainerService } from "./trainers.js";
  * - deleted: like suspended, but runs are cancelled and trainers closed, and after
  *   GRAD_WORKSPACE_PURGE_DELAY_SECONDS the maintenance tick purges the
  *   workspace in bounded passes: sources, secrets, jobs (runs, evals,
- *   imports), datasets, artifacts, and the workspace's `ws/<ws>/` and
- *   `artifacts/<ws>/` objects.
+ *   imports), datasets, artifacts, media, and the workspace's `ws/<ws>/`,
+ *   `artifacts/<ws>/`, and `media/<ws>/` objects.
  *   The usage ledger is kept: it is the billing record.
  */
 export interface WorkspaceLifecycle {
@@ -151,9 +151,11 @@ export const createWorkspaceLifecycle = (
         await stopWork(workspaceId, true);
         const pass = await store.workspaces.purgeRows(workspaceId, PURGE_PAGE);
         const keep = new Set(pass.keepKeys);
+        const wsSegment = encodeURIComponent(workspaceId);
         const objects =
-          (await sweepPrefix(`ws/${workspaceId}/`, keep)) +
-          (await sweepPrefix(`artifacts/${workspaceId}/`, keep));
+          (await sweepPrefix(`ws/${wsSegment}/`, keep)) +
+          (await sweepPrefix(`artifacts/${wsSegment}/`, keep)) +
+          (await sweepPrefix(`media/${wsSegment}/`, keep));
         const more = pass.remainingRows > 0 || objects > 0;
         const blocked = pass.runningJobs > 0;
         await store.workspaces.finishPurge(workspaceId, {

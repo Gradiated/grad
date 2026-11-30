@@ -415,8 +415,9 @@ class LoraEngine:
                 tmp_name = f"__grad_hs_{abs(hash((which, str(ext_dir)))) & 0xFFFFFFFF:x}"
                 with torch.no_grad():
                     self.model.load_adapter(str(ext_dir), adapter_name=tmp_name, is_trainable=False)
-                    self.model.set_adapter(tmp_name)
                 try:
+                    with torch.no_grad():
+                        self.model.set_adapter(tmp_name)
                     yield
                 finally:
                     with torch.no_grad():
@@ -430,10 +431,11 @@ class LoraEngine:
             orig_model = self.model
             with torch.no_grad():
                 peft_model = PeftModel.from_pretrained(orig_model, str(ext_dir), is_trainable=False)
-                peft_model.to(self.device)
-                peft_model.eval()
-            self.model = peft_model
             try:
+                with torch.no_grad():
+                    peft_model.to(self.device)
+                    peft_model.eval()
+                self.model = peft_model
                 yield
             finally:
                 with torch.no_grad():

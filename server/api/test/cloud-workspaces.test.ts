@@ -376,7 +376,26 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
         .status,
     ).toBe(404);
 
-    // Legacy pin rows in grad_artifact_pins do not block or break workspace purge.
+    // Legacy pin rows in grad_artifact_pins and uploaded media blobs do not block or leak on workspace purge.
+    const pngBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const uploadedMedia = await t.json<{ id: string; sha256: string }>(
+      "/v1/media",
+      {
+        method: "POST",
+        body: {
+          kind: "image",
+          mime: "image/png",
+          data: pngBytes.toString("base64"),
+        },
+      },
+    );
+    expect(uploadedMedia.status).toBe(201);
+    const mediaKey = `media/${encodeURIComponent(WORKSPACE_A)}/${uploadedMedia.body.sha256}`;
+    expect(await t.deps.storage.head(mediaKey)).not.toBeNull();
+
     await sql(
       `INSERT INTO grad_artifact_pins (workspace_id, artifact_id, holder, reason, created_at)
        VALUES ($1, $2, 'inference:version:legacy', 'pre-upgrade pin', now())`,
@@ -391,6 +410,7 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
       (await t.deps.store.workspaces.get(WORKSPACE_A))?.purged_at,
     ).not.toBeNull();
     expect(await t.deps.storage.head(key)).toBeNull();
+    expect(await t.deps.storage.head(mediaKey)).toBeNull();
   });
 });
 

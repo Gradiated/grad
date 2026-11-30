@@ -42,7 +42,10 @@ import { idempotencyOf, replayAware } from "../idempotency.js";
 import { conflict } from "../errors.js";
 import { jobKindOf } from "../ids.js";
 import type { Services } from "../services/index.js";
-import { DEFAULT_OP_STREAM_READ_COUNT } from "../services/op-stream-bus.js";
+import {
+  DEFAULT_OP_STREAM_READ_COUNT,
+  isValidRedisStreamId,
+} from "../services/op-stream-bus.js";
 import {
   defaultErrors,
   IdParamSchema,
@@ -121,7 +124,7 @@ const parseLastEventId = (
   if (!trimmed || trimmed === "0" || trimmed === "0-0") {
     return { cursor: "0-0", skipCount: 0 };
   }
-  if (/^\d+-\d+$/.test(trimmed)) {
+  if (isValidRedisStreamId(trimmed)) {
     return { cursor: trimmed, skipCount: 0 };
   }
   if (/^\d+$/.test(trimmed)) {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import importlib.util
+import json
 import math
 import os
 import re
@@ -687,27 +688,47 @@ def _estimate_base_bytes(engine: LoraEngine) -> int:
     return frozen if frozen > 0 else sum(p.numel() * 2 for p in engine.lm.parameters())
 
 
+def _positive_int(obj: Any, name: str) -> int | None:
+    try:
+        raw = obj.get(name) if isinstance(obj, Mapping) else getattr(obj, name, None)
+    except Exception:
+        return None
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
 def _estimate_kv_bytes_per_token(config: Any) -> int:
     text_cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
+    global_attn = _positive_int(text_cfg, "num_attention_heads")
+    global_kv = _positive_int(text_cfg, "num_key_value_heads")
+    global_hidden = _positive_int(text_cfg, "hidden_size")
+    global_head_dim = _positive_int(text_cfg, "head_dim")
     per_layer = getattr(text_cfg, "per_layer_config", None)
     if per_layer:
         total = 0
         for layer_cfg in per_layer:
-            attn_heads = int(getattr(layer_cfg, "num_attention_heads", 16) or 16)
-            kv_heads = int(getattr(layer_cfg, "num_key_value_heads", None) or attn_heads)
-            head_dim = getattr(layer_cfg, "head_dim", None)
-            if not head_dim:
-                head_dim = int(getattr(layer_cfg, "hidden_size", 2048) or 2048) // max(1, attn_heads)
-            total += 2 * kv_heads * int(head_dim) * 2
+            attn_heads = _positive_int(layer_cfg, "num_attention_heads") or global_attn or 16
+            kv_heads = _positive_int(layer_cfg, "num_key_value_heads") or global_kv or attn_heads
+            head_dim = _positive_int(layer_cfg, "head_dim") or global_head_dim
+            if head_dim is None:
+                hidden = _positive_int(layer_cfg, "hidden_size") or global_hidden or 2048
+                head_dim = max(1, hidden // max(1, attn_heads))
+            total += 2 * kv_heads * head_dim * 2
         if total > 0:
             return total
-    layers = int(getattr(text_cfg, "num_hidden_layers", 32) or 32)
-    attn_heads = int(getattr(text_cfg, "num_attention_heads", 16) or 16)
-    kv_heads = int(getattr(text_cfg, "num_key_value_heads", None) or attn_heads)
-    head_dim = getattr(text_cfg, "head_dim", None)
-    if not head_dim:
-        head_dim = int(getattr(text_cfg, "hidden_size", 2048) or 2048) // max(1, attn_heads)
-    return 2 * layers * kv_heads * int(head_dim) * 2
+    layers = _positive_int(text_cfg, "num_hidden_layers") or 32
+    attn_heads = global_attn or 16
+    kv_heads = global_kv or attn_heads
+    head_dim = global_head_dim
+    if head_dim is None:
+        hidden = global_hidden or 2048
+        head_dim = max(1, hidden // max(1, attn_heads))
+    return 2 * layers * kv_heads * head_dim * 2
 
 
 def _select_memory_mode(
@@ -916,9 +937,32 @@ class VLLMSampler:
     def _export_bf16(self, state_dict: dict[str, torch.Tensor], name: str) -> Path:
         dest = self._ensure_lora_root() / name
         shutil.rmtree(dest, ignore_errors=True)
-        bf16 = {n: t.detach().to(device="cpu", dtype=torch.bfloat16) for n, t in state_dict.items()}
-        tc.export_peft_adapter(self.engine.model, dest, self.engine.resolved, state_dict=bf16)
+        try:
+            bf16 = {n: t.detach().to(device="cpu", dtype=torch.bfloat16) for n, t in state_dict.items()}
+            tc.export_peft_adapter(self.engine.model, dest, self.engine.resolved, state_dict=bf16)
+        except BaseException:
+            shutil.rmtree(dest, ignore_errors=True)
+            raise
         return dest
+
+    def _external_adapter_has_projector(self, weights: str) -> bool:
+        adapters = getattr(self.engine, "_external_adapters", None)
+        if not isinstance(adapters, Mapping):
+            return False
+        ext_dir = adapters.get(weights)
+        if not isinstance(ext_dir, (str, os.PathLike)):
+            return False
+        cfg_path = Path(ext_dir) / "adapter_config.json"
+        if not cfg_path.is_file():
+            return False
+        try:
+            cfg = json.loads(cfg_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return False
+        targets = cfg.get("target_modules")
+        if not isinstance(targets, (list, tuple, set)):
+            return False
+        return tc.adapter_has_projector_targets(self.engine.lm, [str(t) for t in targets])
 
     def _validate_weights(self, weights: str) -> None:
         from .engine import SnapshotReleased
@@ -1181,7 +1225,11 @@ class VLLMSampler:
                         if not abort_sent and on_delta is not None:
                             raw_chunks = reply.get("chunks")
                             if isinstance(raw_chunks, list) and raw_chunks:
-                                on_delta(raw_chunks)
+                                try:
+                                    on_delta(raw_chunks)
+                                except BaseException:
+                                    self._cleanup_worker(graceful=False)
+                                    raise
                         continue
                     if abort_sent or reply.get("aborted"):
                         raise OpAborted()
@@ -1217,6 +1265,17 @@ class VLLMSampler:
             return self._fallback.sample_many(items, weights=weights, abort=abort)
 
         self._validate_weights(weights)
+        if self._external_adapter_has_projector(weights):
+            if self.strict:
+                raise RecipeConfigError(
+                    f"Hot-swap adapter '{weights}' targets multimodal projector layers and cannot run under GRAD_SAMPLER=vllm."
+                )
+            # Run this call in-process on HFSampler without tearing down the warm vLLM worker.
+            self.on_train_start()
+            hf = HFSampler(self.engine)
+            if on_chunk is not None:
+                return hf.sample_many(items, weights=weights, abort=abort, on_chunk=on_chunk)
+            return hf.sample_many(items, weights=weights, abort=abort)
         if abort is not None and abort():
             raise OpAborted()
         if not items:

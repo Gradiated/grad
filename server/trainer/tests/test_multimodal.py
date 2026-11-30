@@ -1719,6 +1719,47 @@ class MultimodalProjectorAndRecipesTests(TorchCase):
             )
             self.assertEqual(rew_trunc.eval_report["skipped_media_truncated"], 2)
 
+            # 8. If chosen succeeds (with image + text truncation) but rejected raises MediaTruncationError,
+            # the dropped pair must NOT inflate truncated or pollute observed_modalities.
+            rew_half_drop = run_recipe(
+                "reward",
+                {
+                    "model": "qwen/qwen3.5-2b",
+                    "batch_size": 2,
+                    "epochs": 1,
+                    "lr": 1e-2,
+                    "max_seq_len": 48,
+                    "adapter": {"kind": "lora", "rank": 4, "alpha": 8},
+                    "split": {"eval_fraction": 0.0, "seed": 1},
+                },
+                [
+                    {
+                        "id": "rew-half-drop",
+                        "prompt": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "image_url", "image_url": {"url": img_red}},
+                                    {"type": "text", "text": "ok"},
+                                ],
+                            }
+                        ],
+                        "chosen": [{"role": "assistant", "content": "red"}],
+                        "rejected": [{"role": "assistant", "content": "blue " * 30}],
+                    },
+                    {
+                        "id": "rew-text-only-survivor",
+                        "prompt": [{"role": "user", "content": "hi"}],
+                        "chosen": [{"role": "assistant", "content": "yes"}],
+                        "rejected": [{"role": "assistant", "content": "no"}],
+                    },
+                ],
+                self.tmpdir() / "rew_half_drop",
+            )
+            self.assertEqual(rew_half_drop.eval_report["skipped_media_truncated"], 1)
+            self.assertEqual(rew_half_drop.eval_report["truncated"], 0)
+            self.assertEqual(rew_half_drop.manifest["modalities"], ["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

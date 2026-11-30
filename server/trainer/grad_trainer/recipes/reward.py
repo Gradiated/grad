@@ -89,31 +89,40 @@ class RewardTask(PooledLMTask):
         self.build_backbone(torch.nn.Linear(self.hidden_size, 1))
 
     # -- encoding -----------------------------------------------------------------------------
-    def _ids(self, messages: list[dict[str, Any]], rid: str) -> list[int]:
-        ids, _ = self._ids_with_media(messages, rid)
-        return ids
-
-    def _ids_with_media(self, messages: list[dict[str, Any]], rid: str) -> tuple[list[int], tuple[MediaItem, ...]]:
+    def _encode_conversation(
+        self, messages: list[dict[str, Any]], rid: str
+    ) -> tuple[list[int], tuple[MediaItem, ...], bool]:
         rendered = self.render(messages, rid, train_on="all_assistant")
         if rendered.media:
             tok = tokenize_multimodal(rendered, self.processor, self.tokenizer, max_len=None)
             ids = tok.input_ids
+            truncated = False
             if len(ids) > self.max_len:
                 mm_ids = _media_special_token_ids(self.processor)
                 if mm_ids and np.isin(ids[: -self.max_len], list(mm_ids)).any():
                     raise MediaTruncationError(
                         f"Record '{rid}' exceeds max_seq_len ({self.max_len}) and cannot be left-truncated without splitting media tokens."
                     )
-                self.truncated += 1
+                truncated = True
                 ids = ids[-self.max_len :]
-            for m in tok.media:
-                self.observed_modalities.add(m.kind)
-            return ids.tolist(), tok.media
+            return ids.tolist(), tok.media, truncated
         ids_list = self.tokenize(rendered, None).input_ids.tolist()
+        truncated = False
         if len(ids_list) > self.max_len:
-            self.truncated += 1
+            truncated = True
             ids_list = ids_list[-self.max_len :]  # the pooled last token must survive
-        return ids_list, ()
+        return ids_list, (), truncated
+
+    def _ids(self, messages: list[dict[str, Any]], rid: str) -> list[int]:
+        ids, _ = self._ids_with_media(messages, rid)
+        return ids
+
+    def _ids_with_media(self, messages: list[dict[str, Any]], rid: str) -> tuple[list[int], tuple[MediaItem, ...]]:
+        ids, media, truncated = self._encode_conversation(messages, rid)
+        self.truncated += int(truncated)
+        for m in media:
+            self.observed_modalities.add(m.kind)
+        return ids, media
 
     def _encode(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         pair_records, point_records = split_pointwise(records, self.score_name)
@@ -122,12 +131,15 @@ class RewardTask(PooledLMTask):
         items: list[dict[str, Any]] = []
         for p, c, r, rid in pairs:
             try:
-                c_ids, c_media = self._ids_with_media(p + c, rid)
-                r_ids, r_media = self._ids_with_media(p + r, rid)
+                c_ids, c_media, c_trunc = self._encode_conversation(p + c, rid)
+                r_ids, r_media, r_trunc = self._encode_conversation(p + r, rid)
             except MediaTruncationError:
                 self.skipped_media_truncated += 1
                 self.dropped += 1
                 continue
+            self.truncated += int(c_trunc) + int(r_trunc)
+            for m in (*c_media, *r_media):
+                self.observed_modalities.add(m.kind)
             items.append(
                 {
                     "kind": "pair",
@@ -146,11 +158,14 @@ class RewardTask(PooledLMTask):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= float(value) <= 1.0:
                 raise RecipeDataError(f"Record '{record_id(rec, index)}': score '{self.score_name}' must be in [0, 1].")
             try:
-                ids, media = self._ids_with_media(messages, record_id(rec, index))
+                ids, media, trunc = self._encode_conversation(messages, record_id(rec, index))
             except MediaTruncationError:
                 self.skipped_media_truncated += 1
                 self.dropped += 1
                 continue
+            self.truncated += int(trunc)
+            for m in media:
+                self.observed_modalities.add(m.kind)
             items.append({"kind": "point", "ids": ids, "media": media, "score": float(value)})
         return items
 

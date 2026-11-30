@@ -1621,12 +1621,36 @@ export const createTrainerService = (
       const op = await store.trainers.getOp(t.id, opId);
       if (!op) throw notFound("trainer_op", opId);
       const terminal = op.status === "done" || op.status === "failed";
-      const entries = await opStreamBus.read(
-        opId,
-        afterId,
-        terminal ? 0 : timeoutMs,
-        signal,
-      );
+      let entries: StreamEntry[] = [];
+      try {
+        entries = await opStreamBus.read(
+          opId,
+          afterId,
+          terminal ? 0 : timeoutMs,
+          signal,
+        );
+      } catch (error) {
+        if (signal?.aborted) return { entries: [], op: null, terminal: false };
+        log("warn", "op-stream read failed", { error, job_id: t.id });
+        if (terminal) {
+          return { entries: [], op: await publicOp(op), terminal: true };
+        }
+        const waitMs = Math.min(Math.max(timeoutMs, 0), 250);
+        if (waitMs > 0) {
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              clearTimeout(timer);
+              signal?.removeEventListener("abort", done);
+              resolve();
+            };
+            const timer = setTimeout(done, waitMs);
+            timer.unref();
+            signal?.addEventListener("abort", done, { once: true });
+          });
+        }
+
+        return { entries: [], op: null, terminal: false };
+      }
       if (!terminal && entries.some((e) => e.chunk.eof)) {
         const latest = await store.trainers.getOp(t.id, opId);
         if (
@@ -1676,27 +1700,31 @@ export const createTrainerService = (
       chunkSeqState.set(opId, state);
 
       const toAppend: SampleChunk[] = [];
+      let nextMaxSeq = state.maxSeq;
+      let nextCount = state.count;
       if (body.start_seq !== undefined) {
         for (let i = 0; i < body.chunks.length; i += 1) {
           const seq = body.start_seq + i;
           const chunk = body.chunks[i];
-          if (!chunk || seq <= state.maxSeq || seq > MAX_CHUNKS_PER_OP) {
+          if (!chunk || seq <= nextMaxSeq || seq > MAX_CHUNKS_PER_OP) {
             continue;
           }
           toAppend.push(chunk);
-          state.maxSeq = seq;
-          state.count += 1;
+          nextMaxSeq = seq;
+          nextCount += 1;
         }
       } else {
         for (const chunk of body.chunks) {
-          if (state.count >= MAX_CHUNKS_PER_OP) break;
+          if (nextCount >= MAX_CHUNKS_PER_OP) break;
           toAppend.push(chunk);
-          state.count += 1;
-          state.maxSeq = Math.max(state.maxSeq, state.count);
+          nextCount += 1;
+          nextMaxSeq = Math.max(nextMaxSeq, nextCount);
         }
       }
       if (toAppend.length === 0) return { accepted: 0 };
       const ids = await opStreamBus.append(opId, toAppend);
+      state.maxSeq = nextMaxSeq;
+      state.count = nextCount;
 
       return { accepted: ids.length };
     },

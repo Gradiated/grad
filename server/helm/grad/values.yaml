@@ -463,8 +463,10 @@ networkPolicy:
   #  - to: [{podSelector: {matchLabels: {app: vllm}}}]
   #    ports: [{protocol: TCP, port: 8000}]
   inferenceEgress: []
-  # Optional additive egress rules allowing API pods to reach Redis/Valkey
-  # (e.g., when a namespace default-deny egress policy is enforced):
+  # Optional additive egress rules allowing API pods to reach Redis/Valkey.
+  # Note: setting this creates an Egress NetworkPolicy selecting API pods; only
+  # enable when the namespace already defines egress rules for DNS/Postgres/S3
+  # (e.g., under a default-deny egress policy) or include those rules here:
   #  - to: [{podSelector: {matchLabels: {app.kubernetes.io/name: valkey}}}]
   #    ports: [{protocol: TCP, port: 6379}]
   redisEgress: []

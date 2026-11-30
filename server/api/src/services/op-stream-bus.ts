@@ -38,9 +38,18 @@ export const DEFAULT_OP_STREAM_READ_COUNT = 64;
 export const DEFAULT_MEMORY_MAX_OPS = 4_096;
 
 const STREAM_KEY_PREFIX = "grad:op-stream:";
-const REDIS_STREAM_ID_RE = /^\d+-\d+$/;
+const REDIS_STREAM_ID_RE = /^(\d{1,20})-(\d{1,20})$/;
+const UINT64_MAX = 0xffff_ffff_ffff_ffffn;
 const MAX_IDLE_READERS = 16;
 const CLOSE_EVENT = "__close__";
+
+/** True iff `value` is a valid Redis/Valkey Stream ID (`<u64>-<u64>`). */
+export const isValidRedisStreamId = (value: string): boolean => {
+  const match = REDIS_STREAM_ID_RE.exec(value);
+  if (!match?.[1] || !match[2]) return false;
+
+  return BigInt(match[1]) <= UINT64_MAX && BigInt(match[2]) <= UINT64_MAX;
+};
 
 export const validateRedisUrl = (raw: string): URL => {
   let parsed: URL;
@@ -92,7 +101,7 @@ const normalizeRedisCursor = (afterId: string): string => {
   const trimmed = afterId.trim();
   if (!trimmed || trimmed === "0" || trimmed === "0-0") return "0-0";
 
-  return REDIS_STREAM_ID_RE.test(trimmed) ? trimmed : "0-0";
+  return isValidRedisStreamId(trimmed) ? trimmed : "0-0";
 };
 
 const parseChunkPayload = (raw: string): StreamChunk | null => {
