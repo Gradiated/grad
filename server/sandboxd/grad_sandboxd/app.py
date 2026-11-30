@@ -1,0 +1,433 @@
+"""FastAPI ASGI application and CLI entrypoint for grad-sandboxd v1."""
+
+from __future__ import annotations
+
+import argparse
+import hmac
+import logging
+import os
+import secrets
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import AsyncIterator
+
+import uvicorn
+from fastapi import Depends, FastAPI, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from . import __version__
+from .archive import validate_tar_gz
+from .drivers import AutoDriverRouter, SandboxDriver
+from .drivers.docker import DockerSandboxDriver
+from .drivers.firecracker import FirecrackerSandboxDriver
+from .drivers.kubernetes import KubernetesSandboxDriver
+from .models import (
+    CapabilitiesResponse,
+    CreateSandboxRequest,
+    ExecRequest,
+    ExecResponse,
+    HealthResponse,
+    HeartbeatRequest,
+    HeartbeatResponse,
+    ListSandboxesResponse,
+    ProxyRequest,
+    ProxyResponse,
+    SandboxConflictError,
+    SandboxError,
+    SandboxHandle,
+    SandboxResponse,
+    SnapshotRequest,
+    SnapshotResponse,
+    UnauthorizedError,
+    format_rfc3339,
+    validate_abs_path,
+)
+from .proxy import ProxyManager, SSRFPolicy
+from .reaper import LeaseManager
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class DaemonConfig:
+    host: str = "0.0.0.0"
+    port: int = 8790
+    token: str | None = None
+    default_driver: str = "auto"
+    max_sandboxes: int = 64
+    reap_interval_s: float = 5.0
+    proxy_bind_host: str = "127.0.0.1"
+    proxy_bind_port: int = 0
+    proxy_advertise_host: str | None = None
+
+    @classmethod
+    def from_env(cls) -> DaemonConfig:
+        raw_token = os.environ.get("GRAD_SANDBOX_TOKEN", "")
+        return cls(
+            host=os.environ.get("GRAD_SANDBOX_HOST", "0.0.0.0"),
+            port=int(os.environ.get("GRAD_SANDBOX_PORT", "8790")),
+            token=raw_token if raw_token else None,
+            default_driver=os.environ.get("GRAD_SANDBOX_DRIVER", "auto"),
+            max_sandboxes=int(os.environ.get("GRAD_SANDBOX_MAX_SANDBOXES", "64")),
+            reap_interval_s=float(os.environ.get("GRAD_SANDBOX_REAP_INTERVAL_S", "5.0")),
+            proxy_bind_host=os.environ.get("GRAD_SANDBOX_PROXY_BIND_HOST", "127.0.0.1"),
+            proxy_bind_port=int(os.environ.get("GRAD_SANDBOX_PROXY_BIND_PORT", "0")),
+            proxy_advertise_host=os.environ.get("GRAD_SANDBOX_PROXY_ADVERTISE_HOST") or None,
+        )
+
+
+def _error_json(status_code: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": {"code": code, "message": message}},
+    )
+
+
+def create_app(
+    *,
+    config: DaemonConfig | None = None,
+    drivers: list[SandboxDriver] | None = None,
+    lease_manager: LeaseManager | None = None,
+    proxy_manager: ProxyManager | None = None,
+) -> FastAPI:
+    cfg = config or DaemonConfig.from_env()
+    driver_list = (
+        drivers
+        if drivers is not None
+        else [
+            FirecrackerSandboxDriver(),
+            KubernetesSandboxDriver(),
+            DockerSandboxDriver(),
+        ]
+    )
+    router = AutoDriverRouter(driver_list, default_driver=cfg.default_driver)
+    proxies = proxy_manager or ProxyManager(
+        policy=SSRFPolicy.from_env(),
+        bind_host=cfg.proxy_bind_host,
+        bind_port=cfg.proxy_bind_port,
+        advertise_host=cfg.proxy_advertise_host,
+    )
+    leases = lease_manager or LeaseManager(
+        max_sandboxes=cfg.max_sandboxes,
+        reap_interval_s=cfg.reap_interval_s,
+    )
+
+    async def _destroy_handle(handle: SandboxHandle) -> None:
+        await proxies.revoke_sandbox(handle.sandbox_id)
+        driver = router.get(handle.driver)
+        await driver.destroy(handle)
+
+    leases.set_destroy_callback(_destroy_handle)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        leases.start()
+        try:
+            yield
+        finally:
+            await leases.close(destroy_all=True)
+            await proxies.close()
+
+    app = FastAPI(
+        title="grad-sandboxd",
+        version=__version__,
+        lifespan=lifespan,
+    )
+    app.state.config = cfg
+    app.state.router = router
+    app.state.leases = leases
+    app.state.proxies = proxies
+
+    @app.exception_handler(SandboxError)
+    async def _handle_sandbox_error(_req: Request, exc: SandboxError) -> JSONResponse:
+        return _error_json(exc.status_code, exc.code, exc.message)
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(
+        _req: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        first = exc.errors()[0] if exc.errors() else {}
+        loc = ".".join(str(p) for p in first.get("loc", []))
+        msg = first.get("msg", "Request validation failed")
+        detail = f"{loc}: {msg}" if loc else str(msg)
+        return _error_json(422, "validation_error", detail)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _handle_http_exception(
+        _req: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        code_map = {
+            400: "bad_request",
+            401: "unauthorized",
+            404: "not_found",
+            405: "method_not_allowed",
+            409: "conflict",
+            422: "validation_error",
+            429: "capacity_exceeded",
+            504: "timeout",
+        }
+        code = code_map.get(exc.status_code, "http_error")
+        return _error_json(exc.status_code, code, str(exc.detail))
+
+    @app.exception_handler(Exception)
+    async def _handle_unexpected_error(_req: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled exception in grad-sandboxd: %s", exc)
+        return _error_json(500, "internal_error", "Internal sandbox daemon error")
+
+    async def require_auth(request: Request) -> None:
+        if not cfg.token:
+            return
+        auth = request.headers.get("authorization")
+        if not auth:
+            raise UnauthorizedError()
+        parts = auth.split(" ", 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            raise UnauthorizedError()
+        if not hmac.compare_digest(parts[1], cfg.token):
+            raise UnauthorizedError()
+
+    def _ensure_running(handle: SandboxHandle) -> None:
+        if handle.status != "running":
+            raise SandboxConflictError(
+                f"Sandbox {handle.sandbox_id!r} is in status {handle.status!r}, expected 'running'"
+            )
+
+    @app.get("/health", response_model=HealthResponse)
+    async def health() -> HealthResponse:
+        avail = await router.available_drivers()
+        return HealthResponse(
+            ok=True,
+            drivers=[d.name for d in avail],
+            active_sandboxes=leases.active_count,
+        )
+
+    @app.get(
+        "/v1/capabilities",
+        response_model=CapabilitiesResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def capabilities() -> CapabilitiesResponse:
+        avail = await router.available_drivers()
+        return CapabilitiesResponse(
+            drivers=[d.name for d in avail],
+            default_driver=await router.default_driver_name(),
+            snapshots=await router.snapshots_supported(),
+            max_sandboxes=leases.max_sandboxes,
+        )
+
+    @app.post(
+        "/v1/sandboxes",
+        response_model=SandboxResponse,
+        status_code=201,
+        dependencies=[Depends(require_auth)],
+    )
+    async def create_sandbox(body: CreateSandboxRequest) -> SandboxResponse:
+        driver = await router.select(body.driver, body.spec)
+        await leases.reserve_slot()
+        sandbox_id = f"sbx_{secrets.token_hex(8)}"
+        try:
+            handle = await driver.create(sandbox_id, body.spec)
+            lease = await leases.commit_lease(
+                handle,
+                ttl_s=body.ttl_s,
+                rollout_id=body.rollout_id,
+                consume_reservation=True,
+            )
+            return lease.to_response()
+        except Exception:
+            await leases.release_reservation()
+            raise
+
+    @app.get(
+        "/v1/sandboxes",
+        response_model=ListSandboxesResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def list_sandboxes() -> ListSandboxesResponse:
+        active = await leases.list_leases()
+        return ListSandboxesResponse(sandboxes=[lease.to_response() for lease in active])
+
+    @app.get(
+        "/v1/sandboxes/{sandbox_id}",
+        response_model=SandboxResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_sandbox(sandbox_id: str) -> SandboxResponse:
+        lease = await leases.get(sandbox_id)
+        return lease.to_response()
+
+    @app.post(
+        "/v1/sandboxes/{sandbox_id}/heartbeat",
+        response_model=HeartbeatResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def heartbeat(
+        sandbox_id: str,
+        body: HeartbeatRequest | None = None,
+    ) -> HeartbeatResponse:
+        req = body or HeartbeatRequest()
+        lease = await leases.heartbeat(sandbox_id, req.ttl_s)
+        return HeartbeatResponse(
+            id=lease.handle.sandbox_id,
+            expires_at=format_rfc3339(lease.expires_at),
+        )
+
+    @app.post(
+        "/v1/sandboxes/{sandbox_id}/exec",
+        response_model=ExecResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def exec_in_sandbox(sandbox_id: str, body: ExecRequest) -> ExecResponse:
+        lease = await leases.get(sandbox_id)
+        _ensure_running(lease.handle)
+        driver = router.get(lease.handle.driver)
+        return await driver.exec(lease.handle, body)
+
+    @app.get(
+        "/v1/sandboxes/{sandbox_id}/files",
+        dependencies=[Depends(require_auth)],
+    )
+    async def read_file(
+        sandbox_id: str,
+        path: str = Query(..., description="Absolute path inside the sandbox"),
+    ) -> Response:
+        validated = validate_abs_path(path, "path")
+        lease = await leases.get(sandbox_id)
+        _ensure_running(lease.handle)
+        driver = router.get(lease.handle.driver)
+        content = await driver.read_file(lease.handle, validated)
+        return Response(content=content, media_type="application/octet-stream")
+
+    @app.put(
+        "/v1/sandboxes/{sandbox_id}/files",
+        status_code=204,
+        dependencies=[Depends(require_auth)],
+    )
+    async def write_file(
+        sandbox_id: str,
+        request: Request,
+        path: str = Query(..., description="Absolute path inside the sandbox"),
+    ) -> Response:
+        validated = validate_abs_path(path, "path")
+        lease = await leases.get(sandbox_id)
+        _ensure_running(lease.handle)
+        data = await request.body()
+        driver = router.get(lease.handle.driver)
+        await driver.write_file(lease.handle, validated, data)
+        return Response(status_code=204)
+
+    @app.post(
+        "/v1/sandboxes/{sandbox_id}/archive/upload",
+        status_code=204,
+        dependencies=[Depends(require_auth)],
+    )
+    async def upload_archive(
+        sandbox_id: str,
+        request: Request,
+        dest: str = Query(..., description="Absolute destination directory inside the sandbox"),
+    ) -> Response:
+        validated = validate_abs_path(dest, "dest")
+        lease = await leases.get(sandbox_id)
+        _ensure_running(lease.handle)
+        raw = await request.body()
+        # Always validate archive safety at API boundary before handing to any driver.
+        validate_tar_gz(raw)
+        driver = router.get(lease.handle.driver)
+        await driver.upload_archive(lease.handle, validated, raw)
+        return Response(status_code=204)
+
+    @app.get(
+        "/v1/sandboxes/{sandbox_id}/archive/download",
+        dependencies=[Depends(require_auth)],
+    )
+    async def download_archive(
+        sandbox_id: str,
+        src: str = Query(..., description="Absolute source path inside the sandbox"),
+    ) -> Response:
+        validated = validate_abs_path(src, "src")
+        lease = await leases.get(sandbox_id)
+        _ensure_running(lease.handle)
+        driver = router.get(lease.handle.driver)
+        data = await driver.download_archive(lease.handle, validated)
+        return Response(content=data, media_type="application/gzip")
+
+    @app.post(
+        "/v1/sandboxes/{sandbox_id}/snapshot",
+        response_model=SnapshotResponse,
+        status_code=201,
+        dependencies=[Depends(require_auth)],
+    )
+    async def snapshot_sandbox(
+        sandbox_id: str,
+        body: SnapshotRequest | None = None,
+    ) -> SnapshotResponse:
+        req = body or SnapshotRequest()
+        lease = await leases.get(sandbox_id)
+        _ensure_running(lease.handle)
+        driver = router.get(lease.handle.driver)
+        snapshot_id = f"snap_{secrets.token_hex(8)}"
+        info = await driver.snapshot(lease.handle, snapshot_id, req.name)
+        return SnapshotResponse(snapshot_id=info.snapshot_id, driver=info.driver)
+
+    @app.post(
+        "/v1/sandboxes/{sandbox_id}/proxy",
+        response_model=ProxyResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def create_proxy(sandbox_id: str, body: ProxyRequest) -> ProxyResponse:
+        lease = await leases.get(sandbox_id)
+        _ensure_running(lease.handle)
+        route = proxies.register_route(
+            sandbox_id=sandbox_id,
+            target_url=body.target_url,
+            token=body.token,
+        )
+        driver = router.get(lease.handle.driver)
+        sandbox_url = await driver.attach_proxy(lease.handle, route, proxies)
+        return ProxyResponse(sandbox_url=sandbox_url)
+
+    @app.delete(
+        "/v1/sandboxes/{sandbox_id}",
+        status_code=204,
+        dependencies=[Depends(require_auth)],
+    )
+    async def delete_sandbox(sandbox_id: str) -> Response:
+        lease = await leases.remove(sandbox_id)
+        if lease is not None:
+            await _destroy_handle(lease.handle)
+        return Response(status_code=204)
+
+    return app
+
+
+def main(argv: list[str] | None = None) -> None:
+    cfg = DaemonConfig.from_env()
+    parser = argparse.ArgumentParser(
+        prog="grad-sandboxd",
+        description="Gradiated remote sandbox daemon (Docker/Compose, Kubernetes/Kata, AWS Firecracker)",
+    )
+    parser.add_argument("--host", default=cfg.host)
+    parser.add_argument("--port", type=int, default=cfg.port)
+    parser.add_argument("--driver", default=cfg.default_driver)
+    parser.add_argument("--max-sandboxes", type=int, default=cfg.max_sandboxes)
+    parser.add_argument("--log-level", default=os.environ.get("GRAD_SANDBOX_LOG_LEVEL", "info"))
+    args = parser.parse_args(argv)
+
+    cfg.host = args.host
+    cfg.port = args.port
+    cfg.default_driver = args.driver
+    cfg.max_sandboxes = args.max_sandboxes
+
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    app = create_app(config=cfg)
+    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level=args.log_level.lower())
+
+
+if __name__ == "__main__":
+    main()
