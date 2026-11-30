@@ -675,9 +675,15 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
 
     results = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-op-result")
     posted: list[Future[Any]] = []
-    # Dedicated tokenizer for the prefetch thread so it never shares mutable Rust tokenizer state
-    # with LoraEngine.sample on the main thread.
-    prefetch_renderer = TokenizerRenderer(tc.load_tokenizer(engine.resolved), engine.template_revision, engine.max_len)
+    # Dedicated tokenizer + processor for the prefetch thread so it never shares mutable Rust
+    # tokenizer state with LoraEngine.sample on the main thread.
+    prefetch_tok = tc.load_tokenizer(engine.resolved)
+    prefetch_renderer = TokenizerRenderer(
+        prefetch_tok,
+        engine.template_revision,
+        engine.max_len,
+        processor=load_processor(engine.resolved, tokenizer=prefetch_tok),
+    )
     max_in_flight_results = 64
 
     def _download_request(op: dict[str, Any], label: str) -> dict[str, Any]:

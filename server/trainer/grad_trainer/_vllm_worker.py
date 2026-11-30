@@ -279,6 +279,19 @@ def _poll_abort(sock: socket.socket, req_seq: int) -> bool:
 
 _PCM_GUID = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 _IEEE_FLOAT_GUID = b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_MAX_AUDIO_BYTES = 10 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 16_777_216
+_MAX_IMAGE_DIM = 4096
+_MAX_IMAGE_ASPECT_RATIO = 200.0
+_MIN_AUDIO_DURATION_S = 0.05
+_MAX_AUDIO_DURATION_S = 30.0
+_MIN_AUDIO_SAMPLE_RATE = 8_000
+_MAX_AUDIO_SAMPLE_RATE = 96_000
+
+
+class _InvalidMediaError(ValueError):
+    """Client-supplied image/audio failed security or format validation (maps to ``invalid_datum``)."""
 
 
 def _load_wav_file(path: str) -> tuple[Any, int]:
@@ -286,9 +299,11 @@ def _load_wav_file(path: str) -> tuple[Any, int]:
     import numpy as np
 
     with open(path, "rb") as f:
-        raw = f.read()
+        raw = f.read(_MAX_AUDIO_BYTES + 1)
+    if len(raw) > _MAX_AUDIO_BYTES:
+        raise _InvalidMediaError(f"Audio payload exceeds {_MAX_AUDIO_BYTES} bytes.")
     if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
-        raise ValueError(f"Invalid WAV file: {path}")
+        raise _InvalidMediaError(f"Invalid WAV file: {path}")
     fmt_info: tuple[int, int, int, int] | None = None
     data_bytes: bytes | None = None
     pos = 12
@@ -297,22 +312,54 @@ def _load_wav_file(path: str) -> tuple[Any, int]:
         cid, csize = struct.unpack_from("<4sI", raw, pos)
         pos += 8
         if pos + csize > end:
-            raise ValueError(f"Truncated WAV chunk {cid!r}")
+            raise _InvalidMediaError(f"Truncated WAV chunk {cid!r}")
         chunk = raw[pos : pos + csize]
         pos += csize + (csize & 1)
-        if cid == b"fmt " and csize >= 16:
+        if cid == b"fmt ":
+            if csize < 16:
+                raise _InvalidMediaError("Invalid WAV fmt chunk: too short.")
             afmt, ch, sr, _br, _ba, bits = struct.unpack_from("<HHIIHH", chunk, 0)
-            if afmt == 0xFFFE and csize >= 40:
+            if afmt == 0xFFFE:
+                if csize < 40:
+                    raise _InvalidMediaError("Invalid WAVE_FORMAT_EXTENSIBLE fmt chunk.")
                 sub = chunk[24:40]
-                afmt = 1 if sub == _PCM_GUID else (3 if sub == _IEEE_FLOAT_GUID else afmt)
+                if sub == _PCM_GUID:
+                    afmt = 1
+                elif sub == _IEEE_FLOAT_GUID:
+                    afmt = 3
+                else:
+                    raise _InvalidMediaError("Unsupported WAVE_FORMAT_EXTENSIBLE subformat.")
             fmt_info = (afmt, ch, sr, bits)
         elif cid == b"data":
             data_bytes = chunk
             if fmt_info is not None:
                 break
     if fmt_info is None or data_bytes is None:
-        raise ValueError(f"WAV missing fmt or data chunk: {path}")
+        raise _InvalidMediaError(f"WAV missing fmt or data chunk: {path}")
     afmt, ch, sr, bits = fmt_info
+    if ch not in (1, 2):
+        raise _InvalidMediaError(f"WAV channels must be 1 or 2, got {ch}.")
+    if not (_MIN_AUDIO_SAMPLE_RATE <= sr <= _MAX_AUDIO_SAMPLE_RATE):
+        raise _InvalidMediaError(
+            f"WAV sample rate {sr} Hz outside allowed range [{_MIN_AUDIO_SAMPLE_RATE}, {_MAX_AUDIO_SAMPLE_RATE}]."
+        )
+    if afmt == 1:
+        if bits not in (8, 16, 24, 32):
+            raise _InvalidMediaError(f"Unsupported PCM bit depth {bits}.")
+    elif afmt == 3:
+        if bits != 32:
+            raise _InvalidMediaError(f"Unsupported IEEE float bit depth {bits}.")
+    else:
+        raise _InvalidMediaError(f"Unsupported WAV format={afmt} bits={bits}")
+    frame_bytes = ch * (bits // 8)
+    if not data_bytes or len(data_bytes) % frame_bytes != 0:
+        raise _InvalidMediaError("Invalid WAV data chunk: empty or truncated frame.")
+    n_frames = len(data_bytes) // frame_bytes
+    duration = n_frames / float(sr)
+    if duration < _MIN_AUDIO_DURATION_S or duration > _MAX_AUDIO_DURATION_S:
+        raise _InvalidMediaError(
+            f"WAV duration {duration:.3f}s outside allowed range [{_MIN_AUDIO_DURATION_S}s, {_MAX_AUDIO_DURATION_S}s]."
+        )
     if afmt == 1 and bits == 8:
         arr = (np.frombuffer(data_bytes, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
     elif afmt == 1 and bits == 16:
@@ -324,12 +371,13 @@ def _load_wav_file(path: str) -> tuple[Any, int]:
         arr = raw_i32.astype(np.float32) / 8388608.0
     elif afmt == 1 and bits == 32:
         arr = np.frombuffer(data_bytes, dtype="<i4").astype(np.float32) / 2147483648.0
-    elif afmt == 3 and bits == 32:
-        arr = np.clip(np.frombuffer(data_bytes, dtype="<f4").copy(), -1.0, 1.0)
     else:
-        raise ValueError(f"Unsupported WAV format={afmt} bits={bits}")
+        arr = np.frombuffer(data_bytes, dtype="<f4").copy()
+        if not np.isfinite(arr).all():
+            raise _InvalidMediaError("WAV float32 data contains NaN or Inf.")
+        arr = np.clip(arr, -1.0, 1.0)
     if ch == 2:
-        arr = arr.reshape(-1, 2).mean(axis=1).astype(np.float32)
+        arr = arr.reshape(n_frames, 2).mean(axis=1).astype(np.float32)
     return arr.astype(np.float32, copy=False), int(sr)
 
 
@@ -341,15 +389,39 @@ def _load_media_data(refs: Sequence[dict[str, Any]]) -> dict[str, Any]:
         kind = ref.get("kind")
         path = str(ref["path"])
         if kind == "image":
-            from PIL import Image, ImageOps
+            from PIL import Image, ImageOps, UnidentifiedImageError
 
-            with Image.open(path) as img:
-                img.load()
-                images.append(ImageOps.exif_transpose(img).convert("RGB"))
+            Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
+            try:
+                if os.path.getsize(path) > _MAX_IMAGE_BYTES:
+                    raise _InvalidMediaError(f"Image payload exceeds {_MAX_IMAGE_BYTES} bytes.")
+                with Image.open(path) as img:
+                    fmt = (img.format or "").upper()
+                    if fmt not in ("PNG", "JPEG", "WEBP"):
+                        raise _InvalidMediaError(f"Unsupported image format {fmt!r}; expected PNG, JPEG, or WEBP.")
+                    w, h = img.size
+                    if w < 1 or h < 1 or w > _MAX_IMAGE_DIM or h > _MAX_IMAGE_DIM:
+                        raise _InvalidMediaError(
+                            f"Image dimensions {w}x{h} outside allowed range [1..{_MAX_IMAGE_DIM}]x[1..{_MAX_IMAGE_DIM}]."
+                        )
+                    if w * h > _MAX_IMAGE_PIXELS:
+                        raise _InvalidMediaError(
+                            f"Image has {w * h} pixels, exceeding the {_MAX_IMAGE_PIXELS}-pixel limit."
+                        )
+                    if max(w, h) / min(w, h) > _MAX_IMAGE_ASPECT_RATIO:
+                        raise _InvalidMediaError(
+                            f"Image aspect ratio {max(w, h) / min(w, h):.1f}:1 exceeds {_MAX_IMAGE_ASPECT_RATIO:.0f}:1."
+                        )
+                    img.load()
+                    images.append(ImageOps.exif_transpose(img).convert("RGB"))
+            except _InvalidMediaError:
+                raise
+            except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
+                raise _InvalidMediaError(f"Invalid image payload: {exc}") from exc
         elif kind == "audio":
             audios.append(_load_wav_file(path))
         else:
-            raise ValueError(f"Unsupported media kind in IPC payload: {kind!r}")
+            raise _InvalidMediaError(f"Unsupported media kind in IPC payload: {kind!r}")
     mm_data: dict[str, Any] = {}
     if images:
         mm_data["image"] = images
@@ -488,15 +560,16 @@ def serve_loop(
             else:
                 send_msg(sock, {"ok": False, "error": f"Unknown command: {cmd!r}"})
         except Exception as exc:
+            err_reply: dict[str, Any] = {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "req_seq": msg.get("req_seq"),
+            }
+            if isinstance(exc, _InvalidMediaError):
+                err_reply["code"] = "invalid_datum"
+                err_reply["error"] = str(exc)
             try:
-                send_msg(
-                    sock,
-                    {
-                        "ok": False,
-                        "error": f"{type(exc).__name__}: {exc}",
-                        "req_seq": msg.get("req_seq"),
-                    },
-                )
+                send_msg(sock, err_reply)
             except (BrokenPipeError, OSError):
                 return
 

@@ -946,7 +946,10 @@ class VLLMSampler:
                     if abort_sent or reply.get("aborted"):
                         raise OpAborted()
                     if not reply.get("ok"):
-                        raise RuntimeError(str(reply.get("error") or "vLLM sample failed"))
+                        err = str(reply.get("error") or "vLLM sample failed")
+                        if reply.get("code") == "invalid_datum":
+                            raise RecipeDataError(err)
+                        raise RuntimeError(err)
                     return reply
                 if abort_deadline is not None and time.monotonic() >= abort_deadline:
                     self._cleanup_worker(graceful=False)

@@ -564,12 +564,22 @@ def expand_rendered(rendered: RenderedChat, processor: Any) -> RenderedChat:
 
 def _media_special_token_ids(processor: Any) -> set[int]:
     ids: set[int] = set()
-    for attr in ("image_token_id", "audio_token_id", "vision_start_token_id", "vision_end_token_id"):
+    for attr in (
+        "image_token_id",
+        "audio_token_id",
+        "vision_start_token_id",
+        "vision_end_token_id",
+        "boi_token_id",
+        "eoi_token_id",
+        "boa_token_id",
+        "eoa_token_id",
+    ):
         val = getattr(processor, attr, None)
         if isinstance(val, int) and val >= 0:
             ids.add(val)
     tok = getattr(processor, "tokenizer", None)
     if tok is not None:
+        unk_id = getattr(tok, "unk_token_id", -1)
         for attr in ("image_token_id", "audio_token_id", "boi_token_id", "eoi_token_id", "boa_token_id", "eoa_token_id"):
             val = getattr(tok, attr, None)
             if isinstance(val, int) and val >= 0:
@@ -578,7 +588,7 @@ def _media_special_token_ids(processor: Any) -> set[int]:
             tok_str = getattr(processor, token_attr, None)
             if isinstance(tok_str, str) and tok_str:
                 tid = tok.convert_tokens_to_ids(tok_str)
-                if isinstance(tid, int) and tid >= 0:
+                if isinstance(tid, int) and tid >= 0 and tid != unk_id:
                     ids.add(tid)
     return ids
 

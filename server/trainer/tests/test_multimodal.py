@@ -792,6 +792,241 @@ class VLLMMultimodalIPCTests(TempDirCase):
         for d in err_dirs:
             self.assertFalse(d.exists())
 
+    def test_vllm_worker_media_security_guards_and_no_fallback_on_invalid_datum(self) -> None:
+        import socket
+        import struct
+        import threading
+
+        from PIL import Image
+
+        from grad_trainer._vllm_worker import (
+            _InvalidMediaError,
+            _load_media_data,
+            _load_wav_file,
+            serve_loop,
+        )
+        from grad_trainer.sampler import SampleItem, VLLMSampler
+
+        # Disguised GIF must be rejected
+        gif_path = self.tmpdir() / "fake.gif"
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8)).save(buf, format="GIF")
+        gif_path.write_bytes(buf.getvalue())
+        with self.assertRaises(_InvalidMediaError):
+            _load_media_data([{"kind": "image", "path": str(gif_path)}])
+
+        # Oversized dimensions (>4096) rejected before pixel decode
+        huge_path = self.tmpdir() / "huge.png"
+        big_buf = io.BytesIO()
+        Image.new("1", (4097, 2)).save(big_buf, format="PNG")
+        huge_path.write_bytes(big_buf.getvalue())
+        with self.assertRaises(_InvalidMediaError):
+            _load_media_data([{"kind": "image", "path": str(huge_path)}])
+
+        # Bad WAV: 0 channels, out-of-range sample rate, >30s duration, NaN float32, truncated frame
+        def write_wav(name: str, raw: bytes) -> str:
+            p = self.tmpdir() / name
+            p.write_bytes(raw)
+            return str(p)
+
+        def raw_wav(afmt: int, ch: int, sr: int, bits: int, data: bytes) -> bytes:
+            fmt = struct.pack("<HHIIHH", afmt, ch, sr, sr * max(ch, 1) * (bits // 8), max(ch, 1) * (bits // 8), bits)
+            body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(data)) + data
+            return b"RIFF" + struct.pack("<I", len(body)) + body
+
+        with self.assertRaises(_InvalidMediaError):
+            _load_wav_file(write_wav("ch0.wav", raw_wav(1, 0, 16000, 16, b"\x00\x00" * 1600)))
+        with self.assertRaises(_InvalidMediaError):
+            _load_wav_file(write_wav("sr4k.wav", raw_wav(1, 1, 4000, 16, b"\x00\x00" * 1600)))
+        with self.assertRaises(_InvalidMediaError):
+            # 31s of 8-bit 8kHz mono = 248,000 bytes (< 10 MiB!)
+            _load_wav_file(write_wav("long.wav", raw_wav(1, 1, 8000, 8, b"\x80" * (8000 * 31))))
+        with self.assertRaises(_InvalidMediaError):
+            _load_wav_file(write_wav("nan.wav", raw_wav(3, 1, 16000, 32, struct.pack("<f", float("nan")) * 1600)))
+        with self.assertRaises(_InvalidMediaError):
+            _load_wav_file(write_wav("trunc.wav", raw_wav(1, 1, 16000, 16, b"\x00" * 3201)))
+
+        # Real socketpair: invalid client media returns code="invalid_datum" -> VLLMSampler raises
+        # RecipeDataError WITHOUT killing the worker or falling back to HFSampler!
+        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+
+        class DummyEngine:
+            def add_request(self, *args: Any, **kwargs: Any) -> None:
+                raise AssertionError("should not reach engine.add_request on invalid media")
+
+            def has_unfinished_requests(self) -> bool:
+                return False
+
+        def fake_create(_cfg: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
+            return DummyEngine(), lambda **kw: kw, lambda **kw: kw, lambda *a: a
+
+        t = threading.Thread(target=serve_loop, args=(child_sock,), kwargs={"create_engine": fake_create}, daemon=True)
+        t.start()
+        try:
+            lora_root = self.tmpdir() / "vllm-invalid-media"
+            lora_root.mkdir()
+            sampler = object.__new__(VLLMSampler)
+            sampler.engine = mock.Mock()
+            sampler.engine.resolved.modalities = ("text", "image")
+            sampler.memory_mode = "coresident"
+            sampler.strict = False
+            sampler._hf_sample_batch_tokens = 1024
+            sampler._proc = None
+            sampler._sock = parent_sock
+            sampler._asleep = False
+            sampler._fallback = None
+            sampler._req_seq = 0
+            sampler._lora_root = lora_root
+            sampler._ensure_lora_root = lambda: lora_root  # type: ignore[method-assign]
+            sampler._validate_weights = lambda w: None  # type: ignore[method-assign]
+            sampler._ensure_worker_or_fallback = lambda: True  # type: ignore[method-assign]
+            sampler._resolve_lora = lambda w: None  # type: ignore[method-assign]
+            sampler._rpc({"cmd": "init", "model": "m", "max_lora_rank": 8, "max_model_len": 128, "gpu_memory_utilization": 0.5})
+
+            bad_item = SampleItem(
+                prompt_tokens=[1, 2],
+                num_samples=1,
+                max_tokens=4,
+                temperature=0.0,
+                top_p=1.0,
+                stop_ids=[],
+                stop_strings=[],
+                seed=1,
+                media=(mm.MediaItem("image", "image/png", buf.getvalue()),),
+            )
+            with self.assertRaises(RecipeDataError):
+                sampler.sample_many([bad_item], weights="current")
+            # Worker remained alive and did NOT permanently downgrade to HFSampler!
+            self.assertIsNone(sampler._fallback)
+            sampler._rpc({"cmd": "shutdown"})
+        finally:
+            parent_sock.close()
+            child_sock.close()
+            t.join(timeout=5)
+
+    def test_serve_prefetch_renderer_wires_multimodal_processor(self) -> None:
+        """Regression test: session.serve() must pass processor to prefetch_renderer so live
+        multimodal render/sample ops do not fail on the prefetch thread."""
+        import threading
+
+        from grad_trainer.models import ResolvedModel
+        from grad_trainer.session import serve
+
+        model_dir = _build_tiny_vlm_dir(self.tmpdir(), "qwen3_5")
+        img_uri = f"data:image/png;base64,{_make_img_b64(width=28, height=28)}"
+        ops_queue: list[dict[str, Any]] = [
+            {
+                "op": {
+                    "id": "op_render_1",
+                    "seq": 1,
+                    "type": "render",
+                    "request": {
+                        "data": [
+                            {
+                                "messages": [
+                                    {
+                                        "role": "user",
+                                        "content": [
+                                            {"type": "image_url", "image_url": {"url": img_uri}},
+                                            {"type": "text", "text": "describe"},
+                                        ],
+                                    },
+                                    {"role": "assistant", "content": "red box"},
+                                ]
+                            }
+                        ]
+                    },
+                },
+                "close": False,
+                "samples": 0,
+                "snapshots": [],
+            },
+            {"op": None, "close": True, "samples": 0, "snapshots": []},
+        ]
+        posted_results: list[tuple[str, dict[str, Any]]] = []
+
+        class FakeState:
+            def __init__(self) -> None:
+                self.job_id = "trn_mm_prefetch"
+                self.stop = threading.Event()
+                self.last_step_at = 0.0
+                self.final_status = ""
+
+        class FakeWorker:
+            def _phase(self, _s: Any, _p: str) -> None:
+                pass
+
+            def _load_resume(self, _j: Any, _d: Path) -> Any:
+                return None
+
+            def _load_base(self, _j: Any, _d: Path) -> Any:
+                return None
+
+            def _ref(self, _s: Any) -> dict[str, Any]:
+                return {}
+
+            def _until_answered(self, _label: str, fn: Any) -> Any:
+                return fn()
+
+            def _post(self, _s: Any, path: str, body: dict[str, Any], attempts: int = 1) -> dict[str, Any]:
+                if path == "ops/next":
+                    return ops_queue.pop(0) if ops_queue else {"op": None, "close": True, "samples": 0, "snapshots": []}
+                posted_results.append((path, body))
+                return {"accepted": True}
+
+            def _complete(self, _s: Any, body: dict[str, Any]) -> dict[str, Any]:
+                return body
+
+        resolved = ResolvedModel(
+            model_id="qwen/qwen3.5-2b",
+            repo=None,
+            revision=None,
+            family="causal_lm",
+            path=model_dir,
+            source="local",
+            template_revision="qwen3.5@1",
+            modalities=("text", "image"),
+        )
+        job = {
+            "trainer": {
+                "model": "qwen/qwen3.5-2b",
+                "mode": "sample",
+                "adapter": {"kind": "lora", "rank": 4, "alpha": 4},
+                "max_seq_len": 128,
+                "idle_timeout_s": 60,
+                "applied_seq": 0,
+            }
+        }
+        with mock.patch("grad_trainer.engine.resolve_model", return_value=resolved):
+            out = serve(FakeWorker(), job, FakeState(), self.tmpdir() / "job")
+        self.assertEqual(out["status"], "completed")
+        op1 = [body for path, body in posted_results if path == "ops/1/result"]
+        self.assertEqual(len(op1), 1)
+        self.assertEqual(op1[0]["status"], "done", op1[0])
+        self.assertEqual(len(op1[0]["result"]["data"][0]["media"]), 1)
+
+    def test_media_special_token_ids_excludes_unk_token(self) -> None:
+        class FakeTok:
+            unk_token_id = 0
+
+            def convert_tokens_to_ids(self, tok: str) -> int:
+                return 0 if tok == "<|missing|>" else 42
+
+        class FakeProc:
+            image_token_id = 10
+            boi_token_id = 11
+            eoi_token_id = 12
+            image_token = "<|missing|>"
+            audio_token = "<|audio|>"
+            tokenizer = FakeTok()
+
+        ids = mm._media_special_token_ids(FakeProc())
+        self.assertIn(10, ids)
+        self.assertIn(11, ids)
+        self.assertIn(12, ids)
+        self.assertIn(42, ids)
+        self.assertNotIn(0, ids)
+
 
 if __name__ == "__main__":
     unittest.main()
