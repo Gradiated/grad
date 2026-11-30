@@ -80,8 +80,13 @@ export const validateAttachment = (
 ): { ok: true; kind: "image" | "audio"; mime: string } | { ok: false; error: string } => {
   const lower = file.name.toLowerCase();
   const mime = file.type.toLowerCase();
-  const isImage = IMAGE_MIMES.has(mime) || /\.(png|jpe?g|webp)$/.test(lower);
-  const isAudio = AUDIO_MIMES.has(mime) || /\.wav$/.test(lower);
+  const opaqueMime = !mime || mime === "application/octet-stream";
+  const isImage = IMAGE_MIMES.has(mime) || (opaqueMime && /\.(png|jpe?g|webp)$/.test(lower));
+  const isAudio = AUDIO_MIMES.has(mime) || (opaqueMime && /\.wav$/.test(lower));
+
+  if (file.size <= 0) {
+    return { ok: false, error: `${file.name} is empty.` };
+  }
 
   if (isImage) {
     if (file.size > MAX_IMAGE_BYTES) {
@@ -113,20 +118,21 @@ export const readAttachment = (file: File): Promise<PlaygroundAttachment> =>
     reader.onerror = () => reject(new Error(`Failed to read ${file.name}.`));
     reader.onload = () => {
       const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      const comma = dataUrl.indexOf(",");
+      const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
       const id = `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
       if (check.kind === "image") {
+        const normalizedUrl = `data:${check.mime};base64,${base64}`;
         resolve({
           id,
           kind: "image",
           name: file.name,
           size: file.size,
-          previewUrl: dataUrl,
-          part: { type: "image_url", image_url: { url: dataUrl } },
+          previewUrl: normalizedUrl,
+          part: { type: "image_url", image_url: { url: normalizedUrl } },
         });
         return;
       }
-      const comma = dataUrl.indexOf(",");
-      const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
       resolve({
         id,
         kind: "audio",
@@ -224,12 +230,12 @@ export const decodeSampleTokens = (sample: TrainerSample): TokenEntry[] => {
   for (let i = 0; i < n; i++) {
     const tokenId = ids[i] ?? 0;
     const logprob = lps[i] ?? 0;
-    const prob = Math.min(1, Math.max(0, Math.exp(logprob)));
+    const prob = Number.isFinite(logprob) ? Math.min(1, Math.max(0, Math.exp(logprob))) : 0;
     const rawTop = sample.topLogprobs?.[i] ?? [];
     const topLogprobs: TopLogprobEntry[] = rawTop.slice(0, 5).map((alt: TopLogprob & { text?: string }) => ({
       tokenId: alt.tokenId,
       logprob: alt.logprob,
-      prob: Math.min(1, Math.max(0, Math.exp(alt.logprob))),
+      prob: Number.isFinite(alt.logprob) ? Math.min(1, Math.max(0, Math.exp(alt.logprob))) : 0,
       text: alt.text ?? (alt.tokenId === tokenId ? labels[i] : undefined),
     }));
     out.push({
@@ -350,14 +356,27 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
 
   const abortRef = useRef<AbortController | null>(null);
   const seqRef = useRef<{ A: number; B: number }>({ A: 1, B: 1 });
+  const genRef = useRef<{ A: number; B: number }>({ A: 0, B: 0 });
+  const sendingRef = useRef(false);
+  const startingRef = useRef<{ A: Promise<Trainer | null> | null; B: Promise<Trainer | null> | null }>({ A: null, B: null });
   const slotRef = useRef<{ A: SlotState; B: SlotState }>({ A: slotA, B: slotB });
   slotRef.current = { A: slotA, B: slotB };
 
   useEffect(() => {
     const ctrl = new AbortController();
     abortRef.current = ctrl;
-    return () => ctrl.abort();
-  }, []);
+    return () => {
+      ctrl.abort();
+      genRef.current.A += 1;
+      genRef.current.B += 1;
+      for (const key of ["A", "B"] as const) {
+        const active = slotRef.current[key].trainer;
+        if (isSessionActive(active) && active) {
+          void api.client.closeTrainer(active.id, { abort: true }).catch(() => {});
+        }
+      }
+    };
+  }, [api]);
 
   // Load models, peft_lora artifacts, and unexpired checkpoints (trainer + recent runs).
   useEffect(() => {
@@ -450,15 +469,16 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
   }, []);
 
   const pollUntilReady = useCallback(
-    async (key: "A" | "B", initial: Trainer): Promise<Trainer> => {
+    async (key: "A" | "B", initial: Trainer, gen: number): Promise<Trainer> => {
       let current = initial;
       const signal = abortRef.current?.signal;
       for (let i = 0; i < 300; i++) {
-        if (signal?.aborted) return current;
+        if (signal?.aborted || genRef.current[key] !== gen) return current;
         if (current.status === "ready" || current.status === "failed" || current.status === "closed") return current;
         await sleep(pollMs, signal);
-        if (signal?.aborted) return current;
+        if (signal?.aborted || genRef.current[key] !== gen) return current;
         current = await api.client.getTrainer(current.id, { signal });
+        if (signal?.aborted || genRef.current[key] !== gen) return current;
         seqRef.current[key] = current.nextSeq;
         setSlot(key, (s) => (s.trainer?.id === current.id ? { ...s, trainer: current } : s));
       }
@@ -469,6 +489,9 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
 
   const startSession = useCallback(
     async (key: "A" | "B"): Promise<Trainer | null> => {
+      const inflight = startingRef.current[key];
+      if (inflight) return inflight;
+
       const state = slotRef.current[key];
       const target = state.target;
       if (!target.id.trim()) {
@@ -476,48 +499,65 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
         return null;
       }
 
-      setSlot(key, (s) => ({ ...s, starting: true, error: null, pendingSwitch: null }));
-      try {
-        const created = await api.client.createTrainer(
-          {
-            mode: "sample",
-            ...(target.kind === "checkpoint"
-              ? { fromCheckpoint: target.id.trim() }
-              : target.kind === "artifact"
-                ? { fromArtifact: target.id.trim() }
-                : { model: target.id.trim() }),
-            maxCostUsd: Math.max(0.01, maxCostUsd),
-            idleTimeoutS: Math.min(900, Math.max(30, Math.round(idleTimeoutS))),
-            name: `playground-${key.toLowerCase()}`,
-          },
-          { signal: abortRef.current?.signal },
-        );
-        seqRef.current[key] = created.nextSeq;
-        setSlot(key, (s) => ({ ...s, trainer: created }));
+      const gen = genRef.current[key];
+      const run = (async (): Promise<Trainer | null> => {
+        setSlot(key, (s) => ({ ...s, starting: true, error: null, pendingSwitch: null }));
+        try {
+          const created = await api.client.createTrainer(
+            {
+              mode: "sample",
+              ...(target.kind === "checkpoint"
+                ? { fromCheckpoint: target.id.trim() }
+                : target.kind === "artifact"
+                  ? { fromArtifact: target.id.trim() }
+                  : { model: target.id.trim() }),
+              maxCostUsd: Math.max(0.01, maxCostUsd),
+              idleTimeoutS: Math.min(900, Math.max(30, Math.round(idleTimeoutS))),
+              name: `playground-${key.toLowerCase()}`,
+            },
+            { signal: abortRef.current?.signal },
+          );
+          if (abortRef.current?.signal.aborted || genRef.current[key] !== gen) {
+            void api.client.closeTrainer(created.id, { abort: true }).catch(() => {});
+            return null;
+          }
+          seqRef.current[key] = created.nextSeq;
+          setSlot(key, (s) => ({ ...s, trainer: created }));
 
-        const ready = await pollUntilReady(key, created);
-        setSlot(key, (s) => ({ ...s, trainer: ready, starting: false }));
-        if (ready.status === "failed") {
-          setSlot(key, (s) => ({ ...s, error: new Error(ready.error ?? "Session failed while loading.") }));
+          const ready = await pollUntilReady(key, created, gen);
+          if (abortRef.current?.signal.aborted || genRef.current[key] !== gen) return null;
+          setSlot(key, (s) => (s.trainer?.id === ready.id ? { ...s, trainer: ready, starting: false } : { ...s, starting: false }));
+          if (ready.status === "failed") {
+            setSlot(key, (s) => ({ ...s, error: new Error(ready.error ?? "Session failed while loading.") }));
+            return null;
+          }
+          return ready;
+        } catch (e) {
+          if (!abortRef.current?.signal.aborted && genRef.current[key] === gen) {
+            setSlot(key, (s) => ({ ...s, starting: false, error: e }));
+          }
           return null;
         }
-        return ready;
-      } catch (e) {
-        setSlot(key, (s) => ({ ...s, starting: false, error: e }));
-        return null;
-      }
+      })();
+      startingRef.current[key] = run;
+      void run.finally(() => {
+        if (startingRef.current[key] === run) startingRef.current[key] = null;
+      });
+      return run;
     },
     [api, idleTimeoutS, maxCostUsd, pollUntilReady, setSlot],
   );
 
   const closeSession = useCallback(
     async (key: "A" | "B", nextTarget?: PlaygroundTarget) => {
+      genRef.current[key] += 1;
+      startingRef.current[key] = null;
       const current = slotRef.current[key].trainer;
       if (!current) {
         if (nextTarget) setSlot(key, (s) => ({ ...s, target: nextTarget, pendingSwitch: null }));
         return;
       }
-      setSlot(key, (s) => ({ ...s, closing: true, error: null }));
+      setSlot(key, (s) => ({ ...s, closing: true, sending: false, starting: false, error: null }));
       try {
         const closed = await api.client.closeTrainer(current.id, { abort: true });
         setSlot(key, (s) => ({
@@ -541,11 +581,23 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       if (isSessionActive(cur.trainer)) {
         setSlot(key, (s) => ({ ...s, pendingSwitch: next }));
       } else {
+        genRef.current[key] += 1;
+        startingRef.current[key] = null;
         setSlot(key, (s) => ({ ...s, target: next, trainer: null, error: null, pendingSwitch: null }));
       }
     },
     [setSlot],
   );
+
+  const prevQueryTargetRef = useRef<string>(`${initialTargetA.kind}:${initialTargetA.id}`);
+  useEffect(() => {
+    const key = `${initialTargetA.kind}:${initialTargetA.id}`;
+    if (key === prevQueryTargetRef.current) return;
+    prevQueryTargetRef.current = key;
+    if (initialTargetA.id) {
+      requestTargetChange("A", initialTargetA);
+    }
+  }, [initialTargetA, requestTargetChange]);
 
   const onAttachFiles = async (e: ChangeEvent<HTMLInputElement>) => {
     const files = [...(e.target.files ?? [])];
@@ -563,6 +615,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
 
   const sampleSlot = useCallback(
     async (key: "A" | "B", turnId: string, historyBefore: ChatTurn[], userContent: string | Array<Record<string, unknown>>) => {
+      const gen = genRef.current[key];
       setSlot(key, (s) => ({ ...s, sending: true, error: null }));
       const setReply = (reply: SlotReply) =>
         setTurns((prev) => prev.map((t) => (t.id === turnId ? { ...t, replies: { ...t.replies, [key]: reply } } : t)));
@@ -572,8 +625,9 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
         if (!trainer || trainer.status === "closed" || trainer.status === "failed") {
           trainer = await startSession(key);
         } else if (trainer.status === "queued" || trainer.status === "loading") {
-          trainer = await pollUntilReady(key, trainer);
+          trainer = await pollUntilReady(key, trainer, gen);
         }
+        if (abortRef.current?.signal.aborted || genRef.current[key] !== gen) return;
         if (!trainer || trainer.status === "failed" || trainer.status === "closed") {
           setReply({ loading: false, content: "", thinking: null, tokens: [], error: errorMessage(slotRef.current[key].error ?? "Session unavailable.") });
           setSlot(key, (s) => ({ ...s, sending: false }));
@@ -581,7 +635,6 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
         }
 
         const seq = seqRef.current[key];
-        seqRef.current[key] = seq + 1;
         const messages = buildMessages(systemPrompt, historyBefore, key, userContent);
         const parsedTopK = topK.trim() ? Math.max(1, Math.min(1000, Math.round(Number(topK)))) : undefined;
 
@@ -599,11 +652,14 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
           },
           { signal: abortRef.current?.signal },
         );
+        // Only advance local seq once the server accepted the op so a 4xx rejection never desyncs seq.
+        seqRef.current[key] = Math.max(seqRef.current[key], (op.seq ?? seq) + 1);
 
         const signal = abortRef.current?.signal;
-        while ((op.status === "queued" || op.status === "running") && !signal?.aborted) {
+        while ((op.status === "queued" || op.status === "running") && !signal?.aborted && genRef.current[key] === gen) {
           op = await api.client.getTrainerOp(trainer.id, op.id, { wait: 20 }, { signal });
         }
+        if (signal?.aborted || genRef.current[key] !== gen) return;
 
         if (op.status === "failed") {
           setReply({
@@ -624,6 +680,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
             sampleResult = convertKeys(CODEC, "SampleResult", await res.json(), "decode") as SampleResult;
           }
         }
+        if (signal?.aborted || genRef.current[key] !== gen) return;
 
         const first = sampleResult?.results[0]?.samples[0];
         if (!first) {
@@ -646,12 +703,13 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
 
         // Refresh trainer usage (sampled_tokens + cost_usd + next_seq).
         const refreshed = await api.client.getTrainer(trainer.id, { signal }).catch(() => null);
+        if (signal?.aborted || genRef.current[key] !== gen) return;
         if (refreshed) {
           seqRef.current[key] = refreshed.nextSeq;
-          setSlot(key, (s) => ({ ...s, trainer: refreshed, sending: false }));
+          setSlot(key, (s) => (s.trainer?.id === refreshed.id ? { ...s, trainer: refreshed, sending: false } : { ...s, sending: false }));
         } else {
           setSlot(key, (s) =>
-            s.trainer
+            s.trainer?.id === trainer.id
               ? {
                   ...s,
                   sending: false,
@@ -669,6 +727,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
           );
         }
       } catch (e) {
+        if (abortRef.current?.signal.aborted || genRef.current[key] !== gen) return;
         setReply({ loading: false, content: "", thinking: null, tokens: [], error: errorMessage(e) });
         setSlot(key, (s) => ({ ...s, sending: false, error: e }));
       }
@@ -677,6 +736,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
   );
 
   const send = useCallback(async () => {
+    if (sendingRef.current) return;
     const text = draft.trim();
     if (!text && attachments.length === 0) return;
 
@@ -694,22 +754,36 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       replies: Object.fromEntries(activeSlots.map((k) => [k, { loading: true, content: "", thinking: null, tokens: [] }])),
     };
 
+    sendingRef.current = true;
     setTurns((prev) => [...prev, newTurn]);
     setDraft("");
     setAttachments([]);
     setAttachError(null);
 
-    await Promise.all(activeSlots.map((k) => sampleSlot(k, turnId, historyBefore, userContent)));
+    try {
+      await Promise.all(activeSlots.map((k) => sampleSlot(k, turnId, historyBefore, userContent)));
+    } finally {
+      sendingRef.current = false;
+    }
   }, [attachments, compare, draft, sampleSlot, turns]);
+
+  const anyBusy = slotA.sending || (compare && slotB.sending);
 
   const onComposerKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      void send();
+      if (!anyBusy && !sendingRef.current) void send();
     }
   };
 
-  const anyBusy = slotA.sending || (compare && slotB.sending);
+  const toggleCompare = useCallback(() => {
+    setCompare((prev) => {
+      if (prev && isSessionActive(slotRef.current.B.trainer)) {
+        void closeSession("B");
+      }
+      return !prev;
+    });
+  }, [closeSession]);
 
   return (
     <div className="page">
@@ -726,7 +800,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
             type="button"
             className={`btn${compare ? " primary" : ""}`}
             aria-pressed={compare}
-            onClick={() => setCompare((c) => !c)}
+            onClick={toggleCompare}
           >
             {compare ? "Compare A/B: On" : "Compare A/B"}
           </button>

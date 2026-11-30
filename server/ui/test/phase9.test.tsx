@@ -253,10 +253,23 @@ describe("playground & checkpoint editor pure helpers", () => {
 
     // Invalid / empty tensor returns empty cleanly.
     expect(decodeSampleTokens({ ...sample, tokens: { dtype: "int32", b64: "AA==" } })).toEqual([]);
+
+    // Non-finite logprobs yield prob 0 instead of NaN.
+    const nonFinite = decodeSampleTokens({
+      ...sample,
+      tokens: int32Tensor([11]),
+      logprobs: float32Tensor([Number.NaN]),
+      topLogprobs: [[{ tokenId: 11, logprob: Number.NaN }]],
+      text: "x",
+    });
+    expect(nonFinite[0]?.prob).toBe(0);
+    expect(nonFinite[0]?.topLogprobs[0]?.prob).toBe(0);
   });
 
   it("validates and encodes image (<=5MiB) and WAV audio (<=10MiB) attachments", async () => {
     expect(validateAttachment({ name: "pic.png", type: "image/png", size: 1024 })).toEqual({ ok: true, kind: "image", mime: "image/png" });
+    expect(validateAttachment({ name: "empty.png", type: "image/png", size: 0 }).ok).toBe(false);
+    expect(validateAttachment({ name: "evil.png", type: "image/svg+xml", size: 64 }).ok).toBe(false);
     expect(validateAttachment({ name: "big.jpg", type: "image/jpeg", size: MAX_IMAGE_BYTES + 1 }).ok).toBe(false);
     expect(validateAttachment({ name: "clip.wav", type: "audio/wav", size: 2048 })).toEqual({ ok: true, kind: "audio", mime: "audio/wav" });
     expect(validateAttachment({ name: "huge.wav", type: "audio/wav", size: MAX_AUDIO_BYTES + 1 }).ok).toBe(false);
@@ -266,6 +279,11 @@ describe("playground & checkpoint editor pure helpers", () => {
     const imgAtt = await readAttachment(png);
     expect(imgAtt.kind).toBe("image");
     expect(imgAtt.part).toMatchObject({ type: "image_url", image_url: { url: expect.stringMatching(/^data:image\/png;base64,/) } });
+
+    // Opaque / empty browser MIME on .webp still produces a valid data:image/webp;base64,... URI.
+    const webp = new File([new Uint8Array([82, 73, 70, 70])], "photo.webp", { type: "application/octet-stream" });
+    const webpAtt = await readAttachment(webp);
+    expect(webpAtt.part).toMatchObject({ type: "image_url", image_url: { url: expect.stringMatching(/^data:image\/webp;base64,/) } });
 
     const wav = new File([new Uint8Array([82, 73, 70, 70])], "voice.wav", { type: "audio/wav" });
     const audAtt = await readAttachment(wav);
@@ -606,6 +624,67 @@ describe("interactive checkpoint chat playground", () => {
     await click(byText(container, "button", "Clear chat"));
     await waitFor(() => expect(container.textContent).toContain("Start a conversation"));
     expect(writes).toEqual([]);
+  });
+
+  it("closes active sessions on unmount and compare toggle-off, and keeps seq synced after 422 sample rejection", async () => {
+    const closedIds: string[] = [];
+    const seenSeqs: number[] = [];
+    let rejectFirst = true;
+
+    const { container } = await boot(
+      {
+        "POST /v1/trainers": ({ body }: { body?: string }) => {
+          const b = JSON.parse(body ?? "{}") as { name?: string };
+          const id = b.name === "playground-b" ? "trn_clean_b" : "trn_clean_a";
+          return json(SAMPLE_TRAINER(id, { status: "ready", name: b.name ?? id }), 201);
+        },
+        "GET /v1/trainers/trn_clean_a": () => json(SAMPLE_TRAINER("trn_clean_a", { status: "ready", next_seq: 2 })),
+        "GET /v1/trainers/trn_clean_b": () => json(SAMPLE_TRAINER("trn_clean_b", { status: "ready", next_seq: 2 })),
+        "POST /v1/trainers/trn_clean_a/sample": ({ body }: { body?: string }) => {
+          const parsed = JSON.parse(body ?? "{}") as { seq?: number };
+          seenSeqs.push(Number(parsed.seq ?? 0));
+          if (rejectFirst) {
+            rejectFirst = false;
+            return problem(422, "unsupported_modality", "Model does not support image input.");
+          }
+          return json(makeSampleOp("trn_clean_a", Number(parsed.seq ?? 1), "Recovered cleanly"), 201);
+        },
+        "POST /v1/trainers/trn_clean_b/sample": () => json(makeSampleOp("trn_clean_b", 1, "Reply B"), 201),
+        "POST /v1/trainers/trn_clean_a/close": () => {
+          closedIds.push("trn_clean_a");
+          return json(SAMPLE_TRAINER("trn_clean_a", { status: "closed" }));
+        },
+        "POST /v1/trainers/trn_clean_b/close": () => {
+          closedIds.push("trn_clean_b");
+          return json(SAMPLE_TRAINER("trn_clean_b", { status: "closed" }));
+        },
+      },
+      "/playground?compare=1",
+    );
+
+    await waitFor(() => expect(container.querySelector<HTMLSelectElement>('select[aria-label="Target A model"]')?.value).toBe("qwen/qwen3-8b"));
+
+    // First send: Slot A gets 422 (op not created), Slot B succeeds.
+    await typeField(container.querySelector("#pg-prompt"), "First prompt");
+    await click(byText(container, "button", "Send to A & B"));
+    await waitFor(() => expect(container.textContent).toContain("Model does not support image input"), 4000);
+    await waitFor(() => expect(container.textContent).toContain("Reply B"), 4000);
+    expect(seenSeqs).toEqual([1]);
+
+    // Toggling Compare A/B off must automatically close Slot B's active GPU session!
+    await click(byText(container, "button", "Compare A/B: On"));
+    await waitFor(() => expect(closedIds).toContain("trn_clean_b"));
+
+    // Second send on Slot A must reuse seq=1 (not desynced to seq=2!).
+    await typeField(container.querySelector("#pg-prompt"), "Retry text only");
+    await click(byText(container, "button", /^Send$/));
+    await waitFor(() => expect(container.textContent).toContain("Recovered cleanly"), 4000);
+    expect(seenSeqs).toEqual([1, 1]);
+
+    // Unmounting /playground closes Slot A's active GPU session automatically!
+    mounted?.unmount();
+    mounted = undefined;
+    await waitFor(() => expect(closedIds).toContain("trn_clean_a"));
   });
 });
 
