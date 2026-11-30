@@ -4,7 +4,7 @@ import type { Snapshot, Trainer, TrainerOp } from "@sdk/generated/models.js";
 
 import { CheckpointEditor } from "../components/checkpoint-editor.js";
 import { IconChevron, IconEdit, IconPlayground, IconSearch, IconStop, IconTrainers } from "../components/icons.js";
-import { Badge, Banner, Card, Confirm, CopyButton, CopyLinkButton, Empty, ErrorBanner, LoadMore, Meter, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
+import { Badge, Banner, Card, Confirm, CopyButton, CopyLinkButton, DetailSkeleton, Empty, ErrorBanner, LoadMore, Meter, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
 import { useApi } from "../lib/api.js";
 import { ago, compact, dateTime, duration, int, num, pct, time, usd } from "../lib/format.js";
 import { useDebounced, useNow, usePagedList, useResource, useTitle } from "../lib/hooks.js";
@@ -217,7 +217,7 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
     return (
       <div className="page">
         <Crumbs name={id} />
-        {res.error ? <ErrorBanner error={res.error} onRetry={res.reload} /> : <div className="skeleton title" aria-label="Loading trainer" />}
+        {res.error ? <ErrorBanner error={res.error} onRetry={res.reload} /> : <DetailSkeleton label="Loading trainer" />}
       </div>
     );
   }
@@ -341,29 +341,28 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
           </div>
           <Meter label="Cost and reservations against the cap" value={committed} max={t.maxCostUsd} />
         </div>
-        <Stat
-          label="Last checkpoint"
-          value={t.lastCheckpoint ? <span className="mono small" title={t.lastCheckpoint}>{t.lastCheckpoint}</span> : "—"}
-          hint={
-            t.lastCheckpoint ? (
-              <span className="group">
-                resume with from_checkpoint
-                {t.checkpointTtlS ? ` · auto TTL ${formatTtl(t.checkpointTtlS)}` : ""}
-                <CopyButton text={t.lastCheckpoint} label="Copy checkpoint id" />
-                <button type="button" className="btn ghost sm icon" title="Edit TTL / Metadata" aria-label="Edit last checkpoint TTL / Metadata" onClick={() => setEditingLastCkpt(true)}>
-                  <IconEdit />
-                </button>
-                <Link className="btn ghost sm icon" href={`/playground?checkpoint=${encodeURIComponent(t.lastCheckpoint)}`} title="Chat in Playground" aria-label="Chat with last checkpoint in Playground">
-                  <IconPlayground />
-                </Link>
+        <div className="stat">
+          <div className="stat-label">Last checkpoint</div>
+          <div className={`stat-value${t.lastCheckpoint ? " stat-value-sm mono" : ""}`} title={t.lastCheckpoint ?? undefined}>
+            {t.lastCheckpoint ?? "—"}
+          </div>
+          {t.lastCheckpoint ? (
+            <div className="stat-actions">
+              <span className="truncate" title={t.checkpointTtlS ? `resume with from_checkpoint · auto TTL ${formatTtl(t.checkpointTtlS)}` : "resume with from_checkpoint"}>
+                resume with from_checkpoint{t.checkpointTtlS ? ` · auto TTL ${formatTtl(t.checkpointTtlS)}` : ""}
               </span>
-            ) : t.checkpointTtlS ? (
-              `auto TTL ${formatTtl(t.checkpointTtlS)}`
-            ) : (
-              "none saved yet"
-            )
-          }
-        />
+              <CopyButton text={t.lastCheckpoint} label="Copy checkpoint id" />
+              <button type="button" className="btn ghost sm icon" title="Edit TTL / Metadata" aria-label="Edit last checkpoint TTL / Metadata" onClick={() => setEditingLastCkpt(true)}>
+                <IconEdit />
+              </button>
+              <Link className="btn ghost sm icon" href={`/playground?checkpoint=${encodeURIComponent(t.lastCheckpoint)}`} title="Chat in Playground" aria-label="Chat with last checkpoint in Playground">
+                <IconPlayground />
+              </Link>
+            </div>
+          ) : (
+            <div className="stat-hint">{t.checkpointTtlS ? `auto TTL ${formatTtl(t.checkpointTtlS)}` : "none saved yet"}</div>
+          )}
+        </div>
       </div>
 
       <Snapshots trainer={t} now={now} onChange={res.reload} />
@@ -423,7 +422,7 @@ const Snapshots = ({ trainer, now, onChange }: { trainer: Trainer; now: number; 
           <table className="table">
             <thead>
               <tr>
-                <th className="right">Seq</th>
+                <th>Seq</th>
                 <th className="right">Step</th>
                 <th>Status</th>
                 <th>Created</th>
@@ -434,7 +433,7 @@ const Snapshots = ({ trainer, now, onChange }: { trainer: Trainer; now: number; 
             <tbody>
               {items.map((s) => (
                 <tr key={s.seq}>
-                  <td className="right num mono">@{int(s.seq)}</td>
+                  <td className="num mono">@{int(s.seq)}</td>
                   <td className="right num">{s.step !== null ? int(s.step) : "—"}</td>
                   <td>
                     <StatusBadge status={s.status} />
@@ -534,9 +533,9 @@ const Ops = ({ trainer, onChange }: { trainer: Trainer; onChange: () => void }) 
                   <td>
                     <StatusBadge status={op.status} />
                   </td>
-                  <td className={`clip${op.error ? " error-text" : ""}`} title={opOutcome(op)}>
+                  <td className={savedCkpt ? "wrap" : `clip${op.error ? " error-text" : ""}`} title={opOutcome(op)}>
                     <span className="actions">
-                      <span>{opOutcome(op)}</span>
+                      <span className={savedCkpt ? "mono small" : undefined}>{opOutcome(op)}</span>
                       {savedCkpt && (
                         <>
                           <button

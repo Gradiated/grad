@@ -5,7 +5,7 @@ import type { Artifact, Checkpoint, Run } from "@sdk/generated/models.js";
 import { ChartCard, LineChart, smooth } from "../components/chart.js";
 import { CheckpointEditor } from "../components/checkpoint-editor.js";
 import { IconChevron, IconDownload, IconEdit, IconPlay, IconPlayground, IconRuns as IconChart, IconStop } from "../components/icons.js";
-import { Badge, Banner, Card, Command, Confirm, CopyButton, CopyLinkButton, Empty, ErrorBanner, Kv, LoadMore, Meter, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
+import { Badge, Banner, Card, Command, Confirm, CopyButton, CopyLinkButton, DetailSkeleton, Empty, ErrorBanner, Kv, LoadMore, Meter, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
 import { CODEC, convertKeys, errorMessage, isTerminalRun, useApi, type RunPhase } from "../lib/api.js";
 import { evalLossOf, foldCheckpoints, PHASE_LABEL, REASON_LABEL, type RunStreamState, type TimelineItem } from "../lib/events.js";
 import { ago, bytes, compact, dateTime, duration, int, num, plural, time, toYaml, usd } from "../lib/format.js";
@@ -36,7 +36,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
     return (
       <div className="page">
         <Crumbs name={id} />
-        {polled.error ? <ErrorBanner error={polled.error} onRetry={polled.reload} /> : <div className="skeleton title" aria-label="Loading run" />}
+        {polled.error ? <ErrorBanner error={polled.error} onRetry={polled.reload} /> : <DetailSkeleton label="Loading run" />}
       </div>
     );
   }
@@ -116,9 +116,10 @@ export const RunDetailPage = ({ id }: { id: string }) => {
         </Card>
       )}
 
+      <Checkpoints run={run} checkpointEvents={stream.timeline.filter((t) => t.kind === "checkpoint").length} onPromoted={polled.reload} />
+
       <div className="split">
         <div className="stack">
-          <Checkpoints run={run} checkpointEvents={stream.timeline.filter((t) => t.kind === "checkpoint").length} onPromoted={polled.reload} />
           {run.evalReport && <EvalReportCard run={run} />}
           {run.artifactId && <ArtifactCard id={run.artifactId} />}
           <ConfigCard run={run} />
@@ -298,8 +299,8 @@ const RunStats = ({ run, stream }: { run: Run; stream: RunStreamState }) => {
       <div className="stat">
         <div className="stat-label">Cost</div>
         <div className="stat-value">{usd(run.costUsd)}</div>
-        <div className="stat-hint">{run.maxCostUsd !== null ? `of ${usd(run.maxCostUsd)} cap` : "no cap"}</div>
-        <Meter label="Cost against the cap" value={run.costUsd} max={run.maxCostUsd} />
+        <div className="stat-hint">{run.maxCostUsd !== null ? `of ${usd(run.maxCostUsd)} cap` : run.pricePerMillionTokens === 0 ? "self-hosted · no cap" : "no cap"}</div>
+        {run.maxCostUsd !== null && run.maxCostUsd > 0 && <Meter label="Cost against the cap" value={run.costUsd} max={run.maxCostUsd} />}
       </div>
     </div>
   );
@@ -399,45 +400,50 @@ const Checkpoints = ({ run, checkpointEvents, onPromoted }: { run: Run; checkpoi
           </thead>
           <tbody>
             {list.loading && <SkeletonRows rows={2} cols={7} />}
-            {rows.map((c) => (
-              <tr key={c.id}>
-                <td className="num">
-                  <span className="actions">
-                    {int(c.step)}
-                    {c.best && <Badge tone="green">best</Badge>}
-                    {c.final && <Badge>final</Badge>}
-                  </span>
-                </td>
-                <td className="num muted">{c.attempt}</td>
-                <td className="right num">{num(c.evalScore)}</td>
-                <td className="muted">{c.format ?? "—"}</td>
-                <td className="right num muted">{bytes(c.sizeBytes)}</td>
-                <td className="muted" title={c.expiresAt ? dateTime(c.expiresAt) : "permanent"}>
-                  {c.expiresAt ? ago(c.expiresAt) : "never"}
-                </td>
-                <td className="right">
-                  <span className="actions right-actions">
-                    <CopyLinkButton url={c.consoleUrl} label="Copy link" />
-                    <button type="button" className="btn sm" onClick={() => setEditing(c)}>
-                      <IconEdit /> Edit TTL / Metadata
-                    </button>
-                    <Link className="btn sm" href={`/playground?checkpoint=${encodeURIComponent(c.id)}`}>
-                      <IconPlayground /> Chat in Playground
-                    </Link>
-                    <button
-                      type="button"
-                      className="btn sm"
-                      onClick={() => {
-                        setName(run.name);
-                        setPromote(c);
-                      }}
-                    >
-                      Promote
-                    </button>
-                  </span>
-                </td>
-              </tr>
-            ))}
+            {rows.map((c) => {
+              const exportable = c.format !== null;
+              return (
+                <tr key={c.id}>
+                  <td className="num">
+                    <span className="actions actions-nowrap">
+                      <span>{int(c.step)}</span>
+                      {c.best && <Badge tone="green">best</Badge>}
+                      {c.final && <Badge>final</Badge>}
+                    </span>
+                  </td>
+                  <td className="num muted">{c.attempt}</td>
+                  <td className="right num">{num(c.evalScore)}</td>
+                  <td>{c.format ? <span className="chip">{c.format}</span> : <span className="faint small">state only</span>}</td>
+                  <td className="right num muted">{bytes(c.sizeBytes)}</td>
+                  <td className="muted" title={c.expiresAt ? dateTime(c.expiresAt) : "permanent"}>
+                    {c.expiresAt ? ago(c.expiresAt) : "never"}
+                  </td>
+                  <td className="right">
+                    <span className="actions actions-nowrap right-actions">
+                      <CopyLinkButton url={c.consoleUrl} label="Copy link" />
+                      <button type="button" className="btn sm" onClick={() => setEditing(c)}>
+                        <IconEdit /> Edit TTL / Metadata
+                      </button>
+                      <Link className="btn sm" href={`/playground?checkpoint=${encodeURIComponent(c.id)}`}>
+                        <IconPlayground /> Chat in Playground
+                      </Link>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={!exportable}
+                        title={exportable ? "Save an immutable local artifact copy in this workspace" : "Training-state-only checkpoint: no exported artifact weights to save"}
+                        onClick={() => {
+                          setName(run.name);
+                          setPromote(c);
+                        }}
+                      >
+                        Save as artifact
+                      </button>
+                    </span>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
@@ -454,11 +460,11 @@ const Checkpoints = ({ run, checkpointEvents, onPromoted }: { run: Run; checkpoi
       )}
       {promote && (
         <Confirm
-          title={`Promote step ${promote.step}?`}
-          confirm="Promote"
+          title={`Save step ${promote.step} as artifact?`}
+          confirm="Save artifact"
           body={
             <div className="form">
-              <p>Creates an immutable artifact from this checkpoint. It no longer expires.</p>
+              <p>Saves an immutable, versioned artifact copy from this checkpoint in this workspace. Artifacts do not expire and can be downloaded or evaluated anytime.</p>
               <label className="field">
                 Artifact name
                 <input id="promote-name" className="input" value={name} onChange={(e) => setName(e.target.value)} />
@@ -467,7 +473,7 @@ const Checkpoints = ({ run, checkpointEvents, onPromoted }: { run: Run; checkpoi
           }
           onConfirm={async () => {
             const art = await client.promoteCheckpoint(promote.id, name.trim() ? { name: name.trim() } : {});
-            toast(`Promoted to ${art.name}@${art.version}`);
+            toast(`Saved artifact ${art.name}@${art.version}`);
             list.reload();
             onPromoted();
           }}
@@ -614,7 +620,9 @@ const ConfigCard = ({ run }: { run: Run }) => {
         </h2>
       </summary>
       <div className="code-wrap">
-        <pre className="code">{yaml}</pre>
+        <pre className="code" tabIndex={0}>
+          {yaml}
+        </pre>
         <CopyButton text={yaml} label="Copy YAML" />
       </div>
     </details>

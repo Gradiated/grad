@@ -79,8 +79,10 @@ const TopTable = ({ title, refs }: { title: string; refs: UsageRefTotal[] }) => 
             {refs.map((r) => (
               <tr key={r.id}>
                 <td>
-                  <RefLink kind={r.kind} id={r.id} name={r.name} />
-                  <div className="mono faint">{r.id}</div>
+                  <div className="cell-main">
+                    <RefLink kind={r.kind} id={r.id} name={r.name} />
+                    <span className="sub">{r.id}</span>
+                  </div>
                 </td>
                 <td>
                   <span className="chip">{r.kind}</span>
@@ -111,13 +113,15 @@ export const UsagePage = () => {
   const s = summary.data;
   const ranges = presets();
   const active = (Object.keys(ranges) as (keyof typeof ranges)[]).find((k) => ranges[k].from === from && ranges[k].to === to) ?? "custom";
-  const maxGroup = Math.max(0, ...(s?.groups ?? []).map((g) => g.costUsd));
+  const maxGroupCost = Math.max(0, ...(s?.groups ?? []).map((g) => g.costUsd));
+  const maxGroupTokens = Math.max(0, ...(s?.groups ?? []).map((g) => g.tokens));
+  const unpriced = Boolean(s && s.records > 0 && s.costUsd === 0);
   return (
     <div className="page">
       <div className="page-header">
         <div>
           <h1 className="page-title">Usage</h1>
-          <div className="page-sub">What this workspace was billed for, in UTC: training, evals, dataset scoring, labeling and teacher answers.</div>
+          <div className="page-sub">Token and cost usage in this workspace (UTC): training, trainers, evals, dataset scoring, labeling and teacher answers.</div>
         </div>
       </div>
 
@@ -145,9 +149,13 @@ export const UsagePage = () => {
 
       <ErrorBanner error={summary.error} onRetry={summary.reload} />
       <div className="stats">
-        <Stat label="Total cost" value={s ? usd(s.costUsd) : "—"} hint={s ? `${int(s.records)} billed rows` : undefined} />
         <Stat
-          label="Tokens billed"
+          label="Total cost"
+          value={s ? usd(s.costUsd) : "—"}
+          hint={s ? `${unpriced ? "unpriced · " : ""}${int(s.records)} ${s.records === 1 ? "row" : "rows"}` : undefined}
+        />
+        <Stat
+          label="Tokens"
           value={s ? compact(s.tokens) : "—"}
           hint={
             s && (s.sampledTokens ?? 0) > 0
@@ -171,7 +179,7 @@ export const UsagePage = () => {
             <thead>
               <tr>
                 <th>{GROUPS.find((g) => g.value === by)?.label}</th>
-                <th>Share</th>
+                <th>{unpriced ? "Share (tokens)" : "Share"}</th>
                 <th className="right">Rows</th>
                 <th className="right">Tokens</th>
                 <th className="right">Cost</th>
@@ -179,24 +187,27 @@ export const UsagePage = () => {
             </thead>
             <tbody>
               {summary.loading && !s && <SkeletonRows cols={5} />}
-              {(s?.groups ?? []).map((g) => (
-                <tr key={g.key ?? "none"}>
-                  <td className={g.key ? "mono" : "faint"}>{g.key ?? "(none)"}</td>
-                  <td className="share">
-                    <div className="progress slim">
-                      <span style={{ width: `${maxGroup > 0 ? ((g.costUsd / maxGroup) * 100).toFixed(1) : 0}%` }} />
-                    </div>
-                  </td>
-                  <td className="right num muted">{int(g.records)}</td>
-                  <td className="right num">{compact(g.tokens)}</td>
-                  <td className="right num">{usd(g.costUsd)}</td>
-                </tr>
-              ))}
+              {(s?.groups ?? []).map((g) => {
+                const pctWidth = maxGroupCost > 0 ? (g.costUsd / maxGroupCost) * 100 : maxGroupTokens > 0 ? (g.tokens / maxGroupTokens) * 100 : 0;
+                return (
+                  <tr key={g.key ?? "none"}>
+                    <td className={g.key ? "mono" : "faint"}>{g.key ?? "(none)"}</td>
+                    <td className="share">
+                      <div className="progress slim">
+                        <span style={{ width: `${pctWidth.toFixed(1)}%` }} />
+                      </div>
+                    </td>
+                    <td className="right num muted">{int(g.records)}</td>
+                    <td className="right num">{compact(g.tokens)}</td>
+                    <td className="right num">{usd(g.costUsd)}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
         {s && s.records === 0 && (
-          <Empty title="Nothing billed in this period" icon={<IconUsage />}>
+          <Empty title="No usage in this period" icon={<IconUsage />}>
             Pick another range, or start a run or an eval.
           </Empty>
         )}
@@ -207,7 +218,7 @@ export const UsagePage = () => {
         <TopTable title="Top evals" refs={s?.topEvals ?? []} />
       </div>
 
-      <Card title="Billed rows" count={rows.loading ? undefined : `${int(rows.items.length)}${rows.hasMore ? "+" : ""}`} tight>
+      <Card title="Usage ledger" count={rows.loading ? undefined : `${int(rows.items.length)}${rows.hasMore ? "+" : ""}`} tight>
         <ErrorBanner error={rows.error} onRetry={rows.reload} />
         <div className="table-wrap" tabIndex={0}>
           <table className="table">
@@ -247,6 +258,11 @@ export const UsagePage = () => {
             </tbody>
           </table>
         </div>
+        {!rows.loading && !rows.error && rows.items.length === 0 && (
+          <Empty title="No usage rows in this period" icon={<IconUsage />}>
+            Recorded token and cost entries appear here as runs, trainers and evals flush usage.
+          </Empty>
+        )}
         <LoadMore list={rows} label="Show older rows" note="The totals above cover the whole period." />
       </Card>
     </div>

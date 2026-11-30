@@ -5,7 +5,7 @@ import type { EvalGateResult, EvalModelSummary, EvalOutput, EvalRun } from "@sdk
 import { IconChevron, IconEvals, IconSearch } from "../components/icons.js";
 import { Message, Turns } from "../components/record.js";
 import { TrajectoryViewer } from "../components/trajectory.js";
-import { Badge, Banner, Card, CopyButton, CopyLinkButton, Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge } from "../components/ui.js";
+import { Badge, Banner, Card, CopyButton, CopyLinkButton, DetailSkeleton, Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge } from "../components/ui.js";
 import { useApi } from "../lib/api.js";
 import { ago, benchmarkLabel, compact, dateTime, int, num, usd, validatorLabel } from "../lib/format.js";
 import { useDebounced, useNow, usePagedList, useResource, useTitle } from "../lib/hooks.js";
@@ -130,7 +130,7 @@ export const EvalDetailPage = ({ id }: { id: string }) => {
         <span>{e?.name ?? id}</span>
       </div>
       <ErrorBanner error={res.error} onRetry={res.reload} />
-      {!e && !res.error && <div className="skeleton title" aria-label="Loading eval" />}
+      {!e && !res.error && <DetailSkeleton label="Loading eval" />}
       {e && (
         <>
           <div className="page-header">
@@ -207,7 +207,7 @@ export const EvalDetailPage = ({ id }: { id: string }) => {
             <Stat label="Outputs" value={`${int(e.progress.generated)} / ${int(e.progress.totalOutputs)}`} hint={`${e.samples} sample${e.samples === 1 ? "" : "s"} per task`} />
             <Stat label="Cost" value={usd(e.totalCostUsd)} />
             <Stat label="Pass threshold" value={num(e.passThreshold)} />
-            <Stat label="Judges" value={e.judgeModels.length ? e.judgeModels.join(", ") : "none"} hint={e.localScorers.length ? `local: ${e.localScorers.join(", ")}` : undefined} />
+            <Stat label="Judges" value={e.judgeModels.length ? e.judgeModels.join(", ") : "none"} hint={e.localScorers.length ? `local: ${e.localScorers.join(", ")}` : undefined} small={e.judgeModels.length > 0} />
             {(() => {
               const validators = e.rubric.filter((r) => r.kind === "validator" && r.validator).map((r) => validatorLabel(r.validator as string));
               return validators.length > 0 ? (
@@ -374,7 +374,7 @@ const SummaryRow = ({
   return (
     <tr>
       <td>
-        <span className="actions">
+        <span className="actions actions-nowrap">
           <span className="mono">{row.model}</span>
           {row.model === baseline && <Badge>baseline</Badge>}
           {regressed && <Badge tone="red">regressed</Badge>}
