@@ -37,6 +37,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Secrets { action } => sources::secrets(ctx, action).await,
         Command::Sources { action } => sources::sources(ctx, action).await,
         Command::Ui(a) => ui::ui(ctx, a),
+        Command::Doctor => doctor::doctor(ctx).await,
         Command::Local { action } => local::local(ctx, action).await,
         Command::Completion { shell } => {
             use clap::CommandFactory;

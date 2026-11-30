@@ -52,7 +52,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-#[derive(Args, Debug, Clone, Default)]
+#[derive(Args, Clone, Default)]
 pub struct Global {
     /// API base URL (default: GRADIATED_BASE_URL, the profile, then https://api.gradiated.com)
     #[arg(
@@ -96,6 +96,18 @@ pub struct Global {
         help_heading = "Global options"
     )]
     pub plain: bool,
+}
+
+impl std::fmt::Debug for Global {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Global")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("profile", &self.profile)
+            .field("json", &self.json)
+            .field("plain", &self.plain)
+            .finish()
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -301,12 +313,23 @@ the server; the page keeps it in that tab's sessionStorage only. BROWSER
 overrides the browser command.")]
     Ui(UiArgs),
 
-    /// Print a shell completion script (bash, zsh, fish, elvish or powershell)
+    /// Diagnose config, credentials, server reachability, Docker, hardware and SDK parity
     #[command(after_help = "\
+Examples:
+  grad doctor
+  grad --profile local doctor
+  grad doctor --json")]
+    Doctor,
+
+    /// Print a shell completion script (bash, zsh, fish, elvish or powershell)
+    #[command(
+        visible_alias = "completions",
+        after_help = "\
 Examples:
   grad completion bash > ~/.local/share/bash-completion/completions/grad
   grad completion zsh > \"${fpath[1]}/_grad\"
-  grad completion fish > ~/.config/fish/completions/grad.fish")]
+  grad completion fish > ~/.config/fish/completions/grad.fish"
+    )]
     Completion {
         /// The shell to complete for
         shell: clap_complete::Shell,
@@ -1532,5 +1555,16 @@ mod tests {
         let mut missing = Vec::new();
         walk(&cmd, "grad", &mut missing);
         assert!(missing.is_empty(), "missing help: {:#?}", missing);
+    }
+
+    #[test]
+    fn global_debug_redacts_api_key() {
+        let g = Global {
+            api_key: Some("grad_top_secret_value".into()),
+            ..Default::default()
+        };
+        let dbg = format!("{:?}", g);
+        assert!(!dbg.contains("grad_top_secret_value"), "{}", dbg);
+        assert!(dbg.contains("REDACTED"), "{}", dbg);
     }
 }

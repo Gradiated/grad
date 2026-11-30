@@ -2,7 +2,7 @@
 
 An **environment** runs your multi-turn task, tools, and local scorers **on your own machine or in your CI** — never on `grad`'s servers. Only model turns and finished eval outputs cross the wire.
 
-- **RL training loops:** roll out against a live [`Trainer`](TRAINER_API.md) or frozen `trainer.snapshot()`, compute group advantages, and train with `losses.PPO` (recommended default for async/stale rollouts), `losses.ImportanceSampling`, `losses.CISPO`, or `losses.DRO`.
+- **RL training loops:** roll out against a live [`Trainer`](TRAINER_API.md) or frozen `trainer.snapshot()`, compute group advantages, and train with `losses.PPO` (recommended default for async/stale rollouts), `losses.StableReinforce` (Clip-Higher + optional k3 KL penalty), `losses.ImportanceSampling`, `losses.CISPO`, or `losses.DRO` (all reporting per-step `entropy`, and clipped losses reporting `clip_fraction`).
 - **Agent evals (`mode: "env"`):** roll out one or more policies against the same environment, post outputs and trajectories to `grad-server`, let the eval worker run any `Judge` items over the trajectories, and gate pull requests in CI with confidence intervals and exit codes.
 
 The `Environment` classes, rollout runner, advantage estimators, and `grad eval --env` runner are **Python-only** because your environment and tool functions execute in-process. TypeScript, Go, and Rust ship full wire parity for RL losses, snapshots, `continue` prompts, `ops/wait`, and the env-eval / gate endpoints (see [docs/TRAINER_API.md](TRAINER_API.md) for a 20-line TypeScript multi-turn loop).

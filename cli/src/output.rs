@@ -100,10 +100,41 @@ impl From<SdkError> for CliError {
             _ => EXIT_ERROR,
         };
         let hint = match &e {
+            SdkError::Connection { url, .. } => Some(if grad_sdk::config::is_loopback(url) {
+                "Is the local stack running? Start it with `grad local up`, or run `grad doctor`."
+                    .to_string()
+            } else {
+                "Check --base-url / GRADIATED_BASE_URL and network connectivity, or run `grad doctor`."
+                    .to_string()
+            }),
+            SdkError::Authentication(_) => Some(
+                "Run `grad login`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local."
+                    .to_string(),
+            ),
             SdkError::InferenceUnavailable(b) if !b.detail.contains("INFERENCE_BASE_URL") => Some(
                 "Evals need an OpenAI-compatible endpoint: set GRAD_INFERENCE_BASE_URL (and GRAD_INFERENCE_API_KEY) on the server.".to_string(),
             ),
             SdkError::PermissionDenied(_) => Some("Use a key with the scope this command needs (`grad keys create --scopes ...`).".to_string()),
+            SdkError::Api(b) if b.status == 410 || b.code == "checkpoint_expired" => Some(
+                "This checkpoint passed its TTL and was removed. List active checkpoints with `grad runs checkpoints RUN` or keep future ones permanent with `grad checkpoints update ID --permanent`."
+                    .to_string(),
+            ),
+            SdkError::Validation(b) if b.code == "uncalibrated_model" => Some(
+                "This model has no calibrated LR for this objective. Pass an explicit numeric --lr / lr= (check calibrated_lrs or `grad models list`)."
+                    .to_string(),
+            ),
+            SdkError::Validation(b) if b.code == "unsupported_modality" => Some(
+                "Check supported modalities with `grad models list` (vision: qwen/qwen3.5-*, google/gemma-4-*; audio: google/gemma-4-e2b-it, google/gemma-4-e4b-it)."
+                    .to_string(),
+            ),
+            SdkError::Validation(b) if b.code == "sample_only_trainer" => Some(
+                "This trainer was opened in mode='sample' (sampling only). Create a mode='train' trainer for forward_backward, optim_step, save_state, or export."
+                    .to_string(),
+            ),
+            SdkError::Validation(b) if b.code == "recipe_not_supported_for_model" => Some(
+                "List models that support a recipe with `grad models list --recipe RECIPE`."
+                    .to_string(),
+            ),
             _ => None,
         };
         let data = match &e {
@@ -435,5 +466,68 @@ mod tests {
         assert_eq!(env["error"]["hint"], "do x");
         assert_eq!(env["error"]["details"]["a"], 1);
         assert!(env["error"]["status"].is_null());
+    }
+
+    #[test]
+    fn actionable_sdk_error_hints() {
+        let api = |status: u16, code: &str| {
+            Box::new(grad_sdk::ApiErrorBody {
+                status,
+                code: code.into(),
+                title: "err".into(),
+                detail: "detail".into(),
+                request_id: None,
+                errors: None,
+                method: "POST".into(),
+                url: "http://127.0.0.1:18787/v1/x".into(),
+                retry_after: None,
+            })
+        };
+
+        let conn_local = CliError::from(SdkError::Connection {
+            method: "GET".into(),
+            url: "http://127.0.0.1:18787/v1/models".into(),
+            cause: "refused".into(),
+        });
+        assert!(conn_local
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("grad local up"));
+
+        let conn_remote = CliError::from(SdkError::Connection {
+            method: "GET".into(),
+            url: "https://grad.example.com/v1/models".into(),
+            cause: "dns".into(),
+        });
+        assert!(conn_remote.hint.as_deref().unwrap().contains("grad doctor"));
+
+        let auth = CliError::from(SdkError::Authentication(api(401, "unauthorized")));
+        assert_eq!(auth.exit, EXIT_AUTH);
+        assert!(auth.hint.as_deref().unwrap().contains("grad login"));
+
+        let expired = CliError::from(SdkError::Api(api(410, "checkpoint_expired")));
+        assert!(expired
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("grad checkpoints update"));
+
+        let uncal = CliError::from(SdkError::Validation(api(422, "uncalibrated_model")));
+        assert!(uncal.hint.as_deref().unwrap().contains("--lr"));
+
+        let modality = CliError::from(SdkError::Validation(api(422, "unsupported_modality")));
+        assert!(modality
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("grad models list"));
+
+        let sample_only = CliError::from(SdkError::Validation(api(422, "sample_only_trainer")));
+        assert!(sample_only
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("mode='train'"));
     }
 }

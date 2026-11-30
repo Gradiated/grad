@@ -4808,3 +4808,141 @@ fn checkpoints_update_and_console_url_and_sampled_usage() {
     expect(&usage, 0);
     assert!(usage.stdout.contains("10 sampled"), "{}", usage.stdout);
 }
+
+#[test]
+fn doctor_checks_health_models_permissions_and_failures() {
+    let sb = Sandbox::new("doctor");
+    let srv = MockServer::start(|req: &Recorded| match (req.method.as_str(), req.path()) {
+        ("GET", "/health/ready") => {
+            Reply::json(200, json!({"status": "ready", "version": "0.2.0"}))
+        }
+        ("GET", "/v1/base-models") => {
+            if req.header("authorization") != Some("Bearer grad_secret_token_9999") {
+                return Reply::problem(401, "unauthorized", "bad api key");
+            }
+            Reply::json(
+                200,
+                json!({
+                    "data": [
+                        {
+                            "id": "qwen/qwen3-8b",
+                            "family": "qwen3",
+                            "modalities": ["text"],
+                            "adapters": ["lora"],
+                            "recipes": ["sft"],
+                            "max_context_tokens": 32768,
+                            "price_per_million_tokens_usd": 1.2
+                        },
+                        {
+                            "id": "google/gemma-4-e2b-it",
+                            "family": "gemma4",
+                            "modalities": ["text", "image", "audio"],
+                            "adapters": ["lora"],
+                            "recipes": ["sft"],
+                            "max_context_tokens": 32768,
+                            "price_per_million_tokens_usd": 0.9
+                        }
+                    ]
+                }),
+            )
+        }
+        _ => Reply::problem(404, "not_found", "nope"),
+    });
+
+    // Save a valid profile with 0600 permissions.
+    let mut login_cmd = sb.grad(None);
+    login_cmd.env("GRADIATED_BASE_URL", &srv.url);
+    let r = run_stdin(
+        login_cmd,
+        &["login", "--no-verify", "--api-key-stdin"],
+        "grad_secret_token_9999\n",
+    );
+    expect(&r, 0);
+
+    // 1. Healthy server + --json schema + key is never leaked in plaintext.
+    let mut cmd = sb.grad(None);
+    cmd.env("GRAD_DOCKER", "/nonexistent-docker")
+        .env("GRAD_NVIDIA_SMI", "/nonexistent-nvidia-smi")
+        .env("GRAD_PYTHON", "/nonexistent-python");
+    let ok = run(cmd, &["doctor", "--json"]);
+    expect(&ok, 0);
+    assert!(
+        !ok.stdout.contains("grad_secret_token_9999")
+            && !ok.stderr.contains("grad_secret_token_9999"),
+        "raw api key leaked:\nstdout: {}\nstderr: {}",
+        ok.stdout,
+        ok.stderr
+    );
+    let body = ok.json();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["ok"], true);
+    let checks = body["data"]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 5);
+    let srv_check = checks.iter().find(|c| c["name"] == "server").unwrap();
+    assert_eq!(srv_check["status"], "pass");
+    assert!(
+        srv_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("2 models (1 multimodal)"),
+        "{}",
+        srv_check
+    );
+
+    // 2. Permissive 0644 config file triggers a warning in both `grad doctor` and `grad config show`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg = sb.config_path();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut cmd = sb.grad(None);
+        cmd.env("GRAD_DOCKER", "/nonexistent-docker")
+            .env("GRAD_NVIDIA_SMI", "/nonexistent-nvidia-smi")
+            .env("GRAD_PYTHON", "/nonexistent-python");
+        let perm = run(cmd, &["doctor", "--json"]);
+        expect(&perm, 0);
+        let cfg_check = perm.json()["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "config")
+            .unwrap()
+            .clone();
+        assert_eq!(cfg_check["status"], "warn");
+        assert!(
+            cfg_check["hint"].as_str().unwrap().contains("chmod 600"),
+            "{}",
+            cfg_check
+        );
+
+        let show = run(sb.grad(None), &["config", "show"]);
+        expect(&show, 0);
+        assert!(
+            show.stderr.contains("chmod 600"),
+            "expected perm warning on stderr: {}",
+            show.stderr
+        );
+
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // 3. Invalid API key fails `grad doctor` with non-zero exit and structured details.
+    let mut bad_auth = sb.grad(Some(&srv.url));
+    bad_auth
+        .env("GRAD_DOCKER", "/nonexistent-docker")
+        .env("GRAD_NVIDIA_SMI", "/nonexistent-nvidia-smi")
+        .env("GRAD_PYTHON", "/nonexistent-python");
+    let failed = run(bad_auth, &["doctor", "--json"]);
+    expect(&failed, 1);
+    let err = failed.err_json();
+    assert_eq!(err["ok"], false);
+    assert_eq!(err["error"]["code"], "doctor_failed");
+    assert_eq!(err["error"]["details"]["ok"], false);
+    assert_eq!(err["error"]["details"]["summary"]["fail"], 1);
+
+    // 4. `grad completions bash` alias works identically to `grad completion bash`.
+    let comp = run(sb.grad(None), &["completions", "bash"]);
+    expect(&comp, 0);
+    assert!(comp.stdout.contains("_grad"), "{}", comp.stdout);
+}

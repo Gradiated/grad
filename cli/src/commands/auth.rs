@@ -4,7 +4,7 @@ use grad_sdk::config::{self, ConfigFile, Profile, DEFAULT_BASE_URL, DEFAULT_PROF
 use grad_sdk::{Client, Error as SdkError};
 use serde_json::json;
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{page, Ctx};
 use crate::cli::{ConfigCmd, KeysCmd, LoginArgs};
@@ -14,6 +14,48 @@ pub fn config_path() -> CliResult<PathBuf> {
     ConfigFile::default_path().ok_or_else(|| {
         CliError::usage("cannot find a config directory: set HOME or XDG_CONFIG_HOME")
     })
+}
+
+/// On Unix, warn if an existing credentials file is readable/writable by group or others.
+pub fn config_perm_warning(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Some(format!(
+                "config file {} has overly permissive mode {:04o}; run `chmod 600 {}`",
+                path.display(),
+                mode,
+                path.display()
+            ));
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// On Unix, ensure an existing config directory is restricted to owner-only (0700).
+fn tighten_config_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(dir) = path.parent().filter(|p| p.is_dir()) {
+            if let Ok(meta) = std::fs::metadata(dir) {
+                if meta.permissions().mode() & 0o077 != 0 {
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 fn profile_name(ctx: &Ctx) -> String {
@@ -107,6 +149,7 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
     profile.api_key = Some(key.clone());
     file.profiles.insert(name.clone(), profile);
     file.save(&path)?;
+    tighten_config_dir(&path);
     let out = &ctx.out;
     out.line(format!(
         "✓ Logged in to {} as profile '{}' (key {}{})",
@@ -201,6 +244,9 @@ pub fn config(ctx: &Ctx, action: ConfigCmd) -> CliResult {
             if let Some(n) = &r.note {
                 ctx.out.note(format!("note: {}", n));
             }
+            if let Some(w) = r.config_path.as_deref().and_then(config_perm_warning) {
+                ctx.out.warn(w);
+            }
             ctx.out.done(&json!({
                 "base_url": r.base_url,
                 "base_url_source": r.base_url_source.to_string(),
@@ -272,5 +318,42 @@ pub fn save_profile(name: &str, f: impl FnOnce(&mut Profile)) -> CliResult<PathB
     let entry = file.profiles.entry(name.to_string()).or_default();
     f(entry);
     file.save(&path)?;
+    tighten_config_dir(&path);
     Ok(path)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn warns_on_permissive_config_and_tightens_dir() {
+        let base = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("grad-auth-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}\n").unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let warn = config_perm_warning(&cfg).expect("0644 should warn");
+        assert!(
+            warn.contains("0644") && warn.contains("chmod 600"),
+            "{warn}"
+        );
+
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(config_perm_warning(&cfg).is_none());
+
+        tighten_config_dir(&cfg);
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

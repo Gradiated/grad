@@ -58,10 +58,16 @@ cargo test --locked --workspace
 
 # Helm chart
 helm lint server/helm/grad --strict --set storage.s3Bucket=lint --set secrets.databaseUrl=postgres://grad:x@postgres:5432/grad
+
+# Version consistency, docs snippets, cookbook dry-runs & secret scan
+scripts/bump-version --check
+python3 scripts/check-docs-snippets.py --docs README.md --compile
+for f in examples/*.py; do python3 "$f" --dry-run; done
+gitleaks git --staged --redact
 ```
 
 The SDK and CLI live suites boot a real stack from [`tests/harness/stack.ts`](tests/harness/stack.ts).
-To run the whole thing by hand from your checkout, use `grad local up --build`.
+To run the whole thing by hand from your checkout, use `grad local up --build` followed by `grad doctor`.
 
 ## Changing the API
 

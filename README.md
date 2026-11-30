@@ -44,13 +44,17 @@ pip install grad-sdk
 npm install @gradiated/grad
 ```
 
-Without Homebrew, take a binary from the [GitHub Releases](https://github.com/Gradiated/grad/releases) or build one with `cargo install --locked grad-cli@0.2.0-alpha.9` (cargo needs the version while every release is a pre-release). `grad completion bash|zsh|fish` prints a shell completion script.
+Without Homebrew, take a binary from the [GitHub Releases](https://github.com/Gradiated/grad/releases) or build one with `cargo install --locked grad-cli@0.2.0-alpha.9` (cargo needs the version while every release is a pre-release). `grad completion bash|zsh|fish` (alias `grad completions`) prints a shell completion script.
 
-Start a server. `grad local up` runs grad-server, Postgres, S3 storage and a trainer in Docker from the public [Docker Hub images](#self-hosting); on Kubernetes, install the [Helm chart](#self-hosting) instead.
+### 5-minute quickstart
+
+Start a local stack in Docker (`grad-server`, Postgres, SeaweedFS S3, and a trainer from the public [Docker Hub images](#self-hosting)), verify it with `grad doctor`, and open the Web Console or interactive Playground (`/playground`). On Kubernetes, install the [Helm chart](#self-hosting) instead.
 
 ```bash
-grad local up                    # add --gpu for the CUDA trainer
+grad local up                    # add --gpu for CUDA, or --dev-models for instant CPU try-it-out
 export GRADIATED_PROFILE=local   # the CLI and every SDK now use the local stack
+grad doctor                      # verifies config perms, server health, models, Docker, GPU/shm & SDK
+python3 examples/rl_math.py --dry-run   # offline RL cookbook check ($0, no GPU required)
 ```
 
 > **Gradiated Cloud is coming soon.** It runs this same server with billing and hosted serving on top. Until it opens, run your own server as above.
@@ -189,11 +193,11 @@ Eight recipes. Each one has calibrated defaults (learning rate, batch size, sche
 | [`DistillRecipe`](https://gradiated.com/docs/training/recipes/distillation/) | A small LoRA student that copies a larger teacher on your prompts | Prompts only, plus a `teacher` | `qwen/qwen3-4b` |
 | [`RewardModelRecipe`](https://gradiated.com/docs/training/recipes/reward-models/) | A model that scores answers in `[0, 1]`, for gating and best-of-N | `prompt` + `chosen` + `rejected` (and/or scored answers) | `qwen/qwen3-8b` |
 
-SFT and DPO also train the Qwen3.5 (0.8B, 2B, 4B, 9B), Qwen3.8-27B, Qwen3.6-35B-A3B and Gemma 4 (E2B, E4B, 12B, 26B-A4B) bases on one 80 GB GPU; `GET /v1/base-models` lists every base with its recipes and `min_gpu_memory_gb`.
+SFT and DPO also train the Qwen3.5 (0.8B, 2B, 4B, 9B), Qwen3.8-27B, Qwen3.6-35B-A3B and Gemma 4 (E2B, E4B, 12B, 26B-A4B) bases on one 80 GB GPU; `GET /v1/base-models` (`grad models list`) lists every base with its modalities (including vision on Qwen3.5+ / Gemma 4 and audio on Gemma 4 E2B/E4B), recipes, and `min_gpu_memory_gb`.
 
 The `gradiated/linden-1` weights are not public. Self-hosted, train a decision model on `qwen/qwen3-0.6b` or `qwen/qwen3-1.7b` (`DecisionModelRecipe(model="qwen/qwen3-1.7b")`) or supply the weights through `GRAD_MODEL_PATHS` ([trainer README](server/trainer/README.md)).
 
-For your own training loop there are **trainers**: a LoRA on one GPU that you drive op by op (`forward_backward` with `cross_entropy`, `linear`, `importance_sampling`, `ppo` or your own torch loss, `forward`, `optim_step`, `sample`, `snapshot`, `save_state`, `export`). Every call returns a future and runs in order on the server; snapshots freeze the adapter for batched multi-turn sampling on the sample lane; an idle trainer parks (its state saved, no GPU held, nothing billed) and resumes on the next call. Trainers and recipes share one engine, so a hand-written cross-entropy loop and `SFTRecipe` give the same losses. Pair a trainer with a client-side `Environment` or `environments.Tools` (`env.rollout_groups` → `grad.with_advantages` → `losses.PPO`) to run RL loops with your own tools on your machine. See [docs/TRAINER_API.md](docs/TRAINER_API.md) and [docs/ENVIRONMENTS.md](docs/ENVIRONMENTS.md).
+For your own training loop there are **trainers**: a LoRA on one GPU that you drive op by op (`forward_backward` with `cross_entropy`, `linear`, `importance_sampling`, `ppo`, `cispo`, `dro`, `stable_reinforce` with per-step `entropy` and `clip_fraction` diagnostics, or your own torch `CustomLoss`, `forward`, `optim_step` with calibrated `lr="auto"`, `sample` with colocated `VLLMSampler` hot-sync and `top_k`/`top_logprobs`/`prompt_logprobs`, `snapshot`, `save_state` with TTL & metadata, `export`, and decoupled `mode="sample"` / `client.open_sampler(...)`). Every call returns a future and runs in order on the server; snapshots freeze the adapter for batched multi-turn sampling on the sample lane; an idle trainer parks (its state saved, no GPU held, nothing billed) and resumes on the next call. Trainers and recipes share one engine, so a hand-written cross-entropy loop and `SFTRecipe` give the same losses. Pair a trainer with a client-side `Environment`, `environments.Tools`, `MCP` (`MCP.stdio` / `MCP.http`), `ContextCompactor`, `SnapshotProxy` (live OpenAI + Anthropic capturing proxy for external harnesses), or `grad.distillation` (`OnPolicyDistiller`, `PromptDistiller`, `SelfDistiller`) to run RL and distillation loops with your own tools on your machine. Manage checkpoint TTLs and metadata with `PATCH /v1/checkpoints/{id}` (`grad checkpoints update`), and link directly to the console via `console_url` (`GRAD_CONSOLE_URL`). See [docs/TRAINER_API.md](docs/TRAINER_API.md), [docs/ENVIRONMENTS.md](docs/ENVIRONMENTS.md), and the 8 runnable `--dry-run` cookbook recipes in [`examples/README.md`](examples/README.md).
 
 ```python
 with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
@@ -212,7 +216,7 @@ What every run gives you:
 
 ## Evaluate before you ship
 
-Compare base models and your artifacts on a held-out dataset with the same rubric you train with. Rubrics mix LLM judges and deterministic validators (`JSON`, `NonEmpty`, `ExactMatch`, `Regex`). Reports include a 95% bootstrap confidence interval per model, pass@k, and a paired difference against the baseline.
+Compare base models and your artifacts on a held-out dataset or any of **13 verified built-in benchmarks** (`gsm8k`, `mmlu`, `mmlu_pro`, `arc_challenge`, `arc_easy`, `hellaswag`, `winogrande`, `truthfulqa_mc1`, `boolq`, `openbookqa`, `commonsense_qa`, `math500`, `ifeval` via `grad datasets import benchmark <name>`) with the same rubric you train with. Rubrics mix LLM judges and deterministic validators (`JSON`, `NonEmpty`, `ExactMatch`, `Regex`, `MathEquivalence`, `IFEval`). Reports include a 95% bootstrap confidence interval per model, pass@k, and a paired difference against the baseline.
 
 ```python
 from grad import Judge, Rubric, validators
@@ -283,7 +287,7 @@ The images are public on Docker Hub: [`gradiated/grad-server`](https://hub.docke
 
 The first run generates an admin key, a trainer key and the workspace-secrets key and saves them to a `local` CLI profile. `grad local status`, `grad local logs` and `grad local down` manage the stack.
 
-`grad-server` also serves a web UI at `http://127.0.0.1:18787/` (if that port is busy, `grad local up` picks a free one and says so; `grad local status` prints the real URLs); `grad ui` opens it with your CLI profile's key filled in (one click signs in). It lists runs with their status, phase, model and cost, and each run page shows live loss, learning-rate, throughput and cost-versus-cap charts, the attempt and phase, the event timeline, checkpoints (promote them there), the eval report, the artifact download and the resolved config. Trainers (ops, cost against the cap, close), artifacts (provenance, pins, manifest, download, delete), datasets (versions, records with scores, source syncs), evals (scores with confidence intervals and failures), usage and worker health have pages too. It calls only the public `/v1` API with your key, kept in the browser tab. See [Web UI](docs/SELF_HOSTING.md#web-ui).
+`grad-server` also serves a web UI at `http://127.0.0.1:18787/` and an interactive **Playground** at `http://127.0.0.1:18787/playground` (if that port is busy, `grad local up` picks a free one and says so; `grad local status` prints the real URLs); `grad ui` opens it with your CLI profile's key filled in (one click signs in). It lists runs with their status, phase, model and cost, and each run page shows live loss, learning-rate, throughput and cost-versus-cap charts, the attempt and phase, the event timeline, checkpoints (promote them or edit their TTL and metadata inline), the eval report, the artifact download and the resolved config. The Playground lets you chat with active checkpoints, promoted LoRA artifacts, or catalog models side by side (with image/audio attachments, collapsible `<think>` blocks, and a per-token logprob/top-5 inspector). Trainers (mode, ops, entropy/clip-fraction, cost against the cap, close), artifacts (provenance, pins, manifest, download, delete), datasets (versions, records with scores, source syncs), evals (scores with confidence intervals and failures), usage (including sampled tokens) and worker health have pages too. It calls only the public `/v1` API with your key, kept in the browser tab. See [Web UI](docs/SELF_HOSTING.md#web-ui).
 
 For production, create the `grad` Secret described in [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md) (database URL, admin key hash, secrets key), then install the Helm chart with `secrets.existingSecret=grad` against your own Postgres and S3 bucket. It runs migrations in a Job, two API replicas, a GPU `train` worker pool and a CPU `import` worker pool, with optional KEDA scale-to-zero and NetworkPolicies:
 
@@ -376,11 +380,11 @@ v0 ships the eight recipes above. Next, in rough order:
 
 - [ ] `GRPORecipe` for multi-turn agents, with environments served from your machine by `grad env serve`
 - [ ] Chained runs (`run.then(...)`, e.g. SFT then DPO) and an async Python client
-- [x] Interactive `Trainer` API: `forward_backward()`, `optim_step()`, `sample()`, custom losses ([docs/TRAINER_API.md](docs/TRAINER_API.md))
-- [x] RL on trainers: `importance_sampling` and `ppo` losses, `trainer.snapshot()`, client-side environments and agent evals ([docs/ENVIRONMENTS.md](docs/ENVIRONMENTS.md))
+- [x] Interactive `Trainer` API: `forward_backward()`, `optim_step()`, `sample()`, `mode="sample"`, custom losses, and `grad.distillation` ([docs/TRAINER_API.md](docs/TRAINER_API.md))
+- [x] RL on trainers: `importance_sampling`, `ppo`, `cispo`, `dro`, `stable_reinforce`, `trainer.snapshot()`, `SnapshotProxy`, `MCP`, `ContextCompactor`, client-side environments and agent evals ([docs/ENVIRONMENTS.md](docs/ENVIRONMENTS.md))
 - [ ] Canary and shadow deploys with automatic rollback on a quality drop
 - [ ] Managed sandboxes for untrusted environments and Python scorers
-- [ ] Multimodal records and larger MoE base models
+- [x] Multimodal vision & audio records (Qwen3.5+, Gemma 4) and MoE base models (Qwen3.6-35B-A3B, Gemma 4 26B-A4B)
 
 ## License
 

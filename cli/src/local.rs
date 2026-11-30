@@ -869,10 +869,14 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                      test/tiny-judge judge, e.g. grad eval --models NAME@latest,test/tiny-qwen3 ...",
                 );
             }
+            let ui_url = format!("{}/", base_url);
+            let playground_url = format!("{}/playground", base_url);
             out.line(format!(
-                "  Web UI: {}/  (grad --profile {} ui opens it with the key filled in)",
-                base_url, profile
+                "  Web UI: {}  (grad --profile {} ui opens it with the key filled in)",
+                ui_url, profile
             ));
+            out.line(format!("  Playground: {}", playground_url));
+            out.line(format!("  API:        {}/v1", base_url));
             let grafana_url = observability.then(|| format!("{}/", url(ports.grafana)));
             let prometheus_url = observability.then(|| format!("{}/", url(ports.prometheus)));
             if let (Some(g), Some(p)) = (&grafana_url, &prometheus_url) {
@@ -887,10 +891,12 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 "    export GRADIATED_PROFILE={}   # use the local stack by default in this shell",
                 profile
             ));
+            out.line("    grad doctor && python3 examples/rl_math.py --dry-run");
             out.line("    grad local down             # stop it (add --volumes to delete data)");
             out.done(&json!({
                 "base_url": base_url,
-                "ui_url": format!("{}/", base_url),
+                "ui_url": ui_url,
+                "playground_url": playground_url,
                 "s3_url": url(ports.s3),
                 "grafana_url": grafana_url,
                 "prometheus_url": prometheus_url,
@@ -949,7 +955,9 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 .max_retries(0)
                 .build()?;
             let healthy = client.health().await.is_ok();
-            let ui_url = format!("{}/", base_url.trim_end_matches('/'));
+            let root_url = base_url.trim_end_matches('/');
+            let ui_url = format!("{}/", root_url);
+            let playground_url = format!("{}/playground", root_url);
             let obs = saved.filter(|p| p.observability);
             let grafana_url = obs.map(|p| format!("{}/", url(p.grafana)));
             let prometheus_url = obs.map(|p| format!("{}/", url(p.prometheus)));
@@ -959,6 +967,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 if healthy { "ready" } else { "not reachable" }
             ));
             out.line(format!("Web UI:     {}", ui_url));
+            out.line(format!("Playground: {}", playground_url));
             if let (Some(g), Some(p)) = (&grafana_url, &prometheus_url) {
                 out.line(format!("Grafana:    {}", g));
                 out.line(format!("Prometheus: {}", p));
@@ -966,6 +975,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             out.done(&json!({
                 "base_url": base_url,
                 "ui_url": ui_url,
+                "playground_url": playground_url,
                 "grafana_url": grafana_url,
                 "prometheus_url": prometheus_url,
                 "healthy": healthy,
