@@ -125,7 +125,12 @@ export const createWorkspaceRepository = (db: Db): WorkspaceRepository => ({
     db.atomic(async () => {
       const ws = [workspaceId];
       let rows = 0;
-      for (const table of ["grad_sources", "grad_secrets", "grad_api_keys"]) {
+      for (const table of [
+        "grad_sources",
+        "grad_secrets",
+        "grad_api_keys",
+        "grad_media",
+      ]) {
         rows += await deleted(
           db,
           `DELETE FROM ${table} WHERE workspace_id = $1 RETURNING 1`,

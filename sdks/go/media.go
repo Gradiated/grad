@@ -2,6 +2,7 @@ package grad
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"os"
 	"regexp"
@@ -12,12 +13,20 @@ import (
 
 // Multimodal wire types re-exported for convenience.
 type (
-	// MediaItem is an inline base64-encoded image or WAV audio payload aligned with placeholder tokens.
+	// MediaItem is an inline base64-encoded or content-addressed (`MediaID`) image or WAV audio payload.
 	MediaItem = generated.MediaItem
 	// MediaItemKind is "image" or "audio".
 	MediaItemKind = generated.MediaItemKind
 	// MediaItemMime is one of "image/png", "image/jpeg", "image/webp", or "audio/wav".
 	MediaItemMime = generated.MediaItemMime
+	// MediaObject is metadata returned by POST/GET /v1/media.
+	MediaObject = generated.MediaObject
+	// MediaKind is "image" or "audio".
+	MediaKind = generated.MediaKind
+	// MediaMime is one of "image/png", "image/jpeg", "image/webp", or "audio/wav".
+	MediaMime = generated.MediaMime
+	// UploadMediaRequest uploads inline base64 media to POST /v1/media.
+	UploadMediaRequest = generated.UploadMediaRequest
 	// Modality is one of "text", "image", or "audio".
 	Modality = generated.Modality
 )
@@ -44,7 +53,88 @@ var (
 	waveMagic = []byte("WAVE")
 
 	imageDataURIRe = regexp.MustCompile(`(?i)^data:image/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$`)
+	mediaRefRe     = regexp.MustCompile(`^grad://media/(med_[a-f0-9]{24})$`)
+	mediaIDRe      = regexp.MustCompile(`^med_[a-f0-9]{24}$`)
 )
+
+// MediaService uploads and inspects content-addressed multimodal media (`POST/GET /v1/media`).
+type MediaService struct{ c *Client }
+
+// Upload uploads a base64-encoded image or WAV audio payload and returns its deduplicated MediaObject.
+func (s *MediaService) Upload(ctx context.Context, req UploadMediaRequest) (*MediaObject, error) {
+	api, err := s.c.api()
+	if err != nil {
+		return nil, err
+	}
+	return api.UploadMedia(ctx, &req)
+}
+
+// UploadBytes sniffs (or validates) image/WAV bytes and uploads them to POST /v1/media.
+func (s *MediaService) UploadBytes(ctx context.Context, data []byte, mime string) (*MediaObject, error) {
+	if len(data) == 0 {
+		return nil, newError("invalid_media", "media data must be non-empty")
+	}
+	var (
+		kind     MediaKind
+		resolved MediaMime
+	)
+	if strings.EqualFold(strings.TrimSpace(mime), "audio/wav") || (mime == "" && isWAVBytes(data)) {
+		if !isWAVBytes(data) {
+			return nil, newError("invalid_media", "audio data must be a valid RIFF/WAVE (.wav) file")
+		}
+		kind = generated.MediaKindAudio
+		resolved = generated.MediaMimeAudioWav
+	} else {
+		var imgMime MediaItemMime
+		var err error
+		if mime != "" {
+			imgMime, err = normalizeImageMime(mime)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			imgMime = sniffImageMime(data)
+			if imgMime == "" {
+				return nil, newError("invalid_media", "could not detect media format from magic bytes; expected PNG, JPEG, WebP, or WAV")
+			}
+		}
+		kind = generated.MediaKindImage
+		resolved = MediaMime(imgMime)
+	}
+	return s.Upload(ctx, UploadMediaRequest{
+		Kind: kind,
+		Mime: resolved,
+		Data: base64.StdEncoding.EncodeToString(data),
+	})
+}
+
+// Get fetches metadata for a previously uploaded media object (`med_...`).
+func (s *MediaService) Get(ctx context.Context, id string) (*MediaObject, error) {
+	api, err := s.c.api()
+	if err != nil {
+		return nil, err
+	}
+	return api.GetMedia(ctx, id)
+}
+
+// MediaImagePart builds an OpenAI-compatible `image_url` content part referencing an uploaded media id (`med_...`).
+func MediaImagePart(mediaID string) map[string]any {
+	return map[string]any{
+		"type":      "image_url",
+		"image_url": map[string]any{"url": "grad://media/" + mediaID},
+	}
+}
+
+// MediaAudioPart builds an OpenAI-compatible `input_audio` content part referencing an uploaded WAV media id (`med_...`).
+func MediaAudioPart(mediaID string) map[string]any {
+	return map[string]any{
+		"type": "input_audio",
+		"input_audio": map[string]any{
+			"media_id": mediaID,
+			"format":   "wav",
+		},
+	}
+}
 
 func sniffImageMime(data []byte) MediaItemMime {
 	if len(data) >= 8 && bytes.Equal(data[:8], pngMagic) {
@@ -144,6 +234,14 @@ func extractPartMedia(part map[string]any) (MediaItem, bool) {
 	case "image_url":
 		img, _ := part["image_url"].(map[string]any)
 		url, _ := img["url"].(string)
+		if ref := mediaRefRe.FindStringSubmatch(strings.TrimSpace(url)); ref != nil {
+			id := ref[1]
+			return MediaItem{
+				Kind:    MediaItemKindImage,
+				Mime:    MediaItemMimeImagePng,
+				MediaID: &id,
+			}, true
+		}
 		m := imageDataURIRe.FindStringSubmatch(url)
 		if m == nil {
 			return MediaItem{}, false
@@ -152,21 +250,31 @@ func extractPartMedia(part map[string]any) (MediaItem, bool) {
 		if sub == "jpg" {
 			sub = "jpeg"
 		}
+		data := strings.Join(strings.Fields(m[2]), "")
 		return MediaItem{
 			Kind: MediaItemKindImage,
 			Mime: MediaItemMime("image/" + sub),
-			Data: strings.Join(strings.Fields(m[2]), ""),
+			Data: &data,
 		}, true
 	case "input_audio":
 		aud, _ := part["input_audio"].(map[string]any)
+		if mediaID, _ := aud["media_id"].(string); mediaIDRe.MatchString(strings.TrimSpace(mediaID)) {
+			id := strings.TrimSpace(mediaID)
+			return MediaItem{
+				Kind:    MediaItemKindAudio,
+				Mime:    MediaItemMimeAudioWav,
+				MediaID: &id,
+			}, true
+		}
 		data, _ := aud["data"].(string)
 		if data == "" {
 			return MediaItem{}, false
 		}
+		cleaned := strings.Join(strings.Fields(data), "")
 		return MediaItem{
 			Kind: MediaItemKindAudio,
 			Mime: MediaItemMimeAudioWav,
-			Data: strings.Join(strings.Fields(data), ""),
+			Data: &cleaned,
 		}, true
 	default:
 		return MediaItem{}, false

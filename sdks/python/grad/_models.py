@@ -42,6 +42,7 @@ __all__ = [
     "EvalReport",
     "EvalResult",
     "ImportJob",
+    "MediaObject",
     "MetricPoint",
     "Model",
     "Page",
@@ -1490,3 +1491,22 @@ def run_event_from_api(data: Mapping[str, Any], client: Any = None) -> RunEvent 
         return None
     event: RunEvent = cls.from_api(data, client)  # type: ignore[assignment]
     return event
+
+
+@dataclass(kw_only=True, repr=False, eq=False)
+class MediaObject(APIObject):
+    """Metadata for a content-addressed uploaded media blob (``POST /v1/media``)."""
+
+    id: str
+    kind: str = "image"
+    mime: str = "image/png"
+    size_bytes: int = 0
+    sha256: str = ""
+    created_at: str | None = None
+
+    _repr_fields = ("id", "kind", "mime", "size_bytes")
+
+    @property
+    def uri(self) -> str:
+        """``grad://media/<id>`` URI usable in OpenAI ``image_url.url``."""
+        return f"grad://media/{self.id}"

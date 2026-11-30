@@ -6634,6 +6634,65 @@ components:
       required:
         - worker_id
         - attempt
+    MediaObject:
+      type: object
+      properties:
+        id:
+          type: string
+          pattern: ^med_[0-9a-f]{24}$
+          description: "`med_` and 24 hex."
+        kind:
+          $ref: "#/components/schemas/MediaKind"
+        mime:
+          $ref: "#/components/schemas/MediaMime"
+        size_bytes:
+          type: integer
+          minimum: 1
+        sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+        created_at:
+          type: string
+          format: date-time
+      required:
+        - id
+        - kind
+        - mime
+        - size_bytes
+        - sha256
+        - created_at
+      description: Content-addressed uploaded media blob scoped to the caller's workspace; reference as `grad://media/<id>` in
+        `image_url.url` or `media_id` in `input_audio` / `MediaItem`.
+    MediaKind:
+      type: string
+      enum:
+        - image
+        - audio
+    MediaMime:
+      type: string
+      enum:
+        - image/png
+        - image/jpeg
+        - image/webp
+        - audio/wav
+    UploadMediaRequest:
+      type: object
+      properties:
+        kind:
+          $ref: "#/components/schemas/MediaKind"
+        mime:
+          $ref: "#/components/schemas/MediaMime"
+        data:
+          type: string
+          minLength: 4
+          pattern: ^[A-Za-z0-9+/]+={0,2}$
+      required:
+        - kind
+        - mime
+        - data
+      additionalProperties: false
+      description: "Content-addressed image (<= 5 MiB: PNG, JPEG, WebP) or WAV audio (<= 10 MiB) upload. Also accepts raw
+        binary bodies with Content-Type image/png, image/jpeg, image/webp, or audio/wav."
     CreateTrainerRequest:
       type: object
       properties:
@@ -7238,13 +7297,16 @@ components:
           type: string
           minLength: 4
           pattern: ^[A-Za-z0-9+/]+={0,2}$
+        media_id:
+          type: string
+          pattern: ^med_[0-9a-f]{24}$
+          description: Content-addressed media upload id (`med_...` from `POST /v1/media`); mutually exclusive with `data`.
       required:
         - kind
         - mime
-        - data
       additionalProperties: false
-      description: Inline base64-encoded image (`image/png`, `image/jpeg`, `image/webp`) or WAV audio (`audio/wav`) payload
-        aligned with expanded media placeholder tokens in `tokens`.
+      description: Inline base64-encoded (`data`) or uploaded (`media_id`) image (`image/png`, `image/jpeg`, `image/webp`) or
+        WAV audio (`audio/wav`) payload aligned with expanded media placeholder tokens in `tokens`.
     SnapshotResult:
       type: object
       properties:
@@ -7661,7 +7723,7 @@ components:
         max_tokens:
           type: integer
           minimum: 1
-          maximum: 8192
+          maximum: 32768
         temperature:
           type: number
           minimum: 0
@@ -7706,6 +7768,16 @@ components:
           minimum: 0
           maximum: 2147483647
           description: Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).
+        stream:
+          type: boolean
+          description: Emit incremental token deltas to `GET /v1/trainers/{id}/ops/{op_id}/stream` (SSE) while generating.
+            Streaming snapshot samples run alone (never coalesced) for minimal time-to-first-token.
+        weights:
+          type: string
+          pattern: ^(current|base|initial|(?:checkpoint|artifact):[A-Za-z0-9._@:-]{1,200})$
+          description: 'Weights to sample with (default `"current"`). `"base"` disables the LoRA; `"initial"` uses the starting
+            adapter; `"checkpoint:<id>"` or `"artifact:<id>"` hot-swaps a compatible PEFT LoRA adapter on a `mode:
+            "sample"` session.'
       required:
         - seq
         - prompts
@@ -7985,7 +8057,7 @@ components:
         max_tokens:
           type: integer
           minimum: 1
-          maximum: 8192
+          maximum: 32768
         temperature:
           type: number
           minimum: 0
@@ -8030,6 +8102,10 @@ components:
           minimum: 0
           maximum: 2147483647
           description: Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).
+        stream:
+          type: boolean
+          description: Emit incremental token deltas to `GET /v1/trainers/{id}/ops/{op_id}/stream` (SSE) while generating.
+            Streaming snapshot samples run alone (never coalesced) for minimal time-to-first-token.
         request_key:
           type: string
           minLength: 1
@@ -8133,6 +8209,26 @@ components:
             - type: string
             - type: "null"
           description: "A large request: a presigned GET of its JSON body."
+        media_urls:
+          type: object
+          additionalProperties:
+            type: string
+          description: Short-lived presigned GET URLs for `media_id` blobs referenced by this op.
+        adapter_url:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: Short-lived presigned GET URL for a hot-swapped LoRA adapter bundle (`checkpoint:<id>` or `artifact:<id>`).
+        adapter_key:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: Canonical cache key for the hot-swapped adapter (`checkpoint:<id>` or `artifact:<id>`).
+        adapter_format:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: Bundle format of the hot-swapped adapter (`peft_lora` or `trainer_state`).
       required:
         - id
         - seq
@@ -8359,6 +8455,10 @@ components:
           anyOf:
             - type: string
             - type: "null"
+        media_urls:
+          type: object
+          additionalProperties:
+            type: string
       required:
         - id
         - snapshot_seq
@@ -8430,6 +8530,65 @@ components:
         - worker_id
         - attempt
         - status
+    TrainerOpChunksResponse:
+      type: object
+      properties:
+        accepted:
+          type: integer
+          minimum: 0
+      required:
+        - accepted
+    TrainerOpChunksRequest:
+      type: object
+      properties:
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        attempt:
+          type: integer
+          minimum: 1
+        start_seq:
+          type: integer
+          minimum: 1
+        chunks:
+          type: array
+          items:
+            $ref: "#/components/schemas/SampleChunk"
+          minItems: 1
+          maxItems: 64
+      required:
+        - worker_id
+        - attempt
+        - chunks
+    SampleChunk:
+      type: object
+      properties:
+        index:
+          type: integer
+          minimum: 0
+        delta_tokens:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+          maxItems: 512
+        delta_text:
+          type: string
+          maxLength: 16384
+        delta_logprobs:
+          type: array
+          items:
+            type: number
+          maxItems: 512
+        done:
+          type: boolean
+      required:
+        - index
+        - delta_tokens
+        - delta_text
+      additionalProperties: false
+      description: Incremental token delta emitted during a streaming `sample` op.
   parameters:
     IdempotencyKey:
       schema:
@@ -14324,11 +14483,167 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+  /v1/media:
+    post:
+      operationId: uploadMedia
+      summary: Upload a content-addressed image or WAV audio blob for multimodal trainer ops
+      description: "Idempotent per workspace by SHA-256. Accepts JSON (`{ kind, mime, data }`) or raw binary bytes with
+        `Content-Type: image/png`, `image/jpeg`, `image/webp`, or `audio/wav`. Reference the returned `id` as
+        `grad://media/<id>` in `image_url.url` or `media_id` in `input_audio` / `MediaItem`."
+      tags: &a8
+        - Media
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UploadMediaRequest"
+          image/png:
+            schema:
+              type: string
+              format: binary
+          image/jpeg:
+            schema:
+              type: string
+              format: binary
+          image/webp:
+            schema:
+              type: string
+              format: binary
+          audio/wav:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "201":
+          description: Uploaded (or existing) media.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MediaObject"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/media/{id}:
+    get:
+      operationId: getMedia
+      summary: Get metadata for an uploaded media blob
+      tags: *a8
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      responses:
+        "200":
+          description: Media metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MediaObject"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
   /v1/trainers:
     post:
       operationId: createTrainer
       summary: "Start a trainer: a LoRA on one GPU that you drive op by op"
-      tags: &a8
+      tags: &a9
         - Trainers
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -14396,7 +14711,7 @@ paths:
     get:
       operationId: listTrainers
       summary: List trainers (newest first)
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: integer
@@ -14496,7 +14811,7 @@ paths:
     get:
       operationId: getTrainer
       summary: Get a trainer
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -14564,7 +14879,7 @@ paths:
     post:
       operationId: closeTrainer
       summary: "Close a trainer: run the ops already submitted (or fail them with abort), save the final state, release the GPU"
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -14639,7 +14954,7 @@ paths:
     post:
       operationId: trainerForwardBackward
       summary: Add the gradient of a loss over a batch (gradients accumulate until optim_step)
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -14720,7 +15035,7 @@ paths:
     post:
       operationId: trainerForward
       summary: Per-token log-probs of a batch (current, base or initial weights); no gradient
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -14801,7 +15116,7 @@ paths:
     post:
       operationId: trainerOptimStep
       summary: One AdamW step from the accumulated gradients
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -14882,7 +15197,7 @@ paths:
     post:
       operationId: trainerSample
       summary: Sample from the current weights, in op order
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -14963,7 +15278,7 @@ paths:
     post:
       operationId: trainerSaveState
       summary: Save the weights, optimizer, pending gradients and step as a checkpoint
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -15044,7 +15359,7 @@ paths:
     post:
       operationId: trainerExport
       summary: Release the current adapter as a peft_lora artifact
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -15125,7 +15440,7 @@ paths:
     post:
       operationId: trainerRender
       summary: "Render chats with the base's chat template: the exact tokens and weights a messages datum trains"
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -15206,7 +15521,7 @@ paths:
     post:
       operationId: trainerSnapshot
       summary: Freeze the adapter as a snapshot to sample from while training goes on
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -15288,7 +15603,7 @@ paths:
       operationId: listTrainerOps
       summary: List a trainer's ops (newest first), or with after_seq the finished ones after it, in order, waiting for the
         first
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -15411,7 +15726,7 @@ paths:
     get:
       operationId: getTrainerOp
       summary: Get an op; with wait, long-poll until it finishes
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -15494,11 +15809,88 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/ops/{op_id}/stream:
+    get:
+      operationId: streamTrainerOp
+      summary: Stream incremental token deltas of a sample op as Server-Sent Events
+      description: "Emits `event: delta` JSON frames in `seq` order (`id` = chunk seq; pass `Last-Event-ID` to resume) and
+        terminates with `event: done` carrying the final `TrainerOp`, or `event: error` on failure."
+      tags: *a9
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: op_id
+          in: path
+      responses:
+        "200":
+          description: SSE stream of sample deltas and terminal op event.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
   /v1/trainers/{id}/ops/wait:
     post:
       operationId: waitTrainerOps
       summary: "Long-poll many ops (either lane): the finished ones among ids, as soon as there is one"
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -15580,7 +15972,7 @@ paths:
     get:
       operationId: listTrainerSnapshots
       summary: List a trainer's pending and live snapshots
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -15655,7 +16047,7 @@ paths:
     delete:
       operationId: releaseTrainerSnapshot
       summary: "Release a snapshot (idempotent): its queued samples fail snapshot_released"
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -15730,7 +16122,7 @@ paths:
     post:
       operationId: sampleTrainerSnapshot
       summary: Sample from a snapshot on the sample lane (no seq; runs between train ops)
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -16308,6 +16700,89 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/TrainerOpResultResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainer-jobs/{id}/ops/{op_id}/chunks:
+    post:
+      operationId: postTrainerOpChunks
+      summary: Append streaming token delta chunks for a running sample op
+      tags:
+        - TrainerJobs
+      x-internal: true
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: op_id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainerOpChunksRequest"
+      responses:
+        "200":
+          description: Number of newly stored chunks.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerOpChunksResponse"
         "400":
           description: Malformed request.
           content:

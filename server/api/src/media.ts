@@ -2,8 +2,11 @@ import type {
   ChatMessage,
   DatasetRecord,
   MediaItem,
+  MediaKind,
+  MediaMime,
   Modality,
 } from "./contracts.js";
+import { GRAD_MEDIA_URI_RE, MEDIA_ID_RE } from "./contracts.js";
 import { invalid } from "./errors.js";
 import { recordConversation } from "./records.js";
 
@@ -104,26 +107,115 @@ export interface MediaSummary {
   images: number;
   audios: number;
   totalBytes: number;
+  mediaIds: Map<string, MediaKind>;
 }
 
-const assertWavHeader = (b64: string, where: string): void => {
-  const head = Buffer.from(b64.slice(0, 16), "base64");
-  if (
-    head.length < 12 ||
-    head[0] !== 0x52 ||
-    head[1] !== 0x49 ||
-    head[2] !== 0x46 ||
-    head[3] !== 0x46 ||
-    head[8] !== 0x57 ||
-    head[9] !== 0x41 ||
-    head[10] !== 0x56 ||
-    head[11] !== 0x45
-  ) {
+const isValidImageMagic = (bytes: Buffer, mime: MediaMime): boolean => {
+  if (mime === "image/png") {
+    return (
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    );
+  }
+  if (mime === "image/jpeg") {
+    return (
+      bytes.length >= 3 &&
+      bytes[0] === 0xff &&
+      bytes[1] === 0xd8 &&
+      bytes[2] === 0xff
+    );
+  }
+  if (mime === "image/webp") {
+    return (
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    );
+  }
+
+  return false;
+};
+
+const isValidWavBytes = (bytes: Buffer): boolean =>
+  bytes.length >= 12 &&
+  bytes[0] === 0x52 &&
+  bytes[1] === 0x49 &&
+  bytes[2] === 0x46 &&
+  bytes[3] === 0x46 &&
+  bytes[8] === 0x57 &&
+  bytes[9] === 0x41 &&
+  bytes[10] === 0x56 &&
+  bytes[11] === 0x45;
+
+/** Validates decoded media bytes for `POST /v1/media` (size limits + magic header). */
+export const validateUploadedMediaBytes = (
+  kind: MediaKind,
+  mime: MediaMime,
+  bytes: Buffer,
+  where = "media",
+): void => {
+  if (bytes.length === 0) {
+    throw invalid("invalid_media", `${where}: ${kind} payload is empty.`);
+  }
+  const maxBytes = kind === "image" ? MAX_IMAGE_BYTES : MAX_AUDIO_BYTES;
+  if (bytes.length > maxBytes) {
+    throw invalid(
+      "media_too_large",
+      `${where}: ${kind} is ${bytes.length} bytes, exceeding the ${maxBytes}-byte limit.`,
+    );
+  }
+  if (kind === "image") {
+    if (!isValidImageMagic(bytes, mime)) {
+      throw invalid(
+        "invalid_media",
+        `${where}: image bytes do not match declared mime '${mime}'.`,
+      );
+    }
+  } else if (!isValidWavBytes(bytes)) {
     throw invalid(
       "invalid_media",
       `${where}: audio payload must be a valid RIFF/WAVE (.wav) file.`,
     );
   }
+};
+
+const assertWavHeader = (b64: string, where: string): void => {
+  const head = Buffer.from(b64.slice(0, 16), "base64");
+  if (!isValidWavBytes(head)) {
+    throw invalid(
+      "invalid_media",
+      `${where}: audio payload must be a valid RIFF/WAVE (.wav) file.`,
+    );
+  }
+};
+
+const recordMediaRef = (
+  mediaIds: Map<string, MediaKind>,
+  id: string,
+  kind: MediaKind,
+  where: string,
+): void => {
+  const prev = mediaIds.get(id);
+  if (prev !== undefined && prev !== kind) {
+    throw invalid(
+      "invalid_media",
+      `${where}: media_id '${id}' cannot be used as both '${prev}' and '${kind}'.`,
+    );
+  }
+  mediaIds.set(id, kind);
 };
 
 /** Validates OpenAI multimodal content parts inside `messages` and returns counts/modalities. */
@@ -132,6 +224,7 @@ export const validateMessagesMedia = (
   where: string,
 ): MediaSummary => {
   const modalities = new Set<Modality>(["text"]);
+  const mediaIds = new Map<string, MediaKind>();
   let images = 0;
   let audios = 0;
   let totalBytes = 0;
@@ -157,7 +250,7 @@ export const validateMessagesMedia = (
       if (type === "image" || type === "audio") {
         throw invalid(
           "invalid_media",
-          `${partWhere}: unsupported content part type '${type}'; use OpenAI 'image_url' (base64 data URI) or 'input_audio' (WAV base64).`,
+          `${partWhere}: unsupported content part type '${type}'; use OpenAI 'image_url' (base64 data URI or grad://media/med_...) or 'input_audio' (WAV base64 or media_id).`,
         );
       }
 
@@ -173,13 +266,26 @@ export const validateMessagesMedia = (
         if (typeof url !== "string" || url.length === 0) {
           throw invalid(
             "invalid_media",
-            `${partWhere}: image_url.url must be a non-empty base64 data URI.`,
+            `${partWhere}: image_url.url must be a non-empty base64 data URI or grad://media/med_... reference.`,
           );
+        }
+        if (url.startsWith("grad://")) {
+          const mediaMatch = GRAD_MEDIA_URI_RE.exec(url);
+          if (!mediaMatch?.[1]) {
+            throw invalid(
+              "invalid_media_uri",
+              `${partWhere}: invalid grad media URI; expected 'grad://media/med_<24-hex>'.`,
+            );
+          }
+          recordMediaRef(mediaIds, mediaMatch[1], "image", partWhere);
+          images += 1;
+          modalities.add("image");
+          return;
         }
         if (!url.startsWith("data:")) {
           throw invalid(
             "invalid_media_uri",
-            `${partWhere}: Remote image URLs are not fetched by the server; embed base64 data URIs (data:image/png;base64,...).`,
+            `${partWhere}: Remote image URLs are not fetched by the server; embed base64 data URIs (data:image/png;base64,...) or upload via POST /v1/media (grad://media/med_...).`,
           );
         }
         const match = IMAGE_DATA_URI_RE.exec(url);
@@ -211,7 +317,7 @@ export const validateMessagesMedia = (
         if (!isRecord(audio)) {
           throw invalid(
             "invalid_media",
-            `${partWhere}: input_audio must be an object with 'data' and 'format'.`,
+            `${partWhere}: input_audio must be an object with 'format' and either 'data' or 'media_id'.`,
           );
         }
         const format =
@@ -224,13 +330,34 @@ export const validateMessagesMedia = (
             `${partWhere}: unsupported audio format '${format || "(missing)"}'; only 'wav' is supported.`,
           );
         }
-        totalBytes += assertValidBase64(
-          audio.data,
-          partWhere,
-          MAX_AUDIO_BYTES,
-          "audio",
-        );
-        assertWavHeader(audio.data as string, partWhere);
+        const hasData = audio.data !== undefined;
+        const hasMediaId = audio.media_id !== undefined;
+        if (hasData && hasMediaId) {
+          throw invalid(
+            "invalid_media",
+            `${partWhere}: input_audio cannot specify both 'data' and 'media_id'.`,
+          );
+        }
+        if (hasMediaId) {
+          if (
+            typeof audio.media_id !== "string" ||
+            !MEDIA_ID_RE.test(audio.media_id)
+          ) {
+            throw invalid(
+              "invalid_media",
+              `${partWhere}: input_audio.media_id must be a valid media id (med_<24-hex>).`,
+            );
+          }
+          recordMediaRef(mediaIds, audio.media_id, "audio", partWhere);
+        } else {
+          totalBytes += assertValidBase64(
+            audio.data,
+            partWhere,
+            MAX_AUDIO_BYTES,
+            "audio",
+          );
+          assertWavHeader(audio.data as string, partWhere);
+        }
         audios += 1;
         modalities.add("audio");
       }
@@ -239,7 +366,7 @@ export const validateMessagesMedia = (
 
   checkDatumCounts(images, audios, where);
 
-  return { modalities, images, audios, totalBytes };
+  return { modalities, images, audios, totalBytes, mediaIds };
 };
 
 /** Validates explicit `MediaItem[]` attached to a raw-token datum or prompt. */
@@ -248,33 +375,62 @@ export const validateMediaItems = (
   where: string,
 ): MediaSummary => {
   const modalities = new Set<Modality>(["text"]);
+  const mediaIds = new Map<string, MediaKind>();
   let images = 0;
   let audios = 0;
   let totalBytes = 0;
 
   if (!media || media.length === 0) {
-    return { modalities, images, audios, totalBytes };
+    return { modalities, images, audios, totalBytes, mediaIds };
   }
 
   media.forEach((item, idx) => {
     const itemWhere = `${where}.media[${idx}]`;
-    if (item.kind === "image") {
-      totalBytes += assertValidBase64(
-        item.data,
-        itemWhere,
-        MAX_IMAGE_BYTES,
-        "image",
+    const hasData = item.data !== undefined;
+    const hasId = item.media_id !== undefined;
+    if (hasData === hasId) {
+      throw invalid(
+        "invalid_media",
+        `${itemWhere}: provide exactly one of 'data' or 'media_id'.`,
       );
+    }
+    if (item.kind === "image") {
+      if (item.media_id !== undefined) {
+        if (!MEDIA_ID_RE.test(item.media_id)) {
+          throw invalid(
+            "invalid_media",
+            `${itemWhere}: media_id must be a valid media id (med_<24-hex>).`,
+          );
+        }
+        recordMediaRef(mediaIds, item.media_id, "image", itemWhere);
+      } else {
+        totalBytes += assertValidBase64(
+          item.data,
+          itemWhere,
+          MAX_IMAGE_BYTES,
+          "image",
+        );
+      }
       images += 1;
       modalities.add("image");
     } else {
-      totalBytes += assertValidBase64(
-        item.data,
-        itemWhere,
-        MAX_AUDIO_BYTES,
-        "audio",
-      );
-      assertWavHeader(item.data, itemWhere);
+      if (item.media_id !== undefined) {
+        if (!MEDIA_ID_RE.test(item.media_id)) {
+          throw invalid(
+            "invalid_media",
+            `${itemWhere}: media_id must be a valid media id (med_<24-hex>).`,
+          );
+        }
+        recordMediaRef(mediaIds, item.media_id, "audio", itemWhere);
+      } else {
+        totalBytes += assertValidBase64(
+          item.data,
+          itemWhere,
+          MAX_AUDIO_BYTES,
+          "audio",
+        );
+        assertWavHeader(item.data as string, itemWhere);
+      }
       audios += 1;
       modalities.add("audio");
     }
@@ -282,7 +438,7 @@ export const validateMediaItems = (
 
   checkDatumCounts(images, audios, where);
 
-  return { modalities, images, audios, totalBytes };
+  return { modalities, images, audios, totalBytes, mediaIds };
 };
 
 /** Throws `422 unsupported_modality` when any observed modality is not supported by the model. */
@@ -307,6 +463,9 @@ const mergeSummary = (
   opWhere: string,
 ): void => {
   for (const m of part.modalities) target.modalities.add(m);
+  for (const [id, kind] of part.mediaIds) {
+    recordMediaRef(target.mediaIds, id, kind, opWhere);
+  }
   target.images += part.images;
   target.audios += part.audios;
   target.totalBytes += part.totalBytes;
@@ -330,6 +489,7 @@ export const validateTrainerOpMedia = (
     images: 0,
     audios: 0,
     totalBytes: 0,
+    mediaIds: new Map<string, MediaKind>(),
   };
 
   if (type === "forward_backward" || type === "forward" || type === "render") {

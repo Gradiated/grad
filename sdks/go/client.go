@@ -45,6 +45,8 @@ type Client struct {
 	Secrets     *SecretsService
 	Sources     *SourcesService
 	Usage       *UsageService
+	// Media uploads and fetches content-addressed multimodal payloads (`med_...`).
+	Media *MediaService
 	// Trainers start LoRAs you drive op by op (custom training loops).
 	Trainers *TrainersService
 
@@ -331,6 +333,7 @@ func NewClient(opts ...Option) *Client {
 	c.Secrets = &SecretsService{c: c}
 	c.Sources = &SourcesService{c: c}
 	c.Usage = &UsageService{c: c}
+	c.Media = &MediaService{c: c}
 	c.Trainers = &TrainersService{c: c}
 	return c
 }

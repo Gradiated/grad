@@ -2080,3 +2080,34 @@ impl Trainers<'_> {
         .await
     }
 }
+
+/// Content-addressed multimodal media (`POST /v1/media`, `GET /v1/media/{id}`).
+#[derive(Clone, Copy)]
+pub struct Media<'c> {
+    pub(crate) c: &'c Client,
+}
+
+impl Media<'_> {
+    /// Uploads an inline base64-encoded image or WAV audio payload and returns its deduplicated [`MediaObject`].
+    pub async fn upload(&self, req: &UploadMediaRequest) -> Result<MediaObject> {
+        let body = serde_json::to_value(req).map_err(crate::enc)?;
+        get(self.c, Req::post("/v1/media").json(body)).await
+    }
+
+    /// Sniffs (or validates) raw PNG/JPEG/WebP/WAV bytes and uploads them to `POST /v1/media`.
+    pub async fn upload_bytes(&self, bytes: &[u8], mime: Option<&str>) -> Result<MediaObject> {
+        let (kind, resolved, b64) = crate::trainer::prepare_media_upload(bytes, mime)?;
+        self.upload(&UploadMediaRequest {
+            kind,
+            mime: resolved,
+            data: b64,
+        })
+        .await
+    }
+
+    /// Fetches metadata for an uploaded media object (`med_...`).
+    pub async fn get(&self, id: &str) -> Result<MediaObject> {
+        check_path_param("media id", id)?;
+        get(self.c, Req::get(format!("/v1/media/{}", seg(id)))).await
+    }
+}

@@ -846,7 +846,24 @@ MediaItem = TypedDict(
     {
         "kind": "Literal['image', 'audio']",
         "mime": "Literal['image/png', 'image/jpeg', 'image/webp', 'audio/wav']",
-        "data": "str",
+        "data": "NotRequired[str]",
+        "media_id": "NotRequired[str]",
+    },
+)
+
+MediaKind: TypeAlias = "Literal['image', 'audio']"
+
+MediaMime: TypeAlias = "Literal['image/png', 'image/jpeg', 'image/webp', 'audio/wav']"
+
+MediaObject = TypedDict(
+    "MediaObject",
+    {
+        "id": "str",
+        "kind": "MediaKind",
+        "mime": "MediaMime",
+        "size_bytes": "int",
+        "sha256": "str",
+        "created_at": "str",
     },
 )
 
@@ -1459,6 +1476,17 @@ RunPhase: TypeAlias = "Literal['queued', 'waiting_for_compute', 'starting', 'loa
 
 RunStatus: TypeAlias = "Literal['queued', 'running', 'completed', 'failed', 'cancelled', 'stopped_budget', 'stopped_balance']"
 
+SampleChunk = TypedDict(
+    "SampleChunk",
+    {
+        "index": "int",
+        "delta_tokens": "list[int]",
+        "delta_text": "str",
+        "delta_logprobs": "NotRequired[list[float]]",
+        "done": "NotRequired[bool]",
+    },
+)
+
 SampleContinuation = TypedDict(
     "SampleContinuation",
     {
@@ -1486,6 +1514,8 @@ SampleRequest = TypedDict(
         "prompt_logprobs": "NotRequired[bool]",
         "stop": "NotRequired[list[str | int]]",
         "seed": "NotRequired[int]",
+        "stream": "NotRequired[bool]",
+        "weights": "NotRequired[str]",
     },
 )
 
@@ -1596,6 +1626,7 @@ SnapshotSampleRequest = TypedDict(
         "prompt_logprobs": "NotRequired[bool]",
         "stop": "NotRequired[list[str | int]]",
         "seed": "NotRequired[int]",
+        "stream": "NotRequired[bool]",
         "request_key": "str",
         "deadline_s": "NotRequired[int]",
     },
@@ -2012,6 +2043,23 @@ TrainerOp = TypedDict(
     },
 )
 
+TrainerOpChunksRequest = TypedDict(
+    "TrainerOpChunksRequest",
+    {
+        "worker_id": "str",
+        "attempt": "int",
+        "start_seq": "NotRequired[int]",
+        "chunks": "list[SampleChunk]",
+    },
+)
+
+TrainerOpChunksResponse = TypedDict(
+    "TrainerOpChunksResponse",
+    {
+        "accepted": "int",
+    },
+)
+
 TrainerOpError = TypedDict(
     "TrainerOpError",
     {
@@ -2168,6 +2216,10 @@ TrainerWorkerOp = TypedDict(
         "type": "TrainerOpType",
         "request": "dict[str, Any] | None",
         "request_url": "str | None",
+        "media_urls": "NotRequired[dict[str, str]]",
+        "adapter_url": "NotRequired[str | None]",
+        "adapter_key": "NotRequired[str | None]",
+        "adapter_format": "NotRequired[str | None]",
     },
 )
 
@@ -2178,6 +2230,7 @@ TrainerWorkerSampleOp = TypedDict(
         "snapshot_seq": "int",
         "request": "dict[str, Any] | None",
         "request_url": "str | None",
+        "media_urls": "NotRequired[dict[str, str]]",
     },
 )
 
@@ -2227,6 +2280,15 @@ UpdateSourceRequest = TypedDict(
         "max_records_per_sync": "NotRequired[int | None]",
         "max_records_per_day": "NotRequired[int | None]",
         "version_interval": "NotRequired[int]",
+    },
+)
+
+UploadMediaRequest = TypedDict(
+    "UploadMediaRequest",
+    {
+        "kind": "MediaKind",
+        "mime": "MediaMime",
+        "data": "str",
     },
 )
 
@@ -2536,7 +2598,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ImportanceSamplingLoss": frozenset({"scale", "type"}),
     "LinearLoss": frozenset({"scale", "type"}),
     "LogEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
-    "MediaItem": frozenset({"data", "kind", "mime"}),
+    "MediaItem": frozenset({"data", "kind", "media_id", "mime"}),
+    "MediaObject": frozenset({"created_at", "id", "kind", "mime", "sha256", "size_bytes"}),
     "MetricEvent": frozenset({"attempt", "metric", "run_id", "seq", "step", "timestamp", "type"}),
     "MetricPoint": frozenset({"attempt", "cost_usd", "eval_loss", "eval_metrics", "grad_norm", "loss", "lr", "seq", "step", "timestamp", "tokens", "tokens_per_sec"}),
     "MetricPointInput": frozenset({"cost_usd", "eval_loss", "eval_metrics", "grad_norm", "loss", "lr", "step", "timestamp", "tokens", "tokens_per_sec"}),
@@ -2583,8 +2646,9 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RunCounts": frozenset({"by_status", "total"}),
     "RunEventsPage": frozenset({"data", "next_cursor", "run_id", "status", "tail_cursor"}),
     "RunInterruption": frozenset({"at", "attempt", "message", "reason", "resume_step", "step"}),
+    "SampleChunk": frozenset({"delta_logprobs", "delta_text", "delta_tokens", "done", "index"}),
     "SampleContinuation": frozenset({"messages", "preserve_thinking", "thinking", "tokens", "tools"}),
-    "SampleRequest": frozenset({"max_tokens", "num_samples", "prompt_logprobs", "prompts", "seed", "seq", "stop", "temperature", "top_k", "top_logprobs", "top_p"}),
+    "SampleRequest": frozenset({"max_tokens", "num_samples", "prompt_logprobs", "prompts", "seed", "seq", "stop", "stream", "temperature", "top_k", "top_logprobs", "top_p", "weights"}),
     "SampleResult": frozenset({"results", "type"}),
     "SampledAssistantMessage": frozenset({"content", "reasoning_content", "role", "tool_calls"}),
     "SaveStateRequest": frozenset({"metadata", "name", "seq", "ttl_s"}),
@@ -2595,7 +2659,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "Snapshot": frozenset({"created_at", "last_sample_at", "released_at", "seq", "status", "step", "trainer_id"}),
     "SnapshotRequest": frozenset({"seq"}),
     "SnapshotResult": frozenset({"snapshot", "type"}),
-    "SnapshotSampleRequest": frozenset({"deadline_s", "max_tokens", "num_samples", "prompt_logprobs", "prompts", "request_key", "seed", "stop", "temperature", "top_k", "top_logprobs", "top_p"}),
+    "SnapshotSampleRequest": frozenset({"deadline_s", "max_tokens", "num_samples", "prompt_logprobs", "prompts", "request_key", "seed", "stop", "stream", "temperature", "top_k", "top_logprobs", "top_p"}),
     "Source": frozenset({"consecutive_failures", "created_at", "dataset", "id", "last_error", "last_error_at", "last_sync", "last_synced_at", "max_records_per_day", "max_records_per_sync", "next_sync_at", "paused_reason", "pending_full", "pending_records", "provider", "records_today", "sample_rate", "schedule", "status", "updated_at", "version_interval", "workspace_id"}),
     "SourcePageRequest": frozenset({"attempt", "cursor", "worker_id"}),
     "SourcePageResponse": frozenset({"cursor", "has_more", "records"}),
@@ -2626,6 +2690,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrainerNextOpRequest": frozenset({"after_seq", "attempt", "wait_s", "worker_id"}),
     "TrainerNextOpResponse": frozenset({"close", "op", "samples", "snapshots"}),
     "TrainerOp": frozenset({"compute_ms", "created_at", "error", "finished_at", "id", "lane", "request_key", "result", "result_url", "seq", "snapshot_seq", "started_at", "status", "trainer_id", "type", "usage"}),
+    "TrainerOpChunksRequest": frozenset({"attempt", "chunks", "start_seq", "worker_id"}),
+    "TrainerOpChunksResponse": frozenset({"accepted"}),
     "TrainerOpError": frozenset({"code", "message"}),
     "TrainerOpResultRequest": frozenset({"attempt", "checkpoint_id", "compute_ms", "error", "manifest", "prompt_tokens", "result", "sampled_tokens", "status", "step", "tokens", "upload_id", "worker_id"}),
     "TrainerOpResultResponse": frozenset({"accepted"}),
@@ -2639,13 +2705,14 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrainerSampleResultRequest": frozenset({"attempt", "compute_ms", "error", "prompt_tokens", "result", "sampled_tokens", "status", "tokens", "worker_id"}),
     "TrainerUploadRequest": frozenset({"attempt", "kind", "sha256", "size_bytes", "worker_id"}),
     "TrainerUsage": frozenset({"cost_usd", "prompt_tokens", "sampled_tokens", "tokens"}),
-    "TrainerWorkerOp": frozenset({"id", "request", "request_url", "seq", "type"}),
-    "TrainerWorkerSampleOp": frozenset({"id", "request", "request_url", "snapshot_seq"}),
+    "TrainerWorkerOp": frozenset({"adapter_format", "adapter_key", "adapter_url", "id", "media_urls", "request", "request_url", "seq", "type"}),
+    "TrainerWorkerSampleOp": frozenset({"id", "media_urls", "request", "request_url", "snapshot_seq"}),
     "TrainerWorkerStats": frozenset({"gpu_memory_used_bytes", "gpu_utilization", "phase", "tokens_per_second"}),
     "TrajectoryInput": frozenset({"features", "media", "messages", "payload", "tools"}),
     "TrajectoryOutput": frozenset({"payload", "turns"}),
     "UpdateCheckpointRequest": frozenset({"metadata", "ttl_s"}),
     "UpdateSourceRequest": frozenset({"filters", "max_records_per_day", "max_records_per_sync", "sample_rate", "schedule", "version_interval"}),
+    "UploadMediaRequest": frozenset({"data", "kind", "mime"}),
     "UploadTicket": frozenset({"expires_at", "headers", "method", "upload_id", "url"}),
     "UsageGroup": frozenset({"cost_usd", "key", "records", "tokens"}),
     "UsageKindTotal": frozenset({"cost_usd", "kind", "records", "tokens"}),
@@ -2668,6 +2735,8 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "ImportableArtifactFormat": ("peft_lora", "merged_safetensors", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle",),
     "InterruptionReason": ("lease_lost", "compute_reclaimed", "worker_error", "oom",),
     "JobKind": ("train", "import", "eval", "trainer",),
+    "MediaKind": ("image", "audio",),
+    "MediaMime": ("image/png", "image/jpeg", "image/webp", "audio/wav",),
     "Modality": ("text", "image", "audio",),
     "OptimStepObjective": ("sft", "rl", "dpo",),
     "RecipeKind": ("sft", "dpo", "router", "decision", "cartridge", "embedding", "distill", "reward", "grpo",),
@@ -2710,6 +2779,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "get_dataset": ("GET", "/v1/datasets/{name}"),
     "get_eval": ("GET", "/v1/evals/{id}"),
     "get_import": ("GET", "/v1/imports/{id}"),
+    "get_media": ("GET", "/v1/media/{id}"),
     "get_run": ("GET", "/v1/runs/{id}"),
     "get_secret": ("GET", "/v1/secrets/{name}"),
     "get_source": ("GET", "/v1/sources/{id}"),
@@ -2749,6 +2819,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "sample_trainer_snapshot": ("POST", "/v1/trainers/{id}/snapshots/{seq}/sample"),
     "score_dataset": ("POST", "/v1/datasets/{name}/score"),
     "set_secret": ("POST", "/v1/secrets"),
+    "stream_trainer_op": ("GET", "/v1/trainers/{id}/ops/{op_id}/stream"),
     "sync_source": ("POST", "/v1/sources/{id}/sync"),
     "trainer_export": ("POST", "/v1/trainers/{id}/export"),
     "trainer_forward": ("POST", "/v1/trainers/{id}/forward"),
@@ -2760,6 +2831,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "trainer_snapshot": ("POST", "/v1/trainers/{id}/snapshot"),
     "update_checkpoint": ("PATCH", "/v1/checkpoints/{id}"),
     "update_source": ("PATCH", "/v1/sources/{id}"),
+    "upload_media": ("POST", "/v1/media"),
     "wait_trainer_ops": ("POST", "/v1/trainers/{id}/ops/wait"),
 }
 """Public operationId (snake_case) -> (HTTP method, path template)."""
@@ -2891,6 +2963,10 @@ class GeneratedApiClient:
     def get_import(self, id: str, *, timeout: float | None = None) -> ImportJob:
         """Get a dataset import job."""
         return cast("ImportJob", self._t.request("GET", f"/v1/imports/{quote_path_param(id, 'id')}", timeout=timeout))
+
+    def get_media(self, id: str, *, timeout: float | None = None) -> MediaObject:
+        """Get metadata for an uploaded media blob."""
+        return cast("MediaObject", self._t.request("GET", f"/v1/media/{quote_path_param(id, 'id')}", timeout=timeout))
 
     def get_run(self, id: str, *, timeout: float | None = None) -> Run:
         """Get a training run."""
@@ -3053,6 +3129,15 @@ class GeneratedApiClient:
         """Create or replace a workspace secret (the value is write-only)."""
         return cast("Secret", self._t.request("POST", "/v1/secrets", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
+    def stream_trainer_op(self, id: str, op_id: str, *, timeout: float | None = None) -> Any:
+        """Stream incremental token deltas of a sample op as Server-Sent Events."""
+        return self._t.request("GET", f"/v1/trainers/{quote_path_param(id, 'id')}/ops/{quote_path_param(op_id, 'op_id')}/stream", timeout=timeout)
+
+    def stream_trainer_op_stream(self, id: str, op_id: str, *, timeout: float | None = None, last_event_id: str | None = None) -> Response:
+        """Stream incremental token deltas of a sample op as Server-Sent Events (Server-Sent Events stream, resumed after `last_event_id`; read or close the response)."""
+        headers = {"Last-Event-ID": last_event_id} if last_event_id is not None else None
+        return self._t.stream("GET", f"/v1/trainers/{quote_path_param(id, 'id')}/ops/{quote_path_param(op_id, 'op_id')}/stream", accept="text/event-stream", headers=headers, timeout=timeout)
+
     def sync_source(self, id: str, body: SyncSourceRequest | Mapping[str, Any] | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> ImportJob:
         """Sync now: queue an import of new traces and scores (returns the running one if a sync is in progress)."""
         return cast("ImportJob", self._t.request("POST", f"/v1/sources/{quote_path_param(id, 'id')}/sync", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
@@ -3096,6 +3181,10 @@ class GeneratedApiClient:
     def update_source(self, id: str, body: UpdateSourceRequest | Mapping[str, Any], *, timeout: float | None = None) -> Source:
         """Change a source's filters, sampling, record caps or schedule (from its next sync)."""
         return cast("Source", self._t.request("PATCH", f"/v1/sources/{quote_path_param(id, 'id')}", json_body=body, timeout=timeout))
+
+    def upload_media(self, body: UploadMediaRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> MediaObject:
+        """Upload a content-addressed image or WAV audio blob for multimodal trainer ops."""
+        return cast("MediaObject", self._t.request("POST", "/v1/media", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def wait_trainer_ops(self, id: str, body: WaitTrainerOpsRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> WaitTrainerOpsResponse:
         """Long-poll many ops (either lane): the finished ones among ids, as soon as there is one."""

@@ -930,11 +930,32 @@ export type LossSpec = {
   topK?: number | undefined;
 };
 
-/** Inline base64-encoded image (`image/png`, `image/jpeg`, `image/webp`) or WAV audio (`audio/wav`) payload aligned with expanded media placeholder tokens in `tokens`. */
+/** Inline base64-encoded (`data`) or uploaded (`media_id`) image (`image/png`, `image/jpeg`, `image/webp`) or WAV audio (`audio/wav`) payload aligned with expanded media placeholder tokens in `tokens`. */
 export interface MediaItem {
   kind: "image" | "audio";
   mime: "image/png" | "image/jpeg" | "image/webp" | "audio/wav";
-  data: string;
+  data?: string | undefined;
+  /** Content-addressed media upload id (`med_...` from `POST /v1/media`); mutually exclusive with `data`. */
+  mediaId?: string | undefined;
+}
+
+export type MediaKind = "image" | "audio";
+
+export const MediaKindValues = ["image", "audio"] as const;
+
+export type MediaMime = "image/png" | "image/jpeg" | "image/webp" | "audio/wav";
+
+export const MediaMimeValues = ["image/png", "image/jpeg", "image/webp", "audio/wav"] as const;
+
+/** Content-addressed uploaded media blob scoped to the caller's workspace; reference as `grad://media/<id>` in `image_url.url` or `media_id` in `input_audio` / `MediaItem`. */
+export interface MediaObject {
+  /** `med_` and 24 hex. */
+  id: string;
+  kind: MediaKind;
+  mime: MediaMime;
+  sizeBytes: number;
+  sha256: string;
+  createdAt: string;
 }
 
 export interface MetricEvent {
@@ -1557,6 +1578,10 @@ export interface SampleRequest {
   stop?: Array<string | number> | undefined;
   /** Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others). */
   seed?: number | undefined;
+  /** Emit incremental token deltas to `GET /v1/trainers/{id}/ops/{op_id}/stream` (SSE) while generating. Streaming snapshot samples run alone (never coalesced) for minimal time-to-first-token. */
+  stream?: boolean | undefined;
+  /** Weights to sample with (default `"current"`). `"base"` disables the LoRA; `"initial"` uses the starting adapter; `"checkpoint:<id>"` or `"artifact:<id>"` hot-swaps a compatible PEFT LoRA adapter on a `mode: "sample"` session. */
+  weights?: string | undefined;
 }
 
 /** Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest), optional `prompt_logprobs` (float32, length `len(prompt_tokens)`, index 0 is `0.0`, present when `prompt_logprobs: true`), and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages. */
@@ -1677,6 +1702,8 @@ export interface SnapshotSampleRequest {
   stop?: Array<string | number> | undefined;
   /** Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others). */
   seed?: number | undefined;
+  /** Emit incremental token deltas to `GET /v1/trainers/{id}/ops/{op_id}/stream` (SSE) while generating. Streaming snapshot samples run alone (never coalesced) for minimal time-to-first-token. */
+  stream?: boolean | undefined;
   /** Makes the POST idempotent: a resend with the same key and body returns the op it created (200); the same key with another body is `409 request_key_conflict`. */
   requestKey: string;
   /** A sample still queued this long after its POST fails `deadline_exceeded`, unrun and unbilled (a crashed client's turns don't run). */
@@ -2046,6 +2073,13 @@ export interface UpdateSourceRequest {
   maxRecordsPerDay?: number | null | undefined;
   /** Seconds between the dataset versions scheduled syncs commit (default 900). A scheduled sync may fetch every minute; its parts wait, staged, until the interval has passed or enough records are waiting, so a busy source doesn't add a version a minute. 0: every sync commits. Manual and full syncs always commit, and so does removing the schedule or the source, or the source pausing. */
   versionInterval?: number | undefined;
+}
+
+/** Content-addressed image (<= 5 MiB: PNG, JPEG, WebP) or WAV audio (<= 10 MiB) upload. Also accepts raw binary bodies with Content-Type image/png, image/jpeg, image/webp, or audio/wav. */
+export interface UploadMediaRequest {
+  kind: MediaKind;
+  mime: MediaMime;
+  data: string;
 }
 
 export interface UploadTicket {

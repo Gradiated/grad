@@ -682,6 +682,7 @@ export interface RunRepository {
 // --- Artifacts: checkpoints and releases --------------------------------------
 
 export interface CheckpointRecord extends Checkpoint {
+  base_model: string | null;
   storage_key: string;
   expired_at: string | null;
 }
@@ -1408,6 +1409,31 @@ export interface WorkerTokenRepository {
 
 // --- Composition ----------------------------------------------------------------------
 
+export interface MediaRecord {
+  id: string;
+  workspace_id: string;
+  kind: "image" | "audio";
+  mime: "image/png" | "image/jpeg" | "image/webp" | "audio/wav";
+  sha256: string;
+  size_bytes: number;
+  storage_key: string;
+  created_at: string;
+}
+
+export interface MediaRepository {
+  /** Inserts a workspace-scoped media row, or returns the existing row for `(workspaceId, sha256)`. */
+  upsert(input: {
+    workspaceId: string;
+    kind: MediaRecord["kind"];
+    mime: MediaRecord["mime"];
+    sha256: string;
+    sizeBytes: number;
+    storageKey: string;
+  }): Promise<{ media: MediaRecord; created: boolean }>;
+  get(workspaceId: string, id: string): Promise<MediaRecord | null>;
+  getMany(workspaceId: string, ids: readonly string[]): Promise<MediaRecord[]>;
+}
+
 export interface Repositories {
   apiKeys: ApiKeyRepository;
   datasets: DatasetRepository;
@@ -1422,6 +1448,7 @@ export interface Repositories {
   workerTokens: WorkerTokenRepository;
   workspaces: WorkspaceRepository;
   trainers: TrainerRepository;
+  media: MediaRepository;
 }
 
 // --- Trainers ------------------------------------------------------------------
@@ -1494,6 +1521,21 @@ export interface TrainerOpError {
   [key: string]: unknown;
 }
 
+export interface TrainerOpAdapterRef {
+  key: string;
+  storage_key: string;
+  format: "peft_lora" | "trainer_state";
+  checkpoint_id?: string | undefined;
+}
+
+export interface TrainerOpChunkRecord {
+  trainer_id: string;
+  op_id: string;
+  seq: number;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
 export interface TrainerOpRecord {
   trainer_id: string;
   /** Null on the sample lane. */
@@ -1512,6 +1554,10 @@ export interface TrainerOpRecord {
   /** Inline when small; else in storage at request_key (until the op finishes). */
   request: Record<string, unknown> | null;
   request_key: string | null;
+  /** Uploaded `med_...` ids referenced by this op (resolved to presigned URLs on claim). */
+  media_ids: string[] | null;
+  /** Hot-swapped LoRA adapter metadata (resolved to presigned URL on claim). */
+  adapter_ref: TrainerOpAdapterRef | null;
   result: Record<string, unknown> | null;
   result_key: string | null;
   error: TrainerOpError | null;
@@ -1611,6 +1657,8 @@ export interface TrainerRepository {
     requestKey: string | null;
     requestHash: string;
     maxTokens: number;
+    mediaIds?: readonly string[] | null | undefined;
+    adapterRef?: TrainerOpAdapterRef | null | undefined;
   }): Promise<TrainerOpRecord>;
   /** Appends a sample-lane op on snapshot `snapshotSeq`; call with the trainer locked. */
   insertSampleOp(input: {
@@ -1623,6 +1671,7 @@ export interface TrainerRepository {
     requestKey: string | null;
     requestHash: string;
     maxTokens: number;
+    mediaIds?: readonly string[] | null | undefined;
   }): Promise<TrainerOpRecord>;
   getOp(trainerId: string, opId: string): Promise<TrainerOpRecord | null>;
   getOpBySeq(trainerId: string, seq: number): Promise<TrainerOpRecord | null>;
@@ -1741,6 +1790,24 @@ export interface TrainerRepository {
    * per op cleared, its result object's key or null.
    */
   expireResults(cutoff: Date, limit: number): Promise<Array<string | null>>;
+  /** Appends streaming delta chunks for a running op (idempotent when `startSeq` is set). */
+  insertOpChunks(input: {
+    trainerId: string;
+    opId: string;
+    attempt: number;
+    startSeq?: number | undefined;
+    chunks: readonly Record<string, unknown>[];
+    maxChunksPerOp: number;
+  }): Promise<number>;
+  /** Lists streaming delta chunks for an op with `seq > afterSeq`, ascending. */
+  listOpChunks(
+    trainerId: string,
+    opId: string,
+    afterSeq: number,
+    limit: number,
+  ): Promise<TrainerOpChunkRecord[]>;
+  /** Deletes ephemeral streaming chunks older than `cutoff`. */
+  deleteChunksBefore(cutoff: Date, limit: number): Promise<number>;
 }
 
 // --- Workspace lifecycle (Cloud) ---------------------------------------------------

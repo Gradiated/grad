@@ -1,4 +1,4 @@
-import type { ApiKey, ApiKeyScope, CreatedApiKey, TrainableModel, UsageGroupBy, UsageKind, UsageRecord, UsageSummary } from "../generated/models.js";
+import type { ApiKey, ApiKeyScope, CreatedApiKey, MediaObject, TrainableModel, UploadMediaRequest, UsageGroupBy, UsageKind, UsageRecord, UsageSummary } from "../generated/models.js";
 import type { RequestOptions } from "../transport.js";
 import type { Core } from "../core.js";
 import { Paginator } from "../pagination.js";
@@ -77,5 +77,19 @@ export class UsageResource {
       const page = await this.core.api.listUsage({ ...filters, ...(cursor ? { cursor } : {}) }, request);
       return { data: page.data, nextCursor: page.nextCursor };
     }, request.signal);
+  }
+}
+
+export class MediaResource {
+  constructor(private readonly core: Core) {}
+
+  /** Upload a content-addressed image or WAV audio blob (`POST /v1/media`). */
+  upload(body: UploadMediaRequest, options?: RequestOptions): Promise<MediaObject> {
+    return this.core.api.uploadMedia(body, options);
+  }
+
+  /** Fetch metadata for an uploaded media object by `med_...` id. */
+  get(id: string, options?: RequestOptions): Promise<MediaObject> {
+    return this.core.api.getMedia(id, options);
   }
 }

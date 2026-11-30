@@ -9,6 +9,7 @@ import { createApiKeyRepository, createDatasetRepository } from "./core.js";
 import { createDb } from "./db.js";
 import { createEvalRepository } from "./evals.js";
 import { createJobRepository } from "./jobs.js";
+import { createMediaRepository } from "./media.js";
 import { createImportJobRepository, createRunRepository } from "./runs.js";
 import { createTrainerRepository } from "./trainers.js";
 import { createSecretRepository, createSourceRepository } from "./sources.js";
@@ -100,6 +101,7 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
     imports: createImportJobRepository(db, clock),
     runs: createRunRepository(db, clock),
     trainers: createTrainerRepository(db, clock),
+    media: createMediaRepository(db, clock),
     artifacts: createArtifactRepository(db, clock),
     evals: createEvalRepository(db, clock),
     usage: createUsageRepository(db, clock),
@@ -150,7 +152,8 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
                  AND NOT EXISTS (SELECT 1 FROM grad_dataset_parts p WHERE p.key = k.key)
                  AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o WHERE o.request_key = k.key)
                  AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o WHERE o.result_key = k.key)
-                 AND NOT EXISTS (SELECT 1 FROM grad_eval_outputs eo WHERE eo.trajectory_key = k.key)`,
+                 AND NOT EXISTS (SELECT 1 FROM grad_eval_outputs eo WHERE eo.trajectory_key = k.key)
+                 AND NOT EXISTS (SELECT 1 FROM grad_media m WHERE m.storage_key = k.key)`,
               [[...keys]],
             )
           ).map((r) => r.key),

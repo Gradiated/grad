@@ -1,0 +1,488 @@
+"""Tests for Phase 11 Wave 1B trainer features: 32K context + Qwen3.5 vLLM default,
+token-by-token streaming (HFSampler + VLLMSampler + _ChunkSender), content-addressed
+media_id caching/resolution, and warm LoRA checkpoint/artifact hot-swapping."""
+
+from __future__ import annotations
+
+import base64
+import io
+import os
+import socket
+import struct
+import threading
+import types
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+import torch
+
+from helpers import TorchCase
+from test_engine import engine as build_engine
+
+
+def _tiny_png_bytes() -> bytes:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color=(12, 34, 56)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _tiny_wav_bytes() -> bytes:
+    sr = 16000
+    n = int(sr * 0.1)
+    pcm = struct.pack(f"<{n}h", *([0] * n))
+    data_len = len(pcm)
+    fmt = struct.pack("<HHIIHH", 1, 1, sr, sr * 2, 2, 16)
+    riff_size = 4 + (8 + len(fmt)) + (8 + data_len)
+    return b"RIFF" + struct.pack("<I", riff_size) + b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", data_len) + pcm
+
+
+class ContextAndVllmDefaultTests(unittest.TestCase):
+    def test_qwen35_in_default_vllm_allow_archs(self) -> None:
+        from grad_trainer.sampler import DEFAULT_VLLM_ALLOW_ARCHS
+
+        self.assertIn("Qwen3_5ForConditionalGeneration", DEFAULT_VLLM_ALLOW_ARCHS)
+        self.assertIn("Qwen3ForCausalLM", DEFAULT_VLLM_ALLOW_ARCHS)
+
+    def test_text_max_len_caps_at_32768(self) -> None:
+        from grad_trainer.backends import torch_common as tc
+
+        cfg_256k = SimpleNamespace(max_position_embeddings=262144)
+        self.assertEqual(tc.text_max_len(cfg_256k, None), 32768)
+        self.assertEqual(tc.text_max_len(cfg_256k, 16384), 16384)
+        self.assertEqual(tc.text_max_len(cfg_256k, 32768), 32768)
+        cfg_4k = SimpleNamespace(max_position_embeddings=4096)
+        self.assertEqual(tc.text_max_len(cfg_4k, None), 4096)
+
+    def test_vllm_max_model_len_cap_and_env_override(self) -> None:
+        from grad_trainer.errors import RecipeConfigError
+        from grad_trainer.sampler import _vllm_max_model_len
+
+        fake_engine = SimpleNamespace(
+            max_len=32768,
+            lm=SimpleNamespace(config=SimpleNamespace(max_position_embeddings=262144)),
+        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GRAD_VLLM_MAX_MODEL_LEN", None)
+            self.assertEqual(_vllm_max_model_len(fake_engine), 32768)  # type: ignore[arg-type]
+
+        with mock.patch.dict(os.environ, {"GRAD_VLLM_MAX_MODEL_LEN": "12288"}):
+            self.assertEqual(_vllm_max_model_len(fake_engine), 12288)  # type: ignore[arg-type]
+
+        with mock.patch.dict(os.environ, {"GRAD_VLLM_MAX_MODEL_LEN": "0"}):
+            with self.assertRaises(RecipeConfigError):
+                _vllm_max_model_len(fake_engine)  # type: ignore[arg-type]
+
+        with mock.patch.dict(os.environ, {"GRAD_VLLM_MAX_MODEL_LEN": "not-a-number"}):
+            with self.assertRaises(RecipeConfigError):
+                _vllm_max_model_len(fake_engine)  # type: ignore[arg-type]
+
+
+class StreamingTests(TorchCase):
+    def test_incremental_decoder_holds_incomplete_utf8(self) -> None:
+        from grad_trainer.sampler import _IncrementalDecoder
+
+        class _FakeTok:
+            def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+                if ids == [1]:
+                    return "hi \ufffd"
+                if ids == [1, 2]:
+                    return "hi 😀"
+                return ""
+
+        dec = _IncrementalDecoder(_FakeTok())
+        self.assertEqual(dec.push([1], final=False), "hi ")
+        self.assertEqual(dec.push([2], final=True), "😀")
+
+    def test_hf_sampler_streaming_matches_final_result(self) -> None:
+        from grad_trainer.session import Session
+
+        eng = build_engine(work_dir=self.tmpdir() / "hf-stream")
+        try:
+            sess = Session(eng)
+            prompt = eng.prompt_tokens([{"role": "user", "content": "Say hello"}])
+            b64_prompt = {
+                "dtype": "int32",
+                "b64": base64.b64encode(torch.tensor(prompt, dtype=torch.int32).numpy().tobytes()).decode("ascii"),
+            }
+            seen: list[dict[str, Any]] = []
+            outcome = sess.sample(
+                {
+                    "prompts": [{"tokens": b64_prompt}],
+                    "num_samples": 2,
+                    "max_tokens": 8,
+                    "temperature": 0.7,
+                    "top_p": 1.0,
+                    "seed": 42,
+                    "stream": True,
+                },
+                on_chunk=lambda batch: seen.extend(batch),
+            )
+            self.assertTrue(seen, "Expected streaming chunks from HFSampler")
+            samples = outcome.result["results"][0]["samples"]
+            self.assertEqual(len(samples), 2)
+            for idx, sample in enumerate(samples):
+                toks = [t for c in seen if c["index"] == idx for t in c["delta_tokens"]]
+                lps = [lp for c in seen if c["index"] == idx for lp in c["delta_logprobs"]]
+                text = "".join(c["delta_text"] for c in seen if c["index"] == idx)
+                done_flags = [c.get("done", False) for c in seen if c["index"] == idx]
+                self.assertTrue(any(done_flags))
+                final_toks = list(
+                    torch.frombuffer(bytearray(base64.b64decode(sample["tokens"]["b64"])), dtype=torch.int32).tolist()
+                )
+                final_lps = list(
+                    torch.frombuffer(bytearray(base64.b64decode(sample["logprobs"]["b64"])), dtype=torch.float32).tolist()
+                )
+                self.assertEqual(toks, final_toks)
+                self.assertEqual(len(lps), len(final_lps))
+                for a, b in zip(lps, final_lps):
+                    self.assertAlmostEqual(a, b, places=4)
+                self.assertEqual(text, sample["text"])
+
+            # max_tokens == 0 still emits a done chunk cleanly.
+            seen_zero: list[dict[str, Any]] = []
+            sess.sample(
+                {
+                    "prompts": [{"tokens": b64_prompt}],
+                    "num_samples": 1,
+                    "max_tokens": 0,
+                    "temperature": 0.0,
+                    "stream": True,
+                },
+                on_chunk=lambda batch: seen_zero.extend(batch),
+            )
+            self.assertEqual(len(seen_zero), 1)
+            self.assertTrue(seen_zero[0].get("done"))
+        finally:
+            eng.close()
+
+    def test_vllm_worker_delta_streaming_reconstructs_exact_final(self) -> None:
+        from grad_trainer import _vllm_worker as vw
+
+        class _FakeParams:
+            def __init__(self, **kwargs: Any) -> None:
+                for k, v in kwargs.items():
+                    setattr(self, k, v)
+
+        class _FakePrompt:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+        class _FakeEngine:
+            def __init__(self) -> None:
+                self._reqs: dict[str, int] = {}
+
+            def add_request(self, rid: str, prompt: Any, params: Any, lora_request: Any = None) -> None:
+                self._reqs[rid] = 0
+
+            def has_unfinished_requests(self) -> bool:
+                return bool(self._reqs)
+
+            def step(self) -> list[Any]:
+                outs = []
+                for rid in list(self._reqs):
+                    step_i = self._reqs[rid]
+                    self._reqs[rid] = step_i + 1
+                    tok = 100 + step_i
+                    lp = -0.1 * (step_i + 1)
+                    finished = step_i == 5
+                    if finished:
+                        del self._reqs[rid]
+                    outs.append(
+                        SimpleNamespace(
+                            request_id=rid,
+                            finished=finished,
+                            prompt_logprobs=[None, -0.5, -0.4] if step_i == 0 else None,
+                            outputs=[
+                                SimpleNamespace(
+                                    index=0,
+                                    token_ids=[tok],
+                                    logprobs=[lp],
+                                    finish_reason="stop" if finished else None,
+                                )
+                            ],
+                        )
+                    )
+                return outs
+
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        received_deltas: list[dict[str, Any]] = []
+        result_box: list[dict[str, Any]] = []
+
+        def _reader() -> None:
+            while True:
+                msg = vw.recv_msg(parent)
+                if msg.get("type") == "delta":
+                    received_deltas.extend(msg["chunks"])
+                else:
+                    result_box.append(msg)
+                    return
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        try:
+            with mock.patch.object(vw, "_delta_output_kind", return_value="DELTA"):
+                reply = vw._run_sample(
+                    child,
+                    _FakeEngine(),
+                    _FakeParams,
+                    _FakePrompt,
+                    lambda n, i, p: (n, i, p),
+                    {
+                        "req_seq": 7,
+                        "items": [
+                            {
+                                "prompt_tokens": [1, 2, 3],
+                                "num_samples": 1,
+                                "max_tokens": 6,
+                                "temperature": 0.8,
+                                "top_p": 1.0,
+                                "stop_ids": [],
+                                "stop_strings": [],
+                                "prompt_logprobs": True,
+                                "stream": True,
+                            }
+                        ],
+                    },
+                )
+            vw.send_msg(child, reply)
+            t.join(timeout=5.0)
+        finally:
+            parent.close()
+            child.close()
+
+        self.assertTrue(result_box and result_box[0]["ok"])
+        final = result_box[0]["results"][0][0]
+        self.assertEqual(final["tokens"], [100, 101, 102, 103, 104, 105])
+        self.assertEqual(final["finish_reason"], "stop")
+        self.assertEqual(result_box[0]["prompt_logprobs"][0], [0.0, -0.5, -0.4])
+        delta_toks = [tok for c in received_deltas for tok in c["tokens"]]
+        self.assertEqual(delta_toks, [100, 101, 102, 103, 104, 105])
+        self.assertTrue(any(c.get("done") for c in received_deltas))
+
+    def test_chunk_sender_sequences_and_swallows_errors(self) -> None:
+        from grad_trainer.session import _ChunkSender
+
+        posted: list[tuple[str, int, list[dict[str, Any]]]] = []
+
+        def _post(op_id: str, start_seq: int, chunks: list[dict[str, Any]]) -> None:
+            if start_seq == 3:
+                raise RuntimeError("transient post failure")
+            posted.append((op_id, start_seq, chunks))
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            sender = _ChunkSender(pool, _post, "op_1")
+            sender.send([{"index": 0, "delta_tokens": [1], "delta_text": "a"}, {"index": 0, "delta_tokens": [2], "delta_text": "b"}])
+            sender.send([{"index": 0, "delta_tokens": [3], "delta_text": "c"}])
+            sender.send([{"index": 0, "delta_tokens": [4], "delta_text": "d", "done": True}])
+            sender.flush()
+
+        self.assertEqual([(op, seq) for op, seq, _ in posted], [("op_1", 1), ("op_1", 4)])
+
+
+class MediaRefAndCacheTests(unittest.TestCase):
+    def test_media_cache_lru_and_templates_resolution(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.multimodal import MediaCache, MediaItem, make_media_resolver
+        from grad_trainer.templates import render_chat
+
+        png = _tiny_png_bytes()
+        wav = _tiny_wav_bytes()
+        fetches: list[str] = []
+
+        def _fetch(url: str, max_bytes: int) -> bytes:
+            fetches.append(url)
+            if url.endswith("img"):
+                return png
+            return wav
+
+        cache = MediaCache(max_items=2, max_bytes=1024 * 1024)
+        resolver = make_media_resolver(
+            {
+                "med_aaaaaaaaaaaaaaaaaaaaaaaa": "https://s3.local/img",
+                "med_bbbbbbbbbbbbbbbbbbbbbbbb": "https://s3.local/wav",
+            },
+            _fetch,
+            cache=cache,
+        )
+
+        # Resolve image + audio refs via render_chat on gemma4-e@1
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "grad://media/med_aaaaaaaaaaaaaaaaaaaaaaaa"}},
+                    {"type": "input_audio", "input_audio": {"media_id": "med_bbbbbbbbbbbbbbbbbbbbbbbb", "format": "wav"}},
+                    {"type": "text", "text": "describe both"},
+                ],
+            }
+        ]
+        rendered1 = render_chat(messages, template_revision="gemma4-e@1", add_generation_prompt=True, media_resolver=resolver)
+        rendered2 = render_chat(messages, template_revision="gemma4-e@1", add_generation_prompt=True, media_resolver=resolver)
+        self.assertEqual(len(rendered1.media), 2)
+        self.assertEqual(rendered1.media[0].kind, "image")
+        self.assertEqual(rendered1.media[1].kind, "audio")
+        self.assertEqual(rendered2.media[0].raw_bytes, png)
+        # Cached across repeated turns: only fetched once each!
+        self.assertEqual(len(fetches), 2)
+
+        # MediaItem.from_wire accepts media_id and rejects data+media_id together.
+        wire_item = MediaItem.from_wire(
+            {"kind": "image", "mime": "image/png", "media_id": "med_aaaaaaaaaaaaaaaaaaaaaaaa"},
+            where="test",
+            media_resolver=resolver,
+        )
+        self.assertEqual(wire_item.raw_bytes, png)
+        self.assertEqual(len(fetches), 2)
+
+        with self.assertRaises(RecipeDataError):
+            MediaItem.from_wire(
+                {
+                    "kind": "image",
+                    "mime": "image/png",
+                    "media_id": "med_aaaaaaaaaaaaaaaaaaaaaaaa",
+                    "data": base64.b64encode(png).decode("ascii"),
+                },
+                where="test",
+                media_resolver=resolver,
+            )
+
+        with self.assertRaises(RecipeDataError):
+            MediaItem.from_data_uri("grad://media/med_cccccccccccccccccccccccc", where="test", media_resolver=resolver)
+
+
+class HotSwapAdapterTests(TorchCase):
+    def test_adapter_cache_lru_and_hotswap_on_base_and_peft_engines(self) -> None:
+        from grad_trainer.bundles import bundle_directory
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.session import CheckpointExpired, _AdapterCache, failed_op
+
+        # 1. Build a real trained PEFT adapter bundle from a tiny engine.
+        root = self.tmpdir()
+        train_eng = build_engine(work_dir=root / "train-src")
+        adapter_dir = root / "exported-adapter"
+        bundle_path = root / "adapter.grad.tar.gz"
+        try:
+            # Perturb LoRA B weights so the adapter differs measurably from base.
+            with torch.no_grad():
+                for name, p in train_eng.params.items():
+                    if "lora_B" in name:
+                        p.fill_(0.25)
+            train_eng.export_peft(adapter_dir)
+            bundle_directory(
+                adapter_dir,
+                bundle_path,
+                manifest=train_eng.manifest()
+                | {
+                    "kind": "final",
+                    "format": "peft_lora",
+                    "recipe_kind": "sft",
+                    "step": 1,
+                    "provenance": {"source": "trainer", "trainer_id": "trn_test"},
+                },
+            )
+        finally:
+            train_eng.close()
+
+        # 2. Verify _AdapterCache LRU eviction and 0o700 perms.
+        evicted: list[str] = []
+        cache = _AdapterCache(root / "cache", max_entries=2, on_evict=evicted.append)
+        try:
+            def _dl(url: str, dest: Path) -> None:
+                dest.write_bytes(bundle_path.read_bytes())
+
+            p1 = cache.get_or_load("checkpoint:chk_1", "https://s3/1", _dl)
+            p2 = cache.get_or_load("checkpoint:chk_2", "https://s3/2", _dl)
+            # Hit moves chk_1 to MRU; loading chk_3 evicts chk_2.
+            self.assertEqual(cache.get_or_load("checkpoint:chk_1", "https://s3/1", _dl), p1)
+            p3 = cache.get_or_load("artifact:art_3", "https://s3/3", _dl)
+            self.assertEqual(evicted, ["checkpoint:chk_2"])
+            self.assertFalse(p2.exists())
+            self.assertTrue(p1.exists() and p3.exists())
+            self.assertEqual(os.stat(p1).st_mode & 0o777, 0o700)
+
+            # 3. Verify hot-swap on a base-only sample_only LoraEngine (no initial LoRA!).
+            sample_eng = LoraEngine.load(
+                train_eng.resolved.model_id,
+                {"rank": 4, "alpha": 8, "dropout": 0.0},
+                device=torch.device("cpu"),
+                seed=0,
+                adapter_dir=None,
+                sample_only=True,
+                resolved=train_eng.resolved,
+            )
+            try:
+                self.assertEqual(sample_eng.params, {})
+                sample_eng.register_external_adapter("checkpoint:chk_1", p1)
+                prompt = [1, 2, 3, 4]
+                base_out = sample_eng.sample([prompt], num_samples=1, max_tokens=4, temperature=0.0, top_p=1.0, weights="base")[0][0]
+                swap_out = sample_eng.sample([prompt], num_samples=1, max_tokens=4, temperature=0.0, top_p=1.0, weights="checkpoint:chk_1")[0][0]
+                after_out = sample_eng.sample([prompt], num_samples=1, max_tokens=4, temperature=0.0, top_p=1.0, weights="base")[0][0]
+                # Hot-swapped adapter changes logprobs vs base, and base is restored cleanly after!
+                self.assertNotEqual(base_out["logprobs"], swap_out["logprobs"])
+                self.assertEqual(base_out["logprobs"], after_out["logprobs"])
+                self.assertEqual(base_out["tokens"], after_out["tokens"])
+                sample_eng.evict_external_adapter("checkpoint:chk_1")
+            finally:
+                sample_eng.close()
+
+            # 4. Verify hot-swap on a PeftModel sample_only LoraEngine (started with an adapter).
+            peft_sample_eng = LoraEngine.load(
+                train_eng.resolved.model_id,
+                {"rank": 4, "alpha": 8, "dropout": 0.0},
+                device=torch.device("cpu"),
+                seed=0,
+                adapter_dir=adapter_dir,
+                sample_only=True,
+                resolved=train_eng.resolved,
+            )
+            try:
+                peft_sample_eng.register_external_adapter("artifact:art_3", p3)
+                cur_out = peft_sample_eng.sample([[1, 2, 3, 4]], num_samples=1, max_tokens=3, temperature=0.0, top_p=1.0, weights="current")[0][0]
+                ext_out = peft_sample_eng.sample([[1, 2, 3, 4]], num_samples=1, max_tokens=3, temperature=0.0, top_p=1.0, weights="artifact:art_3")[0][0]
+                self.assertEqual(cur_out["tokens"], ext_out["tokens"])
+            finally:
+                peft_sample_eng.close()
+        finally:
+            cache.close()
+
+        # 5. Verify CheckpointExpired maps to error code checkpoint_expired.
+        err = failed_op("sample", CheckpointExpired("expired"), torch.device("cpu"))
+        self.assertEqual(err["code"], "checkpoint_expired")
+
+    def test_vllm_sampler_resolve_external_lora_on_base_only_engine(self) -> None:
+        from grad_trainer.sampler import VLLMSampler
+
+        fake_eng = SimpleNamespace(
+            params={},
+            snapshots={},
+            _external_adapters={"checkpoint:chk_9": Path("/tmp/ext-chk9")},
+            sample_only=True,
+            sample_batch_tokens=4096,
+            device=torch.device("cpu"),
+            work_dir=None,
+        )
+        sampler = VLLMSampler(
+            fake_eng,  # type: ignore[arg-type]
+            python_bin="python3",
+            memory_mode="coresident",
+            gpu_memory_utilization=0.5,
+        )
+        lora1 = sampler._resolve_lora("checkpoint:chk_9")
+        lora2 = sampler._resolve_lora("checkpoint:chk_9")
+        self.assertIsNotNone(lora1)
+        assert lora1 is not None and lora2 is not None
+        self.assertEqual(lora1["id"], lora2["id"])
+        self.assertEqual(lora1["path"], "/tmp/ext-chk9")
+        self.assertIsNone(sampler._resolve_lora("base"))
+        sampler.evict_adapter("checkpoint:chk_9")
+        self.assertNotIn("checkpoint:chk_9", sampler._external_loras)
+
+
+if __name__ == "__main__":
+    unittest.main()

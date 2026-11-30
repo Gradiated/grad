@@ -20,12 +20,15 @@ import signal
 import socket
 import struct
 import sys
+import time
 from typing import Any, Callable, Sequence
 
 MAX_FRAME_BYTES = 64 * 1024 * 1024
 DEFAULT_CUDAGRAPH_CAPTURE_SIZES = [1, 2, 4, 8, 16, 32, 64, 128]
 _REQUIRED_ENGINE_ARGS = ("logprobs_mode", "generation_config")
 _PR_SET_PDEATHSIG = 1
+_STREAM_BATCH_TOKENS = 4
+_STREAM_FLUSH_INTERVAL_S = 0.04
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -142,6 +145,16 @@ def _final_only_output_kind() -> Any:
         return None
 
 
+def _delta_output_kind() -> Any:
+    """Return ``RequestOutputKind.DELTA`` when vLLM exposes it (for low-latency token streaming)."""
+    try:
+        from vllm.sampling_params import RequestOutputKind
+
+        return RequestOutputKind.DELTA
+    except Exception:
+        return None
+
+
 def _build_sampling_params(item: dict[str, Any], sampling_params_cls: Any) -> Any:
     stop_strings = [s for s in (item.get("stop_strings") or []) if s]
     stop_ids = [int(i) for i in (item.get("stop_ids") or [])]
@@ -153,6 +166,7 @@ def _build_sampling_params(item: dict[str, Any], sampling_params_cls: Any) -> An
     num_samples = 1 if greedy else int(item["num_samples"])
     top_logprobs = int(item.get("top_logprobs") or 0)
     want_prompt_logprobs = bool(item.get("prompt_logprobs", False))
+    want_stream = bool(item.get("stream", False))
     base_kwargs: dict[str, Any] = {
         "n": num_samples,
         "max_tokens": int(item["max_tokens"]),
@@ -171,9 +185,11 @@ def _build_sampling_params(item: dict[str, Any], sampling_params_cls: Any) -> An
         "seed": item.get("seed"),
     }
     accepted = _accepted_kwargs(sampling_params_cls)
-    final_only = _final_only_output_kind()
-    if final_only is not None and (accepted is None or "output_kind" in accepted):
-        base_kwargs["output_kind"] = final_only
+    output_kind = _delta_output_kind() if want_stream else _final_only_output_kind()
+    if output_kind is None and want_stream:
+        output_kind = _final_only_output_kind()
+    if output_kind is not None and (accepted is None or "output_kind" in accepted):
+        base_kwargs["output_kind"] = output_kind
     if want_prompt_logprobs:
         base_kwargs["prompt_logprobs"] = 1
     if top_logprobs > 0:
@@ -448,7 +464,9 @@ def _run_sample(
         else None
     )
 
+    delta_kind = _delta_output_kind()
     pending: dict[str, int] = {}
+    stream_states: dict[str, dict[str, Any]] = {}
     finished: list[list[dict[str, Any]] | None] = [None] * len(items)
     prompt_lps: list[list[float] | None] = [None] * len(items)
     any_prompt_lp = any(bool(it.get("prompt_logprobs", False)) for it in items)
@@ -466,25 +484,148 @@ def _run_sample(
             params = _build_sampling_params(item, sampling_params_cls)
             engine.add_request(rid, prompt, params, lora_request=lora_req)
             pending[rid] = idx
+            if bool(item.get("stream", False)):
+                use_delta = delta_kind is not None and getattr(params, "output_kind", None) == delta_kind
+                stream_states[rid] = {
+                    "use_delta": use_delta,
+                    "outputs": {},
+                    "last_emit": time.monotonic(),
+                    "prompt_logprobs": None,
+                }
+
+        def _flush_stream(rid: str, idx: int, *, force: bool) -> None:
+            st = stream_states[rid]
+            item = items[idx]
+            now = time.monotonic()
+            pending_toks = sum(len(acc["buf_tokens"]) for acc in st["outputs"].values())
+            any_done_unsent = any(acc["done"] and not acc["done_sent"] for acc in st["outputs"].values())
+            if not force and pending_toks < _STREAM_BATCH_TOKENS and not any_done_unsent:
+                if pending_toks == 0 or (now - st["last_emit"]) < _STREAM_FLUSH_INTERVAL_S:
+                    return
+            want_n = int(item["num_samples"])
+            greedy_dup = float(item["temperature"]) == 0.0 and want_n > 1
+            chunks: list[dict[str, Any]] = []
+            for out_idx in sorted(st["outputs"]):
+                acc = st["outputs"][out_idx]
+                bt = acc["buf_tokens"]
+                bl = acc["buf_logprobs"]
+                mark_done = bool(acc["done"] and not acc["done_sent"])
+                if not bt and not mark_done:
+                    continue
+                target_indices = range(want_n) if (greedy_dup and out_idx == 0) else (out_idx,)
+                for sample_idx in target_indices:
+                    chunk: dict[str, Any] = {
+                        "item_idx": idx,
+                        "index": sample_idx,
+                        "tokens": list(bt),
+                        "logprobs": list(bl),
+                    }
+                    if mark_done:
+                        chunk["done"] = True
+                    chunks.append(chunk)
+                bt.clear()
+                bl.clear()
+                if mark_done:
+                    acc["done_sent"] = True
+            if chunks:
+                send_msg(sock, {"type": "delta", "req_seq": req_seq, "chunks": chunks})
+                st["last_emit"] = now
 
         while engine.has_unfinished_requests():
             if _poll_abort(sock, req_seq):
                 _abort_pending(engine, pending)
                 return {"ok": False, "aborted": True, "req_seq": req_seq}
             for req_out in engine.step():
-                if getattr(req_out, "finished", False) and req_out.request_id in pending:
-                    idx = pending.pop(req_out.request_id)
-                    item = items[idx]
-                    req_top_lp = int(item.get("top_logprobs") or 0)
+                rid = req_out.request_id
+                if rid not in pending:
+                    continue
+                idx = pending[rid]
+                item = items[idx]
+                req_top_lp = int(item.get("top_logprobs") or 0)
+                st = stream_states.get(rid)
+                if st is not None:
+                    raw_plp = getattr(req_out, "prompt_logprobs", None)
+                    if raw_plp is not None and st["prompt_logprobs"] is None:
+                        st["prompt_logprobs"] = raw_plp
+                    req_finished = bool(getattr(req_out, "finished", False))
+                    for o in sorted(req_out.outputs, key=lambda x: getattr(x, "index", 0)):
+                        out_idx = int(getattr(o, "index", 0))
+                        acc = st["outputs"].setdefault(
+                            out_idx,
+                            {
+                                "tokens": [],
+                                "logprobs": [],
+                                "top_logprobs": [],
+                                "finish_reason": None,
+                                "buf_tokens": [],
+                                "buf_logprobs": [],
+                                "done": False,
+                                "done_sent": False,
+                            },
+                        )
+                        raw_tids = [int(t) for t in o.token_ids]
+                        raw_lps = o.logprobs
+                        if st["use_delta"]:
+                            new_tids = raw_tids
+                            new_raw_lps = raw_lps
+                        else:
+                            prev_n = len(acc["tokens"])
+                            new_tids = raw_tids[prev_n:]
+                            new_raw_lps = raw_lps[prev_n:] if raw_lps is not None else None
+                        if new_tids:
+                            new_lps = _extract_logprobs(new_tids, new_raw_lps)
+                            acc["tokens"].extend(new_tids)
+                            acc["logprobs"].extend(new_lps)
+                            if req_top_lp > 0:
+                                acc["top_logprobs"].extend(
+                                    _extract_top_logprobs(new_tids, new_raw_lps, req_top_lp)
+                                )
+                            acc["buf_tokens"].extend(new_tids)
+                            acc["buf_logprobs"].extend(new_lps)
+                        o_fr = getattr(o, "finish_reason", None)
+                        if o_fr is not None:
+                            acc["finish_reason"] = o_fr
+                            acc["done"] = True
+                        elif req_finished:
+                            acc["done"] = True
+                    _flush_stream(rid, idx, force=req_finished)
+                    if req_finished:
+                        pending.pop(rid)
+                        if bool(item.get("prompt_logprobs", False)):
+                            expected_prompt_tokens = item.get("expanded_prompt_tokens") or item["prompt_tokens"]
+                            prompt_lps[idx] = _extract_prompt_logprobs(
+                                expected_prompt_tokens, st["prompt_logprobs"]
+                            )
+                        group: list[dict[str, Any]] = []
+                        for out_idx in sorted(st["outputs"]):
+                            acc = st["outputs"][out_idx]
+                            entry: dict[str, Any] = {
+                                "tokens": list(acc["tokens"]),
+                                "logprobs": list(acc["logprobs"]),
+                                "finish_reason": "stop" if acc["finish_reason"] == "stop" else "length",
+                            }
+                            if req_top_lp > 0:
+                                entry["top_logprobs"] = list(acc["top_logprobs"])
+                            group.append(entry)
+                        want_n = int(item["num_samples"])
+                        if float(item["temperature"]) == 0.0 and len(group) == 1 and want_n > 1:
+                            group = [dict(group[0]) for _ in range(want_n)]
+                        if len(group) != want_n:
+                            raise RuntimeError(
+                                f"vLLM returned {len(group)} completions for request with num_samples={want_n}."
+                            )
+                        finished[idx] = group
+                elif getattr(req_out, "finished", False):
+                    pending.pop(rid)
                     if bool(item.get("prompt_logprobs", False)):
                         expected_prompt_tokens = item.get("expanded_prompt_tokens") or item["prompt_tokens"]
                         prompt_lps[idx] = _extract_prompt_logprobs(
                             expected_prompt_tokens, getattr(req_out, "prompt_logprobs", None)
                         )
                     ordered = sorted(req_out.outputs, key=lambda o: getattr(o, "index", 0))
-                    group: list[dict[str, Any]] = []
+                    group = []
                     for o in ordered:
-                        entry: dict[str, Any] = {
+                        entry = {
                             "tokens": [int(t) for t in o.token_ids],
                             "logprobs": _extract_logprobs(o.token_ids, o.logprobs),
                             "finish_reason": "stop" if o.finish_reason == "stop" else "length",

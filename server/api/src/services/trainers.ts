@@ -20,7 +20,12 @@ import {
 } from "../contracts/trainers.js";
 import { consoleUrlField, type AppDependencies } from "../deps.js";
 import { ApiError, conflict, forbidden, invalid, notFound } from "../errors.js";
-import { chatMediaAwareTokenBound, validateTrainerOpMedia } from "../media.js";
+import {
+  MAX_MEDIA_BYTES_PER_OP,
+  chatMediaAwareTokenBound,
+  validateTrainerOpMedia,
+  type MediaSummary,
+} from "../media.js";
 import { ObjectExistsError } from "../storage/types.js";
 import { createOnce, type Created } from "../idempotency.js";
 import { TRAINER_MAX_SEQ_LEN } from "../planner.js";
@@ -30,6 +35,8 @@ import type {
   IdempotencyInput,
   JobRow,
   Page,
+  TrainerOpAdapterRef,
+  TrainerOpChunkRecord,
   TrainerOpError,
   TrainerOpRecord,
   TrainerRecord,
@@ -69,6 +76,10 @@ type OpType = (typeof TRAINER_OP_TYPES)[number];
 export const INLINE_PAYLOAD_BYTES = 256 * 1024;
 /** Large results are kept this long after their op finished. */
 const RESULT_TTL_HOURS = 24;
+/** Streaming delta chunks are ephemeral and swept after 1 hour. */
+const CHUNK_TTL_HOURS = 1;
+/** Maximum streaming chunks stored for a single op (hard cap). */
+export const MAX_CHUNKS_PER_OP = 32_768;
 /** A parked trainer closes this long after its last op. */
 const PARKED_DAYS = 7;
 /** Saved states expire like run checkpoints (checkpoint_ttl_days' default). */
@@ -194,6 +205,7 @@ const SNAPSHOT_RELEASED: TrainerOpError = {
 /** What one generate call shares (sample-lane batching): every field but the prompts. */
 const sampleKey = (request: Record<string, unknown>): string | null => {
   if (request.seed !== undefined && request.seed !== null) return null; // a seeded op runs alone
+  if (request.stream === true) return null; // streaming ops never coalesce (minimal TTFT)
   const { prompts: _, ...rest } = request;
   const config: Record<string, unknown> = {
     ...rest,
@@ -300,6 +312,37 @@ export interface TrainerService {
       max_seq_len?: number | undefined;
     },
   ): Promise<void>;
+  /** Verifies trainer + op exist in `workspaceId` and returns the op (for SSE streaming). */
+  getOpRecord(
+    workspaceId: string,
+    id: string,
+    opId: string,
+  ): Promise<TrainerOpRecord>;
+  /** Lists delta chunks after `afterSeq` and the current public op once finished. */
+  pollOpStream(
+    workspaceId: string,
+    id: string,
+    opId: string,
+    afterSeq: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<{
+    chunks: TrainerOpChunkRecord[];
+    op: TrainerOp | null;
+    terminal: boolean;
+  }>;
+  /** Worker: appends streaming delta chunks for a running op. */
+  postOpChunks(
+    principal: AuthPrincipal,
+    id: string,
+    opId: string,
+    body: {
+      worker_id: string;
+      attempt: number;
+      start_seq?: number | undefined;
+      chunks: readonly Record<string, unknown>[];
+    },
+  ): Promise<{ accepted: number }>;
   nextOp(
     principal: AuthPrincipal,
     id: string,
@@ -317,6 +360,10 @@ export interface TrainerService {
       type: OpType;
       request: Record<string, unknown> | null;
       request_url: string | null;
+      media_urls?: Record<string, string> | undefined;
+      adapter_url?: string | null | undefined;
+      adapter_key?: string | null | undefined;
+      adapter_format?: string | null | undefined;
     } | null;
     close: boolean;
     samples: number;
@@ -358,6 +405,7 @@ export interface TrainerService {
       snapshot_seq: number;
       request: Record<string, unknown> | null;
       request_url: string | null;
+      media_urls?: Record<string, string> | undefined;
     }[];
   }>;
   sampleResult(
@@ -542,6 +590,148 @@ export const createTrainerService = (
     return raw && typeof raw === "object" && !Array.isArray(raw)
       ? (raw as Record<string, unknown>)
       : {};
+  };
+
+  /**
+   * Verifies every referenced `media_id` exists in `workspaceId`, matches its
+   * usage kind, and stays within `MAX_MEDIA_BYTES_PER_OP`. Returns the unique ids.
+   */
+  const verifyMediaRefs = async (
+    workspaceId: string,
+    summary: MediaSummary,
+    where: string,
+  ): Promise<string[] | null> => {
+    if (summary.mediaIds.size === 0) return null;
+    const ids = [...summary.mediaIds.keys()];
+    const found = await store.media.getMany(workspaceId, ids);
+    const byId = new Map(found.map((m) => [m.id, m]));
+    let totalBytes = summary.totalBytes;
+    for (const [mediaId, expectedKind] of summary.mediaIds) {
+      const rec = byId.get(mediaId);
+      if (!rec) throw notFound("media", mediaId);
+      if (rec.kind !== expectedKind) {
+        throw invalid(
+          "invalid_media",
+          `${where}: media '${mediaId}' has kind '${rec.kind}', expected '${expectedKind}'.`,
+        );
+      }
+      totalBytes += rec.size_bytes;
+    }
+    if (totalBytes > MAX_MEDIA_BYTES_PER_OP) {
+      throw invalid(
+        "media_too_large",
+        `${where}: total media (${totalBytes} bytes) exceeds the ${MAX_MEDIA_BYTES_PER_OP}-byte per-op limit.`,
+      );
+    }
+
+    return ids;
+  };
+
+  /** Presigns GET URLs for `mediaIds` owned by `workspaceId` (for worker op claims). */
+  const presignMediaUrls = async (
+    workspaceId: string,
+    mediaIds: readonly string[] | null,
+  ): Promise<Record<string, string> | undefined> => {
+    if (!mediaIds || mediaIds.length === 0) return undefined;
+    const found = await store.media.getMany(workspaceId, mediaIds);
+    const byId = new Map(found.map((m) => [m.id, m]));
+    const urls: Record<string, string> = {};
+    for (const id of mediaIds) {
+      const rec = byId.get(id);
+      if (!rec) throw notFound("media", id);
+      urls[id] = await uploads.downloadUrl(rec.storage_key, URL_SECONDS);
+    }
+
+    return urls;
+  };
+
+  /**
+   * Resolves hot-swapped `weights` (`checkpoint:<id>` / `artifact:<id>`) on a
+   * `mode: "sample"` trainer; returns null for `current` / `base` / `initial`.
+   */
+  const resolveSampleAdapter = async (
+    t: TrainerRecord,
+    rawWeights: unknown,
+  ): Promise<TrainerOpAdapterRef | null> => {
+    if (typeof rawWeights !== "string") return null;
+    if (
+      rawWeights === "current" ||
+      rawWeights === "base" ||
+      rawWeights === "initial"
+    ) {
+      return null;
+    }
+    if (t.mode !== "sample") {
+      throw invalid(
+        "invalid_weights",
+        `Hot-swapping weights '${rawWeights}' on sample is only supported on mode="sample" trainers (create one with mode="sample" or client.open_sampler(...)).`,
+      );
+    }
+    if (rawWeights.startsWith("checkpoint:")) {
+      const ckptId = rawWeights.slice("checkpoint:".length);
+      const ckpt = await store.artifacts.getCheckpoint(t.workspace_id, ckptId);
+      if (!ckpt) throw notFound("checkpoint", ckptId);
+      if (isCheckpointExpired(ckpt, clock.now().getTime())) {
+        throw new ApiError(
+          410,
+          "checkpoint_expired",
+          "Checkpoint expired",
+          `Checkpoint '${ckpt.id}' expired at ${ckpt.expires_at ?? ckpt.expired_at} and is no longer available.`,
+        );
+      }
+      const isTrainerState = ckpt.trainer_id !== null;
+      const fmt = ckpt.format ?? (ckpt.metadata.format as string | undefined);
+      if (!isTrainerState && fmt !== "peft_lora") {
+        throw invalid(
+          "incompatible_adapter",
+          `Checkpoint '${ckpt.id}' has format '${fmt ?? "unknown"}'; sample hot-swap requires a peft_lora or trainer_state checkpoint.`,
+        );
+      }
+      const ckptModel =
+        ckpt.base_model ||
+        (typeof ckpt.metadata.model === "string" ? ckpt.metadata.model : "");
+      if (ckptModel !== t.model) {
+        throw invalid(
+          "incompatible_base_model",
+          `Checkpoint '${ckpt.id}' was trained on '${ckptModel}', which does not match this session's base model '${t.model}'.`,
+        );
+      }
+
+      return {
+        key: `checkpoint:${ckpt.id}`,
+        storage_key: ckpt.storage_key,
+        format: isTrainerState ? "trainer_state" : "peft_lora",
+        checkpoint_id: ckpt.id,
+      };
+    }
+    if (rawWeights.startsWith("artifact:")) {
+      const artRef = rawWeights.slice("artifact:".length);
+      const artifact = await store.artifacts.get(t.workspace_id, artRef);
+      if (!artifact) throw notFound("artifact", artRef);
+      if (artifact.format !== "peft_lora") {
+        throw invalid(
+          "incompatible_adapter",
+          `Artifact '${artifact.id}' is '${artifact.format}'; sample hot-swap requires a 'peft_lora' artifact.`,
+        );
+      }
+      if (artifact.base_model !== t.model) {
+        throw invalid(
+          "incompatible_base_model",
+          `Artifact '${artifact.id}' is for base model '${artifact.base_model}', which does not match this session's base model '${t.model}'.`,
+        );
+      }
+
+      return {
+        key: `artifact:${artifact.id}`,
+        storage_key: artifact.storage_key,
+        format: "peft_lora",
+      };
+    }
+
+    throw invalid(
+      "invalid_weights",
+      `Unsupported sample weights '${rawWeights}'.`,
+    );
   };
 
   /** Public trainers, with the queue's view for the queued ones. */
@@ -1232,12 +1422,15 @@ export const createTrainerService = (
         );
       }
       const hash = sha256(raw);
-      validateTrainerOpMedia(
+      const mediaSummary = validateTrainerOpMedia(
         t0.model,
         catalog.find(t0.model)?.modalities ?? ["text"],
         type,
         body,
       );
+      const mediaIds = await verifyMediaRefs(workspaceId, mediaSummary, type);
+      const adapterRef =
+        type === "sample" ? await resolveSampleAdapter(t0, body.weights) : null;
       const maxTokens = worstTokens(t0, type, body);
       if (
         maxTokens > 0 &&
@@ -1249,6 +1442,9 @@ export const createTrainerService = (
         );
       }
       const { seq, ...request } = body;
+      if (adapterRef) {
+        request.weights = adapterRef.key;
+      }
       if (type === "optim_step" && request.lr === "auto") {
         const objective =
           typeof request.objective === "string" ? request.objective : "sft";
@@ -1337,6 +1533,8 @@ export const createTrainerService = (
             requestKey,
             requestHash: hash,
             maxTokens,
+            mediaIds,
+            adapterRef,
           });
           if (type === "snapshot")
             await store.trainers.insertSnapshot(t.id, seq);
@@ -1366,6 +1564,72 @@ export const createTrainerService = (
           }
         }
       }
+    },
+
+    getOpRecord: async (workspaceId, id, opId) => {
+      const t = await load(workspaceId, id);
+      const op = await store.trainers.getOp(t.id, opId);
+      if (!op) throw notFound("trainer_op", opId);
+
+      return op;
+    },
+
+    pollOpStream: async (
+      workspaceId,
+      id,
+      opId,
+      afterSeq,
+      timeoutMs,
+      signal,
+    ) => {
+      const t = await load(workspaceId, id);
+      const check = async () => {
+        const chunks = await store.trainers.listOpChunks(
+          t.id,
+          opId,
+          afterSeq,
+          256,
+        );
+        const op = await store.trainers.getOp(t.id, opId);
+        if (!op) throw notFound("trainer_op", opId);
+        const terminal = op.status === "done" || op.status === "failed";
+        if (chunks.length > 0 || terminal) {
+          return {
+            chunks,
+            op: terminal ? await publicOp(op) : null,
+            terminal,
+          };
+        }
+
+        return null;
+      };
+
+      return (
+        (await signals.waitFor(t.id, timeoutMs, check, signal)) ?? {
+          chunks: [],
+          op: null,
+          terminal: false,
+        }
+      );
+    },
+
+    postOpChunks: async (principal, id, opId, body) => {
+      leased(principal, id, await store.jobs.getById(id), body);
+      const op = await store.trainers.getOp(id, opId);
+      if (!op) throw notFound("trainer_op", opId);
+      if (op.status !== "running" || op.attempt !== body.attempt) {
+        return { accepted: 0 };
+      }
+      const accepted = await store.trainers.insertOpChunks({
+        trainerId: id,
+        opId,
+        attempt: body.attempt,
+        startSeq: body.start_seq,
+        chunks: body.chunks,
+        maxChunksPerOp: MAX_CHUNKS_PER_OP,
+      });
+
+      return { accepted };
     },
 
     getOp: async (workspaceId, id, opId, waitS, signal) => {
@@ -1482,11 +1746,16 @@ export const createTrainerService = (
         ...request
       } = body;
       const hash = sha256(raw);
-      validateTrainerOpMedia(
+      const mediaSummary = validateTrainerOpMedia(
         t0.model,
         catalog.find(t0.model)?.modalities ?? ["text"],
         "sample",
         request,
+      );
+      const mediaIds = await verifyMediaRefs(
+        workspaceId,
+        mediaSummary,
+        "sample",
       );
       const maxTokens = worstTokens(t0, "sample", request);
       if ((await deps.billing.canContinue?.(workspaceId)) === false) {
@@ -1562,6 +1831,7 @@ export const createTrainerService = (
             requestKey,
             requestHash: hash,
             maxTokens,
+            mediaIds,
           });
           await store.trainers.updateSnapshot(t.id, snapshotSeq, {
             last_sample_at: now.toISOString(),
@@ -1650,19 +1920,62 @@ export const createTrainerService = (
         (x) => x.seq,
       );
       const op = answer?.op;
+      let workerOp: {
+        id: string;
+        seq: number;
+        type: OpType;
+        request: Record<string, unknown> | null;
+        request_url: string | null;
+        media_urls?: Record<string, string> | undefined;
+        adapter_url?: string | null | undefined;
+        adapter_key?: string | null | undefined;
+        adapter_format?: string | null | undefined;
+      } | null = null;
+      if (op) {
+        const t = await loadById(id);
+        const mediaUrls = await presignMediaUrls(t.workspace_id, op.media_ids);
+        let adapterUrl: string | undefined;
+        let adapterKey: string | undefined;
+        let adapterFormat: string | undefined;
+        if (op.adapter_ref) {
+          let expired = false;
+          if (op.adapter_ref.checkpoint_id) {
+            const ckpt = await store.artifacts.getCheckpoint(
+              t.workspace_id,
+              op.adapter_ref.checkpoint_id,
+            );
+            expired = !ckpt || isCheckpointExpired(ckpt, clock.now().getTime());
+          }
+          adapterUrl = expired
+            ? undefined
+            : await uploads.downloadUrl(
+                op.adapter_ref.storage_key,
+                URL_SECONDS,
+              );
+          adapterKey = op.adapter_ref.key;
+          adapterFormat = op.adapter_ref.format;
+        }
+        workerOp = {
+          id: op.id,
+          seq: op.seq as number,
+          type: op.type as OpType,
+          request: op.request,
+          request_url: op.request_key
+            ? await uploads.downloadUrl(op.request_key, URL_SECONDS)
+            : null,
+          ...(mediaUrls ? { media_urls: mediaUrls } : {}),
+          ...(op.adapter_ref
+            ? {
+                adapter_url: adapterUrl ?? null,
+                adapter_key: adapterKey ?? null,
+                adapter_format: adapterFormat ?? null,
+              }
+            : {}),
+        };
+      }
 
       return {
-        op: op
-          ? {
-              id: op.id,
-              seq: op.seq as number,
-              type: op.type as OpType,
-              request: op.request,
-              request_url: op.request_key
-                ? await uploads.downloadUrl(op.request_key, URL_SECONDS)
-                : null,
-            }
-          : null,
+        op: workerOp,
         close: answer?.close ?? false,
         samples: answer?.samples ?? 0,
         snapshots,
@@ -1704,16 +2017,25 @@ export const createTrainerService = (
         );
       });
 
+      const trainerRow = ops.length > 0 ? await loadById(id) : null;
+
       return {
         ops: await Promise.all(
-          ops.map(async (op) => ({
-            id: op.id,
-            snapshot_seq: op.snapshot_seq as number,
-            request: op.request,
-            request_url: op.request_key
-              ? await uploads.downloadUrl(op.request_key, URL_SECONDS)
-              : null,
-          })),
+          ops.map(async (op) => {
+            const mediaUrls = trainerRow
+              ? await presignMediaUrls(trainerRow.workspace_id, op.media_ids)
+              : undefined;
+
+            return {
+              id: op.id,
+              snapshot_seq: op.snapshot_seq as number,
+              request: op.request,
+              request_url: op.request_key
+                ? await uploads.downloadUrl(op.request_key, URL_SECONDS)
+                : null,
+              ...(mediaUrls ? { media_urls: mediaUrls } : {}),
+            };
+          }),
         ),
       };
     },
@@ -2259,6 +2581,10 @@ export const createTrainerService = (
         500,
       );
       await deleteQuietly(keys);
+      await store.trainers.deleteChunksBefore(
+        new Date(now.getTime() - CHUNK_TTL_HOURS * 3_600_000),
+        5_000,
+      );
 
       return keys.length;
     },

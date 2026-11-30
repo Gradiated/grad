@@ -27,13 +27,16 @@ import builtins
 import concurrent.futures
 import contextlib
 import importlib
+import json
 import numbers
 import sys
 import threading
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
+
+import httpx
 
 from ._errors import (
     APIConnectionError,
@@ -45,8 +48,9 @@ from ._errors import (
     TrainerOpError,
     WaitTimeoutError,
 )
-from ._models import APIObject, Artifact, AttrDict, Page, _attrdict
-from ._resources import DEFAULT_WAIT_TIMEOUT, _Resource
+from ._models import APIObject, Artifact, AttrDict, Checkpoint, Page, _attrdict
+from ._resources import DEFAULT_WAIT_TIMEOUT, SSE_READ_TIMEOUT, _Resource
+from ._transport import SSEDecoder, iter_sse
 from .media import Audio, Image, MediaItem, coerce_media_item, extract_prompt_media
 from .records import PreferencePair, Record, Trajectory
 from .specs import AdamWSpec, AdapterSpec, losses
@@ -66,7 +70,9 @@ __all__ = [
     "RenderResult",
     "RenderedDatum",
     "Sample",
+    "SampleDelta",
     "SampleResult",
+    "SampleStream",
     "SampledPrompt",
     "SamplingClient",
     "SaveStateResult",
@@ -675,6 +681,185 @@ class Future(Generic[T]):
 # --------------------------------------------------------------------------- snapshots
 
 
+@dataclass(frozen=True)
+class SampleDelta:
+    """One incremental token chunk from ``sample_stream(...)``."""
+
+    index: int
+    text: str
+    tokens: builtins.list[int]
+    logprobs: builtins.list[float] = field(default_factory=list)
+    done: bool = False
+    seq: int = 0
+
+
+class SampleStream:
+    """Live token-by-token SSE stream for a streaming ``sample`` op.
+
+    Iterate over ``stream`` to receive :class:`SampleDelta` chunks as the worker generates
+    tokens, then call ``stream.result()`` for the exact final :class:`SampleResult` (including
+    exact ``tokens``, ``logprobs``, ``prompt_tokens``, and parsed ``message``).
+    """
+
+    def __init__(self, trainer: Trainer, future: Future[SampleResult], *, timeout: float | None = None) -> None:
+        self._trainer = trainer
+        self._future = future
+        self._timeout = timeout
+        self._closed = False
+        self._exhausted = False
+        self._resp: httpx.Response | None = None
+
+    @property
+    def op_id(self) -> str | None:
+        return self._future.op_id
+
+    @property
+    def future(self) -> Future[SampleResult]:
+        return self._future
+
+    def __enter__(self) -> SampleStream:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._closed = True
+        resp = self._resp
+        self._resp = None
+        if resp is not None:
+            with contextlib.suppress(Exception):
+                resp.close()
+
+    def __iter__(self) -> Iterator[SampleDelta]:
+        if self._exhausted:
+            return
+        self._exhausted = True
+        # If the initial POST itself failed, surface it right away.
+        if self._future._done and self._future._error is not None:
+            raise self._future._error
+        op_id = self._future.op_id
+        if not op_id:
+            self._future.result(timeout=self._timeout)
+            return
+        client = self._trainer._need_client()
+        clock = client._transport.clock
+        deadline = None if self._timeout is None else clock.monotonic() + self._timeout
+        last_seq: int | None = None
+        failures = 0
+        connected = False
+        try:
+            while not self._closed:
+                read_timeout = SSE_READ_TIMEOUT
+                if deadline is not None:
+                    rem = deadline - clock.monotonic()
+                    if rem <= 0:
+                        raise WaitTimeoutError(f"Sample stream for op {op_id} timed out.", resource=self._trainer)
+                    read_timeout = min(read_timeout, max(1.0, rem))
+                try:
+                    resp = client.wire.stream_trainer_op_stream(
+                        self._trainer.id,
+                        op_id,
+                        last_event_id=None if last_seq is None else str(last_seq),
+                        timeout=read_timeout,
+                    )
+                except (APIConnectionError, GradAPIError) as exc:
+                    if not connected or not _transient(exc) or failures >= 10:
+                        raise
+                    failures += 1
+                    clock.sleep(min(2.0, 0.25 * failures))
+                    continue
+                self._resp = resp
+                connected = True
+                try:
+                    for sse in iter_sse(resp.iter_lines(), SSEDecoder()):
+                        if self._closed:
+                            return
+                        if not sse.data:
+                            continue
+                        payload = json.loads(sse.data)
+                        ev_name = sse.event or "delta"
+                        if ev_name == "delta":
+                            seq_val = int(sse.id) if sse.id and sse.id.isdigit() else (0 if last_seq is None else last_seq + 1)
+                            if last_seq is not None and seq_val <= last_seq:
+                                continue
+                            last_seq = seq_val
+                            failures = 0
+                            yield SampleDelta(
+                                index=int(payload.get("index", 0)),
+                                text=str(payload.get("delta_text", "")),
+                                tokens=[int(t) for t in (payload.get("delta_tokens") or [])],
+                                logprobs=[float(x) for x in (payload.get("delta_logprobs") or [])],
+                                done=bool(payload.get("done", False)),
+                                seq=seq_val,
+                            )
+                        elif ev_name == "done":
+                            if isinstance(payload, Mapping):
+                                self._trainer._settle(self._future, payload)
+                            return
+                        elif ev_name == "error":
+                            if isinstance(payload, Mapping):
+                                self._trainer._settle(self._future, payload)
+                            if self._future._error is not None:
+                                raise self._future._error
+                            raise TrainerOpError(payload if isinstance(payload, Mapping) else {"id": op_id, "error": {"code": "op_failed", "message": str(payload)}})
+                except (httpx.TransportError, APIConnectionError):
+                    if self._closed:
+                        return
+                finally:
+                    self._resp = None
+                    with contextlib.suppress(Exception):
+                        resp.close()
+                if self._future._done:
+                    if self._future._error is not None:
+                        raise self._future._error
+                    return
+                failures += 1
+                if failures > 10:
+                    raise APIConnectionError(
+                        f"Lost the sample stream for op {op_id} {failures} times in a row.",
+                        method="GET",
+                        url=client._transport.url(f"/v1/trainers/{self._trainer.id}/ops/{op_id}/stream"),
+                    )
+                clock.sleep(min(2.0, 0.25 * failures))
+        finally:
+            self.close()
+
+    def result(self, timeout: float | None = None) -> SampleResult:
+        """Wait for and return the final :class:`SampleResult` (draining any unread deltas if needed)."""
+        if not self._future._done and not self._exhausted and not self._closed:
+            for _ in self:
+                pass
+        return self._future.result(timeout=self._timeout if timeout is None else timeout)
+
+
+def _sample_weights(weights: Any) -> str | None:
+    if weights is None:
+        return None
+    weights = _resolved(weights)
+    if isinstance(weights, SaveStateResult):
+        ckpt = weights.checkpoint
+        cid = ckpt.id if hasattr(ckpt, "id") else (ckpt.get("id") if isinstance(ckpt, Mapping) else None)
+        if not isinstance(cid, str) or not cid:
+            raise TypeError("SaveStateResult has no checkpoint id.")
+        return f"checkpoint:{cid}"
+    if isinstance(weights, Checkpoint):
+        return f"checkpoint:{weights.id}"
+    if isinstance(weights, ExportResult):
+        art = weights.artifact
+        if art is None:
+            raise TypeError("ExportResult has no artifact.")
+        return f"artifact:{art.id}"
+    if isinstance(weights, Artifact):
+        return f"artifact:{weights.id}"
+    if isinstance(weights, str):
+        return weights
+    raise TypeError(
+        "weights must be 'current', 'base', 'initial', 'checkpoint:<id>', 'artifact:<id>', "
+        f"Checkpoint, Artifact, SaveStateResult, or ExportResult; got {type(weights).__name__}."
+    )
+
+
 def _sample_body(
     prompts: Any,
     max_tokens: int,
@@ -686,6 +871,8 @@ def _sample_body(
     top_k: int | None = None,
     top_logprobs: int | None = None,
     prompt_logprobs: bool = False,
+    weights: Any = None,
+    stream: bool = False,
 ) -> dict[str, Any]:
     if isinstance(prompts, (str, bytes)):
         raise TypeError("sample takes token arrays or chats, not text: pass [{'role': 'user', 'content': ...}].")
@@ -709,6 +896,11 @@ def _sample_body(
         body["stop"] = list(stop)
     if seed is not None:
         body["seed"] = seed
+    resolved_weights = _sample_weights(weights)
+    if resolved_weights is not None:
+        body["weights"] = resolved_weights
+    if stream:
+        body["stream"] = True
     return body
 
 
@@ -811,6 +1003,44 @@ class Snapshot:
         body["request_key"] = request_key or uuid.uuid4().hex
         body["deadline_s"] = int(deadline_s)
         return self.trainer._submit_lane(self.seq, body, self.trainer._sample_decoder(body))
+
+    def sample_stream(
+        self,
+        prompts: Any,
+        *,
+        max_tokens: int,
+        num_samples: int = 1,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int | None = None,
+        top_logprobs: int | None = None,
+        prompt_logprobs: bool = False,
+        stop: Sequence[str | int] | None = None,
+        seed: int | None = None,
+        request_key: str | None = None,
+        deadline_s: int = SAMPLE_DEADLINE_S,
+        timeout: float | None = None,
+    ) -> SampleStream:
+        """Stream token-by-token deltas from this snapshot (returns a :class:`SampleStream`)."""
+        if self._released:
+            raise GradError(f"Snapshot {self.seq} of trainer {self.trainer.id} was released.", code="snapshot_released")
+        body = _sample_body(
+            prompts,
+            max_tokens,
+            num_samples,
+            temperature,
+            top_p,
+            stop,
+            seed,
+            top_k=top_k,
+            top_logprobs=top_logprobs,
+            prompt_logprobs=prompt_logprobs,
+            stream=True,
+        )
+        body["request_key"] = request_key or uuid.uuid4().hex
+        body["deadline_s"] = int(deadline_s)
+        fut = self.trainer._submit_lane(self.seq, body, self.trainer._sample_decoder(body))
+        return SampleStream(self.trainer, fut, timeout=timeout)
 
     def turn(self, request: Any) -> Any:
         """One rollout turn (the policy protocol): the chat on the first turn, then a ``continue``
@@ -1118,14 +1348,17 @@ class Trainer(APIObject):
         prompt_logprobs: bool = False,
         stop: Sequence[str | int] | None = None,
         seed: int | None = None,
+        weights: Any = None,
     ) -> Future[SampleResult]:
         """Sample from the current weights, in op order. ``prompts`` is one prompt or a list of
         them; a prompt is a token array (list, numpy or torch), a ``Datum`` or a chat (a list of
         messages, ``Record(messages=...)`` or ``{"messages": ...}``). ``top_k`` truncates the
         sampling distribution to the top K tokens; ``top_logprobs`` (0–20) returns per-token top-K
         log-probs; ``prompt_logprobs=True`` returns per-prompt-token log-probs (index 0 is 0.0).
-        ``stop`` (strings and token ids) replaces the base's stop tokens. Each result's
-        ``prompt_tokens`` are what to train on (``Datum.from_sample``)."""
+        ``stop`` (strings and token ids) replaces the base's stop tokens. ``weights`` selects
+        ``"current"``, ``"base"``, ``"initial"``, or (on ``mode="sample"`` sessions) a hot-swapped
+        ``"checkpoint:<id>"`` / ``"artifact:<id>"`` (or a :class:`Checkpoint` / :class:`Artifact`).
+        Each result's ``prompt_tokens`` are what to train on (``Datum.from_sample``)."""
         body = _sample_body(
             prompts,
             max_tokens,
@@ -1137,8 +1370,43 @@ class Trainer(APIObject):
             top_k=top_k,
             top_logprobs=top_logprobs,
             prompt_logprobs=prompt_logprobs,
+            weights=weights,
         )
         return self._submit("sample", body, self._sample_decoder(body))
+
+    def sample_stream(
+        self,
+        prompts: Any,
+        *,
+        max_tokens: int,
+        num_samples: int = 1,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int | None = None,
+        top_logprobs: int | None = None,
+        prompt_logprobs: bool = False,
+        stop: Sequence[str | int] | None = None,
+        seed: int | None = None,
+        weights: Any = None,
+        timeout: float | None = None,
+    ) -> SampleStream:
+        """Stream token-by-token deltas from this trainer (returns a :class:`SampleStream`)."""
+        body = _sample_body(
+            prompts,
+            max_tokens,
+            num_samples,
+            temperature,
+            top_p,
+            stop,
+            seed,
+            top_k=top_k,
+            top_logprobs=top_logprobs,
+            prompt_logprobs=prompt_logprobs,
+            weights=weights,
+            stream=True,
+        )
+        fut = self._submit("sample", body, self._sample_decoder(body))
+        return SampleStream(self, fut, timeout=timeout)
 
     def _sample_decoder(self, body: Mapping[str, Any]) -> Callable[[Any], SampleResult]:
         prompt_media = [extract_prompt_media(p) for p in body["prompts"]]
@@ -1694,8 +1962,10 @@ class SamplingClient:
         prompt_logprobs: bool = False,
         stop: Sequence[str | int] | None = None,
         seed: int | None = None,
+        weights: Any = None,
     ) -> Future[SampleResult]:
-        """Sample completions from the loaded weights."""
+        """Sample completions from the loaded or hot-swapped weights (``"base"``,
+        ``"checkpoint:<id>"``, ``"artifact:<id>"``, or a :class:`Checkpoint` / :class:`Artifact`)."""
         return self.trainer.sample(
             prompts,
             max_tokens=max_tokens,
@@ -1707,6 +1977,39 @@ class SamplingClient:
             prompt_logprobs=prompt_logprobs,
             stop=stop,
             seed=seed,
+            weights=weights,
+        )
+
+    def sample_stream(
+        self,
+        prompts: Any,
+        *,
+        max_tokens: int,
+        num_samples: int = 1,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int | None = None,
+        top_logprobs: int | None = None,
+        prompt_logprobs: bool = False,
+        stop: Sequence[str | int] | None = None,
+        seed: int | None = None,
+        weights: Any = None,
+        timeout: float | None = None,
+    ) -> SampleStream:
+        """Stream token-by-token deltas from this sampling session (supports hot-swap ``weights``)."""
+        return self.trainer.sample_stream(
+            prompts,
+            max_tokens=max_tokens,
+            num_samples=num_samples,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            top_logprobs=top_logprobs,
+            prompt_logprobs=prompt_logprobs,
+            stop=stop,
+            seed=seed,
+            weights=weights,
+            timeout=timeout,
         )
 
     def forward(self, data: Any, weights: str | Snapshot = "current", *, temperature: float | None = None) -> Future[ForwardResult]:

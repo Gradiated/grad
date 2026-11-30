@@ -15,9 +15,11 @@ import json
 import re
 import shutil
 import struct
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, Sequence
 
 import numpy as np
 
@@ -47,9 +49,104 @@ MAX_MM_IMAGES_PER_MICROBATCH = 16
 MAX_MM_AUDIOS_PER_MICROBATCH = 8
 
 _IMAGE_DATA_URI_RE = re.compile(r"^data:(image/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/]+={0,2})$")
+MEDIA_ID_RE = re.compile(r"^med_[0-9a-f]{24}$")
+GRAD_MEDIA_URI_RE = re.compile(r"^grad://media/(med_[0-9a-f]{24})$")
 _ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
 _PCM_GUID = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 _IEEE_FLOAT_GUID = b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+
+MediaResolver = Callable[[str, Literal["image", "audio"]], "MediaItem"]
+
+
+class MediaCache:
+    """Thread-safe bounded LRU cache for downloaded `med_...` media blobs."""
+
+    def __init__(self, *, max_bytes: int = 256 * 1024 * 1024, max_items: int = 256) -> None:
+        self._max_bytes = max(1, int(max_bytes))
+        self._max_items = max(1, int(max_items))
+        self._lock = threading.Lock()
+        self._items: OrderedDict[str, MediaItem] = OrderedDict()
+        self._bytes = 0
+
+    def get(self, media_id: str) -> MediaItem | None:
+        with self._lock:
+            item = self._items.get(media_id)
+            if item is not None:
+                self._items.move_to_end(media_id)
+            return item
+
+    def put(self, media_id: str, item: MediaItem) -> None:
+        size = len(item.raw_bytes)
+        if size > self._max_bytes:
+            return
+        with self._lock:
+            prev = self._items.pop(media_id, None)
+            if prev is not None:
+                self._bytes -= len(prev.raw_bytes)
+            while self._items and (
+                len(self._items) >= self._max_items or self._bytes + size > self._max_bytes
+            ):
+                _, evicted = self._items.popitem(last=False)
+                self._bytes -= len(evicted.raw_bytes)
+            self._items[media_id] = item
+            self._bytes += size
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+
+def _detect_media_mime(raw: bytes, kind: Literal["image", "audio"]) -> str:
+    if kind == "audio":
+        return "audio/wav"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    raise RecipeDataError("Downloaded image blob has unrecognized image magic bytes.")
+
+
+def make_media_resolver(
+    media_urls: Mapping[str, str] | None,
+    fetch_bytes: Callable[[str, int], bytes],
+    cache: MediaCache | None = None,
+) -> MediaResolver | None:
+    """Resolve `med_...` references via `cache` and presigned `media_urls`."""
+    if not media_urls and cache is None:
+        return None
+    urls = dict(media_urls or {})
+
+    def _resolve(media_id: str, expected_kind: Literal["image", "audio"]) -> MediaItem:
+        if not MEDIA_ID_RE.match(media_id):
+            raise RecipeDataError(f"Invalid media_id {media_id!r}.")
+        if cache is not None:
+            cached = cache.get(media_id)
+            if cached is not None:
+                if cached.kind != expected_kind:
+                    raise RecipeDataError(
+                        f"media_id '{media_id}' has kind '{cached.kind}', expected '{expected_kind}'."
+                    )
+                return cached
+        url = urls.get(media_id)
+        if not url:
+            raise RecipeDataError(f"Missing presigned download URL for media_id '{media_id}'.")
+        max_bytes = MAX_IMAGE_BYTES if expected_kind == "image" else MAX_AUDIO_BYTES
+        raw = fetch_bytes(url, max_bytes)
+        if not raw:
+            raise RecipeDataError(f"Downloaded media '{media_id}' is empty.")
+        if len(raw) > max_bytes:
+            raise RecipeDataError(
+                f"Downloaded media '{media_id}' ({len(raw)} bytes) exceeds the {max_bytes}-byte limit."
+            )
+        mime = _detect_media_mime(raw, expected_kind)
+        item = MediaItem(kind=expected_kind, mime=mime, raw_bytes=raw)
+        if cache is not None:
+            cache.put(media_id, item)
+        return item
+
+    return _resolve
 
 
 class MediaTruncationError(RecipeDataError):
@@ -92,32 +189,65 @@ class MediaItem:
         }
 
     @classmethod
-    def from_wire(cls, obj: Mapping[str, Any], *, where: str = "media") -> MediaItem:
+    def from_wire(
+        cls,
+        obj: Mapping[str, Any],
+        *,
+        where: str = "media",
+        media_resolver: MediaResolver | None = None,
+    ) -> MediaItem:
         if not isinstance(obj, Mapping):
             raise RecipeDataError(f"{where}: media entry must be an object.")
         kind = obj.get("kind")
         mime = obj.get("mime")
+        has_data = obj.get("data") is not None
+        has_id = obj.get("media_id") is not None
+        if has_data and has_id:
+            raise RecipeDataError(f"{where}: provide either 'data' or 'media_id', not both.")
         if kind == "image":
             if mime == "image/jpg":
                 mime = "image/jpeg"
             if mime not in _ALLOWED_IMAGE_MIMES:
                 raise RecipeDataError(f"{where}: image media requires mime image/png, image/jpeg, or image/webp.")
+            if has_id:
+                mid = str(obj.get("media_id") or "")
+                if media_resolver is None:
+                    raise RecipeDataError(f"{where}: media_id '{mid}' requires a media resolver.")
+                return media_resolver(mid, "image")
             raw = _decode_base64_bounded(obj.get("data"), max_bytes=MAX_IMAGE_BYTES, label="image", where=where)
             return cls(kind="image", mime=str(mime), raw_bytes=raw)
         if kind == "audio":
             if mime != "audio/wav":
                 raise RecipeDataError(f"{where}: audio media requires mime 'audio/wav'.")
+            if has_id:
+                mid = str(obj.get("media_id") or "")
+                if media_resolver is None:
+                    raise RecipeDataError(f"{where}: media_id '{mid}' requires a media resolver.")
+                return media_resolver(mid, "audio")
             raw = _decode_base64_bounded(obj.get("data"), max_bytes=MAX_AUDIO_BYTES, label="audio", where=where)
             return cls(kind="audio", mime="audio/wav", raw_bytes=raw)
         raise RecipeDataError(f"{where}: unsupported media kind {kind!r}; expected 'image' or 'audio'.")
 
     @classmethod
-    def from_data_uri(cls, url: Any, *, where: str = "image_url") -> MediaItem:
+    def from_data_uri(
+        cls,
+        url: Any,
+        *,
+        where: str = "image_url",
+        media_resolver: MediaResolver | None = None,
+    ) -> MediaItem:
         if not isinstance(url, str) or not url:
-            raise RecipeDataError(f"{where}: image_url.url must be a non-empty base64 data URI.")
+            raise RecipeDataError(f"{where}: image_url.url must be a non-empty base64 data URI or grad://media/med_... reference.")
+        if url.startswith("grad://"):
+            media_match = GRAD_MEDIA_URI_RE.match(url)
+            if not media_match:
+                raise RecipeDataError(f"{where}: invalid grad media URI {url!r}; expected 'grad://media/med_<24-hex>'.")
+            if media_resolver is None:
+                raise RecipeDataError(f"{where}: grad media URI '{url}' requires a media resolver.")
+            return media_resolver(media_match.group(1), "image")
         if not url.startswith("data:"):
             raise RecipeDataError(
-                f"{where}: Remote image URLs are not fetched by the server; embed base64 data URIs (data:image/png;base64,...)."
+                f"{where}: Remote image URLs are not fetched by the server; embed base64 data URIs (data:image/png;base64,...) or upload via POST /v1/media."
             )
         match = _IMAGE_DATA_URI_RE.match(url)
         if not match:
@@ -129,12 +259,29 @@ class MediaItem:
         return cls(kind="image", mime=mime, raw_bytes=raw)
 
     @classmethod
-    def from_audio_part(cls, audio: Any, *, where: str = "input_audio") -> MediaItem:
+    def from_audio_part(
+        cls,
+        audio: Any,
+        *,
+        where: str = "input_audio",
+        media_resolver: MediaResolver | None = None,
+    ) -> MediaItem:
         if not isinstance(audio, Mapping):
-            raise RecipeDataError(f"{where}: input_audio must be an object with 'data' and 'format'.")
+            raise RecipeDataError(f"{where}: input_audio must be an object with 'format' and either 'data' or 'media_id'.")
         fmt = str(audio.get("format") or "").strip().lower()
         if fmt != "wav":
             raise RecipeDataError(f"{where}: unsupported audio format {fmt!r}; only 'wav' is supported.")
+        has_data = audio.get("data") is not None
+        has_id = audio.get("media_id") is not None
+        if has_data and has_id:
+            raise RecipeDataError(f"{where}: input_audio cannot specify both 'data' and 'media_id'.")
+        if has_id:
+            mid = str(audio.get("media_id") or "")
+            if not MEDIA_ID_RE.match(mid):
+                raise RecipeDataError(f"{where}: invalid media_id {mid!r}.")
+            if media_resolver is None:
+                raise RecipeDataError(f"{where}: media_id '{mid}' requires a media resolver.")
+            return media_resolver(mid, "audio")
         raw = _decode_base64_bounded(audio.get("data"), max_bytes=MAX_AUDIO_BYTES, label="audio", where=where)
         return cls(kind="audio", mime="audio/wav", raw_bytes=raw)
 
@@ -152,12 +299,20 @@ def check_media_counts(items: Sequence[MediaItem], *, where: str = "datum") -> N
         )
 
 
-def parse_media_list(raw: Any, *, where: str = "media") -> tuple[MediaItem, ...]:
+def parse_media_list(
+    raw: Any,
+    *,
+    where: str = "media",
+    media_resolver: MediaResolver | None = None,
+) -> tuple[MediaItem, ...]:
     if raw is None:
         return ()
     if not isinstance(raw, list):
         raise RecipeDataError(f"{where}: media must be a list of media items.")
-    items = tuple(MediaItem.from_wire(entry, where=f"{where}[{i}]") for i, entry in enumerate(raw))
+    items = tuple(
+        MediaItem.from_wire(entry, where=f"{where}[{i}]", media_resolver=media_resolver)
+        for i, entry in enumerate(raw)
+    )
     check_media_counts(items, where=where)
     return items
 

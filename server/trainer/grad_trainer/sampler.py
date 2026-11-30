@@ -42,19 +42,59 @@ if TYPE_CHECKING:
     from .engine import LoraEngine
 
 Abort = Callable[[], bool] | None
+StreamCallback = Callable[[list[dict[str, Any]]], None] | None
 
 _MiB = 1024**2
 _GiB = 1024**3
 _VLLM_LARGE_GPU_BYTES = 60 * _GiB
 _VLLM_LARGE_GPU_BATCH_TOKENS = 256 * 1024
+_VLLM_DEFAULT_MAX_MODEL_LEN = 32768
 _ABORT_POLL_S = 0.02
 _SHUTDOWN_WAIT_S = 5.0
+_STREAM_BATCH_TOKENS = 4
+_STREAM_FLUSH_INTERVAL_S = 0.04
 
 DEFAULT_VLLM_ALLOW_ARCHS: frozenset[str] = frozenset(
-    {"Qwen3ForCausalLM", "Qwen2ForCausalLM", "LlamaForCausalLM"}
+    {
+        "Qwen3ForCausalLM",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen2ForCausalLM",
+        "LlamaForCausalLM",
+    }
 )
 _FORWARD_WEIGHTS = ("current", "base", "initial")
 _SNAPSHOT_PREFIX = "snapshot:"
+
+
+class _IncrementalDecoder:
+    """Decode a growing token sequence into UTF-8-safe incremental text deltas."""
+
+    def __init__(self, tokenizer: Any) -> None:
+        self._tokenizer = tokenizer
+        self._tokens: list[int] = []
+        self._emitted = ""
+
+    def push(self, new_tokens: Sequence[int], *, final: bool = False) -> str:
+        if new_tokens:
+            self._tokens.extend(int(t) for t in new_tokens)
+        if not self._tokens:
+            return ""
+        full = self._tokenizer.decode(self._tokens, skip_special_tokens=True)
+        if not final and full.endswith("\ufffd"):
+            full = full.rstrip("\ufffd")
+        if len(full) <= len(self._emitted):
+            return ""
+        if full.startswith(self._emitted):
+            delta = full[len(self._emitted) :]
+            self._emitted = full
+            return delta
+        common = 0
+        limit = min(len(full), len(self._emitted))
+        while common < limit and full[common] == self._emitted[common]:
+            common += 1
+        delta = full[common:]
+        self._emitted = full
+        return delta
 
 
 @dataclass(frozen=True)
@@ -71,6 +111,7 @@ class SampleItem:
     top_logprobs: int = 0
     prompt_logprobs: bool = False
     media: tuple[MediaItem, ...] = ()
+    stream: bool = False
 
 
 class Sampler(Protocol):
@@ -80,11 +121,14 @@ class Sampler(Protocol):
         *,
         weights: str,
         abort: Abort = None,
+        on_chunk: StreamCallback = None,
     ) -> list[list[dict[str, Any]]]: ...
 
     def on_train_start(self) -> None: ...
 
     def drop_snapshots(self, keep: set[int]) -> None: ...
+
+    def evict_adapter(self, key: str) -> None: ...
 
     def close(self) -> None: ...
 
@@ -172,6 +216,7 @@ class HFSampler:
         *,
         weights: str,
         abort: Abort = None,
+        on_chunk: StreamCallback = None,
     ) -> list[list[dict[str, Any]]]:
         from transformers import GenerationConfig, LogitsProcessorList, StoppingCriteria, StoppingCriteriaList
         from transformers.generation.stopping_criteria import StopStringCriteria
@@ -195,6 +240,7 @@ class HFSampler:
                 tuple(item.stop_ids),
                 tuple(item.stop_strings),
                 item.seed,
+                bool(item.stream and on_chunk is not None),
             )
             groups.setdefault(key, []).append(idx)
 
@@ -223,6 +269,7 @@ class HFSampler:
                     stop_id_tuple,
                     stop_str_tuple,
                     seed,
+                    streaming,
                 ), indices in groups.items():
                     if max_tokens == 0:
                         if abort is not None and abort():
@@ -240,32 +287,33 @@ class HFSampler:
                                 }
                                 for _ in range(items[idx].num_samples)
                             ]
+                            if streaming and on_chunk is not None:
+                                base_off = sum(items[k].num_samples for k in range(idx))
+                                on_chunk(
+                                    [
+                                        {
+                                            "index": base_off + s_i,
+                                            "delta_tokens": [],
+                                            "delta_text": "",
+                                            "delta_logprobs": [],
+                                            "done": True,
+                                        }
+                                        for s_i in range(items[idx].num_samples)
+                                    ]
+                                )
                         continue
 
                     stop_ids = torch.tensor(list(stop_id_tuple), dtype=torch.long, device=e.device)
                     strings = [s for s in stop_str_tuple if s]
                     stop_strings = StopStringCriteria(e.tokenizer, strings) if strings else None
 
-                    class _Stops(StoppingCriteria):
-                        """Ends a row at its first stop token or string and records where: transformers
-                        sees no EOS, so it neither pads rows nor stops on the checkpoint's own EOS."""
-
-                        def __init__(self, width: int) -> None:
-                            self.width = width
-                            self.ends: dict[int, int] = {}
-
-                        def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> Any:
-                            if abort is not None and abort():
-                                raise OpAborted()
-                            done = torch.isin(input_ids[:, -1], stop_ids)
-                            if stop_strings is not None:
-                                done = done | stop_strings(input_ids[:, self.width :], scores).to(done.device)
-                            for r in done.nonzero().flatten().tolist():
-                                self.ends.setdefault(r, input_ids.shape[1] - self.width)
-                            return done
-
                     flat = [list(items[idx].prompt_tokens) for idx in indices for _ in range(items[idx].num_samples)]
                     flat_media = [items[idx].media for idx in indices for _ in range(items[idx].num_samples)]
+                    flat_sample_idx = [
+                        sum(items[k].num_samples for k in range(idx)) + s_i
+                        for idx in indices
+                        for s_i in range(items[idx].num_samples)
+                    ]
                     order = sorted(range(len(flat)), key=lambda i: (-len(flat[i]), i))
                     out: list[dict[str, Any]] = [{} for _ in flat]
                     has_media = any(flat_media)
@@ -304,8 +352,85 @@ class HFSampler:
                                 extra_inputs = build_mm_inputs(
                                     e.processor, e.lm, left_ids, chunk_media, device=e.device
                                 )
-                            stops = _Stops(width_in)
                             scorer = _SampledLogprobs(temperature, top_p, top_k, top_logprobs)
+                            chunk_indices = [flat_sample_idx[i] for i in chunk]
+
+                            class _Stops(StoppingCriteria):
+                                """Ends a row at its first stop token or string and records where: transformers
+                                sees no EOS, so it neither pads rows nor stops on the checkpoint's own EOS."""
+
+                                def __init__(self, width: int, n_rows: int) -> None:
+                                    self.width = width
+                                    self.ends: dict[int, int] = {}
+                                    self._decoders = (
+                                        [_IncrementalDecoder(e.tokenizer) for _ in range(n_rows)]
+                                        if streaming
+                                        else []
+                                    )
+                                    self._buf_tokens: list[list[int]] = [[] for _ in range(n_rows)]
+                                    self._buf_lps: list[list[float]] = [[] for _ in range(n_rows)]
+                                    self._done_sent: list[bool] = [False] * n_rows
+                                    self._last_emit = time.monotonic()
+
+                                def flush(self, *, force: bool = False) -> None:
+                                    if not streaming or on_chunk is None:
+                                        return
+                                    now = time.monotonic()
+                                    pending_toks = sum(len(b) for b in self._buf_tokens)
+                                    any_newly_done = any(
+                                        (r in self.ends or force) and not self._done_sent[r]
+                                        for r in range(len(self._buf_tokens))
+                                    )
+                                    if not force and pending_toks < _STREAM_BATCH_TOKENS and not any_newly_done:
+                                        if pending_toks == 0 or (now - self._last_emit) < _STREAM_FLUSH_INTERVAL_S:
+                                            return
+                                    batch: list[dict[str, Any]] = []
+                                    for r in range(len(self._buf_tokens)):
+                                        if self._done_sent[r]:
+                                            continue
+                                        is_done = (r in self.ends) or force
+                                        bt = self._buf_tokens[r]
+                                        bl = self._buf_lps[r]
+                                        if not bt and not is_done:
+                                            continue
+                                        delta_text = self._decoders[r].push(bt, final=is_done)
+                                        entry: dict[str, Any] = {
+                                            "index": chunk_indices[r],
+                                            "delta_tokens": list(bt),
+                                            "delta_text": delta_text,
+                                            "delta_logprobs": list(bl),
+                                        }
+                                        if is_done:
+                                            entry["done"] = True
+                                            self._done_sent[r] = True
+                                        batch.append(entry)
+                                        bt.clear()
+                                        bl.clear()
+                                    if batch:
+                                        on_chunk(batch)
+                                        self._last_emit = now
+
+                                def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> Any:
+                                    if abort is not None and abort():
+                                        raise OpAborted()
+                                    prev_ends = set(self.ends)
+                                    done = torch.isin(input_ids[:, -1], stop_ids)
+                                    if stop_strings is not None:
+                                        done = done | stop_strings(input_ids[:, self.width :], scores).to(done.device)
+                                    for r in done.nonzero().flatten().tolist():
+                                        self.ends.setdefault(r, input_ids.shape[1] - self.width)
+                                    if streaming and on_chunk is not None and scorer.last is not None:
+                                        last_toks = input_ids[:, -1].tolist()
+                                        step_lps = scorer.last.gather(-1, input_ids[:, -1:]).squeeze(-1).tolist()
+                                        for r, (tok, lp) in enumerate(zip(last_toks, step_lps)):
+                                            if r in prev_ends or self._done_sent[r]:
+                                                continue
+                                            self._buf_tokens[r].append(int(tok))
+                                            self._buf_lps[r].append(float(lp))
+                                        self.flush(force=False)
+                                    return done
+
+                            stops = _Stops(width_in, len(rows))
                             # generate's own warpers stay off (temperature 1, top_p 1, top_k 0): the scorer
                             # applies them, so what it records is exactly what generate samples from.
                             config = GenerationConfig(
@@ -328,6 +453,7 @@ class HFSampler:
                                 stopping_criteria=StoppingCriteriaList([stops]),
                                 logits_processor=LogitsProcessorList([scorer]),
                             )
+                            stops.flush(force=True)
                             new = result.sequences[:, width:]
                             logprobs = scorer.finish(new)
                             for r, i in enumerate(chunk):
@@ -364,6 +490,9 @@ class HFSampler:
     def drop_snapshots(self, keep: set[int]) -> None:
         return None
 
+    def evict_adapter(self, key: str) -> None:
+        return None
+
     def close(self) -> None:
         return None
 
@@ -381,6 +510,24 @@ def _allowed_vllm_archs() -> frozenset[str]:
 def _model_architectures(engine: LoraEngine) -> list[str]:
     archs = list(getattr(engine.lm.config, "architectures", None) or [])
     return [str(a) for a in archs] if archs else [type(engine.lm).__name__]
+
+
+def _vllm_max_model_len(engine: LoraEngine) -> int:
+    """Cap vLLM ``max_model_len`` safely at ``min(model_max_pos, 32768)`` (respecting
+    ``GRAD_VLLM_MAX_MODEL_LEN`` override) so 256K-config models don't over-allocate KV
+    cache metadata on 80 GB GPUs while supporting 32K sequences."""
+    raw = os.environ.get("GRAD_VLLM_MAX_MODEL_LEN", "").strip()
+    if raw:
+        try:
+            override = int(raw)
+        except ValueError as exc:
+            raise RecipeConfigError(f"GRAD_VLLM_MAX_MODEL_LEN must be a positive integer, not {raw!r}.") from exc
+        if override < 1:
+            raise RecipeConfigError(f"GRAD_VLLM_MAX_MODEL_LEN must be >= 1, not {override}.")
+        model_pos = tc.text_max_len(engine.lm.config, override, cap=override)
+        return min(model_pos, override)
+    model_pos = tc.text_max_len(engine.lm.config, None, cap=_VLLM_DEFAULT_MAX_MODEL_LEN)
+    return min(int(engine.max_len), model_pos, _VLLM_DEFAULT_MAX_MODEL_LEN)
 
 
 _SCRUB_ENV_EXACT = frozenset(
@@ -699,6 +846,7 @@ class VLLMSampler:
         self._next_lora_id = 0
         self._lora_root: Path | None = None
         self._snapshot_loras: dict[int, tuple[int, Path]] = {}
+        self._external_loras: dict[str, tuple[int, Path]] = {}
         self._current_lora: tuple[int, int, Path] | None = None  # (weights_version, lora_id, path)
         self._initial_lora: tuple[int, int, Path] | None = None  # (initial_version, lora_id, path)
         self._finalizer: weakref.finalize | None = None
@@ -757,6 +905,8 @@ class VLLMSampler:
     def _validate_weights(self, weights: str) -> None:
         from .engine import SnapshotReleased
 
+        if weights in getattr(self.engine, "_external_adapters", {}):
+            return
         if weights.startswith(_SNAPSHOT_PREFIX):
             try:
                 seq = int(weights[len(_SNAPSHOT_PREFIX) :])
@@ -774,6 +924,18 @@ class VLLMSampler:
 
     def _resolve_lora(self, weights: str) -> dict[str, Any] | None:
         self._validate_weights(weights)
+        external_adapters = getattr(self.engine, "_external_adapters", {})
+        if weights in external_adapters:
+            ext_path = external_adapters[weights]
+            cached_ext = self._external_loras.get(weights)
+            if cached_ext is not None and cached_ext[1] == ext_path:
+                lid, path = cached_ext
+                return {"id": lid, "name": f"ext-{lid}", "path": str(path)}
+            if cached_ext is not None:
+                self._best_effort_remove_lora(cached_ext[0])
+            lid = self._next_id()
+            self._external_loras[weights] = (lid, ext_path)
+            return {"id": lid, "name": f"ext-{lid}", "path": str(ext_path)}
         if not self.engine.params or weights == "base":
             return None
         if weights == "initial":
@@ -871,6 +1033,7 @@ class VLLMSampler:
             shutil.rmtree(self._lora_root, ignore_errors=True)
             self._lora_root = None
         self._snapshot_loras.clear()
+        self._external_loras.clear()
         self._current_lora = None
         self._initial_lora = None
 
@@ -923,15 +1086,16 @@ class VLLMSampler:
         self._sock = parent_sock
         self._refresh_finalizer()
         try:
+            sample_only = bool(getattr(self.engine, "sample_only", False))
             init_msg: dict[str, Any] = {
                 "cmd": "init",
                 "model": str(self.engine.resolved.path),
                 "dtype": "bfloat16",
                 "lora_dtype": "bfloat16",
-                "max_loras": 2,
-                "max_cpu_loras": 4,
+                "max_loras": 4 if sample_only else 2,
+                "max_cpu_loras": 8 if sample_only else 4,
                 "max_lora_rank": max(64, int(self.engine.lora["rank"])),
-                "max_model_len": int(self.engine.max_len),
+                "max_model_len": _vllm_max_model_len(self.engine),
                 "enable_sleep_mode": self.memory_mode == "sleep",
                 "gpu_memory_utilization": self.gpu_memory_utilization,
             }
@@ -970,7 +1134,13 @@ class VLLMSampler:
             self._fallback = HFSampler(self.engine)
             return False
 
-    def _sample_rpc(self, payload: dict[str, Any], abort: Abort) -> dict[str, Any]:
+    def _sample_rpc(
+        self,
+        payload: dict[str, Any],
+        abort: Abort,
+        *,
+        on_delta: Callable[[list[dict[str, Any]]], None] | None = None,
+    ) -> dict[str, Any]:
         from .engine import OpAborted
 
         sock = self._sock
@@ -989,6 +1159,12 @@ class VLLMSampler:
                 readable, _, _ = select.select([sock], [], [], _ABORT_POLL_S)
                 if readable:
                     reply = _recv_msg(sock)
+                    if reply.get("type") == "delta":
+                        if not abort_sent and on_delta is not None:
+                            raw_chunks = reply.get("chunks")
+                            if isinstance(raw_chunks, list) and raw_chunks:
+                                on_delta(raw_chunks)
+                        continue
                     if abort_sent or reply.get("aborted"):
                         raise OpAborted()
                     if not reply.get("ok"):
@@ -1013,10 +1189,13 @@ class VLLMSampler:
         *,
         weights: str,
         abort: Abort = None,
+        on_chunk: StreamCallback = None,
     ) -> list[list[dict[str, Any]]]:
         from .engine import OpAborted
 
         if self._fallback is not None:
+            if on_chunk is not None:
+                return self._fallback.sample_many(items, weights=weights, abort=abort, on_chunk=on_chunk)
             return self._fallback.sample_many(items, weights=weights, abort=abort)
 
         self._validate_weights(weights)
@@ -1043,6 +1222,20 @@ class VLLMSampler:
                     }
                     for _ in range(item.num_samples)
                 ]
+                if item.stream and on_chunk is not None:
+                    base_off = sum(items[k].num_samples for k in range(idx))
+                    on_chunk(
+                        [
+                            {
+                                "index": base_off + s_i,
+                                "delta_tokens": [],
+                                "delta_text": "",
+                                "delta_logprobs": [],
+                                "done": True,
+                            }
+                            for s_i in range(item.num_samples)
+                        ]
+                    )
             else:
                 active_indices.append(idx)
                 active_items.append(item)
@@ -1064,6 +1257,8 @@ class VLLMSampler:
 
         if not self._ensure_worker_or_fallback():
             assert self._fallback is not None
+            if on_chunk is not None:
+                return self._fallback.sample_many(items, weights=weights, abort=abort, on_chunk=on_chunk)
             return self._fallback.sample_many(items, weights=weights, abort=abort)
 
         if self.memory_mode == "sleep" and self._asleep:
@@ -1129,6 +1324,7 @@ class VLLMSampler:
                     "stop_ids": list(item.stop_ids),
                     "stop_strings": list(item.stop_strings),
                     "seed": seed,
+                    "stream": bool(item.stream and on_chunk is not None),
                 }
                 if item.media and item.prompt_logprobs:
                     wire_entry["expanded_prompt_tokens"] = prompt_tokens
@@ -1146,16 +1342,48 @@ class VLLMSampler:
                         refs.append({"kind": m.kind, "path": str(path)})
                     wire_entry["media"] = refs
                 wire_items.append(wire_entry)
+            on_delta_cb: Callable[[list[dict[str, Any]]], None] | None = None
+            if on_chunk is not None and any(it.stream for it in active_items):
+                decoders: dict[tuple[int, int], _IncrementalDecoder] = {}
+                item_offsets = [sum(items[k].num_samples for k in range(orig_i)) for orig_i in active_indices]
+
+                def _handle_delta(raw_chunks: list[dict[str, Any]]) -> None:
+                    formatted: list[dict[str, Any]] = []
+                    for c in raw_chunks:
+                        a_idx = int(c["item_idx"])
+                        s_idx = int(c["index"])
+                        toks = [int(t) for t in (c.get("tokens") or [])]
+                        lps = [float(lp) for lp in (c.get("logprobs") or [])]
+                        is_done = bool(c.get("done", False))
+                        dec = decoders.get((a_idx, s_idx))
+                        if dec is None:
+                            dec = _IncrementalDecoder(self.engine.tokenizer)
+                            decoders[(a_idx, s_idx)] = dec
+                        delta_text = dec.push(toks, final=is_done)
+                        entry: dict[str, Any] = {
+                            "index": item_offsets[a_idx] + s_idx,
+                            "delta_tokens": toks,
+                            "delta_text": delta_text,
+                            "delta_logprobs": lps,
+                        }
+                        if is_done:
+                            entry["done"] = True
+                        formatted.append(entry)
+                    if formatted:
+                        on_chunk(formatted)
+
+                on_delta_cb = _handle_delta
             try:
-                reply = self._sample_rpc(
-                    {
-                        "cmd": "sample",
-                        "req_seq": self._req_seq,
-                        "items": wire_items,
-                        "lora": lora_spec,
-                    },
-                    abort=abort,
-                )
+                rpc_payload = {
+                    "cmd": "sample",
+                    "req_seq": self._req_seq,
+                    "items": wire_items,
+                    "lora": lora_spec,
+                }
+                if on_delta_cb is not None:
+                    reply = self._sample_rpc(rpc_payload, abort=abort, on_delta=on_delta_cb)
+                else:
+                    reply = self._sample_rpc(rpc_payload, abort=abort)
             except RuntimeError as exc:
                 if any_media and not self.strict:
                     logs.log(
@@ -1169,6 +1397,8 @@ class VLLMSampler:
                     self._fallback = HFSampler(self.engine)
                     if rng is not None:
                         tc.set_rng_state(rng)
+                    if on_chunk is not None:
+                        return self._fallback.sample_many(items, weights=weights, abort=abort, on_chunk=on_chunk)
                     return self._fallback.sample_many(items, weights=weights, abort=abort)
                 raise
             raw_groups = reply["results"]
@@ -1245,6 +1475,14 @@ class VLLMSampler:
             lid, path = self._snapshot_loras.pop(seq)
             self._best_effort_remove_lora(lid)
             shutil.rmtree(path, ignore_errors=True)
+
+    def evict_adapter(self, key: str) -> None:
+        if self._fallback is not None:
+            self._fallback.evict_adapter(key)
+            return
+        cached = self._external_loras.pop(key, None)
+        if cached is not None:
+            self._best_effort_remove_lora(cached[0])
 
     def close(self) -> None:
         self._cleanup_worker(graceful=True)

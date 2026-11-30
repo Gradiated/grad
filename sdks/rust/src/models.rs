@@ -48,6 +48,26 @@ pub struct PostEvalOutputsResponse {
     pub generated: i64,
 }
 
+/// Content-addressed media metadata returned by `POST /v1/media` and `GET /v1/media/{id}`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaObject {
+    pub id: String,
+    pub kind: MediaItemKind,
+    pub mime: MediaItemMime,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub created_at: String,
+}
+
+/// JSON request body for `POST /v1/media`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct UploadMediaRequest {
+    pub kind: MediaItemKind,
+    pub mime: MediaItemMime,
+    pub data: String,
+}
+
 impl RunStatus {
     /// `completed`, `failed`, `cancelled`, `stopped_budget` or `stopped_balance`.
     pub fn is_terminal(&self) -> bool {

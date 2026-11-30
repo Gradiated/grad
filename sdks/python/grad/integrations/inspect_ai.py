@@ -432,7 +432,7 @@ class GradInspectModel(_ModelAPIBase):  # type: ignore[misc]
         }
         if top_k is not None:
             sample_kwargs["top_k"] = top_k
-        fut = await asyncio.to_thread(target.sample, prompt, **sample_kwargs)
+        fut = await asyncio.to_thread(lambda: target.sample(prompt, **sample_kwargs))
         timeout = SAMPLE_DEADLINE_S + LONG_POLL_S
         if hasattr(fut, "__await__"):
             out = await asyncio.wait_for(fut, timeout=timeout)

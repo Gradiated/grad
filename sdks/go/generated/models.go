@@ -1945,11 +1945,13 @@ const (
 	LossSpecReductionPerToken   LossSpecReduction = "per_token"
 )
 
-// MediaItem Inline base64-encoded image (`image/png`, `image/jpeg`, `image/webp`) or WAV audio (`audio/wav`) payload aligned with expanded media placeholder tokens in `tokens`.
+// MediaItem Inline base64-encoded (`data`) or uploaded (`media_id`) image (`image/png`, `image/jpeg`, `image/webp`) or WAV audio (`audio/wav`) payload aligned with expanded media placeholder tokens in `tokens`.
 type MediaItem struct {
 	Kind MediaItemKind `json:"kind"`
 	Mime MediaItemMime `json:"mime"`
-	Data string        `json:"data"`
+	Data *string       `json:"data,omitempty"`
+	// MediaID Content-addressed media upload id (`med_...` from `POST /v1/media`); mutually exclusive with `data`.
+	MediaID *string `json:"media_id,omitempty"`
 }
 
 // MediaItemKind is an enumeration of allowed values.
@@ -1971,6 +1973,37 @@ const (
 	MediaItemMimeImageWebp MediaItemMime = "image/webp"
 	MediaItemMimeAudioWav  MediaItemMime = "audio/wav"
 )
+
+// MediaKind is an enumeration of allowed values.
+type MediaKind string
+
+// Values of MediaKind.
+const (
+	MediaKindImage MediaKind = "image"
+	MediaKindAudio MediaKind = "audio"
+)
+
+// MediaMime is an enumeration of allowed values.
+type MediaMime string
+
+// Values of MediaMime.
+const (
+	MediaMimeImagePng  MediaMime = "image/png"
+	MediaMimeImageJpeg MediaMime = "image/jpeg"
+	MediaMimeImageWebp MediaMime = "image/webp"
+	MediaMimeAudioWav  MediaMime = "audio/wav"
+)
+
+// MediaObject Content-addressed uploaded media blob scoped to the caller's workspace; reference as `grad://media/<id>` in `image_url.url` or `media_id` in `input_audio` / `MediaItem`.
+type MediaObject struct {
+	// ID `med_` and 24 hex.
+	ID        string    `json:"id"`
+	Kind      MediaKind `json:"kind"`
+	Mime      MediaMime `json:"mime"`
+	SizeBytes int       `json:"size_bytes"`
+	SHA256    string    `json:"sha256"`
+	CreatedAt string    `json:"created_at"`
+}
 
 // MetricEvent is generated from the OpenAPI schema.
 type MetricEvent struct {
@@ -3094,6 +3127,10 @@ type SampleRequest struct {
 	Stop []any `json:"stop,omitzero"`
 	// Seed Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).
 	Seed *int `json:"seed,omitempty"`
+	// Stream Emit incremental token deltas to `GET /v1/trainers/{id}/ops/{op_id}/stream` (SSE) while generating. Streaming snapshot samples run alone (never coalesced) for minimal time-to-first-token.
+	Stream *bool `json:"stream,omitempty"`
+	// Weights Weights to sample with (default `"current"`). `"base"` disables the LoRA; `"initial"` uses the starting adapter; `"checkpoint:<id>"` or `"artifact:<id>"` hot-swaps a compatible PEFT LoRA adapter on a `mode: "sample"` session.
+	Weights *string `json:"weights,omitempty"`
 }
 
 // SampleResult Per prompt: `prompt_tokens` (int32; a chat prompt as rendered with its generation header, a `continue` as `tokens` plus the rendered rest), optional `prompt_logprobs` (float32, length `len(prompt_tokens)`, index 0 is `0.0`, present when `prompt_logprobs: true`), and its samples. Train on `prompt_tokens + tokens`, never on re-rendered messages.
@@ -3276,6 +3313,8 @@ type SnapshotSampleRequest struct {
 	Stop []any `json:"stop,omitzero"`
 	// Seed Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).
 	Seed *int `json:"seed,omitempty"`
+	// Stream Emit incremental token deltas to `GET /v1/trainers/{id}/ops/{op_id}/stream` (SSE) while generating. Streaming snapshot samples run alone (never coalesced) for minimal time-to-first-token.
+	Stream *bool `json:"stream,omitempty"`
 	// RequestKey Makes the POST idempotent: a resend with the same key and body returns the op it created (200); the same key with another body is `409 request_key_conflict`.
 	RequestKey string `json:"request_key"`
 	// DeadlineS A sample still queued this long after its POST fails `deadline_exceeded`, unrun and unbilled (a crashed client's turns don't run).
@@ -4009,6 +4048,13 @@ type UpdateSourceRequest struct {
 	MaxRecordsPerDay *int `json:"max_records_per_day,omitempty"`
 	// VersionInterval Seconds between the dataset versions scheduled syncs commit (default 900). A scheduled sync may fetch every minute; its parts wait, staged, until the interval has passed or enough records are waiting, so a busy source doesn't add a version a minute. 0: every sync commits. Manual and full syncs always commit, and so does removing the schedule or the source, or the source pausing.
 	VersionInterval *int `json:"version_interval,omitempty"`
+}
+
+// UploadMediaRequest Content-addressed image (<= 5 MiB: PNG, JPEG, WebP) or WAV audio (<= 10 MiB) upload. Also accepts raw binary bodies with Content-Type image/png, image/jpeg, image/webp, or audio/wav.
+type UploadMediaRequest struct {
+	Kind MediaKind `json:"kind"`
+	Mime MediaMime `json:"mime"`
+	Data string    `json:"data"`
 }
 
 // UploadTicket is generated from the OpenAPI schema.

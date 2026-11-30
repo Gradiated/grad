@@ -13,24 +13,38 @@ Wire tensors are ``{"dtype": "int32"|"float32", "b64": ...}`` (little-endian).
 from __future__ import annotations
 
 import base64
+import collections
+import hashlib
 import json
+import os
 import shutil
+import tempfile
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 import numpy as np
 
 from . import logs
+from .bundles import extract_bundle
 from .engine import AdamW, LoraEngine, OpAborted, SnapshotReleased
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import Datum, from_wire
-from .multimodal import MediaItem, check_op_media_bytes, load_processor, parse_media_list, tokenize_multimodal
-from .sampler import SampleItem
+from .multimodal import (
+    MediaCache,
+    MediaItem,
+    MediaResolver,
+    check_op_media_bytes,
+    load_processor,
+    make_media_resolver,
+    parse_media_list,
+    tokenize_multimodal,
+)
+from .sampler import SampleItem, StreamCallback
 from .templates import (
     InvalidContinuation,
     decode_raw,
@@ -96,6 +110,10 @@ def _generation_key(request: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+class CheckpointExpired(RecipeDataError):
+    """A hot-swap checkpoint or artifact expired before the worker could load it."""
+
+
 def failed_op(op_type: str, exc: Exception, device: Any) -> dict[str, Any]:
     """The op's ``error`` for an exception it raised: every op but ``optim_step`` changes
     nothing when it fails (forward_backward restores the pending gradient, forward the
@@ -108,6 +126,8 @@ def failed_op(op_type: str, exc: Exception, device: Any) -> dict[str, Any]:
 
     if isinstance(exc, SnapshotReleased):
         return {"code": "snapshot_released", "message": str(exc)[:2000]}
+    if isinstance(exc, CheckpointExpired):
+        return {"code": "checkpoint_expired", "message": str(exc)[:2000]}
     if isinstance(exc, InvalidContinuation):
         return {"code": "invalid_continuation", "message": str(exc)[:2000]}
     if isinstance(exc, RecipeDataError):
@@ -186,6 +206,7 @@ class TokenizerRenderer:
         thinking: str = "auto",
         preserve_thinking: bool = False,
         record_id: str = "datum",
+        media_resolver: MediaResolver | None = None,
     ) -> tuple[Datum, bool]:
         rendered = render_chat(
             messages,
@@ -195,6 +216,7 @@ class TokenizerRenderer:
             thinking=thinking,
             preserve_thinking=preserve_thinking,
             template_revision=self.template_revision,
+            media_resolver=media_resolver,
         )
         with self._lock:
             tok = tokenize_multimodal(rendered, self.processor, self.tokenizer, max_len=self.max_len)
@@ -202,7 +224,12 @@ class TokenizerRenderer:
         weights[:1] = 0.0
         return Datum(tokens=tok.input_ids, weights=weights, media=tok.media), tok.truncated
 
-    def datums(self, data: list[dict[str, Any]]) -> tuple[list[Datum], int]:
+    def datums(
+        self,
+        data: list[dict[str, Any]],
+        *,
+        media_resolver: MediaResolver | None = None,
+    ) -> tuple[list[Datum], int]:
         out, truncated = [], 0
         for i, d in enumerate(data):
             if "messages" in d:
@@ -212,19 +239,33 @@ class TokenizerRenderer:
                     train_on=d.get("train_on", "last"),
                     thinking=d.get("thinking", "auto"),
                     record_id=f"data[{i}]",
+                    media_resolver=media_resolver,
                 )
                 out.append(datum)
                 truncated += int(cut)
                 continue
             fields = {k: decode(d[k]) for k in PER_TOKEN_FIELDS if d.get(k) is not None}
-            media = parse_media_list(d.get("media"), where=f"data[{i}].media")
+            media = parse_media_list(
+                d.get("media"),
+                where=f"data[{i}].media",
+                media_resolver=media_resolver,
+            )
             out.append(Datum(tokens=decode(d["tokens"]).astype(np.int64), media=media, **fields))
         check_op_media_bytes((d.media for d in out), where="data")
         return out, truncated
 
-    def prompt(self, p: dict[str, Any]) -> tuple[list[int], bool, tuple[MediaItem, ...]]:
+    def prompt(
+        self,
+        p: dict[str, Any],
+        *,
+        media_resolver: MediaResolver | None = None,
+    ) -> tuple[list[int], bool, tuple[MediaItem, ...]]:
         if "tokens" in p:
-            media = parse_media_list(p.get("media"), where="prompt.media")
+            media = parse_media_list(
+                p.get("media"),
+                where="prompt.media",
+                media_resolver=media_resolver,
+            )
             return decode(p["tokens"]).astype(np.int64).tolist(), False, media
         if "continue" in p:
             c = p["continue"]
@@ -238,6 +279,7 @@ class TokenizerRenderer:
                     thinking=c.get("thinking", "auto"),
                     preserve_thinking=bool(c.get("preserve_thinking", False)),
                     processor=self.processor,
+                    media_resolver=media_resolver,
                 )
         rendered = render_chat(
             p["messages"],
@@ -246,12 +288,18 @@ class TokenizerRenderer:
             add_generation_prompt=True,
             enable_thinking=p.get("thinking", "auto") != "off",
             template_revision=self.template_revision,
+            media_resolver=media_resolver,
         )
         with self._lock:
             tok = tokenize_multimodal(rendered, self.processor, self.tokenizer)
         return tok.input_ids.tolist(), False, tok.media
 
-    def render_op(self, request: dict[str, Any]) -> Outcome:
+    def render_op(
+        self,
+        request: dict[str, Any],
+        *,
+        media_resolver: MediaResolver | None = None,
+    ) -> Outcome:
         out = []
         media_groups: list[tuple[MediaItem, ...]] = []
         for i, d in enumerate(request["data"]):
@@ -261,6 +309,7 @@ class TokenizerRenderer:
                 train_on=d.get("train_on", "last"),
                 thinking=d.get("thinking", "auto"),
                 record_id=f"data[{i}]",
+                media_resolver=media_resolver,
             )
             media_groups.append(datum.media)
             entry: dict[str, Any] = {
@@ -274,14 +323,20 @@ class TokenizerRenderer:
         check_op_media_bytes(media_groups, where="render")
         return Outcome({"data": out}, 0)
 
-    def prepare(self, op_type: str, request: dict[str, Any]) -> Any:
+    def prepare(
+        self,
+        op_type: str,
+        request: dict[str, Any],
+        *,
+        media_resolver: MediaResolver | None = None,
+    ) -> Any:
         """Pre-render an op's chats/prompts off the GPU critical path."""
         if op_type in ("forward_backward", "forward"):
-            return self.datums(request["data"])
+            return self.datums(request["data"], media_resolver=media_resolver)
         if op_type == "sample":
-            return [self.prompt(p) for p in request["prompts"]]
+            return [self.prompt(p, media_resolver=media_resolver) for p in request["prompts"]]
         if op_type == "render":
-            return self.render_op(request)
+            return self.render_op(request, media_resolver=media_resolver)
         return None
 
 
@@ -296,34 +351,49 @@ class Session:
             engine.tokenizer, engine.template_revision, engine.max_len, processor=engine.processor
         )
 
-    def datums(self, data: list[dict[str, Any]]) -> tuple[list[Datum], int]:
+    def datums(
+        self,
+        data: list[dict[str, Any]],
+        *,
+        media_resolver: MediaResolver | None = None,
+    ) -> tuple[list[Datum], int]:
         """Wire datums as engine datums (chats rendered); and how many were cut to max_seq_len."""
-        return self.renderer.datums(data)
+        return self.renderer.datums(data, media_resolver=media_resolver)
 
-    def prompt(self, p: dict[str, Any]) -> tuple[list[int], bool, tuple[MediaItem, ...]]:
+    def prompt(
+        self,
+        p: dict[str, Any],
+        *,
+        media_resolver: MediaResolver | None = None,
+    ) -> tuple[list[int], bool, tuple[MediaItem, ...]]:
         """A wire prompt's tokens, whether a ``continue`` reset, and its ordered media items."""
-        return self.renderer.prompt(p)
+        return self.renderer.prompt(p, media_resolver=media_resolver)
 
     def sample(
         self,
         request: dict[str, Any],
         *,
         abort: Callable[[], bool] | None = None,
-        weights: str = "current",
+        weights: str | None = None,
         seed: int | None = None,
         pre_prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None = None,
+        media_resolver: MediaResolver | None = None,
+        on_chunk: StreamCallback = None,
     ) -> Outcome:
         """A ``sample`` request's result. A ``continue`` prompt's ``max_tokens`` is clamped to
         the room left in ``max_seq_len`` (none left: ``context_full``, no tokens); other prompts
         must fit. Every sample is parsed with the template (``message``, ``parsed``) from its
         tokens decoded with the special tokens kept. ``weights`` and ``seed`` override the
         request's (the sample lane samples a snapshot with a lane-private seed)."""
+        resolved_weights = str(request.get("weights") or "current") if weights is None else weights
         results = self._sample(
             request,
             abort=abort,
-            weights=weights,
+            weights=resolved_weights,
             seed=request.get("seed") if seed is None else seed,
             pre_prompts=pre_prompts,
+            media_resolver=media_resolver,
+            on_chunk=on_chunk,
         )
         prompt_tokens = sum(p for _, p, _ in results)
         sampled_tokens = sum(s for _, _, s in results)
@@ -373,12 +443,18 @@ class Session:
         weights: str,
         seed: int | None,
         pre_prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None = None,
+        media_resolver: MediaResolver | None = None,
+        on_chunk: StreamCallback = None,
     ) -> list[tuple[dict[str, Any], int, int]]:
         """Per prompt: its wire result, prompt tokens (``num_samples × len(prompt)``), and
         sampled (completion) tokens."""
         e = self.engine
         wire = request["prompts"]
-        prompts = [self.prompt(p) for p in wire] if pre_prompts is None else pre_prompts
+        prompts = (
+            [self.prompt(p, media_resolver=media_resolver) for p in wire]
+            if pre_prompts is None
+            else pre_prompts
+        )
         self.validate_sample_prompts(request, prompts)
         n = int(request.get("num_samples", 1))
         asked = int(request["max_tokens"])
@@ -388,6 +464,7 @@ class Session:
         top_k = None if raw_top_k is None else int(raw_top_k)
         top_logprobs = int(request.get("top_logprobs", 0) or 0)
         prompt_logprobs = bool(request.get("prompt_logprobs", False))
+        want_stream = bool(request.get("stream", False)) and on_chunk is not None
         stop_ids, stop_strings = e.resolve_stops(request.get("stop"))
         budgets = [
             min(asked, e.max_len - len(tokens)) if "continue" in p else asked
@@ -406,6 +483,19 @@ class Session:
                 if prompt_logprobs and len(tokens) <= e.max_len:
                     full_plp_indices.append(i)
                 groups[i] = [dict(empty) for _ in range(n)]
+                if want_stream and on_chunk is not None:
+                    on_chunk(
+                        [
+                            {
+                                "index": i * n + s_i,
+                                "delta_tokens": [],
+                                "delta_text": "",
+                                "delta_logprobs": [],
+                                "done": True,
+                            }
+                            for s_i in range(n)
+                        ]
+                    )
                 continue
             item_seed = None if seed is None else (int(seed) + budget_rank[budget]) % (2**31)
             active_indices.append(i)
@@ -423,6 +513,7 @@ class Session:
                     top_logprobs=top_logprobs,
                     prompt_logprobs=prompt_logprobs,
                     media=media,
+                    stream=want_stream,
                 )
             )
         if full_plp_indices:
@@ -437,7 +528,12 @@ class Session:
                 for s in groups[i]:
                     s["prompt_logprobs"] = plp_list
         if active_items:
-            out = e.sample_many(active_items, weights=weights, abort=abort)
+            out = e.sample_many(
+                active_items,
+                weights=weights,
+                abort=abort,
+                on_chunk=on_chunk if want_stream else None,
+            )
             for i, samples in zip(active_indices, out):
                 groups[i] = samples
         results = []
@@ -474,12 +570,13 @@ class Session:
         *,
         abort: Callable[[], bool] | None = None,
         pre_prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None = None,
+        on_chunk: StreamCallback = None,
     ) -> list[Outcome]:
         """One ``generate`` for sample-lane ops of snapshot ``snapshot_seq`` that share a
-        generation config (grad-server groups them; a seeded op comes alone): their prompts
-        are concatenated, sampled with the snapshot's weights, and split back per op. It never
-        touches the training RNG: an unseeded batch draws a seed of its own. HTTP-free, so an
-        in-process driver calls it too."""
+        generation config (grad-server groups them; a seeded or streaming op comes alone):
+        their prompts are concatenated, sampled with the snapshot's weights, and split back
+        per op. It never touches the training RNG: an unseeded batch draws a seed of its own.
+        HTTP-free, so an in-process driver calls it too."""
         import secrets
 
         if not requests:
@@ -490,9 +587,18 @@ class Session:
             raise RecipeDataError("A sample batch mixes generation configs.")
         if len(requests) > 1 and any(r.get("seed") is not None for r in requests):
             raise RecipeDataError("A seeded sample op must run alone, not in a multi-op batch.")
+        if len(requests) > 1 and any(bool(r.get("stream", False)) for r in requests):
+            raise RecipeDataError("A streaming sample op must run alone, not in a multi-op batch.")
         seed = first["seed"] if len(requests) == 1 and first.get("seed") is not None else secrets.randbelow(2**31)
         merged = {**first, "prompts": [p for r in requests for p in r["prompts"]]}
-        results = self._sample(merged, abort=abort, weights=f"snapshot:{int(snapshot_seq)}", seed=seed, pre_prompts=pre_prompts)
+        results = self._sample(
+            merged,
+            abort=abort,
+            weights=f"snapshot:{int(snapshot_seq)}",
+            seed=seed,
+            pre_prompts=pre_prompts,
+            on_chunk=on_chunk if len(requests) == 1 else None,
+        )
         outcomes, at = [], 0
         for r in requests:
             mine = results[at : at + len(r["prompts"])]
@@ -517,6 +623,8 @@ class Session:
         abort: Callable[[], bool] | None = None,
         seq: int | None = None,
         prepared: Any = None,
+        media_resolver: MediaResolver | None = None,
+        on_chunk: StreamCallback = None,
     ) -> Outcome:
         """Runs one op (``seq``: its place, which a snapshot is named by). A RecipeDataError (a
         bad datum) and OpAborted leave the state unchanged."""
@@ -527,7 +635,11 @@ class Session:
             e.take_snapshot(seq)
             return Outcome({"snapshot": {"seq": int(seq), "step": e.step}}, 0)
         if op_type == "forward_backward":
-            datums, truncated = self.datums(request["data"]) if prepared is None else prepared
+            datums, truncated = (
+                self.datums(request["data"], media_resolver=media_resolver)
+                if prepared is None
+                else prepared
+            )
             m = e.forward_backward(datums, from_wire(request["loss"]), abort=abort, temperature=float(request.get("temperature", 1.0)))
             metrics = {k: m[k] for k in (*METRICS, *RL_METRICS) if k in m}
             if truncated:
@@ -537,7 +649,11 @@ class Session:
                 int(m["tokens"]),
             )
         if op_type == "forward":
-            datums, _ = self.datums(request["data"]) if prepared is None else prepared
+            datums, _ = (
+                self.datums(request["data"], media_resolver=media_resolver)
+                if prepared is None
+                else prepared
+            )
             logprobs, m = e.forward(
                 datums, weights=request.get("weights", "current"), abort=abort, temperature=float(request.get("temperature", 1.0))
             )
@@ -565,9 +681,19 @@ class Session:
             )
             return Outcome({"step": e.step, "grad_norm": norm, "skipped": norm is None, "lr": lr}, 0)
         if op_type == "sample":
-            return self.sample(request, abort=abort, pre_prompts=prepared)
+            return self.sample(
+                request,
+                abort=abort,
+                pre_prompts=prepared,
+                media_resolver=media_resolver,
+                on_chunk=on_chunk,
+            )
         if op_type == "render":
-            return self.renderer.render_op(request) if prepared is None else prepared
+            return (
+                self.renderer.render_op(request, media_resolver=media_resolver)
+                if prepared is None
+                else prepared
+            )
         raise RecipeDataError(f"Op type {op_type!r} is not run by Session.run.")
 
     def save(self, directory: Path) -> None:
@@ -619,6 +745,151 @@ class _Fetcher:
     def close(self) -> None:
         self.pending = None
         self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+class _AdapterCache:
+    """Bounded LRU cache of extracted PEFT adapter directories for hot-swap sampling."""
+
+    def __init__(
+        self,
+        root_dir: Path,
+        *,
+        max_entries: int = 8,
+        on_evict: Callable[[str], None] | None = None,
+    ) -> None:
+        self._root = Path(root_dir)
+        self._max_entries = max(1, int(max_entries))
+        self._on_evict = on_evict
+        self._entries: collections.OrderedDict[str, Path] = collections.OrderedDict()
+        self._lock = threading.Lock()
+        self._seq = 0
+
+    def _ensure_root(self) -> Path:
+        self._root.mkdir(parents=True, exist_ok=True)
+        os.chmod(self._root, 0o700)
+        return self._root
+
+    def get_or_load(
+        self,
+        key: str,
+        url: str,
+        download: Callable[[str, Path], None],
+    ) -> Path:
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None and existing.is_dir():
+                self._entries.move_to_end(key)
+                return existing
+            self._entries.pop(key, None)
+            self._seq += 1
+            slot = self._seq
+            root = self._ensure_root()
+
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+        bundle_path = root / f"dl-{slot}-{digest}.grad.tar.gz"
+        extract_dir = root / f"adapter-{slot}-{digest}"
+        try:
+            download(url, bundle_path)
+            extract_bundle(bundle_path, extract_dir)
+            if not (extract_dir / "adapter_config.json").is_file():
+                raise RecipeDataError(f"Hot-swap adapter '{key}' is missing adapter_config.json.")
+            os.chmod(extract_dir, 0o700)
+        except BaseException:
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            raise
+        finally:
+            bundle_path.unlink(missing_ok=True)
+
+        evicted: list[tuple[str, Path]] = []
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None and old != extract_dir:
+                evicted.append((key, old))
+            self._entries[key] = extract_dir
+            while len(self._entries) > self._max_entries:
+                evicted.append(self._entries.popitem(last=False))
+        for ev_key, ev_path in evicted:
+            if self._on_evict is not None and ev_key != key:
+                try:
+                    self._on_evict(ev_key)
+                except Exception:
+                    pass
+            shutil.rmtree(ev_path, ignore_errors=True)
+        return extract_dir
+
+    def close(self) -> None:
+        with self._lock:
+            items = list(self._entries.items())
+            self._entries.clear()
+        for key, _ in items:
+            if self._on_evict is not None:
+                try:
+                    self._on_evict(key)
+                except Exception:
+                    pass
+        shutil.rmtree(self._root, ignore_errors=True)
+
+
+class _ChunkSender:
+    """Non-blocking best-effort poster for streaming sample token chunks."""
+
+    def __init__(
+        self,
+        pool: ThreadPoolExecutor,
+        post_fn: Callable[[str, int, list[dict[str, Any]]], None],
+        op_id: str,
+    ) -> None:
+        self._pool = pool
+        self._post_fn = post_fn
+        self._op_id = op_id
+        self._next_seq = 1
+        self._lock = threading.Lock()
+        self._futures: list[Future[None]] = []
+
+    def send(self, chunks: list[dict[str, Any]]) -> None:
+        if not chunks:
+            return
+        with self._lock:
+            start_seq = self._next_seq
+            self._next_seq += len(chunks)
+            payload = list(chunks)
+
+        def _deliver() -> None:
+            try:
+                self._post_fn(self._op_id, start_seq, payload)
+            except Exception as exc:
+                logs.log("warn", f"failed to post stream chunks for op {self._op_id}: {exc}")
+
+        self._futures.append(self._pool.submit(_deliver))
+
+    def flush(self, timeout_s: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        for fut in self._futures:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                fut.result(timeout=remaining)
+            except Exception:
+                pass
+        self._futures.clear()
+
+
+def _fetch_url_bytes(client: Any, url: str, max_bytes: int) -> bytes:
+    """Download up to ``max_bytes`` from a presigned media URL into memory without following redirects."""
+    from .worker import ServerError, ServerUnreachable
+
+    for attempt in range(3):
+        try:
+            with client._open("GET", url) as resp:
+                data = resp.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise RecipeDataError(f"Downloaded media exceeds maximum size of {max_bytes} bytes.")
+            return bytes(data)
+        except (ServerError, ServerUnreachable) as exc:
+            retryable = isinstance(exc, ServerUnreachable) or exc.transient
+            if not retryable or attempt == 2:
+                raise RecipeDataError(f"Failed to download media: {exc}") from exc
+            time.sleep(0.25 * (attempt + 1))
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[str, Any]:
@@ -675,7 +946,14 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
     worker._phase(state, "waiting")
 
     results = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-op-result")
+    chunk_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-op-chunks")
     posted: list[Future[Any]] = []
+    media_cache = MediaCache()
+    adapter_cache = _AdapterCache(
+        job_dir / "hotswap-adapters",
+        max_entries=8,
+        on_evict=engine.evict_external_adapter,
+    )
     # Dedicated tokenizer + processor for the prefetch thread so it never shares mutable Rust
     # tokenizer state with LoraEngine.sample on the main thread.
     prefetch_tok = tc.load_tokenizer(engine.resolved)
@@ -686,6 +964,33 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         processor=load_processor(engine.resolved, tokenizer=prefetch_tok),
     )
     max_in_flight_results = 64
+
+    def _resolver_for(op: Mapping[str, Any]) -> MediaResolver | None:
+        raw_urls = op.get("media_urls")
+        if not isinstance(raw_urls, Mapping) or not raw_urls:
+            return None
+        return make_media_resolver(
+            raw_urls,
+            lambda url, max_b: _fetch_url_bytes(worker.client, url, max_b),
+            cache=media_cache,
+        )
+
+    def _post_chunks(op_id: str, start_seq: int, chunks: list[dict[str, Any]]) -> None:
+        if state.stop.is_set():
+            return
+        worker._post(state, f"ops/{op_id}/chunks", {"start_seq": start_seq, "chunks": chunks}, attempts=1)
+
+    def _prepare_hotswap(op: Mapping[str, Any]) -> None:
+        adapter_key = op.get("adapter_key")
+        if not adapter_key:
+            return
+        adapter_url = op.get("adapter_url")
+        if not adapter_url:
+            raise CheckpointExpired(
+                f"Hot-swap adapter '{adapter_key}' is no longer available (expired or deleted)."
+            )
+        ext_dir = adapter_cache.get_or_load(str(adapter_key), str(adapter_url), worker.client.download)
+        engine.register_external_adapter(str(adapter_key), ext_dir)
 
     def _download_request(op: dict[str, Any], label: str) -> dict[str, Any]:
         if op.get("request") is None and op.get("request_url"):
@@ -711,7 +1016,13 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
             req = _download_request(op, f"op-{op['seq']}")
             # Render chats and prompts on this prefetch thread, off the GPU critical path.
             try:
-                op["_prepared"] = (prefetch_renderer.prepare(str(op["type"]), req), None)
+                resolver = _resolver_for(op)
+                prepared = (
+                    prefetch_renderer.prepare(str(op["type"]), req, media_resolver=resolver)
+                    if resolver is not None
+                    else prefetch_renderer.prepare(str(op["type"]), req)
+                )
+                op["_prepared"] = (prepared, None)
             except Exception as exc:
                 op["_prepared"] = (None, exc)
         return out
@@ -834,10 +1145,12 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
             op_id = str(sop["id"])
             try:
                 req = _download_request(sop, f"sample-{op_id}")
-                rendered_prompts = [session.prompt(p) for p in req["prompts"]]
+                resolver = _resolver_for(sop)
+                rendered_prompts = [session.prompt(p, media_resolver=resolver) for p in req["prompts"]]
                 session.validate_sample_prompts(req, rendered_prompts)
                 snap_seq = int(sop["snapshot_seq"])
-                gkey: Any = (snap_seq, _generation_key(req), idx if req.get("seed") is not None else None)
+                isolate = req.get("seed") is not None or bool(req.get("stream", False))
+                gkey: Any = (snap_seq, _generation_key(req), idx if isolate else None)
             except Exception as exc:
                 submit_result(
                     post_sample,
@@ -856,9 +1169,20 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         for g_pos, (snap_seq, valid_ops, valid_reqs, valid_prompts) in enumerate(groups_list):
             _sync(device)
             started = time.monotonic()
+            chunk_sender: _ChunkSender | None = None
+            if len(valid_ops) == 1 and bool(valid_reqs[0].get("stream", False)):
+                chunk_sender = _ChunkSender(chunk_pool, _post_chunks, str(valid_ops[0]["id"]))
             try:
-                outcomes = session.sample_batch(snap_seq, valid_reqs, abort=state.stop.is_set, pre_prompts=valid_prompts)
+                outcomes = session.sample_batch(
+                    snap_seq,
+                    valid_reqs,
+                    abort=state.stop.is_set,
+                    pre_prompts=valid_prompts,
+                    on_chunk=chunk_sender.send if chunk_sender is not None else None,
+                )
                 batch_ms = _elapsed_ms(started, device)
+                if chunk_sender is not None:
+                    chunk_sender.flush()
             except OpAborted:
                 fetcher.close()
                 settle()
@@ -964,7 +1288,22 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                         upload_id, manifest = export(seq)
                         body.update(upload_id=upload_id, manifest=manifest)
                     else:
-                        outcome = session.run(op_type, request, abort=state.stop.is_set, seq=seq, prepared=prepared_val)
+                        chunk_sender_op: _ChunkSender | None = None
+                        if op_type == "sample":
+                            _prepare_hotswap(op)
+                            if bool(request.get("stream", False)) and op.get("id"):
+                                chunk_sender_op = _ChunkSender(chunk_pool, _post_chunks, str(op["id"]))
+                        outcome = session.run(
+                            op_type,
+                            request,
+                            abort=state.stop.is_set,
+                            seq=seq,
+                            prepared=prepared_val,
+                            media_resolver=_resolver_for(op),
+                            on_chunk=chunk_sender_op.send if chunk_sender_op is not None else None,
+                        )
+                        if chunk_sender_op is not None:
+                            chunk_sender_op.flush()
                         body.update(result=outcome.result, tokens=outcome.tokens, step=engine.step)
                         if outcome.prompt_tokens or outcome.sampled_tokens:
                             body["prompt_tokens"] = outcome.prompt_tokens
@@ -1004,7 +1343,9 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     continue
     finally:
         fetcher.close()
+        chunk_pool.shutdown(wait=False)
         results.shutdown(wait=True)
+        adapter_cache.close()
         engine.close()
         del ref
         if device.type == "cuda":

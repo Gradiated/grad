@@ -109,7 +109,7 @@ export const splitRecords = (
 };
 
 /** The trainer cuts every sequence to this many tokens (torch_common.model_max_len). */
-export const TRAINER_MAX_SEQ_LEN = 8192;
+export const TRAINER_MAX_SEQ_LEN = 32768;
 
 /** USD for a message: cents, or two significant digits below a cent ($0.00041). */
 export const formatUsd = (usd: number): string => {

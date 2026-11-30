@@ -73,6 +73,7 @@ class Grad:
         self.artifacts = r.Artifacts(self)
         self.evals = r.Evals(self)
         self.keys = r.Keys(self)
+        self.media = r.Media(self)
         self.secrets = r.Secrets(self)
         self.sources = r.Sources(self)
         self.trainers = Trainers(self)

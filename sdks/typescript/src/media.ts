@@ -25,8 +25,18 @@ export type AudioContentPart = {
   };
 };
 
+export type MediaAudioContentPart = {
+  type: "input_audio";
+  input_audio: {
+    media_id: string;
+    format: "wav";
+  };
+};
+
 const IMAGE_DATA_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i;
 const AUDIO_DATA_URI_RE = /^data:audio\/(?:wav|x-wav|wave);base64,([A-Za-z0-9+/=\s]+)$/i;
+const GRAD_MEDIA_URI_RE = /^grad:\/\/media\/(med_[0-9a-f]{24})$/;
+const MEDIA_ID_RE = /^med_[0-9a-f]{24}$/;
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
 const toBase64 = (bytes: Uint8Array): string => {
@@ -216,14 +226,23 @@ export const extractMedia = (messages: readonly ChatMessage[]): MediaItem[] => {
         const img = p.image_url;
         const url = typeof img === "object" && img !== null ? (img as Record<string, unknown>).url : undefined;
         if (typeof url === "string") {
-          const parsed = parseImageDataUri(url);
-          out.push({ kind: "image", mime: parsed.mime, data: parsed.data });
+          const mediaRef = GRAD_MEDIA_URI_RE.exec(url);
+          if (mediaRef?.[1]) {
+            out.push({ kind: "image", mime: "image/png", mediaId: mediaRef[1] });
+          } else {
+            const parsed = parseImageDataUri(url);
+            out.push({ kind: "image", mime: parsed.mime, data: parsed.data });
+          }
         }
       } else if (p.type === "input_audio") {
         const aud = p.input_audio;
-        const data = typeof aud === "object" && aud !== null ? (aud as Record<string, unknown>).data : undefined;
-        if (typeof data === "string") {
-          out.push({ kind: "audio", mime: "audio/wav", data: data.replace(/\s+/g, "") });
+        if (typeof aud === "object" && aud !== null) {
+          const rec = aud as Record<string, unknown>;
+          if (typeof rec.media_id === "string" && MEDIA_ID_RE.test(rec.media_id)) {
+            out.push({ kind: "audio", mime: "audio/wav", mediaId: rec.media_id });
+          } else if (typeof rec.data === "string") {
+            out.push({ kind: "audio", mime: "audio/wav", data: rec.data.replace(/\s+/g, "") });
+          }
         }
       }
     }

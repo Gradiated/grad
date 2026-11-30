@@ -39,7 +39,7 @@ from .errors import RecipeConfigError, RecipeDataError
 from .losses import CrossEntropy, Datum, Loss
 from .models import ResolvedModel, describe_model, resolve_model
 from .multimodal import MediaItem, build_mm_inputs, group_mm_rows, load_processor, tokenize_multimodal
-from .sampler import SampleItem, Sampler, make_sampler
+from .sampler import SampleItem, Sampler, StreamCallback, make_sampler
 from .telemetry import setup_step
 from .templates import end_of_turn_ids, render_chat
 
@@ -133,6 +133,8 @@ class LoraEngine:
         self.initial: dict[str, torch.Tensor] | None = None
         # Frozen copies of the adapter by snapshot seq, on the device (weights="snapshot:<seq>").
         self.snapshots: dict[int, dict[str, torch.Tensor]] = {}
+        # Extracted external PEFT adapters cached on disk for hot-swap sampling (weights="checkpoint:<id>"|"artifact:<id>").
+        self._external_adapters: dict[str, Path] = {}
         self._sampler: Sampler = make_sampler(self)
 
     @classmethod
@@ -379,12 +381,63 @@ class LoraEngine:
             del self.snapshots[seq]
         self._sampler.drop_snapshots(wanted)
 
+    def register_external_adapter(self, key: str, directory: Path) -> None:
+        """Register an extracted PEFT adapter directory for hot-swap ``sample`` under ``key``."""
+        prev = self._external_adapters.get(key)
+        if prev is not None and prev != directory:
+            self._sampler.evict_adapter(key)
+        self._external_adapters[key] = directory
+
+    def evict_external_adapter(self, key: str) -> None:
+        """Unregister a cached hot-swap adapter and release its sampler slot if loaded."""
+        self._external_adapters.pop(key, None)
+        self._sampler.evict_adapter(key)
+
     @contextlib.contextmanager
     def _weights(self, which: str) -> Iterator[None]:
         """``current``: the trained adapter; ``base``: the LoRA disabled; ``initial``: the
         adapter the trainer started from (a fresh LoRA's is the base); ``snapshot:<seq>``: a
-        snapshot's frozen copy. The last two are swapped in place under no_grad and back
-        (same-dtype copies: exact), so pending gradients and the live weights are untouched."""
+        snapshot's frozen copy; or a registered external adapter key (``checkpoint:<id>`` /
+        ``artifact:<id>``) for hot-swap sampling."""
+        if which in self._external_adapters:
+            ext_dir = self._external_adapters[which]
+            prev_configs = getattr(self.model, "peft_config", None) or {}
+            if (
+                prev_configs
+                and hasattr(self.model, "load_adapter")
+                and hasattr(self.model, "set_adapter")
+                and hasattr(self.model, "delete_adapter")
+            ):
+                prev_active = getattr(self.model, "active_adapter", None)
+                if not prev_active or prev_active not in prev_configs:
+                    prev_active = next(iter(prev_configs))
+                tmp_name = f"__grad_hs_{abs(hash((which, str(ext_dir)))) & 0xFFFFFFFF:x}"
+                with torch.no_grad():
+                    self.model.load_adapter(str(ext_dir), adapter_name=tmp_name, is_trainable=False)
+                    self.model.set_adapter(tmp_name)
+                try:
+                    yield
+                finally:
+                    with torch.no_grad():
+                        try:
+                            self.model.set_adapter(prev_active)
+                        finally:
+                            self.model.delete_adapter(tmp_name)
+                return
+            from peft import PeftModel
+
+            orig_model = self.model
+            with torch.no_grad():
+                peft_model = PeftModel.from_pretrained(orig_model, str(ext_dir), is_trainable=False)
+                peft_model.to(self.device)
+                peft_model.eval()
+            self.model = peft_model
+            try:
+                yield
+            finally:
+                with torch.no_grad():
+                    self.model = peft_model.unload()
+            return
         if which.startswith(SNAPSHOT_PREFIX):
             try:
                 source: dict[str, torch.Tensor] | None = self.snapshots[int(which[len(SNAPSHOT_PREFIX) :])]
@@ -568,6 +621,7 @@ class LoraEngine:
         *,
         weights: str = "current",
         abort: Abort = None,
+        on_chunk: StreamCallback = None,
     ) -> list[list[dict[str, Any]]]:
         """Generate continuations for a batch of ``SampleItem``s (possibly with different
         per-item ``max_tokens`` or ``seed``), delegating to the active ``Sampler``."""
@@ -586,7 +640,7 @@ class LoraEngine:
                 )
         if items:
             self.check_tokens([item.prompt_tokens for item in items], "prompts")
-        return self._sampler.sample_many(items, weights=weights, abort=abort)
+        return self._sampler.sample_many(items, weights=weights, abort=abort, on_chunk=on_chunk)
 
     def sample(
         self,
@@ -604,6 +658,8 @@ class LoraEngine:
         abort: Abort = None,
         weights: str = "current",
         media: Sequence[tuple[MediaItem, ...]] | None = None,
+        stream: bool = False,
+        on_chunk: StreamCallback = None,
     ) -> list[list[dict[str, Any]]]:
         """``num_samples`` continuations of each prompt with the current weights, batched to
         ``sample_batch_tokens`` (longest first, so rows pad little): tokens (a stop token
@@ -644,10 +700,11 @@ class LoraEngine:
                 top_logprobs=top_logprobs,
                 prompt_logprobs=prompt_logprobs,
                 media=m,
+                stream=stream,
             )
             for p, m in zip(prompts, media_seq)
         ]
-        return self.sample_many(items, weights=weights, abort=abort)
+        return self.sample_many(items, weights=weights, abort=abort, on_chunk=on_chunk)
 
     def close(self) -> None:
         """Releases sampler resources (colocated worker subprocess, temp adapter dir)."""

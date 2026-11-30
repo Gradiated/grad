@@ -5,7 +5,7 @@
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -15,7 +15,8 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::models::*;
 use crate::resources::Trainers;
-use crate::transport::Req;
+use crate::sse::SseParser;
+use crate::transport::{Deadline, Req};
 use crate::util::{check_path_param, encode_segment as seg, random_hex};
 use crate::Client;
 
@@ -200,6 +201,63 @@ pub fn audio_part_from_file(path: impl AsRef<Path>) -> Result<Value> {
     audio_part(&bytes)
 }
 
+pub(crate) fn prepare_media_upload(
+    bytes: &[u8],
+    mime: Option<&str>,
+) -> Result<(MediaItemKind, MediaItemMime, String)> {
+    if bytes.is_empty() {
+        return Err(Error::InvalidInput("media bytes must be non-empty".into()));
+    }
+    let is_wav_mime = mime
+        .map(|m| m.trim().eq_ignore_ascii_case("audio/wav"))
+        .unwrap_or(false);
+    if is_wav_mime || (mime.is_none() && is_wav_bytes(bytes)) {
+        if !is_wav_bytes(bytes) {
+            return Err(Error::InvalidInput(
+                "audio bytes must be a valid RIFF/WAVE (.wav) file".into(),
+            ));
+        }
+        return Ok((
+            MediaItemKind::Audio,
+            MediaItemMime::AudioWav,
+            b64_encode(bytes),
+        ));
+    }
+    let resolved = match mime {
+        Some(m) => normalize_image_mime(m)?,
+        None => sniff_image_mime(bytes).ok_or_else(|| {
+            Error::InvalidInput(
+                "could not detect media format from magic bytes; expected PNG, JPEG, WebP, or WAV"
+                    .into(),
+            )
+        })?,
+    };
+    Ok((MediaItemKind::Image, resolved, b64_encode(bytes)))
+}
+
+/// Builds an OpenAI-compatible `image_url` content part referencing an uploaded media id (`med_...`).
+pub fn media_image_part(media_id: &str) -> Value {
+    json!({
+        "type": "image_url",
+        "image_url": { "url": format!("grad://media/{media_id}") }
+    })
+}
+
+/// Builds an OpenAI-compatible `input_audio` content part referencing an uploaded WAV media id (`med_...`).
+pub fn media_audio_part(media_id: &str) -> Value {
+    json!({
+        "type": "input_audio",
+        "input_audio": { "media_id": media_id, "format": "wav" }
+    })
+}
+
+fn is_media_id(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix("med_") else {
+        return false;
+    };
+    hex.len() == 24 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn parse_image_data_uri(uri: &str) -> Option<(MediaItemMime, String)> {
     let rest = uri
         .strip_prefix("data:")
@@ -213,7 +271,7 @@ fn parse_image_data_uri(uri: &str) -> Option<(MediaItemMime, String)> {
     Some((mime, data))
 }
 
-/// Extracts inline [`MediaItem`] payloads from OpenAI chat messages in left-to-right appearance order.
+/// Extracts inline or content-addressed (`grad://media/med_...`, `input_audio.media_id`) [`MediaItem`] payloads from OpenAI chat messages in left-to-right appearance order.
 pub fn extract_media(messages: &[ChatMessage]) -> Vec<MediaItem> {
     let mut out = Vec::new();
     for msg in messages {
@@ -230,26 +288,48 @@ pub fn extract_media(messages: &[ChatMessage]) -> Vec<MediaItem> {
                     .and_then(|v| v.get("url"))
                     .and_then(Value::as_str)
                 {
-                    if let Some((mime, data)) = parse_image_data_uri(url) {
+                    let trimmed = url.trim();
+                    if let Some(id) = trimmed
+                        .strip_prefix("grad://media/")
+                        .filter(|id| is_media_id(id))
+                    {
+                        out.push(MediaItem {
+                            kind: MediaItemKind::Image,
+                            mime: MediaItemMime::ImagePng,
+                            data: None,
+                            media_id: Some(id.to_string()),
+                        });
+                    } else if let Some((mime, data)) = parse_image_data_uri(url) {
                         out.push(MediaItem {
                             kind: MediaItemKind::Image,
                             mime,
-                            data,
+                            data: Some(data),
+                            media_id: None,
                         });
                     }
                 }
             } else if kind == "input_audio" {
-                if let Some(raw) = part
-                    .get("input_audio")
-                    .and_then(|v| v.get("data"))
+                let aud = part.get("input_audio");
+                if let Some(id) = aud
+                    .and_then(|v| v.get("media_id"))
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| is_media_id(id))
                 {
+                    out.push(MediaItem {
+                        kind: MediaItemKind::Audio,
+                        mime: MediaItemMime::AudioWav,
+                        data: None,
+                        media_id: Some(id.to_string()),
+                    });
+                } else if let Some(raw) = aud.and_then(|v| v.get("data")).and_then(Value::as_str) {
                     let data: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
                     if !data.is_empty() {
                         out.push(MediaItem {
                             kind: MediaItemKind::Audio,
                             mime: MediaItemMime::AudioWav,
-                            data,
+                            data: Some(data),
+                            media_id: None,
                         });
                     }
                 }
@@ -704,6 +784,10 @@ pub struct SampleOptions {
     /// Stop strings and token ids (they replace the base's stop tokens).
     pub stop: Option<Vec<Value>>,
     pub seed: Option<u64>,
+    /// Weights selector (`"current"`, `"base"`, `"initial"`, or on `mode: "sample"` sessions `"checkpoint:<id>"` / `"artifact:<id>"`).
+    pub weights: Option<String>,
+    /// Stream incremental token deltas over `GET /v1/trainers/{id}/ops/{op_id}/stream` (SSE).
+    pub stream: bool,
 }
 
 impl SampleOptions {
@@ -718,8 +802,21 @@ impl SampleOptions {
             prompt_logprobs: false,
             stop: None,
             seed: None,
+            weights: None,
+            stream: false,
         }
     }
+}
+
+/// One streamed token delta from [`SampleStream::next_delta`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleDelta {
+    pub index: usize,
+    pub tokens: Vec<i32>,
+    pub text: String,
+    pub logprobs: Vec<f32>,
+    pub done: bool,
+    pub seq: i64,
 }
 
 /// A new trainer's settings (`max_cost_usd` is required; the rest default on the server).
@@ -1058,6 +1155,15 @@ impl<'s, T: OpOutput> OpFuture<'s, T> {
             .contains_key(&self.seq)
     }
 
+    /// The op's id once known from the server.
+    pub fn op_id(&self) -> Option<String> {
+        let ops = self.session.ops.lock().unwrap();
+        if let Some(op) = ops.finished.get(&self.seq) {
+            return Some(op.id.clone());
+        }
+        ops.outstanding.get(&self.seq).and_then(|id| id.clone())
+    }
+
     /// Waits for the op and decodes its result.
     pub async fn result(self) -> Result<T> {
         let op = self.session.wait(self.seq).await?;
@@ -1205,6 +1311,21 @@ impl<'c> TrainerSession<'c> {
             self.ops.lock().unwrap().sample_media.insert(fut.seq, media);
         }
         Ok(fut)
+    }
+
+    /// Streams token-by-token deltas for a sample op (SSE) while exposing [`SampleStream::result`].
+    pub async fn sample_stream(
+        &self,
+        prompts: &[Prompt],
+        o: &SampleOptions,
+    ) -> Result<SampleStream<'_>> {
+        let mut opts = o.clone();
+        opts.stream = true;
+        let fut = self.sample(prompts, &opts).await?;
+        let op_id = fut.op_id().ok_or_else(|| {
+            Error::InvalidInput("sample op did not return an id for streaming".into())
+        })?;
+        Ok(SampleStream::from_seq(self, op_id, fut))
     }
 
     /// Saves the full state (weights, AdamW state, pending gradients, step) as a checkpoint
@@ -1678,7 +1799,185 @@ fn sample_body(prompts: &[Prompt], o: &SampleOptions) -> Value {
     if let Some(seed) = o.seed {
         body["seed"] = json!(seed);
     }
+    if let Some(weights) = &o.weights {
+        body["weights"] = json!(weights);
+    }
+    if o.stream {
+        body["stream"] = json!(true);
+    }
     body
+}
+
+enum SampleStreamFuture<'s> {
+    Seq(OpFuture<'s, Vec<SampleGroup>>),
+    Lane(SampleFuture<'s>),
+}
+
+/// Streams token-by-token [`SampleDelta`] frames from `GET /v1/trainers/{id}/ops/{op_id}/stream`
+/// while holding the op future so [`result`](Self::result) returns the exact final [`SampleGroup`]s.
+pub struct SampleStream<'s> {
+    session: &'s TrainerSession<'s>,
+    op_id: String,
+    future: SampleStreamFuture<'s>,
+    resp: Option<reqwest::Response>,
+    parser: SseParser,
+    pending: VecDeque<SampleDelta>,
+    last_seq: i64,
+    finished: bool,
+}
+
+impl<'s> SampleStream<'s> {
+    fn from_seq(
+        session: &'s TrainerSession<'s>,
+        op_id: String,
+        fut: OpFuture<'s, Vec<SampleGroup>>,
+    ) -> Self {
+        Self {
+            session,
+            op_id,
+            future: SampleStreamFuture::Seq(fut),
+            resp: None,
+            parser: SseParser::new(),
+            pending: VecDeque::new(),
+            last_seq: 0,
+            finished: false,
+        }
+    }
+
+    fn from_lane(session: &'s TrainerSession<'s>, op_id: String, fut: SampleFuture<'s>) -> Self {
+        Self {
+            session,
+            op_id,
+            future: SampleStreamFuture::Lane(fut),
+            resp: None,
+            parser: SseParser::new(),
+            pending: VecDeque::new(),
+            last_seq: 0,
+            finished: false,
+        }
+    }
+
+    /// The op's id.
+    pub fn op_id(&self) -> &str {
+        &self.op_id
+    }
+
+    async fn ensure_connected(&mut self) -> Result<()> {
+        if self.resp.is_some() {
+            return Ok(());
+        }
+        let mut req = Req::new(
+            Method::GET,
+            self.session
+                .path(&format!("ops/{}/stream", seg(&self.op_id))),
+        );
+        req.accept = Some("text/event-stream");
+        req.deadline = Deadline::Streaming;
+        let resp = self.session.c.t().send(&req).await?;
+        self.resp = Some(resp);
+        Ok(())
+    }
+
+    /// Returns the next incremental [`SampleDelta`], or `None` once the stream ends (`done`/`error`/EOF).
+    pub async fn next_delta(&mut self) -> Result<Option<SampleDelta>> {
+        loop {
+            if let Some(d) = self.pending.pop_front() {
+                return Ok(Some(d));
+            }
+            if self.finished {
+                return Ok(None);
+            }
+            self.ensure_connected().await?;
+            let chunk =
+                self.resp
+                    .as_mut()
+                    .unwrap()
+                    .chunk()
+                    .await
+                    .map_err(|e| Error::Connection {
+                        method: "GET".into(),
+                        url: self
+                            .session
+                            .path(&format!("ops/{}/stream", seg(&self.op_id))),
+                        cause: e.to_string(),
+                    })?;
+            let Some(bytes) = chunk else {
+                self.finished = true;
+                return Ok(None);
+            };
+            for ev in self.parser.feed(&bytes) {
+                if ev.data.is_empty() {
+                    continue;
+                }
+                let kind = if ev.event.is_empty() || ev.event == "message" {
+                    "delta"
+                } else {
+                    ev.event.as_str()
+                };
+                if kind == "done" || kind == "error" {
+                    self.finished = true;
+                    break;
+                }
+                if kind != "delta" {
+                    continue;
+                }
+                let v: Value = serde_json::from_str(&ev.data).map_err(|e| Error::Decode {
+                    method: "GET".into(),
+                    url: self
+                        .session
+                        .path(&format!("ops/{}/stream", seg(&self.op_id))),
+                    message: format!("malformed sample delta: {e}"),
+                })?;
+                let seq = ev
+                    .id
+                    .as_deref()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(self.last_seq + 1);
+                if seq <= self.last_seq {
+                    continue;
+                }
+                self.last_seq = seq;
+                let tokens = v
+                    .get("delta_tokens")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_i64().map(|n| n as i32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let logprobs = v
+                    .get("delta_logprobs")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_f64().map(|n| n as f32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.pending.push_back(SampleDelta {
+                    index: v.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    tokens,
+                    text: v
+                        .get("delta_text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    logprobs,
+                    done: v.get("done").and_then(Value::as_bool).unwrap_or(false),
+                    seq,
+                });
+            }
+        }
+    }
+
+    /// Waits for and returns the exact final [`SampleGroup`]s for this stream.
+    pub async fn result(self) -> Result<Vec<SampleGroup>> {
+        match self.future {
+            SampleStreamFuture::Seq(fut) => fut.result().await,
+            SampleStreamFuture::Lane(fut) => fut.result().await,
+        }
+    }
 }
 
 /// Frozen weights of a trainer ([`TrainerSession::snapshot`]): an exact copy of the adapter
@@ -1724,6 +2023,19 @@ impl<'s> Snapshot<'s> {
         body["request_key"] = json!(o.request_key.clone().unwrap_or_else(|| random_hex(16)));
         body["deadline_s"] = json!(o.deadline_s.unwrap_or(SAMPLE_DEADLINE_S));
         self.session.submit_lane(self.seq, body, media).await
+    }
+
+    /// Streams token-by-token deltas from this snapshot (SSE).
+    pub async fn sample_stream(
+        &self,
+        prompts: &[Prompt],
+        o: &SnapshotSampleOptions,
+    ) -> Result<SampleStream<'s>> {
+        let mut opts = o.clone();
+        opts.sample.stream = true;
+        let fut = self.sample(prompts, &opts).await?;
+        let op_id = fut.id().to_string();
+        Ok(SampleStream::from_lane(self.session, op_id, fut))
     }
 
     /// Releases it (idempotent): its queued samples fail `snapshot_released`.
@@ -1808,6 +2120,15 @@ impl<'c> SamplingClient<'c> {
         o: &SampleOptions,
     ) -> Result<OpFuture<'_, Vec<SampleGroup>>> {
         self.session.sample(prompts, o).await
+    }
+
+    /// Streams token-by-token deltas from the loaded (or hot-swapped) weights.
+    pub async fn sample_stream(
+        &self,
+        prompts: &[Prompt],
+        o: &SampleOptions,
+    ) -> Result<SampleStream<'_>> {
+        self.session.sample_stream(prompts, o).await
     }
 
     /// Per-token log-probs under `weights` (`current`, `base`, `initial`, or `snapshot:<seq>`).

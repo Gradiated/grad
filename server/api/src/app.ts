@@ -20,6 +20,7 @@ import {
   type AppEnv,
 } from "./routes/helpers.js";
 import { registerModelsAndKeysRoutes } from "./routes/keys.js";
+import { registerMediaRoutes } from "./routes/media.js";
 import { registerRunRoutes } from "./routes/runs.js";
 import { registerSecretRoutes } from "./routes/secrets.js";
 import { registerSourceRoutes } from "./routes/sources.js";
@@ -328,7 +329,8 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
   registerEvalRoutes(app, services);
   registerSecretRoutes(app, services);
   registerSourceRoutes(app, services);
-  registerTrainerRoutes(app, services);
+  registerMediaRoutes(app, services);
+  registerTrainerRoutes(app, deps, services);
 
   app.doc31("/openapi.json", {
     openapi: "3.1.0",

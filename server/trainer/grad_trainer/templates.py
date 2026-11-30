@@ -40,7 +40,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from .errors import RecipeConfigError, RecipeDataError
-from .multimodal import MediaItem, check_media_counts, expand_rendered
+from .multimodal import MediaItem, MediaResolver, check_media_counts, expand_rendered
 
 # systemone@1 (linden-1) uses ChatML framing identical to qwen3@3 for the prompts it reads.
 CHATML_REVISIONS = ("qwen3@3", "systemone@1")
@@ -95,6 +95,7 @@ def _render_content_parts(
     template_revision: str,
     media_out: list[MediaItem],
     trim_text_parts: bool = False,
+    media_resolver: MediaResolver | None = None,
 ) -> str:
     """Render message content, validating and extracting multimodal parts in appearance order."""
     if content is None:
@@ -128,7 +129,7 @@ def _render_content_parts(
                 raise RecipeDataError(f"{where}: image parts are only allowed in 'user' and 'tool' messages.")
             img_obj = part.get("image_url")
             url = img_obj.get("url") if isinstance(img_obj, dict) else None
-            item = MediaItem.from_data_uri(url, where=where)
+            item = MediaItem.from_data_uri(url, where=where, media_resolver=media_resolver)
             if template_revision in QWEN35_REVISIONS:
                 out.append("<|vision_start|><|image_pad|><|vision_end|>")
             elif template_revision in GEMMA4_REVISIONS:
@@ -140,7 +141,7 @@ def _render_content_parts(
         if ptype == "input_audio":
             if role not in _ALLOWED_MEDIA_ROLES:
                 raise RecipeDataError(f"{where}: audio parts are only allowed in 'user' and 'tool' messages.")
-            item = MediaItem.from_audio_part(part.get("input_audio"), where=where)
+            item = MediaItem.from_audio_part(part.get("input_audio"), where=where, media_resolver=media_resolver)
             if template_revision == "gemma4-e@1":
                 out.append("<|audio|>")
             else:
@@ -159,6 +160,7 @@ def _render_gemma4_tool_content(
     record_id: str,
     template_revision: str,
     media_out: list[MediaItem],
+    media_resolver: MediaResolver | None = None,
 ) -> tuple[str, str]:
     """Gemma 4 tool response: text goes inside ``format_tool_response_block``, media placeholders follow."""
     if not isinstance(content, list):
@@ -184,10 +186,10 @@ def _render_gemma4_tool_content(
         elif ptype == "image_url":
             img_obj = part.get("image_url")
             url = img_obj.get("url") if isinstance(img_obj, dict) else None
-            media_out.append(MediaItem.from_data_uri(url, where=where))
+            media_out.append(MediaItem.from_data_uri(url, where=where, media_resolver=media_resolver))
             media_tokens.append("<|image|>")
         elif ptype == "input_audio":
-            item = MediaItem.from_audio_part(part.get("input_audio"), where=where)
+            item = MediaItem.from_audio_part(part.get("input_audio"), where=where, media_resolver=media_resolver)
             if template_revision != "gemma4-e@1":
                 raise RecipeDataError(f"{where}: template '{template_revision}' does not support audio inputs.")
             media_out.append(item)
@@ -272,6 +274,7 @@ def render_chat(
     add_generation_prompt: bool = False,
     enable_thinking: bool = True,
     template_revision: str = "qwen3@3",
+    media_resolver: MediaResolver | None = None,
 ) -> RenderedChat:
     if template_revision not in TEMPLATE_REVISIONS:
         raise RecipeConfigError(f"Template '{template_revision}' has no chat renderer.")
@@ -291,20 +294,21 @@ def render_chat(
             messages, turns, record_id=record_id, tools=tools, version=QWEN35_REVISIONS[template_revision],
             preserve_thinking=preserve_thinking, add_generation_prompt=add_generation_prompt,
             enable_thinking=_enable_thinking(turns, thinking, add_generation_prompt, enable_thinking),
-            template_revision=template_revision, media_out=media_out,
+            template_revision=template_revision, media_out=media_out, media_resolver=media_resolver,
         )
     elif template_revision in GEMMA4_REVISIONS:
         segs = _render_gemma4(
             messages, turns, record_id=record_id, tools=tools, small=GEMMA4_REVISIONS[template_revision],
             preserve_thinking=preserve_thinking, add_generation_prompt=add_generation_prompt,
             enable_thinking=_enable_thinking(turns, thinking, add_generation_prompt, enable_thinking),
-            template_revision=template_revision, media_out=media_out,
+            template_revision=template_revision, media_out=media_out, media_resolver=media_resolver,
         )
     else:
         segs = _render_qwen3(
             messages, record_id=record_id, tools=tools, train_on=train_on, thinking=thinking,
             preserve_thinking=preserve_thinking, add_generation_prompt=add_generation_prompt,
             enable_thinking=enable_thinking, template_revision=template_revision, media_out=media_out,
+            media_resolver=media_resolver,
         )
     check_media_counts(media_out, where=record_id)
     return RenderedChat(segments=tuple(segs), template_revision=template_revision, media=tuple(media_out))
@@ -379,6 +383,7 @@ def _render_qwen3(
     enable_thinking: bool,
     template_revision: str = "qwen3@3",
     media_out: list[MediaItem] | None = None,
+    media_resolver: MediaResolver | None = None,
 ) -> list[Segment]:
     segs: list[Segment] = []
     media_sink = media_out if media_out is not None else []
@@ -390,6 +395,7 @@ def _render_qwen3(
                 record_id=record_id,
                 template_revision=template_revision,
                 media_out=media_sink,
+                media_resolver=media_resolver,
             )
 
     def emit(text: str, trained: bool = False) -> None:
@@ -517,6 +523,7 @@ def _render_qwen35(
     enable_thinking: bool,
     template_revision: str = "qwen3.5@1",
     media_out: list[MediaItem] | None = None,
+    media_resolver: MediaResolver | None = None,
 ) -> list[Segment]:
     """Qwen3.5 / 3.6 / 3.8 ``chat_template.jinja``: every content is trimmed, an assistant turn after
     the last user query always carries a ``<think>`` block, tool calls are XML parameters."""
@@ -534,6 +541,7 @@ def _render_qwen35(
             record_id=record_id,
             template_revision=template_revision,
             media_out=media_sink,
+            media_resolver=media_resolver,
         ).strip()
         for m in messages
     ]
@@ -712,6 +720,7 @@ def _render_gemma4(
     enable_thinking: bool,
     template_revision: str = "gemma4@1",
     media_out: list[MediaItem] | None = None,
+    media_resolver: MediaResolver | None = None,
 ) -> list[Segment]:
     """Gemma 4's ``chat_template.jinja``: ``<|turn>role ... <turn|>`` turns, the assistant is
     ``model``, reasoning in a ``thought`` channel, tool results folded into the model's turn.
@@ -733,6 +742,7 @@ def _render_gemma4(
             record_id=record_id,
             template_revision=template_revision,
             media_out=media_sink,
+            media_resolver=media_resolver,
         )
     if enable_thinking or tools or first_is_system:
         emit(
@@ -797,6 +807,7 @@ def _render_gemma4(
                     record_id=record_id,
                     template_revision=template_revision,
                     media_out=media_sink,
+                    media_resolver=media_resolver,
                 )
                 block = _gemma_tool_response(name, tool_text)
                 # The model stops on <|tool_response>: it is trained, the tool's answer is not.
@@ -812,6 +823,7 @@ def _render_gemma4(
                     record_id=record_id,
                     template_revision=template_revision,
                     media_out=media_sink,
+                    media_resolver=media_resolver,
                 )
             content = _gemma_strip_thinking(turn.content)
         elif isinstance(msg.get("content"), list):
@@ -822,6 +834,7 @@ def _render_gemma4(
                 template_revision=template_revision,
                 media_out=media_sink,
                 trim_text_parts=True,
+                media_resolver=media_resolver,
             )
         else:
             content = message_text(msg.get("content")).strip()
@@ -1256,6 +1269,7 @@ def render_continuation_with_media(
     thinking: str = "auto",
     preserve_thinking: bool = False,
     processor: Any = None,
+    media_resolver: MediaResolver | None = None,
 ) -> tuple[list[int], bool, tuple[MediaItem, ...]]:
     """Like ``render_continuation``, also expanding multimodal placeholders via ``processor`` and
     returning the ordered ``MediaItem`` tuple extracted from ``messages``."""
@@ -1285,6 +1299,7 @@ def render_continuation_with_media(
         add_generation_prompt=True,
         enable_thinking=thinking != "off",
         template_revision=template_revision,
+        media_resolver=media_resolver,
     )
     if chat.media:
         chat = expand_rendered(chat, processor)
@@ -1306,6 +1321,7 @@ def render_continuation(
     thinking: str = "auto",
     preserve_thinking: bool = False,
     processor: Any = None,
+    media_resolver: MediaResolver | None = None,
 ) -> tuple[list[int], bool]:
     """The next turn's prompt for a rollout whose tokens so far are ``prefix`` (ending with the
     last sampled turn's end-of-turn token) and whose conversation is ``messages`` (ending with the
@@ -1319,5 +1335,6 @@ def render_continuation(
         thinking=thinking,
         preserve_thinking=preserve_thinking,
         processor=processor,
+        media_resolver=media_resolver,
     )
     return tokens, reset

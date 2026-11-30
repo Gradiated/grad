@@ -39,6 +39,8 @@ MediaMime = Literal["image/png", "image/jpeg", "image/webp", "audio/wav"]
 
 _ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
 _IMAGE_DATA_URI_RE = re.compile(r"^data:(image/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/]+={0,2})$")
+_MEDIA_ID_RE = re.compile(r"^med_[0-9a-f]{24}$")
+_GRAD_MEDIA_URI_RE = re.compile(r"^grad://media/(med_[0-9a-f]{24})$")
 _EXT_TO_MIME: dict[str, ImageMime] = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -73,35 +75,51 @@ class MediaItem:
 
     kind: Literal["image", "audio"]
     mime: str
-    data: str  # standard base64
+    data: str | None = None  # standard base64
+    media_id: str | None = None  # content-addressed media ref (med_...)
+
+    def __post_init__(self) -> None:
+        has_data = bool(self.data)
+        has_id = bool(self.media_id)
+        if has_data == has_id:
+            raise ValueError("MediaItem requires exactly one of 'data' or 'media_id'.")
+        if self.media_id is not None and not _MEDIA_ID_RE.match(self.media_id):
+            raise ValueError(f"Invalid media_id {self.media_id!r}; expected 'med_' + 24 hex chars.")
 
     def to_dict(self) -> dict[str, str]:
+        if self.media_id is not None:
+            return {"kind": self.kind, "mime": self.mime, "media_id": self.media_id}
+        assert self.data is not None
         return {"kind": self.kind, "mime": self.mime, "data": self.data}
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> MediaItem:
         kind = raw.get("kind")
         mime = str(raw.get("mime") or "")
-        data = str(raw.get("data") or "")
+        raw_data = raw.get("data")
+        raw_id = raw.get("media_id")
+        data = str(raw_data) if isinstance(raw_data, str) and raw_data else None
+        media_id = str(raw_id) if isinstance(raw_id, str) and raw_id else None
         if kind == "image":
             if mime == "image/jpg":
                 mime = "image/jpeg"
             if mime not in _ALLOWED_IMAGE_MIMES:
                 raise ValueError(f"Invalid image MediaItem mime {mime!r}.")
-            return cls(kind="image", mime=mime, data=data)
+            return cls(kind="image", mime=mime, data=data, media_id=media_id)
         if kind == "audio":
             if mime != "audio/wav":
                 raise ValueError(f"Invalid audio MediaItem mime {mime!r}; expected 'audio/wav'.")
-            return cls(kind="audio", mime="audio/wav", data=data)
+            return cls(kind="audio", mime="audio/wav", data=data, media_id=media_id)
         raise ValueError(f"Invalid MediaItem kind {kind!r}; expected 'image' or 'audio'.")
 
 
 @dataclass(frozen=True)
 class Image:
-    """Inline image payload (PNG, JPEG, or WebP) for multimodal chats and ``Datum``s."""
+    """Image payload (inline PNG/JPEG/WebP or uploaded ``med_...`` ref) for multimodal chats and ``Datum``s."""
 
     data: bytes
     mime: ImageMime
+    media_id: str | None = None
 
     @classmethod
     def from_bytes(cls, data: bytes, *, mime: str | None = None) -> Image:
@@ -129,6 +147,31 @@ class Image:
         raw = base64.b64decode(match.group(2), validate=True)
         return cls(data=raw, mime=mime)
 
+    @classmethod
+    def from_media_id(cls, media_id: str, *, mime: ImageMime = "image/png") -> Image:
+        if not _MEDIA_ID_RE.match(media_id):
+            raise ValueError(f"Invalid media_id {media_id!r}; expected 'med_' + 24 hex chars.")
+        return cls(data=b"", mime=mime, media_id=media_id)
+
+    @classmethod
+    def upload(cls, client: Any, source: str | Path | bytes | Image, *, mime: str | None = None) -> Image:
+        """Upload an image via ``POST /v1/media`` and return an :class:`Image` referencing its ``med_...`` id."""
+        if isinstance(source, Image):
+            img = source
+        elif isinstance(source, bytes):
+            img = cls.from_bytes(source, mime=mime)
+        elif isinstance(source, (str, Path)):
+            if isinstance(source, str) and source.startswith("data:"):
+                img = cls.from_data_uri(source)
+            else:
+                img = cls.from_file(source, mime=mime)
+        else:
+            raise TypeError(f"Image.upload expects a path, bytes, data URI, or Image; got {type(source).__name__}.")
+        if img.media_id is not None and not img.data:
+            return img
+        uploaded = client.media.upload(img)
+        return cls(data=img.data, mime=img.mime, media_id=str(uploaded.id))
+
     @property
     def b64(self) -> str:
         return base64.b64encode(self.data).decode("ascii")
@@ -137,22 +180,30 @@ class Image:
     def data_uri(self) -> str:
         return f"data:{self.mime};base64,{self.b64}"
 
+    @property
+    def media_uri(self) -> str | None:
+        return f"grad://media/{self.media_id}" if self.media_id is not None else None
+
     def to_content_part(self, *, detail: Literal["auto", "low", "high"] | None = None) -> dict[str, Any]:
-        inner: dict[str, Any] = {"url": self.data_uri}
+        url = self.media_uri if self.media_id is not None else self.data_uri
+        inner: dict[str, Any] = {"url": url}
         if detail is not None:
             inner["detail"] = detail
         return {"type": "image_url", "image_url": inner}
 
     def to_media_item(self) -> MediaItem:
+        if self.media_id is not None:
+            return MediaItem(kind="image", mime=self.mime, media_id=self.media_id)
         return MediaItem(kind="image", mime=self.mime, data=self.b64)
 
 
 @dataclass(frozen=True)
 class Audio:
-    """Inline WAV audio payload for multimodal chats and ``Datum``s."""
+    """WAV audio payload (inline or uploaded ``med_...`` ref) for multimodal chats and ``Datum``s."""
 
     data: bytes
     format: Literal["wav"] = "wav"
+    media_id: str | None = None
 
     @classmethod
     def from_bytes(cls, data: bytes) -> Audio:
@@ -164,14 +215,40 @@ class Audio:
     def from_file(cls, path: str | Path) -> Audio:
         return cls.from_bytes(Path(path).read_bytes())
 
+    @classmethod
+    def from_media_id(cls, media_id: str) -> Audio:
+        if not _MEDIA_ID_RE.match(media_id):
+            raise ValueError(f"Invalid media_id {media_id!r}; expected 'med_' + 24 hex chars.")
+        return cls(data=b"", media_id=media_id)
+
+    @classmethod
+    def upload(cls, client: Any, source: str | Path | bytes | Audio) -> Audio:
+        """Upload WAV audio via ``POST /v1/media`` and return an :class:`Audio` referencing its ``med_...`` id."""
+        if isinstance(source, Audio):
+            aud = source
+        elif isinstance(source, bytes):
+            aud = cls.from_bytes(source)
+        elif isinstance(source, (str, Path)):
+            aud = cls.from_file(source)
+        else:
+            raise TypeError(f"Audio.upload expects a path, bytes, or Audio; got {type(source).__name__}.")
+        if aud.media_id is not None and not aud.data:
+            return aud
+        uploaded = client.media.upload(aud)
+        return cls(data=aud.data, media_id=str(uploaded.id))
+
     @property
     def b64(self) -> str:
         return base64.b64encode(self.data).decode("ascii")
 
     def to_content_part(self) -> dict[str, Any]:
+        if self.media_id is not None:
+            return {"type": "input_audio", "input_audio": {"media_id": self.media_id, "format": "wav"}}
         return {"type": "input_audio", "input_audio": {"data": self.b64, "format": "wav"}}
 
     def to_media_item(self) -> MediaItem:
+        if self.media_id is not None:
+            return MediaItem(kind="audio", mime="audio/wav", media_id=self.media_id)
         return MediaItem(kind="audio", mime="audio/wav", data=self.b64)
 
 
@@ -196,6 +273,11 @@ def image_part(
             )
         if source.startswith("data:"):
             img = Image.from_data_uri(source)
+        elif source.startswith("grad://media/"):
+            match = _GRAD_MEDIA_URI_RE.match(source)
+            if not match:
+                raise ValueError(f"Invalid grad://media/ URI {source!r}; expected grad://media/med_<24 hex>.")
+            img = Image.from_media_id(match.group(1))
         else:
             img = Image.from_file(source, mime=mime)
     else:
@@ -254,13 +336,20 @@ def extract_media(messages: Sequence[Mapping[str, Any]]) -> list[MediaItem]:
                     if match:
                         mime = "image/jpeg" if match.group(1) == "image/jpg" else match.group(1)
                         items.append(MediaItem(kind="image", mime=mime, data=match.group(2)))
+                    else:
+                        ref_match = _GRAD_MEDIA_URI_RE.match(url)
+                        if ref_match:
+                            items.append(MediaItem(kind="image", mime="image/png", media_id=ref_match.group(1)))
             elif ptype == "input_audio":
                 aud = part.get("input_audio")
                 if isinstance(aud, Mapping):
                     fmt = str(aud.get("format") or "").strip().lower()
                     data = aud.get("data")
+                    media_id = aud.get("media_id")
                     if fmt == "wav" and isinstance(data, str) and data:
                         items.append(MediaItem(kind="audio", mime="audio/wav", data=data))
+                    elif fmt == "wav" and isinstance(media_id, str) and _MEDIA_ID_RE.match(media_id):
+                        items.append(MediaItem(kind="audio", mime="audio/wav", media_id=media_id))
     return items
 
 

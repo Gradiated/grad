@@ -12,6 +12,7 @@ import (
 	"iter"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -357,6 +358,105 @@ type SampleOptions struct {
 	// Stop strings and token ids (they replace the base's stop tokens; []any{} runs to MaxTokens).
 	Stop []any
 	Seed *int
+	// Weights selects the weights to sample with ("current", "base", "initial", or on mode="sample"
+	// sessions "checkpoint:<id>" / "artifact:<id>").
+	Weights string
+	// Stream emits token deltas over GET /v1/trainers/{id}/ops/{op_id}/stream (SSE).
+	Stream bool
+}
+
+// SampleDelta is one streamed token delta from SampleStream.
+type SampleDelta struct {
+	Index    int
+	Tokens   []int32
+	Text     string
+	Logprobs []float32
+	Done     bool
+	Seq      int
+}
+
+// SampleStream streams incremental token deltas for a sample op while exposing the final SampleResult.
+type SampleStream struct {
+	Future  *OpFuture[SampleResult]
+	trainer *Trainer
+}
+
+// Deltas iterates over incremental token deltas until the op finishes or ctx is cancelled.
+func (s *SampleStream) Deltas(ctx context.Context) iter.Seq2[SampleDelta, error] {
+	return func(yield func(SampleDelta, error) bool) {
+		op, err := s.Future.waitTracked(ctx)
+		if err != nil {
+			yield(SampleDelta{}, err)
+			return
+		}
+		api, err := s.trainer.c.api()
+		if err != nil {
+			yield(SampleDelta{}, err)
+			return
+		}
+		stream, err := api.StreamTrainerOp(ctx, s.trainer.ID, op.ID)
+		if err != nil {
+			yield(SampleDelta{}, err)
+			return
+		}
+		defer func() { _ = stream.Close() }()
+		lastSeq := 0
+		for stream.Next() {
+			ev := stream.Event()
+			if ev.Data == "" {
+				continue
+			}
+			eventName := ev.Event
+			if eventName == "" {
+				eventName = "delta"
+			}
+			if eventName == "done" || eventName == "error" {
+				return
+			}
+			if eventName != "delta" {
+				continue
+			}
+			var wire struct {
+				Index         int       `json:"index"`
+				DeltaTokens   []int32   `json:"delta_tokens"`
+				DeltaText     string    `json:"delta_text"`
+				DeltaLogprobs []float32 `json:"delta_logprobs"`
+				Done          bool      `json:"done"`
+			}
+			if err := json.Unmarshal([]byte(ev.Data), &wire); err != nil {
+				yield(SampleDelta{}, newError("invalid_stream_event", "malformed sample delta: %v", err))
+				return
+			}
+			seq := lastSeq + 1
+			if ev.ID != "" {
+				if parsed, perr := strconv.Atoi(ev.ID); perr == nil {
+					seq = parsed
+				}
+			}
+			if seq <= lastSeq {
+				continue
+			}
+			lastSeq = seq
+			if !yield(SampleDelta{
+				Index:    wire.Index,
+				Tokens:   wire.DeltaTokens,
+				Text:     wire.DeltaText,
+				Logprobs: wire.DeltaLogprobs,
+				Done:     wire.Done,
+				Seq:      seq,
+			}, nil) {
+				return
+			}
+		}
+		if err := stream.Err(); err != nil {
+			yield(SampleDelta{}, err)
+		}
+	}
+}
+
+// Result waits for and returns the exact final SampleResult for this stream.
+func (s *SampleStream) Result(ctx context.Context) (SampleResult, error) {
+	return s.Future.Result(ctx)
 }
 
 // ---------------------------------------------------------------- results
@@ -454,13 +554,15 @@ func newTrainerOpError(op *TrainerOp) *TrainerOpError {
 // OpFuture is a queued trainer op. Result waits for it; Done reports whether it finished.
 // Every outstanding op of a trainer resolves through one long-poll.
 type OpFuture[T any] struct {
-	done   chan struct{}
-	waited atomic.Bool
-	mu     sync.Mutex
-	op     *TrainerOp
-	value  T
-	err    error
-	decode func(raw json.RawMessage) (T, error)
+	done        chan struct{}
+	tracked     chan struct{}
+	trackedOnce sync.Once
+	waited      atomic.Bool
+	mu          sync.Mutex
+	op          *TrainerOp
+	value       T
+	err         error
+	decode      func(raw json.RawMessage) (T, error)
 }
 
 // Result waits for the op and returns its result, a *TrainerOpError when it failed, or the
@@ -500,6 +602,27 @@ func (f *OpFuture[T]) track(op *TrainerOp) {
 	f.mu.Lock()
 	f.op = op
 	f.mu.Unlock()
+	if f.tracked != nil {
+		f.trackedOnce.Do(func() { close(f.tracked) })
+	}
+}
+
+func (f *OpFuture[T]) waitTracked(ctx context.Context) (*TrainerOp, error) {
+	if f.tracked != nil {
+		select {
+		case <-f.tracked:
+		case <-f.done:
+		case <-ctx.Done():
+			return nil, &GradError{Code: "aborted", Message: "grad: stopped waiting for the trainer op: " + ctx.Err().Error(), Cause: ctx.Err()}
+		}
+	}
+	if op := f.Op(); op != nil {
+		return op, nil
+	}
+	if _, err := f.Result(ctx); err != nil {
+		return nil, err
+	}
+	return nil, newError("missing_op", "the trainer op has no id; this is a server bug")
 }
 
 func (f *OpFuture[T]) fail(err error) {
@@ -507,6 +630,9 @@ func (f *OpFuture[T]) fail(err error) {
 		return
 	}
 	f.err = err
+	if f.tracked != nil {
+		f.trackedOnce.Do(func() { close(f.tracked) })
+	}
 	close(f.done)
 }
 
@@ -623,8 +749,18 @@ func (t *Trainer) Sample(ctx context.Context, prompts []Prompt, o SampleOptions)
 		if err != nil {
 			return nil, err
 		}
-		return &generated.SampleRequest{Seq: seq, Prompts: req.Prompts, NumSamples: req.NumSamples, MaxTokens: req.MaxTokens, Temperature: req.Temperature, TopP: req.TopP, TopK: req.TopK, TopLogprobs: req.TopLogprobs, PromptLogprobs: req.PromptLogprobs, Stop: req.Stop, Seed: req.Seed}, nil
+		var weights *string
+		if o.Weights != "" {
+			weights = ptr(o.Weights)
+		}
+		return &generated.SampleRequest{Seq: seq, Prompts: req.Prompts, NumSamples: req.NumSamples, MaxTokens: req.MaxTokens, Temperature: req.Temperature, TopP: req.TopP, TopK: req.TopK, TopLogprobs: req.TopLogprobs, PromptLogprobs: req.PromptLogprobs, Stop: req.Stop, Seed: req.Seed, Stream: req.Stream, Weights: weights}, nil
 	}, decodeSampleWithMedia(media))
+}
+
+// SampleStream streams token-by-token deltas for a sample op (SSE) while exposing the exact final SampleResult.
+func (t *Trainer) SampleStream(ctx context.Context, prompts []Prompt, o SampleOptions) *SampleStream {
+	o.Stream = true
+	return &SampleStream{Future: t.Sample(ctx, prompts, o), trainer: t}
 }
 
 func sampleRequest(prompts []Prompt, o SampleOptions) (*generated.SnapshotSampleRequest, error) {
@@ -646,7 +782,11 @@ func sampleRequest(prompts []Prompt, o SampleOptions) (*generated.SnapshotSample
 	if o.PromptLogprobs {
 		promptLP = ptr(true)
 	}
-	req := &generated.SnapshotSampleRequest{NumSamples: &n, MaxTokens: o.MaxTokens, Temperature: &temp, TopP: &topP, TopK: o.TopK, TopLogprobs: o.TopLogprobs, PromptLogprobs: promptLP, Stop: o.Stop, Seed: o.Seed}
+	var streamFlag *bool
+	if o.Stream {
+		streamFlag = ptr(true)
+	}
+	req := &generated.SnapshotSampleRequest{NumSamples: &n, MaxTokens: o.MaxTokens, Temperature: &temp, TopP: &topP, TopK: o.TopK, TopLogprobs: o.TopLogprobs, PromptLogprobs: promptLP, Stop: o.Stop, Seed: o.Seed, Stream: streamFlag}
 	for i, p := range prompts {
 		switch {
 		case p.Continue != nil:
@@ -791,7 +931,7 @@ func (s *Snapshot) Step(ctx context.Context) (int, error) {
 
 // Sample samples from the snapshot on the sample lane.
 func (s *Snapshot) Sample(ctx context.Context, prompts []Prompt, o SnapshotSampleOptions) *OpFuture[SampleResult] {
-	f := &OpFuture[SampleResult]{done: make(chan struct{}), decode: decodeSampleWithMedia(promptMediaList(prompts))}
+	f := &OpFuture[SampleResult]{done: make(chan struct{}), tracked: make(chan struct{}), decode: decodeSampleWithMedia(promptMediaList(prompts))}
 	s.mu.Lock()
 	released := s.released
 	s.mu.Unlock()
@@ -815,6 +955,12 @@ func (s *Snapshot) Sample(ctx context.Context, prompts []Prompt, o SnapshotSampl
 	req.DeadlineS = &deadline
 	go s.trainer.postLane(ctx, s, req, f)
 	return f
+}
+
+// SampleStream streams token-by-token deltas from this snapshot (SSE).
+func (s *Snapshot) SampleStream(ctx context.Context, prompts []Prompt, o SnapshotSampleOptions) *SampleStream {
+	o.Stream = true
+	return &SampleStream{Future: s.Sample(ctx, prompts, o), trainer: s.trainer}
 }
 
 // Release releases the snapshot (idempotent): its queued samples fail snapshot_released.
@@ -1018,7 +1164,7 @@ func submit[T any](ctx context.Context, t *Trainer, typ string, body func(seq in
 
 // submitWith queues one op and runs after (when non-nil) immediately after its POST attempt finishes.
 func submitWith[T any](ctx context.Context, t *Trainer, typ string, body func(seq int) (any, error), decode func(json.RawMessage) (T, error), after func()) *OpFuture[T] {
-	f := &OpFuture[T]{done: make(chan struct{}), decode: decode}
+	f := &OpFuture[T]{done: make(chan struct{}), tracked: make(chan struct{}), decode: decode}
 	t.mu.Lock()
 	t.queue = append(t.queue, func() {
 		if after != nil {
@@ -1483,6 +1629,11 @@ func (s *SamplingClient) Refresh(ctx context.Context) error { return s.Trainer.R
 // Sample samples completions from the loaded weights.
 func (s *SamplingClient) Sample(ctx context.Context, prompts []Prompt, o SampleOptions) *OpFuture[SampleResult] {
 	return s.Trainer.Sample(ctx, prompts, o)
+}
+
+// SampleStream streams token-by-token deltas from the loaded (or hot-swapped) weights.
+func (s *SamplingClient) SampleStream(ctx context.Context, prompts []Prompt, o SampleOptions) *SampleStream {
+	return s.Trainer.SampleStream(ctx, prompts, o)
 }
 
 // Forward scores per-token log-probs without allocating gradients.

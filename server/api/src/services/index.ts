@@ -18,6 +18,7 @@ import { createEventHub, type EventHub } from "./event-hub.js";
 import { createImportService, type ImportService } from "./imports.js";
 import { createJobQueue, type JobQueue } from "./jobs.js";
 import { createMaintenance, type Maintenance } from "./maintenance.js";
+import { createMediaService, type MediaService } from "./media.js";
 import { createRunLifecycle, type RunLifecycle } from "./runs.js";
 import {
   createTrainerSignals,
@@ -42,6 +43,7 @@ export interface Services {
   artifactImports: ArtifactImportService;
   runs: RunLifecycle;
   trainers: TrainerService;
+  media: MediaService;
   /** The replica's trainer long-poll wake-ups (one LISTEN). */
   trainerSignals: TrainerSignals;
   usage: UsageService;
@@ -90,6 +92,7 @@ export const createServices = (deps: AppDependencies): Services => {
     uploads,
     signals: trainerSignals,
   });
+  const media = createMediaService(deps);
   const queue = createJobQueue(deps, {
     train: runs.handler,
     import: imports.handler,
@@ -124,6 +127,7 @@ export const createServices = (deps: AppDependencies): Services => {
     artifactImports,
     runs,
     trainers,
+    media,
     trainerSignals,
     usage,
     evals,

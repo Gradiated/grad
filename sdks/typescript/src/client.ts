@@ -19,7 +19,7 @@ import { defaultPollContext, type PollContext } from "./polling.js";
 import { ArtifactsResource } from "./resources/artifacts.js";
 import { DatasetsResource, ImportsResource } from "./resources/datasets.js";
 import { EvalsResource } from "./resources/evals.js";
-import { KeysResource, ModelsResource, UsageResource } from "./resources/misc.js";
+import { KeysResource, MediaResource, ModelsResource, UsageResource } from "./resources/misc.js";
 import { CheckpointsResource, RunsResource } from "./resources/runs.js";
 import { SecretsResource, SourcesResource } from "./resources/sources.js";
 import { SamplingClient, TrainersResource, type OpenSamplerParams } from "./resources/trainers.js";
@@ -229,6 +229,7 @@ export class Grad {
   readonly artifacts: ArtifactsResource;
   readonly evals: EvalsResource;
   readonly keys: KeysResource;
+  readonly media: MediaResource;
   readonly secrets: SecretsResource;
   readonly sources: SourcesResource;
   readonly usage: UsageResource;
@@ -262,6 +263,7 @@ export class Grad {
     this.artifacts = new ArtifactsResource(this.#core);
     this.evals = new EvalsResource(this.#core);
     this.keys = new KeysResource(this.#core);
+    this.media = new MediaResource(this.#core);
     this.secrets = new SecretsResource(this.#core);
     this.sources = new SourcesResource(this.#core);
     this.usage = new UsageResource(this.#core);

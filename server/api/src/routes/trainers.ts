@@ -1,4 +1,5 @@
 import { createRoute, type OpenAPIHono, z } from "@hono/zod-openapi";
+import { streamSSE, type SSEStreamingApi } from "hono/streaming";
 
 import {
   CloseTrainerRequestSchema,
@@ -17,6 +18,8 @@ import {
   pageOf,
   ParkRequestSchema,
   ParkResponseSchema,
+  PostOpChunksRequestSchema,
+  PostOpChunksResponseSchema,
   RenderRequestSchema,
   SampleRequestSchema,
   SampleClaimRequestSchema,
@@ -34,6 +37,7 @@ import {
   TrainerReadyRequestSchema,
   TrainerSchema,
 } from "../contracts.js";
+import type { AppDependencies } from "../deps.js";
 import { idempotencyOf, replayAware } from "../idempotency.js";
 import { conflict } from "../errors.js";
 import { jobKindOf } from "../ids.js";
@@ -48,6 +52,7 @@ import {
   workspaceOf,
   type AppEnv,
 } from "./helpers.js";
+import { createSseLimits } from "./sse-limits.js";
 
 const OPS = [
   [
@@ -105,11 +110,86 @@ const SnapshotParamSchema = z.object({
   seq: z.coerce.number().int().min(1).max(MAX_TRAINER_SEQ),
 });
 
+const OP_STREAM_KEEPALIVE_MS = 15_000;
+
+const lastEventSeqOf = (header: string | undefined): number => {
+  if (!header) return 0;
+  const parsed = Number.parseInt(header.trim(), 10);
+
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+};
+
 export const registerTrainerRoutes = (
   app: OpenAPIHono<AppEnv>,
+  deps: AppDependencies,
   services: Services,
 ): void => {
   const tags = ["Trainers"];
+  const reserveStream = createSseLimits(deps.settings.sseStreamsPerKey);
+
+  const streamOp = async (
+    stream: SSEStreamingApi,
+    workspaceId: string,
+    trainerId: string,
+    opId: string,
+    initialSeq: number,
+    reqSignal: AbortSignal,
+  ): Promise<void> => {
+    const abort = new AbortController();
+    const stop = () => abort.abort();
+    reqSignal.addEventListener("abort", stop, { once: true });
+    stream.onAbort(stop);
+    let cursor = initialSeq;
+    try {
+      while (!abort.signal.aborted) {
+        const step = await services.trainers.pollOpStream(
+          workspaceId,
+          trainerId,
+          opId,
+          cursor,
+          OP_STREAM_KEEPALIVE_MS,
+          abort.signal,
+        );
+        for (const chunk of step.chunks) {
+          if (abort.signal.aborted) return;
+          cursor = chunk.seq;
+          await stream.writeSSE({
+            event: "delta",
+            id: String(chunk.seq),
+            data: JSON.stringify(chunk.payload),
+          });
+        }
+        if (step.terminal && step.op) {
+          if (step.chunks.length === 256) {
+            // Drain any remaining chunks before emitting the terminal frame.
+            continue;
+          }
+          if (step.op.status === "failed" || step.op.error) {
+            await stream.writeSSE({
+              event: "error",
+              data: JSON.stringify(
+                step.op.error ?? {
+                  code: "op_failed",
+                  message: "The op failed.",
+                },
+              ),
+            });
+          } else {
+            await stream.writeSSE({
+              event: "done",
+              data: JSON.stringify(step.op),
+            });
+          }
+          return;
+        }
+        if (step.chunks.length === 0 && !abort.signal.aborted) {
+          await stream.write(": keepalive\n\n");
+        }
+      }
+    } finally {
+      reqSignal.removeEventListener("abort", stop);
+    }
+  };
 
   app.openapi(
     createRoute({
@@ -317,6 +397,53 @@ export const registerTrainerRoutes = (
         ),
         200,
       );
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/v1/trainers/{id}/ops/{op_id}/stream",
+      operationId: "streamTrainerOp",
+      summary:
+        "Stream incremental token deltas of a sample op as Server-Sent Events",
+      description:
+        "Emits `event: delta` JSON frames in `seq` order (`id` = chunk seq; pass `Last-Event-ID` to resume) and terminates with `event: done` carrying the final `TrainerOp`, or `event: error` on failure.",
+      tags,
+      request: { params: OpParamSchema },
+      responses: {
+        200: {
+          description: "SSE stream of sample deltas and terminal op event.",
+          content: {
+            "text/event-stream": { schema: z.string() },
+          },
+        },
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const workspaceId = workspaceOf(c, "runs:read");
+      const { id, op_id } = c.req.valid("param");
+      await services.trainers.getOpRecord(workspaceId, id, op_id);
+      c.header("X-Accel-Buffering", "no");
+      const initialSeq = lastEventSeqOf(c.req.header("last-event-id"));
+
+      const res = streamSSE(
+        c,
+        reserveStream(c, (stream) =>
+          streamOp(
+            stream,
+            workspaceId,
+            id,
+            op_id,
+            initialSeq,
+            c.req.raw.signal,
+          ),
+        ),
+      );
+      res.headers.set("Cache-Control", "no-store");
+
+      return res as never;
     },
   );
 
@@ -669,6 +796,41 @@ export const registerTrainerRoutes = (
 
       return c.json(
         await services.trainers.sampleResult(
+          principal,
+          trainerJob(id),
+          op_id,
+          c.req.valid("json"),
+        ),
+        200,
+      );
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      ...worker(
+        "ops/{op_id}/chunks",
+        "postTrainerOpChunks",
+        "Append streaming token delta chunks for a running sample op",
+      ),
+      request: {
+        params: OpParamSchema,
+        ...jsonBody(PostOpChunksRequestSchema),
+      },
+      responses: {
+        200: jsonResponse(
+          PostOpChunksResponseSchema,
+          "Number of newly stored chunks.",
+        ),
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const principal = requireScope(c, "trainer:worker");
+      const { id, op_id } = c.req.valid("param");
+
+      return c.json(
+        await services.trainers.postOpChunks(
           principal,
           trainerJob(id),
           op_id,

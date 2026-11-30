@@ -12,6 +12,7 @@ import {
   ModelIdSchema,
   nullable,
 } from "./common.js";
+import { MediaIdSchema } from "./media.js";
 import { ArtifactSchema } from "./runs.js";
 
 export {
@@ -334,9 +335,23 @@ export const MediaItemSchema = z
       .refine(
         (v) => v.length % 4 === 0,
         "Base64 length must be a multiple of 4.",
-      ),
+      )
+      .optional(),
+    media_id: MediaIdSchema.optional().openapi({
+      description:
+        "Content-addressed media upload id (`med_...` from `POST /v1/media`); mutually exclusive with `data`.",
+    }),
   })
   .superRefine((m, ctx) => {
+    const hasData = m.data !== undefined;
+    const hasId = m.media_id !== undefined;
+    if (hasData === hasId) {
+      ctx.addIssue({
+        code: "custom",
+        path: [hasData ? "media_id" : "data"],
+        message: "Provide exactly one of 'data' or 'media_id'.",
+      });
+    }
     if (m.kind === "image" && !m.mime.startsWith("image/")) {
       ctx.addIssue({
         code: "custom",
@@ -354,7 +369,7 @@ export const MediaItemSchema = z
   })
   .openapi("MediaItem", {
     description:
-      "Inline base64-encoded image (`image/png`, `image/jpeg`, `image/webp`) or WAV audio (`audio/wav`) payload aligned with expanded media placeholder tokens in `tokens`.",
+      "Inline base64-encoded (`data`) or uploaded (`media_id`) image (`image/png`, `image/jpeg`, `image/webp`) or WAV audio (`audio/wav`) payload aligned with expanded media placeholder tokens in `tokens`.",
   });
 export type MediaItem = z.infer<typeof MediaItemSchema>;
 
@@ -657,10 +672,14 @@ export const SamplePromptSchema = z
       "Prompt tokens, a chat rendered with the generation header, or the `continue` of a multi-turn rollout (the result's `prompt_tokens` are what to train on).",
   });
 
+/** `sample`'s weights: current, base, initial, or hot-swapped `checkpoint:<id>` / `artifact:<id>` (sample mode only). */
+export const SAMPLE_WEIGHTS_RE =
+  /^(current|base|initial|(?:checkpoint|artifact):[A-Za-z0-9._@:-]{1,200})$/;
+
 const SampleShape = {
   prompts: z.array(SamplePromptSchema).min(1).max(1024),
   num_samples: z.number().int().min(1).max(64).default(1),
-  max_tokens: z.number().int().min(1).max(8192),
+  max_tokens: z.number().int().min(1).max(32768),
   temperature: z.number().min(0).max(2).default(1),
   top_p: z.number().gt(0).max(1).default(1),
   top_k: nullable(z.number().int().min(1).max(1000)).optional().openapi({
@@ -687,10 +706,28 @@ const SampleShape = {
     description:
       "Reproducible sampling for the same request. On a snapshot, a seeded op runs alone (not batched with others).",
   }),
+  stream: z.boolean().optional().openapi({
+    description:
+      "Emit incremental token deltas to `GET /v1/trainers/{id}/ops/{op_id}/stream` (SSE) while generating. Streaming snapshot samples run alone (never coalesced) for minimal time-to-first-token.",
+  }),
 };
 
 export const SampleRequestSchema = z
-  .strictObject({ ...SeqShape, ...SampleShape })
+  .strictObject({
+    ...SeqShape,
+    ...SampleShape,
+    weights: z
+      .string()
+      .regex(
+        SAMPLE_WEIGHTS_RE,
+        "Use current, base, initial, checkpoint:<id>, or artifact:<id>.",
+      )
+      .optional()
+      .openapi({
+        description:
+          'Weights to sample with (default `"current"`). `"base"` disables the LoRA; `"initial"` uses the starting adapter; `"checkpoint:<id>"` or `"artifact:<id>"` hot-swaps a compatible PEFT LoRA adapter on a `mode: "sample"` session.',
+      }),
+  })
   .openapi("SampleRequest");
 
 export const SnapshotRequestSchema = z
@@ -1103,6 +1140,22 @@ export const WorkerOpSchema = z
     request_url: nullable(z.string()).openapi({
       description: "A large request: a presigned GET of its JSON body.",
     }),
+    media_urls: z.record(z.string(), z.string()).optional().openapi({
+      description:
+        "Short-lived presigned GET URLs for `media_id` blobs referenced by this op.",
+    }),
+    adapter_url: nullable(z.string()).optional().openapi({
+      description:
+        "Short-lived presigned GET URL for a hot-swapped LoRA adapter bundle (`checkpoint:<id>` or `artifact:<id>`).",
+    }),
+    adapter_key: nullable(z.string()).optional().openapi({
+      description:
+        "Canonical cache key for the hot-swapped adapter (`checkpoint:<id>` or `artifact:<id>`).",
+    }),
+    adapter_format: nullable(z.string()).optional().openapi({
+      description:
+        "Bundle format of the hot-swapped adapter (`peft_lora` or `trainer_state`).",
+    }),
   })
   .openapi("TrainerWorkerOp");
 
@@ -1144,8 +1197,37 @@ export const WorkerSampleOpSchema = z
     snapshot_seq: z.number().int().min(1),
     request: nullable(z.record(z.string(), z.unknown())),
     request_url: nullable(z.string()),
+    media_urls: z.record(z.string(), z.string()).optional(),
   })
   .openapi("TrainerWorkerSampleOp");
+
+export const MAX_OP_CHUNKS_PER_BATCH = 64;
+
+export const SampleChunkSchema = z
+  .strictObject({
+    index: z.number().int().min(0),
+    delta_tokens: z.array(z.number().int().min(0)).max(512),
+    delta_text: z.string().max(16_384),
+    delta_logprobs: z.array(z.number()).max(512).optional(),
+    done: z.boolean().optional(),
+  })
+  .openapi("SampleChunk", {
+    description:
+      "Incremental token delta emitted during a streaming `sample` op.",
+  });
+export type SampleChunk = z.infer<typeof SampleChunkSchema>;
+
+export const PostOpChunksRequestSchema = z
+  .object({
+    ...AttemptShape,
+    start_seq: z.number().int().min(1).optional(),
+    chunks: z.array(SampleChunkSchema).min(1).max(MAX_OP_CHUNKS_PER_BATCH),
+  })
+  .openapi("TrainerOpChunksRequest");
+
+export const PostOpChunksResponseSchema = z
+  .object({ accepted: z.number().int().min(0) })
+  .openapi("TrainerOpChunksResponse");
 
 export const SampleClaimResponseSchema = z
   .object({

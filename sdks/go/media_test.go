@@ -118,10 +118,23 @@ func TestMultimodalTrainerPlumbing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantData := base64.StdEncoding.EncodeToString(testPNG)
 	wantMedia := grad.MediaItem{
 		Kind: grad.MediaItemKindImage,
 		Mime: grad.MediaItemMimeImagePng,
-		Data: base64.StdEncoding.EncodeToString(testPNG),
+		Data: &wantData,
+	}
+	mediaEqual := func(a, b grad.MediaItem) bool {
+		if a.Kind != b.Kind || a.Mime != b.Mime {
+			return false
+		}
+		if (a.Data == nil) != (b.Data == nil) || (a.Data != nil && *a.Data != *b.Data) {
+			return false
+		}
+		if (a.MediaID == nil) != (b.MediaID == nil) || (a.MediaID != nil && *a.MediaID != *b.MediaID) {
+			return false
+		}
+		return true
 	}
 
 	trBody := map[string]any{
@@ -209,7 +222,7 @@ func TestMultimodalTrainerPlumbing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rendered.Data[0].Media) != 1 || rendered.Data[0].Media[0] != wantMedia {
+	if len(rendered.Data[0].Media) != 1 || !mediaEqual(rendered.Data[0].Media[0], wantMedia) {
 		t.Fatalf("expected rendered media, got %#v", rendered.Data[0].Media)
 	}
 
@@ -220,12 +233,12 @@ func TestMultimodalTrainerPlumbing(t *testing.T) {
 		t.Fatal(err)
 	}
 	group := sampled.Results[0]
-	if len(group.Media) != 1 || group.Media[0] != wantMedia {
+	if len(group.Media) != 1 || !mediaEqual(group.Media[0], wantMedia) {
 		t.Fatalf("expected client-attached sample media, got %#v", group.Media)
 	}
 
 	datum := grad.DatumFromSampleGroup(group, group.Samples[0])
-	if len(datum.Media) != 1 || datum.Media[0] != wantMedia {
+	if len(datum.Media) != 1 || !mediaEqual(datum.Media[0], wantMedia) {
 		t.Fatalf("expected datum media from SampleGroup, got %#v", datum.Media)
 	}
 	if _, err := tr.ForwardBackward(ctx, []grad.Datum{datum}, nil).Result(ctx); err != nil {
@@ -245,7 +258,7 @@ func TestMultimodalTrainerPlumbing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(laneRes.Results[0].Media) != 1 || laneRes.Results[0].Media[0] != wantMedia {
+	if len(laneRes.Results[0].Media) != 1 || !mediaEqual(laneRes.Results[0].Media[0], wantMedia) {
 		t.Fatalf("expected snapshot sample media, got %#v", laneRes.Results[0].Media)
 	}
 }

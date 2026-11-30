@@ -339,8 +339,21 @@ export class TrainerOpError extends GradError {
   }
 }
 
-/**
- * A queued op. `result()` waits for it (and throws its error); `done` says whether it has
+export interface SampleDelta {
+  index: number;
+  text: string;
+  tokens: number[];
+  logprobs: number[];
+  done: boolean;
+  seq: number;
+}
+
+export interface SampleStream extends AsyncIterable<SampleDelta> {
+  readonly future: OpFuture<SampleOutput>;
+  result(): Promise<SampleOutput>;
+}
+
+/** A queued op. `result()` waits for it (and throws its error); `done` says whether it has
  * finished. Every op of a trainer resolves through one long-poll, so many futures cost one request.
  * It is a `PromiseLike`: `await fut` and `Promise.all([a, b])` work like `result()`.
  */
@@ -350,6 +363,9 @@ export class OpFuture<T> implements PromiseLike<T> {
   readonly #promise: Promise<T>;
   #resolve!: (value: T) => void;
   #reject!: (error: unknown) => void;
+  readonly #trackedPromise: Promise<TrainerOp>;
+  #resolveTracked!: (op: TrainerOp) => void;
+  #rejectTracked!: (error: unknown) => void;
 
   /** @internal */
   constructor(readonly type: TrainerOpType) {
@@ -359,6 +375,11 @@ export class OpFuture<T> implements PromiseLike<T> {
     });
     // An error nobody reads stays on the future; it must not crash the process as unhandled.
     this.#promise.catch(() => {});
+    this.#trackedPromise = new Promise<TrainerOp>((resolve, reject) => {
+      this.#resolveTracked = resolve;
+      this.#rejectTracked = reject;
+    });
+    this.#trackedPromise.catch(() => {});
   }
 
   /** True once the op finished (done or failed) or could not be submitted. */
@@ -385,17 +406,27 @@ export class OpFuture<T> implements PromiseLike<T> {
   /** @internal Someone awaits it: the long-poll waits on this op, not on the next one to finish. */
   _wanted = false;
 
+  /** @internal Resolves as soon as the op POST returns its TrainerOp (or rejects if POST failed). */
+  _tracked(): Promise<TrainerOp> {
+    return this.#trackedPromise;
+  }
+
   /** @internal */
   _track(op: TrainerOp): void {
     this.#op = op;
+    this.#resolveTracked(op);
   }
 
   /** @internal */
   _settle(outcome: { value: T } | { error: unknown }): void {
     if (this.#done) return;
     this.#done = true;
-    if ("value" in outcome) this.#resolve(outcome.value);
-    else this.#reject(outcome.error);
+    if ("value" in outcome) {
+      this.#resolve(outcome.value);
+    } else {
+      if (this.#op === undefined) this.#rejectTracked(outcome.error);
+      this.#reject(outcome.error);
+    }
   }
 }
 
@@ -508,6 +539,48 @@ export class Trainer {
       },
       (r) => decodeSample(r, media),
     );
+  }
+
+  /** Streams token-by-token deltas from a sample op (SSE), with `.result()` returning the exact final `SampleOutput`. */
+  sampleStream(prompts: readonly PromptInput[] | TokenArray, options: SampleOptions & { signal?: AbortSignal }): SampleStream {
+    const { signal, ...rest } = options;
+    const future = this.sample(prompts, { ...rest, stream: true });
+    return this._streamSample(future, signal);
+  }
+
+  /** @internal */
+  _streamSample(future: OpFuture<SampleOutput>, signal?: AbortSignal): SampleStream {
+    const core = this.#core;
+    const trainerId = this.id;
+    async function* iterate(): AsyncGenerator<SampleDelta, void, undefined> {
+      const op = await future._tracked();
+      let lastSeq = 0;
+      for await (const sse of core.api.streamTrainerOp(trainerId, op.id, { ...(signal ? { signal } : {}) })) {
+        if (!sse.data) continue;
+        const payload = JSON.parse(sse.data) as Record<string, unknown>;
+        const ev = sse.event || "delta";
+        if (ev === "delta") {
+          const seq = sse.id && /^\d+$/.test(sse.id) ? Number(sse.id) : lastSeq + 1;
+          if (seq <= lastSeq) continue;
+          lastSeq = seq;
+          yield {
+            index: Number(payload.index ?? 0),
+            text: String(payload.delta_text ?? ""),
+            tokens: Array.isArray(payload.delta_tokens) ? payload.delta_tokens.map(Number) : [],
+            logprobs: Array.isArray(payload.delta_logprobs) ? payload.delta_logprobs.map(Number) : [],
+            done: Boolean(payload.done ?? false),
+            seq,
+          };
+        } else if (ev === "done" || ev === "error") {
+          return;
+        }
+      }
+    }
+    return {
+      future,
+      [Symbol.asyncIterator]: () => iterate(),
+      result: () => future.result(),
+    };
   }
 
   /**
@@ -884,6 +957,10 @@ export interface SampleOptions {
   promptLogprobs?: boolean;
   stop?: (string | number)[];
   seed?: number;
+  /** Weights selector (`"current"`, `"base"`, `"initial"`, or on `mode: "sample"` sessions `"checkpoint:<id>"` / `"artifact:<id>"`). */
+  weights?: string;
+  /** Stream token-by-token deltas over `GET /v1/trainers/{id}/ops/{op_id}/stream`. */
+  stream?: boolean;
 }
 
 const sampleBody = (prompts: readonly PromptInput[] | TokenArray, options: SampleOptions): Record<string, unknown> => ({
@@ -897,6 +974,8 @@ const sampleBody = (prompts: readonly PromptInput[] | TokenArray, options: Sampl
   ...(options.promptLogprobs ? { promptLogprobs: true } : {}),
   ...(options.stop !== undefined ? { stop: options.stop } : {}),
   ...(options.seed !== undefined ? { seed: options.seed } : {}),
+  ...(options.weights !== undefined ? { weights: options.weights } : {}),
+  ...(options.stream ? { stream: true } : {}),
 });
 
 const decodeSample = (r: unknown, promptMedia: readonly MediaItem[][] = []): SampleOutput => ({
@@ -979,6 +1058,16 @@ export class Snapshot {
       return refused;
     }
     return this.trainer._submitLane(this.posted, body, mediaList);
+  }
+
+  /** Streams token-by-token deltas from this snapshot (SSE). */
+  sampleStream(
+    prompts: readonly PromptInput[] | TokenArray,
+    options: SampleOptions & { requestKey?: string; deadlineS?: number; signal?: AbortSignal },
+  ): SampleStream {
+    const { signal, ...rest } = options;
+    const future = this.sample(prompts, { ...rest, stream: true });
+    return this.trainer._streamSample(future, signal);
   }
 
   /** Releases it (idempotent): its queued samples fail `snapshot_released`. */
@@ -1105,6 +1194,10 @@ export class SamplingClient {
 
   sample(prompts: readonly PromptInput[] | TokenArray, options: SampleOptions): OpFuture<SampleOutput> {
     return this.trainer.sample(prompts, options);
+  }
+
+  sampleStream(prompts: readonly PromptInput[] | TokenArray, options: SampleOptions & { signal?: AbortSignal }): SampleStream {
+    return this.trainer.sampleStream(prompts, options);
   }
 
   forward(data: readonly DatumInput[], options?: { weights?: "current" | "base" | "initial" | `snapshot:${number}` | Snapshot; temperature?: number }): OpFuture<ForwardOutput> {

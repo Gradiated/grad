@@ -27,7 +27,7 @@ import time
 import urllib.parse
 import uuid
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -35,7 +35,7 @@ from ._errors import GradAPIError, GradError, TrainerOpError, WaitTimeoutError
 from .media import extract_media
 from .recipes import _thinking
 from .records import TokenSegment, Trajectory
-from .trainers import LONG_POLL_S, SAMPLE_DEADLINE_S, Sample, _values
+from .trainers import LONG_POLL_S, SAMPLE_DEADLINE_S, Sample, SampleDelta, _values
 
 if TYPE_CHECKING:
     from .trainers import Snapshot
@@ -928,6 +928,44 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 raise _ProxyHTTPError(400, str(exc)) from None
         preserve_thinking = _parse_bool(body.get("preserve_thinking"), "preserve_thinking", self.server.proxy._preserve_thinking)
 
+        model_id = str(body.get("model") or self.server.proxy._default_model_id())
+        comp_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+        base_chunk: dict[str, Any] = {
+            "id": comp_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_id,
+        }
+        use_live_stream = stream and callable(getattr(self.server.proxy._snapshot, "sample_stream", None))
+        started_indices: set[int] = set()
+        streamed_any = False
+
+        def _on_openai_delta(delta: SampleDelta) -> None:
+            nonlocal streamed_any
+            if not self._sse_started:
+                self._start_sse()
+            if delta.index not in started_indices:
+                started_indices.add(delta.index)
+                self._write_sse(
+                    json.dumps(
+                        {
+                            **base_chunk,
+                            "choices": [{"index": delta.index, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                        }
+                    )
+                )
+            if delta.text:
+                streamed_any = True
+                self._write_sse(
+                    json.dumps(
+                        {
+                            **base_chunk,
+                            "choices": [{"index": delta.index, "delta": {"content": delta.text}, "finish_reason": None}],
+                        }
+                    )
+                )
+
         prompt_tokens, samples = self.server.proxy._sample_turn(
             session_id=session_id,
             messages=messages,
@@ -941,10 +979,8 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             seed=seed,
             thinking=thinking_mode,
             preserve_thinking=preserve_thinking,
+            on_delta=_on_openai_delta if use_live_stream else None,
         )
-        model_id = str(body.get("model") or self.server.proxy._default_model_id())
-        comp_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-        created = int(time.time())
         prompt_tok_count = len(prompt_tokens)
         comp_tok_count = sum(len(_values(s.tokens)) for s in samples)
         usage = {
@@ -977,16 +1013,62 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        if use_live_stream:
+            if not self._sse_started:
+                self._start_sse()
+            for idx, smp in enumerate(samples):
+                msg = _sample_message(smp)
+                finish_reason = _openai_finish_reason(smp, msg)
+                if idx not in started_indices:
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                **base_chunk,
+                                "choices": [{"index": idx, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                            }
+                        )
+                    )
+                    if not streamed_any and msg.get("content"):
+                        self._write_sse(
+                            json.dumps(
+                                {
+                                    **base_chunk,
+                                    "choices": [{"index": idx, "delta": {"content": msg["content"]}, "finish_reason": None}],
+                                }
+                            )
+                        )
+                for tc_idx, tc in enumerate(msg.get("tool_calls") or []):
+                    delta_tc = {
+                        "index": tc_idx,
+                        "id": tc["id"],
+                        "type": tc.get("type", "function"),
+                        "function": {
+                            "name": tc["function"]["name"],
+                            "arguments": tc["function"]["arguments"],
+                        },
+                    }
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                **base_chunk,
+                                "choices": [{"index": idx, "delta": {"tool_calls": [delta_tc]}, "finish_reason": None}],
+                            }
+                        )
+                    )
+                final_chunk: dict[str, Any] = {
+                    **base_chunk,
+                    "choices": [{"index": idx, "delta": {}, "finish_reason": finish_reason}],
+                }
+                if idx == len(samples) - 1:
+                    final_chunk["usage"] = usage
+                self._write_sse(json.dumps(final_chunk))
+            self._write_sse("[DONE]")
+            return
+
         self._start_sse()
         for idx, smp in enumerate(samples):
             msg = _sample_message(smp)
             finish_reason = _openai_finish_reason(smp, msg)
-            base_chunk: dict[str, Any] = {
-                "id": comp_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model_id,
-            }
             self._write_sse(json.dumps({**base_chunk, "choices": [{"index": idx, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}))
             if msg.get("reasoning_content"):
                 self._write_sse(
@@ -1024,7 +1106,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         }
                     )
                 )
-            final_chunk: dict[str, Any] = {
+            final_chunk = {
                 **base_chunk,
                 "choices": [{"index": idx, "delta": {}, "finish_reason": finish_reason}],
             }
@@ -1045,6 +1127,47 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         thinking_mode = _anthropic_thinking_mode(body.get("thinking"), self.server.proxy._thinking)
         stream = _parse_bool(body.get("stream"), "stream", False)
 
+        model_id = str(body.get("model") or self.server.proxy._default_model_id())
+        msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+        use_live_stream = stream and callable(getattr(self.server.proxy._snapshot, "sample_stream", None))
+        text_block_open = False
+
+        def _on_anthropic_delta(delta: SampleDelta) -> None:
+            nonlocal text_block_open
+            if delta.index != 0:
+                return
+            if not self._sse_started:
+                self._start_sse()
+                self._write_sse(
+                    json.dumps(
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "id": msg_id,
+                                "type": "message",
+                                "role": "assistant",
+                                "model": model_id,
+                                "content": [],
+                                "stop_reason": None,
+                                "stop_sequence": None,
+                                "usage": {"input_tokens": 0, "output_tokens": 0},
+                            },
+                        }
+                    ),
+                    event="message_start",
+                )
+            if delta.text:
+                if not text_block_open:
+                    text_block_open = True
+                    self._write_sse(
+                        json.dumps({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                        event="content_block_start",
+                    )
+                self._write_sse(
+                    json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": delta.text}}),
+                    event="content_block_delta",
+                )
+
         prompt_tokens, samples = self.server.proxy._sample_turn(
             session_id=session_id,
             messages=messages,
@@ -1058,12 +1181,11 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             seed=None,
             thinking=thinking_mode,
             preserve_thinking=self.server.proxy._preserve_thinking,
+            on_delta=_on_anthropic_delta if use_live_stream else None,
         )
         smp = samples[0]
         msg = _sample_message(smp)
         blocks, stop_reason, stop_sequence = _anthropic_blocks_and_stop(smp, msg, stop_sequences)
-        model_id = str(body.get("model") or self.server.proxy._default_model_id())
-        msg_id = f"msg_{uuid.uuid4().hex[:24]}"
         input_tokens = len(prompt_tokens)
         output_tokens = len(_values(smp.tokens))
 
@@ -1084,6 +1206,68 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     },
                 },
             )
+            return
+
+        if use_live_stream:
+            if not self._sse_started:
+                self._start_sse()
+                self._write_sse(
+                    json.dumps(
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "id": msg_id,
+                                "type": "message",
+                                "role": "assistant",
+                                "model": model_id,
+                                "content": [],
+                                "stop_reason": None,
+                                "stop_sequence": None,
+                                "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+                            },
+                        }
+                    ),
+                    event="message_start",
+                )
+            next_idx = 0
+            if text_block_open:
+                self._write_sse(json.dumps({"type": "content_block_stop", "index": 0}), event="content_block_stop")
+                next_idx = 1
+            for block in blocks:
+                if block["type"] == "tool_use":
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                "type": "content_block_start",
+                                "index": next_idx,
+                                "content_block": {"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}},
+                            }
+                        ),
+                        event="content_block_start",
+                    )
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                "type": "content_block_delta",
+                                "index": next_idx,
+                                "delta": {"type": "input_json_delta", "partial_json": json.dumps(block["input"], sort_keys=True)},
+                            }
+                        ),
+                        event="content_block_delta",
+                    )
+                    self._write_sse(json.dumps({"type": "content_block_stop", "index": next_idx}), event="content_block_stop")
+                    next_idx += 1
+            self._write_sse(
+                json.dumps(
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": stop_reason, "stop_sequence": stop_sequence},
+                        "usage": {"output_tokens": output_tokens},
+                    }
+                ),
+                event="message_delta",
+            )
+            self._write_sse(json.dumps({"type": "message_stop"}), event="message_stop")
             return
 
         self._start_sse()
@@ -1328,6 +1512,7 @@ class SnapshotProxy:
         seed: int | None,
         thinking: str | None,
         preserve_thinking: bool,
+        on_delta: Callable[[SampleDelta], None] | None = None,
     ) -> tuple[list[int], list[Sample]]:
         state = self._get_session(session_id)
         with state.turn_lock:
@@ -1354,6 +1539,15 @@ class SnapshotProxy:
             if top_k is not None:
                 sample_kwargs["top_k"] = top_k
 
+            def _run_one(prompt_obj: dict[str, Any]) -> tuple[Any, Any]:
+                if on_delta is not None and callable(getattr(self._snapshot, "sample_stream", None)):
+                    with self._snapshot.sample_stream(prompt_obj, **sample_kwargs, timeout=SAMPLE_DEADLINE_S + LONG_POLL_S) as stream_obj:
+                        for delta in stream_obj:
+                            on_delta(delta)
+                        return stream_obj.future, stream_obj.result(timeout=SAMPLE_DEADLINE_S + LONG_POLL_S)
+                fut_local = self._snapshot.sample(prompt_obj, **sample_kwargs)
+                return fut_local, fut_local.result(timeout=SAMPLE_DEADLINE_S + LONG_POLL_S)
+
             force_reset = False
             if matched is not None and matched.continuable:
                 cont: dict[str, Any] = {
@@ -1366,19 +1560,16 @@ class SnapshotProxy:
                 if thinking is not None:
                     cont["thinking"] = thinking
                 try:
-                    fut = self._snapshot.sample({"continue": cont}, **sample_kwargs)
-                    out = fut.result(timeout=SAMPLE_DEADLINE_S + LONG_POLL_S)
+                    fut, out = _run_one({"continue": cont})
                 except TrainerOpError as exc:
                     if exc.code != "invalid_continuation":
                         raise
                     force_reset = True
-                    fut = self._snapshot.sample(fresh_prompt, **sample_kwargs)
-                    out = fut.result(timeout=SAMPLE_DEADLINE_S + LONG_POLL_S)
+                    fut, out = _run_one(fresh_prompt)
             else:
                 if matched is not None:
                     force_reset = True
-                fut = self._snapshot.sample(fresh_prompt, **sample_kwargs)
-                out = fut.result(timeout=SAMPLE_DEADLINE_S + LONG_POLL_S)
+                fut, out = _run_one(fresh_prompt)
             if not out.results or not out.results[0].samples:
                 raise GradError("Snapshot sample returned no results.", code="invalid_result")
             res = out.results[0]

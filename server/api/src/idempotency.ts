@@ -40,11 +40,21 @@ const invalidKey = (): ApiError =>
     "Idempotency-Key must be 1 to 255 visible ASCII characters (a UUID is recommended).",
   );
 
-const validateKey: MiddlewareHandler<AppEnv> = async (c, next) => {
+export const validateIdempotencyKey: MiddlewareHandler<AppEnv> = async (
+  c,
+  next,
+) => {
   const key = c.req.header(IDEMPOTENCY_HEADER);
   if (key !== undefined && !KEY_RE.test(key)) throw invalidKey();
   await next();
 };
+
+export const idempotencyHeaderSchema = (app: OpenAPIHono<AppEnv>) =>
+  z.object({
+    [IDEMPOTENCY_HEADER]: app.openAPIRegistry
+      .registerParameter("IdempotencyKey", IdempotencyKeySchema)
+      .optional(),
+  });
 
 /** The request's key and body hash, or undefined without a key. */
 export const idempotencyOf = async (
@@ -125,11 +135,7 @@ const acceptsIdempotencyKey = (route: RouteConfig): boolean =>
 export const documentIdempotencyHeader = (app: OpenAPIHono<AppEnv>): void => {
   // Documents the header only: Hono hands validators lowercase header names,
   // so this optional field never matches; idempotencyOf validates the key.
-  const headers = z.object({
-    [IDEMPOTENCY_HEADER]: app.openAPIRegistry
-      .registerParameter("IdempotencyKey", IdempotencyKeySchema)
-      .optional(),
-  });
+  const headers = idempotencyHeaderSchema(app);
   const register = app.openapi.bind(app) as (
     route: RouteConfig,
     ...rest: unknown[]
@@ -150,7 +156,7 @@ export const documentIdempotencyHeader = (app: OpenAPIHono<AppEnv>): void => {
         request: { ...route.request, headers },
         // Validates the key before the body, with its own error code.
         middleware: [
-          validateKey,
+          validateIdempotencyKey,
           ...(existing === undefined
             ? []
             : Array.isArray(existing)

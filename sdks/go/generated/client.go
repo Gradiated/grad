@@ -467,6 +467,22 @@ func (c *Client) GetImport(ctx context.Context, id string, opts ...RequestOption
 	return &out, nil
 }
 
+// GetMedia calls GET /v1/media/{id}.
+//
+// Get metadata for an uploaded media blob.
+func (c *Client) GetMedia(ctx context.Context, id string, opts ...RequestOption) (*MediaObject, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/media/" + p0}
+	var out MediaObject
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // GetRun calls GET /v1/runs/{id}.
 //
 // Get a training run.
@@ -1350,6 +1366,20 @@ func (c *Client) SetSecret(ctx context.Context, body *SetSecretRequest, opts ...
 	return &out, nil
 }
 
+// StreamTrainerOp opens GET /v1/trainers/{id}/ops/{op_id}/stream as a Server-Sent Events stream (resume with WithLastEventID).
+func (c *Client) StreamTrainerOp(ctx context.Context, id string, opID string, opts ...RequestOption) (*SSEStream, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	p1, err := EscapePathParam("op_id", opID)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/trainers/" + p0 + "/ops/" + p1 + "/stream"}
+	return c.T.DoSSE(ctx, spec, opts...)
+}
+
 // SyncSource calls POST /v1/sources/{id}/sync.
 //
 // Sync now: queue an import of new traces and scores (returns the running one if a sync is in progress).
@@ -1550,6 +1580,21 @@ func (c *Client) UpdateSource(ctx context.Context, id string, body *UpdateSource
 	}
 	spec := RequestSpec{Method: "PATCH", Path: "/v1/sources/" + p0, Body: body}
 	var out Source
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UploadMedia calls POST /v1/media.
+//
+// Upload a content-addressed image or WAV audio blob for multimodal trainer ops.
+func (c *Client) UploadMedia(ctx context.Context, body *UploadMediaRequest, opts ...RequestOption) (*MediaObject, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "UploadMedia: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/media", Body: body, Idempotent: true}
+	var out MediaObject
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

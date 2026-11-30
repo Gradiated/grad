@@ -188,6 +188,7 @@ export const toCheckpoint = (r: Row): CheckpointRecord => ({
   step: n(r.step),
   eval_score: nn(r.eval_score),
   format: sn(r.format) as CheckpointRecord["format"],
+  base_model: sn(r.base_model),
   storage_key: s(r.storage_key),
   sha256: s(r.sha256),
   size_bytes: n(r.size_bytes),

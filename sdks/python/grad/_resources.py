@@ -47,6 +47,7 @@ from ._models import (
     EvalResult,
     ImportJob,
     CompletedEvent,
+    MediaObject,
     MetricEvent,
     MetricPoint,
     Model,
@@ -1498,3 +1499,51 @@ def _eval_kwargs(values: Mapping[str, Any]) -> dict[str, Any]:
         "pass_threshold",
     )
     return {k: values[k] for k in keys}
+
+
+class Media(_Resource):
+    """``client.media``: content-addressed image & WAV audio uploads for multimodal trainer ops."""
+
+    def upload(
+        self,
+        source: Any,
+        *,
+        kind: str | None = None,
+        mime: str | None = None,
+    ) -> MediaObject:
+        """Upload an image (PNG/JPEG/WebP) or WAV audio blob via ``POST /v1/media``.
+
+        Accepts a :class:`grad.Image`, :class:`grad.Audio`, file path (``str`` / ``Path``),
+        or raw ``bytes``. Idempotent per workspace by SHA-256.
+        """
+        from .media import Audio, Image
+
+        if isinstance(source, Image):
+            payload = {"kind": "image", "mime": source.mime, "data": source.b64}
+        elif isinstance(source, Audio):
+            payload = {"kind": "audio", "mime": "audio/wav", "data": source.b64}
+        elif isinstance(source, (bytes, bytearray, memoryview)):
+            raw = bytes(source)
+            is_wav = kind == "audio" or mime == "audio/wav" or (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE")
+            if is_wav:
+                aud = Audio.from_bytes(raw)
+                payload = {"kind": "audio", "mime": "audio/wav", "data": aud.b64}
+            else:
+                img = Image.from_bytes(raw, mime=mime)
+                payload = {"kind": "image", "mime": img.mime, "data": img.b64}
+        elif isinstance(source, (str, Path)):
+            p = Path(source)
+            is_wav = kind == "audio" or mime == "audio/wav" or p.suffix.lower() == ".wav"
+            if is_wav:
+                aud = Audio.from_file(p)
+                payload = {"kind": "audio", "mime": "audio/wav", "data": aud.b64}
+            else:
+                img = Image.from_file(p, mime=mime)
+                payload = {"kind": "image", "mime": img.mime, "data": img.b64}
+        else:
+            raise TypeError(f"media.upload expects Image, Audio, Path, str, or bytes; got {type(source).__name__}.")
+        return MediaObject.from_api(self._wire.upload_media(payload), self._client)
+
+    def get(self, media_id: str) -> MediaObject:
+        """Fetch metadata for an uploaded media object by ``med_...`` id."""
+        return MediaObject.from_api(self._wire.get_media(media_id), self._client)

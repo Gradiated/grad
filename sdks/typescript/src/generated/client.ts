@@ -36,6 +36,7 @@ import type {
   ForwardBackwardRequest,
   ForwardRequest,
   ImportJob,
+  MediaObject,
   MetricsPage,
   OptimStepRequest,
   PlanEvalRequest,
@@ -71,6 +72,7 @@ import type {
   TrainerRenderRequest,
   UpdateCheckpointRequest,
   UpdateSourceRequest,
+  UploadMediaRequest,
   UploadTicket,
   UsageRecord,
   UsageSummary,
@@ -105,7 +107,7 @@ export const CODEC: CodecTable = {
   "Dataset": { o: [["workspaceId", "workspace_id", 0], ["recordCount", "record_count", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "DatasetRecord": { o: [["sessionId", "session_id", 0], ["groupId", "group_id", 0], ["messages", "messages", { a: "ChatMessage" }], ["input", "input", "TrajectoryInput"], ["output", "output", "TrajectoryOutput"], ["prompt", "prompt", { u: { a: { a: "ChatMessage" } } }], ["completion", "completion", { u: { a: { a: "ChatMessage" } } }], ["chosen", "chosen", { u: { a: { a: "ChatMessage" } } }], ["rejected", "rejected", { u: { a: { a: "ChatMessage" } } }], ["expectedOutput", "expected_output", 0]] },
   "DatasetRecordsPage": { o: [["data", "data", { a: "DatasetRecord" }], ["nextCursor", "next_cursor", 0]] },
-  "Datum": { u: { o: { o: [["samplingLogprobs", "sampling_logprobs", 0], ["messages", "messages", { a: "ChatMessage" }], ["trainOn", "train_on", 0]] } } },
+  "Datum": { u: { o: { o: [["samplingLogprobs", "sampling_logprobs", 0], ["media", "media", { a: "MediaItem" }], ["messages", "messages", { a: "ChatMessage" }], ["trainOn", "train_on", 0]] } } },
   "DecisionHeadReport": { o: [["macroF1", "macro_f1", 0], ["perOption", "per_option", 0], ["confusionMatrix", "confusion_matrix", 0]] },
   "EvalEnvConfig": { o: [["maxTurns", "max_turns", 0]] },
   "EvalGateInput": { o: [["maxDrop", "max_drop", 0]] },
@@ -128,6 +130,8 @@ export const CODEC: CodecTable = {
   "LogEvent": { o: [["runId", "run_id", 0]] },
   "LoggerSpec": { u: { o: { o: [["runName", "run_name", 0], ["trackingUri", "tracking_uri", 0]] } } },
   "LossSpec": { u: { o: { o: [["topK", "top_k", 0]] } } },
+  "MediaItem": { o: [["mediaId", "media_id", 0]] },
+  "MediaObject": { o: [["sizeBytes", "size_bytes", 0], ["createdAt", "created_at", 0]] },
   "MetricEvent": { o: [["runId", "run_id", 0], ["metric", "metric", "MetricPoint"]] },
   "MetricPoint": { o: [["evalLoss", "eval_loss", 0], ["evalMetrics", "eval_metrics", 0], ["gradNorm", "grad_norm", 0], ["tokensPerSec", "tokens_per_sec", 0], ["costUsd", "cost_usd", 0]] },
   "MetricsPage": { o: [["runId", "run_id", 0], ["data", "data", { a: "MetricPoint" }], ["nextCursor", "next_cursor", 0], ["tailCursor", "tail_cursor", 0]] },
@@ -148,6 +152,8 @@ export const CODEC: CodecTable = {
   "RecipeSpec": { o: [["adapter", "adapter", "AdapterSpec"], ["lrScale", "lr_scale", 0], ["batchSize", "batch_size", 0], ["trainOn", "train_on", 0], ["preserveThinking", "preserve_thinking", 0], ["checkpointTtlDays", "checkpoint_ttl_days", 0], ["maxQualityDrop", "max_quality_drop", 0], ["contextText", "context_text", 0], ["numTokens", "num_tokens", 0], ["rollout", "rollout", "RolloutSpec"], ["optimizer", "optimizer", "OptimizerSpec"], ["evalEvery", "eval_every", 0], ["loss", "loss", "LossSpec"], ["maxNewTokens", "max_new_tokens", 0], ["slotToken", "slot_token", 0], ["loggers", "loggers", { a: "LoggerSpec" }]] },
   "RenderDatasetRequest": { o: [["trainOn", "train_on", 0], ["preserveThinking", "preserve_thinking", 0]] },
   "RenderDatasetResponse": { o: [["templateRevision", "template_revision", 0], ["tokenCounts", "token_counts", 0], ["examples", "examples", { a: { o: [["recordId", "record_id", 0], ["templateRevision", "template_revision", 0], ["totalTokens", "total_tokens", 0], ["trainedTokens", "trained_tokens", 0], ["trainedFraction", "trained_fraction", 0]] } }]] },
+  "RenderResult": { o: [["data", "data", { a: "RenderedDatum" }]] },
+  "RenderedDatum": { o: [["media", "media", { a: "MediaItem" }]] },
   "ResolvedRunConfig": { o: [["ruleVersion", "rule_version", 0], ["datasetVersion", "dataset_version", 0], ["recipeKind", "recipe_kind", 0], ["templateRevision", "template_revision", 0], ["adapter", "adapter", { u: { o: { o: [["mergeOnExport", "merge_on_export", 0], ["numTokens", "num_tokens", 0]] } } }], ["lrSource", "lr_source", 0], ["batchSize", "batch_size", 0], ["trainOn", "train_on", 0], ["preserveThinking", "preserve_thinking", 0], ["checkpointEverySteps", "checkpoint_every_steps", 0], ["evalEverySteps", "eval_every_steps", 0], ["optimizer", "optimizer", "OptimizerSpec"], ["checkpointTtlDays", "checkpoint_ttl_days", 0], ["split", "split", { o: [["evalFraction", "eval_fraction", 0], ["trainRecords", "train_records", 0], ["evalRecords", "eval_records", 0]] }], ["labelEvalId", "label_eval_id", 0], ["baseArtifact", "base_artifact", "BaseArtifact"], ["recipeParams", "recipe_params", 0], ["checkpointEvals", "checkpoint_evals", { a: { o: [["datasetVersion", "dataset_version", 0]] } }], ["loggers", "loggers", { a: "LoggerSpec" }]] },
   "ResumeRunRequest": { o: [["maxCostUsd", "max_cost_usd", 0]] },
   "RetrievalMetrics": { o: [["recallAt1", "recall_at_1", 0], ["recallAt5", "recall_at_5", 0], ["recallAt10", "recall_at_10", 0]] },
@@ -159,7 +165,7 @@ export const CODEC: CodecTable = {
   "RunEventsPage": { o: [["runId", "run_id", 0], ["data", "data", { a: "RunEvent" }], ["nextCursor", "next_cursor", 0], ["tailCursor", "tail_cursor", 0]] },
   "RunInterruption": { o: [["resumeStep", "resume_step", 0]] },
   "SampleContinuation": { o: [["messages", "messages", { a: "ChatMessage" }], ["preserveThinking", "preserve_thinking", 0]] },
-  "SamplePrompt": { u: { o: { o: [["messages", "messages", { a: "ChatMessage" }], ["continue", "continue", "SampleContinuation"]] } } },
+  "SamplePrompt": { u: { o: { o: [["media", "media", { a: "MediaItem" }], ["messages", "messages", { a: "ChatMessage" }], ["continue", "continue", "SampleContinuation"]] } } },
   "SampleRequest": { o: [["prompts", "prompts", { a: "SamplePrompt" }], ["numSamples", "num_samples", 0], ["maxTokens", "max_tokens", 0], ["topP", "top_p", 0], ["topK", "top_k", 0], ["topLogprobs", "top_logprobs", 0], ["promptLogprobs", "prompt_logprobs", 0]] },
   "SampleResult": { o: [["results", "results", { a: { o: [["promptTokens", "prompt_tokens", 0], ["promptLogprobs", "prompt_logprobs", 0], ["samples", "samples", { a: "TrainerSample" }]] } }]] },
   "SampledAssistantMessage": { o: [["reasoningContent", "reasoning_content", 0], ["toolCalls", "tool_calls", 0]] },
@@ -179,7 +185,7 @@ export const CODEC: CodecTable = {
   "TrainerLoss": { d: ["type", { "cross_entropy": 0, "linear": 0, "importance_sampling": 0, "ppo": "PpoLoss", "cispo": "CispoLoss", "dro": 0, "stable_reinforce": "StableReinforceLoss" }] },
   "TrainerLossMetrics": { o: [["trainedTokens", "trained_tokens", 0], ["tokenAccuracy", "token_accuracy", 0], ["klSampleTrain", "kl_sample_train", 0], ["klSampleTrainV2", "kl_sample_train_v2", 0], ["sampleTrainMaxDiff", "sample_train_max_diff", 0], ["ratioMean", "ratio_mean", 0], ["ratioMax", "ratio_max", 0], ["clipFraction", "clip_fraction", 0]] },
   "TrainerOp": { o: [["trainerId", "trainer_id", 0], ["snapshotSeq", "snapshot_seq", 0], ["requestKey", "request_key", 0], ["result", "result", "TrainerOpResult"], ["resultUrl", "result_url", 0], ["usage", "usage", "TrainerUsage"], ["computeMs", "compute_ms", 0], ["createdAt", "created_at", 0], ["startedAt", "started_at", 0], ["finishedAt", "finished_at", 0]] },
-  "TrainerOpResult": { d: ["type", { "forward_backward": "ForwardBackwardResult", "forward": "ForwardResult", "optim_step": "OptimStepResult", "sample": "SampleResult", "save_state": "SaveStateResult", "export": "ExportResult", "render": 0, "snapshot": 0 }] },
+  "TrainerOpResult": { d: ["type", { "forward_backward": "ForwardBackwardResult", "forward": "ForwardResult", "optim_step": "OptimStepResult", "sample": "SampleResult", "save_state": "SaveStateResult", "export": "ExportResult", "render": "RenderResult", "snapshot": 0 }] },
   "TrainerRenderRequest": { o: [["data", "data", { a: { o: [["messages", "messages", { a: "ChatMessage" }], ["trainOn", "train_on", 0]] } }]] },
   "TrainerSample": { o: [["topLogprobs", "top_logprobs", { a: { a: "TopLogprob" } }], ["finishReason", "finish_reason", 0], ["message", "message", "SampledAssistantMessage"]] },
   "TrainerUsage": { o: [["costUsd", "cost_usd", 0], ["promptTokens", "prompt_tokens", 0], ["sampledTokens", "sampled_tokens", 0]] },
@@ -760,6 +766,16 @@ export class ApiClient {
   }
 
   /**
+   * Get metadata for an uploaded media blob
+   *
+   * `GET /v1/media/{id}`
+   */
+  async getMedia(id: string, options?: RequestOptions): Promise<MediaObject> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/media/${encodePathParam(id, "id")}` }, options);
+    return convertKeys(CODEC, "MediaObject", data, "decode") as MediaObject;
+  }
+
+  /**
    * Get a training run
    *
    * `GET /v1/runs/{id}`
@@ -1157,6 +1173,13 @@ export class ApiClient {
   }
 
   /**
+   * Stream incremental token deltas of a sample op as Server-Sent Events (Server-Sent Events; one connection, resume with `lastEventId`)
+   */
+  streamTrainerOp(id: string, opId: string, options?: SSEOptions): AsyncGenerator<ServerSentEvent, void, undefined> {
+    return this.transport.sse({ method: "GET", path: `/v1/trainers/${encodePathParam(id, "id")}/ops/${encodePathParam(opId, "op_id")}/stream` }, options);
+  }
+
+  /**
    * Sync now: queue an import of new traces and scores (returns the running one if a sync is in progress)
    *
    * `POST /v1/sources/{id}/sync`
@@ -1264,6 +1287,16 @@ export class ApiClient {
   async updateSource(id: string, body: UpdateSourceRequest, options?: RequestOptions): Promise<Source> {
     const data = await this.transport.json({ method: "PATCH", path: `/v1/sources/${encodePathParam(id, "id")}`, json: convertKeys(CODEC, "UpdateSourceRequest", body, "encode") }, options);
     return convertKeys(CODEC, "Source", data, "decode") as Source;
+  }
+
+  /**
+   * Upload a content-addressed image or WAV audio blob for multimodal trainer ops
+   *
+   * `POST /v1/media`
+   */
+  async uploadMedia(body: UploadMediaRequest, options?: RequestOptions): Promise<MediaObject> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/media`, json: body, idempotent: true }, options);
+    return convertKeys(CODEC, "MediaObject", data, "decode") as MediaObject;
   }
 
   /**
