@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.2.0-alpha.10] - 2026-11-30
+
 Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Migrations `0014_trainers.sql`,
 `0016_trainer_lanes.sql`, `0017_eval_env_and_gates.sql`, `0019_trainer_ops_order_index.sql`,
 `0020_checkpoint_ttl_and_metadata.sql`, `0021_trainer_mode_and_sampled_usage.sql`, and

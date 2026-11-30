@@ -44,7 +44,7 @@ pip install grad-sdk
 npm install @gradiated/grad
 ```
 
-Without Homebrew, take a binary from the [GitHub Releases](https://github.com/Gradiated/grad/releases) or build one with `cargo install --locked grad-cli@0.2.0-alpha.9` (cargo needs the version while every release is a pre-release). `grad completion bash|zsh|fish` (alias `grad completions`) prints a shell completion script.
+Without Homebrew, take a binary from the [GitHub Releases](https://github.com/Gradiated/grad/releases) or build one with `cargo install --locked grad-cli@0.2.0-alpha.10` (cargo needs the version while every release is a pre-release). `grad completion bash|zsh|fish` (alias `grad completions`) prints a shell completion script.
 
 ### 5-minute quickstart
 
