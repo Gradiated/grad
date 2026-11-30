@@ -356,6 +356,8 @@ type Checkpoint struct {
 	// ExpiresAt When it expires (after `checkpoint_ttl_days`, 30 by default); null for checkpoints that never expire, such as the best and final.
 	ExpiresAt *string `json:"expires_at"`
 	CreatedAt string  `json:"created_at"`
+	// ConsoleURL Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
+	ConsoleURL *string `json:"console_url,omitempty"`
 }
 
 // CheckpointEvalResult is generated from the OpenAPI schema.
@@ -546,8 +548,9 @@ type CreateSourceRequest struct {
 
 // CreateTrainerRequest is generated from the OpenAPI schema.
 type CreateTrainerRequest struct {
-	// Model A trainable causal-LM catalog id (`qwen/qwen3-8b`).
-	Model *string `json:"model,omitempty"`
+	// Model A trainable causal-LM catalog id (`qwen/qwen3-8b`), or any catalog LLM when `mode` is `sample`.
+	Model *string      `json:"model,omitempty"`
+	Mode  *TrainerMode `json:"mode,omitempty"`
 	// FromArtifact Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage transition.
 	FromArtifact *string `json:"from_artifact,omitempty"`
 	// FromCheckpoint Resume a trainer's `save_state` checkpoint: its weights, optimizer, gradients and step.
@@ -1132,11 +1135,13 @@ type EvalRubricItemValidator string
 
 // Values of EvalRubricItemValidator.
 const (
-	EvalRubricItemValidatorJSON        EvalRubricItemValidator = "json"
-	EvalRubricItemValidatorNonEmpty    EvalRubricItemValidator = "non_empty"
-	EvalRubricItemValidatorExactMatch  EvalRubricItemValidator = "exact_match"
-	EvalRubricItemValidatorFinalNumber EvalRubricItemValidator = "final_number"
-	EvalRubricItemValidatorChoice      EvalRubricItemValidator = "choice"
+	EvalRubricItemValidatorJSON            EvalRubricItemValidator = "json"
+	EvalRubricItemValidatorNonEmpty        EvalRubricItemValidator = "non_empty"
+	EvalRubricItemValidatorExactMatch      EvalRubricItemValidator = "exact_match"
+	EvalRubricItemValidatorFinalNumber     EvalRubricItemValidator = "final_number"
+	EvalRubricItemValidatorChoice          EvalRubricItemValidator = "choice"
+	EvalRubricItemValidatorMathEquivalence EvalRubricItemValidator = "math_equivalence"
+	EvalRubricItemValidatorIfeval          EvalRubricItemValidator = "ifeval"
 )
 
 // EvalRun is generated from the OpenAPI schema.
@@ -1184,6 +1189,8 @@ type EvalRun struct {
 	UpdatedAt    string  `json:"updated_at"`
 	// CompletedAt When the eval reached a final status; null until then.
 	CompletedAt *string `json:"completed_at"`
+	// ConsoleURL Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
+	ConsoleURL *string `json:"console_url,omitempty"`
 }
 
 // EvalRunProgress is generated from the OpenAPI schema.
@@ -1467,6 +1474,8 @@ const (
 	ImportSourceBenchmarkBoolq         ImportSourceBenchmark = "boolq"
 	ImportSourceBenchmarkOpenbookqa    ImportSourceBenchmark = "openbookqa"
 	ImportSourceBenchmarkCommonsenseQa ImportSourceBenchmark = "commonsense_qa"
+	ImportSourceBenchmarkMath500       ImportSourceBenchmark = "math500"
+	ImportSourceBenchmarkIfeval        ImportSourceBenchmark = "ifeval"
 )
 
 // ImportSourceFormat is an enumeration of allowed values.
@@ -2836,6 +2845,8 @@ type Run struct {
 	FinishedAt *string `json:"finished_at"`
 	// Warnings Only on the response that created the run (POST /v1/runs): the plan's warnings, such as another queued or running run with the same name. They're also the run's first warning events.
 	Warnings []string `json:"warnings,omitzero"`
+	// ConsoleURL Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
+	ConsoleURL *string `json:"console_url,omitempty"`
 }
 
 // RunCounts is generated from the OpenAPI schema.
@@ -3369,6 +3380,24 @@ const (
 	SplitSpecStrategyRandom    SplitSpecStrategy = "random"
 )
 
+// StableReinforceLoss `scale * sum(w * (-min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A) + kl_coef * k3))` with asymmetric clipping (default `clip_low=0.2`, `clip_high=0.28`) and optional non-negative Schulman k3 KL penalty. Reads `weights`, `sampling_logprobs` and `advantages`.
+type StableReinforceLoss struct {
+	Type StableReinforceLossType `json:"type"`
+	// Scale Default `1 / sum(weights)` of this call.
+	Scale    *float64 `json:"scale,omitempty"`
+	ClipLow  *float64 `json:"clip_low,omitempty"`
+	ClipHigh *float64 `json:"clip_high,omitempty"`
+	KLCoef   *float64 `json:"kl_coef,omitempty"`
+}
+
+// StableReinforceLossType is an enumeration of allowed values.
+type StableReinforceLossType string
+
+// Values of StableReinforceLossType.
+const (
+	StableReinforceLossTypeStableReinforce StableReinforceLossType = "stable_reinforce"
+)
+
 // SyncSourceRequest is generated from the OpenAPI schema.
 type SyncSourceRequest struct {
 	// Full Rebuild the dataset from the provider as a new version (ignores the stored watermark).
@@ -3439,6 +3468,7 @@ type Trainer struct {
 	Name string `json:"name"`
 	// Model The base model.
 	Model   string             `json:"model"`
+	Mode    TrainerMode        `json:"mode"`
 	Adapter TrainerAdapterType `json:"adapter"`
 	Status  TrainerStatus      `json:"status"`
 	// Step Optimizer steps taken.
@@ -3481,6 +3511,8 @@ type Trainer struct {
 	Error          *string `json:"error"`
 	CreatedAt      string  `json:"created_at"`
 	ClosedAt       *string `json:"closed_at"`
+	// ConsoleURL Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
+	ConsoleURL *string `json:"console_url,omitempty"`
 }
 
 // TrainerAdapter The LoRA a trainer trains (on every linear layer of the language model, like recipes). A trainer from an artifact or checkpoint keeps that adapter's settings.
@@ -3529,9 +3561,10 @@ type TrainerLoss struct {
 	ClipLow  *float64 `json:"clip_low,omitempty"`
 	ClipHigh *float64 `json:"clip_high,omitempty"`
 	Beta     *float64 `json:"beta,omitempty"`
+	KLCoef   *float64 `json:"kl_coef,omitempty"`
 }
 
-// TrainerLossMetrics Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo` and `dro`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.
+// TrainerLossMetrics Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.
 type TrainerLossMetrics struct {
 	Tokens int `json:"tokens"`
 	// TrainedTokens Tokens the loss reads (nonzero weight or coefficient).
@@ -3544,9 +3577,11 @@ type TrainerLossMetrics struct {
 	KLSampleTrainV2 *float64 `json:"kl_sample_train_v2,omitempty"`
 	// SampleTrainMaxDiff RL losses: max |sampling_logprob - logprob|.
 	SampleTrainMaxDiff *float64 `json:"sample_train_max_diff,omitempty"`
-	RatioMean          *float64 `json:"ratio_mean,omitempty"`
-	RatioMax           *float64 `json:"ratio_max,omitempty"`
-	// ClipFraction ppo and cispo: the share of trained tokens whose ratio was clipped.
+	// Entropy RL losses: `-mean(sampling_logprob)` over the trained tokens (policy entropy estimator).
+	Entropy   *float64 `json:"entropy,omitempty"`
+	RatioMean *float64 `json:"ratio_mean,omitempty"`
+	RatioMax  *float64 `json:"ratio_max,omitempty"`
+	// ClipFraction ppo, cispo, and stable_reinforce: the share of trained tokens whose ratio was clipped.
 	ClipFraction *float64 `json:"clip_fraction,omitempty"`
 }
 
@@ -3561,6 +3596,16 @@ const (
 	TrainerLossTypePpo                TrainerLossType = "ppo"
 	TrainerLossTypeCispo              TrainerLossType = "cispo"
 	TrainerLossTypeDro                TrainerLossType = "dro"
+	TrainerLossTypeStableReinforce    TrainerLossType = "stable_reinforce"
+)
+
+// TrainerMode `train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).
+type TrainerMode string
+
+// Values of TrainerMode.
+const (
+	TrainerModeTrain  TrainerMode = "train"
+	TrainerModeSample TrainerMode = "sample"
 )
 
 // TrainerOp is generated from the OpenAPI schema.
@@ -3808,8 +3853,10 @@ type TrainerTokenizer struct {
 
 // TrainerUsage is generated from the OpenAPI schema.
 type TrainerUsage struct {
-	Tokens  int     `json:"tokens"`
-	CostUSD float64 `json:"cost_usd"`
+	Tokens        int     `json:"tokens"`
+	CostUSD       float64 `json:"cost_usd"`
+	PromptTokens  *int    `json:"prompt_tokens,omitempty"`
+	SampledTokens *int    `json:"sampled_tokens,omitempty"`
 }
 
 // TrainerUtilization Cumulative worker compute time per lane (`train_s`: train-lane ops, `sample_s`: sample-lane batches) and wall time spent loaded (`ready_s`). The GPU's busy fraction over an interval is the change in `train_s + sample_s` over the change in `ready_s`.
@@ -3893,6 +3940,14 @@ func (m *TrajectoryOutput) UnmarshalJSON(data []byte) error {
 	*m = TrajectoryOutput(p)
 	m.AdditionalProperties = extra
 	return nil
+}
+
+// UpdateCheckpointRequest is generated from the OpenAPI schema.
+type UpdateCheckpointRequest struct {
+	// TTLS New TTL in seconds (300 to 7776000) from now, or null to make the checkpoint permanent (never expires).
+	TTLS *int `json:"ttl_s,omitempty"`
+	// Metadata Replacement user metadata JSON object (at most 16 KiB serialized UTF-8).
+	Metadata map[string]any `json:"metadata,omitempty"`
 }
 
 // UpdateSourceRequest Fields left out keep their value. Changes apply from the next sync; traces already synced stay (a full sync rebuilds the dataset with the new settings).
@@ -3992,6 +4047,10 @@ type UsageRecord struct {
 	TokensThrough int `json:"tokens_through"`
 	// Tokens Tokens billed in this row.
 	Tokens int `json:"tokens"`
+	// PromptTokens Prompt tokens processed by sample ops in this row (0 for non-sample usage).
+	PromptTokens *int `json:"prompt_tokens,omitempty"`
+	// SampledTokens Generated/completion tokens produced by sample ops in this row (0 for non-sample usage).
+	SampledTokens *int `json:"sampled_tokens,omitempty"`
 	// CostUSD The charge, in USD.
 	CostUSD float64 `json:"cost_usd"`
 	// PriceVersion The version of the catalog price the charge was computed with.
@@ -4030,7 +4089,9 @@ type UsageSummary struct {
 	To      string  `json:"to"`
 	CostUSD float64 `json:"cost_usd"`
 	Tokens  int     `json:"tokens"`
-	Records int     `json:"records"`
+	// SampledTokens Generated/completion tokens produced by trainer sample ops in this period.
+	SampledTokens int `json:"sampled_tokens"`
+	Records       int `json:"records"`
 	// ByKind One entry per kind with usage, costliest first.
 	ByKind []UsageKindTotal `json:"by_kind"`
 	// TopRuns The costliest runs' training in the period (up to 5).

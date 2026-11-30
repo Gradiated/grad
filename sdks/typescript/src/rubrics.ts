@@ -17,7 +17,7 @@ export type ScoreFn = (output: string | null, input: ScoreInput) => number | boo
 
 /** A check the server runs itself (no code leaves your machine). */
 export interface BuiltinValidator {
-  readonly builtin: "json" | "non_empty" | "exact_match" | "regex";
+  readonly builtin: "json" | "non_empty" | "exact_match" | "math_equivalence" | "ifeval" | "regex";
   readonly pattern?: string;
   readonly flags?: string;
 }
@@ -48,6 +48,10 @@ export const validators = {
   nonEmpty: (): BuiltinValidator => ({ builtin: "non_empty" }),
   /** Output equals the record's expected output (trimmed). */
   exactMatch: (): BuiltinValidator => ({ builtin: "exact_match" }),
+  /** Mathematical equivalence check for MATH-500 style answers (`\\boxed{...}`). */
+  mathEquivalence: (): BuiltinValidator => ({ builtin: "math_equivalence" }),
+  /** Google IFEval instruction-following verifier (returns satisfied / total). */
+  ifeval: (): BuiltinValidator => ({ builtin: "ifeval" }),
   /** Output matches an ECMAScript regex (bounded server-side; max 256 chars, flags from `imsu`). */
   regex: (pattern: string, options: { flags?: string } = {}): BuiltinValidator => ({
     builtin: "regex",

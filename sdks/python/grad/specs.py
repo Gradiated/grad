@@ -110,6 +110,7 @@ class LossSpec(_Spec):
     top_k: int | None = None
     clip_low: float | None = None
     clip_high: float | None = None
+    kl_coef: float | None = None
     mask_ratio: tuple[float, float] | None = None
     head: str | None = None
     scale: float | None = None
@@ -206,6 +207,32 @@ class losses:
         if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not math.isfinite(beta) or not 0 < beta <= 10:
             raise ValueError(f"DRO beta must be in (0, 10], got {beta!r}.")
         return LossSpec(kind="dro", beta=float(beta), scale=_scale(scale))
+
+    @staticmethod
+    def StableReinforce(
+        clip_low: float = 0.2,
+        clip_high: float = 0.28,
+        kl_coef: float = 0.0,
+        *,
+        scale: float | None = None,
+    ) -> LossSpec:
+        """Trainers only (RL): asymmetric clipped REINFORCE with optional non-negative k3 KL penalty.
+
+        ``clip_low`` / ``clip_high`` default to ``0.2`` / ``0.28`` (Clip-Higher) and ``kl_coef``
+        defaults to ``0.0`` (range ``[0, 10]``).
+        """
+        for name, value in (("clip_low", clip_low), ("clip_high", clip_high)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError(f"StableReinforce {name} must be in [0, 1], got {value!r}.")
+        if isinstance(kl_coef, bool) or not isinstance(kl_coef, (int, float)) or not math.isfinite(kl_coef) or not 0 <= kl_coef <= 10:
+            raise ValueError(f"StableReinforce kl_coef must be in [0, 10], got {kl_coef!r}.")
+        return LossSpec(
+            kind="stable_reinforce",
+            clip_low=float(clip_low),
+            clip_high=float(clip_high),
+            kl_coef=float(kl_coef),
+            scale=_scale(scale),
+        )
 
     @staticmethod
     def BCEWithLogits(head: str | None = None) -> LossSpec:

@@ -730,6 +730,22 @@ export interface ArtifactRepository {
     workspaceId: string,
     id: string,
   ): Promise<CheckpointRecord | null>;
+  /**
+   * Atomically updates an active checkpoint's `expires_at` and/or `manifest`.
+   * Returns `not_found`, `expired`, or the updated checkpoint.
+   */
+  updateCheckpoint(input: {
+    workspaceId: string;
+    id: string;
+    now: Date;
+    expiresAt?: string | null | undefined;
+    updateExpiresAt: boolean;
+    metadata?: Record<string, unknown> | undefined;
+  }): Promise<
+    | { status: "not_found" }
+    | { status: "expired"; expiredAt: string }
+    | { status: "updated"; checkpoint: CheckpointRecord }
+  >;
   /** Unexpired checkpoints, ordered by (step, attempt, id) ascending. */
   listCheckpoints(
     workspaceId: string,
@@ -1106,6 +1122,8 @@ export interface LedgerRow {
   tokens_from: number;
   tokens_through: number;
   tokens: number;
+  prompt_tokens: number;
+  sampled_tokens: number;
   cost_usd: number;
   price_version: string;
   /** `gateway`: a Cloud eval's tokens, billed by the inference gateway (never pushed). */
@@ -1155,6 +1173,8 @@ export interface UsageRepository {
     attempt: number;
     tokensFrom: number;
     tokensThrough: number;
+    promptTokens?: number | undefined;
+    sampledTokens?: number | undefined;
     costUsd: number;
     /** What billing charges for the row, in nano-USD (default: cost_usd's). */
     amountNanoUsd?: number;
@@ -1412,9 +1432,12 @@ export interface TrainerInfo {
 export interface TrainerRecord extends JobFields {
   name: string;
   model: string;
+  mode: "train" | "sample";
   adapter: { kind: "lora"; rank: number; alpha: number };
   step: number;
   tokens: number;
+  prompt_tokens: number;
+  sampled_tokens: number;
   cost_usd: number;
   max_cost_usd: number;
   idle_timeout_s: number;
@@ -1489,6 +1512,8 @@ export interface TrainerOpRecord {
   error: TrainerOpError | null;
   max_tokens: number;
   tokens: number;
+  prompt_tokens: number;
+  sampled_tokens: number;
   cost_usd: number;
   attempt: number | null;
   request_hash: string;
@@ -1503,6 +1528,8 @@ export type TrainerPatch = JobPatch &
       TrainerRecord,
       | "step"
       | "tokens"
+      | "prompt_tokens"
+      | "sampled_tokens"
       | "cost_usd"
       | "state_checkpoint_id"
       | "info"
@@ -1527,6 +1554,8 @@ export interface TrainerOpFinish {
   resultKey: string | null;
   error: TrainerOpError | null;
   tokens: number;
+  promptTokens?: number | undefined;
+  sampledTokens?: number | undefined;
   costUsd: number;
   computeMs: number;
 }
@@ -1536,6 +1565,7 @@ export interface TrainerRepository {
     input: JobCreate & {
       name: string;
       model: string;
+      mode: "train" | "sample";
       adapter: TrainerRecord["adapter"];
       maxCostUsd: number;
       idleTimeoutS: number;

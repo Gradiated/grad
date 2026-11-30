@@ -34,7 +34,15 @@ from .templates import InvalidContinuation, decode_raw, parse_assistant, render_
 _DTYPES = {"int32": "<i4", "float32": "<f4"}
 PER_TOKEN_FIELDS = ("weights", "coefficients", "sampling_logprobs", "advantages")
 METRICS = ("tokens", "trained_tokens", "token_accuracy")
-RL_METRICS = ("kl_sample_train", "kl_sample_train_v2", "sample_train_max_diff", "ratio_mean", "ratio_max", "clip_fraction")
+RL_METRICS = (
+    "kl_sample_train",
+    "kl_sample_train_v2",
+    "sample_train_max_diff",
+    "entropy",
+    "ratio_mean",
+    "ratio_max",
+    "clip_fraction",
+)
 
 
 def decode(t: dict[str, Any]) -> np.ndarray:
@@ -59,6 +67,8 @@ class Outcome:
 
     result: dict[str, Any]
     tokens: int
+    prompt_tokens: int = 0
+    sampled_tokens: int = 0
 
 
 def _generation_key(request: dict[str, Any]) -> tuple[Any, ...]:
@@ -288,7 +298,14 @@ class Session:
             seed=request.get("seed") if seed is None else seed,
             pre_prompts=pre_prompts,
         )
-        return Outcome({"results": [r for r, _ in results]}, sum(t for _, t in results))
+        prompt_tokens = sum(p for _, p, _ in results)
+        sampled_tokens = sum(s for _, _, s in results)
+        return Outcome(
+            {"results": [r for r, _, _ in results]},
+            prompt_tokens + sampled_tokens,
+            prompt_tokens=prompt_tokens,
+            sampled_tokens=sampled_tokens,
+        )
 
     def validate_sample_prompts(
         self, request: dict[str, Any], prompts: list[tuple[list[int], bool]]
@@ -328,9 +345,9 @@ class Session:
         weights: str,
         seed: int | None,
         pre_prompts: list[tuple[list[int], bool]] | None = None,
-    ) -> list[tuple[dict[str, Any], int]]:
-        """Per prompt: its wire result and the tokens it bills (``num_samples × prompt`` plus
-        the generated tokens)."""
+    ) -> list[tuple[dict[str, Any], int, int]]:
+        """Per prompt: its wire result, prompt tokens (``num_samples × len(prompt)``), and
+        sampled (completion) tokens."""
         e = self.engine
         wire = request["prompts"]
         prompts = [self.prompt(p) for p in wire] if pre_prompts is None else pre_prompts
@@ -411,7 +428,7 @@ class Session:
             }
             if prompt_logprobs and samples and "prompt_logprobs" in samples[0]:
                 result["prompt_logprobs"] = encode(samples[0]["prompt_logprobs"], "float32")
-            results.append((result, n * len(prompt) + sum(len(s["tokens"]) for s in samples)))
+            results.append((result, n * len(prompt), sum(len(s["tokens"]) for s in samples)))
         return results
 
     def sample_batch(
@@ -444,7 +461,16 @@ class Session:
         for r in requests:
             mine = results[at : at + len(r["prompts"])]
             at += len(r["prompts"])
-            outcomes.append(Outcome({"results": [x for x, _ in mine]}, sum(t for _, t in mine)))
+            prompt_tokens = sum(p for _, p, _ in mine)
+            sampled_tokens = sum(s for _, _, s in mine)
+            outcomes.append(
+                Outcome(
+                    {"results": [x for x, _, _ in mine]},
+                    prompt_tokens + sampled_tokens,
+                    prompt_tokens=prompt_tokens,
+                    sampled_tokens=sampled_tokens,
+                )
+            )
         return outcomes
 
     def run(
@@ -566,6 +592,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
     from .backends import torch_common as tc
     from .bundles import bundle_directory
     spec = job["trainer"]
+    sample_only = str(spec.get("mode") or "train") == "sample"
     worker._phase(state, "loading_model")
     resume = worker._load_resume(job, job_dir)
     base = worker._load_base(job, job_dir)
@@ -582,6 +609,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
             adapter_dir=adapter_dir,
             max_seq_len=int(spec["max_seq_len"]),
             work_dir=job_dir,
+            sample_only=sample_only,
         )
         expected = spec.get("applied_seq")
         session = Session(engine, applied_seq=int(expected or 0))
@@ -812,7 +840,14 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     submit_result(
                         post_sample,
                         str(sop["id"]),
-                        {"status": "done", "result": outcome.result, "tokens": outcome.tokens, "compute_ms": share},
+                        {
+                            "status": "done",
+                            "result": outcome.result,
+                            "tokens": outcome.tokens,
+                            "prompt_tokens": outcome.prompt_tokens,
+                            "sampled_tokens": outcome.sampled_tokens,
+                            "compute_ms": share,
+                        },
                     )
         worker._phase(state, "waiting")
         idle_since = time.monotonic()
@@ -829,7 +864,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
             idle_left = float(spec["idle_timeout_s"]) - (time.monotonic() - idle_since)
             if draining or idle_left <= 0:
                 settle()
-                checkpoint = save("park")
+                checkpoint = None if sample_only else save("park")
                 out = worker._post(state, "park", {"checkpoint_id": checkpoint, "draining": draining})
                 if out.get("parked"):
                     state.final_status = "parked"
@@ -841,7 +876,8 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 engine.drop_snapshots(int(s) for s in answer["snapshots"])
             if answer.get("close"):
                 settle()
-                save("close")
+                if not sample_only:
+                    save("close")
                 return worker._complete(state, {"status": "completed", "tokens_processed": 0})
             op = answer.get("op")
             samples_waiting = int(answer.get("samples") or 0)
@@ -880,6 +916,9 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     else:
                         outcome = session.run(op_type, request, abort=state.stop.is_set, seq=seq, prepared=prepared_val)
                         body.update(result=outcome.result, tokens=outcome.tokens, step=engine.step)
+                        if outcome.prompt_tokens or outcome.sampled_tokens:
+                            body["prompt_tokens"] = outcome.prompt_tokens
+                            body["sampled_tokens"] = outcome.sampled_tokens
                     body["compute_ms"] = _elapsed_ms(started, device)
                 except OpAborted:
                     # Draining: it changed nothing; it runs again from the parked state.

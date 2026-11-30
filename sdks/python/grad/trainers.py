@@ -67,6 +67,7 @@ __all__ = [
     "Sample",
     "SampleResult",
     "SampledPrompt",
+    "SamplingClient",
     "SaveStateResult",
     "Snapshot",
     "SnapshotInfo",
@@ -314,8 +315,9 @@ _TRAINER_LOSSES: dict[str, tuple[str, ...]] = {
     "ppo": ("clip_low", "clip_high"),
     "cispo": ("clip_low", "clip_high"),
     "dro": ("beta",),
+    "stable_reinforce": ("clip_low", "clip_high", "kl_coef"),
 }
-RL_LOSSES = frozenset({"importance_sampling", "ppo", "cispo", "dro"})
+RL_LOSSES = frozenset({"importance_sampling", "ppo", "cispo", "dro", "stable_reinforce"})
 
 
 def _loss(loss: Any) -> dict[str, Any]:
@@ -326,7 +328,8 @@ def _loss(loss: Any) -> dict[str, Any]:
             f"loss {kind!r} on a trainer",
             "trainers take losses.CrossEntropy(scale=), losses.Linear(scale=), losses.ImportanceSampling(scale=), "
             "losses.PPO(clip_low=, clip_high=, scale=), losses.CISPO(clip_low=, clip_high=, scale=), "
-            "losses.DRO(beta=, scale=) or a losses.CustomLoss subclass.",
+            "losses.DRO(beta=, scale=), losses.StableReinforce(clip_low=, clip_high=, kl_coef=, scale=) "
+            "or a losses.CustomLoss subclass.",
         )
     out: dict[str, Any] = {"type": kind}
     for name in ("scale", *_TRAINER_LOSSES[kind]):
@@ -884,6 +887,7 @@ class Trainer(APIObject):
     id: str
     name: str = ""
     model: str = ""
+    mode: str = "train"
     adapter: AttrDict = field(default_factory=AttrDict)
     status: str = "queued"
     """``queued``, ``loading``, ``ready``, ``parked``, ``closed`` or ``failed``."""
@@ -913,6 +917,7 @@ class Trainer(APIObject):
     error: str | None = None
     created_at: str | None = None
     closed_at: str | None = None
+    console_url: str | None = None
 
     _repr_fields = ("id", "name", "status", "step")
     _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {
@@ -1551,6 +1556,133 @@ def _adapter(adapter: Any) -> dict[str, Any]:
     return {"kind": "lora", **{k: spec[k] for k in ("rank", "alpha") if spec.get(k) is not None}}
 
 
+class SamplingClient:
+    """Decoupled sample-only client wrapping a ``mode="sample"`` :class:`Trainer`.
+
+    Allocates no optimizer or gradient buffers and skips training ops. Exposes
+    :meth:`sample`, :meth:`forward`, :meth:`render`, :meth:`snapshot`, :meth:`proxy`
+    and :meth:`close`, and works as a context manager or policy for ``env.rollout_groups``.
+    """
+
+    def __init__(self, trainer: Trainer) -> None:
+        self.trainer = trainer
+
+    def __repr__(self) -> str:
+        return f"SamplingClient(id={self.trainer.id!r}, model={self.trainer.model!r}, status={self.trainer.status!r})"
+
+    def __enter__(self) -> SamplingClient:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if exc_type is None:
+            self.close()
+        else:
+            with contextlib.suppress(GradError):
+                self.close(abort=True)
+
+    @property
+    def id(self) -> str:
+        return self.trainer.id
+
+    @property
+    def model(self) -> str:
+        return self.trainer.model
+
+    @property
+    def mode(self) -> str:
+        return self.trainer.mode
+
+    @property
+    def status(self) -> str:
+        return self.trainer.status
+
+    @property
+    def console_url(self) -> str | None:
+        return self.trainer.console_url
+
+    @property
+    def raw(self) -> dict[str, Any]:
+        return self.trainer.raw
+
+    def refresh(self) -> SamplingClient:
+        """Reload the underlying sample-only trainer from the server."""
+        self.trainer.refresh()
+        return self
+
+    def usage(self) -> AttrDict:
+        """Running totals (``tokens``, ``prompt_tokens``, ``sampled_tokens``, ``cost_usd``)."""
+        return self.trainer.usage()
+
+    def sample(
+        self,
+        prompts: Any,
+        *,
+        max_tokens: int,
+        num_samples: int = 1,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int | None = None,
+        top_logprobs: int | None = None,
+        prompt_logprobs: bool = False,
+        stop: Sequence[str | int] | None = None,
+        seed: int | None = None,
+    ) -> Future[SampleResult]:
+        """Sample completions from the loaded weights."""
+        return self.trainer.sample(
+            prompts,
+            max_tokens=max_tokens,
+            num_samples=num_samples,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            top_logprobs=top_logprobs,
+            prompt_logprobs=prompt_logprobs,
+            stop=stop,
+            seed=seed,
+        )
+
+    def forward(self, data: Any, weights: str | Snapshot = "current", *, temperature: float | None = None) -> Future[ForwardResult]:
+        """Score per-token log-probs without allocating gradients."""
+        return self.trainer.forward(data, weights=weights, temperature=temperature)
+
+    def render(self, data: Any) -> Future[RenderResult]:
+        """Render chats with the model's chat template."""
+        return self.trainer.render(data)
+
+    def snapshot(self) -> Snapshot:
+        """Take a snapshot for concurrent sample-lane rollouts."""
+        return self.trainer.snapshot()
+
+    def snapshots(self) -> builtins.list[SnapshotInfo]:
+        """List pending and live snapshots."""
+        return self.trainer.snapshots()
+
+    def proxy(
+        self,
+        *,
+        snapshot: Snapshot | None = None,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        thinking: Any = "auto",
+        preserve_thinking: bool = False,
+        default_max_tokens: int = 1024,
+    ) -> SnapshotProxy:
+        """Start a local OpenAI + Anthropic-compatible capturing proxy backed by this sampler."""
+        return self.trainer.proxy(
+            snapshot=snapshot,
+            host=host,
+            port=port,
+            thinking=thinking,
+            preserve_thinking=preserve_thinking,
+            default_max_tokens=default_max_tokens,
+        )
+
+    def close(self, *, abort: bool = False, timeout: float | None = None) -> SamplingClient:
+        """Close the sample-only trainer and release its GPU."""
+        self.trainer.close(abort=abort, timeout=timeout)
+        return self
+
+
 class Trainers(_Resource):
     """``client.trainers``: start, resume, get and list trainers."""
 
@@ -1559,6 +1691,7 @@ class Trainers(_Resource):
         model: Any,
         *,
         max_cost_usd: float,
+        mode: Literal["train", "sample"] | None = None,
         adapter: Any = None,
         idle_timeout_s: int | None = None,
         autosave_every: int | None = None,
@@ -1570,14 +1703,19 @@ class Trainers(_Resource):
     ) -> Trainer:
         """Start a trainer on ``model``: a catalog id (a fresh LoRA), or an artifact
         (``"name@version"``, an :class:`grad.Artifact` or an ``export()`` result: its weights
-        with a fresh optimizer). ``max_cost_usd`` is a hard cap. ``adapter`` defaults to
-        ``adapters.LoRA(32, alpha=32)``; ``idle_timeout_s`` (300) parks an idle trainer;
-        ``autosave_every`` saves the state every N optimizer steps; ``max_snapshots`` (1–8,
-        default 4) caps concurrent snapshots; ``snapshot_ttl_s`` (30–86400, default 600)
-        releases an unused one; ``checkpoint_ttl_s`` (300–7776000) sets TTL for automatic
-        ``autosave`` and ``park`` checkpoints.
+        with a fresh optimizer). ``max_cost_usd`` is a hard cap. Pass ``mode="sample"`` (or use
+        :meth:`open_sampler`) for a sample-only session with no optimizer/gradient buffers.
+        ``adapter`` defaults to ``adapters.LoRA(32, alpha=32)``; ``idle_timeout_s`` (300) parks
+        an idle trainer; ``autosave_every`` saves the state every N optimizer steps;
+        ``max_snapshots`` (1–8, default 4) caps concurrent snapshots; ``snapshot_ttl_s``
+        (30–86400, default 600) releases an unused one; ``checkpoint_ttl_s`` (300–7776000) sets
+        TTL for automatic ``autosave`` and ``park`` checkpoints.
         """
         body: dict[str, Any] = {**_start(model), "max_cost_usd": max_cost_usd}
+        if mode is not None:
+            if mode not in ("train", "sample"):
+                raise ValueError(f"mode must be 'train' or 'sample', got {mode!r}.")
+            body["mode"] = mode
         if adapter is not None:
             body["adapter"] = _adapter(adapter)
         return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, checkpoint_ttl_s, name, idempotency_key)
@@ -1587,6 +1725,7 @@ class Trainers(_Resource):
         checkpoint: Any,
         *,
         max_cost_usd: float,
+        mode: Literal["train", "sample"] | None = None,
         idle_timeout_s: int | None = None,
         autosave_every: int | None = None,
         max_snapshots: int | None = None,
@@ -1599,7 +1738,50 @@ class Trainers(_Resource):
         step): a ``save_state()`` result or future, or a checkpoint id such as a failed
         trainer's ``last_checkpoint``."""
         body: dict[str, Any] = {"from_checkpoint": _checkpoint_id(checkpoint), "max_cost_usd": max_cost_usd}
+        if mode is not None:
+            if mode not in ("train", "sample"):
+                raise ValueError(f"mode must be 'train' or 'sample', got {mode!r}.")
+            body["mode"] = mode
         return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, checkpoint_ttl_s, name, idempotency_key)
+
+    def open_sampler(
+        self,
+        model: Any = None,
+        *,
+        checkpoint: Any = None,
+        max_cost_usd: float,
+        idle_timeout_s: int | None = None,
+        max_snapshots: int | None = None,
+        snapshot_ttl_s: int | None = None,
+        name: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> SamplingClient:
+        """Open a decoupled sample-only client (``mode="sample"``) on a model, artifact or checkpoint."""
+        if (model is None) == (checkpoint is None):
+            raise ValueError("open_sampler() takes either model= or checkpoint= (not both or neither).")
+        if checkpoint is not None:
+            trainer = self.resume(
+                checkpoint,
+                max_cost_usd=max_cost_usd,
+                mode="sample",
+                idle_timeout_s=idle_timeout_s,
+                max_snapshots=max_snapshots,
+                snapshot_ttl_s=snapshot_ttl_s,
+                name=name,
+                idempotency_key=idempotency_key,
+            )
+        else:
+            trainer = self.create(
+                model,
+                max_cost_usd=max_cost_usd,
+                mode="sample",
+                idle_timeout_s=idle_timeout_s,
+                max_snapshots=max_snapshots,
+                snapshot_ttl_s=snapshot_ttl_s,
+                name=name,
+                idempotency_key=idempotency_key,
+            )
+        return SamplingClient(trainer)
 
     def _create(
         self,

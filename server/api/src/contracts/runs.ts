@@ -1,6 +1,8 @@
 import { z } from "@hono/zod-openapi";
 
 import {
+  CheckpointMetadataSchema,
+  CheckpointTtlSchema,
   IsoTimestampSchema,
   ModelIdSchema,
   NextCursorSchema,
@@ -789,6 +791,10 @@ export const RunSchema = z
       description:
         "Only on the response that created the run (POST /v1/runs): the plan's warnings, such as another queued or running run with the same name. They're also the run's first warning events.",
     }),
+    console_url: nullable(z.string()).optional().openapi({
+      description:
+        "Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.",
+    }),
   })
   .openapi("Run");
 
@@ -900,10 +906,34 @@ export const CheckpointSchema = z
         "When it expires (after `checkpoint_ttl_days`, 30 by default); null for checkpoints that never expire, such as the best and final.",
     }),
     created_at: IsoTimestampSchema,
+    console_url: nullable(z.string()).optional().openapi({
+      description:
+        "Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.",
+    }),
   })
   .openapi("Checkpoint");
 
 export type Checkpoint = z.infer<typeof CheckpointSchema>;
+
+export const UpdateCheckpointRequestSchema = z
+  .strictObject({
+    ttl_s: nullable(CheckpointTtlSchema).optional().openapi({
+      description:
+        "New TTL in seconds (300 to 7776000) from now, or null to make the checkpoint permanent (never expires).",
+    }),
+    metadata: CheckpointMetadataSchema.optional().openapi({
+      description:
+        "Replacement user metadata JSON object (at most 16 KiB serialized UTF-8).",
+    }),
+  })
+  .refine((body) => body.ttl_s !== undefined || body.metadata !== undefined, {
+    message: "Provide at least one of ttl_s or metadata.",
+  })
+  .openapi("UpdateCheckpointRequest");
+
+export type UpdateCheckpointRequest = z.infer<
+  typeof UpdateCheckpointRequestSchema
+>;
 
 export const PromoteCheckpointRequestSchema = z
   .strictObject({

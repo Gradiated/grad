@@ -282,6 +282,8 @@ export const toLedgerRow = (r: Row): LedgerRow => ({
   tokens_from: n(r.tokens_from),
   tokens_through: n(r.tokens_through),
   tokens: n(r.tokens),
+  prompt_tokens: n(r.prompt_tokens),
+  sampled_tokens: n(r.sampled_tokens),
   cost_usd: n(r.cost_usd),
   price_version: s(r.price_version),
   billed_by: r.billed_by === "gateway" ? "gateway" : "grad",

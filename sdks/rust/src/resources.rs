@@ -455,8 +455,9 @@ impl Datasets<'_> {
     }
 
     /// Import a built-in benchmark (`gsm8k`, `mmlu`, `mmlu_pro`, `arc_challenge`, `arc_easy`,
-    /// `hellaswag`, `winogrande`, `truthfulqa_mc1`, `boolq`, `openbookqa`, `commonsense_qa`) at a
-    /// pinned revision; evals on the dataset without a rubric use its answer check.
+    /// `hellaswag`, `winogrande`, `truthfulqa_mc1`, `boolq`, `openbookqa`, `commonsense_qa`,
+    /// `math500`, `ifeval`) at a pinned revision; evals on the dataset without a rubric use its
+    /// answer check.
     pub async fn import_benchmark(
         &self,
         name: &str,
@@ -1393,6 +1394,16 @@ impl Runs<'_> {
     }
 }
 
+/// Changes to an active checkpoint's TTL and/or user metadata (`PATCH /v1/checkpoints/{id}`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CheckpointUpdate {
+    /// `Some(Some(secs))` sets a new TTL (300–7776000 s from now); `Some(None)` makes the
+    /// checkpoint permanent (`ttl_s: null`); `None` leaves the current TTL unchanged.
+    pub ttl_s: Option<Option<u32>>,
+    /// Replacement user metadata JSON object when `Some`.
+    pub metadata: Option<serde_json::Map<String, Value>>,
+}
+
 impl Checkpoints<'_> {
     /// Copy a checkpoint into a new immutable artifact.
     pub async fn promote(&self, id: &str, name: Option<&str>) -> Result<Artifact> {
@@ -1404,6 +1415,38 @@ impl Checkpoints<'_> {
         get(
             self.c,
             Req::post(format!("/v1/checkpoints/{}/promote", seg(id))).json(b),
+        )
+        .await
+    }
+
+    /// Update an active checkpoint's TTL (or make it permanent) and/or user metadata.
+    pub async fn update(&self, id: &str, update: &CheckpointUpdate) -> Result<Checkpoint> {
+        check_path_param("checkpoint id", id)?;
+        let mut m = serde_json::Map::new();
+        if let Some(ttl) = update.ttl_s {
+            m.insert(
+                "ttl_s".into(),
+                match ttl {
+                    Some(secs) => json!(secs),
+                    None => Value::Null,
+                },
+            );
+        }
+        if let Some(meta) = &update.metadata {
+            m.insert("metadata".into(), Value::Object(meta.clone()));
+        }
+        if m.is_empty() {
+            return Err(Error::InvalidInput(
+                "CheckpointUpdate needs at least one of ttl_s or metadata".into(),
+            ));
+        }
+        get(
+            self.c,
+            Req::new(
+                reqwest::Method::PATCH,
+                format!("/v1/checkpoints/{}", seg(id)),
+            )
+            .json(Value::Object(m)),
         )
         .await
     }

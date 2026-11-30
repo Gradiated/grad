@@ -717,6 +717,7 @@ class Run(APIObject):
     created_at: str | None = None
     updated_at: str | None = None
     finished_at: str | None = None
+    console_url: str | None = None
     warnings: list[str] = field(default_factory=list)
     """On the run ``runs.create`` returns: the plan's warnings (such as another queued or running run
     with this name). Later reads leave it empty; they're also the run's first warning events."""
@@ -838,6 +839,7 @@ class Checkpoint(APIObject):
     final: bool = False
     expires_at: str | None = None
     created_at: str | None = None
+    console_url: str | None = None
 
     _repr_fields = ("id", "step", "eval_score", "best", "final")
 
@@ -846,6 +848,14 @@ class Checkpoint(APIObject):
         """Copy this checkpoint into a new immutable artifact (``name@date-n``)."""
         artifact: Artifact = self._need_client().checkpoints.promote(self.id, name=name)
         return artifact
+
+    def update(self, *, ttl_s: Any = ..., metadata: Mapping[str, Any] | None = None) -> Checkpoint:
+        """Update this checkpoint's TTL (seconds or ``None`` for permanent) and/or metadata."""
+        from .sources import UNSET
+
+        ttl_arg = UNSET if ttl_s is ... else ttl_s
+        self._update_from(self._need_client().checkpoints.update(self.id, ttl_s=ttl_arg, metadata=metadata))
+        return self
 
 
 # --------------------------------------------------------------------------- artifacts
@@ -976,6 +986,8 @@ class UsageRecord(APIObject):
     tokens_from: int = 0
     tokens_through: int = 0
     tokens: int = 0
+    prompt_tokens: int | None = None
+    sampled_tokens: int | None = None
     cost_usd: float = 0.0
     price_version: str | None = None
     #: ``grad``, or ``gateway``: on Gradiated Cloud the inference gateway bills eval tokens.
@@ -1021,6 +1033,7 @@ class UsageSummary(APIObject):
     to: str | None = None
     cost_usd: float = 0.0
     tokens: int = 0
+    sampled_tokens: int = 0
     records: int = 0
     by_kind: list[UsageTotal] = field(default_factory=list)
     top_runs: list[UsageTotal] = field(default_factory=list)
@@ -1225,6 +1238,7 @@ class Eval(APIObject):
     created_at: str | None = None
     updated_at: str | None = None
     completed_at: str | None = None
+    console_url: str | None = None
 
     _repr_fields = ("id", "name", "status")
     _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {

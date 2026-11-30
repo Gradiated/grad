@@ -84,9 +84,11 @@ type Validator string
 
 // Built-in validators.
 const (
-	ValidatorJSON       Validator = "json"
-	ValidatorNonEmpty   Validator = "non_empty"
-	ValidatorExactMatch Validator = "exact_match"
+	ValidatorJSON            Validator = "json"
+	ValidatorNonEmpty        Validator = "non_empty"
+	ValidatorExactMatch      Validator = "exact_match"
+	ValidatorMathEquivalence Validator = "math_equivalence"
+	ValidatorIFEval          Validator = "ifeval"
 )
 
 // ScoreInput is what a local scorer function sees for one output.

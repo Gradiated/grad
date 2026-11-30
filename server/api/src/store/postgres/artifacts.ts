@@ -136,6 +136,67 @@ export const createArtifactRepository = (
 
     return row ? toCheckpoint(row) : null;
   },
+  updateCheckpoint: (input) =>
+    db.atomic(async () => {
+      const existingRow = first(
+        await db.query(
+          `SELECT * FROM grad_artifacts
+           WHERE kind = 'checkpoint' AND workspace_id = $1 AND id = $2 FOR UPDATE`,
+          [input.workspaceId, input.id],
+        ),
+      );
+      if (!existingRow) return { status: "not_found" };
+      const existing = toCheckpoint(existingRow);
+      if (
+        existing.expired_at !== null ||
+        (existing.expires_at !== null &&
+          Date.parse(existing.expires_at) <= input.now.getTime())
+      ) {
+        return {
+          status: "expired",
+          expiredAt: (existing.expires_at ?? existing.expired_at) as string,
+        };
+      }
+
+      const nextExpiresAt = input.updateExpiresAt
+        ? (input.expiresAt ?? null)
+        : existing.expires_at;
+      let nextManifest = existing.metadata;
+      if (input.metadata !== undefined) {
+        if (existing.trainer_id !== null) {
+          nextManifest = {
+            ...existing.metadata,
+            user_metadata: input.metadata,
+          };
+        } else {
+          const preserved: Record<string, unknown> = {};
+          if (existing.metadata.metric_name !== undefined) {
+            preserved.metric_name = existing.metadata.metric_name;
+          }
+          if (existing.metadata.metric_mode !== undefined) {
+            preserved.metric_mode = existing.metadata.metric_mode;
+          }
+          nextManifest = { ...preserved, ...input.metadata };
+        }
+      }
+
+      const updated = first(
+        await db.query(
+          `UPDATE grad_artifacts
+           SET expires_at = $3::timestamptz, manifest = $4::jsonb
+           WHERE kind = 'checkpoint' AND workspace_id = $1 AND id = $2
+           RETURNING *`,
+          [
+            input.workspaceId,
+            input.id,
+            nextExpiresAt,
+            JSON.stringify(nextManifest),
+          ],
+        ),
+      );
+
+      return { status: "updated", checkpoint: toCheckpoint(updated ?? {}) };
+    }),
   listCheckpoints: async (workspaceId, runId, page, now) => {
     const params = new Params();
     const nowRef = params.add(now.toISOString());

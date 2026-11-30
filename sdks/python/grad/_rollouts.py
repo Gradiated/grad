@@ -443,10 +443,10 @@ def _scores(raw: Any, *, where: str) -> dict[str, float]:
 
 @contextmanager
 def _policy_scope(policy: Any) -> Iterator[Any]:
-    """A trainer samples from a snapshot taken now and released at the end."""
-    from .trainers import Trainer
+    """A trainer or sampler samples from a snapshot taken now and released at the end."""
+    from .trainers import SamplingClient, Trainer
 
-    if isinstance(policy, Trainer):
+    if isinstance(policy, (Trainer, SamplingClient)):
         with policy.snapshot() as snapshot:
             yield snapshot
         return

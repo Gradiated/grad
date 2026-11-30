@@ -155,15 +155,17 @@ class _PolicyGradient(CrossEntropy):
 
     def _base_stats(self, lp: Any, values: dict[str, Any], r: Any) -> Stats:
         """``kl_sample_train`` (k1: mean of sampling - train log-prob, which can cancel),
-        ``kl_sample_train_v2`` (half the mean square), ``sample_train_max_diff`` and the ratio's
-        mean and max, Tinker's definitions over the tokens the loss reads."""
-        d = (values["slp"] - lp).double()
+        ``kl_sample_train_v2`` (half the mean square), ``sample_train_max_diff``, ``entropy``
+        (``-mean(sampling_logprob)`` over trained tokens), and the ratio's mean and max."""
+        slp = values["slp"].double()
+        d = slp - lp.double()
         r64 = r.double()
         empty = d.numel() == 0
         return {
             "kl_sample_train": ("mean", d.sum()),
             "kl_sample_train_v2": ("mean", 0.5 * (d * d).sum()),
             "sample_train_max_diff": ("max", d.new_zeros(()) if empty else d.abs().max()),
+            "entropy": ("mean", (-slp).sum()),
             "ratio_mean": ("mean", r64.sum()),
             "ratio_max": ("max", r64.new_zeros(()) if empty else r64.max()),
         }
@@ -267,6 +269,57 @@ class DRO(_PolicyGradient):
         return (values["w"] * (-(r * values["adv"]) + 0.5 * self.beta * diff * diff)).sum()
 
 
+class StableReinforce(_PolicyGradient):
+    """``scale * sum(w * (-min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A) + kl_coef * k3))``:
+    asymmetric clipped importance-weighted policy gradient (default ``clip_low=0.2``,
+    ``clip_high=0.28``, DAPO/Tinker style) with optional non-negative Schulman k3 KL penalty
+    ``k3 = exp(clamp(slp - lp)) - clamp(slp - lp) - 1`` strictly masked by ``w``.
+    Emits ``clip_fraction`` and ``entropy`` alongside all base RL diagnostics."""
+
+    name = "stable_reinforce"
+
+    def __init__(
+        self,
+        clip_low: float = 0.2,
+        clip_high: float = 0.28,
+        kl_coef: float = 0.0,
+        scale: float | None = None,
+    ) -> None:
+        super().__init__(scale)
+        if not (math.isfinite(clip_low) and math.isfinite(clip_high) and 0 <= clip_low <= 1 and 0 <= clip_high <= 1):
+            raise RecipeDataError("stable_reinforce clip_low and clip_high must be finite numbers between 0 and 1.")
+        if not (math.isfinite(kl_coef) and 0 <= kl_coef <= 10):
+            raise RecipeDataError("stable_reinforce kl_coef must be a finite number in [0, 10].")
+        self.clip_low = float(clip_low)
+        self.clip_high = float(clip_high)
+        self.kl_coef = float(kl_coef)
+
+    def _is_clipped(self, r: Any, adv: Any) -> Any:
+        return ((adv > 0) & (r > 1.0 + self.clip_high)) | ((adv < 0) & (r < 1.0 - self.clip_low))
+
+    def terms(self, logprobs: Any, values: dict[str, Any]) -> Any:
+        import torch
+
+        r = self.ratio(logprobs, values)
+        adv = values["adv"]
+        lo, hi = 1.0 - self.clip_low, 1.0 + self.clip_high
+        clipped = self._is_clipped(r, adv)
+        bound = torch.where(adv > 0, hi * adv, lo * adv)
+        surrogate = torch.where(clipped, bound, r * adv)
+        term = -surrogate
+        if self.kl_coef > 0.0:
+            delta = torch.clamp(values["slp"] - logprobs, -MAX_LOG_RATIO, MAX_LOG_RATIO)
+            k3 = torch.exp(delta) - delta - 1.0
+            term = term + self.kl_coef * k3
+        return (values["w"] * term).sum()
+
+    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
+        lp = logprobs.detach()
+        r = self.ratio(lp, values)
+        clipped = self._is_clipped(r, values["adv"]).double()
+        return {**self._base_stats(lp, values, r), "clip_fraction": ("mean", clipped.sum())}
+
+
 def from_wire(loss: dict[str, Any]) -> Loss:
     """The engine loss for a ``forward_backward`` request's ``loss`` (grad-server validated it)."""
     kind = loss.get("type")
@@ -284,6 +337,13 @@ def from_wire(loss: dict[str, Any]) -> Loss:
         return CISPO(clip_low=float(loss.get("clip_low", 0.2)), clip_high=float(loss.get("clip_high", 0.2)), scale=explicit)
     if kind == "dro":
         return DRO(beta=float(loss.get("beta", 0.05)), scale=explicit)
+    if kind == "stable_reinforce":
+        return StableReinforce(
+            clip_low=float(loss.get("clip_low", 0.2)),
+            clip_high=float(loss.get("clip_high", 0.28)),
+            kl_coef=float(loss.get("kl_coef", 0.0)),
+            scale=explicit,
+        )
     raise RecipeDataError(
-        f"Unknown loss type {kind!r}; supported: cross_entropy, linear, importance_sampling, ppo, cispo, dro."
+        f"Unknown loss type {kind!r}; supported: cross_entropy, linear, importance_sampling, ppo, cispo, dro, stable_reinforce."
     )

@@ -348,6 +348,14 @@ pub enum Loss {
         scale: Option<f64>,
         beta: Option<f64>,
     },
+    /// RL: asymmetric clipped REINFORCE (`clip_low` 0.2, `clip_high` 0.28) with optional
+    /// non-negative k3 KL penalty (`kl_coef` 0.0).
+    StableReinforce {
+        scale: Option<f64>,
+        clip_low: Option<f64>,
+        clip_high: Option<f64>,
+        kl_coef: Option<f64>,
+    },
 }
 
 impl Default for Loss {
@@ -359,23 +367,36 @@ impl Default for Loss {
 impl Loss {
     fn wire(&self) -> Value {
         let mut m = Map::new();
-        let (kind, scale, clip_low, clip_high, beta) = match self {
-            Loss::CrossEntropy { scale } => ("cross_entropy", scale, &None, &None, &None),
-            Loss::Linear { scale } => ("linear", scale, &None, &None, &None),
+        let (kind, scale, clip_low, clip_high, beta, kl_coef) = match self {
+            Loss::CrossEntropy { scale } => ("cross_entropy", scale, &None, &None, &None, &None),
+            Loss::Linear { scale } => ("linear", scale, &None, &None, &None, &None),
             Loss::ImportanceSampling { scale } => {
-                ("importance_sampling", scale, &None, &None, &None)
+                ("importance_sampling", scale, &None, &None, &None, &None)
             }
             Loss::Ppo {
                 scale,
                 clip_low,
                 clip_high,
-            } => ("ppo", scale, clip_low, clip_high, &None),
+            } => ("ppo", scale, clip_low, clip_high, &None, &None),
             Loss::Cispo {
                 scale,
                 clip_low,
                 clip_high,
-            } => ("cispo", scale, clip_low, clip_high, &None),
-            Loss::Dro { scale, beta } => ("dro", scale, &None, &None, beta),
+            } => ("cispo", scale, clip_low, clip_high, &None, &None),
+            Loss::Dro { scale, beta } => ("dro", scale, &None, &None, beta, &None),
+            Loss::StableReinforce {
+                scale,
+                clip_low,
+                clip_high,
+                kl_coef,
+            } => (
+                "stable_reinforce",
+                scale,
+                clip_low,
+                clip_high,
+                &None,
+                kl_coef,
+            ),
         };
         m.insert("type".into(), json!(kind));
         for (key, value) in [
@@ -383,6 +404,7 @@ impl Loss {
             ("clip_low", clip_low),
             ("clip_high", clip_high),
             ("beta", beta),
+            ("kl_coef", kl_coef),
         ] {
             if let Some(v) = value {
                 m.insert(key.into(), json!(v));
@@ -398,6 +420,7 @@ impl Loss {
                 | Loss::Ppo { .. }
                 | Loss::Cispo { .. }
                 | Loss::Dro { .. }
+                | Loss::StableReinforce { .. }
         )
     }
 }
@@ -515,6 +538,8 @@ impl SampleOptions {
 pub struct TrainerOptions {
     /// A hard cap: an op that could pass it is refused before it runs.
     pub max_cost_usd: f64,
+    /// Operating mode (`Train` default, or `Sample` for a sample-only session with no optimizer/grads).
+    pub mode: Option<TrainerMode>,
     /// LoRA `(rank, alpha)` (the server's default: 32, 32). Refused on `resume`.
     pub lora: Option<(u32, u32)>,
     /// Park after this long with no op (default 300; 30 to 900).
@@ -552,6 +577,9 @@ impl TrainerOptions {
 
     fn wire(&self, mut body: Map<String, Value>) -> Value {
         body.insert("max_cost_usd".into(), json!(self.max_cost_usd));
+        if let Some(mode) = &self.mode {
+            body.insert("mode".into(), json!(mode));
+        }
         if let Some((rank, alpha)) = self.lora {
             body.insert(
                 "adapter".into(),
@@ -1506,6 +1534,79 @@ fn named(name: Option<&str>) -> Value {
     }
 }
 
+/// Decoupled sample-only client wrapping a `mode: "sample"` [`TrainerSession`].
+///
+/// Allocates no optimizer or gradient buffers and exposes only sampling, forward log-probs,
+/// chat rendering, snapshots, and `close`.
+pub struct SamplingClient<'c> {
+    session: TrainerSession<'c>,
+}
+
+impl<'c> SamplingClient<'c> {
+    /// The underlying sample-only trainer metadata.
+    pub fn trainer(&self) -> &Trainer {
+        self.session.trainer()
+    }
+
+    /// Borrow the underlying [`TrainerSession`].
+    pub fn session(&self) -> &TrainerSession<'c> {
+        &self.session
+    }
+
+    /// Re-reads the sample-only trainer (status, usage, ...).
+    pub async fn refresh(&mut self) -> Result<&Trainer> {
+        self.session.refresh().await
+    }
+
+    /// Samples completions from the loaded weights.
+    pub async fn sample(
+        &self,
+        prompts: &[Prompt],
+        o: &SampleOptions,
+    ) -> Result<OpFuture<'_, Vec<SampleGroup>>> {
+        self.session.sample(prompts, o).await
+    }
+
+    /// Per-token log-probs under `weights` (`current`, `base`, `initial`, or `snapshot:<seq>`).
+    pub async fn forward(
+        &self,
+        data: &[Datum],
+        weights: &str,
+    ) -> Result<OpFuture<'_, ForwardOutput>> {
+        self.session.forward(data, weights).await
+    }
+
+    /// [`forward`](Self::forward) with an explicit `temperature`.
+    pub async fn forward_with(
+        &self,
+        data: &[Datum],
+        weights: &str,
+        o: OpOptions,
+    ) -> Result<OpFuture<'_, ForwardOutput>> {
+        self.session.forward_with(data, weights, o).await
+    }
+
+    /// Renders chats with the model's pinned chat template.
+    pub async fn render(&self, chats: &[Datum]) -> Result<OpFuture<'_, Vec<Rendered>>> {
+        self.session.render(chats).await
+    }
+
+    /// Freezes a snapshot for concurrent sample-lane rollouts.
+    pub async fn snapshot(&self) -> Result<Snapshot<'_>> {
+        self.session.snapshot().await
+    }
+
+    /// Lists pending and live snapshots.
+    pub async fn snapshots(&self) -> Result<Vec<SnapshotInfo>> {
+        self.session.snapshots().await
+    }
+
+    /// Closes the sample-only trainer and releases its GPU.
+    pub async fn close(&mut self, abort: bool) -> Result<&Trainer> {
+        self.session.close(abort).await
+    }
+}
+
 impl<'c> Trainers<'c> {
     /// Starts a trainer on `model`: a catalog id (`qwen/qwen3-8b`), or a `peft_lora` artifact
     /// (`name@version`) to keep training with a fresh optimizer. Queued until a GPU worker
@@ -1550,6 +1651,32 @@ impl<'c> Trainers<'c> {
             )
             .await?;
         Ok(TrainerSession::new(self.c, t))
+    }
+
+    /// Opens a decoupled sample-only client (`mode: "sample"`) on `model` (a catalog LLM or artifact).
+    pub async fn open_sampler(
+        &self,
+        model: &str,
+        o: &TrainerOptions,
+    ) -> Result<SamplingClient<'c>> {
+        let mut opts = o.clone();
+        opts.mode = Some(TrainerMode::Sample);
+        Ok(SamplingClient {
+            session: self.create(model, &opts).await?,
+        })
+    }
+
+    /// Opens a decoupled sample-only client (`mode: "sample"`) from a saved checkpoint.
+    pub async fn open_sampler_from_checkpoint(
+        &self,
+        checkpoint: &str,
+        o: &TrainerOptions,
+    ) -> Result<SamplingClient<'c>> {
+        let mut opts = o.clone();
+        opts.mode = Some(TrainerMode::Sample);
+        Ok(SamplingClient {
+            session: self.resume(checkpoint, &opts).await?,
+        })
     }
 
     /// Drives an existing trainer (another process's, or one from `list`).

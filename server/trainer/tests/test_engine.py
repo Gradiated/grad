@@ -792,3 +792,69 @@ class SamplingDistributionTests(TorchCase):
             plain = eng.forward([Datum(tokens=np.array(prompt + s["tokens"]))])[0][0][len(prompt) :]
             self.assertTrue((np.array(s["logprobs"]) >= plain - 1e-5).all())
             self.assertTrue((np.array(s["logprobs"]) <= 1e-6).all())
+
+    def test_sample_only_engine_skips_optimizer_and_supports_sample_forward_snapshot(self) -> None:
+        import numpy as np
+        import torch
+
+        from grad_trainer.engine import AdamW, LoraEngine
+        from grad_trainer.errors import RecipeConfigError
+        from grad_trainer.losses import CrossEntropy, Datum
+        from grad_trainer.session import Session, encode
+
+        eng = LoraEngine.load(QWEN_ID, ADAPTER, device=torch.device("cpu"), seed=3, sample_only=True)
+        self.assertTrue(eng.sample_only)
+        self.assertIsNone(eng.optimizer)
+        self.assertEqual(eng.params, {})
+        self.assertFalse(eng.model.training)
+        self.assertTrue(all(not p.requires_grad for p in eng.model.parameters()))
+
+        # Training ops are rejected in sample_only mode
+        datum = eng.render(RECORDS[0]["messages"])[0]
+        with self.assertRaisesRegex(RecipeConfigError, "sample_only"):
+            eng.forward_backward([datum], CrossEntropy())
+        with self.assertRaisesRegex(RecipeConfigError, "sample_only"):
+            eng.optim_step(AdamW(lr=1e-4))
+        with self.assertRaisesRegex(RecipeConfigError, "sample_only"):
+            eng.save_state(self.tmpdir() / "nope")
+
+        # Sampling, forward, snapshot, and prompt/sampled token accounting all work cleanly
+        prompt = eng.prompt_tokens([{"role": "user", "content": "Hello"}])
+        session = Session(eng)
+        snap = session.run("snapshot", {}, seq=1)
+        self.assertEqual(snap.result["snapshot"]["seq"], 1)
+        out = session.sample(
+            {
+                "prompts": [{"tokens": encode(prompt, "int32")}],
+                "num_samples": 2,
+                "max_tokens": 4,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "stop": [],
+            },
+            weights="snapshot:1",
+        )
+        self.assertEqual(out.prompt_tokens, 2 * len(prompt))
+        self.assertEqual(out.sampled_tokens, 8)
+        self.assertEqual(out.tokens, out.prompt_tokens + out.sampled_tokens)
+        lps, _ = eng.forward([Datum(tokens=np.array(prompt))], weights="snapshot:1")
+        self.assertEqual(len(lps[0]), len(prompt))
+        eng.close()
+
+        # Adapter-backed sample_only engine loads weights without optimizer or initial backup
+        trained, _ = trained_engine()
+        art_dir = self.tmpdir() / "art"
+        trained.export_peft(art_dir)
+        state_dir = self.tmpdir() / "state"
+        trained.save_state(state_dir, last_applied_seq=4)
+        adapted = LoraEngine.load(QWEN_ID, ADAPTER, device=torch.device("cpu"), seed=3, adapter_dir=state_dir, sample_only=True)
+        meta = adapted.load_state(state_dir)
+        self.assertEqual(meta["last_applied_seq"], 4)
+        self.assertIsNone(adapted.optimizer)
+        self.assertIsNone(adapted.initial)
+        self.assertTrue(bool(adapted.params))
+        self.assertTrue(all(not p.requires_grad for p in adapted.model.parameters()))
+        lps_cur, _ = adapted.forward([Datum(tokens=np.array(prompt))], weights="current")
+        lps_init, _ = adapted.forward([Datum(tokens=np.array(prompt))], weights="initial")
+        np.testing.assert_allclose(lps_cur[0], lps_init[0], atol=1e-6)
+        adapted.close()

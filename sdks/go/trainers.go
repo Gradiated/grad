@@ -24,6 +24,8 @@ import (
 type (
 	// TrainerOp is one op of a trainer as the server reports it.
 	TrainerOp = generated.TrainerOp
+	// TrainerMode is a trainer's operating mode ("train" or "sample").
+	TrainerMode = generated.TrainerMode
 	// TrainerStatus is a trainer's lifecycle state.
 	TrainerStatus = generated.TrainerStatus
 	// Tensor is a wire per-token array: dtype and little-endian bytes in base64.
@@ -197,7 +199,13 @@ func wireData(data []Datum) ([]generated.Datum, error) {
 
 // ---------------------------------------------------------------- losses and options
 
-// Loss is a forward_backward loss: CrossEntropy, Linear, ImportanceSampling, PPO, CISPO or DRO.
+// Trainer modes.
+const (
+	TrainerModeTrain  = generated.TrainerModeTrain
+	TrainerModeSample = generated.TrainerModeSample
+)
+
+// Loss is a forward_backward loss: CrossEntropy, Linear, ImportanceSampling, PPO, CISPO, DRO or StableReinforce.
 type Loss interface{ trainerLoss() generated.TrainerLoss }
 
 // ImportanceSampling (RL) is Scale * sum(w * -ratio * advantage), ratio = exp(logprob -
@@ -224,6 +232,13 @@ type DRO struct {
 	Scale float64
 }
 
+// StableReinforce (RL) is asymmetric clipped REINFORCE (ClipLow 0.2, ClipHigh 0.28)
+// with an optional non-negative k3 KL penalty (KLCoef 0.0).
+type StableReinforce struct {
+	ClipLow, ClipHigh, KLCoef *float64
+	Scale                     float64
+}
+
 func (l ImportanceSampling) trainerLoss() generated.TrainerLoss {
 	return generated.TrainerLoss{Type: "importance_sampling", Scale: optFloat(l.Scale)}
 }
@@ -238,6 +253,10 @@ func (l CISPO) trainerLoss() generated.TrainerLoss {
 
 func (l DRO) trainerLoss() generated.TrainerLoss {
 	return generated.TrainerLoss{Type: "dro", Scale: optFloat(l.Scale), Beta: l.Beta}
+}
+
+func (l StableReinforce) trainerLoss() generated.TrainerLoss {
+	return generated.TrainerLoss{Type: "stable_reinforce", Scale: optFloat(l.Scale), ClipLow: l.ClipLow, ClipHigh: l.ClipHigh, KLCoef: l.KLCoef}
 }
 
 // OpOptions are ForwardBackward's and Forward's optional settings.
@@ -543,7 +562,7 @@ func (t *Trainer) ForwardBackward(ctx context.Context, data []Datum, loss Loss, 
 	return submit(ctx, t, "forward_backward", func(seq int) (any, error) {
 		w, err := wireData(data)
 		l := loss.trainerLoss()
-		rl := l.Type == "importance_sampling" || l.Type == "ppo" || l.Type == "cispo" || l.Type == "dro"
+		rl := l.Type == "importance_sampling" || l.Type == "ppo" || l.Type == "cispo" || l.Type == "dro" || l.Type == "stable_reinforce"
 		return &generated.ForwardBackwardRequest{Seq: seq, Data: w, Loss: l, Temperature: temperature(opts, rl)}, err
 	}, decodeAs[ForwardBackwardResult])
 }
@@ -1361,6 +1380,8 @@ type TrainerParams struct {
 	// Model is a catalog id ("qwen/qwen3-8b"), or a peft_lora artifact ("name@version",
 	// Artifact.Ref()) to keep training with a fresh optimizer.
 	Model string
+	// Mode is "train" (default) or "sample" (sample-only session with no optimizer/grad buffers).
+	Mode TrainerMode
 	// MaxCostUSD is a hard cap (required): an op that could pass it is refused before it runs.
 	MaxCostUSD float64
 	// Adapter is a LoRA (the server's default: rank 32, alpha 32); MergeOnExport is a recipe option.
@@ -1387,6 +1408,13 @@ func (p TrainerParams) wire(withAdapter bool) (*generated.CreateTrainerRequest, 
 	req := &generated.CreateTrainerRequest{MaxCostUSD: p.MaxCostUSD, IdleTimeoutS: optInt(p.IdleTimeoutS),
 		AutosaveEvery: optInt(p.AutosaveEvery), MaxSnapshots: optInt(p.MaxSnapshots),
 		SnapshotTTLS: optInt(p.SnapshotTTLS), CheckpointTTLS: optInt(p.CheckpointTTLS), Name: optString(p.Name)}
+	if p.Mode != "" {
+		if p.Mode != TrainerModeTrain && p.Mode != TrainerModeSample {
+			return nil, newError("invalid_request", "TrainerParams.Mode must be %q or %q, got %q", TrainerModeTrain, TrainerModeSample, p.Mode)
+		}
+		m := p.Mode
+		req.Mode = &m
+	}
 	if p.Adapter != nil {
 		if !withAdapter {
 			return nil, newError("invalid_request", "a resumed trainer keeps its checkpoint's adapter; Adapter is refused")
@@ -1397,6 +1425,58 @@ func (p TrainerParams) wire(withAdapter bool) (*generated.CreateTrainerRequest, 
 		req.Adapter = &generated.TrainerAdapter{Kind: ptr(generated.TrainerAdapterKind("lora")), Rank: optInt(p.Adapter.Rank), Alpha: optInt(p.Adapter.Alpha)}
 	}
 	return req, nil
+}
+
+// SamplerParams configures a decoupled sample-only client (mode "sample").
+// Set exactly one of Model or Checkpoint.
+type SamplerParams struct {
+	Model          string
+	Checkpoint     string
+	MaxCostUSD     float64
+	IdleTimeoutS   int
+	MaxSnapshots   int
+	SnapshotTTLS   int
+	Name           string
+	IdempotencyKey string
+}
+
+// SamplingClient wraps a mode="sample" Trainer and exposes sampling, forward log-probs,
+// chat rendering, snapshots, and Close (pair with defer sampler.Close(ctx)).
+type SamplingClient struct {
+	Trainer *Trainer
+}
+
+// Refresh reloads the underlying sample-only trainer from the server.
+func (s *SamplingClient) Refresh(ctx context.Context) error { return s.Trainer.Refresh(ctx) }
+
+// Sample samples completions from the loaded weights.
+func (s *SamplingClient) Sample(ctx context.Context, prompts []Prompt, o SampleOptions) *OpFuture[SampleResult] {
+	return s.Trainer.Sample(ctx, prompts, o)
+}
+
+// Forward scores per-token log-probs without allocating gradients.
+func (s *SamplingClient) Forward(ctx context.Context, data []Datum, weights string, opts ...OpOptions) *OpFuture[ForwardResult] {
+	return s.Trainer.Forward(ctx, data, weights, opts...)
+}
+
+// Render renders chats with the base model's chat template.
+func (s *SamplingClient) Render(ctx context.Context, data []Datum) *OpFuture[TrainerRenderResult] {
+	return s.Trainer.Render(ctx, data)
+}
+
+// Snapshot freezes a snapshot for concurrent sample-lane rollouts.
+func (s *SamplingClient) Snapshot(ctx context.Context) *Snapshot {
+	return s.Trainer.Snapshot(ctx)
+}
+
+// Snapshots lists pending and live snapshots.
+func (s *SamplingClient) Snapshots(ctx context.Context) ([]SnapshotInfo, error) {
+	return s.Trainer.Snapshots(ctx)
+}
+
+// Close closes the sample-only trainer and releases its GPU.
+func (s *SamplingClient) Close(ctx context.Context, abort bool) error {
+	return s.Trainer.Close(ctx, abort)
 }
 
 // TrainersService starts and reads trainers.
@@ -1447,6 +1527,36 @@ func (s *TrainersService) Resume(ctx context.Context, checkpoint string, p Train
 		return nil, err
 	}
 	return s.c.trainer(t), nil
+}
+
+// OpenSampler starts a decoupled sample-only client (mode "sample") on a model, artifact or checkpoint.
+func (s *TrainersService) OpenSampler(ctx context.Context, p SamplerParams) (*SamplingClient, error) {
+	if (p.Model == "") == (p.Checkpoint == "") {
+		return nil, newError("invalid_request", "SamplerParams needs exactly one of Model or Checkpoint")
+	}
+	tp := TrainerParams{
+		Mode:           TrainerModeSample,
+		MaxCostUSD:     p.MaxCostUSD,
+		IdleTimeoutS:   p.IdleTimeoutS,
+		MaxSnapshots:   p.MaxSnapshots,
+		SnapshotTTLS:   p.SnapshotTTLS,
+		Name:           p.Name,
+		IdempotencyKey: p.IdempotencyKey,
+	}
+	var (
+		t   *Trainer
+		err error
+	)
+	if p.Checkpoint != "" {
+		t, err = s.Resume(ctx, p.Checkpoint, tp)
+	} else {
+		tp.Model = p.Model
+		t, err = s.Create(ctx, tp)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &SamplingClient{Trainer: t}, nil
 }
 
 // Get fetches a trainer.

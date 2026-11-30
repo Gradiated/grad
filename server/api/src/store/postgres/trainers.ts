@@ -35,9 +35,12 @@ const toTrainer = (r: Row): TrainerRecord => ({
   ...toJob(r),
   name: String(r.name),
   model: String(r.model),
+  mode: r.mode === "sample" ? "sample" : "train",
   adapter: r.adapter as TrainerRecord["adapter"],
   step: n(r.step),
   tokens: n(r.tokens),
+  prompt_tokens: n(r.prompt_tokens),
+  sampled_tokens: n(r.sampled_tokens),
   cost_usd: n(r.cost_usd),
   max_cost_usd: n(r.max_cost_usd),
   idle_timeout_s: n(r.idle_timeout_s),
@@ -98,6 +101,8 @@ const toOp = (r: Row): TrainerOpRecord => ({
   error: (r.error ?? null) as TrainerOpRecord["error"],
   max_tokens: n(r.max_tokens),
   tokens: n(r.tokens),
+  prompt_tokens: n(r.prompt_tokens),
+  sampled_tokens: n(r.sampled_tokens),
   cost_usd: n(r.cost_usd),
   attempt: nn(r.attempt),
   request_hash: String(r.request_hash),
@@ -154,8 +159,8 @@ export const createTrainerRepository = (
       await db.query(
         `UPDATE grad_trainer_ops
          SET status = $3, result = $4::json, result_key = $5, error = $6::jsonb, tokens = $7,
-             cost_usd = $8, finished_at = $9::timestamptz, compute_ms = $11,
-             request = NULL, request_key = NULL
+             prompt_tokens = $12, sampled_tokens = $13, cost_usd = $8, finished_at = $9::timestamptz,
+             compute_ms = $11, request = NULL, request_key = NULL
          WHERE trainer_id = $1 AND ${where} AND status = 'running' AND attempt = $10
          RETURNING *, (SELECT request_key FROM grad_trainer_ops p
                        WHERE p.trainer_id = $1 AND p.${where.split(" ")[0]} = $2) AS old_request_key`,
@@ -171,6 +176,8 @@ export const createTrainerRepository = (
           nowIso(clock),
           attempt,
           patch.computeMs,
+          patch.promptTokens ?? 0,
+          patch.sampledTokens ?? 0,
         ],
       ),
     );
@@ -209,6 +216,7 @@ export const createTrainerRepository = (
         {
           name: input.name,
           model: input.model,
+          mode: input.mode,
           adapter: input.adapter,
           step: input.step,
           max_cost_usd: input.maxCostUsd,

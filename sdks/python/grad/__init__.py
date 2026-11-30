@@ -143,6 +143,7 @@ from .trainers import (
     Sample,
     SampledPrompt,
     SampleResult,
+    SamplingClient,
     SaveStateResult,
     Snapshot,
     SnapshotInfo,
@@ -152,6 +153,8 @@ from .trainers import (
 from ._rl import Batch, KL, mean_reward, recompute_logprobs, with_advantages
 from .specs import adapters, advantages, heads, loggers, losses, mergers, optim, pooling, splits
 from .recipes import EvalSpec
+
+StableReinforce = losses.StableReinforce
 
 __all__ = [
     "Batch",
@@ -198,7 +201,9 @@ __all__ = [
     "Sample",
     "SampledPrompt",
     "SampleResult",
+    "SamplingClient",
     "SaveStateResult",
+    "StableReinforce",
     "Trainer",
     "TrainerOpError",
     "masked_mean",

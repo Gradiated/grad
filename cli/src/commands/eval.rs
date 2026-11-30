@@ -206,6 +206,9 @@ fn print_summary(out: &Out, ev: &EvalRun) {
         num(ev.pass_threshold),
         usd(ev.total_cost_usd)
     ));
+    if let Some(url) = &ev.console_url {
+        out.line(format!("  console: {url}"));
+    }
     if ev.summary.is_empty() {
         if ev.status == EvalStatus::AwaitingOutputs {
             out.line(format!(

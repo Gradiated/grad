@@ -115,6 +115,8 @@ export const EnvironmentSchema = z.object({
   GRAD_CLOUD_PRICES_URL: optionalString,
   /** Browser origins (comma-separated, exact `https://host[:port]`) allowed cross-origin on /v1; unset: CORS off. */
   GRAD_CORS_ORIGINS: optionalString,
+  /** Base URL of the web console for deep-links on trainers, runs, evals, and checkpoints (no trailing slash). */
+  GRAD_CONSOLE_URL: optionalString,
   /** Seconds between a workspace delete and the purge of its data (default 7 days). */
   GRAD_WORKSPACE_PURGE_DELAY_SECONDS: z.coerce
     .number()
@@ -224,6 +226,8 @@ type RawEnvironment = z.infer<typeof EnvironmentSchema>;
 export interface ServerEnvironment extends RawEnvironment {
   /** GRAD_CORS_ORIGINS, split. */
   corsOrigins: string[];
+  /** GRAD_CONSOLE_URL, trimmed with no trailing slash (null when unset). */
+  consoleUrl: string | null;
   /** Labelled, kind-scoped trainer keys from TRAINER_KEYS_JSON. */
   trainerKeys: TrainerKey[];
   /** How workers authenticate (GRAD_WORKER_AUTH and its settings). */
@@ -392,9 +396,31 @@ export const parseServerEnvironment = (
     warnings,
   );
 
+  const consoleUrl = env.GRAD_CONSOLE_URL
+    ? env.GRAD_CONSOLE_URL.replace(/\/+$/, "")
+    : null;
+  if (consoleUrl) {
+    let parsedConsole: URL | null = null;
+    try {
+      parsedConsole = new URL(consoleUrl);
+    } catch {
+      parsedConsole = null;
+    }
+    if (
+      !parsedConsole ||
+      (parsedConsole.protocol !== "https:" &&
+        parsedConsole.protocol !== "http:")
+    ) {
+      throw new Error(
+        `GRAD_CONSOLE_URL: '${env.GRAD_CONSOLE_URL}' must be an http(s) URL like https://console.example.com.`,
+      );
+    }
+  }
+
   return {
     ...env,
     corsOrigins,
+    consoleUrl,
     trainerKeys,
     workerAuth,
     uiEnabled: env.UI_ENABLED ?? env.AUTH_MODE !== "cloud",

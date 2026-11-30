@@ -5,7 +5,12 @@ import {
   type EvalTrajectory,
 } from "../../contracts.js";
 import { errorMessage } from "../../errors.js";
-import { choiceMatches, finalNumberMatches } from "./answers.js";
+import {
+  choiceMatches,
+  finalNumberMatches,
+  mathEquivalenceMatches,
+} from "./answers.js";
+import { ifevalScore } from "./ifeval.js";
 import { InferenceOutage } from "./inference.js";
 import type { ChatCompletionClient, RegexEvaluator } from "./types.js";
 
@@ -218,6 +223,10 @@ const validatorScore = (item: EvalRubricItem, input: ScoringInput): number => {
       return finalNumberMatches(output, input.reference) ? 1 : 0;
     case "choice":
       return choiceMatches(output, input.reference) ? 1 : 0;
+    case "math_equivalence":
+      return mathEquivalenceMatches(output, input.reference) ? 1 : 0;
+    case "ifeval":
+      return ifevalScore(input.output, input.reference);
     default:
       return output.length > 0 ? 1 : 0;
   }

@@ -1,9 +1,9 @@
 //! `grad train` and `grad runs`.
 
 use grad_sdk::{
-    Artifact, ArtifactFormat, AttemptKind, Client, CreateOptions, Error as SdkError, EvalReport,
-    MetricPoint, MetricsQuery, PhaseEvent, PlanRunRequest, PlanRunResponse, Run, RunEvent,
-    RunFilter, RunPhase, RunStatus,
+    Artifact, ArtifactFormat, AttemptKind, CheckpointUpdate, Client, CreateOptions,
+    Error as SdkError, EvalReport, MetricPoint, MetricsQuery, PhaseEvent, PlanRunRequest,
+    PlanRunResponse, Run, RunEvent, RunFilter, RunPhase, RunStatus,
 };
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::{
     in_range, more_hint, on_interrupt, page, positive, resolve_run, resolve_run_to_change, Ctx,
 };
-use crate::cli::{RunsCmd, TrainArgs};
+use crate::cli::{CheckpointsCmd, RunsCmd, TrainArgs};
 use crate::output::{self, compact, num, opt, pct, thousands, usd, when, CliError, CliResult, Out};
 use crate::trainfile::{self, RunFile};
 use crate::tui;
@@ -956,7 +956,7 @@ pub(crate) fn attempt_of(r: &Run) -> String {
 }
 
 fn print_run(out: &Out, r: &Run) {
-    out.kv(&[
+    let mut rows = vec![
         ("id", r.id.clone()),
         ("name", r.name.clone()),
         ("status", r.status.to_string()),
@@ -996,7 +996,11 @@ fn print_run(out: &Out, r: &Run) {
                 .map(when)
                 .unwrap_or_else(|| "-".into()),
         ),
-    ]);
+    ];
+    if let Some(url) = &r.console_url {
+        rows.push(("console", url.clone()));
+    }
+    out.kv(&rows);
     if let Some(rep) = &r.eval_report {
         print_report(out, rep);
     }
@@ -1261,6 +1265,89 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             out.done(&res)
         }
         RunsCmd::Promote { checkpoint, name } => {
+            let a = c
+                .checkpoints()
+                .promote(&checkpoint, name.as_deref())
+                .await?;
+            out.line(format!(
+                "✓ Promoted {} to artifact {}",
+                checkpoint,
+                a.reference()
+            ));
+            out.line(format!(
+                "  Next: grad artifacts download {} --output ./{}",
+                a.reference(),
+                a.name
+            ));
+            out.done(&a)
+        }
+    }
+}
+
+pub async fn checkpoints(ctx: &Ctx, action: CheckpointsCmd) -> CliResult {
+    let c = ctx.client()?;
+    let out = &ctx.out;
+    match action {
+        CheckpointsCmd::Update {
+            checkpoint,
+            ttl_s,
+            permanent,
+            metadata,
+        } => {
+            let parsed_meta =
+                match metadata {
+                    Some(raw) => {
+                        let val: Value = serde_json::from_str(&raw).map_err(|e| {
+                            CliError::usage(format!("--metadata must be valid JSON: {e}"))
+                        })?;
+                        match val {
+                            Value::Object(map) => Some(map),
+                            _ => return Err(CliError::usage(
+                                "--metadata must be a JSON object (e.g. '{\"stage\":\"gold\"}')",
+                            )),
+                        }
+                    }
+                    None => None,
+                };
+            let ttl = if permanent {
+                Some(None)
+            } else {
+                ttl_s.map(Some)
+            };
+            if ttl.is_none() && parsed_meta.is_none() {
+                return Err(CliError::usage(
+                    "pass at least one of --ttl-s, --permanent or --metadata",
+                ));
+            }
+            let updated = c
+                .checkpoints()
+                .update(
+                    &checkpoint,
+                    &CheckpointUpdate {
+                        ttl_s: ttl,
+                        metadata: parsed_meta,
+                    },
+                )
+                .await?;
+            let mut rows = vec![
+                ("id", updated.id.clone()),
+                ("step", updated.step.to_string()),
+                (
+                    "expires",
+                    updated
+                        .expires_at
+                        .as_deref()
+                        .map(when)
+                        .unwrap_or_else(|| "never".into()),
+                ),
+            ];
+            if let Some(url) = &updated.console_url {
+                rows.push(("console", url.clone()));
+            }
+            out.kv(&rows);
+            out.done(&updated)
+        }
+        CheckpointsCmd::Promote { checkpoint, name } => {
             let a = c
                 .checkpoints()
                 .promote(&checkpoint, name.as_deref())

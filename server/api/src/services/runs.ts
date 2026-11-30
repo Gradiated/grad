@@ -32,7 +32,7 @@ import type {
   ReportProgressRequestSchema,
   WorkerUploadRequestSchema,
 } from "../contracts/trainer-jobs.js";
-import type { AppDependencies } from "../deps.js";
+import { consoleUrlField, type AppDependencies } from "../deps.js";
 import {
   ApiError,
   conflict,
@@ -168,9 +168,10 @@ const billableTokens = (run: RunRecord, tokens: number): number => {
   return Math.max(0, Math.min(tokens, capTokens - run.billed_tokens));
 };
 
-const toPublicRun = (
+const formatPublicRun = (
   run: RunRecord,
   compute: RunCompute = NO_COMPUTE,
+  consoleUrl?: string | null,
 ): Run => ({
   id: run.id,
   workspace_id: run.workspace_id,
@@ -210,6 +211,7 @@ const toPublicRun = (
   created_at: run.created_at,
   updated_at: run.updated_at,
   finished_at: run.finished_at,
+  ...consoleUrlField(consoleUrl, `/runs/${run.id}`),
 });
 
 /** The error of a run stopped for lack of workspace balance (stopped_balance). */
@@ -339,6 +341,8 @@ export const createRunLifecycle = (
   const { datasets, uploads, usage, evals, checkpoints, secrets } =
     collaborators;
   const planFor = createRunPlanner(deps, { datasets, evals });
+  const toPublicRun = (run: RunRecord, compute: RunCompute = NO_COMPUTE): Run =>
+    formatPublicRun(run, compute, settings.consoleUrl);
 
   const loadRun = async (
     workspaceId: string,
@@ -1284,7 +1288,7 @@ export const createRunLifecycle = (
       }
 
       return {
-        checkpoint: toPublicCheckpoint(result.checkpoint),
+        checkpoint: toPublicCheckpoint(result.checkpoint, settings.consoleUrl),
         created: result.created,
       };
     },

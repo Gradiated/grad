@@ -58,6 +58,23 @@ COMMONSENSE_QA_ROW = {
     "choices": {"label": ["A", "B", "C", "D", "E"], "text": ["bank", "library", "store", "mall", "hotel"]},
     "answerKey": "A",
 }
+MATH500_ROW = {
+    "problem": r"Convert the point $(0,3)$ in rectangular coordinates to polar coordinates.",
+    "solution": r"Therefore, the polar coordinates are $\boxed{\left( 3, \frac{\pi}{2} \right)}.$",
+    "answer": r"\left( 3, \frac{\pi}{2} \right)",
+    "subject": "Precalculus",
+    "level": 2,
+    "unique_id": "test/precalculus/807.json",
+}
+IFEVAL_ROW = {
+    "key": 1000,
+    "prompt": "Write a 300+ word summary without any commas.",
+    "instruction_id_list": ["punctuation:no_comma", "length_constraints:number_words"],
+    "kwargs": [
+        {"num_words": None, "relation": None},
+        {"num_words": 300, "relation": "at least"},
+    ],
+}
 
 
 class TransformTests(unittest.TestCase):
@@ -110,6 +127,37 @@ class TransformTests(unittest.TestCase):
             rec = benchmarks.to_record("truthfulqa_mc1", TRUTHFULQA_ROW, i)
             self.assertIn(f"{rec['expected_output']}. Nauru", rec["messages"][0]["content"])
 
+    def test_math500_and_ifeval_transforms(self) -> None:
+        import json
+
+        m = benchmarks.to_record("math500", MATH500_ROW, 0)
+        self.assertEqual(m["id"], "math500:test/precalculus/807.json")
+        self.assertEqual(m["expected_output"], r"\left( 3, \frac{\pi}{2} \right)")
+        self.assertIn(r"\boxed{...}", m["messages"][0]["content"])
+        self.assertEqual(m["metadata"], {"benchmark": "math500", "subject": "Precalculus", "level": 2})
+
+        ev = benchmarks.to_record("ifeval", IFEVAL_ROW, 0)
+        self.assertEqual(ev["id"], "ifeval:1000")
+        self.assertEqual(ev["messages"][0]["content"], IFEVAL_ROW["prompt"])
+        self.assertEqual(ev["metadata"], {"benchmark": "ifeval", "instruction_count": 2})
+        spec = json.loads(ev["expected_output"])
+        self.assertEqual(spec["instruction_id_list"], ["punctuation:no_comma", "length_constraints:number_words"])
+        self.assertEqual(spec["kwargs"], [{}, {"num_words": 300, "relation": "at least"}])
+
+        for bad_row in (
+            {**MATH500_ROW, "answer": "   "},
+            {**MATH500_ROW, "problem": ""},
+        ):
+            with self.assertRaises(SourceUnavailableError):
+                benchmarks.to_record("math500", bad_row, 0)
+        for bad_row in (
+            {**IFEVAL_ROW, "prompt": "  "},
+            {**IFEVAL_ROW, "instruction_id_list": []},
+            {**IFEVAL_ROW, "kwargs": [{}]},
+        ):
+            with self.assertRaises(SourceUnavailableError):
+                benchmarks.to_record("ifeval", bad_row, 0)
+
     def test_transforms_match_server_benchmarks_list(self) -> None:
         import re
         from pathlib import Path
@@ -119,11 +167,11 @@ class TransformTests(unittest.TestCase):
         block = src.split("export const BENCHMARKS = {", 1)[1].split("} as const", 1)[0]
         server_names = set(re.findall(r"^  ([a-z0-9_]+): \{$", block, flags=re.MULTILINE))
         self.assertEqual(set(benchmarks.TRANSFORMS), server_names)
-        self.assertEqual(len(server_names), 11)
+        self.assertEqual(len(server_names), 13)
 
     def test_unknown_benchmark_and_changed_columns_fail_clearly(self) -> None:
-        with self.assertRaisesRegex(SourceUnavailableError, "Unknown benchmark 'ifeval'"):
-            benchmarks.to_record("ifeval", {}, 0)
+        with self.assertRaisesRegex(SourceUnavailableError, "Unknown benchmark 'not_a_real_benchmark'"):
+            benchmarks.to_record("not_a_real_benchmark", {}, 0)
         with self.assertRaisesRegex(SourceUnavailableError, "expected columns"):
             benchmarks.to_record("mmlu", {"question": "q"}, 3)
         # Negative and out-of-range indices must fail rather than wrap around LETTERS[-1]

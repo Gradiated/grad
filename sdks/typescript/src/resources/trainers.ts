@@ -202,17 +202,19 @@ export type LossInput =
   | ReturnType<typeof losses.ppo>
   | ReturnType<typeof losses.cispo>
   | ReturnType<typeof losses.dro>
+  | ReturnType<typeof losses.stableReinforce>
   | TrainerLoss;
 
-const RL_LOSSES = new Set(["importance_sampling", "ppo", "cispo", "dro"]);
+const RL_LOSSES = new Set(["importance_sampling", "ppo", "cispo", "dro", "stable_reinforce"]);
 
 const toLoss = (loss: LossInput): TrainerLoss => {
   if ("type" in loss) return loss;
-  const { kind, scale, clipLow, clipHigh, beta, ...rest } = loss as {
+  const { kind, scale, clipLow, clipHigh, klCoef, beta, ...rest } = loss as {
     kind: string;
     scale?: number;
     clipLow?: number;
     clipHigh?: number;
+    klCoef?: number;
     beta?: number;
     reduction?: string;
   };
@@ -220,10 +222,13 @@ const toLoss = (loss: LossInput): TrainerLoss => {
     throw new GradUsageError("A trainer loss takes `scale`, not `reduction` (a recipe option): pass scale = 1 / the batch's weight sum to average.", "invalid_loss");
   }
   if (!["cross_entropy", "linear", ...RL_LOSSES].includes(kind)) {
-    throw new GradUsageError(`A trainer's loss is losses.crossEntropy(), linear(), importanceSampling(), ppo(), cispo() or dro(), not ${kind}.`, "invalid_loss");
+    throw new GradUsageError(`A trainer's loss is losses.crossEntropy(), linear(), importanceSampling(), ppo(), cispo(), dro() or stableReinforce(), not ${kind}.`, "invalid_loss");
   }
-  if (kind !== "ppo" && kind !== "cispo" && (clipLow !== undefined || clipHigh !== undefined)) {
-    throw new GradUsageError(`clipLow and clipHigh are ppo/cispo's, not ${kind}'s.`, "invalid_loss");
+  if (kind !== "ppo" && kind !== "cispo" && kind !== "stable_reinforce" && (clipLow !== undefined || clipHigh !== undefined)) {
+    throw new GradUsageError(`clipLow and clipHigh are ppo/cispo/stable_reinforce's, not ${kind}'s.`, "invalid_loss");
+  }
+  if (kind !== "stable_reinforce" && klCoef !== undefined) {
+    throw new GradUsageError(`klCoef is stable_reinforce's, not ${kind}'s.`, "invalid_loss");
   }
   if (kind !== "dro" && beta !== undefined) {
     throw new GradUsageError(`beta is dro's, not ${kind}'s.`, "invalid_loss");
@@ -233,6 +238,7 @@ const toLoss = (loss: LossInput): TrainerLoss => {
     ...(scale !== undefined ? { scale } : {}),
     ...(clipLow !== undefined ? { clipLow } : {}),
     ...(clipHigh !== undefined ? { clipHigh } : {}),
+    ...(klCoef !== undefined ? { klCoef } : {}),
     ...(beta !== undefined ? { beta } : {}),
   } as TrainerLoss;
 };
@@ -948,6 +954,8 @@ const onePrompt = (prompts: readonly PromptInput[] | TokenArray): prompts is Tok
 export interface TrainerOptions {
   /** A hard spend cap: an op that could pass it is refused before it runs. */
   maxCostUsd: number;
+  /** `"train"` (default) or `"sample"` (sample-only session without optimizer/grad buffers). */
+  mode?: "train" | "sample" | undefined;
   /** `adapters.lora({ rank, alpha })` (the server's default: rank 32, alpha 32). */
   adapter?: AdapterSpec | undefined;
   /** Park (save the state, release the GPU) after this long with no op; 300 s by default, 30 to 900. */
@@ -964,9 +972,12 @@ export interface TrainerOptions {
 }
 
 const trainerBody = (options: TrainerOptions, withAdapter: boolean) => {
-  const { maxCostUsd, adapter, idleTimeoutS, autosaveEvery, maxSnapshots, snapshotTtlS, checkpointTtlS, name, ...rest } = options as TrainerOptions & Record<string, unknown>;
+  const { maxCostUsd, mode, adapter, idleTimeoutS, autosaveEvery, maxSnapshots, snapshotTtlS, checkpointTtlS, name, ...rest } = options as TrainerOptions & Record<string, unknown>;
   const unknown = Object.keys(rest).filter((k) => rest[k] !== undefined);
   if (unknown.length > 0) throw new GradUsageError(`trainers do not take ${unknown.map((k) => `'${k}'`).join(", ")}.`, "invalid_trainer");
+  if (mode !== undefined && mode !== "train" && mode !== "sample") {
+    throw new GradUsageError(`trainer mode must be "train" or "sample", got ${String(mode)}.`, "invalid_trainer");
+  }
   let wireAdapter: { kind: "lora"; rank?: number; alpha?: number } | undefined;
   if (adapter !== undefined) {
     if (!withAdapter) throw new GradUsageError("A resumed trainer keeps its checkpoint's adapter; adapter is refused.", "invalid_trainer");
@@ -977,6 +988,7 @@ const trainerBody = (options: TrainerOptions, withAdapter: boolean) => {
   }
   return {
     maxCostUsd,
+    ...(mode !== undefined ? { mode } : {}),
     ...(wireAdapter !== undefined ? { adapter: wireAdapter } : {}),
     ...(idleTimeoutS !== undefined ? { idleTimeoutS } : {}),
     ...(autosaveEvery !== undefined ? { autosaveEvery } : {}),
@@ -986,6 +998,76 @@ const trainerBody = (options: TrainerOptions, withAdapter: boolean) => {
     ...(name !== undefined ? { name } : {}),
   };
 };
+
+export type OpenSamplerParams =
+  | ({ model: string | ArtifactRef | ExportOutput; checkpoint?: undefined } & Omit<TrainerOptions, "mode" | "adapter" | "autosaveEvery" | "checkpointTtlS">)
+  | ({ checkpoint: string | { id: string } | SaveStateOutput; model?: undefined } & Omit<TrainerOptions, "mode" | "adapter" | "autosaveEvery" | "checkpointTtlS">);
+
+/**
+ * Decoupled sample-only client wrapping a `mode: "sample"` trainer.
+ * Allocates no optimizer or gradient buffers; supports `await using sampler = await grad.openSampler(...)`.
+ */
+export class SamplingClient {
+  constructor(readonly trainer: Trainer) {}
+
+  get id(): string {
+    return this.trainer.id;
+  }
+
+  get model(): string {
+    return this.trainer.model;
+  }
+
+  get mode(): TrainerData["mode"] {
+    return this.trainer.mode;
+  }
+
+  get status(): TrainerData["status"] {
+    return this.trainer.status;
+  }
+
+  get consoleUrl(): string | null | undefined {
+    return this.trainer.consoleUrl;
+  }
+
+  get usage(): TrainerData["usage"] {
+    return this.trainer.usage;
+  }
+
+  async refresh(options?: RequestOptions): Promise<this> {
+    await this.trainer.refresh(options);
+    return this;
+  }
+
+  sample(prompts: readonly PromptInput[] | TokenArray, options: SampleOptions): OpFuture<SampleOutput> {
+    return this.trainer.sample(prompts, options);
+  }
+
+  forward(data: readonly DatumInput[], options?: { weights?: "current" | "base" | "initial" | `snapshot:${number}` | Snapshot; temperature?: number }): OpFuture<ForwardOutput> {
+    return this.trainer.forward(data, options);
+  }
+
+  render(data: readonly MessagesDatum[]): OpFuture<RenderOutput> {
+    return this.trainer.render(data);
+  }
+
+  snapshot(): Snapshot {
+    return this.trainer.snapshot();
+  }
+
+  snapshots(options?: RequestOptions): Promise<SnapshotData[]> {
+    return this.trainer.snapshots(options);
+  }
+
+  async close(options?: { abort?: boolean; timeoutMs?: number } & RequestOptions): Promise<this> {
+    await this.trainer.close(options);
+    return this;
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+}
 
 export class TrainersResource {
   constructor(private readonly core: Core) {}
@@ -1007,6 +1089,16 @@ export class TrainersResource {
   async resume(checkpoint: string | { id: string } | SaveStateOutput, params: Omit<TrainerOptions, "adapter">, options?: RequestOptions): Promise<Trainer> {
     const fromCheckpoint = typeof checkpoint === "string" ? checkpoint : "checkpoint" in checkpoint ? checkpoint.checkpoint.id : checkpoint.id;
     return new Trainer(this.core, await this.core.api.createTrainer({ fromCheckpoint, ...trainerBody(params, false) }, options));
+  }
+
+  /** Opens a decoupled sample-only client (`mode: "sample"`) on a model, artifact or checkpoint. */
+  async openSampler(params: OpenSamplerParams, options?: RequestOptions): Promise<SamplingClient> {
+    if (params.checkpoint !== undefined) {
+      const { checkpoint, ...rest } = params;
+      return new SamplingClient(await this.resume(checkpoint, { ...rest, mode: "sample" }, options));
+    }
+    const { model, ...rest } = params;
+    return new SamplingClient(await this.create({ model, ...rest, mode: "sample" }, options));
   }
 
   async get(id: string, options?: RequestOptions): Promise<Trainer> {

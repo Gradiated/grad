@@ -4687,3 +4687,124 @@ fn eval_plan_rejects_env_and_baseline_eval_name_paginates() {
         json!({"id": "ev_base_p2", "model": "qwen/qwen3-8b"})
     );
 }
+
+#[test]
+fn checkpoints_update_and_console_url_and_sampled_usage() {
+    let sb = Sandbox::new("p9-cli");
+    let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("PATCH", "/v1/checkpoints/ckpt_p9") => Reply::json(
+            200,
+            json!({
+                "id": "ckpt_p9",
+                "run_id": "run_1",
+                "step": 12,
+                "expires_at": null,
+                "metadata": {"stage": "gold"},
+                "console_url": "https://console.test/artifacts?checkpoint=ckpt_p9"
+            }),
+        ),
+        ("GET", "/v1/trainers/trn_p9") => Reply::json(
+            200,
+            json!({
+                "id": "trn_p9",
+                "name": "sampler-p9",
+                "model": "qwen/qwen3-32b",
+                "mode": "sample",
+                "adapter": {"kind": "lora", "rank": 32, "alpha": 32},
+                "status": "ready",
+                "step": 0,
+                "next_seq": 1,
+                "pending_ops": 0,
+                "closing": false,
+                "max_cost_usd": 5.0,
+                "reserved_cost_usd": 0.0,
+                "price_per_million_tokens": 1.0,
+                "idle_timeout_s": 300,
+                "max_seq_len": 4096,
+                "usage": {"tokens": 18, "prompt_tokens": 8, "sampled_tokens": 10, "cost_usd": 0.001},
+                "console_url": "https://console.test/trainers/trn_p9",
+                "created_at": "2026-11-30T00:00:00Z"
+            }),
+        ),
+        ("GET", "/v1/trainers/trn_p9/ops") => {
+            Reply::json(200, json!({"data": [], "next_cursor": null}))
+        }
+        ("GET", "/v1/usage/summary") => Reply::json(
+            200,
+            json!({
+                "from": "2026-11-01T00:00:00Z",
+                "to": "2026-12-01T00:00:00Z",
+                "cost_usd": 0.001,
+                "tokens": 18,
+                "sampled_tokens": 10,
+                "records": 1,
+                "by_kind": [{"kind": "trainer", "cost_usd": 0.001, "tokens": 18, "records": 1}],
+                "top_runs": [],
+                "top_evals": []
+            }),
+        ),
+        _ => Reply::problem(404, "not_found", r.path()),
+    });
+
+    // Empty update fails locally with exit 2
+    let empty = run(
+        sb.grad(Some(&srv.url)),
+        &["checkpoints", "update", "ckpt_p9"],
+    );
+    assert_eq!(empty.code, 2, "{}", empty.stderr);
+
+    // Conflicting --ttl-s and --permanent fails locally with exit 2
+    let conflict = run(
+        sb.grad(Some(&srv.url)),
+        &[
+            "checkpoints",
+            "update",
+            "ckpt_p9",
+            "--ttl-s",
+            "600",
+            "--permanent",
+        ],
+    );
+    assert_eq!(conflict.code, 2, "{}", conflict.stderr);
+
+    // Valid --permanent + --metadata PATCHes and shows console_url
+    let updated = run(
+        sb.grad(Some(&srv.url)),
+        &[
+            "checkpoints",
+            "update",
+            "ckpt_p9",
+            "--permanent",
+            "--metadata",
+            r#"{"stage":"gold"}"#,
+        ],
+    );
+    expect(&updated, 0);
+    assert!(
+        updated
+            .stdout
+            .contains("https://console.test/artifacts?checkpoint=ckpt_p9"),
+        "{}",
+        updated.stdout
+    );
+    assert_eq!(
+        srv.last("PATCH", "/v1/checkpoints/ckpt_p9").unwrap().json(),
+        json!({"ttl_s": null, "metadata": {"stage": "gold"}})
+    );
+
+    // `grad trainers show` displays mode, prompt/sampled tokens, and console URL
+    let tr = run(sb.grad(Some(&srv.url)), &["trainers", "show", "trn_p9"]);
+    expect(&tr, 0);
+    assert!(tr.stdout.contains("sample"), "{}", tr.stdout);
+    assert!(tr.stdout.contains("8 prompt, 10 sampled"), "{}", tr.stdout);
+    assert!(
+        tr.stdout.contains("https://console.test/trainers/trn_p9"),
+        "{}",
+        tr.stdout
+    );
+
+    // `grad usage` displays sampled tokens when > 0
+    let usage = run(sb.grad(Some(&srv.url)), &["usage"]);
+    expect(&usage, 0);
+    assert!(usage.stdout.contains("10 sampled"), "{}", usage.stdout);
+}

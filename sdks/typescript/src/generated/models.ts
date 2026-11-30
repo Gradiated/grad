@@ -200,6 +200,8 @@ export interface Checkpoint {
   /** When it expires (after `checkpoint_ttl_days`, 30 by default); null for checkpoints that never expire, such as the best and final. */
   expiresAt: string | null;
   createdAt: string;
+  /** Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise. */
+  consoleUrl?: string | null | undefined;
 }
 
 export interface CheckpointEvalResult {
@@ -319,8 +321,9 @@ export interface CreateSourceRequest {
 }
 
 export interface CreateTrainerRequest {
-  /** A trainable causal-LM catalog id (`qwen/qwen3-8b`). */
+  /** A trainable causal-LM catalog id (`qwen/qwen3-8b`), or any catalog LLM when `mode` is `sample`. */
   model?: string | undefined;
+  mode?: TrainerMode | undefined;
   /** Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage transition. */
   fromArtifact?: string | undefined;
   /** Resume a trainer's `save_state` checkpoint: its weights, optimizer, gradients and step. */
@@ -639,7 +642,7 @@ export interface EvalRubricItem {
   weight?: number | undefined;
   pattern?: string | undefined;
   flags?: string | undefined;
-  validator?: "json" | "non_empty" | "exact_match" | "final_number" | "choice" | undefined;
+  validator?: "json" | "non_empty" | "exact_match" | "final_number" | "choice" | "math_equivalence" | "ifeval" | undefined;
   model?: string | undefined;
   prompt?: string | undefined;
   /** Code scorers always run in the SDK process (`local`); the eval waits in `awaiting_scores` until the SDK posts their scores. */
@@ -698,6 +701,8 @@ export interface EvalRun {
   updatedAt: string;
   /** When the eval reached a final status; null until then. */
   completedAt: string | null;
+  /** Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise. */
+  consoleUrl?: string | null | undefined;
 }
 
 export type EvalStatus = "queued" | "running" | "awaiting_outputs" | "awaiting_scores" | "completed" | "failed" | "cancelled";
@@ -846,7 +851,7 @@ export type ImportSource = {
 } | {
   kind: "benchmark";
   /** A built-in benchmark, imported from Hugging Face at a pinned revision with fixed prompts; evals on the dataset default to its answer check. */
-  benchmark: "gsm8k" | "mmlu" | "mmlu_pro" | "arc_challenge" | "arc_easy" | "hellaswag" | "winogrande" | "truthfulqa_mc1" | "boolq" | "openbookqa" | "commonsense_qa";
+  benchmark: "gsm8k" | "mmlu" | "mmlu_pro" | "arc_challenge" | "arc_easy" | "hellaswag" | "winogrande" | "truthfulqa_mc1" | "boolq" | "openbookqa" | "commonsense_qa" | "math500" | "ifeval";
   /** Import the first N problems (the same ones every time). */
   limit?: number | undefined;
 };
@@ -1447,6 +1452,8 @@ export interface Run {
   finishedAt: string | null;
   /** Only on the response that created the run (POST /v1/runs): the plan's warnings, such as another queued or running run with the same name. They're also the run's first warning events. */
   warnings?: Array<string> | undefined;
+  /** Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise. */
+  consoleUrl?: string | null | undefined;
 }
 
 export interface RunCounts {
@@ -1745,6 +1752,16 @@ export interface SplitSpec {
   seed?: number | undefined;
 }
 
+/** `scale * sum(w * (-min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A) + kl_coef * k3))` with asymmetric clipping (default `clip_low=0.2`, `clip_high=0.28`) and optional non-negative Schulman k3 KL penalty. Reads `weights`, `sampling_logprobs` and `advantages`. */
+export interface StableReinforceLoss {
+  type: "stable_reinforce";
+  /** Default `1 / sum(weights)` of this call. */
+  scale?: number | undefined;
+  clipLow?: number | undefined;
+  clipHigh?: number | undefined;
+  klCoef?: number | undefined;
+}
+
 export interface SyncSourceRequest {
   /** Rebuild the dataset from the provider as a new version (ignores the stored watermark). */
   full?: boolean | undefined;
@@ -1782,6 +1799,7 @@ export interface Trainer {
   name: string;
   /** The base model. */
   model: string;
+  mode: TrainerMode;
   adapter: {
     kind: "lora";
     rank: number;
@@ -1838,6 +1856,8 @@ export interface Trainer {
   error: string | null;
   createdAt: string;
   closedAt: string | null;
+  /** Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise. */
+  consoleUrl?: string | null | undefined;
 }
 
 /** The LoRA a trainer trains (on every linear layer of the language model, like recipes). A trainer from an artifact or checkpoint keeps that adapter's settings. */
@@ -1855,9 +1875,9 @@ export interface TrainerExportRequest {
 }
 
 /** A weighted sum over tokens, additive over datums: `scale * sum(w * term)`. */
-export type TrainerLoss = CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss;
+export type TrainerLoss = CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss;
 
-/** Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo` and `dro`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness. */
+/** Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness. */
 export interface TrainerLossMetrics {
   tokens: number;
   /** Tokens the loss reads (nonzero weight or coefficient). */
@@ -1870,11 +1890,18 @@ export interface TrainerLossMetrics {
   klSampleTrainV2?: number | undefined;
   /** RL losses: max |sampling_logprob - logprob|. */
   sampleTrainMaxDiff?: number | undefined;
+  /** RL losses: `-mean(sampling_logprob)` over the trained tokens (policy entropy estimator). */
+  entropy?: number | undefined;
   ratioMean?: number | undefined;
   ratioMax?: number | undefined;
-  /** ppo and cispo: the share of trained tokens whose ratio was clipped. */
+  /** ppo, cispo, and stable_reinforce: the share of trained tokens whose ratio was clipped. */
   clipFraction?: number | undefined;
 }
+
+/** `train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM). */
+export type TrainerMode = "train" | "sample";
+
+export const TrainerModeValues = ["train", "sample"] as const;
 
 export interface TrainerOp {
   /** `op_` and 24 hex. */
@@ -1959,6 +1986,8 @@ export const TrainerStatusValues = ["queued", "loading", "ready", "parked", "clo
 export interface TrainerUsage {
   tokens: number;
   costUsd: number;
+  promptTokens?: number | undefined;
+  sampledTokens?: number | undefined;
 }
 
 export interface TrajectoryInput {
@@ -1974,6 +2003,13 @@ export interface TrajectoryOutput {
   turns?: Array<ChatMessage> | undefined;
   payload?: unknown | undefined;
   [key: string]: unknown;
+}
+
+export interface UpdateCheckpointRequest {
+  /** New TTL in seconds (300 to 7776000) from now, or null to make the checkpoint permanent (never expires). */
+  ttlS?: number | null | undefined;
+  /** Replacement user metadata JSON object (at most 16 KiB serialized UTF-8). */
+  metadata?: Record<string, unknown> | undefined;
 }
 
 /** Fields left out keep their value. Changes apply from the next sync; traces already synced stay (a full sync rebuilds the dataset with the new settings). */
@@ -2044,6 +2080,10 @@ export interface UsageRecord {
   tokensThrough: number;
   /** Tokens billed in this row. */
   tokens: number;
+  /** Prompt tokens processed by sample ops in this row (0 for non-sample usage). */
+  promptTokens?: number | undefined;
+  /** Generated/completion tokens produced by sample ops in this row (0 for non-sample usage). */
+  sampledTokens?: number | undefined;
   /** The charge, in USD. */
   costUsd: number;
   /** The version of the catalog price the charge was computed with. */
@@ -2071,6 +2111,8 @@ export interface UsageSummary {
   to: string;
   costUsd: number;
   tokens: number;
+  /** Generated/completion tokens produced by trainer sample ops in this period. */
+  sampledTokens: number;
   records: number;
   /** One entry per kind with usage, costliest first. */
   byKind: Array<UsageKindTotal>;

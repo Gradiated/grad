@@ -21,8 +21,10 @@ from ._errors import NotAvailableInV0Error
 
 __all__ = [
     "ExactMatch",
+    "IFEval",
     "JSON",
     "JSONSchema",
+    "MathEquivalence",
     "NonEmpty",
     "NumericMatch",
     "Regex",
@@ -30,7 +32,9 @@ __all__ = [
     "TypeScriptAST",
     "Validator",
     "exact_match",
+    "ifeval",
     "json_valid",
+    "math_equivalence",
     "non_empty",
     "regex",
 ]
@@ -115,6 +119,26 @@ class ExactMatch(Validator):
         text, exp = _text_and_expected(output, expected)
         ref = _expected_text(exp)
         return 1.0 if ref is not None and text.strip() == ref.strip() else 0.0
+
+
+class MathEquivalence(Validator):
+    """Server-side mathematical equivalence check for MATH-500 style answers (``\\boxed{...}``)."""
+
+    validator = "math_equivalence"
+    default_name = "math_equivalence"
+
+    def __call__(self, output: Any, expected: Any = None) -> float:
+        raise NotImplementedError("validators.MathEquivalence runs server-side during evals.")
+
+
+class IFEval(Validator):
+    """Server-side verifier for Google IFEval instruction-following constraints (returns satisfied/total)."""
+
+    validator = "ifeval"
+    default_name = "ifeval"
+
+    def __call__(self, output: Any, expected: Any = None) -> float:
+        raise NotImplementedError("validators.IFEval runs server-side during evals.")
 
 
 class Regex(Validator):
@@ -215,3 +239,13 @@ def exact_match() -> Validator:
 def regex(pattern: str, flags: str = "") -> Validator:
     """Alias of :class:`Regex`."""
     return Regex(pattern, flags)
+
+
+def math_equivalence() -> Validator:
+    """Alias of :class:`MathEquivalence`."""
+    return MathEquivalence()
+
+
+def ifeval() -> Validator:
+    """Alias of :class:`IFEval`."""
+    return IFEval()

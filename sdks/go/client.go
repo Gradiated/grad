@@ -360,6 +360,11 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// OpenSampler starts a decoupled sample-only client (mode "sample") on a model, artifact or checkpoint.
+func (c *Client) OpenSampler(ctx context.Context, p SamplerParams) (*SamplingClient, error) {
+	return c.Trainers.OpenSampler(ctx, p)
+}
+
 func ptr[T any](v T) *T { return &v }
 
 // optString returns nil for "".

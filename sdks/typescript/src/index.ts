@@ -60,6 +60,7 @@ export {
   float32Tensor,
   int32Tensor,
   OpFuture,
+  SamplingClient,
   Snapshot,
   Trainer,
   TrainerOpError,
@@ -73,6 +74,7 @@ export {
   type ForwardOutput,
   type LossInput,
   type MessagesDatum,
+  type OpenSamplerParams,
   type OptimStepOutput,
   type PromptInput,
   type RenderOutput,
@@ -97,6 +99,7 @@ export {
   type PendingRun,
   type RunParams,
   type RunWaitOptions,
+  type UpdateCheckpointOptions,
 } from "./resources/runs.js";
 export {
   ApiClient,

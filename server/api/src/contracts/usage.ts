@@ -141,6 +141,14 @@ export const UsageRecordSchema = z
       .int()
       .min(0)
       .openapi({ description: "Tokens billed in this row." }),
+    prompt_tokens: z.number().int().min(0).optional().openapi({
+      description:
+        "Prompt tokens processed by sample ops in this row (0 for non-sample usage).",
+    }),
+    sampled_tokens: z.number().int().min(0).optional().openapi({
+      description:
+        "Generated/completion tokens produced by sample ops in this row (0 for non-sample usage).",
+    }),
     cost_usd: z.number().min(0).openapi({ description: "The charge, in USD." }),
     price_version: z.string().min(1).openapi({
       description:
@@ -204,6 +212,10 @@ export const UsageSummarySchema = z
       description: "End of the period (exclusive).",
     }),
     ...totals,
+    sampled_tokens: z.number().int().min(0).openapi({
+      description:
+        "Generated/completion tokens produced by trainer sample ops in this period.",
+    }),
     records: z.number().int().min(0),
     by_kind: z.array(UsageKindTotalSchema).openapi({
       description: "One entry per kind with usage, costliest first.",

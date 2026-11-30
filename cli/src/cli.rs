@@ -213,6 +213,12 @@ Code scorers run in your process: use the Python SDK for those."
         action: ArtifactsCmd,
     },
 
+    /// Update TTL/metadata or promote active checkpoints
+    Checkpoints {
+        #[command(subcommand)]
+        action: CheckpointsCmd,
+    },
+
     /// Manage scoped workspace API keys
     Keys {
         #[command(subcommand)]
@@ -495,10 +501,10 @@ Example:
     },
     /// Import a built-in benchmark at a pinned revision (evals on it default to its answer check)
     #[command(after_help = "\
-Benchmarks: gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa. Example:
+Benchmarks: gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, ifeval. Example:
   grad datasets import benchmark gsm8k --limit 200")]
     Benchmark {
-        /// Built-in benchmark name (e.g. gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa)
+        /// Built-in benchmark name (e.g. gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, ifeval)
         benchmark: String,
         /// Import the first N problems (the same ones every time)
         #[arg(long)]
@@ -792,6 +798,35 @@ Use --plain or GRAD_NO_TUI=1 for line output.")]
         after_help = "Example (pick a checkpoint id from `grad runs checkpoints RUN`):
   grad runs promote ckpt_3f9c0a1b2c3d4e5f60718293 --name support-sft-step-400"
     )]
+    Promote {
+        /// Checkpoint id
+        checkpoint: String,
+        /// Artifact name (default: the run name)
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CheckpointsCmd {
+    /// Update an active checkpoint's TTL (or make it permanent) and/or metadata
+    #[command(after_help = "Examples:
+  grad checkpoints update ckpt_3f9c0a1b2c3d4e5f60718293 --ttl-s 86400
+  grad checkpoints update ckpt_3f9c0a1b2c3d4e5f60718293 --permanent --metadata '{\"stage\":\"gold\"}'")]
+    Update {
+        /// Checkpoint id
+        checkpoint: String,
+        /// New TTL in seconds (300 to 7776000) from now
+        #[arg(long, value_name = "SECS", conflicts_with = "permanent")]
+        ttl_s: Option<u32>,
+        /// Remove expiry so the checkpoint is kept permanently
+        #[arg(long)]
+        permanent: bool,
+        /// Replacement user metadata JSON object (at most 16 KiB)
+        #[arg(long, value_name = "JSON")]
+        metadata: Option<String>,
+    },
+    /// Promote a checkpoint into a new immutable artifact
     Promote {
         /// Checkpoint id
         checkpoint: String,

@@ -18,7 +18,7 @@ import {
   type PER_TOKEN_FIELDS,
   type TRAINER_OP_TYPES,
 } from "../contracts/trainers.js";
-import type { AppDependencies } from "../deps.js";
+import { consoleUrlField, type AppDependencies } from "../deps.js";
 import { ApiError, conflict, forbidden, invalid, notFound } from "../errors.js";
 import { ObjectExistsError } from "../storage/types.js";
 import { createOnce, type Created } from "../idempotency.js";
@@ -115,7 +115,16 @@ const LOSS_READS: Record<string, readonly (typeof PER_TOKEN_FIELDS)[number][]> =
     ppo: ["weights", "sampling_logprobs", "advantages"],
     cispo: ["weights", "sampling_logprobs", "advantages"],
     dro: ["weights", "sampling_logprobs", "advantages"],
+    stable_reinforce: ["weights", "sampling_logprobs", "advantages"],
   };
+
+/** Ops rejected on `mode: "sample"` trainers with `422 sample_only_trainer`. */
+const SAMPLE_ONLY_REJECTED_OPS: ReadonlySet<OpType> = new Set([
+  "forward_backward",
+  "optim_step",
+  "save_state",
+  "export",
+]);
 
 type Wire = Record<string, unknown>;
 
@@ -336,6 +345,8 @@ export interface TrainerService {
       result?: Record<string, unknown> | undefined;
       error?: TrainerOpError | undefined;
       tokens: number;
+      prompt_tokens?: number | undefined;
+      sampled_tokens?: number | undefined;
       step: number;
       checkpoint_id?: string | undefined;
       upload_id?: string | undefined;
@@ -372,6 +383,8 @@ export interface TrainerService {
       result?: Record<string, unknown> | undefined;
       error?: TrainerOpError | undefined;
       tokens: number;
+      prompt_tokens?: number | undefined;
+      sampled_tokens?: number | undefined;
       compute_ms: number;
     },
   ): Promise<{ accepted: boolean }>;
@@ -401,7 +414,7 @@ export interface TrainerService {
     body: {
       worker_id: string;
       attempt: number;
-      checkpoint_id: string;
+      checkpoint_id?: string | null | undefined;
       draining: boolean;
     },
   ): Promise<{ parked: boolean }>;
@@ -473,6 +486,7 @@ export const createTrainerService = (
     id: t.id,
     name: t.name,
     model: t.model,
+    mode: t.mode,
     adapter: t.adapter,
     status: statusOf(t),
     step: t.step,
@@ -493,7 +507,16 @@ export const createTrainerService = (
             : 0)) /
         1000,
     },
-    usage: { tokens: t.tokens, cost_usd: t.cost_usd },
+    usage: {
+      tokens: t.tokens,
+      cost_usd: t.cost_usd,
+      ...(t.prompt_tokens > 0 || t.sampled_tokens > 0
+        ? {
+            prompt_tokens: t.prompt_tokens,
+            sampled_tokens: t.sampled_tokens,
+          }
+        : {}),
+    },
     max_cost_usd: t.max_cost_usd,
     reserved_cost_usd: costForTokens(
       t.reserved_tokens,
@@ -515,6 +538,7 @@ export const createTrainerService = (
     error: t.error,
     created_at: t.created_at,
     closed_at: t.closed_at,
+    ...consoleUrlField(settings.consoleUrl, `/trainers/${t.id}`),
   });
 
   const isCheckpointExpired = (
@@ -580,7 +604,16 @@ export const createTrainerService = (
         })
       : null,
     error: op.error,
-    usage: { tokens: op.tokens, cost_usd: op.cost_usd },
+    usage: {
+      tokens: op.tokens,
+      cost_usd: op.cost_usd,
+      ...(op.prompt_tokens > 0 || op.sampled_tokens > 0
+        ? {
+            prompt_tokens: op.prompt_tokens,
+            sampled_tokens: op.sampled_tokens,
+          }
+        : {}),
+    },
     compute_ms: op.compute_ms,
     created_at: op.created_at,
     started_at: op.started_at,
@@ -796,6 +829,8 @@ export const createTrainerService = (
     attempt: number,
     tokens: number,
     cost: number,
+    promptTokens = 0,
+    sampledTokens = 0,
   ) =>
     store.usage.record({
       idempotencyKey: `trainer-usage:${t.id}:${attempt}:${t.tokens + tokens}`,
@@ -805,6 +840,8 @@ export const createTrainerService = (
       attempt,
       tokensFrom: t.tokens,
       tokensThrough: t.tokens + tokens,
+      promptTokens,
+      sampledTokens,
       costUsd: cost,
       amountNanoUsd: amountNanoUsd(tokens, nanoUsd(t.price_per_million_tokens)),
       priceVersion: t.price_version ?? catalog.priceVersion,
@@ -931,6 +968,7 @@ export const createTrainerService = (
           workspace_id: t.workspace_id,
           name: t.name,
           model: t.model,
+          mode: t.mode,
           adapter: t.adapter,
           idle_timeout_s: t.idle_timeout_s,
           max_seq_len: t.max_seq_len,
@@ -1070,17 +1108,19 @@ export const createTrainerService = (
             state = ckpt.id;
             step = ckpt.step;
           }
+          const mode = body.mode;
           const entry = model ? catalog.find(model) : undefined;
           const price = model ? catalog.priceFor(model) : undefined;
-          if (
-            !model ||
-            !entry ||
-            !entry.recipes.includes("sft") ||
-            price === undefined
-          ) {
+          const allowedForMode =
+            mode === "sample"
+              ? entry?.family === "llm"
+              : entry?.recipes.includes("sft") === true;
+          if (!model || !entry || !allowedForMode || price === undefined) {
             throw invalid(
               "unknown_model",
-              `'${model}' is not a trainable causal LM here; GET /v1/base-models lists them.`,
+              mode === "sample"
+                ? `'${model}' is not a causal LM in this catalog; GET /v1/base-models lists them.`
+                : `'${model}' is not a trainable causal LM here; GET /v1/base-models lists them.`,
             );
           }
           // Cloud: the workspace must have balance for what the trainer may spend.
@@ -1100,8 +1140,11 @@ export const createTrainerService = (
             maxAttempts: settings.maxAttempts,
             maxQueued: settings.queue.maxQueued,
             idempotency,
-            name: body.name ?? `${model.split("/").at(-1)}-trainer`,
+            name:
+              body.name ??
+              `${model.split("/").at(-1)}-${mode === "sample" ? "sampler" : "trainer"}`,
             model,
+            mode,
             adapter,
             maxCostUsd: body.max_cost_usd,
             idleTimeoutS: body.idle_timeout_s,
@@ -1190,6 +1233,12 @@ export const createTrainerService = (
 
     submit: async (workspaceId, id, type, body, raw) => {
       const t0 = await load(workspaceId, id);
+      if (t0.mode === "sample" && SAMPLE_ONLY_REJECTED_OPS.has(type)) {
+        throw invalid(
+          "sample_only_trainer",
+          `Trainer '${t0.id}' was created in sample mode and does not accept '${type}' ops (allowed: sample, forward, render, snapshot).`,
+        );
+      }
       const hash = sha256(raw);
       const maxTokens = worstTokens(t0, type, body);
       if (
@@ -1687,6 +1736,11 @@ export const createTrainerService = (
           ? { ...(body.result ?? {}), type: "sample" }
           : null;
       const tokens = Math.min(body.tokens, op.max_tokens);
+      const sampledTokens = Math.min(body.sampled_tokens ?? 0, tokens);
+      const promptTokens = Math.min(
+        body.prompt_tokens ?? 0,
+        Math.max(0, tokens - sampledTokens),
+      );
       const resultText = result ? JSON.stringify(result) : "";
       const resultKey =
         Buffer.byteLength(resultText, "utf8") > INLINE_PAYLOAD_BYTES
@@ -1717,6 +1771,8 @@ export const createTrainerService = (
                   })
                 : null,
             tokens,
+            promptTokens,
+            sampledTokens,
             costUsd: cost,
             computeMs,
           },
@@ -1731,6 +1787,8 @@ export const createTrainerService = (
             ...(tokens > 0
               ? {
                   tokens: t.tokens + tokens,
+                  prompt_tokens: t.prompt_tokens + promptTokens,
+                  sampled_tokens: t.sampled_tokens + sampledTokens,
                   cost_usd: Number((t.cost_usd + cost).toFixed(8)),
                 }
               : {}),
@@ -1740,7 +1798,16 @@ export const createTrainerService = (
         await store.trainers.updateSnapshot(id, op.snapshot_seq as number, {
           last_sample_at: now,
         });
-        if (tokens > 0) await recordUsage(t, body.attempt, tokens, cost);
+        if (tokens > 0) {
+          await recordUsage(
+            t,
+            body.attempt,
+            tokens,
+            cost,
+            promptTokens,
+            sampledTokens,
+          );
+        }
 
         return done;
       });
@@ -1811,6 +1878,15 @@ export const createTrainerService = (
       }
       // The worker counts real tokens; the reservation bounds what it may bill.
       const tokens = Math.min(body.tokens, op.max_tokens);
+      const sampledTokens =
+        op.type === "sample" ? Math.min(body.sampled_tokens ?? 0, tokens) : 0;
+      const promptTokens =
+        op.type === "sample"
+          ? Math.min(
+              body.prompt_tokens ?? 0,
+              Math.max(0, tokens - sampledTokens),
+            )
+          : 0;
       if (body.tokens > op.max_tokens) {
         log("warn", "trainer op reported more tokens than it reserved", {
           trainer_id: id,
@@ -1869,6 +1945,8 @@ export const createTrainerService = (
             ? (body.error ?? { code: "op_failed", message: "The op failed." })
             : null,
           tokens,
+          promptTokens,
+          sampledTokens,
           costUsd: cost,
           computeMs,
         });
@@ -1884,6 +1962,8 @@ export const createTrainerService = (
             ...(tokens > 0
               ? {
                   tokens: t.tokens + tokens,
+                  prompt_tokens: t.prompt_tokens + promptTokens,
+                  sampled_tokens: t.sampled_tokens + sampledTokens,
                   cost_usd: Number((t.cost_usd + cost).toFixed(8)),
                 }
               : {}),
@@ -1902,7 +1982,16 @@ export const createTrainerService = (
             });
           }
         }
-        if (tokens > 0) await recordUsage(t, body.attempt, tokens, cost);
+        if (tokens > 0) {
+          await recordUsage(
+            t,
+            body.attempt,
+            tokens,
+            cost,
+            promptTokens,
+            sampledTokens,
+          );
+        }
 
         return done;
       });
@@ -2007,6 +2096,12 @@ export const createTrainerService = (
         if (pending > 0 && !body.draining) return { parked: false };
         const now = clock.now().toISOString();
         const closing = t.close_seq !== null && pending === 0;
+        if (t.mode !== "sample" && !body.checkpoint_id) {
+          throw invalid(
+            "missing_checkpoint",
+            "Parking a train-mode trainer requires a saved checkpoint_id.",
+          );
+        }
         // An op it had taken (prefetched) but not run waits for the next worker.
         await store.trainers.requeueRunning(id);
         if (closing) await store.trainers.releaseSnapshots(id);
@@ -2016,7 +2111,9 @@ export const createTrainerService = (
             ...RELEASE,
             ...unloaded(t),
             status: closing ? "completed" : pending > 0 ? "queued" : "parked",
-            state_checkpoint_id: body.checkpoint_id,
+            ...(body.checkpoint_id
+              ? { state_checkpoint_id: body.checkpoint_id }
+              : {}),
             ...(closing
               ? { closed_at: now, finished_at: now }
               : { parked_at: now }),

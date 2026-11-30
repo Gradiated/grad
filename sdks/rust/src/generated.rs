@@ -380,6 +380,9 @@ pub struct Checkpoint {
     /// When it expires (after `checkpoint_ttl_days`, 30 by default); null for checkpoints that never expire, such as the best and final.
     pub expires_at: Option<String>,
     pub created_at: String,
+    /// Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console_url: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `CheckpointEvalResult`.
@@ -930,6 +933,8 @@ string_enum! {
         ExactMatch => "exact_match",
         FinalNumber => "final_number",
         Choice => "choice",
+        MathEquivalence => "math_equivalence",
+        Ifeval => "ifeval",
     }
 }
 
@@ -980,6 +985,9 @@ pub struct EvalRun {
     pub updated_at: String,
     /// When the eval reached a final status; null until then.
     pub completed_at: Option<String>,
+    /// Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console_url: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `EvalRunProgress`.
@@ -1248,6 +1256,8 @@ string_enum! {
         Boolq => "boolq",
         Openbookqa => "openbookqa",
         CommonsenseQa => "commonsense_qa",
+        Math500 => "math500",
+        Ifeval => "ifeval",
     }
 }
 
@@ -2200,6 +2210,9 @@ pub struct Run {
     /// Only on the response that created the run (POST /v1/runs): the plan's warnings, such as another queued or running run with the same name. They're also the run's first warning events.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
+    /// Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console_url: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `RunCounts`.
@@ -2519,6 +2532,7 @@ pub struct Trainer {
     pub name: String,
     /// The base model.
     pub model: String,
+    pub mode: TrainerMode,
     pub adapter: TrainerAdapter,
     pub status: TrainerStatus,
     /// Optimizer steps taken.
@@ -2562,6 +2576,9 @@ pub struct Trainer {
     pub error: Option<String>,
     pub created_at: String,
     pub closed_at: Option<String>,
+    /// Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console_url: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `TrainerAdapter`.
@@ -2580,7 +2597,7 @@ string_enum! {
     }
 }
 
-/// Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo` and `dro`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.
+/// Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrainerLossMetrics {
@@ -2599,13 +2616,24 @@ pub struct TrainerLossMetrics {
     /// RL losses: max |sampling_logprob - logprob|.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_train_max_diff: Option<f64>,
+    /// RL losses: `-mean(sampling_logprob)` over the trained tokens (policy entropy estimator).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entropy: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ratio_mean: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ratio_max: Option<f64>,
-    /// ppo and cispo: the share of trained tokens whose ratio was clipped.
+    /// ppo, cispo, and stable_reinforce: the share of trained tokens whose ratio was clipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip_fraction: Option<f64>,
+}
+
+string_enum! {
+    /// `train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).
+    TrainerMode {
+        Train => "train",
+        Sample => "sample",
+    }
 }
 
 /// Generated from the OpenAPI schema `TrainerOp`.
@@ -2827,6 +2855,10 @@ pub struct TrainerTokenizer {
 pub struct TrainerUsage {
     pub tokens: i64,
     pub cost_usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampled_tokens: Option<i64>,
 }
 
 /// Cumulative worker compute time per lane (`train_s`: train-lane ops, `sample_s`: sample-lane batches) and wall time spent loaded (`ready_s`). The GPU's busy fraction over an interval is the change in `train_s + sample_s` over the change in `ready_s`.
@@ -2956,6 +2988,12 @@ pub struct UsageRecord {
     pub tokens_through: i64,
     /// Tokens billed in this row.
     pub tokens: i64,
+    /// Prompt tokens processed by sample ops in this row (0 for non-sample usage).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<i64>,
+    /// Generated/completion tokens produced by sample ops in this row (0 for non-sample usage).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampled_tokens: Option<i64>,
     /// The charge, in USD.
     pub cost_usd: f64,
     /// The version of the catalog price the charge was computed with.
@@ -2997,6 +3035,8 @@ pub struct UsageSummary {
     pub to: String,
     pub cost_usd: f64,
     pub tokens: i64,
+    /// Generated/completion tokens produced by trainer sample ops in this period.
+    pub sampled_tokens: i64,
     pub records: i64,
     /// One entry per kind with usage, costliest first.
     pub by_kind: Vec<UsageKindTotal>,

@@ -477,7 +477,59 @@ func (s *CheckpointsService) Promote(ctx context.Context, id, name string) (*Art
 	return s.c.artifact(a), nil
 }
 
+// CheckpointUpdate changes an active checkpoint's TTL and/or user metadata.
+type CheckpointUpdate struct {
+	// TTLS sets a new TTL in seconds (300 to 7776000) from now. Cannot be combined with Permanent.
+	TTLS *int
+	// Permanent sets ttl_s to null so the checkpoint never expires.
+	Permanent bool
+	// Metadata replaces the checkpoint's user metadata when non-nil.
+	Metadata map[string]any
+}
+
+// Update changes an active checkpoint's TTL (or makes it permanent) and/or metadata.
+func (s *CheckpointsService) Update(ctx context.Context, id string, u CheckpointUpdate) (*Checkpoint, error) {
+	if u.Permanent && u.TTLS != nil {
+		return nil, newError("invalid_request", "CheckpointUpdate cannot set both TTLS and Permanent")
+	}
+	body := map[string]any{}
+	if u.Permanent {
+		body["ttl_s"] = nil
+	} else if u.TTLS != nil {
+		body["ttl_s"] = *u.TTLS
+	}
+	if u.Metadata != nil {
+		body["metadata"] = u.Metadata
+	}
+	if len(body) == 0 {
+		return nil, newError("invalid_request", "CheckpointUpdate needs at least one of TTLS, Permanent or Metadata")
+	}
+	api, err := s.c.api()
+	if err != nil {
+		return nil, err
+	}
+	path, err := generated.EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	var ck generated.Checkpoint
+	if err := api.T.DoJSON(ctx, generated.RequestSpec{Method: "PATCH", Path: "/v1/checkpoints/" + path, Body: body}, &ck); err != nil {
+		return nil, err
+	}
+	return &Checkpoint{Checkpoint: ck, c: s.c}, nil
+}
+
 // Promote turns this checkpoint into a versioned artifact.
 func (ck *Checkpoint) Promote(ctx context.Context, name string) (*Artifact, error) {
 	return ck.c.Checkpoints.Promote(ctx, ck.ID, name)
+}
+
+// Update changes this checkpoint's TTL and/or metadata in place.
+func (ck *Checkpoint) Update(ctx context.Context, u CheckpointUpdate) error {
+	updated, err := ck.c.Checkpoints.Update(ctx, ck.ID, u)
+	if err != nil {
+		return err
+	}
+	ck.Checkpoint = updated.Checkpoint
+	return nil
 }

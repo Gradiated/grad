@@ -15,6 +15,8 @@ export const VALIDATOR_NAMES = [
   "exact_match",
   "final_number",
   "choice",
+  "math_equivalence",
+  "ifeval",
 ] as const;
 
 export const BINARY_RUBRIC_KINDS = ["regex", "validator"] as const;
@@ -411,6 +413,10 @@ export const EvalRunSchema = z
     updated_at: IsoTimestampSchema,
     completed_at: IsoTimestampSchema.nullable().openapi({
       description: "When the eval reached a final status; null until then.",
+    }),
+    console_url: nullable(z.string()).optional().openapi({
+      description:
+        "Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.",
     }),
   })
   .openapi("EvalRun");

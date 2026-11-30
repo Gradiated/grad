@@ -1,6 +1,11 @@
-import type { Artifact, Checkpoint } from "../contracts.js";
-import type { AppDependencies } from "../deps.js";
-import { conflict, notFound } from "../errors.js";
+import { addSeconds } from "../clock.js";
+import type {
+  Artifact,
+  Checkpoint,
+  UpdateCheckpointRequest,
+} from "../contracts.js";
+import { consoleUrlField, type AppDependencies } from "../deps.js";
+import { ApiError, conflict, notFound } from "../errors.js";
 import { ObjectNotFoundError } from "../storage/types.js";
 import { log } from "../telemetry/log.js";
 import type {
@@ -29,6 +34,12 @@ export interface CheckpointService {
     checkpointId: string,
     name?: string,
   ): Promise<Artifact>;
+  /** Updates an active checkpoint's TTL (`ttl_s`: seconds or null for permanent) and/or metadata. */
+  update(
+    workspaceId: string,
+    checkpointId: string,
+    input: UpdateCheckpointRequest,
+  ): Promise<Checkpoint>;
   /**
    * As each checkpoint registers: the run keeps its last CHECKPOINTS_KEPT
    * plus the best by eval so far; the others expire now (kept ones expire
@@ -66,11 +77,31 @@ const bestCheckpoint = (
       : acc;
   }, null);
 
-export const toPublicCheckpoint = ({
-  storage_key: _key,
-  expired_at: _expiredAt,
-  ...checkpoint
-}: CheckpointRecord): Checkpoint => checkpoint;
+export const toPublicCheckpoint = (
+  {
+    storage_key: _key,
+    expired_at: _expiredAt,
+    ...checkpoint
+  }: CheckpointRecord,
+  consoleUrl?: string | null,
+): Checkpoint => {
+  const userMetadata =
+    checkpoint.trainer_id !== null &&
+    checkpoint.metadata.user_metadata &&
+    typeof checkpoint.metadata.user_metadata === "object" &&
+    !Array.isArray(checkpoint.metadata.user_metadata)
+      ? (checkpoint.metadata.user_metadata as Record<string, unknown>)
+      : checkpoint.metadata;
+
+  return {
+    ...checkpoint,
+    metadata: userMetadata,
+    ...consoleUrlField(
+      consoleUrl,
+      `/artifacts?checkpoint=${encodeURIComponent(checkpoint.id)}`,
+    ),
+  };
+};
 
 /** Losses are minimised; a checkpoint without metric_mode falls back on its metric name. */
 const MINIMISED_METRICS = new Set(["eval_loss", "eval_kl", "loss"]);
@@ -138,9 +169,41 @@ export const createCheckpointService = (
       );
 
       return {
-        data: result.data.map(toPublicCheckpoint),
+        data: result.data.map((c) =>
+          toPublicCheckpoint(c, deps.settings.consoleUrl),
+        ),
         next_cursor: result.next_cursor,
       };
+    },
+
+    update: async (workspaceId, checkpointId, input) => {
+      const now = clock.now();
+      const updateExpiresAt = input.ttl_s !== undefined;
+      const expiresAt =
+        typeof input.ttl_s === "number"
+          ? addSeconds(now, input.ttl_s).toISOString()
+          : null;
+      const res = await store.artifacts.updateCheckpoint({
+        workspaceId,
+        id: checkpointId,
+        now,
+        updateExpiresAt,
+        expiresAt,
+        metadata: input.metadata,
+      });
+      if (res.status === "not_found") {
+        throw notFound("checkpoint", checkpointId);
+      }
+      if (res.status === "expired") {
+        throw new ApiError(
+          410,
+          "checkpoint_expired",
+          "Checkpoint expired",
+          `Checkpoint '${checkpointId}' expired at ${res.expiredAt} and can no longer be updated.`,
+        );
+      }
+
+      return toPublicCheckpoint(res.checkpoint, deps.settings.consoleUrl);
     },
 
     promote: async (workspaceId, checkpointId, name) => {

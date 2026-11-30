@@ -8,6 +8,7 @@ scores it: server/api/src/benchmarks.ts) and sends an ``hf`` import source with
 
 from __future__ import annotations
 
+import json
 import random
 from typing import Any, Callable
 
@@ -16,6 +17,7 @@ from .errors import SourceUnavailableError
 LETTERS = "ABCDEFGHIJKLMNOP"
 
 GSM8K_INSTRUCTION = "Solve the problem step by step. End with the final answer on its own line as '#### <number>'."
+MATH500_INSTRUCTION = r"Solve the problem step by step. Put your final answer inside \boxed{...}."
 CHOICE_INSTRUCTION = "Answer with the letter of the correct option, for example 'Answer: B'."
 
 
@@ -178,6 +180,45 @@ def commonsense_qa(row: dict[str, Any], index: int) -> dict[str, Any]:
     return _labeled_choice("commonsense_qa", row, index, concept=row.get("question_concept"))
 
 
+def math500(row: dict[str, Any], index: int) -> dict[str, Any]:
+    problem = str(row["problem"]).strip()
+    answer = str(row["answer"]).strip()
+    if not problem or not answer:
+        raise ValueError("Empty math500 problem or answer")
+    rid = row.get("unique_id")
+    return _record(
+        f"math500:{rid if rid else index}",
+        f"{problem}\n\n{MATH500_INSTRUCTION}",
+        answer,
+        benchmark="math500",
+        subject=row.get("subject"),
+        level=row.get("level"),
+    )
+
+
+def ifeval(row: dict[str, Any], index: int) -> dict[str, Any]:
+    prompt = str(row["prompt"]).strip()
+    if not prompt:
+        raise ValueError("Empty ifeval prompt")
+    ids = [str(item) for item in row["instruction_id_list"]]
+    raw_kwargs = list(row["kwargs"])
+    if not ids or len(ids) != len(raw_kwargs):
+        raise ValueError(f"ifeval instruction_id_list/kwargs mismatch ({len(ids)} vs {len(raw_kwargs)})")
+    cleaned_kwargs = [{str(k): v for k, v in dict(kw).items() if v is not None} for kw in raw_kwargs]
+    spec = json.dumps(
+        {"instruction_id_list": ids, "kwargs": cleaned_kwargs},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return _record(
+        f"ifeval:{row.get('key', index)}",
+        prompt,
+        spec,
+        benchmark="ifeval",
+        instruction_count=len(ids),
+    )
+
+
 TRANSFORMS: dict[str, Callable[[dict[str, Any], int], dict[str, Any]]] = {
     "gsm8k": gsm8k,
     "mmlu": mmlu,
@@ -190,6 +231,8 @@ TRANSFORMS: dict[str, Callable[[dict[str, Any], int], dict[str, Any]]] = {
     "boolq": boolq,
     "openbookqa": openbookqa,
     "commonsense_qa": commonsense_qa,
+    "math500": math500,
+    "ifeval": ifeval,
 }
 
 

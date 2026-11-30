@@ -471,21 +471,32 @@ def _select_memory_mode(
     base_bytes: int,
     kv_per_tok: int,
     avail_host_ram: int | None,
+    sample_only: bool = False,
 ) -> tuple[str | None, float, str]:
     """Return ``(memory_mode, gpu_memory_utilization, reason)`` per §3.1 auto-policy."""
     min_kv_bytes = max(4 * _GiB, min(8 * _GiB, 32768 * kv_per_tok))
     min_vllm_bytes = base_bytes + 3 * _GiB + min_kv_bytes
-    train_delta_est = min(15 * _GiB, max(3 * _GiB, int(0.6 * base_bytes + 7 * _GiB)))
-    train_peak_est = base_bytes + train_delta_est
+    if sample_only:
+        train_delta_est = 0
+        train_peak_est = base_bytes
+        headroom = 2 * _GiB
+        coresident_cap = 0.75
+        sleep_cap = 0.75
+    else:
+        train_delta_est = min(15 * _GiB, max(3 * _GiB, int(0.6 * base_bytes + 7 * _GiB)))
+        train_peak_est = base_bytes + train_delta_est
+        headroom = 4 * _GiB
+        coresident_cap = 0.45
+        sleep_cap = 0.55
 
-    coresident_room = total_vram - train_peak_est - 6 * _GiB
-    coresident_free = free_vram - train_delta_est - 4 * _GiB
+    coresident_room = total_vram - train_peak_est - (2 * _GiB if sample_only else 6 * _GiB)
+    coresident_free = free_vram - train_delta_est - headroom
     if total_vram > 0 and coresident_room >= min_vllm_bytes and coresident_free >= min_vllm_bytes:
-        util = min(0.45, coresident_free / total_vram)
+        util = min(coresident_cap, coresident_free / total_vram)
         if util * total_vram >= min_vllm_bytes:
             return "coresident", round(util, 4), ""
 
-    if total_vram > 0 and free_vram - 4 * _GiB >= min_vllm_bytes:
+    if total_vram > 0 and free_vram - headroom >= min_vllm_bytes:
         need_ram = base_bytes + 8 * _GiB
         if avail_host_ram is not None and avail_host_ram < need_ram:
             return (
@@ -493,7 +504,7 @@ def _select_memory_mode(
                 0.0,
                 f"insufficient host/cgroup RAM for vLLM sleep-swap ({avail_host_ram / _GiB:.1f} GiB available < {need_ram / _GiB:.1f} GiB required)",
             )
-        util = min(0.55, (free_vram - 4 * _GiB) / total_vram)
+        util = min(sleep_cap, (free_vram - headroom) / total_vram)
         if util * total_vram >= min_vllm_bytes:
             return "sleep", round(util, 4), ""
 
@@ -539,6 +550,7 @@ def _plan_vllm(engine: LoraEngine) -> tuple[_VLLMPlan | None, str]:
         base_bytes=base_bytes,
         kv_per_tok=kv_per_tok,
         avail_host_ram=avail_ram,
+        sample_only=getattr(engine, "sample_only", False),
     )
     if memory_mode is None:
         return None, reason
@@ -671,24 +683,27 @@ class VLLMSampler:
 
     def _resolve_lora(self, weights: str) -> dict[str, Any] | None:
         self._validate_weights(weights)
-        if weights == "base":
+        if not self.engine.params or weights == "base":
             return None
         if weights == "initial":
-            if self.engine.initial is None:
+            if getattr(self.engine, "sample_only", False):
+                weights = "current"
+            elif self.engine.initial is None:
                 return None
-            init_ver = getattr(self.engine, "_initial_version", 0)
-            if self._initial_lora is not None and self._initial_lora[0] == init_ver:
-                _, lid, path = self._initial_lora
+            else:
+                init_ver = getattr(self.engine, "_initial_version", 0)
+                if self._initial_lora is not None and self._initial_lora[0] == init_ver:
+                    _, lid, path = self._initial_lora
+                    return {"id": lid, "name": f"initial-{lid}", "path": str(path)}
+                old_init = self._initial_lora
+                lid = self._next_id()
+                path = self._export_bf16(self.engine.initial, f"initial-{lid}")
+                self._initial_lora = (init_ver, lid, path)
+                if old_init is not None:
+                    _, old_id, old_path = old_init
+                    self._best_effort_remove_lora(old_id)
+                    shutil.rmtree(old_path, ignore_errors=True)
                 return {"id": lid, "name": f"initial-{lid}", "path": str(path)}
-            old_init = self._initial_lora
-            lid = self._next_id()
-            path = self._export_bf16(self.engine.initial, f"initial-{lid}")
-            self._initial_lora = (init_ver, lid, path)
-            if old_init is not None:
-                _, old_id, old_path = old_init
-                self._best_effort_remove_lora(old_id)
-                shutil.rmtree(old_path, ignore_errors=True)
-            return {"id": lid, "name": f"initial-{lid}", "path": str(path)}
         if weights == "current":
             ver = self.engine._weights_version
             if self._current_lora is not None and self._current_lora[0] == ver:

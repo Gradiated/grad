@@ -86,6 +86,7 @@ class LoraEngine:
         micro_batch_tokens: int,
         template_revision: str,
         work_dir: Path | None = None,
+        sample_only: bool = False,
     ) -> None:
         self.resolved = resolved
         self.tokenizer = tokenizer
@@ -96,6 +97,7 @@ class LoraEngine:
         self.max_len = max_len
         self.micro_batch_tokens = micro_batch_tokens
         self.work_dir = work_dir
+        self.sample_only = bool(sample_only)
         # Rows x (prompt + max_tokens) per generate call, which sizes the KV cache: at 8B
         # (147 KB a token) 64K tokens is 9.6 GB, and 128K tokens peaks at ~34 GB on an 80 GB GPU.
         kv_scale = 8 if (device.type == "cuda" and torch.cuda.get_device_properties(device).total_memory >= 60 * 2**30) else 4
@@ -103,11 +105,20 @@ class LoraEngine:
         self.template_revision = template_revision
         self.varlen = tc.uses_varlen(self.lm)
         self.pad_id = int(tokenizer.pad_token_id)
-        self.params = tc.trainable_named(model)
-        if not self.params:
-            raise RecipeConfigError("Nothing to train: the model has no trainable parameters.")
-        # Every optim_step sets the hyperparameters; these are placeholders.
-        self.optimizer = torch.optim.AdamW(list(self.params.values()), lr=0.0, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0)
+        self.optimizer: torch.optim.Optimizer | None = None
+        if self.sample_only:
+            self.params = tc.trainable_named(model) if hasattr(model, "peft_config") else {}
+            for p in model.parameters():
+                p.requires_grad_(False)
+            model.eval()
+        else:
+            self.params = tc.trainable_named(model)
+            if not self.params:
+                raise RecipeConfigError("Nothing to train: the model has no trainable parameters.")
+            # Every optim_step sets the hyperparameters; these are placeholders.
+            self.optimizer = torch.optim.AdamW(
+                list(self.params.values()), lr=0.0, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0
+            )
         self.step = 0
         # Monotonic version bumped on every non-skipped optim_step and load_state (tracks weights="current").
         self._weights_version = 0
@@ -136,9 +147,12 @@ class LoraEngine:
         template_revision: str | None = None,
         resolved: ResolvedModel | None = None,
         work_dir: Path | None = None,
+        sample_only: bool = False,
     ) -> LoraEngine:
         """The base from the models cache plus a fresh LoRA, or the adapter in ``adapter_dir``
-        (an artifact's or a saved state's). ``gradient_checkpointing`` None: on CUDA only."""
+        (an artifact's or a saved state's). ``gradient_checkpointing`` None: on CUDA only.
+        When ``sample_only=True``, skips optimizer creation and gradient buffers (and skips
+        attaching a fresh LoRA when ``adapter_dir`` is None)."""
         if resolved is None:
             with setup_step("model_download"):
                 resolved = resolve_model(model_id)
@@ -148,11 +162,14 @@ class LoraEngine:
         with setup_step("model_load"):
             base = tc.load_causal_lm(resolved, device, packed=True)
         max_len = tc.text_max_len(base.config, max_seq_len)
-        checkpointing = device.type == "cuda" if gradient_checkpointing is None else gradient_checkpointing
+        checkpointing = False if sample_only else (device.type == "cuda" if gradient_checkpointing is None else gradient_checkpointing)
         torch.manual_seed(seed)
         with setup_step("adapter"):
             if adapter_dir is None:
-                model, lora = tc.apply_lora(base, adapter, checkpointing), tc.lora_settings(adapter)
+                if sample_only:
+                    model, lora = base, tc.lora_settings(adapter)
+                else:
+                    model, lora = tc.apply_lora(base, adapter, checkpointing), tc.lora_settings(adapter)
             else:
                 model, lora = tc.load_lora(base, adapter_dir, adapter, resolved, checkpointing)
         engine = cls(
@@ -165,8 +182,9 @@ class LoraEngine:
             micro_batch_tokens=micro_batch_tokens or tc.default_micro_batch_tokens(base),
             template_revision=template_revision or resolved.template_revision,
             work_dir=work_dir,
+            sample_only=sample_only,
         )
-        if adapter_dir is not None:
+        if adapter_dir is not None and not sample_only:
             engine.initial = {n: p.detach().to("cpu", copy=True) for n, p in engine.params.items()}
         return engine
 
@@ -266,6 +284,8 @@ class LoraEngine:
         datum token), ``trained_tokens`` (the ones the loss reads), ``token_accuracy`` (argmax
         right, over those) and the loss's own diagnostics (``Loss.stats``: means over the
         trained tokens, maxima)."""
+        if self.sample_only:
+            raise RecipeConfigError("This engine is in sample_only mode and does not accept forward_backward.")
         self._sampler.on_train_start()
         prepared = loss.prepare(datums)
         stats = getattr(loss, "stats", None)
@@ -347,9 +367,18 @@ class LoraEngine:
         if which == "current":
             yield
             return
+        if which == "initial" and self.sample_only:
+            yield
+            return
         if which == "base" or source is None:
+            if not self.params:
+                yield
+                return
             with self.model.disable_adapter():
                 yield
+            return
+        if not self.params:
+            yield
             return
         with torch.no_grad():
             saved = {n: p.detach().clone() for n, p in self.params.items()}
@@ -432,6 +461,8 @@ class LoraEngine:
         from ``adam``; returns their norm before clipping. Nothing pending: a no-op (None),
         because a zero-gradient AdamW step would still decay the weights and moments. Calls
         that trained no token are a zero gradient, which torch's AdamW does step on."""
+        if self.sample_only or self.optimizer is None:
+            raise RecipeConfigError("This engine is in sample_only mode and does not accept optim_step.")
         self._sampler.on_train_start()
         if self.pending_calls == 0:
             return None
@@ -600,6 +631,8 @@ class LoraEngine:
         (so the directory is also a ``peft_lora`` artifact) and ``trainer_state/`` (AdamW
         state, pending gradients and their call count, RNG, step, the last op applied, the
         starting adapter). It runs between ops, so it reads the live tensors."""
+        if self.sample_only or self.optimizer is None:
+            raise RecipeConfigError("This engine is in sample_only mode and does not save optimizer state.")
         tc.export_peft_adapter(self.model, directory, self.resolved)
         state = directory / STATE_DIR
         grads = {n: p.grad for n, p in self.params.items() if p.grad is not None}  # torch.save copies off the GPU
@@ -631,15 +664,17 @@ class LoraEngine:
             raise RecipeConfigError("The checkpoint has no trainer state; resume from a trainer's save_state.") from exc
         if meta.get("model") != self.resolved.model_id:
             raise RecipeConfigError(f"The checkpoint was saved by a {meta.get('model')} trainer, not {self.resolved.model_id}.")
-        extra = tc.load_optimizer_state(self.optimizer, state)
-        for name, grad in (extra.get("grads") or {}).items():
-            param = self.params.get(name)
-            if param is None:
-                raise RecipeConfigError("Saved gradients don't match this model's trainable parameters.")
-            param.grad = grad.to(param.device, param.dtype)
-        initial = state / "initial" / "weights.safetensors"
-        self.initial = load_file(str(initial)) if initial.is_file() else None
-        self._initial_version += 1
+        if not self.sample_only:
+            assert self.optimizer is not None
+            extra = tc.load_optimizer_state(self.optimizer, state)
+            for name, grad in (extra.get("grads") or {}).items():
+                param = self.params.get(name)
+                if param is None:
+                    raise RecipeConfigError("Saved gradients don't match this model's trainable parameters.")
+                param.grad = grad.to(param.device, param.dtype)
+            initial = state / "initial" / "weights.safetensors"
+            self.initial = load_file(str(initial)) if initial.is_file() else None
+            self._initial_version += 1
         self._sampler.drop_snapshots(set())
         self.snapshots = {}
         for path in sorted((state / "snapshots").glob("*/weights.safetensors")):
@@ -649,7 +684,7 @@ class LoraEngine:
             self.snapshots[int(path.parent.name)] = {n: loaded[n].to(p.device, p.dtype) for n, p in self.params.items()}
         self.step = int(meta["step"])
         self._weights_version += 1
-        self.pending_calls = int(meta.get("pending_calls", 0))
+        self.pending_calls = 0 if self.sample_only else int(meta.get("pending_calls", 0))
         return meta
 
     @staticmethod

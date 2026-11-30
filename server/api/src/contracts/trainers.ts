@@ -2,11 +2,24 @@ import { z } from "@hono/zod-openapi";
 
 import {
   ChatMessageSchema,
+  CheckpointMetadataSchema,
+  CheckpointTtlSchema,
   IsoTimestampSchema,
+  MAX_CHECKPOINT_METADATA_BYTES,
+  MAX_CHECKPOINT_TTL_S,
+  MIN_CHECKPOINT_TTL_S,
   ModelIdSchema,
   nullable,
 } from "./common.js";
 import { ArtifactSchema } from "./runs.js";
+
+export {
+  CheckpointMetadataSchema,
+  CheckpointTtlSchema,
+  MAX_CHECKPOINT_METADATA_BYTES,
+  MAX_CHECKPOINT_TTL_S,
+  MIN_CHECKPOINT_TTL_S,
+};
 
 /**
  * Trainers (docs/TRAINER_API.md): a LoRA on one GPU worker that a client
@@ -66,34 +79,21 @@ export type TrainerAdapter = z.infer<typeof TrainerAdapterSchema>;
 const MAX_IDLE_TIMEOUT_S = 900;
 /** Live or pending snapshots a trainer may hold (create's `max_snapshots`). */
 export const MAX_SNAPSHOTS = 8;
-/** Bounds for checkpoint TTLs: 5 minutes to 90 days. */
-export const MIN_CHECKPOINT_TTL_S = 300;
-export const MAX_CHECKPOINT_TTL_S = 7_776_000;
-/** Max serialized UTF-8 JSON size for user checkpoint metadata (16 KiB). */
-export const MAX_CHECKPOINT_METADATA_BYTES = 16 * 1024;
 
-export const CheckpointTtlSchema = z
-  .number()
-  .int()
-  .min(MIN_CHECKPOINT_TTL_S)
-  .max(MAX_CHECKPOINT_TTL_S);
-
-export const CheckpointMetadataSchema = z
-  .record(z.string(), z.unknown())
-  .refine(
-    (m) =>
-      Buffer.byteLength(JSON.stringify(m), "utf8") <=
-      MAX_CHECKPOINT_METADATA_BYTES,
-    {
-      message: "Checkpoint metadata must be at most 16 KiB serialized JSON.",
-    },
-  );
+export const TRAINER_MODES = ["train", "sample"] as const;
+export const TrainerModeSchema = z.enum(TRAINER_MODES).openapi("TrainerMode", {
+  description:
+    "`train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).",
+});
+export type TrainerMode = z.infer<typeof TrainerModeSchema>;
 
 export const CreateTrainerRequestSchema = z
   .strictObject({
     model: ModelIdSchema.optional().openapi({
-      description: "A trainable causal-LM catalog id (`qwen/qwen3-8b`).",
+      description:
+        "A trainable causal-LM catalog id (`qwen/qwen3-8b`), or any catalog LLM when `mode` is `sample`.",
     }),
+    mode: TrainerModeSchema.default("train"),
     from_artifact: z.string().min(1).max(200).optional().openapi({
       description:
         "Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage transition.",
@@ -168,6 +168,8 @@ export type CreateTrainerRequest = z.infer<typeof CreateTrainerRequestSchema>;
 const UsageShape = {
   tokens: z.number().int().min(0),
   cost_usd: z.number().min(0),
+  prompt_tokens: z.number().int().min(0).optional(),
+  sampled_tokens: z.number().int().min(0).optional(),
 };
 
 export const TrainerUsageSchema = z.object(UsageShape).openapi("TrainerUsage");
@@ -177,6 +179,7 @@ export const TrainerSchema = z
     id: z.string().min(1).openapi({ description: "`trn_` and 24 hex." }),
     name: z.string().min(1),
     model: z.string().min(1).openapi({ description: "The base model." }),
+    mode: TrainerModeSchema,
     adapter: z.object({
       kind: z.literal("lora"),
       rank: z.number().int().min(1),
@@ -262,6 +265,10 @@ export const TrainerSchema = z
     error: nullable(z.string()),
     created_at: IsoTimestampSchema,
     closed_at: nullable(IsoTimestampSchema),
+    console_url: nullable(z.string()).optional().openapi({
+      description:
+        "Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.",
+    }),
   })
   .openapi("Trainer");
 export type Trainer = z.infer<typeof TrainerSchema>;
@@ -449,6 +456,20 @@ export const LossSchema = z
       .openapi("DroLoss", {
         description:
           "`scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`.",
+      }),
+    z
+      .strictObject({
+        type: z.literal("stable_reinforce"),
+        scale: ScaleSchema.openapi({
+          description: "Default `1 / sum(weights)` of this call.",
+        }),
+        clip_low: z.number().min(0).max(1).default(0.2),
+        clip_high: z.number().min(0).max(1).default(0.28),
+        kl_coef: z.number().min(0).max(10).default(0),
+      })
+      .openapi("StableReinforceLoss", {
+        description:
+          "`scale * sum(w * (-min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A) + kl_coef * k3))` with asymmetric clipping (default `clip_low=0.2`, `clip_high=0.28`) and optional non-negative Schulman k3 KL penalty. Reads `weights`, `sampling_logprobs` and `advantages`.",
       }),
   ])
   .openapi("TrainerLoss", {
@@ -741,16 +762,20 @@ const LossMetricsSchema = z
     sample_train_max_diff: z.number().min(0).optional().openapi({
       description: "RL losses: max |sampling_logprob - logprob|.",
     }),
+    entropy: z.number().optional().openapi({
+      description:
+        "RL losses: `-mean(sampling_logprob)` over the trained tokens (policy entropy estimator).",
+    }),
     ratio_mean: z.number().min(0).optional(),
     ratio_max: z.number().min(0).optional(),
     clip_fraction: z.number().min(0).max(1).optional().openapi({
       description:
-        "ppo and cispo: the share of trained tokens whose ratio was clipped.",
+        "ppo, cispo, and stable_reinforce: the share of trained tokens whose ratio was clipped.",
     }),
   })
   .openapi("TrainerLossMetrics", {
     description:
-      "Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo` and `dro`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.",
+      "Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.",
   });
 
 export const AssistantMessageSchema = z
@@ -971,6 +996,7 @@ export const TrainerJobSpecSchema = z
     workspace_id: z.string().min(1),
     name: z.string().min(1),
     model: z.string().min(1),
+    mode: TrainerModeSchema.default("train"),
     adapter: z.object({
       kind: z.literal("lora"),
       rank: z.number().int(),
@@ -1080,6 +1106,8 @@ export const SampleResultRequestSchema = z
     result: z.record(z.string(), z.unknown()).optional(),
     error: TrainerOpErrorSchema.optional(),
     tokens: z.number().int().min(0).default(0),
+    prompt_tokens: z.number().int().min(0).default(0),
+    sampled_tokens: z.number().int().min(0).default(0),
     compute_ms: z.number().int().min(0).default(0),
   })
   .openapi("TrainerSampleResultRequest");
@@ -1094,6 +1122,8 @@ export const OpResultRequestSchema = z
     result: z.record(z.string(), z.unknown()).optional(),
     error: TrainerOpErrorSchema.optional(),
     tokens: z.number().int().min(0).default(0),
+    prompt_tokens: z.number().int().min(0).default(0),
+    sampled_tokens: z.number().int().min(0).default(0),
     step: z.number().int().min(0),
     checkpoint_id: z.string().min(1).optional().openapi({
       description: "save_state: the checkpoint registered for it.",
@@ -1138,7 +1168,7 @@ export const TrainerCheckpointResponseSchema = z
 export const ParkRequestSchema = z
   .object({
     ...AttemptShape,
-    checkpoint_id: z.string().min(1),
+    checkpoint_id: nullable(z.string().min(1)).optional(),
     draining: z.boolean().default(false).openapi({
       description:
         "The worker is going away (SIGTERM, a spot notice): release the trainer even with ops queued, which then wait for the next worker.",

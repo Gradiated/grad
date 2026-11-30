@@ -6,11 +6,13 @@ import {
   pageOf,
   PageQuerySchema,
   PromoteCheckpointRequestSchema,
+  UpdateCheckpointRequestSchema,
 } from "../contracts.js";
 import type { Services } from "../services/index.js";
 import {
   defaultErrors,
   IdParamSchema,
+  jsonBody,
   jsonResponse,
   optionalJson,
   workspaceOf,
@@ -81,6 +83,37 @@ export const registerCheckpointRoutes = (
           input.name,
         ),
         201,
+      );
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "patch",
+      path: "/v1/checkpoints/{id}",
+      operationId: "updateCheckpoint",
+      summary: "Update an active checkpoint's TTL and/or user metadata",
+      tags,
+      request: {
+        params: IdParamSchema,
+        ...jsonBody(UpdateCheckpointRequestSchema),
+      },
+      responses: {
+        200: jsonResponse(CheckpointSchema, "Updated checkpoint."),
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const workspaceId = workspaceOf(c, "artifacts:write");
+      const body = c.req.valid("json");
+
+      return c.json(
+        await services.checkpoints.update(
+          workspaceId,
+          c.req.valid("param").id,
+          body,
+        ),
+        200,
       );
     },
   );

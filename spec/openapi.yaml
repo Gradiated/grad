@@ -660,6 +660,11 @@ components:
             - "null"
           format: date-time
           description: When the eval reached a final status; null until then.
+        console_url:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
       required:
         - id
         - workspace_id
@@ -822,6 +827,8 @@ components:
             - exact_match
             - final_number
             - choice
+            - math_equivalence
+            - ifeval
         model:
           type: string
           minLength: 1
@@ -1346,6 +1353,8 @@ components:
                 - boolq
                 - openbookqa
                 - commonsense_qa
+                - math500
+                - ifeval
               description: A built-in benchmark, imported from Hugging Face at a pinned revision with fixed prompts; evals on the
                 dataset default to its answer check.
             limit:
@@ -2493,6 +2502,11 @@ components:
             type: string
           description: "Only on the response that created the run (POST /v1/runs): the plan's warnings, such as another queued or
             running run with the same name. They're also the run's first warning events."
+        console_url:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
       required:
         - id
         - workspace_id
@@ -3597,6 +3611,11 @@ components:
         created_at:
           type: string
           format: date-time
+        console_url:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
       required:
         - id
         - workspace_id
@@ -3760,6 +3779,21 @@ components:
           minLength: 1
           maxLength: 64
           pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
+      additionalProperties: false
+    UpdateCheckpointRequest:
+      type: object
+      properties:
+        ttl_s:
+          anyOf:
+            - type: integer
+              minimum: 300
+              maximum: 7776000
+            - type: "null"
+          description: New TTL in seconds (300 to 7776000) from now, or null to make the checkpoint permanent (never expires).
+        metadata:
+          type: object
+          additionalProperties: {}
+          description: Replacement user metadata JSON object (at most 16 KiB serialized UTF-8).
       additionalProperties: false
     ClaimJobResponse:
       type: object
@@ -4065,6 +4099,8 @@ components:
             model:
               type: string
               minLength: 1
+            mode:
+              $ref: "#/components/schemas/TrainerMode"
             adapter:
               type: object
               properties:
@@ -4140,6 +4176,14 @@ components:
       description: "train (GPU trainer workers), import (imports and source syncs, on CPU trainer workers), eval (evals and
         dataset.score(), on `grad-server worker --kinds eval`), trainer (interactive trainers, on GPU trainer workers: a
         key that may claim train jobs may claim them)."
+    TrainerMode:
+      type: string
+      enum:
+        - train
+        - sample
+      default: train
+      description: "`train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no
+        optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM)."
     ClaimJobRequest:
       type: object
       properties:
@@ -5024,6 +5068,8 @@ components:
           type: string
           minLength: 1
           description: The base model.
+        mode:
+          $ref: "#/components/schemas/TrainerMode"
         adapter:
           type: object
           properties:
@@ -5191,10 +5237,16 @@ components:
             - type: string
               format: date-time
             - type: "null"
+        console_url:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
       required:
         - id
         - name
         - model
+        - mode
         - adapter
         - status
         - step
@@ -5241,6 +5293,12 @@ components:
           minimum: 0
         cost_usd:
           type: number
+          minimum: 0
+        prompt_tokens:
+          type: integer
+          minimum: 0
+        sampled_tokens:
+          type: integer
           minimum: 0
       required:
         - tokens
@@ -5506,6 +5564,14 @@ components:
           type: integer
           minimum: 0
           description: Tokens billed in this row.
+        prompt_tokens:
+          type: integer
+          minimum: 0
+          description: Prompt tokens processed by sample ops in this row (0 for non-sample usage).
+        sampled_tokens:
+          type: integer
+          minimum: 0
+          description: Generated/completion tokens produced by sample ops in this row (0 for non-sample usage).
         cost_usd:
           type: number
           minimum: 0
@@ -5575,6 +5641,10 @@ components:
         tokens:
           type: integer
           minimum: 0
+        sampled_tokens:
+          type: integer
+          minimum: 0
+          description: Generated/completion tokens produced by trainer sample ops in this period.
         records:
           type: integer
           minimum: 0
@@ -5607,6 +5677,7 @@ components:
         - to
         - cost_usd
         - tokens
+        - sampled_tokens
         - records
         - by_kind
         - top_runs
@@ -6544,7 +6615,9 @@ components:
           type: string
           minLength: 1
           maxLength: 160
-          description: A trainable causal-LM catalog id (`qwen/qwen3-8b`).
+          description: A trainable causal-LM catalog id (`qwen/qwen3-8b`), or any catalog LLM when `mode` is `sample`.
+        mode:
+          $ref: "#/components/schemas/TrainerMode"
         from_artifact:
           type: string
           minLength: 1
@@ -6816,6 +6889,9 @@ components:
           type: number
           minimum: 0
           description: "RL losses: max |sampling_logprob - logprob|."
+        entropy:
+          type: number
+          description: "RL losses: `-mean(sampling_logprob)` over the trained tokens (policy entropy estimator)."
         ratio_mean:
           type: number
           minimum: 0
@@ -6826,13 +6902,14 @@ components:
           type: number
           minimum: 0
           maximum: 1
-          description: "ppo and cispo: the share of trained tokens whose ratio was clipped."
+          description: "ppo, cispo, and stable_reinforce: the share of trained tokens whose ratio was clipped."
       required:
         - tokens
         - trained_tokens
         - token_accuracy
-      description: "Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo` and `dro`:
-        with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness."
+      description: "Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and
+        `stable_reinforce`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics
+        plus staleness."
     ForwardResult:
       type: object
       properties:
@@ -7240,6 +7317,7 @@ components:
         - $ref: "#/components/schemas/PpoLoss"
         - $ref: "#/components/schemas/CispoLoss"
         - $ref: "#/components/schemas/DroLoss"
+        - $ref: "#/components/schemas/StableReinforceLoss"
       discriminator:
         propertyName: type
         mapping:
@@ -7249,6 +7327,7 @@ components:
           ppo: "#/components/schemas/PpoLoss"
           cispo: "#/components/schemas/CispoLoss"
           dro: "#/components/schemas/DroLoss"
+          stable_reinforce: "#/components/schemas/StableReinforceLoss"
       description: "A weighted sum over tokens, additive over datums: `scale * sum(w * term)`."
     CrossEntropyLoss:
       type: object
@@ -7374,6 +7453,38 @@ components:
       description: "`scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob -
         sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`.
         Reads `weights`, `sampling_logprobs` and `advantages`."
+    StableReinforceLoss:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - stable_reinforce
+        scale:
+          type: number
+          exclusiveMinimum: 0
+          description: Default `1 / sum(weights)` of this call.
+        clip_low:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0.2
+        clip_high:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0.28
+        kl_coef:
+          type: number
+          minimum: 0
+          maximum: 10
+          default: 0
+      required:
+        - type
+      additionalProperties: false
+      description: "`scale * sum(w * (-min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A) + kl_coef * k3))` with asymmetric
+        clipping (default `clip_low=0.2`, `clip_high=0.28`) and optional non-negative Schulman k3 KL penalty. Reads
+        `weights`, `sampling_logprobs` and `advantages`."
     ForwardRequest:
       type: object
       properties:
@@ -8019,6 +8130,14 @@ components:
           type: integer
           minimum: 0
           default: 0
+        prompt_tokens:
+          type: integer
+          minimum: 0
+          default: 0
+        sampled_tokens:
+          type: integer
+          minimum: 0
+          default: 0
         step:
           type: integer
           minimum: 0
@@ -8131,8 +8250,10 @@ components:
           type: integer
           minimum: 1
         checkpoint_id:
-          type: string
-          minLength: 1
+          anyOf:
+            - type: string
+              minLength: 1
+            - type: "null"
         draining:
           type: boolean
           default: false
@@ -8141,7 +8262,6 @@ components:
       required:
         - worker_id
         - attempt
-        - checkpoint_id
     TrainerSampleClaimResponse:
       type: object
       properties:
@@ -8223,6 +8343,14 @@ components:
         error:
           $ref: "#/components/schemas/TrainerOpError"
         tokens:
+          type: integer
+          minimum: 0
+          default: 0
+        prompt_tokens:
+          type: integer
+          minimum: 0
+          default: 0
+        sampled_tokens:
           type: integer
           minimum: 0
           default: 0
@@ -10373,6 +10501,80 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Artifact"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/checkpoints/{id}:
+    patch:
+      operationId: updateCheckpoint
+      summary: Update an active checkpoint's TTL and/or user metadata
+      tags: *a3
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateCheckpointRequest"
+      responses:
+        "200":
+          description: Updated checkpoint.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Checkpoint"
         "400":
           description: Malformed request.
           content:

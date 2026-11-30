@@ -20,6 +20,8 @@ const (
 	BenchmarkBoolQ         = generated.ImportSourceBenchmarkBoolq
 	BenchmarkOpenBookQA    = generated.ImportSourceBenchmarkOpenbookqa
 	BenchmarkCommonsenseQA = generated.ImportSourceBenchmarkCommonsenseQa
+	BenchmarkMATH500       = generated.ImportSourceBenchmarkMath500
+	BenchmarkIFEval        = generated.ImportSourceBenchmarkIfeval
 )
 
 // BenchmarkOptions configures a benchmark import.

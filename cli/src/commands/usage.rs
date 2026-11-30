@@ -46,12 +46,18 @@ async fn summary(ctx: &Ctx, a: UsageSummaryArgs) -> CliResult {
 }
 
 fn print_summary(out: &Out, s: &UsageSummary) {
+    let sampled = if s.sampled_tokens > 0 {
+        format!(" ({} sampled)", thousands(s.sampled_tokens))
+    } else {
+        String::new()
+    };
     out.line(format!(
-        "Usage {} to {} UTC: {} · {} tokens · {} billed rows",
+        "Usage {} to {} UTC: {} · {} tokens{} · {} billed rows",
         when(&s.from),
         when(&s.to),
         usd(s.cost_usd),
         thousands(s.tokens),
+        sampled,
         thousands(s.records)
     ));
     if s.records == 0 {

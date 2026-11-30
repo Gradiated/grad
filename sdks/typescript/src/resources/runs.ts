@@ -102,6 +102,13 @@ const buildRunBody = async (params: RunParams) => {
 
 const decodeEvent = (data: string): RunEvent => convertKeys(CODEC, "RunEvent", JSON.parse(data), "decode") as RunEvent;
 
+export interface UpdateCheckpointOptions extends RequestOptions {
+  /** New TTL in seconds (300 to 7776000), or `null` to make the checkpoint permanent. */
+  ttlS?: number | null;
+  /** Replacement user metadata object. */
+  metadata?: Record<string, unknown>;
+}
+
 /** A checkpoint saved during a run; `promote()` turns it into a kept artifact. */
 export interface Checkpoint extends CheckpointData {}
 export class Checkpoint {
@@ -115,6 +122,21 @@ export class Checkpoint {
   async promote(options: { name?: string } & RequestOptions = {}): Promise<Artifact> {
     const { name, ...request } = options;
     return new Artifact(this.#core, await this.#core.api.promoteCheckpoint(this.id, name !== undefined ? { name } : {}, request));
+  }
+
+  /** Updates this checkpoint's TTL (`ttlS`, or `null` for permanent) and/or metadata in place. */
+  async update(options: UpdateCheckpointOptions): Promise<this> {
+    const { ttlS, metadata, ...request } = options;
+    if (ttlS === undefined && metadata === undefined) {
+      throw new GradUsageError("checkpoints.update() needs at least one of ttlS or metadata.", "invalid_checkpoint_update");
+    }
+    const body = {
+      ...(ttlS !== undefined ? { ttlS } : {}),
+      ...(metadata !== undefined ? { metadata } : {}),
+    };
+    const updated = await this.#core.api.updateCheckpoint(this.id, body, request);
+    Object.assign(this, updated);
+    return this;
   }
 
   toJSON(): CheckpointData {
@@ -418,5 +440,10 @@ export class CheckpointsResource {
   /** Copies a checkpoint into a versioned artifact you keep. */
   promote(id: string, options: { name?: string } & RequestOptions = {}): Promise<Artifact> {
     return new Checkpoint(this.core, { id } as CheckpointData).promote(options);
+  }
+
+  /** Updates an active checkpoint's TTL (`ttlS`, or `null` for permanent) and/or metadata. */
+  update(id: string, options: UpdateCheckpointOptions): Promise<Checkpoint> {
+    return new Checkpoint(this.core, { id } as CheckpointData).update(options);
   }
 }

@@ -17,7 +17,7 @@ interface Benchmark {
 
 const answer = (
   name: string,
-  validator: "final_number" | "choice",
+  validator: "final_number" | "choice" | "math_equivalence" | "ifeval",
 ): EvalRubricItem[] => [{ name, kind: "validator", weight: 1, validator }];
 
 export const BENCHMARKS = {
@@ -108,6 +108,22 @@ export const BENCHMARKS = {
     revision: "94630fe30dad47192a8546eb75f094926d47e155",
     rows: 1221,
     rubric: answer("commonsense_qa_answer", "choice"),
+  },
+  math500: {
+    repo: "HuggingFaceH4/MATH-500",
+    config: "default",
+    split: "test",
+    revision: "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be",
+    rows: 500,
+    rubric: answer("math500_answer", "math_equivalence"),
+  },
+  ifeval: {
+    repo: "google/IFEval",
+    config: "default",
+    split: "train",
+    revision: "966cd89545d6b6acfd7638bc708b98261ca58e84",
+    rows: 541,
+    rubric: answer("ifeval_instructions", "ifeval"),
   },
 } as const satisfies Record<string, Benchmark>;
 

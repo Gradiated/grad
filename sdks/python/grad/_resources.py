@@ -304,7 +304,8 @@ class Datasets(_Resource):
     ) -> Dataset:
         """Import a built-in benchmark (``"gsm8k"``, ``"mmlu"``, ``"mmlu_pro"``,
         ``"arc_challenge"``, ``"arc_easy"``, ``"hellaswag"``, ``"winogrande"``,
-        ``"truthfulqa_mc1"``, ``"boolq"``, ``"openbookqa"``, ``"commonsense_qa"``)
+        ``"truthfulqa_mc1"``, ``"boolq"``, ``"openbookqa"``, ``"commonsense_qa"``,
+        ``"math500"``, ``"ifeval"``)
         from Hugging Face at a pinned revision, with fixed prompts and its answer check: an eval
         on the dataset without ``rubric=`` scores with it. ``limit`` takes the first N problems;
         the dataset is named ``<benchmark>-<limit>`` (or ``<benchmark>``) unless ``name`` is given.
@@ -1001,6 +1002,23 @@ class Checkpoints(_Resource):
         """Copy a checkpoint into a new immutable artifact."""
         body = {} if name is None else {"name": h.check_slug(name, "artifact name")}
         return Artifact.from_api(self._wire.promote_checkpoint(checkpoint_id, body), self._client)
+
+    def update(
+        self,
+        checkpoint_id: str,
+        *,
+        ttl_s: Any = UNSET,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Checkpoint:
+        """Update an active checkpoint's TTL (seconds or ``None`` for permanent) and/or metadata."""
+        body: dict[str, Any] = {}
+        if ttl_s is not UNSET:
+            body["ttl_s"] = ttl_s
+        if metadata is not None:
+            body["metadata"] = dict(metadata)
+        if not body:
+            raise ValueError("Pass at least one of ttl_s= or metadata= to checkpoints.update().")
+        return Checkpoint.from_api(self._wire.update_checkpoint(checkpoint_id, body), self._client)
 
 
 class Artifacts(_Resource):

@@ -91,9 +91,10 @@ export const createUsageRepository = (
       await db.query(
         `INSERT INTO grad_usage
            (idempotency_key, workspace_id, kind, ref_id, attempt, tokens_from, tokens_through,
-            tokens, cost_usd, price_version, created_at, amount_nano_usd, sku, billed_by)
-         VALUES ($1, $2, $3, $4, $5, $6::bigint, $7::bigint, $7::bigint - $6::bigint, $8, $9,
-                 $10::timestamptz, $11::bigint, $12, $13)
+            tokens, prompt_tokens, sampled_tokens, cost_usd, price_version, created_at,
+            amount_nano_usd, sku, billed_by)
+         VALUES ($1, $2, $3, $4, $5, $6::bigint, $7::bigint, $7::bigint - $6::bigint,
+                 $14::bigint, $15::bigint, $8, $9, $10::timestamptz, $11::bigint, $12, $13)
          ON CONFLICT (idempotency_key) DO NOTHING RETURNING *`,
         [
           input.idempotencyKey,
@@ -109,6 +110,8 @@ export const createUsageRepository = (
           input.amountNanoUsd ?? Math.round(input.costUsd * 1e9),
           input.sku ?? null,
           input.billedBy ?? "grad",
+          input.promptTokens ?? 0,
+          input.sampledTokens ?? 0,
         ],
       ),
     );
@@ -183,7 +186,7 @@ export const createUsageRepository = (
           "u.workspace_id = $1 AND u.created_at >= $2::timestamptz AND u.created_at < $3::timestamptz",
         )})
          SELECT
-           (SELECT row_to_json(t) FROM (SELECT ${SUMS} FROM u) t) AS total,
+           (SELECT row_to_json(t) FROM (SELECT ${SUMS}, COALESCE(SUM(sampled_tokens), 0)::bigint AS sampled_tokens FROM u) t) AS total,
            (SELECT COALESCE(json_agg(k ORDER BY k.cost_usd DESC, k.kind), '[]'::json) FROM (
               SELECT usage_kind AS kind, ${SUMS} FROM u GROUP BY usage_kind
            ) k) AS by_kind,
@@ -202,11 +205,13 @@ export const createUsageRepository = (
         cost_usd: num(r.cost_usd),
         tokens: num(r.tokens),
       }));
+    const total = (row?.total ?? {}) as SumRow & { sampled_tokens?: unknown };
 
     return {
       from: period.from.toISOString(),
       to: period.to.toISOString(),
-      ...sums((row?.total ?? {}) as SumRow),
+      ...sums(total),
+      sampled_tokens: num(total.sampled_tokens),
       by_kind: ((row?.by_kind ?? []) as Array<SumRow & { kind: string }>).map(
         (k) => ({ kind: k.kind, ...sums(k) }),
       ),

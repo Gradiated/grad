@@ -135,7 +135,7 @@ class PolicyGradientTests(TorchCase):
         datums = rl_datums(whole, delta=0.2)
         a = whole.forward_backward(datums, PPO(), backward=False)
         b = split.forward_backward(datums, PPO(), backward=False)
-        for key in ("kl_sample_train", "kl_sample_train_v2", "sample_train_max_diff", "ratio_mean", "ratio_max", "clip_fraction"):
+        for key in ("kl_sample_train", "kl_sample_train_v2", "sample_train_max_diff", "entropy", "ratio_mean", "ratio_max", "clip_fraction"):
             self.assertAlmostEqual(a[key], b[key], places=5, msg=key)
 
     def test_a_datum_without_what_the_loss_reads_is_refused(self) -> None:
@@ -216,7 +216,7 @@ class PolicyGradientTests(TorchCase):
         import numpy as np
 
         from grad_trainer.errors import RecipeDataError
-        from grad_trainer.losses import CISPO, DRO, PPO, CrossEntropy, Datum, ImportanceSampling, Linear
+        from grad_trainer.losses import CISPO, DRO, PPO, CrossEntropy, Datum, ImportanceSampling, Linear, StableReinforce
 
         eng = engine()
         d = rl_datums(eng)[0]
@@ -231,7 +231,7 @@ class PolicyGradientTests(TorchCase):
             self.assertEqual((out["loss"], out["trained_tokens"], out["weight_sum"]), (0.0, 0.0, 0.0))
             self.assertTrue(all(p.grad is None for p in eng.params.values()))
         for bad in (float("nan"), float("inf"), float("-inf")):
-            for cls in (Linear, CrossEntropy, ImportanceSampling, PPO, CISPO, DRO):
+            for cls in (Linear, CrossEntropy, ImportanceSampling, PPO, CISPO, DRO, StableReinforce):
                 with self.assertRaisesRegex(RecipeDataError, "scale"):
                     cls(scale=bad)
 
@@ -513,7 +513,79 @@ class WireTests(TorchCase):
         for key in ("kl_sample_train", "kl_sample_train_v2", "sample_train_max_diff", "ratio_mean", "ratio_max", "clip_fraction"):
             self.assertIn(key, cispo_out.result["metrics"])
         dro_out = session.run("forward_backward", {"data": wire, "loss": {"type": "dro", "beta": 0.1}})
-        for key in ("kl_sample_train", "kl_sample_train_v2", "sample_train_max_diff", "ratio_mean", "ratio_max"):
+        for key in ("kl_sample_train", "kl_sample_train_v2", "sample_train_max_diff", "entropy", "ratio_mean", "ratio_max"):
             self.assertIn(key, dro_out.result["metrics"])
         self.assertNotIn("clip_fraction", dro_out.result["metrics"])
+        sr_out = session.run(
+            "forward_backward",
+            {"data": wire, "loss": {"type": "stable_reinforce", "clip_low": 0.2, "clip_high": 0.28, "kl_coef": 0.05}},
+        )
+        for key in ("kl_sample_train", "kl_sample_train_v2", "sample_train_max_diff", "entropy", "ratio_mean", "ratio_max", "clip_fraction"):
+            self.assertIn(key, sr_out.result["metrics"])
+        self.assertGreater(sr_out.result["metrics"]["entropy"], 0.0)
+
+    def test_stable_reinforce_matches_autograd_reference_and_kl_penalty(self) -> None:
+        import json
+        import numpy as np
+        import torch
+
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.losses import Datum, Linear, StableReinforce
+
+        # Direct tensor check with kl_coef > 0 (k3 = exp(slp - lp) - (slp - lp) - 1) and w = 0 masking
+        lp = torch.tensor([-1.0, -1.5, -0.5, -2.0], dtype=torch.float64, requires_grad=True)
+        slp = torch.tensor([-100.0, -1.2, -1.0, -1.5], dtype=torch.float64)
+        adv = torch.tensor([2.0, 1.0, 1.0, -1.0], dtype=torch.float64)
+        w = torch.tensor([0.0, 1.0, 1.0, 1.0], dtype=torch.float64)
+        sr = StableReinforce(clip_low=0.2, clip_high=0.28, kl_coef=0.1)
+        val = sr.terms(lp, {"w": w, "slp": slp, "adv": adv})
+        val.backward()
+        self.assertEqual(float(lp.grad[0]), 0.0)  # w == 0 masked
+        # Token 1: r = exp(-0.3) ~= 0.7408, adv=+1 -> unclipped; d/dlp = -r*adv + kl_coef*(1 - exp(slp - lp))
+        # Token 2: r = exp(0.5) ~= 1.6487 > 1.28, adv=+1 -> clipped surrogate (0 grad) + kl_coef*(1 - exp(-0.5))
+        # Token 3: r = exp(-0.5) ~= 0.6065 < 0.8, adv=-1 -> clipped surrogate (0 grad) + kl_coef*(1 - exp(0.5))
+        for i, clipped in ((1, False), (2, True), (3, True)):
+            d = float((slp[i] - lp[i]).detach())
+            r = math.exp(-d)
+            surr_g = 0.0 if clipped else -r * float(adv[i])
+            kl_g = 0.1 * (1.0 - math.exp(d))
+            self.assertAlmostEqual(float(lp.grad[i]), surr_g + kl_g, places=6, msg=i)
+
+        # Engine-level parity against Linear reference (kl_coef=0) + entropy verification
+        a, b = engine(), engine()
+        base = rl_datums(a, advantages=(1.0, -1.0, 1.0, -1.0))
+        ratios = (0.5, 0.9, 1.1, 1.5)
+        datums, coefficients, expected_slp_sum, trained = [], [], 0.0, 0
+        for d, r in zip(base, ratios):
+            mask = d.weights != 0
+            slp_arr = np.where(mask, d.sampling_logprobs - math.log(r), 0).astype(np.float32)
+            datums.append(Datum(tokens=d.tokens, weights=d.weights, sampling_logprobs=slp_arr, advantages=d.advantages))
+            adv_arr = d.advantages
+            clip = min(max(r, 0.8), 1.28)
+            is_clipped = mask & (clip * adv_arr < r * adv_arr)
+            coefficients.append(np.where(is_clipped, 0.0, -d.weights * adv_arr * r).astype(np.float32))
+            expected_slp_sum += float(slp_arr[mask].sum())
+            trained += int(mask.sum())
+        out = a.forward_backward(datums, StableReinforce(clip_low=0.2, clip_high=0.28, kl_coef=0.0))
+        total = sum(float(d.weights.sum()) for d in datums)
+        b.forward_backward([Datum(tokens=d.tokens, coefficients=c) for d, c in zip(datums, coefficients)], Linear(scale=1 / total))
+        assert_same_grads(self, a, b, rtol=1e-4, atol=1e-6)
+        self.assertAlmostEqual(out["entropy"], -expected_slp_sum / trained, places=4)
+        self.assertIn("clip_fraction", out)
+
+        # Extreme ±150 log-ratios with kl_coef > 0 stay finite
+        for delta in (-150.0, 150.0):
+            eng_ext = engine()
+            out_ext = eng_ext.forward_backward(rl_datums(eng_ext, advantages=(1.0, -1.0), delta=delta), StableReinforce(kl_coef=0.1))
+            json.dumps(out_ext, allow_nan=False)
+            self.assertTrue(all(torch.isfinite(p.grad).all() for p in eng_ext.params.values()))
+
+        # Validation errors
+        with self.assertRaisesRegex(RecipeDataError, "stable_reinforce"):
+            StableReinforce(clip_low=-0.1)
+        with self.assertRaisesRegex(RecipeDataError, "stable_reinforce"):
+            StableReinforce(clip_high=1.2)
+        for bad_kl in (-0.1, 10.5, float("nan")):
+            with self.assertRaisesRegex(RecipeDataError, "stable_reinforce"):
+                StableReinforce(kl_coef=bad_kl)
 

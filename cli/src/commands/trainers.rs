@@ -113,9 +113,24 @@ fn print_trainer(out: &Out, t: &Trainer) {
         (None, Some(ttl)) => format!("- (auto TTL {})", super::train::fmt_duration(ttl)),
         (None, None) => "-".into(),
     };
-    out.kv(&[
+    let tokens = match (t.usage.prompt_tokens, t.usage.sampled_tokens) {
+        (Some(p), Some(s)) if p > 0 || s > 0 => format!(
+            "{} ({} prompt, {} sampled) at {} / M",
+            thousands(t.usage.tokens),
+            thousands(p),
+            thousands(s),
+            usd(t.price_per_million_tokens)
+        ),
+        _ => format!(
+            "{} at {} / M",
+            thousands(t.usage.tokens),
+            usd(t.price_per_million_tokens)
+        ),
+    };
+    let mut rows = vec![
         ("id", t.id.clone()),
         ("name", t.name.clone()),
+        ("mode", t.mode.as_str().into()),
         ("status", status),
         ("model", t.model.clone()),
         (
@@ -133,14 +148,7 @@ fn print_trainer(out: &Out, t: &Trainer) {
             "ops",
             format!("{} pending, next seq {}", t.pending_ops, t.next_seq),
         ),
-        (
-            "tokens",
-            format!(
-                "{} at {} / M",
-                thousands(t.usage.tokens),
-                usd(t.price_per_million_tokens)
-            ),
-        ),
+        ("tokens", tokens),
         (
             "cost",
             format!(
@@ -160,7 +168,11 @@ fn print_trainer(out: &Out, t: &Trainer) {
                 .map(when)
                 .unwrap_or_else(|| "-".into()),
         ),
-    ]);
+    ];
+    if let Some(url) = &t.console_url {
+        rows.push(("console", url.clone()));
+    }
+    out.kv(&rows);
 }
 
 /// One line for an op's outcome: its error, or the result's headline number.

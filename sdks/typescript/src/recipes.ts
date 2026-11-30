@@ -54,6 +54,8 @@ export const losses = {
   cispo: (options: { clipLow?: number; clipHigh?: number; scale?: number } = {}) => ({ kind: "cispo" as const, ...options }),
   /** A trainer RL loss: direct reward optimization with quadratic log-prob penalty (`beta` default 0.05), strictly masked by `weights`. */
   dro: (options: { beta?: number; scale?: number } = {}) => ({ kind: "dro" as const, ...options }),
+  /** A trainer RL loss: asymmetric clipped REINFORCE (`clipLow` 0.2, `clipHigh` 0.28) with optional k3 KL penalty (`klCoef` 0.0). */
+  stableReinforce: (options: { clipLow?: number; clipHigh?: number; klCoef?: number; scale?: number } = {}) => ({ kind: "stable_reinforce" as const, ...options }),
   dpo: (options: { beta?: number } = {}) => ({ kind: "dpo" as const, ...options }),
   infoNCE: (options: { temp?: number } = {}) => ({ kind: "infonce" as const, ...options }),
   topKKLDistill: (options: { topK?: number } = {}): LossSpec => ({ kind: "top_k_kl_distill", ...options }),

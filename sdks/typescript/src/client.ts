@@ -22,7 +22,7 @@ import { EvalsResource } from "./resources/evals.js";
 import { KeysResource, ModelsResource, UsageResource } from "./resources/misc.js";
 import { CheckpointsResource, RunsResource } from "./resources/runs.js";
 import { SecretsResource, SourcesResource } from "./resources/sources.js";
-import { TrainersResource } from "./resources/trainers.js";
+import { SamplingClient, TrainersResource, type OpenSamplerParams } from "./resources/trainers.js";
 
 export interface GradOptions {
   /** API key (default: the selected profile, GRADIATED_API_KEY, then the default profile). `""` talks to a server without authentication. */
@@ -261,6 +261,11 @@ export class Grad {
     this.sources = new SourcesResource(this.#core);
     this.usage = new UsageResource(this.#core);
     this.trainers = new TrainersResource(this.#core);
+  }
+
+  /** Opens a decoupled sample-only client (`mode: "sample"`) on a model, artifact or checkpoint. */
+  openSampler(params: OpenSamplerParams, options?: RequestOptions): Promise<SamplingClient> {
+    return this.trainers.openSampler(params, options);
   }
 
   /** The base URL and key source this client resolved (the key itself is never returned). */

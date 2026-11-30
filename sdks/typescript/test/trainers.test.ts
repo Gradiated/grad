@@ -474,7 +474,7 @@ describe("Trainer phase 2", () => {
     expect(bodies[3]).not.toHaveProperty("temperature");
     expect(bodies[4]).toMatchObject({ loss: { type: "cispo", clip_low: 0.15, clip_high: 0.25 }, temperature: 1 });
     expect(bodies[5]).toMatchObject({ loss: { type: "dro", beta: 0.1 }, temperature: 0.8 });
-    await expect(trainer.forwardBackward([d], { kind: "linear", clipLow: 0.1 } as never)).rejects.toThrow(/clipLow and clipHigh are ppo\/cispo's/);
+    await expect(trainer.forwardBackward([d], { kind: "linear", clipLow: 0.1 } as never)).rejects.toThrow(/clipLow and clipHigh are ppo\/cispo\/stable_reinforce's/);
     await expect(trainer.forwardBackward([d], { kind: "ppo", beta: 0.1 } as never)).rejects.toThrow(/beta is dro's/);
 
     // Calibrated lr: "auto" + objective on optimStep

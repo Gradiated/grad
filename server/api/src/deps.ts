@@ -38,6 +38,8 @@ interface AppSettings {
   unauthenticated: boolean;
   /** Browser origins allowed cross-origin on /v1 (GRAD_CORS_ORIGINS; empty: none). */
   corsOrigins: readonly string[];
+  /** Base URL of the web console for deep-links (GRAD_CONSOLE_URL, trimmed, no trailing slash; null: omitted). */
+  consoleUrl: string | null;
   /** Seconds between a workspace delete and its purge. */
   workspacePurgeDelaySeconds: number;
   /** A source starts at most one sync per this long (live tests use 0). */
@@ -85,6 +87,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   inferencePinsManagedByCloud: false,
   unauthenticated: false,
   corsOrigins: [],
+  consoleUrl: null,
   workspacePurgeDelaySeconds: 7 * 86_400,
   sourceSyncIntervalSeconds: 60,
   sourceVersionIntervalSeconds: 900,
@@ -114,6 +117,10 @@ export const resolveSettings = (
   return {
     ...DEFAULT_SETTINGS,
     ...rest,
+    consoleUrl:
+      rest.consoleUrl && rest.consoleUrl.trim()
+        ? rest.consoleUrl.trim().replace(/\/+$/, "")
+        : null,
     queue: {
       maxRunning: {
         ...DEFAULT_SETTINGS.queue.maxRunning,
@@ -123,6 +130,13 @@ export const resolveSettings = (
     },
   };
 };
+
+/** Computes a console deep-link field when `GRAD_CONSOLE_URL` is configured, else empty object. */
+export const consoleUrlField = (
+  base: string | null | undefined,
+  path: string,
+): { console_url?: string | null } =>
+  base ? { console_url: `${base}${path}` } : {};
 
 export interface AppDependencies {
   store: Store;

@@ -177,6 +177,7 @@ export const buildDependencies = async (
       orphanBlobDays: env.ORPHAN_BLOB_DAYS,
       workspacePurgeDelaySeconds: env.GRAD_WORKSPACE_PURGE_DELAY_SECONDS,
       corsOrigins: env.corsOrigins,
+      consoleUrl: env.consoleUrl,
       unauthenticated: env.AUTH_MODE === "none",
       keysManagedByCloud: env.AUTH_MODE === "cloud",
       inferencePinsManagedByCloud: env.AUTH_MODE === "cloud",

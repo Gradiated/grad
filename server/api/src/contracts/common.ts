@@ -208,3 +208,26 @@ export const messageText = (message: ChatMessage): string => {
     .map((part) => (typeof part.text === "string" ? part.text : ""))
     .join("");
 };
+
+/** Bounds for checkpoint TTLs: 5 minutes to 90 days. */
+export const MIN_CHECKPOINT_TTL_S = 300;
+export const MAX_CHECKPOINT_TTL_S = 7_776_000;
+/** Max serialized UTF-8 JSON size for user checkpoint metadata (16 KiB). */
+export const MAX_CHECKPOINT_METADATA_BYTES = 16 * 1024;
+
+export const CheckpointTtlSchema = z
+  .number()
+  .int()
+  .min(MIN_CHECKPOINT_TTL_S)
+  .max(MAX_CHECKPOINT_TTL_S);
+
+export const CheckpointMetadataSchema = z
+  .record(z.string(), z.unknown())
+  .refine(
+    (m) =>
+      Buffer.byteLength(JSON.stringify(m), "utf8") <=
+      MAX_CHECKPOINT_METADATA_BYTES,
+    {
+      message: "Checkpoint metadata must be at most 16 KiB serialized JSON.",
+    },
+  );

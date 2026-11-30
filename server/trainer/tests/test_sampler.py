@@ -382,6 +382,19 @@ class AutoSelectionAndMemoryPolicyTests(TorchCase):
         self.assertIsNone(mode)
         self.assertIn("VRAM", reason)
 
+        # sample_only=True gives higher VRAM utilization headroom (up to 0.75 vs 0.45)
+        mode, util, _ = _select_memory_mode(
+            total_vram=80 * _GiB,
+            free_vram=76 * _GiB,
+            base_bytes=int(3.4 * _GiB),
+            kv_per_tok=114_688,
+            avail_host_ram=60 * _GiB,
+            sample_only=True,
+        )
+        self.assertEqual(mode, "coresident")
+        self.assertGreater(util, 0.45)
+        self.assertLessEqual(util, 0.75)
+
     def test_make_sampler_selection_and_fallback_matrix(self) -> None:
         import torch
 

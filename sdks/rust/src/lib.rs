@@ -31,8 +31,8 @@ pub use sse::{SseEvent, SseParser};
 pub use trainer::{
     decode_float32, decode_int32, float32_tensor, int32_tensor, AdamW, Datum, ForwardOutput, Loss,
     OpFuture, OpOptions, OpOutput, Prompt, Rendered, Sample, SampleFuture, SampleGroup,
-    SampleOptions, SaveStateOptions, Snapshot, SnapshotInfo, SnapshotOutput, SnapshotSampleOptions,
-    TrainerOptions, TrainerSession,
+    SampleOptions, SamplingClient, SaveStateOptions, Snapshot, SnapshotInfo, SnapshotOutput,
+    SnapshotSampleOptions, TrainerOptions, TrainerSession,
 };
 pub use usage::{UsageBound, UsageQuery, UsageSummaryQuery};
 pub use util::sha256_hex;
@@ -336,6 +336,14 @@ impl Client {
     /// Trainers: LoRAs a client drives op by op.
     pub fn trainers(&self) -> Trainers<'_> {
         Trainers { c: self }
+    }
+    /// Open a decoupled sample-only client (`mode: "sample"`) on a base model or artifact.
+    pub async fn open_sampler(
+        &self,
+        model: &str,
+        o: &TrainerOptions,
+    ) -> Result<SamplingClient<'_>> {
+        self.trainers().open_sampler(model, o).await
     }
 }
 

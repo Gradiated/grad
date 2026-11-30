@@ -12,7 +12,7 @@ from . import _resources as r
 from ._config import ResolvedConfig, resolve_config
 from ._generated.client import GeneratedApiClient
 from ._transport import Clock, RetryPolicy, Transport
-from .trainers import Trainers
+from .trainers import SamplingClient, Trainers
 
 __all__ = ["Grad"]
 
@@ -90,6 +90,30 @@ class Grad:
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(base_url={self.base_url!r}, api_key={'set' if self._config.api_key else 'none'})"
+
+    def open_sampler(
+        self,
+        model: Any = None,
+        *,
+        checkpoint: Any = None,
+        max_cost_usd: float,
+        idle_timeout_s: int | None = None,
+        max_snapshots: int | None = None,
+        snapshot_ttl_s: int | None = None,
+        name: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> SamplingClient:
+        """Open a decoupled sample-only client (``mode="sample"``) on a base model, artifact or checkpoint."""
+        return self.trainers.open_sampler(
+            model,
+            checkpoint=checkpoint,
+            max_cost_usd=max_cost_usd,
+            idle_timeout_s=idle_timeout_s,
+            max_snapshots=max_snapshots,
+            snapshot_ttl_s=snapshot_ttl_s,
+            name=name,
+            idempotency_key=idempotency_key,
+        )
 
     def close(self) -> None:
         """Close pooled connections."""
