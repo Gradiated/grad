@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import copy
 import io
 import json
 import threading
+import time
 import unittest
 from typing import Any
 from unittest import mock
@@ -20,7 +23,7 @@ import grad
 from grad import Datum, GradError, TrainerOpError, WaitTimeoutError
 from grad import cli as grad_cli
 from grad.proxy import SnapshotProxy
-from grad.trainers import Future, Sample, SampledPrompt, SampleResult, Snapshot, SnapshotInfo
+from grad.trainers import Future, Sample, SampleDelta, SampledPrompt, SampleResult, Snapshot, SnapshotInfo
 
 
 class FakeProxySnapshot:
@@ -1492,6 +1495,367 @@ class ProxySecurityHardeningTests(unittest.TestCase):
 
         with self.assertRaises(grad_cli.UsageError):
             grad_cli.proxy_cmd(["--trainer", "trn_auth", "--auth-token", "   "], wait=lambda: None)
+
+
+class _ImmediateFuture:
+    def __init__(self, value: Any, *, cost_usd: float = 0.0) -> None:
+        self._value = value
+        self.seq: int | None = 1
+        self.op: dict[str, Any] = {"id": "op_stream", "status": "done", "usage": {"cost_usd": cost_usd}}
+        self._done = True
+        self._error = None
+
+    def result(self, timeout: float | None = None) -> Any:
+        return self._value
+
+
+class _LiveStreamFixture:
+    """Fake SampleStream yielding split text chunks before returning a final SampleResult."""
+
+    def __init__(self, chunks: list[str], result: SampleResult, *, delay_s: float = 0.0, cost_usd: float = 0.01) -> None:
+        self._chunks = chunks
+        self._result = result
+        self._delay_s = delay_s
+        self.future = _ImmediateFuture(result, cost_usd=cost_usd)
+
+    def __enter__(self) -> _LiveStreamFixture:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def __iter__(self) -> Any:
+        if self._delay_s > 0:
+            time.sleep(self._delay_s)
+        for seq, chunk in enumerate(self._chunks, start=1):
+            yield SampleDelta(index=0, text=chunk, tokens=[10 + seq], logprobs=[-0.1], done=False, seq=seq)
+
+    def result(self, timeout: float | None = None) -> SampleResult:
+        return self._result
+
+
+class _FakeStreamingSnapshot(FakeProxySnapshot):
+    """Mock Snapshot implementing ``sample_stream`` so the live SSE path is exercised end-to-end."""
+
+    def __init__(
+        self,
+        stream_replies: list[tuple[list[str], SampleResult]],
+        *,
+        delay_s: float = 0.0,
+        template_revision: str | None = None,
+    ) -> None:
+        super().__init__()
+        self._stream_replies = list(stream_replies)
+        self._delay_s = delay_s
+        self.trainer.template_revision = template_revision
+
+    def sample_stream(self, prompts: Any, **kwargs: Any) -> _LiveStreamFixture:
+        self.calls.append({"prompts": copy.deepcopy(prompts), **kwargs})
+        chunks, res = self._stream_replies.pop(0)
+        return _LiveStreamFixture(chunks, res, delay_s=self._delay_s)
+
+
+class ProxyLiveStreamingAndLRUTests(unittest.TestCase):
+    def test_openai_live_stream_parses_split_think_and_tool_call_and_keeps_turn2_continue(self) -> None:
+        # Chunks intentionally split right across <think>, </think>, <tool_call>, </tool_call> boundaries!
+        turn1_chunks = [
+            "<thi",
+            "nk>\nCheck ",
+            "weather\n</th",
+            "ink>\n\nLet me check.\n<too",
+            'l_call>\n{"name": "get_weather", "arguments": {"city": "NYC"}}\n</tool_',
+            "call>",
+        ]
+        turn1_res = SampleResult(
+            results=[
+                SampledPrompt(
+                    prompt_tokens=[1, 2, 3, 4],
+                    reset=False,
+                    samples=[
+                        Sample(
+                            tokens=[10, 11, 12],
+                            logprobs=[-0.2, -0.1, -0.3],
+                            text="".join(turn1_chunks),
+                            finish_reason="stop",
+                            message={
+                                "role": "assistant",
+                                "content": "Let me check.",
+                                "reasoning_content": "Check weather",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_backend_custom",
+                                        "type": "function",
+                                        "function": {"name": "get_weather", "arguments": '{"city": "NYC"}'},
+                                    }
+                                ],
+                            },
+                            parsed=True,
+                        )
+                    ],
+                )
+            ]
+        )
+        turn2_chunks = ["<think>\nDone\n</think>\n\nIt is sunny in NYC!"]
+        turn2_res = SampleResult(
+            results=[
+                SampledPrompt(
+                    prompt_tokens=[1, 2, 3, 4, 10, 11, 12, 20, 21],
+                    reset=False,
+                    samples=[
+                        Sample(
+                            tokens=[30, 31],
+                            logprobs=[-0.1, -0.2],
+                            text="".join(turn2_chunks),
+                            finish_reason="stop",
+                            message={"role": "assistant", "content": "It is sunny in NYC!", "reasoning_content": "Done"},
+                            parsed=True,
+                        )
+                    ],
+                )
+            ]
+        )
+        snap = _FakeStreamingSnapshot([(turn1_chunks, turn1_res), (turn2_chunks, turn2_res)])
+        tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+        with SnapshotProxy(snap) as proxy:  # type: ignore[arg-type]
+            # Turn 1 (stream=True)
+            r1 = httpx.post(
+                f"{proxy.openai_url}/chat/completions",
+                json={"messages": [{"role": "user", "content": "Weather in NYC?"}], "tools": tools, "stream": True},
+            )
+            self.assertEqual(r1.status_code, 200)
+            chunks1 = [c for c in _parse_openai_sse(r1.text) if isinstance(c, dict)]
+            reasoning_text = "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in chunks1 if c.get("choices"))
+            content_text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks1 if c.get("choices"))
+            emitted_tcs = [
+                tc
+                for c in chunks1
+                if c.get("choices")
+                for tc in (c["choices"][0]["delta"].get("tool_calls") or [])
+            ]
+            self.assertEqual(reasoning_text, "Check weather")
+            self.assertEqual(content_text, "Let me check.")
+            self.assertNotIn("<think>", content_text)
+            self.assertNotIn("<tool_call>", content_text)
+            # Exactly ONE tool call (NEVER duplicated at end of stream!)
+            self.assertEqual(len(emitted_tcs), 1)
+            self.assertEqual(emitted_tcs[0]["function"]["name"], "get_weather")
+            self.assertEqual(json.loads(emitted_tcs[0]["function"]["arguments"]), {"city": "NYC"})
+            streamed_tc_id = emitted_tcs[0]["id"]
+
+            # Turn 2 echoes streamed assistant message & tool_call id -> MUST use `continue` (zero reset!)
+            r2 = httpx.post(
+                f"{proxy.openai_url}/chat/completions",
+                json={
+                    "messages": [
+                        {"role": "user", "content": "Weather in NYC?"},
+                        {
+                            "role": "assistant",
+                            "content": content_text,
+                            "tool_calls": [
+                                {"id": streamed_tc_id, "type": "function", "function": emitted_tcs[0]["function"]}
+                            ],
+                        },
+                        {"role": "tool", "tool_call_id": streamed_tc_id, "content": '{"temp_f": 72}'},
+                    ],
+                    "tools": tools,
+                    "stream": True,
+                },
+            )
+            self.assertEqual(r2.status_code, 200)
+            self.assertIn("continue", snap.calls[1]["prompts"])
+            trajs = proxy.trajectories()
+            self.assertEqual(len(trajs), 1)
+            self.assertEqual(trajs[0].turns, 2)
+            self.assertEqual(len(trajs[0].segments), 1)
+
+    def test_anthropic_live_stream_blocks_signature_input_tokens_is_error_image_and_turn2_continue(self) -> None:
+        turn1_chunks = [
+            "<think>\nPlan ",
+            "tool\n</think>\n\nChecking.\n<tool_call>\n<function=run>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>",
+        ]
+        turn1_res = SampleResult(
+            results=[
+                SampledPrompt(
+                    prompt_tokens=[1, 2, 3, 4, 5],
+                    reset=False,
+                    samples=[
+                        Sample(
+                            tokens=[10, 11],
+                            logprobs=[-0.2, -0.1],
+                            text="".join(turn1_chunks),
+                            finish_reason="stop",
+                            message={
+                                "role": "assistant",
+                                "content": "Checking.",
+                                "reasoning_content": "Plan tool",
+                                "tool_calls": [
+                                    {"id": "call_0", "type": "function", "function": {"name": "run", "arguments": '{"cmd": "ls"}'}}
+                                ],
+                            },
+                            parsed=True,
+                        )
+                    ],
+                )
+            ]
+        )
+        turn2_chunks = ["All done."]
+        turn2_res = SampleResult(
+            results=[
+                SampledPrompt(
+                    prompt_tokens=[1, 2, 3, 4, 5, 10, 11, 20],
+                    reset=False,
+                    samples=[
+                        Sample(
+                            tokens=[30],
+                            logprobs=[-0.1],
+                            text="All done.",
+                            finish_reason="stop",
+                            message={"role": "assistant", "content": "All done."},
+                            parsed=True,
+                        )
+                    ],
+                )
+            ]
+        )
+        snap = _FakeStreamingSnapshot([(turn1_chunks, turn1_res), (turn2_chunks, turn2_res)])
+        img_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
+        user_turn1 = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Inspect this image and run ls."},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_b64}},
+            ],
+        }
+        with SnapshotProxy(snap) as proxy:  # type: ignore[arg-type]
+            r1 = httpx.post(
+                f"{proxy.anthropic_url}/v1/messages",
+                json={"messages": [user_turn1], "max_tokens": 64, "stream": True},
+            )
+            self.assertEqual(r1.status_code, 200)
+            events1 = _parse_anthropic_sse(r1.text)
+            msg_start = next(p for n, p in events1 if n == "message_start")
+            # input_tokens MUST NOT be hardcoded 0!
+            self.assertGreater(msg_start["message"]["usage"]["input_tokens"], 0)
+            starts = [p["content_block"] for n, p in events1 if n == "content_block_start"]
+            self.assertEqual([b["type"] for b in starts], ["thinking", "text", "tool_use"])
+            self.assertTrue(starts[0].get("signature"))
+            self.assertEqual(starts[2]["name"], "run")
+            # No raw markup in text_delta
+            text_out = "".join(p["delta"]["text"] for n, p in events1 if n == "content_block_delta" and p["delta"]["type"] == "text_delta")
+            self.assertEqual(text_out, "Checking.")
+            self.assertNotIn("<think>", text_out)
+            self.assertNotIn("<tool_call>", text_out)
+            msg_delta = next(p for n, p in events1 if n == "message_delta")
+            self.assertEqual(msg_delta["usage"]["input_tokens"], 5)
+            self.assertEqual(msg_delta["usage"]["output_tokens"], 2)
+
+            # Verify Anthropic user image block was translated into OpenAI image_url part
+            sent_u = snap.calls[0]["prompts"]["messages"][0]
+            self.assertIsInstance(sent_u["content"], list)
+            self.assertEqual(sent_u["content"][1]["type"], "image_url")
+            self.assertTrue(sent_u["content"][1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+            # Turn 2 with tool_result.is_error=True -> preserves is_error + continues cleanly
+            r2 = httpx.post(
+                f"{proxy.anthropic_url}/v1/messages",
+                json={
+                    "messages": [
+                        user_turn1,
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "thinking", "thinking": "Plan tool", "signature": starts[0]["signature"]},
+                                {"type": "text", "text": "Checking."},
+                                {"type": "tool_use", "id": starts[2]["id"], "name": "run", "input": {"cmd": "ls"}},
+                            ],
+                        },
+                        {
+                            "role": "user",
+                            "content": [{"type": "tool_result", "tool_use_id": starts[2]["id"], "content": "permission denied", "is_error": True}],
+                        },
+                    ],
+                    "max_tokens": 64,
+                    "stream": True,
+                },
+            )
+            self.assertEqual(r2.status_code, 200)
+            self.assertIn("continue", snap.calls[1]["prompts"])
+            tool_msg = snap.calls[1]["prompts"]["continue"]["messages"][-1]
+            self.assertEqual(tool_msg["role"], "tool")
+            self.assertTrue(tool_msg["is_error"])
+            self.assertIn("[error] permission denied", tool_msg["content"])
+
+    def test_lru_heads_preserve_main_conversation_across_interleaved_side_calls(self) -> None:
+        snap = FakeProxySnapshot()
+        snap.replies = [
+            SampleResult(results=[SampledPrompt(prompt_tokens=[1, 2], samples=[Sample(tokens=[10, 11], logprobs=[-0.1, -0.1], text="main-1", finish_reason="stop", message={"role": "assistant", "content": "main-1"}, parsed=True)])]),
+            SampleResult(results=[SampledPrompt(prompt_tokens=[50, 51], samples=[Sample(tokens=[60], logprobs=[-0.1], text="Title: Chat", finish_reason="stop", message={"role": "assistant", "content": "Title: Chat"}, parsed=True)])]),
+            SampleResult(results=[SampledPrompt(prompt_tokens=[1, 2, 10, 11, 20], samples=[Sample(tokens=[30], logprobs=[-0.1], text="main-2", finish_reason="stop", message={"role": "assistant", "content": "main-2"}, parsed=True)])]),
+        ]
+        with SnapshotProxy(snap, max_session_heads=4) as proxy:  # type: ignore[arg-type]
+            # Main conversation turn 1
+            httpx.post(f"{proxy.openai_url}/chat/completions", json={"messages": [{"role": "user", "content": "hello main"}]})
+            # Unrelated side-call (e.g. title generation) in the SAME session!
+            httpx.post(f"{proxy.openai_url}/chat/completions", json={"messages": [{"role": "user", "content": "summarize title"}]})
+            # Main conversation turn 2 MUST still match its preserved head and send `continue`!
+            httpx.post(
+                f"{proxy.openai_url}/chat/completions",
+                json={
+                    "messages": [
+                        {"role": "user", "content": "hello main"},
+                        {"role": "assistant", "content": "main-1"},
+                        {"role": "user", "content": "follow up"},
+                    ]
+                },
+            )
+            self.assertIn("continue", snap.calls[2]["prompts"])
+            trajs = proxy.trajectories()
+            self.assertEqual(len(trajs), 2)
+            main_traj = next(t for t in trajs if t.turns == 2)
+            self.assertEqual(len(main_traj.segments), 1)
+
+    def test_sse_keepalive_ping_env_token_and_proxy_arg_forwarding(self) -> None:
+        # 1. SSE `: ping` keepalive emitted during slow prefill
+        slow_res = SampleResult(
+            results=[SampledPrompt(prompt_tokens=[1, 2], samples=[Sample(tokens=[10], logprobs=[-0.1], text="hi", finish_reason="stop", message={"role": "assistant", "content": "hi"}, parsed=True)])]
+        )
+        snap = _FakeStreamingSnapshot([(["hi"], slow_res)], delay_s=0.14)
+        with SnapshotProxy(snap, sse_keepalive_s=0.04) as proxy:  # type: ignore[arg-type]
+            r = httpx.post(f"{proxy.openai_url}/chat/completions", json={"messages": [{"role": "user", "content": "slow"}], "stream": True})
+            self.assertEqual(r.status_code, 200)
+            self.assertIn(": ping\n\n", r.text)
+            chunks = [c for c in _parse_openai_sse(r.text) if isinstance(c, dict)]
+            self.assertEqual("".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c.get("choices")), "hi")
+
+        # 2. GRAD_PROXY_TOKEN read automatically in SnapshotProxy.__init__
+        snap2 = FakeProxySnapshot()
+        with mock.patch.dict("os.environ", {"GRAD_PROXY_TOKEN": "secret-env-tok"}):
+            with SnapshotProxy(snap2) as proxy2:  # type: ignore[arg-type]
+                unauth = httpx.get(f"{proxy2.openai_url}/models")
+                self.assertEqual(unauth.status_code, 401)
+                auth = httpx.get(f"{proxy2.openai_url}/models", headers={"Authorization": "Bearer secret-env-tok"})
+                self.assertEqual(auth.status_code, 200)
+
+        # 3. .proxy() forwards max_body_bytes, max_concurrency, request_timeout_s on Snapshot, Trainer, SamplingClient
+        from grad.trainers import SamplingClient, Snapshot, Trainer
+
+        tr = Trainer(id="trn_fwd", model="qwen/qwen3-8b")
+        info_fut: Any = _ImmediateFuture(mock.Mock(seq=1, step=0))
+        info_fut.seq = 1
+        real_snap = Snapshot(tr, info_fut)
+        with real_snap.proxy(max_body_bytes=2048, max_concurrency=4, request_timeout_s=5.0) as p_snap:
+            self.assertEqual(p_snap._max_body_bytes, 2048)
+            self.assertEqual(p_snap._max_concurrency, 4)
+            self.assertEqual(p_snap._request_timeout_s, 5.0)
+        with tr.proxy(snapshot=real_snap, max_body_bytes=4096, max_concurrency=8, request_timeout_s=7.0) as p_tr:
+            self.assertEqual(p_tr._max_body_bytes, 4096)
+            self.assertEqual(p_tr._max_concurrency, 8)
+            self.assertEqual(p_tr._request_timeout_s, 7.0)
+        sc = SamplingClient(tr)
+        with sc.proxy(snapshot=real_snap, max_body_bytes=8192, max_concurrency=12, request_timeout_s=9.0) as p_sc:
+            self.assertEqual(p_sc._max_body_bytes, 8192)
+            self.assertEqual(p_sc._max_concurrency, 12)
+            self.assertEqual(p_sc._request_timeout_s, 9.0)
 
 
 if __name__ == "__main__":

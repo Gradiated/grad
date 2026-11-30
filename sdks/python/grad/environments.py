@@ -18,9 +18,11 @@ code on your machine or in your CI.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import json
+import math
 import typing
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -28,7 +30,7 @@ from typing import Any, Generic, TypeVar
 
 from . import _aio
 from .compaction import ContextCompactor
-from .mcp import MCPClient, MCPTool
+from .mcp import MCPClient, MCPError, MCPTool
 from .records import Task, Trajectory
 from .rubrics import Rubric, Scorer, coerce_rubric
 
@@ -200,11 +202,119 @@ class Environment(Generic[H]):
         blob = json.dumps(payload, sort_keys=True, default=str)
         return "sha256:" + hashlib.sha256(blob.encode()).hexdigest()[:32]
 
-    def rollout_groups(self, policy: Any, tasks: Any = None, **options: Any) -> list[list[Trajectory]]:
+    def rollout_groups(
+        self,
+        policy: Any,
+        tasks: Any = None,
+        *,
+        group_size: int = 8,
+        max_turns: int | None = None,
+        max_tokens: int = 1024,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        max_concurrency: int = 32,
+        timeout_s: float = 600.0,
+        seed: int | None = None,
+        thinking: Any = None,
+        preserve_thinking: bool | None = None,
+    ) -> list[list[Trajectory]]:
         """Run ``group_size`` rollouts of every task with ``policy`` and return the groups in task
-        order. See :func:`grad._rollouts.iter_rollout_groups` for the options."""
-        groups = list(self.iter_rollout_groups(policy, tasks, **options))
+        order. See :meth:`iter_rollout_groups` for the options."""
+        groups = list(
+            self.iter_rollout_groups(
+                policy,
+                tasks,
+                group_size=group_size,
+                max_turns=max_turns,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                max_concurrency=max_concurrency,
+                timeout_s=timeout_s,
+                seed=seed,
+                thinking=thinking,
+                preserve_thinking=preserve_thinking,
+            )
+        )
         return sorted(groups, key=lambda g: g[0].task_index or 0)
+
+    def sample_varied_groups(
+        self,
+        policy: Any,
+        tasks: Any = None,
+        *,
+        target_groups: int,
+        group_size: int = 8,
+        min_std: float = 1e-6,
+        batch_size: int | None = None,
+        max_turns: int | None = None,
+        max_tokens: int = 1024,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        max_concurrency: int = 32,
+        timeout_s: float = 600.0,
+        seed: int | None = None,
+        thinking: Any = None,
+        preserve_thinking: bool | None = None,
+    ) -> list[list[Trajectory]]:
+        """DAPO-style dynamic sampling: keep rolling out task chunks until ``target_groups``
+        non-zero-variance groups (at least 2 non-failed rollouts with reward ``std >= min_std``)
+        have been collected, or ``tasks`` are exhausted.
+
+        Takes one snapshot when ``policy`` is a :class:`grad.Trainer` or
+        :class:`grad.SamplingClient` and reuses it across chunks.
+        """
+        from ._rollouts import _policy_scope, iter_rollout_groups, tasks_of
+
+        if isinstance(target_groups, bool) or not isinstance(target_groups, int) or target_groups < 1:
+            raise ValueError(f"target_groups must be a positive integer, got {target_groups!r}.")
+        if isinstance(min_std, bool) or not isinstance(min_std, (int, float)) or not math.isfinite(min_std) or min_std < 0:
+            raise ValueError(f"min_std must be a finite non-negative number, got {min_std!r}.")
+        if batch_size is not None and (isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1):
+            raise ValueError(f"batch_size must be a positive integer or None, got {batch_size!r}.")
+
+        task_list = tasks_of(self.tasks if tasks is None else tasks)
+        collected: list[list[Trajectory]] = []
+        cursor = 0
+        with _policy_scope(policy) as scoped:
+            while len(collected) < target_groups and cursor < len(task_list):
+                need = target_groups - len(collected)
+                take = batch_size if batch_size is not None else need
+                chunk = task_list[cursor : cursor + take]
+                chunk_seed = None if seed is None else seed + cursor * group_size
+                cursor += len(chunk)
+                it = iter_rollout_groups(
+                    self,
+                    scoped,
+                    chunk,
+                    group_size=group_size,
+                    max_turns=max_turns,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    max_concurrency=max_concurrency,
+                    timeout_s=timeout_s,
+                    seed=chunk_seed,
+                    thinking=thinking,
+                    preserve_thinking=preserve_thinking,
+                )
+                try:
+                    for group in it:
+                        ok = [t for t in group if not t.failed]
+                        if len(ok) < 2:
+                            continue
+                        rewards = [float(0.0 if t.reward is None else t.reward) for t in ok]
+                        mean = sum(rewards) / len(rewards)
+                        std = (sum((r - mean) ** 2 for r in rewards) / len(rewards)) ** 0.5
+                        if std >= float(min_std):
+                            collected.append(group)
+                            if len(collected) >= target_groups:
+                                break
+                finally:
+                    close = getattr(it, "close", None)
+                    if callable(close):
+                        close()
+        return collected
 
     def iter_rollout_groups(
         self,
@@ -379,6 +489,18 @@ class ToolsEnvironment(Environment[Any]):
             raise ValueError(f"Tools {sorted(self._stateful)} take state=, so pass setup= (a function of the task that returns the state).")
         self._schemas = [tool_schema(fn, skip=("state",)) for fn in all_tools]
 
+    def close(self) -> None:
+        """Close all attached MCP clients cleanly (idempotent)."""
+        for client in self.mcp_clients:
+            with contextlib.suppress(Exception):
+                client.close()
+
+    def __enter__(self) -> ToolsEnvironment:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
     def check_requirements(self) -> None:
         """Raise when a declared requirement (the tools' or the rubric's) is not installed."""
         Scorer("tools", fn=lambda _t: 0.0, requirements=self.requirements).check_requirements()
@@ -413,6 +535,10 @@ class ToolsEnvironment(Environment[Any]):
                         kwargs["state"] = handle
                     result = _aio.resolve(fn(**kwargs))
                     content = result if isinstance(result, str) else json.dumps(result, default=str)
+                except MCPError:
+                    # MCP transport / process / timeout failure is an infrastructure fault:
+                    # propagate so _Runner marks the rollout as error and excludes it from RL.
+                    raise
                 except Exception as exc:  # the model sees the failure and can retry
                     content = json.dumps({"error": f"{type(exc).__name__}: {exc}"})
             msg: dict[str, Any] = {"role": "tool", "content": content, "train": False}

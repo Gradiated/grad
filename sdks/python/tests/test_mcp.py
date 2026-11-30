@@ -409,8 +409,8 @@ class MCPTests(unittest.TestCase):
                             "content": "",
                             "tool_calls": [
                                 {"id": "c1", "type": "function", "function": {"name": "local_mul", "arguments": '{"x": 6, "y": 7}'}},
-                                # Trigger an MCP RPC error in parallel — must NOT crash the rollout!
-                                {"id": "c2", "type": "function", "function": {"name": "s1_echo", "arguments": '{"text": "x", "mode": "rpc_error"}'}},
+                                # Trigger an MCP tool-level isError in parallel — must be contained as a tool message!
+                                {"id": "c2", "type": "function", "function": {"name": "s1_echo", "arguments": '{"text": "x", "mode": "is_error"}'}},
                             ],
                         }
                         tokens = [10, 11, 99]
@@ -441,9 +441,9 @@ class MCPTests(unittest.TestCase):
             self.assertEqual(traj.finish_reason, "done")
             self.assertEqual(traj.reward, 1.0)
             self.assertIn("52", traj.text)
-            # Tool error was contained as a tool message
+            # Tool-level isError was contained as a tool message
             err_msg = next(m for m in traj.messages if m.get("tool_call_id") == "c2")
-            self.assertIn("boom rpc", err_msg["content"])
+            self.assertIn("tool failed badly", err_msg["content"])
             # Exact single token segment ready for RL
             self.assertEqual(len(traj.segments), 1)
             datums = grad.Datum.from_trajectory(traj, advantage=1.0)

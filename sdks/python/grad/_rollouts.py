@@ -25,6 +25,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import dataclasses
+import inspect
 import math
 import queue
 import threading
@@ -103,12 +104,64 @@ def tasks_of(tasks: Any) -> list[Task]:
 
 
 @dataclass
+class _CoalescedGroup:
+    """Shares one ``sample(..., num_samples=G)`` call across ``G`` identical single-turn rollouts."""
+
+    policy: Any
+    count: int
+    base_seed: int | None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    done: threading.Event = field(default_factory=threading.Event)
+    started: bool = False
+    results: list[TurnResult] | None = None
+    error: BaseException | None = None
+
+    def get(self, runner: _Runner, r: _Rollout, request: TurnRequest, slot: int) -> TurnResult:
+        with self.lock:
+            is_leader = not self.started
+            if is_leader:
+                self.started = True
+        if is_leader:
+            try:
+                batch_req = dataclasses.replace(request, seed=self.base_seed)
+                self.results = self.policy._sample_turn_batch(batch_req, num_samples=self.count)
+            except BaseException as exc:
+                self.error = exc
+            finally:
+                self.done.set()
+        else:
+            while not self.done.wait(timeout=TICK_S):
+                runner.check_stop(r)
+        if self.error is not None:
+            raise self.error
+        if self.results is not None and slot < len(self.results):
+            return self.results[slot]
+        return self.policy.turn(request)  # type: ignore[no-any-return]
+
+
+def _call_compact(compactor: Any, messages: list[dict[str, Any]], tools: Any, segment_tokens: int | None) -> Any:
+    kwargs: dict[str, Any] = {}
+    params: Mapping[str, inspect.Parameter]
+    try:
+        params = inspect.signature(compactor.compact).parameters
+    except (TypeError, ValueError):
+        params = {}
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_varkw or "tools" in params:
+        kwargs["tools"] = tools
+    if has_varkw or "segment_tokens" in params:
+        kwargs["segment_tokens"] = segment_tokens
+    return compactor.compact(messages, **kwargs)
+
+
+@dataclass
 class _Rollout:
     task_index: int
     sample_index: int
     task: Task
     seed: int | None
     traj: Trajectory
+    coalesced: tuple[_CoalescedGroup, int] | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     env_spent: float = 0.0
     env_since: float | None = None
@@ -251,7 +304,8 @@ class _Runner:
             if turn > 0:
                 compactor = getattr(env, "compaction", None)
                 if compactor is not None:
-                    compacted = self.env_call(r, compactor.compact, messages)
+                    seg_toks = None if segment is None else len(segment.tokens)
+                    compacted = self.env_call(r, _call_compact, compactor, messages, self.tools, seg_toks)
                     if compacted.compacted:
                         messages = compacted.messages
                         compacted_reset = segment is not None
@@ -271,7 +325,11 @@ class _Runner:
                 metadata=self.metadata,
             )
             try:
-                result = self.policy.turn(request)
+                if turn == 0 and r.coalesced is not None:
+                    group, slot = r.coalesced
+                    result = group.get(self, r, request, slot)
+                else:
+                    result = self.policy.turn(request)
             except GradError as exc:
                 if _fatal(exc):
                     raise _Fatal(exc) from exc
@@ -335,6 +393,10 @@ class _Runner:
         if segment is None or result.reset:
             if segment is not None or force_reset:
                 r.traj.metrics["resets"] = r.traj.metrics.get("resets", 0.0) + 1
+                if force_reset:
+                    r.traj.metrics["compaction_resets"] = r.traj.metrics.get("compaction_resets", 0.0) + 1
+                else:
+                    r.traj.metrics["template_resets"] = r.traj.metrics.get("template_resets", 0.0) + 1
             segment = TokenSegment()
             segment.add(prompt)
             with r.lock:
@@ -593,6 +655,22 @@ def run_rollouts(
             todo = [(k, t, task, s) for k in range(len(runners)) for (t, task, s) in work]
         todo.reverse()
         sample_stride = max((item[3] for item in todo), default=0) + 1
+        from .trainers import SamplingPolicy, Snapshot
+
+        coalesce_buckets: dict[tuple[int, int], list[tuple[int, int, Task, int]]] = {}
+        for item in reversed(todo):
+            k_i, t_i, task_i, _s_i = item
+            pol = scoped[k_i]
+            eff_turns = min(task_i.max_turns or max_turns, max_turns)
+            if eff_turns == 1 and isinstance(pol, (Snapshot, SamplingPolicy)) and type(pol).turn in (Snapshot.turn, SamplingPolicy.turn):
+                coalesce_buckets.setdefault((k_i, t_i), []).append(item)
+        coalesced_map: dict[tuple[int, int, int], tuple[_CoalescedGroup, int]] = {}
+        for (k_i, t_i), bucket in coalesce_buckets.items():
+            if len(bucket) >= 2:
+                base_seed = None if seed is None else seed + t_i * sample_stride + bucket[0][3] + 1
+                grp = _CoalescedGroup(policy=scoped[k_i], count=len(bucket), base_seed=base_seed)
+                for slot, (_, _, _, s_i) in enumerate(bucket):
+                    coalesced_map[(k_i, t_i, s_i)] = (grp, slot)
         owner: dict[int, int] = {}
         live: list[_Rollout] = []  # threads still running (their slot is taken)
         fatal: BaseException | None = None
@@ -612,7 +690,7 @@ def run_rollouts(
                         sampling={"temperature": temperature, "top_p": top_p, "max_tokens": max_tokens},
                     )
                     cell_seed = None if seed is None else seed + t * sample_stride + s + 1
-                    r = _Rollout(t, s, task, cell_seed, traj)
+                    r = _Rollout(t, s, task, cell_seed, traj, coalesced=coalesced_map.get((k, t, s)))
                     owner[id(r)] = k
                     r.thread = threading.Thread(target=runners[k].run, args=(r,), name=f"grad-rollout-{traj.rollout_id}", daemon=True)
                     live.append(r)
@@ -672,6 +750,10 @@ def rollout_metrics(groups: Sequence[Sequence[Trajectory]]) -> dict[str, float]:
         "truncation_rate": sum(t.finish_reason in ("length", "context_full") for t in trajs) / n,
         "parse_fail_rate": sum(t.metrics.get("parse_failures", 0.0) for t in trajs) / turns if turns else 0.0,
         "reset_rate": sum(t.metrics.get("resets", 0.0) for t in trajs) / subsequent_turns if subsequent_turns else 0.0,
+        "compaction_resets": float(sum(t.metrics.get("compaction_resets", 0.0) for t in trajs)),
+        "template_resets": float(sum(t.metrics.get("template_resets", 0.0) for t in trajs)),
+        "compactions": float(sum(t.metrics.get("compactions", 0.0) for t in trajs)),
+        "mean_segments": sum(len(t.segments) for t in trajs) / n,
         "mean_turns": turns / n,
     }
     return out

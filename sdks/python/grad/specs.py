@@ -293,7 +293,7 @@ class AdamWSpec(_Spec):
     weight_decay: float = 0.0
     grad_clip: float = 1.0
     eps: float = 1e-8
-    objective: Literal["sft", "rl", "dpo"] | None = None
+    objective: Literal["sft", "rl", "dpo", "distill"] | None = None
 
     @property
     def is_default(self) -> bool:
@@ -307,7 +307,7 @@ class AdamWSpec(_Spec):
         )
 
 
-_OPTIM_OBJECTIVES = frozenset({"sft", "rl", "dpo"})
+_OPTIM_OBJECTIVES = frozenset({"sft", "rl", "dpo", "distill"})
 
 
 class optim:
@@ -317,7 +317,7 @@ class optim:
     def AdamW(
         lr: float | Literal["auto"] = "auto",
         *,
-        objective: Literal["sft", "rl", "dpo"] | None = None,
+        objective: Literal["sft", "rl", "dpo", "distill"] | None = None,
         betas: tuple[float, float] = (0.9, 0.95),
         weight_decay: float = 0.0,
         grad_clip: float = 1.0,
@@ -328,8 +328,8 @@ class optim:
         """AdamW with ``betas=(0.9, 0.95)``, ``weight_decay=0.0``, ``grad_clip=1.0`` and ``eps=1e-8`` by default.
 
         ``grad_clip`` clips the global gradient norm. On trainers, ``lr="auto"`` resolves from
-        the base model's calibrated learning rate for ``objective`` (``"sft"``, ``"rl"`` or
-        ``"dpo"``, default ``"sft"``), failing with ``422 uncalibrated_model`` if uncalibrated.
+        the base model's calibrated learning rate for ``objective`` (``"sft"``, ``"rl"``,
+        ``"dpo"`` or ``"distill"``, default ``"sft"``), failing with ``422 uncalibrated_model`` if uncalibrated.
         """
         if param_groups is not None or weight_anchor is not None:
             raise NotAvailableInV0Error(
@@ -339,7 +339,7 @@ class optim:
         if lr != "auto" and (isinstance(lr, bool) or not isinstance(lr, (int, float)) or not math.isfinite(lr) or lr <= 0):
             raise ValueError(f'lr must be "auto" or a positive number, got {lr!r}.')
         if objective is not None and objective not in _OPTIM_OBJECTIVES:
-            raise ValueError(f'objective must be one of "sft", "rl", "dpo", got {objective!r}.')
+            raise ValueError(f'objective must be one of "sft", "rl", "dpo", "distill", got {objective!r}.')
         if eps <= 0:
             raise ValueError(f"eps must be positive, got {eps!r}.")
         b1, b2 = betas

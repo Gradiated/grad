@@ -74,14 +74,21 @@ class MediaUploadTests(unittest.TestCase):
         def handler(req: Sent) -> Any:
             seen.append(req)
             if req.method == "POST" and req.path == "/v1/media":
-                body = req.json
-                mid = media_id_wav if body["kind"] == "audio" else media_id_img
+                ctype = req.headers.get("content-type", "")
+                if ctype.startswith("application/json"):
+                    body = req.json
+                    kind, mime, sz = body["kind"], body["mime"], 123
+                else:
+                    mime = ctype.split(";", 1)[0].strip()
+                    kind = "audio" if mime.startswith("audio/") else "image"
+                    sz = len(req.body)
+                mid = media_id_wav if kind == "audio" else media_id_img
                 return json_reply(
                     {
                         "id": mid,
-                        "kind": body["kind"],
-                        "mime": body["mime"],
-                        "size_bytes": 123,
+                        "kind": kind,
+                        "mime": mime,
+                        "size_bytes": sz,
                         "sha256": "0" * 64,
                         "created_at": "2026-01-01T00:00:00Z",
                     },
@@ -450,8 +457,14 @@ class ProxyLiveStreamingTests(unittest.TestCase):
         def media_handler(req: Sent) -> Any:
             if req.method == "POST" and req.path == "/v1/media":
                 upload_posts["n"] += 1
-                mid = "med_" + ("a" if req.json["kind"] == "image" else "b") * 24
-                return json_reply({"id": mid, "kind": req.json["kind"], "mime": req.json["mime"], "size_bytes": 10, "sha256": "0" * 64}, status=201)
+                ctype = req.headers.get("content-type", "")
+                if ctype.startswith("application/json"):
+                    kind, mime = req.json["kind"], req.json["mime"]
+                else:
+                    mime = ctype.split(";", 1)[0].strip()
+                    kind = "audio" if mime.startswith("audio/") else "image"
+                mid = "med_" + ("a" if kind == "image" else "b") * 24
+                return json_reply({"id": mid, "kind": kind, "mime": mime, "size_bytes": len(req.body), "sha256": "0" * 64}, status=201)
             raise AssertionError(f"Unexpected {req.method} {req.path}")
 
         client_m, _, _ = make_client(handler=media_handler)

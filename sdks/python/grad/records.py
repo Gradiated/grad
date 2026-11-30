@@ -252,6 +252,17 @@ class Trajectory:
         return TrajectoryOutput(self.messages[self._split() :])
 
     @property
+    def prompt(self) -> str:
+        """Text of the first user turn in the prompt; ``""`` when there is none."""
+        for msg in self.input.messages:
+            if msg.get("role") == "user":
+                return _content_text(msg.get("content"))
+        for msg in self.messages:
+            if msg.get("role") == "user":
+                return _content_text(msg.get("content"))
+        return ""
+
+    @property
     def text(self) -> str:
         """Text of the final assistant turn; ``""`` if the trajectory has no answer yet."""
         return self.output.text

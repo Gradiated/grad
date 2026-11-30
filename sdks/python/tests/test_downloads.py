@@ -71,14 +71,18 @@ class DownloadTests(unittest.TestCase):
         out = client.artifacts.download(self.ref, self.dir / "merged")
         self.assertTrue((out / "model.safetensors").exists())
 
-    def test_non_peft_artifacts_need_files_or_bundle(self) -> None:
+    def test_non_peft_artifacts_auto_dispatch_and_reject_explicit_peft(self) -> None:
         bundle = bundle_bytes({"reference_model.json": b"{}"}, manifest_extra={"format": "reference"})
         client, _, _ = make_client(routes(bundle, fmt="reference"))
+        # Explicit format='peft' on a reference artifact raises ValueError cleanly without leaving leftovers
         with self.assertRaises(ValueError) as ctx:
-            client.artifacts.download(self.ref, self.dir / "x")
+            client.artifacts.download(self.ref, self.dir / "x", format="peft")
         self.assertIn("format='files'", str(ctx.exception))
         self.assertFalse((self.dir / "x").exists())
         self.assertEqual(leftovers(self.dir), [])
+        # Default format (auto) dispatches to 'files' automatically for non-PEFT artifacts
+        out_auto = client.artifacts.download(self.ref, self.dir / "auto_out")
+        self.assertTrue((out_auto / "reference_model.json").exists())
         out = client.artifacts.download(self.ref, self.dir / "x", format="files")
         self.assertTrue((out / "reference_model.json").exists())
 
