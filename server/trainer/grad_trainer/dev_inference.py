@@ -41,6 +41,14 @@ from .templates import message_text
 JUDGE_ID = "test/tiny-judge"
 #: Dev models that generate text (test/tiny-bert is an encoder).
 CHAT_MODELS = tuple(m for m in dev_models.DEV_MODELS if m != dev_models.BERT_ID)
+#: Small real catalog causal LMs (<= 2B) that dev_inference can also serve locally when available.
+SMALL_CATALOG_MODELS: tuple[str, ...] = (
+    "qwen/qwen3-0.6b",
+    "qwen/qwen3-1.7b",
+    "qwen/qwen3.5-0.8b",
+    "qwen/qwen3.5-2b",
+    "google/gemma-4-e2b-it",
+)
 SERVABLE_FORMATS = ("peft_lora", "merged_safetensors")
 CONTEXT_TOKENS = 512
 WORKSPACE_HEADER = "X-Grad-Workspace"
@@ -94,31 +102,59 @@ def judge_score(messages: list[dict[str, Any]]) -> float:
 class LoadedModel:
     model: Any
     tokenizer: Any
+    template_revision: str = "qwen3@3"
 
 
-def _load_base(model_id: str) -> tuple[Any, Any]:
+def _extra_allowed_models() -> tuple[str, ...]:
+    raw = os.environ.get("GRAD_DEV_INFERENCE_MODELS", "").strip()
+    if not raw:
+        return ()
+    return tuple(m.strip().lower() for m in raw.split(",") if m.strip())
+
+
+def _is_servable_chat_model(model_id: str) -> bool:
+    from .models import BUILTIN_MODELS
+
+    key = model_id.strip().lower()
+    if key == dev_models.BERT_ID:
+        return False
+    if key in CHAT_MODELS:
+        return True
+    if key in SMALL_CATALOG_MODELS or key in _extra_allowed_models():
+        entry = BUILTIN_MODELS.get(key)
+        return entry is None or entry.family == "causal_lm"
+    return False
+
+
+def _load_base(model_id: str) -> tuple[Any, Any, str]:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from .models import resolve_model
 
-    path = resolve_model(model_id).path
-    tokenizer = AutoTokenizer.from_pretrained(str(path), trust_remote_code=False)
-    return AutoModelForCausalLM.from_pretrained(str(path), trust_remote_code=False), tokenizer
+    resolved = resolve_model(model_id)
+    if resolved.family != "causal_lm":
+        raise InferenceRequestError(404, "model_not_found", f"Model '{model_id}' is not a causal LM.")
+    tokenizer = AutoTokenizer.from_pretrained(str(resolved.path), trust_remote_code=False)
+    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+    model = AutoModelForCausalLM.from_pretrained(str(resolved.path), trust_remote_code=False)
+    return model, tokenizer, resolved.template_revision
 
 
 def _need_chat_model(model_id: str, what: str) -> None:
-    if model_id.strip().lower() not in CHAT_MODELS:
+    if not _is_servable_chat_model(model_id):
+        allowed = (*CHAT_MODELS, *SMALL_CATALOG_MODELS, *_extra_allowed_models())
         raise InferenceRequestError(
             404,
             "model_not_found",
-            f"{what} is not served here: the dev inference service serves {', '.join(CHAT_MODELS)}, {JUDGE_ID} and "
-            "LoRA or merged artifacts trained on them. For other models, point GRAD_INFERENCE_BASE_URL at your own "
-            "OpenAI-compatible server (vLLM, SGLang) before `grad local up`.",
+            f"{what} is not served here: the dev inference service serves {', '.join(allowed)}, {JUDGE_ID} and "
+            "LoRA or merged artifacts trained on them. For larger or other models, point GRAD_INFERENCE_BASE_URL at "
+            "your own OpenAI-compatible server (vLLM, SGLang) before `grad local up`.",
         )
 
 
 class ModelStore:
-    """Loads dev models and artifacts on first use and keeps the most recent few."""
+    """Loads dev models, small local catalog models (<= 2B), and artifacts on first use."""
 
     def __init__(self, fetch_json: Callable[[str], dict[str, Any]], download: Callable[[str, Path], None], capacity: int = 4) -> None:
         self.fetch_json = fetch_json
@@ -142,9 +178,9 @@ class ModelStore:
 
     def _load_dev_model(self, model_id: str) -> LoadedModel:
         _need_chat_model(model_id, f"Model '{model_id}'")
-        model, tokenizer = _load_base(model_id)
+        model, tokenizer, template_revision = _load_base(model_id)
         logs.log("info", "loaded dev model", model=model_id)
-        return LoadedModel(model.eval(), tokenizer)
+        return LoadedModel(model.eval(), tokenizer, template_revision=template_revision)
 
     def _load_artifact(self, ref: str, workspace: str | None) -> LoadedModel:
         path = f"/v1/artifacts/{urllib.parse.quote(ref, safe='@')}"
@@ -166,7 +202,7 @@ class ModelStore:
                 raise InferenceRequestError(502, "artifact_corrupt", f"Artifact '{ref}' failed its sha256 check.")
             files = Path(tmp) / "files"
             extract_bundle(bundle, files)
-            model, tokenizer = _load_base(base)
+            model, tokenizer, template_revision = _load_base(base)
             if fmt == "peft_lora":
                 from peft import PeftModel
 
@@ -176,7 +212,7 @@ class ModelStore:
 
                 model = AutoModelForCausalLM.from_pretrained(str(files), trust_remote_code=False)
         logs.log("info", "loaded artifact", artifact=ref, format=fmt, base_model=base)
-        return LoadedModel(model.eval(), tokenizer)
+        return LoadedModel(model.eval(), tokenizer, template_revision=template_revision)
 
 
 # --- generation ------------------------------------------------------------------
@@ -196,7 +232,12 @@ def generate(
 
     from .templates import render_chat
 
-    rendered = render_chat(messages, tools=tools or None, add_generation_prompt=True)
+    rendered = render_chat(
+        [{**m, "train": False} if isinstance(m, dict) else m for m in messages],
+        tools=tools or None,
+        add_generation_prompt=True,
+        template_revision=loaded.template_revision,
+    )
     tok = loaded.tokenizer
     ids = tok.encode(rendered.text, add_special_tokens=False)[-(CONTEXT_TOKENS - max_tokens) :]
     input_ids = torch.tensor([ids], dtype=torch.long)
@@ -303,7 +344,8 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
             if self.path in ("/health", "/v1/health"):
                 self._send(200, {"status": "ok"})
             elif self.path == "/v1/models":
-                ids = [*CHAT_MODELS, JUDGE_ID]
+                extras = [m for m in _extra_allowed_models() if m not in CHAT_MODELS]
+                ids = [*CHAT_MODELS, *extras, JUDGE_ID]
                 self._send(200, {"object": "list", "data": [{"id": i, "object": "model", "owned_by": "grad"} for i in ids]})
             else:
                 self._error(InferenceRequestError(404, "not_found", f"No route GET {self.path}."))

@@ -23,6 +23,10 @@ from pathlib import Path
 QWEN_ID = "test/tiny-qwen3"
 QWEN_TEACHER_ID = "test/tiny-qwen3-teacher"
 BERT_ID = "test/tiny-bert"
+QWEN_MAX_CONTEXT = 2048
+BERT_MAX_CONTEXT = 512
+CACHE_VERSION = "2"
+CACHE_VERSION_FILE = ".grad_dev_model_version"
 QWEN3_TEMPLATE = (Path(__file__).resolve().parent / "qwen3_chat_template.jinja").read_text()
 
 CORPUS = [
@@ -64,7 +68,7 @@ def build_qwen(directory: Path, seed: int, layers: int = 2, hidden: int = 32) ->
         pad_token="<|endoftext|>",
         chat_template=QWEN3_TEMPLATE,
     )
-    fast.model_max_length = 512
+    fast.model_max_length = QWEN_MAX_CONTEXT
     fast.save_pretrained(str(directory))
 
     torch.manual_seed(seed)
@@ -76,7 +80,7 @@ def build_qwen(directory: Path, seed: int, layers: int = 2, hidden: int = 32) ->
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=hidden // 4,
-        max_position_embeddings=512,
+        max_position_embeddings=QWEN_MAX_CONTEXT,
         tie_word_embeddings=False,
         eos_token_id=fast.convert_tokens_to_ids("<|im_end|>"),
         pad_token_id=fast.pad_token_id,
@@ -104,7 +108,7 @@ def build_bert(directory: Path, seed: int) -> None:
     fast = PreTrainedTokenizerFast(
         tokenizer_object=tok, unk_token="[UNK]", pad_token="[PAD]", cls_token="[CLS]", sep_token="[SEP]", mask_token="[MASK]"
     )
-    fast.model_max_length = 128
+    fast.model_max_length = BERT_MAX_CONTEXT
     fast.save_pretrained(str(directory))
     torch.manual_seed(seed)
     config = BertConfig(
@@ -113,7 +117,7 @@ def build_bert(directory: Path, seed: int) -> None:
         num_hidden_layers=2,
         num_attention_heads=4,
         intermediate_size=64,
-        max_position_embeddings=128,
+        max_position_embeddings=BERT_MAX_CONTEXT,
         pad_token_id=fast.pad_token_id,
     )
     BertModel(config).save_pretrained(str(directory))
@@ -140,21 +144,45 @@ def models_dir() -> Path:
     return base / "grad-dev-models"
 
 
+def _is_current(target: Path) -> bool:
+    marker = target / CACHE_VERSION_FILE
+    if not (target / "config.json").is_file() or not marker.is_file():
+        return False
+    try:
+        return marker.read_text().strip() == CACHE_VERSION
+    except OSError:
+        return False
+
+
 def ensure(model_id: str) -> Path:
-    """The directory holding ``model_id``'s weights, built on first use (atomically)."""
+    """The directory holding ``model_id``'s weights, built on first use (atomically).
+
+    Stale cached weights from earlier ``CACHE_VERSION`` releases (for example the old 512-context
+    ``test/tiny-qwen3``) are replaced automatically.
+    """
     builder, seed = DEV_MODELS[model_id]
     target = models_dir() / model_id
-    if (target / "config.json").is_file():
+    if _is_current(target):
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=".building-", dir=target.parent))
+    stale: Path | None = None
     try:
         builder(tmp, seed=seed)
+        (tmp / CACHE_VERSION_FILE).write_text(f"{CACHE_VERSION}\n")
+        if target.exists() and not _is_current(target):
+            stale = target.parent / f".stale-{target.name}-{os.getpid()}-{id(tmp)}"
+            try:
+                target.rename(stale)
+            except OSError:
+                stale = None
         try:
             tmp.rename(target)
         except OSError:
-            if not (target / "config.json").is_file():
+            if not _is_current(target):
                 raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        if stale is not None:
+            shutil.rmtree(stale, ignore_errors=True)
     return target

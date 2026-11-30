@@ -179,10 +179,28 @@ const putOnce = async (
   text: string,
 ): Promise<void> => {
   try {
-    await storage.put(key, Buffer.from(text, "utf8"));
+    await storage.put(key, Buffer.from(text, "utf8"), {
+      contentType: "application/json",
+    });
   } catch (error) {
     if (!(error instanceof ObjectExistsError)) throw error;
   }
+};
+
+/** Dynamic USD formatting so small nonzero costs (e.g. $0.0042, $0.000042) never round to $0.00. */
+export const formatUsd = (amount: number): string => {
+  if (!Number.isFinite(amount) || amount === 0) return "$0.00";
+  const abs = Math.abs(amount);
+  let decimals = 2;
+  if (abs < 0.01) {
+    decimals = Math.min(8, Math.max(4, Math.ceil(-Math.log10(abs)) + 1));
+  } else if (Math.round(abs * 100) / 100 !== abs) {
+    decimals = 4;
+  }
+  const fixed = amount.toFixed(decimals);
+  const trimmed = fixed.replace(/(\.\d{2}\d*?)0+$/, "$1");
+
+  return `$${trimmed}`;
 };
 
 const payloadKey = (
@@ -218,19 +236,23 @@ const SNAPSHOT_RELEASED: TrainerOpError = {
     "The snapshot this sample was queued on was released before it ran (its context manager exited, DELETE, its TTL, or the trainer stopped); take a new snapshot.",
 };
 
-/** What one generate call shares (sample-lane batching): every field but the prompts. */
-const sampleKey = (request: Record<string, unknown>): string | null => {
-  if (request.seed !== undefined && request.seed !== null) return null; // a seeded op runs alone
+/** What one generate call shares (sample-lane batching): every field but prompts and seed. */
+export const sampleKey = (
+  request: Record<string, unknown>,
+  options?: { includeWeights?: boolean },
+): string | null => {
   if (request.stream === true) return null; // streaming ops never coalesce (minimal TTFT)
-  const { prompts: _, ...rest } = request;
+  const { prompts: _, seed: _seed, weights, ...rest } = request;
   const config: Record<string, unknown> = {
     ...rest,
+    ...(options?.includeWeights ? { weights: weights ?? "current" } : {}),
     num_samples: rest.num_samples ?? 1,
     temperature: rest.temperature ?? 1,
     top_p: rest.top_p ?? 1,
     top_k: rest.top_k ?? null,
     top_logprobs: rest.top_logprobs ?? 0,
     prompt_logprobs: rest.prompt_logprobs ?? false,
+    stop: Array.isArray(rest.stop) && rest.stop.length > 0 ? rest.stop : null,
   };
 
   return sha256(JSON.stringify(config, Object.keys(config).sort()));
@@ -422,6 +444,9 @@ export interface TrainerService {
       request: Record<string, unknown> | null;
       request_url: string | null;
       media_urls?: Record<string, string> | undefined;
+      adapter_url?: string | null | undefined;
+      adapter_key?: string | null | undefined;
+      adapter_format?: string | null | undefined;
     }[];
   }>;
   sampleResult(
@@ -1351,6 +1376,12 @@ export const createTrainerService = (
             adapter = m.adapter as typeof adapter;
             state = ckpt.id;
             step = ckpt.step;
+            if (typeof m.from_artifact_id === "string" && m.from_artifact_id) {
+              fromArtifact = m.from_artifact_id;
+            } else if (ckpt.trainer_id) {
+              const origin = await store.trainers.getById(ckpt.trainer_id);
+              fromArtifact = origin?.from_artifact_id ?? null;
+            }
           }
           const mode = body.mode;
           const entry = model ? catalog.find(model) : undefined;
@@ -1592,7 +1623,7 @@ export const createTrainerService = (
             if (t.cost_usd + reserved + worst > t.max_cost_usd) {
               throw conflict(
                 "budget_exceeded",
-                `This op could cost $${worst.toFixed(4)} (${maxTokens} tokens at most); the trainer has spent $${t.cost_usd.toFixed(4)} and reserved $${reserved.toFixed(4)} of its $${t.max_cost_usd} cap. save_state, export and close still work.`,
+                `This op could cost ${formatUsd(worst)} (${maxTokens} tokens at most); the trainer has spent ${formatUsd(t.cost_usd)} and reserved ${formatUsd(reserved)} of its ${formatUsd(t.max_cost_usd)} cap. save_state, export and close still work.`,
               );
             }
           }
@@ -1600,6 +1631,10 @@ export const createTrainerService = (
             trainerId: t.id,
             seq,
             type,
+            sampleKey:
+              t.mode === "sample" && type === "sample"
+                ? sampleKey(request, { includeWeights: true })
+                : null,
             request: requestKey ? null : request,
             requestKey,
             requestHash: hash,
@@ -1921,7 +1956,7 @@ export const createTrainerService = (
           if (t.cost_usd + reserved + worst > t.max_cost_usd) {
             throw conflict(
               "budget_exceeded",
-              `This sample could cost $${worst.toFixed(4)} (${maxTokens} tokens at most); the trainer has spent $${t.cost_usd.toFixed(4)} and reserved $${reserved.toFixed(4)} of its $${t.max_cost_usd} cap.`,
+              `This sample could cost ${formatUsd(worst)} (${maxTokens} tokens at most); the trainer has spent ${formatUsd(t.cost_usd)} and reserved ${formatUsd(reserved)} of its ${formatUsd(t.max_cost_usd)} cap.`,
             );
           }
           const now = clock.now();
@@ -1929,7 +1964,9 @@ export const createTrainerService = (
             trainerId: t.id,
             snapshotSeq,
             clientKey,
-            sampleKey: sampleKey(request),
+            sampleKey: sampleKey(request, {
+              includeWeights: t.mode === "sample",
+            }),
             deadlineAt: new Date(
               now.getTime() + deadlineS * 1000,
             ).toISOString(),
@@ -2002,6 +2039,15 @@ export const createTrainerService = (
           const t = await loadById(id);
           if (!holdsLease(principal, t, body.worker_id, body.attempt))
             throw leaseLost(id);
+          if (t.mode === "sample") {
+            const runnable = await store.trainers.runnableSamples(
+              id,
+              clock.now(),
+            );
+            if (runnable.count > 1) {
+              return { op: null, close: false, samples: runnable.count };
+            }
+          }
           const op = await store.trainers.startOp(id, seq, body.attempt);
           const samples = (
             await store.trainers.runnableSamples(id, clock.now())
@@ -2131,15 +2177,44 @@ export const createTrainerService = (
             const mediaUrls = trainerRow
               ? await presignMediaUrls(trainerRow.workspace_id, op.media_ids)
               : undefined;
+            let adapterUrl: string | undefined;
+            let adapterKey: string | undefined;
+            let adapterFormat: string | undefined;
+            if (trainerRow && op.adapter_ref) {
+              let expired = false;
+              if (op.adapter_ref.checkpoint_id) {
+                const ckpt = await store.artifacts.getCheckpoint(
+                  trainerRow.workspace_id,
+                  op.adapter_ref.checkpoint_id,
+                );
+                expired =
+                  !ckpt || isCheckpointExpired(ckpt, clock.now().getTime());
+              }
+              adapterUrl = expired
+                ? undefined
+                : await uploads.downloadUrl(
+                    op.adapter_ref.storage_key,
+                    URL_SECONDS,
+                  );
+              adapterKey = op.adapter_ref.key;
+              adapterFormat = op.adapter_ref.format;
+            }
 
             return {
               id: op.id,
-              snapshot_seq: op.snapshot_seq as number,
+              snapshot_seq: op.snapshot_seq ?? 0,
               request: op.request,
               request_url: op.request_key
                 ? await uploads.downloadUrl(op.request_key, URL_SECONDS)
                 : null,
               ...(mediaUrls ? { media_urls: mediaUrls } : {}),
+              ...(op.adapter_ref
+                ? {
+                    adapter_url: adapterUrl ?? null,
+                    adapter_key: adapterKey ?? null,
+                    adapter_format: adapterFormat ?? null,
+                  }
+                : {}),
             };
           }),
         ),
@@ -2150,7 +2225,10 @@ export const createTrainerService = (
       leased(principal, id, await store.jobs.getById(id), body);
       const t0 = await loadById(id);
       const op = await store.trainers.getOp(id, opId);
-      if (!op || op.lane !== "sample") throw notFound("trainer_op", opId);
+      const isSampleModeSample =
+        t0.mode === "sample" && op?.lane === "train" && op.type === "sample";
+      if (!op || (op.lane !== "sample" && !isSampleModeSample))
+        throw notFound("trainer_op", opId);
       if (op.status !== "running" || op.attempt !== body.attempt) {
         return { accepted: false };
       }
@@ -2212,11 +2290,16 @@ export const createTrainerService = (
         );
         if (!done) return null;
         const now = clock.now().toISOString();
+        const appliedSeq =
+          op.seq !== null && !(await store.trainers.pendingBefore(id, op.seq))
+            ? Math.max(t.applied_seq, op.seq)
+            : undefined;
         await store.trainers.update(
           id,
           {
             last_op_at: now,
             sample_ms: t.sample_ms + computeMs,
+            ...(appliedSeq !== undefined ? { applied_seq: appliedSeq } : {}),
             ...(tokens > 0
               ? {
                   tokens: t.tokens + tokens,
@@ -2228,9 +2311,11 @@ export const createTrainerService = (
           },
           fenceOf(t),
         );
-        await store.trainers.updateSnapshot(id, op.snapshot_seq as number, {
-          last_sample_at: now,
-        });
+        if (op.snapshot_seq !== null) {
+          await store.trainers.updateSnapshot(id, op.snapshot_seq, {
+            last_sample_at: now,
+          });
+        }
         if (tokens > 0) {
           await recordUsage(
             t,
@@ -2500,6 +2585,9 @@ export const createTrainerService = (
         metadata: {
           reason: body.reason,
           ...(body.name ? { name: body.name } : {}),
+          ...(t.from_artifact_id
+            ? { from_artifact_id: t.from_artifact_id }
+            : {}),
           model: t.model,
           adapter: t.adapter,
           seq: body.seq,

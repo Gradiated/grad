@@ -144,6 +144,44 @@ class ImportRunnerTests(TempDirCase):
             )
             _, batches = self.run_import({"type": "hf", "repo": "org/math", "columns": {"prompt": "question", "answer": "final"}})
             self.assertEqual(batches[0][0]["expected_output"], "4")
+            # Optional metadata_columns (list or dict) and keep_extra_metadata preserve non-native HF columns.
+            fake.load_dataset = lambda *a, **k: iter(
+                [{"question": "2+2?", "final": "4", "difficulty": "easy", "topic": "math", "extra": 7}]
+            )
+            _, batches = self.run_import(
+                {
+                    "type": "hf",
+                    "repo": "org/math",
+                    "prompt": "question",
+                    "answer": "final",
+                    "metadata_columns": ["difficulty", "topic"],
+                }
+            )
+            self.assertEqual(batches[0][0]["metadata"], {"difficulty": "easy", "topic": "math"})
+            _, batches = self.run_import(
+                {
+                    "type": "hf",
+                    "repo": "org/math",
+                    "prompt": "question",
+                    "answer": "final",
+                    "metadata_columns": {"level": "difficulty"},
+                }
+            )
+            self.assertEqual(batches[0][0]["metadata"], {"level": "easy"})
+            _, batches = self.run_import(
+                {
+                    "type": "hf",
+                    "repo": "org/math",
+                    "prompt": "question",
+                    "answer": "final",
+                    "keep_extra_metadata": True,
+                }
+            )
+            self.assertEqual(batches[0][0]["metadata"], {"difficulty": "easy", "topic": "math", "extra": 7})
+            with self.assertRaisesRegex(SourceUnavailableError, "no column"):
+                self.run_import(
+                    {"type": "hf", "repo": "org/math", "prompt": "question", "metadata_columns": ["missing_meta"]}
+                )
         with mock.patch.dict(os.environ, {"GRAD_OFFLINE": "1"}):
             with self.assertRaisesRegex(SourceUnavailableError, "offline mode"):
                 self.run_import({"type": "hf", "repo": "org/chats"})

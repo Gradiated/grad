@@ -126,6 +126,14 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
     config = source.get("config") or source.get("subset") or source.get("name")
     columns: dict[str, str] = dict(source.get("columns") or {})
     columns.update({f: str(source[f]) for f in HF_MAPPABLE if isinstance(source.get(f), str) and f not in ("id",)})
+    raw_meta_cols = source.get("metadata_columns")
+    if isinstance(raw_meta_cols, dict):
+        meta_columns: dict[str, str] = {str(k): str(v) for k, v in raw_meta_cols.items()}
+    elif isinstance(raw_meta_cols, (list, tuple)):
+        meta_columns = {str(c): str(c) for c in raw_meta_cols}
+    else:
+        meta_columns = {}
+    keep_extra_metadata = bool(source.get("keep_extra_metadata", False))
     limit = source.get("limit")
     try:
         ds = datasets.load_dataset(
@@ -146,7 +154,8 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
             yield f"row {index}", benchmarks.to_record(str(benchmark), row, index), None
             continue
         if not checked:
-            missing = sorted(c for c in columns.values() if c not in row)
+            expected_cols = (*columns.values(), *meta_columns.values())
+            missing = sorted({c for c in expected_cols if c not in row})
             if missing:
                 raise SourceUnavailableError(
                     f"Dataset '{repo}' has no column(s) {missing}; available: {sorted(row)}."
@@ -156,5 +165,17 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
             record = {HF_FIELD_ALIASES.get(field, field): row[column] for field, column in columns.items()}
         else:
             record = {k: v for k, v in row.items() if k in NATIVE_FIELDS}
+        if meta_columns or keep_extra_metadata:
+            existing_meta = record.get("metadata")
+            meta: dict[str, Any] = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+            if keep_extra_metadata:
+                mapped_cols = set(columns.values()) if columns else set(NATIVE_FIELDS)
+                for col, val in row.items():
+                    if col not in mapped_cols:
+                        meta[col] = val
+            for meta_key, col_name in meta_columns.items():
+                meta[meta_key] = row[col_name]
+            if meta:
+                record["metadata"] = meta
         record.setdefault("id", f"{repo}:{split}:{index}")
         yield f"row {index}", record, None

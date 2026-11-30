@@ -25,11 +25,16 @@ const TRAINERS_FROM = `grad_jobs JOIN grad_trainers USING (id)
     WHERE o.trainer_id = grad_jobs.id AND o.status IN ('queued', 'running')
   ) pending ON true`;
 
-/** A queued sample-lane op the worker may take now (its snapshot live, its deadline ahead). */
+/** A queued sample op the worker may claim in a batch now (live snapshot sample, or batchable sample on a mode='sample' trainer). */
 const runnable = (alias = "o") =>
-  `${alias}.lane = 'sample' AND ${alias}.status = 'queued' AND ${alias}.deadline_at > $2::timestamptz
-  AND EXISTS (SELECT 1 FROM grad_trainer_snapshots s
-              WHERE s.trainer_id = ${alias}.trainer_id AND s.seq = ${alias}.snapshot_seq AND s.status = 'live')`;
+  `${alias}.status = 'queued' AND (
+    (${alias}.lane = 'sample' AND ${alias}.deadline_at > $2::timestamptz
+     AND EXISTS (SELECT 1 FROM grad_trainer_snapshots s
+                 WHERE s.trainer_id = ${alias}.trainer_id AND s.seq = ${alias}.snapshot_seq AND s.status = 'live'))
+    OR (${alias}.lane = 'train' AND ${alias}.type = 'sample' AND ${alias}.sample_key IS NOT NULL
+        AND EXISTS (SELECT 1 FROM grad_trainers tr
+                    WHERE tr.id = ${alias}.trainer_id AND tr.mode = 'sample'))
+  )`;
 const RUNNABLE = runnable();
 
 const toTrainer = (r: Row): TrainerRecord => ({
@@ -257,8 +262,8 @@ export const createTrainerRepository = (
              UPDATE grad_trainers SET next_seq = $2 WHERE id = $1 AND next_seq = $2 - 1 RETURNING id
            )
            INSERT INTO grad_trainer_ops
-             (trainer_id, seq, id, type, status, request, request_key, media_ids, adapter_ref, request_hash, max_tokens, created_at)
-           SELECT $1, $2, $3, $4, 'queued', $5::json, $6, $10::text[], $11::jsonb, $7, $8, $9::timestamptz FROM bumped
+             (trainer_id, seq, id, type, sample_key, status, request, request_key, media_ids, adapter_ref, request_hash, max_tokens, created_at)
+           SELECT $1, $2, $3, $4, $12, 'queued', $5::json, $6, $10::text[], $11::jsonb, $7, $8, $9::timestamptz FROM bumped
            RETURNING *`,
           [
             input.trainerId,
@@ -272,6 +277,7 @@ export const createTrainerRepository = (
             nowIso(clock),
             mediaIds,
             json(input.adapterRef ?? null),
+            input.sampleKey ?? null,
           ],
         ),
       );
@@ -369,11 +375,30 @@ export const createTrainerRepository = (
     startOp: async (trainerId, seq, attempt) => {
       const row = first(
         await db.query(
-          `UPDATE grad_trainer_ops SET status = 'running', attempt = $3,
-             started_at = COALESCE(started_at, $4::timestamptz)
-           WHERE trainer_id = $1 AND seq = $2
-             AND (status = 'queued' OR (status = 'running' AND attempt = $3))
-           RETURNING *`,
+          `WITH target AS (
+             SELECT o.seq FROM grad_trainer_ops o
+             JOIN grad_trainers tr ON tr.id = o.trainer_id
+             WHERE o.trainer_id = $1
+               AND (
+                 (tr.mode <> 'sample' AND o.seq = $2)
+                 OR (tr.mode = 'sample' AND o.seq >= $2)
+               )
+               AND (
+                 o.status = 'queued'
+                 OR (o.status = 'running' AND o.attempt = $3 AND o.sample_key IS NULL)
+               )
+             ORDER BY o.seq ASC LIMIT 1
+           )
+           UPDATE grad_trainer_ops o SET status = 'running', attempt = $3,
+             started_at = COALESCE(o.started_at, $4::timestamptz),
+             sample_key = NULL
+           FROM target
+           WHERE o.trainer_id = $1 AND o.seq = target.seq
+             AND (
+               o.status = 'queued'
+               OR (o.status = 'running' AND o.attempt = $3 AND o.sample_key IS NULL)
+             )
+           RETURNING o.*`,
           [trainerId, seq, attempt, nowIso(clock)],
         ),
       );
@@ -418,12 +443,12 @@ export const createTrainerRepository = (
       finish("seq = $2", trainerId, seq, attempt, patch),
 
     finishSampleOp: (trainerId, opId, attempt, patch) =>
-      finish("id = $2 AND lane = 'sample'", trainerId, opId, attempt, patch),
+      finish("id = $2 AND type = 'sample'", trainerId, opId, attempt, patch),
 
     requeueSampleOp: async (trainerId, opId, attempt) => {
       const rows = await db.query(
         `UPDATE grad_trainer_ops SET status = 'queued', started_at = NULL, attempt = NULL
-         WHERE trainer_id = $1 AND id = $2 AND lane = 'sample' AND status = 'running' AND attempt = $3
+         WHERE trainer_id = $1 AND id = $2 AND type = 'sample' AND status = 'running' AND attempt = $3
          RETURNING id`,
         [trainerId, opId, attempt],
       );
@@ -455,28 +480,38 @@ export const createTrainerRepository = (
     claimSamples: async (trainerId, attempt, maxTokens, now) => {
       const head = first(
         await db.query(
-          `SELECT o.id, o.snapshot_seq, o.sample_key, o.max_tokens FROM grad_trainer_ops o
+          `SELECT o.id, o.lane, o.snapshot_seq, o.sample_key, o.max_tokens FROM grad_trainer_ops o
            WHERE o.trainer_id = $1 AND ${RUNNABLE}
            ORDER BY o.queue_order LIMIT 1`,
           [trainerId, now.toISOString()],
         ),
       );
       if (!head) return [];
-      // The batch: the head, then (unless it runs alone) the queued ops of the
-      // same snapshot and generation config, oldest first, within the budget.
-      // Guard the UPDATE with status='queued' and deadline_at > now so a
+      // The batch: the head, then (unless it runs alone, e.g. streaming) the
+      // queued ops of the same lane, snapshot, and sample_key (generation config
+      // + weights for mode='sample'), oldest first, within the budget.
+      // Guard the UPDATE with status='queued' and unexpired deadline so a
       // concurrent deadline sweep cannot be overwritten back to 'running'.
       const rows = await db.query(
         `WITH batch AS (
            SELECT o.id, o.queue_order, sum(o.max_tokens) OVER (ORDER BY o.queue_order) AS running_total
            FROM grad_trainer_ops o
            WHERE o.trainer_id = $1 AND ${RUNNABLE}
-             AND (o.id = $3 OR ($4::text IS NOT NULL AND o.snapshot_seq = $5 AND o.sample_key = $4))
+             AND (
+               o.id = $3
+               OR (
+                 $4::text IS NOT NULL
+                 AND o.lane = $8
+                 AND o.snapshot_seq IS NOT DISTINCT FROM $5::int
+                 AND o.sample_key = $4
+               )
+             )
          )
          UPDATE grad_trainer_ops t SET status = 'running', attempt = $6, started_at = $2::timestamptz
          FROM batch
          WHERE t.trainer_id = $1 AND t.id = batch.id
-           AND t.status = 'queued' AND t.deadline_at > $2::timestamptz
+           AND t.status = 'queued'
+           AND (t.deadline_at IS NULL OR t.deadline_at > $2::timestamptz)
            AND (t.id = $3 OR batch.running_total <= $7)
          RETURNING t.*, batch.queue_order AS claim_order`,
         [
@@ -484,9 +519,10 @@ export const createTrainerRepository = (
           now.toISOString(),
           String(head.id),
           sn(head.sample_key),
-          n(head.snapshot_seq),
+          nn(head.snapshot_seq),
           attempt,
           Math.max(maxTokens, n(head.max_tokens)),
+          String(head.lane ?? "sample"),
         ],
       );
 

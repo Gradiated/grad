@@ -239,6 +239,58 @@ class ServiceTests(TorchCase):
             self.assertEqual(out["error"]["type"], "invalid_request_error")
         self.assertEqual(self.call("/v1/chat/completions", raw=b"{not json")[0], 400)
 
+    def test_serves_small_real_catalog_model_and_its_lora_artifact_when_available(self) -> None:
+        import os
+        import shutil
+        import tempfile
+        from unittest import mock
+
+        root = Path(tempfile.mkdtemp(prefix="grad-dev-small-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        tiny_qwen = ensure_tiny_models()[QWEN_ID]
+        small_id = "qwen/qwen3-0.6b"
+        lora = Path(build_tiny_loras(root)["lora"])
+        self.grad.add("small-sft@1", lora, "peft_lora", base=small_id)
+        existing_paths = json.loads(os.environ.get("GRAD_MODEL_PATHS", "{}"))
+        with mock.patch.dict(os.environ, {"GRAD_MODEL_PATHS": json.dumps({**existing_paths, small_id: str(tiny_qwen)})}):
+            status, out = self.chat(small_id, max_tokens=4)
+            self.assertEqual(status, 200, out)
+            self.assertEqual(out["model"], small_id)
+            art_status, art_out = self.chat("small-sft@1", max_tokens=4)
+            self.assertEqual(art_status, 200, art_out)
+            self.assertEqual(art_out["model"], "small-sft@1")
+
+    def test_dev_models_context_length_parity_with_dev_models_yml_and_cache_rebuild(self) -> None:
+        import os
+        import shutil
+        import tempfile
+        from unittest import mock
+
+        from grad_trainer import dev_models
+
+        compose = (REPO / "cli" / "assets" / "dev-models.yml").read_text()
+        start = compose.index("[{")
+        extras = json.loads(compose[start : compose.index("}]", start) + 2].replace("\n", " "))
+        by_id = {entry["id"]: entry for entry in extras}
+        self.assertIn("rl", by_id[dev_models.QWEN_ID]["calibrated_lrs"])
+        self.assertIn("decision", by_id[dev_models.QWEN_ID]["calibrated_lrs"])
+
+        cache_dir = Path(tempfile.mkdtemp(prefix="grad-dev-cache-"))
+        self.addCleanup(shutil.rmtree, cache_dir, True)
+        # Seed a stale v1 (512-context, no version marker) cache dir and ensure it rebuilds automatically.
+        stale_qwen = cache_dir / dev_models.QWEN_ID
+        stale_qwen.mkdir(parents=True)
+        (stale_qwen / "config.json").write_text(json.dumps({"max_position_embeddings": 512}))
+        with mock.patch.dict(os.environ, {"GRAD_DEV_MODELS_DIR": str(cache_dir)}):
+            for model_id in dev_models.DEV_MODELS:
+                built = dev_models.ensure(model_id)
+                cfg = json.loads((built / "config.json").read_text())
+                tok_cfg = json.loads((built / "tokenizer_config.json").read_text())
+                expected_ctx = by_id[model_id]["max_context_tokens"]
+                self.assertEqual(cfg["max_position_embeddings"], expected_ctx, model_id)
+                self.assertEqual(tok_cfg["model_max_length"], expected_ctx, model_id)
+                self.assertEqual((built / dev_models.CACHE_VERSION_FILE).read_text().strip(), dev_models.CACHE_VERSION)
+
 
 if __name__ == "__main__":
     unittest.main()

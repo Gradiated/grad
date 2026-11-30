@@ -106,7 +106,7 @@ def _generation_key(request: dict[str, Any]) -> tuple[Any, ...]:
         None if top_k is None else int(top_k),
         int(request.get("top_logprobs", 0) or 0),
         bool(request.get("prompt_logprobs", False)),
-        None if stop is None else tuple(stop),
+        None if not stop else tuple(stop),
     )
 
 
@@ -282,7 +282,7 @@ class TokenizerRenderer:
                     media_resolver=media_resolver,
                 )
         rendered = render_chat(
-            p["messages"],
+            [{**m, "train": False} if isinstance(m, dict) else m for m in p["messages"]],
             tools=p.get("tools"),
             thinking=p.get("thinking", "auto"),
             add_generation_prompt=True,
@@ -453,6 +453,7 @@ class Session:
         abort: Callable[[], bool] | None,
         weights: str,
         seed: int | None,
+        seeds: list[int | None] | None = None,
         pre_prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None = None,
         media_resolver: MediaResolver | None = None,
         on_chunk: StreamCallback = None,
@@ -508,7 +509,8 @@ class Session:
                         ]
                     )
                 continue
-            item_seed = None if seed is None else (int(seed) + budget_rank[budget]) % (2**31)
+            base_seed = seeds[i] if seeds is not None else seed
+            item_seed = None if base_seed is None else (int(base_seed) + budget_rank[budget]) % (2**31)
             active_indices.append(i)
             active_items.append(
                 SampleItem(
@@ -533,6 +535,7 @@ class Session:
                     [prompts[i][0] for i in full_plp_indices],
                     media=[prompts[i][2] for i in full_plp_indices],
                     abort=abort,
+                    temperature=temperature,
                 )
             for i, plp in zip(full_plp_indices, plps):
                 plp_list = plp.tolist()
@@ -593,15 +596,17 @@ class Session:
         snapshot_seq: int,
         requests: list[dict[str, Any]],
         *,
+        weights: str | None = None,
         abort: Callable[[], bool] | None = None,
         pre_prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None = None,
         on_chunk: StreamCallback = None,
     ) -> list[Outcome]:
-        """One ``generate`` for sample-lane ops of snapshot ``snapshot_seq`` that share a
-        generation config (grad-server groups them; a seeded or streaming op comes alone):
-        their prompts are concatenated, sampled with the snapshot's weights, and split back
-        per op. It never touches the training RNG: an unseeded batch draws a seed of its own.
-        HTTP-free, so an in-process driver calls it too."""
+        """One ``generate`` for sample-lane ops of snapshot ``snapshot_seq`` (or hot-swapped
+        ``weights`` on a ``mode="sample"`` trainer) that share a generation config (streaming ops
+        still run alone): their prompts are concatenated, sampled in one GPU batch with per-item
+        seeds on vLLM (serialized for seeded items only inside the CPU/HF ``HFSampler`` fallback
+        where global RNG state is shared), and split back per op. Never touches the training RNG:
+        unseeded ops draw a lane-private seed."""
         import secrets
 
         if not requests:
@@ -610,17 +615,79 @@ class Session:
         key = _generation_key(first)
         if any(_generation_key(r) != key for r in requests[1:]):
             raise RecipeDataError("A sample batch mixes generation configs.")
-        if len(requests) > 1 and any(r.get("seed") is not None for r in requests):
-            raise RecipeDataError("A seeded sample op must run alone, not in a multi-op batch.")
         if len(requests) > 1 and any(bool(r.get("stream", False)) for r in requests):
             raise RecipeDataError("A streaming sample op must run alone, not in a multi-op batch.")
-        seed = first["seed"] if len(requests) == 1 and first.get("seed") is not None else secrets.randbelow(2**31)
+        resolved_weights = f"snapshot:{int(snapshot_seq)}" if weights is None else weights
+
+        def _to_outcome(mine: list[tuple[dict[str, Any], int, int]]) -> Outcome:
+            prompt_tokens = sum(p for _, p, _ in mine)
+            sampled_tokens = sum(s for _, _, s in mine)
+            return Outcome(
+                {"results": [x for x, _, _ in mine]},
+                prompt_tokens + sampled_tokens,
+                prompt_tokens=prompt_tokens,
+                sampled_tokens=sampled_tokens,
+            )
+
+        any_seeded = any(r.get("seed") is not None for r in requests)
+        uses_shared_rng = getattr(self.engine, "_uses_shared_rng", lambda: False)()
+        if len(requests) > 1 and any_seeded and uses_shared_rng:
+            # HF fallback shares one global torch RNG: run seeded ops individually so each is
+            # bitwise-reproducible, while still coalescing any unseeded ops in one batch.
+            slices: list[list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None] = []
+            offset = 0
+            for r in requests:
+                count = len(r["prompts"])
+                slices.append(pre_prompts[offset : offset + count] if pre_prompts is not None else None)
+                offset += count
+            outcomes_by_idx: list[Outcome | None] = [None] * len(requests)
+            unseeded_idxs: list[int] = []
+            for idx, r in enumerate(requests):
+                if r.get("seed") is not None:
+                    res = self._sample(
+                        r,
+                        abort=abort,
+                        weights=resolved_weights,
+                        seed=int(r["seed"]),
+                        pre_prompts=slices[idx],
+                        on_chunk=None,
+                    )
+                    outcomes_by_idx[idx] = _to_outcome(res)
+                else:
+                    unseeded_idxs.append(idx)
+            if unseeded_idxs:
+                unseeded_reqs = [requests[i] for i in unseeded_idxs]
+                unseeded_pre = (
+                    [p for i in unseeded_idxs for p in (slices[i] or [])] if pre_prompts is not None else None
+                )
+                merged_unseeded = {**unseeded_reqs[0], "prompts": [p for r in unseeded_reqs for p in r["prompts"]]}
+                res = self._sample(
+                    merged_unseeded,
+                    abort=abort,
+                    weights=resolved_weights,
+                    seed=secrets.randbelow(2**31),
+                    pre_prompts=unseeded_pre,
+                    on_chunk=None,
+                )
+                at = 0
+                for idx in unseeded_idxs:
+                    count = len(requests[idx]["prompts"])
+                    outcomes_by_idx[idx] = _to_outcome(res[at : at + count])
+                    at += count
+            return [o for o in outcomes_by_idx if o is not None]
+
+        batch_seed = secrets.randbelow(2**31)
+        per_prompt_seeds: list[int | None] = []
+        for r in requests:
+            r_seed = int(r["seed"]) if r.get("seed") is not None else batch_seed
+            per_prompt_seeds.extend([r_seed] * len(r["prompts"]))
         merged = {**first, "prompts": [p for r in requests for p in r["prompts"]]}
         results = self._sample(
             merged,
             abort=abort,
-            weights=f"snapshot:{int(snapshot_seq)}",
-            seed=seed,
+            weights=resolved_weights,
+            seed=None,
+            seeds=per_prompt_seeds,
             pre_prompts=pre_prompts,
             on_chunk=on_chunk if len(requests) == 1 else None,
         )
@@ -628,16 +695,7 @@ class Session:
         for r in requests:
             mine = results[at : at + len(r["prompts"])]
             at += len(r["prompts"])
-            prompt_tokens = sum(p for _, p, _ in mine)
-            sampled_tokens = sum(s for _, _, s in mine)
-            outcomes.append(
-                Outcome(
-                    {"results": [x for x, _, _ in mine]},
-                    prompt_tokens + sampled_tokens,
-                    prompt_tokens=prompt_tokens,
-                    sampled_tokens=sampled_tokens,
-                )
-            )
+            outcomes.append(_to_outcome(mine))
         return outcomes
 
     def run(
@@ -1166,18 +1224,26 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         # oversized chat, or out-of-vocab prompt fails only that op without poisoning siblings.
         grouped: dict[
             Any,
-            tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[tuple[list[int], bool, tuple[MediaItem, ...]]]],
+            tuple[
+                int,
+                str,
+                list[dict[str, Any]],
+                list[dict[str, Any]],
+                list[tuple[list[int], bool, tuple[MediaItem, ...]]],
+            ],
         ] = {}
         for idx, sop in enumerate(sample_ops):
             op_id = str(sop["id"])
             try:
                 req = _download_request(sop, f"sample-{op_id}")
+                _prepare_hotswap(sop)
                 resolver = _resolver_for(sop)
                 rendered_prompts = [session.prompt(p, media_resolver=resolver) for p in req["prompts"]]
                 session.validate_sample_prompts(req, rendered_prompts)
-                snap_seq = int(sop["snapshot_seq"])
-                isolate = req.get("seed") is not None or bool(req.get("stream", False))
-                gkey: Any = (snap_seq, _generation_key(req), idx if isolate else None)
+                snap_seq = int(sop.get("snapshot_seq") or 0)
+                weights = f"snapshot:{snap_seq}" if snap_seq > 0 else str(req.get("weights") or "current")
+                isolate = bool(req.get("stream", False))
+                gkey: Any = (snap_seq, weights, _generation_key(req), idx if isolate else None)
             except Exception as exc:
                 submit_result(
                     post_sample,
@@ -1186,14 +1252,14 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 )
                 continue
             if gkey not in grouped:
-                grouped[gkey] = (snap_seq, [], [], [])
-            _, g_ops, g_reqs, g_prompts = grouped[gkey]
+                grouped[gkey] = (snap_seq, weights, [], [], [])
+            _, _, g_ops, g_reqs, g_prompts = grouped[gkey]
             g_ops.append(sop)
             g_reqs.append(req)
             g_prompts.extend(rendered_prompts)
 
         groups_list = list(grouped.values())
-        for g_pos, (snap_seq, valid_ops, valid_reqs, valid_prompts) in enumerate(groups_list):
+        for g_pos, (snap_seq, weights, valid_ops, valid_reqs, valid_prompts) in enumerate(groups_list):
             _sync(device)
             started = time.monotonic()
             chunk_sender: _ChunkSender | None = None
@@ -1203,6 +1269,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 outcomes = session.sample_batch(
                     snap_seq,
                     valid_reqs,
+                    weights=weights,
                     abort=state.stop.is_set,
                     pre_prompts=valid_prompts,
                     on_chunk=chunk_sender.send if chunk_sender is not None else None,
@@ -1213,7 +1280,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     chunk_sender.flush()
                 fetcher.close()
                 settle()
-                for _, rem_ops, _, _ in groups_list[g_pos:]:
+                for _, _, rem_ops, _, _ in groups_list[g_pos:]:
                     for sop in rem_ops:
                         post_sample(str(sop["id"]), {"status": "requeue", "tokens": 0, "compute_ms": 0})
                 fetcher = _Fetcher(take, state.stop)

@@ -431,7 +431,7 @@ describe("trainer phase 2", () => {
     expect(code(other)).toBe("request_key_conflict");
   });
 
-  it("batches queued samples by snapshot and generation config, oldest first, within the budget; a seeded op runs alone", async () => {
+  it("batches queued samples by snapshot and generation config, oldest first, within the budget (including seeded ops)", async () => {
     const { trainer, job } = await live({ max_snapshots: 3 });
     await c.submit(trainer.id, "snapshot", { seq: 2 });
     await next(job, 1);
@@ -441,6 +441,7 @@ describe("trainer phase 2", () => {
     const c1 = await sample(trainer.id, 1, "c");
     const d = await sample(trainer.id, 2, "d");
     const e = await sample(trainer.id, 1, "e", { seed: 4 });
+    const e2 = await sample(trainer.id, 1, "e2", { seed: 9 });
     const f = await sample(trainer.id, 1, "f");
     const ids = async (budget?: number) =>
       (await claimSamples(job, budget)).body.ops.map((o) => o.id);
@@ -448,8 +449,8 @@ describe("trainer phase 2", () => {
     expect(await ids(14)).toEqual([a.body.id, c1.body.id]);
     expect(await ids()).toEqual([b.body.id]);
     expect(await ids()).toEqual([d.body.id]);
-    expect(await ids()).toEqual([e.body.id]); // seeded: alone
-    expect(await ids()).toEqual([f.body.id]);
+    // Seeded ops share sample_key with same-config ops and coalesce into one GPU batch.
+    expect(await ids()).toEqual([e.body.id, e2.body.id, f.body.id]);
     expect(await ids()).toEqual([]);
     // A requeued op (a drain mid-batch) runs again; a stale attempt's result is refused.
     expect(
@@ -695,14 +696,14 @@ describe("trainer phase 2", () => {
     const putKeys: string[] = [];
     const origPut = t.deps.storage.put.bind(t.deps.storage);
     let concurrentReadDoneDuringPut = false;
-    t.deps.storage.put = async (key, data) => {
+    t.deps.storage.put = async (key, data, options) => {
       putKeys.push(key);
       // While S3 put is in flight, a write lock on the trainer must NOT be held yet.
       await t.deps.store.transaction(async () => {
         const locked = await t.deps.store.trainers.lock(trainer.id);
         concurrentReadDoneDuringPut = locked !== null;
       });
-      return origPut(key, data);
+      return origPut(key, data, options);
     };
     try {
       // Rejected by datum_too_long? No, continue prompt clamps; use a released snapshot so DB rejects after S3 put.
@@ -763,17 +764,19 @@ describe("trainer phase 2", () => {
     }
   });
 
-  it("skips gather_ms wait when the oldest runnable sample is seeded (runs alone)", async () => {
+  it("skips gather_ms wait when the oldest runnable sample is streaming (runs alone)", async () => {
     const { trainer, job } = await live();
-    const seeded = await sample(trainer.id, 1, "seeded-head", { seed: 42 });
-    expect(seeded.status).toBe(202);
+    const streaming = await sample(trainer.id, 1, "streaming-head", {
+      stream: true,
+    });
+    expect(streaming.status).toBe(202);
     const started = Date.now();
     const claimed = await c.worker.call<{ ops: { id: string }[] }>(
       `/v1/trainer-jobs/${job.id}/samples/claim`,
       { ...c.worker.ref(job), max_tokens: 1_000_000, gather_ms: 500 },
     );
     const elapsed = Date.now() - started;
-    expect(claimed.body.ops.map((o) => o.id)).toEqual([seeded.body.id]);
+    expect(claimed.body.ops.map((o) => o.id)).toEqual([streaming.body.id]);
     expect(elapsed).toBeLessThan(350);
   });
 
@@ -1539,5 +1542,249 @@ describe("trainer phase 2", () => {
       expect(m?.recipes).toEqual([]);
       expect(m?.calibrated_lrs).toEqual({});
     }
+  });
+
+  it("batches mode=sample hot-swap ops with identical weights together and separates different weights", async () => {
+    // 1. Produce two checkpoints and one artifact on test/tiny-qwen3.
+    const trainTr = await c.create({ model: "test/tiny-qwen3" });
+    const trainJob = await c.claim();
+    await c.submit(trainTr.id, "save_state", { seq: 1 });
+    await next(trainJob, 0);
+    const ckptA = await c.saveState(trainJob, 1, "save_state", 1);
+    await c.result(trainJob, 1, { step: 1, checkpoint_id: ckptA });
+
+    await c.submit(trainTr.id, "save_state", { seq: 2 });
+    await next(trainJob, 1);
+    const ckptB = await c.saveState(trainJob, 2, "save_state", 2);
+    await c.result(trainJob, 2, { step: 2, checkpoint_id: ckptB });
+
+    const expSub = await c.submit(trainTr.id, "export", { seq: 3 });
+    await next(trainJob, 2);
+    const artUpload = await c.worker.upload(trainJob, "artifact", "art-bytes");
+    await c.result(trainJob, 3, {
+      step: 2,
+      upload_id: artUpload,
+      manifest: {
+        kind: "final",
+        format: "peft_lora",
+        base_model: "test/tiny-qwen3",
+      },
+    });
+    const artId = (
+      (await getOp(trainTr.id, expSub.body.id)).result as {
+        artifact: { id: string };
+      }
+    ).artifact.id;
+
+    // 2. Open a mode=sample trainer and enqueue mixed-weights sample ops (with seeds!).
+    const sampler = await c.create({
+      model: "test/tiny-qwen3",
+      mode: "sample",
+    });
+    const w2 = new FakeWorker(t, "worker-sample");
+    const c2 = trainerClient(t, w2);
+    const sJob = await c2.claim(w2);
+    expect(sJob.id).toBe(sampler.id);
+
+    const op1 = await c.submit(sampler.id, "sample", {
+      seq: 1,
+      ...prompt,
+      weights: `checkpoint:${ckptA}`,
+      seed: 10,
+    });
+    const op2 = await c.submit(sampler.id, "sample", {
+      seq: 2,
+      ...prompt,
+      weights: `checkpoint:${ckptB}`,
+      seed: 20,
+    });
+    const op3 = await c.submit(sampler.id, "sample", {
+      seq: 3,
+      ...prompt,
+      weights: `checkpoint:${ckptA}`,
+      seed: 30,
+    });
+    const op4 = await c.submit(sampler.id, "sample", {
+      seq: 4,
+      ...prompt,
+      weights: "base",
+    });
+    const op5 = await c.submit(sampler.id, "sample", {
+      seq: 5,
+      ...prompt,
+      weights: `artifact:${artId}`,
+    });
+    const op6 = await c.submit(sampler.id, "sample", {
+      seq: 6,
+      ...prompt,
+      weights: `artifact:${artId}`,
+    });
+    expect([op1, op2, op3, op4, op5, op6].map((r) => r.status)).toEqual([
+      202, 202, 202, 202, 202, 202,
+    ]);
+
+    // ops/next defers to the batched sample lane instead of taking seq 1 alone.
+    const nextPoll = await w2.call<Next>(
+      `/v1/trainer-jobs/${sJob.id}/ops/next`,
+      {
+        ...w2.ref(sJob),
+        after_seq: 0,
+        wait_s: 0,
+      },
+    );
+    expect(nextPoll.body.op).toBeNull();
+    expect(nextPoll.body.samples).toBe(6);
+
+    const claim = () =>
+      w2.call<{
+        ops: Array<{
+          id: string;
+          snapshot_seq: number;
+          adapter_key?: string | null;
+          adapter_url?: string | null;
+          adapter_format?: string | null;
+        }>;
+      }>(`/v1/trainer-jobs/${sJob.id}/samples/claim`, {
+        ...w2.ref(sJob),
+        max_tokens: 1_000_000,
+        gather_ms: 0,
+      });
+
+    // Batch 1: op1 + op3 coalesce (identical weights checkpoint:ckptA, different seeds)
+    const b1 = (await claim()).body.ops;
+    expect(b1.map((o) => o.id)).toEqual([op1.body.id, op3.body.id]);
+    expect(b1[0]?.adapter_key).toBe(`checkpoint:${ckptA}`);
+    expect(b1[0]?.adapter_url).toBeTruthy();
+    expect(b1[1]?.adapter_key).toBe(`checkpoint:${ckptA}`);
+
+    // Batch 2: op2 stays separate (checkpoint:ckptB)
+    const b2 = (await claim()).body.ops;
+    expect(b2.map((o) => o.id)).toEqual([op2.body.id]);
+    expect(b2[0]?.adapter_key).toBe(`checkpoint:${ckptB}`);
+
+    // Batch 3: op4 stays separate (base)
+    const b3 = (await claim()).body.ops;
+    expect(b3.map((o) => o.id)).toEqual([op4.body.id]);
+
+    // Batch 4: op5 + op6 coalesce (artifact:artId)
+    const b4 = (await claim()).body.ops;
+    expect(b4.map((o) => o.id)).toEqual([op5.body.id, op6.body.id]);
+    expect(b4[0]?.adapter_key).toBe(`artifact:${artId}`);
+
+    // Batch 5: empty
+    expect((await claim()).body.ops).toEqual([]);
+
+    // All 6 ops complete via /samples/{op_id}/result and record usage cleanly.
+    for (const op of [...b1, ...b2, ...b3, ...b4]) {
+      const done = await w2.call<{ accepted: boolean }>(
+        `/v1/trainer-jobs/${sJob.id}/samples/${op.id}/result`,
+        {
+          ...w2.ref(sJob),
+          status: "done",
+          result: { results: [] },
+          tokens: 5,
+          compute_ms: 10,
+        },
+      );
+      expect(done.status).toBe(200);
+      expect(done.body.accepted).toBe(true);
+    }
+    const trAfter = await c.getTrainer(sampler.id);
+    expect(trAfter.pending_ops).toBe(0);
+    expect(trAfter.usage.tokens).toBe(30);
+  });
+
+  it("sets Content-Type: application/json on S3 spilled >256 KiB op results, formats sub-cent budget_exceeded USD dynamically, and preserves from_artifact provenance on resumed trainers", async () => {
+    const { trainer, job } = await live({ max_cost_usd: 10 });
+    const s = await sample(trainer.id, 1, "spilled-res");
+    const [claimed] = (await claimSamples(job)).body.ops;
+    expect(claimed?.id).toBe(s.body.id);
+
+    // Spill a >256 KiB JSON result to real SeaweedFS and verify Content-Type header on result_url.
+    const bigText = "x".repeat(300 * 1024);
+    const posted = await sampleResult(job, s.body.id, {
+      result: { results: [{ text: bigText }] },
+      tokens: 7,
+      compute_ms: 12,
+    });
+    expect(posted.status).toBe(200);
+    const op = (
+      await t.json<{ result_url: string | null; result?: unknown }>(
+        `/v1/trainers/${trainer.id}/ops/${s.body.id}`,
+      )
+    ).body;
+    expect(op.result).toBeUndefined();
+    expect(op.result_url).toBeTruthy();
+    const fetched = await fetch(op.result_url!);
+    expect(fetched.status).toBe(200);
+    expect(fetched.headers.get("content-type")).toContain("application/json");
+    const parsed = (await fetched.json()) as {
+      type: string;
+      results: Array<{ text: string }>;
+    };
+    expect(parsed.type).toBe("sample");
+    expect(parsed.results[0]?.text.length).toBe(300 * 1024);
+
+    // Dynamic USD formatting on budget_exceeded never rounds sub-cent costs to $0.00.
+    const tinyCap = await c.create({ max_cost_usd: 0.0001 });
+    const over = await c.submit(tinyCap.id, "sample", {
+      seq: 1,
+      prompts: [{ tokens: tensor(ramp(200), "int32") }],
+      max_tokens: 220, // 420 tokens @ $1/M = $0.00042
+    });
+    expect(over.status).toBe(409);
+    const detail = (over.body as { detail?: string }).detail ?? "";
+    expect(detail).toContain("$0.00042");
+    expect(detail).toContain("$0.0001");
+    expect(detail).not.toContain("$0.0000");
+    await t.json(`/v1/trainers/${tinyCap.id}/close`, {
+      body: { abort: true },
+    });
+
+    // Provenance: resuming via from_checkpoint preserves from_artifact across hops.
+    const exp = await c.submit(trainer.id, "export", { seq: 2 });
+    await next(job, 1);
+    const upArt = await c.worker.upload(job, "artifact", "stage1-art");
+    await c.result(job, 2, {
+      step: 1,
+      upload_id: upArt,
+      manifest: {
+        kind: "final",
+        format: "peft_lora",
+        base_model: "test/tiny-qwen3",
+      },
+    });
+    const artId = (
+      (await getOp(trainer.id, exp.body.id)).result as {
+        artifact: { id: string };
+      }
+    ).artifact.id;
+
+    const stage2 = await t.json<{
+      id: string;
+      from_artifact: string | null;
+      from_checkpoint: string | null;
+    }>("/v1/trainers", {
+      body: { from_artifact: artId, max_cost_usd: 5 },
+    });
+    expect(stage2.status).toBe(202);
+    expect(stage2.body.from_artifact).toBe(artId);
+
+    const wStage2 = new FakeWorker(t, "worker-stage2");
+    const cStage2 = trainerClient(t, wStage2);
+    const j2 = await cStage2.claim(wStage2);
+    expect(j2.id).toBe(stage2.body.id);
+    const ckptStage2 = await cStage2.saveState(j2, 1, "save_state", 1, wStage2);
+
+    const resumed = await t.json<{
+      id: string;
+      from_artifact: string | null;
+      from_checkpoint: string | null;
+    }>("/v1/trainers", {
+      body: { from_checkpoint: ckptStage2, max_cost_usd: 5 },
+    });
+    expect(resumed.status).toBe(202);
+    expect(resumed.body.from_checkpoint).toBe(ckptStage2);
+    expect(resumed.body.from_artifact).toBe(artId);
   });
 });

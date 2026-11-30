@@ -90,4 +90,17 @@ describe("S3ObjectStore error mapping", () => {
 
     expect(sent).toEqual([{ Bucket: "b", Key: "a/b" }]);
   });
+
+  it("forwards ContentType on put when provided", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const store = storeWith((command) => {
+      sent.push(command.input as Record<string, unknown>);
+      return {};
+    });
+    await store.put("ops/1-out.json", Buffer.from('{"ok":true}'), {
+      contentType: "application/json",
+    });
+
+    expect(sent[0]?.ContentType).toBe("application/json");
+  });
 });

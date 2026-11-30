@@ -255,24 +255,36 @@ class HFSamplerParityTests(TorchCase):
             self.assertIn(tok, by_id)
             self.assertAlmostEqual(by_id[tok], lp, places=5)
 
-        # prompt_logprobs matches engine.forward() at temperature=1.0 (index 0 = 0.0)
-        fwd_lps, _ = eng.forward([Datum(tokens=np.asarray(prompt, dtype=np.int64))])
-        plp_out = eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0.8, top_p=0.9, prompt_logprobs=True, stop=[], seed=3)
-        self.assertEqual(plp_out[0][0]["prompt_logprobs"][0], 0.0)
-        np.testing.assert_allclose(plp_out[0][0]["prompt_logprobs"], fwd_lps[0], atol=1e-5, rtol=1e-5)
+        # prompt_logprobs matches engine.forward() at the requested temperature (index 0 = 0.0)
+        for temp in (0.5, 0.7, 0.8, 1.0):
+            fwd_t, _ = eng.forward([Datum(tokens=np.asarray(prompt, dtype=np.int64))], temperature=temp)
+            plp_t = eng.sample(
+                [prompt], num_samples=1, max_tokens=2, temperature=temp, top_p=0.9, prompt_logprobs=True, stop=[], seed=3
+            )
+            self.assertEqual(plp_t[0][0]["prompt_logprobs"][0], 0.0)
+            np.testing.assert_allclose(plp_t[0][0]["prompt_logprobs"], fwd_t[0], atol=1e-5, rtol=1e-5)
+        # Greedy (temperature=0.0) reports plain T=1.0 prompt_logprobs
+        fwd_lps, _ = eng.forward([Datum(tokens=np.asarray(prompt, dtype=np.int64))], temperature=1.0)
+        greedy_plp = eng.sample(
+            [prompt], num_samples=1, max_tokens=2, temperature=0.0, top_p=1.0, prompt_logprobs=True, stop=[]
+        )
+        np.testing.assert_allclose(greedy_plp[0][0]["prompt_logprobs"], fwd_lps[0], atol=1e-5, rtol=1e-5)
+        # Verify T=0.5 actually differs from T=1.0 (non-trivial temperature scaling)
+        fwd_05, _ = eng.forward([Datum(tokens=np.asarray(prompt, dtype=np.int64))], temperature=0.5)
+        self.assertGreater(float(np.max(np.abs(fwd_05[0] - fwd_lps[0]))), 1e-3)
 
-        # max_tokens == 0 also returns prompt_logprobs and empty top_logprobs
-        zero_plp = eng.sample([prompt], num_samples=1, max_tokens=0, temperature=1.0, top_p=1.0, top_logprobs=3, prompt_logprobs=True)
+        # max_tokens == 0 also returns temperature-scaled prompt_logprobs and empty top_logprobs
+        zero_plp = eng.sample([prompt], num_samples=1, max_tokens=0, temperature=0.5, top_p=1.0, top_logprobs=3, prompt_logprobs=True)
         self.assertEqual(zero_plp[0][0]["top_logprobs"], [])
-        np.testing.assert_allclose(zero_plp[0][0]["prompt_logprobs"], fwd_lps[0], atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(zero_plp[0][0]["prompt_logprobs"], fwd_05[0], atol=1e-5, rtol=1e-5)
 
-        # Session wire roundtrip (including base64 prompt_logprobs and top_logprobs)
+        # Session wire roundtrip (including base64 temperature-scaled prompt_logprobs and top_logprobs)
         session = Session(eng)
         outcome = session.sample(
             {
                 "prompts": [{"tokens": encode(prompt, "int32")}],
                 "max_tokens": 3,
-                "temperature": 1.0,
+                "temperature": 0.7,
                 "top_p": 1.0,
                 "top_k": 5,
                 "top_logprobs": 3,
@@ -281,9 +293,10 @@ class HFSamplerParityTests(TorchCase):
                 "seed": 19,
             }
         )
+        fwd_07, _ = eng.forward([Datum(tokens=np.asarray(prompt, dtype=np.int64))], temperature=0.7)
         wire_res = outcome.result["results"][0]
         self.assertIn("prompt_logprobs", wire_res)
-        np.testing.assert_allclose(decode(wire_res["prompt_logprobs"]), fwd_lps[0], atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(decode(wire_res["prompt_logprobs"]), fwd_07[0], atol=1e-5, rtol=1e-5)
         self.assertEqual(len(wire_res["samples"][0]["top_logprobs"]), 3)
         self.assertEqual(len(wire_res["samples"][0]["top_logprobs"][0]), 3)
 
@@ -676,7 +689,7 @@ class VLLMSamplerFakeWorkerTests(TorchCase):
                 [prompt],
                 num_samples=2,
                 max_tokens=3,
-                temperature=0.8,
+                temperature=1.0,
                 top_p=0.95,
                 top_k=40,
                 top_logprobs=3,
@@ -684,12 +697,24 @@ class VLLMSamplerFakeWorkerTests(TorchCase):
                 stop=[],
                 seed=12,
             )
+            out_scaled = eng.sample(
+                [prompt],
+                num_samples=1,
+                max_tokens=3,
+                temperature=0.5,
+                top_p=0.95,
+                prompt_logprobs=True,
+                stop=[],
+                seed=13,
+            )
         self.assertEqual(len(out[0]), 2)
         for s in out[0]:
             self.assertEqual(len(s["top_logprobs"]), 3)
             self.assertEqual(len(s["top_logprobs"][0]), 3)
             self.assertEqual(len(s["prompt_logprobs"]), len(prompt))
             self.assertEqual(s["prompt_logprobs"][0], 0.0)
+        fwd_05, _ = eng.forward([Datum(tokens=np.asarray(prompt, dtype=np.int64))], temperature=0.5)
+        np.testing.assert_allclose(out_scaled[0][0]["prompt_logprobs"], fwd_05[0], atol=1e-5, rtol=1e-5)
         events = _read_events(log_file)
         sample_cmd = next(e["msg"] for e in events if e["event"] == "cmd" and e["msg"]["cmd"] == "sample")
         item = sample_cmd["items"][0]
