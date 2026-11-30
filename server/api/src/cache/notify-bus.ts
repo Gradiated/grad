@@ -115,6 +115,7 @@ export const createRedisNotifyBus = (
 
     const sub = commandClient.duplicate({
       enableReadyCheck: true,
+      commandTimeout: undefined,
       maxRetriesPerRequest: null,
       retryStrategy: (times: number) => Math.min(times * 200, 5_000),
     });
@@ -128,14 +129,24 @@ export const createRedisNotifyBus = (
     sub.on("ready", () => {
       if (closed) return;
       const active = [...topics.keys()];
-      if (active.length > 0) {
-        sub.subscribe(...active).catch((error: unknown) => {
+      if (active.length === 0) {
+        setConnected(true);
+
+        return;
+      }
+      sub
+        .subscribe(...active)
+        .then(() => {
+          if (!closed && sub.status === "ready") {
+            setConnected(true);
+          }
+        })
+        .catch((error: unknown) => {
+          if (closed) return;
           log("warn", "redis notify resubscribe failed", {
             error: sanitizeRedisError(error),
           });
         });
-      }
-      setConnected(true);
     });
 
     sub.on("close", () => {
@@ -161,7 +172,7 @@ export const createRedisNotifyBus = (
 
   return {
     publish: (channel, id) => {
-      if (closed) return;
+      if (closed || commandClient.status !== "ready") return;
       const key = topicKey(prefix, channel, id);
       commandClient.publish(key, "1").catch((error: unknown) => {
         if (closed) return;

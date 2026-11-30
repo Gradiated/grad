@@ -91,7 +91,7 @@ export const createEphemeralRuntime = (
     const cache = new MemoryCacheBackend({ clock: options.clock });
     const workers = createMemoryWorkerPresence(options.clock);
     const notify = createMemoryNotifyBus();
-    const leader = createMemoryLeaderLock();
+    const leader = createMemoryLeaderLock(options.clock);
     const opStreamBus = options.opStreamBus ?? createMemoryOpStreamBus();
 
     return {

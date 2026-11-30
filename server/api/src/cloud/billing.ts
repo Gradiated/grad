@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 import {
   UsageRefusedError,
   type BillingAdapter,
@@ -59,12 +61,18 @@ export const createCloudBilling = (
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
   const timeoutMs = options.timeoutMs ?? 10_000;
   const continueCacheMs = options.continueCacheMs ?? 30_000;
+  const CachedContinueSchema = z.object({ allowed: z.boolean() });
   const continueCache = new ReadThroughCache<{ allowed: boolean }>({
     namespace: "cloud-billing-continue",
     backend:
       options.cacheBackend ?? new MemoryCacheBackend({ clock: options.clock }),
     clock: options.clock,
     ttlMs: continueCacheMs,
+    validate: (raw) => {
+      const parsed = CachedContinueSchema.safeParse(raw);
+
+      return parsed.success ? parsed.data : undefined;
+    },
   });
 
   const post = (path: string, body: unknown): Promise<CloudResponse> =>

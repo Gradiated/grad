@@ -187,6 +187,11 @@ export const createMemoryWorkerPresence = (
     recordJobStats: async (jobId, attempt, kind, stats, ttlSeconds, now) => {
       const nowMs = now.getTime();
       const ttl = Math.max(1, ttlSeconds || DEFAULT_JOB_STATS_TTL_SECONDS);
+      if (jobStats.size >= 10_000) {
+        for (const [k, v] of jobStats) {
+          if (v.expiresAtMs <= nowMs) jobStats.delete(k);
+        }
+      }
       jobStats.set(jobId, {
         stats: {
           attempt,
@@ -230,6 +235,36 @@ export const createMemoryWorkerPresence = (
 export interface RedisWorkerPresenceOptions {
   keyPrefix?: string | undefined;
 }
+
+/**
+ * Atomically records a worker sighting and prunes workers whose current score
+ * is still `<= staleCutoff` (never pruning the worker being recorded or any
+ * worker concurrently refreshed above `staleCutoff`).
+ */
+const SEE_WORKER_LUA = `
+local infoKey = KEYS[1]
+local seenKey = KEYS[2]
+local workerId = ARGV[1]
+local payload = ARGV[2]
+local nowMs = tonumber(ARGV[3])
+local staleCutoff = tonumber(ARGV[4])
+local keyTtl = tonumber(ARGV[5])
+
+redis.call("HSET", infoKey, workerId, payload)
+redis.call("ZADD", seenKey, nowMs, workerId)
+
+local stale = redis.call("ZRANGEBYSCORE", seenKey, "-inf", staleCutoff, "LIMIT", 0, 100)
+for _, id in ipairs(stale) do
+  if id ~= workerId then
+    redis.call("ZREM", seenKey, id)
+    redis.call("HDEL", infoKey, id)
+  end
+end
+
+redis.call("EXPIRE", infoKey, keyTtl)
+redis.call("EXPIRE", seenKey, keyTtl)
+return 1
+`;
 
 /**
  * Redis/Valkey-backed `WorkerPresence`. Uses a ZSET (`seen`) + Hash (`info`)
@@ -320,24 +355,17 @@ export const createRedisWorkerPresence = (
       const staleCutoff = nowMs - WORKER_STALE_PRUNE_SECONDS * 1_000;
 
       try {
-        const staleIds = await client.zrangebyscore(
+        await client.eval(
+          SEE_WORKER_LUA,
+          2,
+          infoKey,
           seenKey,
-          "-inf",
-          staleCutoff,
-          "LIMIT",
-          0,
-          100,
+          id,
+          JSON.stringify(record),
+          String(nowMs),
+          String(staleCutoff),
+          String(WORKER_STALE_PRUNE_SECONDS * 2),
         );
-        const pipe = client.pipeline();
-        pipe.hset(infoKey, id, JSON.stringify(record));
-        pipe.zadd(seenKey, nowMs, id);
-        if (staleIds.length > 0) {
-          pipe.zrem(seenKey, ...staleIds);
-          pipe.hdel(infoKey, ...staleIds);
-        }
-        pipe.expire(infoKey, WORKER_STALE_PRUNE_SECONDS * 2);
-        pipe.expire(seenKey, WORKER_STALE_PRUNE_SECONDS * 2);
-        await pipe.exec();
       } catch (error) {
         log("warn", "redis worker presence seeWorker failed", {
           error: sanitizeRedisError(error),
@@ -355,6 +383,8 @@ export const createRedisWorkerPresence = (
         const pipe = client.pipeline();
         pipe.hset(infoKey, id, JSON.stringify(existing));
         pipe.zadd(seenKey, nowMs, id);
+        pipe.expire(infoKey, WORKER_STALE_PRUNE_SECONDS * 2);
+        pipe.expire(seenKey, WORKER_STALE_PRUNE_SECONDS * 2);
         await pipe.exec();
       } catch (error) {
         log("warn", "redis worker presence touchWorker failed", {

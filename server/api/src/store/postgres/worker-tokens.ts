@@ -69,16 +69,23 @@ export const createWorkerTokenRepository = (
         const parsed = CachedWorkerTokenSchema.safeParse(JSON.parse(raw));
         if (!parsed.success) return undefined;
 
+        const expiresAt = new Date(parsed.data.expiresAt);
+        if (!Number.isFinite(expiresAt.getTime())) return undefined;
+        const revokedAt =
+          parsed.data.revokedAt === null
+            ? null
+            : new Date(parsed.data.revokedAt);
+        if (revokedAt !== null && !Number.isFinite(revokedAt.getTime())) {
+          return undefined;
+        }
+
         return {
           hostId: parsed.data.hostId,
           leaseId: parsed.data.leaseId,
           kinds: parsed.data.kinds,
           gpuMemoryGb: parsed.data.gpuMemoryGb,
-          expiresAt: new Date(parsed.data.expiresAt),
-          revokedAt:
-            parsed.data.revokedAt === null
-              ? null
-              : new Date(parsed.data.revokedAt),
+          expiresAt,
+          revokedAt,
           createdBy: parsed.data.createdBy,
         };
       } catch {

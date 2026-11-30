@@ -118,7 +118,7 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
     secrets: createSecretRepository(db, clock),
     sources: createSourceRepository(db, clock),
     workerTokens: createWorkerTokenRepository(db, clock, cache),
-    workspaces: createWorkspaceRepository(db),
+    workspaces: createWorkspaceRepository(db, cache),
   };
 
   return {

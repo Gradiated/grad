@@ -53,7 +53,9 @@ export const createRedisClient = (options: RedisClientOptions): Redis => {
 
   const client = new Redis(options.url, {
     enableReadyCheck: true,
-    maxRetriesPerRequest: 3,
+    connectTimeout: 2_000,
+    commandTimeout: 2_000,
+    maxRetriesPerRequest: 1,
     retryStrategy: (times: number) => Math.min(times * 200, 5_000),
     ...(tls ? { tls } : {}),
   });
@@ -67,15 +69,17 @@ export const createRedisClient = (options: RedisClientOptions): Redis => {
 
 export const closeRedisClient = async (client: Redis): Promise<void> => {
   if (client.status === "ready") {
+    let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        client.quit(),
+        client.quit().catch(() => undefined),
         new Promise<void>((resolve) => {
-          setTimeout(resolve, 1_000).unref();
+          timer = setTimeout(resolve, 1_000);
+          timer.unref();
         }),
       ]);
-    } catch {
-      // Fall through to disconnect below.
+    } finally {
+      clearTimeout(timer);
     }
   }
   client.disconnect(false);

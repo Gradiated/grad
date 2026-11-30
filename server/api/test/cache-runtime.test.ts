@@ -221,11 +221,61 @@ describe("ReadThroughCache (in-memory)", () => {
     });
     await new Promise((r) => setTimeout(r, 10));
     await cache.invalidate("revoked-key");
+
+    // A request arriving after invalidate must NOT join the pre-invalidate in-flight promise.
+    const postRevoke = await cache.get("revoked-key", async () => null);
+    expect(postRevoke).toBeNull();
+
     releaseLoad();
 
     expect(await loadPromise).toBe("active-before-revoke");
     // Must NOT be cached after concurrent invalidate.
     expect(await cache.getOrNull("revoked-key")).toBeUndefined();
+  });
+
+  it("never lets negative lookups evict positive stale entries and fails open on corrupt payloads", async () => {
+    const clock = new ManualClock();
+    const backend = new MemoryCacheBackend({ clock });
+    const cache = new ReadThroughCache<{ role: string }>({
+      namespace: "validated",
+      backend,
+      clock,
+      ttlMs: 5_000,
+      negativeTtlMs: 5_000,
+      staleTtlMs: 60_000,
+      maxStaleEntries: 2,
+      serveStaleOnError: () => true,
+      validate: (raw) =>
+        raw &&
+        typeof raw === "object" &&
+        typeof (raw as { role?: unknown }).role === "string"
+          ? (raw as { role: string })
+          : undefined,
+    });
+
+    expect(await cache.get("real", async () => ({ role: "admin" }))).toEqual({
+      role: "admin",
+    });
+    // Flood negative keys past maxStaleEntries: real key must remain in stale backup.
+    for (let i = 0; i < 5; i += 1) {
+      expect(await cache.get(`bad-${i}`, async () => null)).toBeNull();
+    }
+    clock.advanceSeconds(6);
+    expect(
+      await cache.get("real", async () => {
+        throw new Error("db_down");
+      }),
+    ).toEqual({ role: "admin" });
+
+    // Corrupt entry in backend fails validation and triggers a live reload.
+    await backend.set(
+      "validated:corrupt",
+      JSON.stringify({ v: { bad: 1 } }),
+      60_000,
+    );
+    expect(await cache.get("corrupt", async () => ({ role: "fresh" }))).toEqual(
+      { role: "fresh" },
+    );
   });
 
   it("fails open when the cache backend rejects", async () => {
@@ -300,9 +350,14 @@ describe("Memory WorkerPresence, NotifyBus & LeaderLock", () => {
     unsub();
     await notify.close();
 
-    const lock = createMemoryLeaderLock();
-    const res = await lock.tryRun("step", 1_000, async () => 42);
+    const lock = createMemoryLeaderLock(clock);
+    const res = await lock.tryRun("step", 1_000, async () => 42, {
+      holdForTtl: true,
+    });
     expect(res).toBe(42);
+    expect(await lock.tryRun("step", 1_000, async () => 99)).toBeNull();
+    clock.advanceSeconds(2);
+    expect(await lock.tryRun("step", 1_000, async () => 99)).toBe(99);
   });
 });
 
@@ -403,6 +458,19 @@ describe("Redis/Valkey EphemeralRuntime (live Valkey 8 + Postgres)", () => {
       expect(
         (await presB.listOnline("train", clock.now())).map((w) => w.id).sort(),
       ).toEqual(["gpu-a", "gpu-b"]);
+
+      // A worker reconnecting after >24h idle must NOT be pruned by its own seeWorker call.
+      clock.advanceSeconds(90_000);
+      await presA.seeWorker({
+        id: "gpu-a",
+        kinds: ["train"],
+        device: "gpu",
+        gpuMemoryGb: 24,
+        now: clock.now(),
+      });
+      expect(
+        (await presB.listOnline("train", clock.now())).map((w) => w.id),
+      ).toEqual(["gpu-a"]);
 
       await presA.recordJobStats(
         "run_live",

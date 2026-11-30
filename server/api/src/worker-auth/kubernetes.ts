@@ -10,13 +10,14 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
+import { z } from "zod";
 
 import {
   MemoryCacheBackend,
   ReadThroughCache,
   type CacheBackend,
 } from "../cache/index.js";
-import type { JobKind } from "../contracts.js";
+import { JOB_KINDS, type JobKind } from "../contracts.js";
 import type { Clock } from "../clock.js";
 import { b64json } from "../cloud/jwt.js";
 import { ApiError } from "../errors.js";
@@ -192,6 +193,13 @@ export const createKubernetesWorkerAuth = (options: {
   let inFlight = 0;
   const warned = new Set<string>();
 
+  const CachedWorkerPrincipalSchema = z.object({
+    kinds: z.array(z.enum(JOB_KINDS)),
+    mode: z.literal("kubernetes"),
+    identity: z.string(),
+    expiresAt: z.string().optional(),
+  });
+
   const cache = new ReadThroughCache<WorkerPrincipal>({
     namespace: "k8s-token-review",
     backend:
@@ -205,20 +213,31 @@ export const createKubernetesWorkerAuth = (options: {
     expiresAt: (principal) => principal.expiresAt?.getTime() ?? null,
     serialize: (principal) =>
       JSON.stringify({
-        ...principal,
-        expiresAt: principal.expiresAt?.toISOString(),
+        kinds: principal.kinds,
+        mode: principal.mode,
+        identity: principal.identity,
+        ...(principal.expiresAt !== undefined
+          ? { expiresAt: principal.expiresAt.toISOString() }
+          : {}),
       }),
     deserialize: (raw) => {
       try {
-        const parsed = JSON.parse(raw) as WorkerPrincipal & {
-          expiresAt?: string;
-        };
+        const parsed = CachedWorkerPrincipalSchema.safeParse(JSON.parse(raw));
+        if (!parsed.success) return undefined;
+
+        const expiresAt =
+          parsed.data.expiresAt !== undefined
+            ? new Date(parsed.data.expiresAt)
+            : undefined;
+        if (expiresAt !== undefined && !Number.isFinite(expiresAt.getTime())) {
+          return undefined;
+        }
 
         return {
-          ...parsed,
-          ...(parsed.expiresAt !== undefined
-            ? { expiresAt: new Date(parsed.expiresAt) }
-            : {}),
+          kinds: parsed.data.kinds,
+          mode: parsed.data.mode,
+          identity: parsed.data.identity,
+          ...(expiresAt !== undefined ? { expiresAt } : {}),
         };
       } catch {
         return undefined;

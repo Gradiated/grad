@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 
 import type { AuthPrincipal } from "../adapters.js";
 import {
@@ -517,11 +518,24 @@ export const createTrainerService = (
   },
 ): TrainerService => {
   const { store, storage, clock, catalog, settings } = deps;
+  const CachedChunkLeaseSchema = z.object({
+    kind: z.enum(["train", "import", "eval", "trainer"]),
+    worker_id: z.string().nullable(),
+    worker_key: z.string().nullable(),
+    attempt: z.number().int(),
+    op_status: z.enum(["queued", "running", "done", "failed"]),
+    op_attempt: z.number().int().nullable(),
+  });
   const chunkLeaseCache = new ReadThroughCache<ChunkLeaseEntry>({
     namespace: "trainer-chunk-lease",
     backend: cacheBackend ?? new MemoryCacheBackend({ clock }),
     clock,
     ttlMs: CHUNK_LEASE_CACHE_TTL_MS,
+    validate: (raw) => {
+      const parsed = CachedChunkLeaseSchema.safeParse(raw);
+
+      return parsed.success ? parsed.data : undefined;
+    },
   });
 
   const notifyStreamEof = async (opId: string, trainerId: string) => {
@@ -1684,38 +1698,35 @@ export const createTrainerService = (
     },
 
     postOpChunks: async (principal, id, opId, body) => {
-      const lease = await chunkLeaseCache.get(`${id}:${opId}`, async () => {
+      const cacheKey = `${id}:${opId}`;
+      const cached = await chunkLeaseCache.getOrNull(cacheKey);
+      if (
+        cached &&
+        cached.worker_id === body.worker_id &&
+        cached.attempt === body.attempt &&
+        cached.op_status === "running" &&
+        cached.op_attempt === body.attempt
+      ) {
+        leased(principal, id, cached, body);
+      } else {
         const job = await store.jobs.getById(id);
-        if (!job) return null;
-        const op = await store.trainers.getOp(id, opId);
-        if (!op) throw notFound("trainer_op", opId);
-        if (op.status !== "running") return null;
-
-        return {
-          kind: job.kind,
-          worker_id: job.worker_id,
-          worker_key: job.worker_key,
-          attempt: job.attempt,
-          op_status: op.status,
-          op_attempt: op.attempt,
-        };
-      });
-
-      if (!lease) {
-        // Re-check live state so missing job -> 404, bad lease -> 409, non-running op -> { accepted: 0 }.
-        leased(principal, id, await store.jobs.getById(id), body);
+        leased(principal, id, job, body);
         const op = await store.trainers.getOp(id, opId);
         if (!op) throw notFound("trainer_op", opId);
         if (op.status !== "running" || op.attempt !== body.attempt) {
+          if (cached) await chunkLeaseCache.invalidate(cacheKey);
+
           return { accepted: 0 };
         }
-      } else {
-        leased(principal, id, lease, body);
-        if (
-          lease.op_status !== "running" ||
-          lease.op_attempt !== body.attempt
-        ) {
-          return { accepted: 0 };
+        if (job) {
+          await chunkLeaseCache.set(cacheKey, {
+            kind: job.kind,
+            worker_id: job.worker_id,
+            worker_key: job.worker_key,
+            attempt: job.attempt,
+            op_status: op.status,
+            op_attempt: op.attempt,
+          });
         }
       }
 
@@ -2144,13 +2155,14 @@ export const createTrainerService = (
         return { accepted: false };
       }
       if (body.status === "requeue") {
-        return {
-          accepted: await store.trainers.requeueSampleOp(
-            id,
-            opId,
-            body.attempt,
-          ),
-        };
+        const accepted = await store.trainers.requeueSampleOp(
+          id,
+          opId,
+          body.attempt,
+        );
+        if (accepted) await chunkLeaseCache.invalidate(`${id}:${opId}`);
+
+        return { accepted };
       }
       const result: Record<string, unknown> | null =
         body.status === "done"
@@ -2249,9 +2261,10 @@ export const createTrainerService = (
       if (op.status === "done" || op.status === "failed")
         return { accepted: false };
       if (body.status === "requeue") {
-        return {
-          accepted: await store.trainers.requeueOp(id, seq, body.attempt),
-        };
+        const accepted = await store.trainers.requeueOp(id, seq, body.attempt);
+        if (accepted) await chunkLeaseCache.invalidate(`${id}:${op.id}`);
+
+        return { accepted };
       }
 
       let result: Record<string, unknown> | null =

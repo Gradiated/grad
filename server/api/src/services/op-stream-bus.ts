@@ -56,7 +56,6 @@ export const DEFAULT_OP_STREAM_READ_COUNT = 64;
 export const DEFAULT_MEMORY_MAX_OPS = 4_096;
 
 const STREAM_KEY_PREFIX = "grad:op-stream:";
-const STATE_KEY_PREFIX = "grad:op-stream-seq:";
 const REDIS_STREAM_ID_RE = /^(\d{1,20})-(\d{1,20})$/;
 const UINT64_MAX = 0xffff_ffff_ffff_ffffn;
 const MAX_IDLE_READERS = 16;
@@ -262,27 +261,15 @@ export const createMemoryOpStreamBus = (
         buckets.delete(opId);
         bucket = undefined;
       }
-      if (!bucket) {
-        if (buckets.size >= maxOps) {
-          sweepExpired();
-          while (buckets.size >= maxOps) {
-            const oldest = buckets.keys().next().value;
-            if (oldest === undefined) break;
-            buckets.delete(oldest);
-          }
-        }
-        bucket = {
-          entries: [],
-          nextSeq: 0,
-          maxClientSeq: 0,
-          acceptedCount: 0,
-          expiresAt: t + ttlMs,
-        };
-      } else {
-        buckets.delete(opId);
-        bucket.expiresAt = t + ttlMs;
-      }
-      buckets.set(opId, bucket);
+
+      const existing = bucket !== undefined;
+      const target: MemoryBucket = bucket ?? {
+        entries: [],
+        nextSeq: 0,
+        maxClientSeq: 0,
+        acceptedCount: 0,
+        expiresAt: t + ttlMs,
+      };
 
       const ids: string[] = [];
       const tracked =
@@ -298,47 +285,59 @@ export const createMemoryOpStreamBus = (
             const chunk = chunks[i];
             if (
               !chunk ||
-              seq <= bucket.maxClientSeq ||
+              seq <= target.maxClientSeq ||
               (maxChunks !== undefined && seq > maxChunks)
             ) {
               continue;
             }
-            bucket.nextSeq += 1;
-            const id = String(bucket.nextSeq);
-            bucket.entries.push({ id, chunk });
+            target.nextSeq += 1;
+            const id = String(target.nextSeq);
+            target.entries.push({ id, chunk });
             ids.push(id);
-            bucket.maxClientSeq = seq;
-            bucket.acceptedCount += 1;
+            target.maxClientSeq = seq;
+            target.acceptedCount += 1;
           }
         } else {
           for (const chunk of chunks) {
-            if (maxChunks !== undefined && bucket.acceptedCount >= maxChunks) {
+            if (maxChunks !== undefined && target.acceptedCount >= maxChunks) {
               break;
             }
-            bucket.nextSeq += 1;
-            const id = String(bucket.nextSeq);
-            bucket.entries.push({ id, chunk });
+            target.nextSeq += 1;
+            const id = String(target.nextSeq);
+            target.entries.push({ id, chunk });
             ids.push(id);
-            bucket.acceptedCount += 1;
-            bucket.maxClientSeq = Math.max(
-              bucket.maxClientSeq,
-              bucket.acceptedCount,
+            target.acceptedCount += 1;
+            target.maxClientSeq = Math.max(
+              target.maxClientSeq,
+              target.acceptedCount,
             );
           }
         }
       } else {
         for (const chunk of chunks) {
-          bucket.nextSeq += 1;
-          const id = String(bucket.nextSeq);
-          bucket.entries.push({ id, chunk });
+          target.nextSeq += 1;
+          const id = String(target.nextSeq);
+          target.entries.push({ id, chunk });
           ids.push(id);
         }
       }
 
       if (ids.length === 0) return [];
 
-      if (bucket.entries.length > maxLen) {
-        bucket.entries = bucket.entries.slice(bucket.entries.length - maxLen);
+      if (!existing && buckets.size >= maxOps) {
+        sweepExpired();
+        while (buckets.size >= maxOps) {
+          const oldest = buckets.keys().next().value;
+          if (oldest === undefined) break;
+          buckets.delete(oldest);
+        }
+      }
+      if (existing) buckets.delete(opId);
+      target.expiresAt = t + ttlMs;
+      buckets.set(opId, target);
+
+      if (target.entries.length > maxLen) {
+        target.entries = target.entries.slice(target.entries.length - maxLen);
       }
       emitter.emit(opId);
 
@@ -454,6 +453,7 @@ export const createRedisOpStreamBus = (
       candidate.disconnect(false);
     }
     const reader = client.duplicate({
+      commandTimeout: undefined,
       maxRetriesPerRequest: 1,
       enableOfflineQueue: true,
       retryStrategy: () => null,
@@ -473,7 +473,7 @@ export const createRedisOpStreamBus = (
   };
 
   const keyOf = (opId: string): string => `${keyPrefix}${opId}`;
-  const stateKeyOf = (opId: string): string => `${STATE_KEY_PREFIX}${opId}`;
+  const stateKeyOf = (opId: string): string => `${keyPrefix}seq:${opId}`;
 
   return {
     append: async (opId, chunks, appendOptions) => {
@@ -575,15 +575,23 @@ export const createRedisOpStreamBus = (
         }
       }
 
+      const effectiveBlockMs = Math.max(1, Math.floor(blockMs));
       const reader = acquireReader();
       activeReaders.add(reader);
       let aborted = false;
+      let timedOut = false;
       const onAbort = () => {
         aborted = true;
         activeReaders.delete(reader);
         reader.disconnect(false);
       };
       signal?.addEventListener("abort", onAbort, { once: true });
+      const guard = setTimeout(() => {
+        timedOut = true;
+        activeReaders.delete(reader);
+        reader.disconnect(false);
+      }, effectiveBlockMs + 5_000);
+      guard.unref();
 
       try {
         if (closed || signal?.aborted) {
@@ -595,19 +603,20 @@ export const createRedisOpStreamBus = (
           "COUNT",
           readCount,
           "BLOCK",
-          Math.max(1, Math.floor(blockMs)),
+          effectiveBlockMs,
           "STREAMS",
           key,
           cursor,
         )) as RawXReadResponse;
-        releaseReader(reader, !aborted);
+        releaseReader(reader, !aborted && !timedOut);
 
-        return aborted || closed ? [] : parseXReadEntries(raw);
+        return aborted || timedOut || closed ? [] : parseXReadEntries(raw);
       } catch (error) {
         releaseReader(reader, false);
-        if (aborted || closed || signal?.aborted) return [];
+        if (aborted || timedOut || closed || signal?.aborted) return [];
         throw sanitizeRedisError(error);
       } finally {
+        clearTimeout(guard);
         signal?.removeEventListener("abort", onAbort);
       }
     },

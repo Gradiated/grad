@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import type { Redis } from "ioredis";
 
+import type { Clock } from "../clock.js";
 import { log } from "../telemetry/log.js";
 import { sanitizeRedisError } from "./backend.js";
 
@@ -34,28 +35,41 @@ end
 return 0
 `;
 
-/** Single-replica in-memory lock: always acquires immediately. */
-export const createMemoryLeaderLock = (): LeaderLock => {
-  const held = new Set<string>();
+/** Single-replica in-memory lock matching `RedisLeaderLock` TTL and `holdForTtl` semantics. */
+export const createMemoryLeaderLock = (
+  clock: Pick<Clock, "now"> = { now: () => new Date() },
+): LeaderLock => {
+  const held = new Map<string, { token: string; expiresAtMs: number }>();
 
-  const tryAcquire: LeaderLock["tryAcquire"] = async (name) => {
-    if (held.has(name)) return null;
-    held.add(name);
+  const tryAcquire: LeaderLock["tryAcquire"] = async (name, ttlMs) => {
+    const nowMs = clock.now().getTime();
+    const existing = held.get(name);
+    if (existing && existing.expiresAtMs > nowMs) return null;
+
+    const token = randomUUID();
+    held.set(name, {
+      token,
+      expiresAtMs: nowMs + Math.max(1, Math.floor(ttlMs)),
+    });
 
     return async () => {
-      held.delete(name);
+      if (held.get(name)?.token === token) {
+        held.delete(name);
+      }
     };
   };
 
   return {
     tryAcquire,
-    tryRun: async (name, ttlMs, fn) => {
+    tryRun: async (name, ttlMs, fn, options) => {
       const release = await tryAcquire(name, ttlMs);
       if (!release) return null;
       try {
         return await fn();
       } finally {
-        await release();
+        if (!options?.holdForTtl) {
+          await release();
+        }
       }
     },
   };

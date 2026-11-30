@@ -69,6 +69,7 @@ const main = async () => {
     tracing: tracing ? "otlp" : "off",
     worker_auth: env.workerAuth.modes.join(","),
     internal: internalPort !== undefined ? `:${internalPort}` : "off",
+    ephemeral: env.REDIS_URL ? "redis" : "memory",
     op_stream: env.REDIS_URL ? "redis" : "memory",
     ui: deps.ui ? `http://${env.HOST}:${env.PORT}/` : "disabled",
   });

@@ -27,6 +27,8 @@ export interface ReadThroughCacheOptions<V> {
   serialize?: ((value: V) => string) | undefined;
   /** Custom value deserializer (returning `undefined` treats the entry as corrupt/miss). */
   deserialize?: ((raw: string) => V | undefined) | undefined;
+  /** Optional runtime validator for default JSON-encoded values (returning `undefined` treats the entry as corrupt/miss). */
+  validate?: ((value: unknown) => V | undefined) | undefined;
   onHit?: (() => void) | undefined;
   onMiss?: (() => void) | undefined;
   onStale?: (() => void) | undefined;
@@ -68,6 +70,7 @@ export class ReadThroughCache<V> {
   private readonly maxStaleEntries: number;
   private readonly serialize: ((value: V) => string) | undefined;
   private readonly deserialize: ((raw: string) => V | undefined) | undefined;
+  private readonly validate: ((value: unknown) => V | undefined) | undefined;
   private readonly onHit: (() => void) | undefined;
   private readonly onMiss: (() => void) | undefined;
   private readonly onStale: (() => void) | undefined;
@@ -77,6 +80,8 @@ export class ReadThroughCache<V> {
     { promise: Promise<V | null>; invalidated: boolean }
   >();
   private readonly stale = new Map<string, StaleRecord<V>>();
+  /** Kept separate from `stale` so negative floods cannot evict positive failover entries. */
+  private readonly staleNegative = new Map<string, number>();
 
   constructor(options: ReadThroughCacheOptions<V>) {
     this.namespace = options.namespace;
@@ -91,6 +96,7 @@ export class ReadThroughCache<V> {
     this.maxStaleEntries = options.maxStaleEntries ?? DEFAULT_MAX_STALE_ENTRIES;
     this.serialize = options.serialize;
     this.deserialize = options.deserialize;
+    this.validate = options.validate;
     this.onHit = options.onHit;
     this.onMiss = options.onMiss;
     this.onStale = options.onStale;
@@ -124,8 +130,21 @@ export class ReadThroughCache<V> {
 
     if (this.deserialize) {
       if (typeof parsed.v !== "string") return undefined;
+      try {
+        return this.deserialize(parsed.v);
+      } catch {
+        return undefined;
+      }
+    }
 
-      return this.deserialize(parsed.v);
+    if (parsed.v === undefined || parsed.v === null) return undefined;
+
+    if (this.validate) {
+      try {
+        return this.validate(parsed.v);
+      } catch {
+        return undefined;
+      }
     }
 
     return parsed.v as V;
@@ -151,6 +170,25 @@ export class ReadThroughCache<V> {
   ): void => {
     if (this.staleTtlMs <= 0) return;
 
+    if (value === null) {
+      this.stale.delete(key);
+      if (this.negativeTtlMs <= 0) {
+        this.staleNegative.delete(key);
+
+        return;
+      }
+      this.staleNegative.delete(key);
+      this.staleNegative.set(key, nowMs + this.staleTtlMs);
+      while (this.staleNegative.size > this.maxStaleEntries) {
+        const oldest = this.staleNegative.keys().next().value;
+        if (oldest === undefined) break;
+        this.staleNegative.delete(oldest);
+      }
+
+      return;
+    }
+
+    this.staleNegative.delete(key);
     this.stale.delete(key);
     this.stale.set(key, {
       value,
@@ -167,17 +205,30 @@ export class ReadThroughCache<V> {
 
   private readStale = (key: string, nowMs: number): V | null | undefined => {
     const entry = this.stale.get(key);
-    if (!entry) return undefined;
-    if (entry.staleUntil <= nowMs) {
-      this.stale.delete(key);
+    if (entry) {
+      if (entry.staleUntil <= nowMs) {
+        this.stale.delete(key);
+
+        return undefined;
+      }
+      if (entry.hardExpiresAt !== null && entry.hardExpiresAt <= nowMs) {
+        this.stale.delete(key);
+
+        return null;
+      }
+
+      return entry.value;
+    }
+
+    const negUntil = this.staleNegative.get(key);
+    if (negUntil === undefined) return undefined;
+    if (negUntil <= nowMs) {
+      this.staleNegative.delete(key);
 
       return undefined;
     }
-    if (entry.hardExpiresAt !== null && entry.hardExpiresAt <= nowMs) {
-      return null;
-    }
 
-    return entry.value;
+    return null;
   };
 
   /** Reads the cache without calling any loader (`undefined` on miss, `null` on negative hit). */
@@ -199,14 +250,20 @@ export class ReadThroughCache<V> {
           : this.ttlMs
         : this.negativeTtlMs);
 
-    if (value === null && baseTtl <= 0) {
-      this.stale.delete(key);
+    if (value === null) {
+      this.rememberStale(key, null, null, nowMs);
+      if (baseTtl <= 0) return;
+
+      await this.backend.set(
+        this.fullKey(key),
+        this.encode(null, null),
+        baseTtl,
+      );
 
       return;
     }
 
-    const hardExpiresAt =
-      value !== null && this.expiresAt ? this.expiresAt(value) : null;
+    const hardExpiresAt = this.expiresAt ? this.expiresAt(value) : null;
 
     this.rememberStale(key, value, hardExpiresAt, nowMs);
 
@@ -290,8 +347,12 @@ export class ReadThroughCache<V> {
   /** Removes a single key from the backing store and local stale map. */
   invalidate = async (key: string): Promise<void> => {
     const active = this.inFlight.get(key);
-    if (active) active.invalidated = true;
+    if (active) {
+      active.invalidated = true;
+      this.inFlight.delete(key);
+    }
     this.stale.delete(key);
+    this.staleNegative.delete(key);
     await this.backend.del(this.fullKey(key));
   };
 
@@ -300,8 +361,12 @@ export class ReadThroughCache<V> {
     if (keys.length === 0) return;
     for (const key of keys) {
       const active = this.inFlight.get(key);
-      if (active) active.invalidated = true;
+      if (active) {
+        active.invalidated = true;
+        this.inFlight.delete(key);
+      }
       this.stale.delete(key);
+      this.staleNegative.delete(key);
     }
     await this.backend.del(...keys.map(this.fullKey));
   };
@@ -309,5 +374,6 @@ export class ReadThroughCache<V> {
   /** Clears local stale state (useful in tests). */
   clearLocal = (): void => {
     this.stale.clear();
+    this.staleNegative.clear();
   };
 }

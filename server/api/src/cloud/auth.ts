@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 
 import type { AuthAdapter, AuthPrincipal } from "../adapters.js";
 import {
@@ -44,6 +45,20 @@ interface CloudAuthOptions {
 type CloudAuthCached =
   | { kind: "ok"; principal: AuthPrincipal; keyExpiresAtMs: number | null }
   | { kind: "suspended" };
+
+const CachedCloudAuthSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("ok"),
+    principal: z.object({
+      kind: z.literal("workspace"),
+      workspaceId: z.string(),
+      actor: z.string(),
+      scopes: z.array(z.string()),
+    }),
+    keyExpiresAtMs: z.number().nullable(),
+  }),
+  z.object({ kind: z.literal("suspended") }),
+]);
 
 const keySuspended = () =>
   new ApiError(
@@ -121,6 +136,11 @@ export const createCloudAuth = (options: CloudAuthOptions): AuthAdapter => {
     maxStaleEntries: maxEntries,
     serveStaleOnError: isUnavailable,
     expiresAt: (entry) => (entry.kind === "ok" ? entry.keyExpiresAtMs : null),
+    validate: (raw) => {
+      const parsed = CachedCloudAuthSchema.safeParse(raw);
+
+      return parsed.success ? (parsed.data as CloudAuthCached) : undefined;
+    },
     onHit: () => metrics.authCache.inc({ mode: "cloud_key", result: "hit" }),
     onMiss: () => metrics.authCache.inc({ mode: "cloud_key", result: "miss" }),
     onStale: () => metrics.cloudAuthLookups.inc({ result: "stale" }),

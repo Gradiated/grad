@@ -47,31 +47,35 @@ export const createTrainerSignals = (notify: NotifyBus): TrainerSignals => {
     waitFor: async (trainerId, timeoutMs, check, signal) => {
       if (signal?.aborted || closed) return null;
       const deadline = Date.now() + timeoutMs;
-      for (;;) {
-        if (signal?.aborted || closed) return null;
-        let wake = () => undefined as void;
-        const woken = new Promise<void>((resolve) => {
-          wake = resolve;
+
+      const waiter: Waiter = { woke: false, wake: () => undefined };
+      const onAbort = () => {
+        waiter.woke = true;
+        waiter.wake();
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      let set = waiters.get(trainerId);
+      if (!set) {
+        set = new Set<Waiter>();
+        waiters.set(trainerId, set);
+        const unsub = notify.subscribe("trainer", trainerId, () => {
+          wakeAll(trainerId);
         });
-        const waiter: Waiter = { woke: false, wake: () => wake() };
-        const onAbort = () => {
-          waiter.woke = true;
-          waiter.wake();
-        };
-        signal?.addEventListener("abort", onAbort, { once: true });
+        topicUnsubs.set(trainerId, unsub);
+      }
+      set.add(waiter);
 
-        let set = waiters.get(trainerId);
-        if (!set) {
-          set = new Set<Waiter>();
-          waiters.set(trainerId, set);
-          const unsub = notify.subscribe("trainer", trainerId, () => {
-            wakeAll(trainerId);
+      try {
+        for (;;) {
+          if (signal?.aborted || closed) return null;
+          let wake = () => undefined as void;
+          const woken = new Promise<void>((resolve) => {
+            wake = resolve;
           });
-          topicUnsubs.set(trainerId, unsub);
-        }
-        set.add(waiter);
+          waiter.woke = false;
+          waiter.wake = () => wake();
 
-        try {
           // Registered before the check, so a notification during it is not lost.
           const answer = await check();
           if (answer !== null) return answer;
@@ -95,15 +99,15 @@ export const createTrainerSignals = (notify: NotifyBus): TrainerSignals => {
             ]);
             clearTimeout(timer);
           }
-        } finally {
-          signal?.removeEventListener("abort", onAbort);
-          set.delete(waiter);
-          if (set.size === 0) {
-            waiters.delete(trainerId);
-            const unsub = topicUnsubs.get(trainerId);
-            topicUnsubs.delete(trainerId);
-            unsub?.();
-          }
+        }
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+        set.delete(waiter);
+        if (set.size === 0) {
+          waiters.delete(trainerId);
+          const unsub = topicUnsubs.get(trainerId);
+          topicUnsubs.delete(trainerId);
+          unsub?.();
         }
       }
     },

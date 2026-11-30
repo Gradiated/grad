@@ -92,13 +92,23 @@ export const createServices = (deps: AppDependencies): Services => {
     checkpoints,
     secrets,
   });
+  const ownsEphemeral = deps.ephemeral === undefined;
   const ephemeral =
     deps.ephemeral ??
     createEphemeralRuntime({
       clock: deps.clock,
       opStreamBus: deps.opStreamBus,
     });
-  const trainerSignals = createTrainerSignals(ephemeral.notify);
+  const baseSignals = createTrainerSignals(ephemeral.notify);
+  const trainerSignals: TrainerSignals = ownsEphemeral
+    ? {
+        waitFor: baseSignals.waitFor,
+        close: async () => {
+          await baseSignals.close();
+          await ephemeral.close();
+        },
+      }
+    : baseSignals;
   const opStreamBus = deps.opStreamBus ?? ephemeral.opStreamBus;
   const trainers = createTrainerService(deps, {
     uploads,
@@ -120,6 +130,23 @@ export const createServices = (deps: AppDependencies): Services => {
           backend: ephemeral.cache,
           clock: deps.clock,
           ttlMs: 10_000,
+          validate: (raw) => {
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+              return undefined;
+            }
+            const candidate = raw as Record<string, unknown>;
+            if (
+              !Array.isArray(candidate.jobs) ||
+              !Array.isArray(candidate.queue) ||
+              !Array.isArray(candidate.workers) ||
+              !Array.isArray(candidate.workerStats) ||
+              typeof candidate.unfit !== "number"
+            ) {
+              return undefined;
+            }
+
+            return candidate as unknown as TelemetrySnapshot;
+          },
         })
       : undefined;
   const telemetry = createTelemetrySampler(deps.store, {

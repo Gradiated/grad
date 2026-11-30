@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { z } from "zod";
 
 import { hashApiKey } from "../../adapters.js";
 import {
@@ -7,6 +8,7 @@ import {
   type CacheBackend,
 } from "../../cache/index.js";
 import type { Clock } from "../../clock.js";
+import { ApiKeyScopeSchema } from "../../contracts.js";
 import { newId } from "../../ids.js";
 import type {
   ApiKeyRepository,
@@ -45,6 +47,14 @@ const tally = (
 
 const API_KEY_CACHE_TTL_MS = 30_000;
 const API_KEY_NEGATIVE_TTL_MS = 5_000;
+export const API_KEY_CACHE_NAMESPACE = "api-key";
+
+const CachedApiKeySchema = z.object({
+  id: z.string(),
+  workspace_id: z.string(),
+  name: z.string(),
+  scopes: z.array(ApiKeyScopeSchema),
+});
 
 export const createApiKeyRepository = (
   db: Db,
@@ -52,11 +62,16 @@ export const createApiKeyRepository = (
   cacheBackend?: CacheBackend,
 ): ApiKeyRepository => {
   const keyCache = new ReadThroughCache<KeyLookupResult>({
-    namespace: "api-key",
+    namespace: API_KEY_CACHE_NAMESPACE,
     backend: cacheBackend ?? new MemoryCacheBackend({ clock }),
     clock,
     ttlMs: API_KEY_CACHE_TTL_MS,
     negativeTtlMs: API_KEY_NEGATIVE_TTL_MS,
+    validate: (raw) => {
+      const parsed = CachedApiKeySchema.safeParse(raw);
+
+      return parsed.success ? parsed.data : undefined;
+    },
   });
 
   return {

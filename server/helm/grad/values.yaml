@@ -30,7 +30,7 @@ secrets:
   #   cloud-auth-database-url  AUTH_MODE=cloud: read-only URL (role grad_auth_reader) of the product DB's auth view
   #   cloud-gateway-token   Cloud evals: the gateway service credential (eval workers only)
   #   metrics-token         bearer token for /metrics and /metrics/queue (metrics.requireToken)
-  #   redis-url             optional Redis/Valkey URL for cross-replica trainer SSE (`REDIS_URL`)
+  #   redis-url             optional Redis/Valkey URL for ephemeral state, caches, pub/sub, and trainer SSE (`REDIS_URL`)
   #   orchestrator-keys-json  workers.auth with lease: GRAD_ORCHESTRATOR_KEYS_JSON, who may mint lease tokens
   #                         [{"label": "gpu-fleet", "sha256": "<hex of the key>", "kinds": ["train"]}]
   #   aws-access-key-id / aws-secret-access-key   static S3 keys (SeaweedFS, MinIO, R2); omit them with Pod Identity or IRSA
@@ -78,9 +78,11 @@ database:
     # the chart puts it in the ConfigMap <release>-grad-postgres-ca.
     pem: ""
 
-# Optional Redis / Valkey Streams backend for cross-replica trainer SSE token
-# streaming (`GET /v1/trainers/{id}/ops/{op_id}/stream`). When unset, each API
-# replica uses an in-memory stream bus (sufficient for single-replica deploys).
+# Redis / Valkey backend for ephemeral state (worker presence, heartbeat stats),
+# read-through caches, cross-replica pub/sub wake-ups, maintenance leader locks,
+# and trainer SSE token streaming. Required for multi-replica API deployments;
+# when unset, each API replica falls back to in-process memory (single-replica only).
+# Operate Redis/Valkey as a trusted internal store (TLS + AUTH + NetworkPolicy).
 redis:
   # Plain URL (e.g. redis://valkey.training.svc:6379). For URLs with a password,
   # prefer redis.existingSecret or secrets.redisUrl instead.
