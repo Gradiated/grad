@@ -440,8 +440,11 @@ describe("interactive checkpoint chat playground", () => {
     await click(container.querySelector('[aria-label="Close token inspector"]'));
     expect(container.querySelector(".lp-inspector")).toBeNull();
 
-    // Switching target while active offers cleanup; Close & switch closes old trainer.
+    // Switching to same base model hot-swaps in place without closing; switching to a different base model offers cleanup.
     await click(byText(container, ".segmented button", "Model"));
+    await waitFor(() => expect(container.textContent).toContain("Warm hot-swap"));
+    expect(closedIds).toEqual([]);
+    await selectVal(container.querySelector<HTMLSelectElement>('select[aria-label="Target model"]'), "qwen/qwen3-32b-eval");
     await waitFor(() => expect(container.textContent).toContain("Close it before switching"));
     await click(byText(container, "button", "Close & switch"));
     await waitFor(() => expect(closedIds).toEqual(["trn_pg_a"]));

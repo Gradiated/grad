@@ -17,6 +17,16 @@ export default defineConfig({
     assetsInlineLimit: 0,
     sourcemap: false,
     target: "es2022",
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: "react", test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
+            { name: "uplot", test: /node_modules[\\/]uplot[\\/]/ },
+          ],
+        },
+      },
+    },
   },
   server: {
     // `pnpm dev` proxies the API to a local grad-server (grad local up or the harness).

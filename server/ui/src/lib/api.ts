@@ -1,7 +1,7 @@
 import { createContext, useContext } from "react";
 
 import { ApiClient, CODEC } from "@sdk/generated/client.js";
-import type { Checkpoint, Run, UpdateCheckpointRequest } from "@sdk/generated/models.js";
+import type { Checkpoint, MediaKind, MediaMime, MediaObject, Run, TrainerOp, UpdateCheckpointRequest } from "@sdk/generated/models.js";
 import { APIError, convertKeys, Transport, type TransportLike } from "@sdk/transport.js";
 
 export { APIError, CODEC, convertKeys };
@@ -29,6 +29,117 @@ export const updateCheckpoint = (api: Pick<Api, "client">, id: string, input: Up
 };
 
 export const isCheckpointExpired = (error: unknown): boolean => error instanceof APIError && (error.status === 410 || error.code === "checkpoint_expired");
+
+/** Uploads a content-addressed image or WAV audio blob via `POST /v1/media`. */
+export const uploadMedia = (
+  api: Pick<Api, "client">,
+  kind: MediaKind,
+  mime: MediaMime,
+  data: string,
+  signal?: AbortSignal,
+): Promise<MediaObject> => api.client.uploadMedia({ kind, mime, data }, signal ? { signal } : undefined);
+
+export interface SampleStreamDelta {
+  seq: number;
+  index: number;
+  deltaText: string;
+  deltaTokens: number[];
+  deltaLogprobs: number[];
+  done: boolean;
+}
+
+export type SampleStreamOutcome =
+  | { kind: "done"; op: TrainerOp }
+  | { kind: "error"; error: { code: string; message: string } }
+  | { kind: "incomplete" };
+
+const raceAbort = <T,>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("Aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+};
+
+/**
+ * Streams incremental token deltas from `GET /v1/trainers/{id}/ops/{op_id}/stream` via
+ * fetch + ReadableStream SSE with `Authorization: Bearer ...` headers (never query keys).
+ * Returns `{ kind: "incomplete" }` if SSE drops or is unavailable so callers can fall back to polling.
+ */
+export const streamSampleOp = async (
+  api: Pick<Api, "client">,
+  trainerId: string,
+  opId: string,
+  onDelta: (delta: SampleStreamDelta) => void,
+  signal?: AbortSignal,
+): Promise<SampleStreamOutcome> => {
+  let lastSeq = 0;
+  const iter = api.client.streamTrainerOp(trainerId, opId, {
+    ...(signal ? { signal } : {}),
+    idleTimeoutMs: 90_000,
+  });
+
+  try {
+    for (;;) {
+      const step = await raceAbort(iter.next(), signal);
+      if (step.done) break;
+      const msg = step.value;
+      if (!msg.data) continue;
+
+      let raw: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(msg.data);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        raw = parsed as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+
+      const ev = msg.event || "delta";
+      if (ev === "delta" || ev === "message") {
+        const seq = msg.id && /^\d+$/.test(msg.id) ? Number(msg.id) : lastSeq + 1;
+        if (seq <= lastSeq) continue;
+        lastSeq = seq;
+        onDelta({
+          seq,
+          index: Number(raw.index ?? 0),
+          deltaText: typeof raw.delta_text === "string" ? raw.delta_text : "",
+          deltaTokens: Array.isArray(raw.delta_tokens) ? raw.delta_tokens.map(Number) : [],
+          deltaLogprobs: Array.isArray(raw.delta_logprobs) ? raw.delta_logprobs.map(Number) : [],
+          done: Boolean(raw.done),
+        });
+      } else if (ev === "done") {
+        return { kind: "done", op: convertKeys(CODEC, "TrainerOp", raw, "decode") as TrainerOp };
+      } else if (ev === "error") {
+        return {
+          kind: "error",
+          error: {
+            code: typeof raw.code === "string" ? raw.code : "op_failed",
+            message: typeof raw.message === "string" ? raw.message : "Sample op failed.",
+          },
+        };
+      }
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return { kind: "incomplete" };
+  } finally {
+    void iter.return().catch(() => {});
+  }
+
+  return { kind: "incomplete" };
+};
 
 /** The generated REST client plus its transport (for the run events stream). */
 export interface Api {

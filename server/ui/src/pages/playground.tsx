@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
-import type { Artifact, ChatMessage, Checkpoint, SampleResult, Tensor, TopLogprob, TrainableModel, Trainer, TrainerSample } from "@sdk/generated/models.js";
+import type { Artifact, ChatMessage, Checkpoint, MediaMime, SampleResult, Tensor, TopLogprob, TrainableModel, Trainer, TrainerOp, TrainerSample } from "@sdk/generated/models.js";
 
 import { IconCheck, IconChevron, IconClose, IconCopy, IconPaperclip, IconPlay, IconPlayground, IconStop } from "../components/icons.js";
 import { Badge, Banner, Card, Empty, ErrorBanner, Segmented, StatusBadge, useToast } from "../components/ui.js";
-import { CODEC, convertKeys, errorMessage, useApi } from "../lib/api.js";
+import { APIError, CODEC, convertKeys, errorMessage, streamSampleOp, uploadMedia, useApi, type Api } from "../lib/api.js";
 import { bytes, compact, int, usd } from "../lib/format.js";
 import { safeUrl, useLocation } from "../lib/router.js";
 
@@ -27,9 +27,11 @@ export interface CheckpointOption {
 export interface PlaygroundAttachment {
   id: string;
   kind: "image" | "audio";
+  mime?: MediaMime | undefined;
   name: string;
   size: number;
   previewUrl?: string | undefined;
+  mediaId?: string | undefined;
   part: Record<string, unknown>;
 }
 
@@ -51,6 +53,8 @@ export interface TokenEntry {
 
 export interface SlotReply {
   loading: boolean;
+  streaming?: boolean | undefined;
+  stopped?: boolean | undefined;
   error?: string | undefined;
   content: string;
   thinking: string | null;
@@ -77,7 +81,7 @@ const AUDIO_MIMES = new Set(["audio/wav", "audio/x-wav", "audio/wave", "audio/vn
 /** Validates a local image (PNG/JPEG/WebP <= 5 MiB) or audio (WAV <= 10 MiB) attachment. */
 export const validateAttachment = (
   file: Pick<File, "name" | "type" | "size">,
-): { ok: true; kind: "image" | "audio"; mime: string } | { ok: false; error: string } => {
+): { ok: true; kind: "image" | "audio"; mime: MediaMime } | { ok: false; error: string } => {
   const lower = file.name.toLowerCase();
   const mime = file.type.toLowerCase();
   const opaqueMime = !mime || mime === "application/octet-stream";
@@ -92,7 +96,13 @@ export const validateAttachment = (
     if (file.size > MAX_IMAGE_BYTES) {
       return { ok: false, error: `${file.name} is ${bytes(file.size)}; images must be at most 5 MB.` };
     }
-    const resolved = IMAGE_MIMES.has(mime) ? mime : lower.endsWith(".png") ? "image/png" : lower.endsWith(".webp") ? "image/webp" : "image/jpeg";
+    const resolved: MediaMime = IMAGE_MIMES.has(mime)
+      ? (mime as MediaMime)
+      : lower.endsWith(".png")
+        ? "image/png"
+        : lower.endsWith(".webp")
+          ? "image/webp"
+          : "image/jpeg";
     return { ok: true, kind: "image", mime: resolved };
   }
 
@@ -126,6 +136,7 @@ export const readAttachment = (file: File): Promise<PlaygroundAttachment> =>
         resolve({
           id,
           kind: "image",
+          mime: check.mime,
           name: file.name,
           size: file.size,
           previewUrl: normalizedUrl,
@@ -136,6 +147,7 @@ export const readAttachment = (file: File): Promise<PlaygroundAttachment> =>
       resolve({
         id,
         kind: "audio",
+        mime: check.mime,
         name: file.name,
         size: file.size,
         part: { type: "input_audio", input_audio: { data: base64, format: "wav" } },
@@ -143,6 +155,57 @@ export const readAttachment = (file: File): Promise<PlaygroundAttachment> =>
     };
     reader.readAsDataURL(file);
   });
+
+const inlineBase64Of = (att: PlaygroundAttachment): string => {
+  if (att.kind === "image") {
+    const url = (att.part.image_url as { url?: unknown } | undefined)?.url;
+    if (typeof url === "string") {
+      const comma = url.indexOf(",");
+      return comma >= 0 ? url.slice(comma + 1) : "";
+    }
+    return "";
+  }
+  const data = (att.part.input_audio as { data?: unknown } | undefined)?.data;
+  return typeof data === "string" ? data : "";
+};
+
+/**
+ * Validates, reads, and uploads a local image/WAV attachment once via `POST /v1/media`,
+ * returning a compact `grad://media/<id>` or `media_id` content part. Falls back to inline
+ * base64 when the upload endpoint is unavailable on the server.
+ */
+export const uploadAttachment = async (
+  api: Pick<Api, "client">,
+  file: File,
+  signal?: AbortSignal,
+): Promise<PlaygroundAttachment> => {
+  const att = await readAttachment(file);
+  const base64 = inlineBase64Of(att);
+  const mime: MediaMime = att.mime ?? (att.kind === "audio" ? "audio/wav" : "image/png");
+  if (!base64) return att;
+
+  try {
+    const media = await uploadMedia(api, att.kind, mime, base64, signal);
+    if (att.kind === "image") {
+      return {
+        ...att,
+        mediaId: media.id,
+        part: { type: "image_url", image_url: { url: `grad://media/${media.id}` } },
+      };
+    }
+    return {
+      ...att,
+      mediaId: media.id,
+      part: { type: "input_audio", input_audio: { media_id: media.id, format: "wav" } },
+    };
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    if (err instanceof APIError && (err.status === 400 || err.status === 413 || err.status === 422)) {
+      throw err;
+    }
+    return att;
+  }
+};
 
 /** Separates `<think>...</think>` blocks or explicit `reasoningContent` from the visible assistant reply. */
 export const splitThinking = (content: string, reasoningContent?: string | null): { thinking: string | null; answer: string } => {
@@ -300,6 +363,9 @@ export const PLAYGROUND_EXAMPLES: readonly PlaygroundExample[] = [
 
 export interface PythonSnippetInput {
   target: PlaygroundTarget;
+  baseModel?: string | null | undefined;
+  hotSwapWeights?: string | undefined;
+  attachments?: readonly PlaygroundAttachment[] | undefined;
   systemPrompt: string;
   turns: ChatTurn[];
   draft: string;
@@ -312,23 +378,104 @@ export interface PythonSnippetInput {
   idleTimeoutS: number;
 }
 
-/** Builds a runnable Python snippet for the current Playground state; never embeds session credentials. */
+/** Resolves the base catalog model id for a model, artifact, or checkpoint target when known. */
+export const resolveTargetBaseModel = (
+  target: PlaygroundTarget,
+  artifacts: readonly Artifact[],
+  checkpoints: readonly CheckpointOption[],
+  trainer?: Trainer | null,
+): string | null => {
+  const id = target.id.trim();
+  if (!id) return null;
+  if (target.kind === "model") return id;
+  if (target.kind === "artifact") {
+    const fromList = artifacts.find((a) => a.id === id)?.baseModel;
+    if (fromList) return fromList;
+    return trainer && trainer.fromArtifact === id ? trainer.model : null;
+  }
+  const fromList = checkpoints.find((c) => c.id === id)?.model;
+  if (fromList) return fromList;
+  return trainer && trainer.fromCheckpoint === id ? trainer.model : null;
+};
+
+/** Wire `weights` selector for a Playground target (`"base"`, `"checkpoint:<id>"`, or `"artifact:<id>"`). */
+export const targetWeights = (target: PlaygroundTarget): string => {
+  const id = target.id.trim();
+  if (target.kind === "checkpoint") return `checkpoint:${id}`;
+  if (target.kind === "artifact") return `artifact:${id}`;
+  return "base";
+};
+
+const isSessionActive = (trainer: Trainer | null): boolean => Boolean(trainer && trainer.status !== "closed" && trainer.status !== "failed");
+
+/** True when `target` differs from the warm session's initially loaded weights (requires `weights` hot-swap). */
+export const isHotSwappedTarget = (target: PlaygroundTarget, trainer: Trainer | null): boolean => {
+  if (!trainer || !isSessionActive(trainer)) return false;
+  const id = target.id.trim();
+  if (!id) return false;
+  if (target.kind === "checkpoint") return trainer.fromCheckpoint !== id;
+  if (target.kind === "artifact") return trainer.fromArtifact !== id;
+  return Boolean(trainer.fromCheckpoint || trainer.fromArtifact);
+};
+
+/** True when Compare A/B targets resolve to the same base model and can share Slot A's single warm GPU session. */
+export const canShareWarmSession = (
+  compare: boolean,
+  targetA: PlaygroundTarget,
+  targetB: PlaygroundTarget,
+  artifacts: readonly Artifact[],
+  checkpoints: readonly CheckpointOption[],
+  trainerA: Trainer | null,
+): boolean => {
+  if (!compare) return false;
+  const baseA = resolveTargetBaseModel(targetA, artifacts, checkpoints, trainerA);
+  const baseB = resolveTargetBaseModel(targetB, artifacts, checkpoints, null);
+  return Boolean(baseA && baseB && baseA === baseB);
+};
+
+/** Builds a runnable Phase 11 Python snippet for the current Playground state; never embeds session credentials. */
 export const buildPythonSnippet = (input: PythonSnippetInput): string => {
   const targetId = input.target.id.trim() || "qwen/qwen3-8b";
-  const targetArg = input.target.kind === "checkpoint" ? `checkpoint=${JSON.stringify(targetId)}` : JSON.stringify(targetId);
+  const openBase = input.hotSwapWeights && input.baseModel ? input.baseModel : null;
+  const targetArg = openBase
+    ? JSON.stringify(openBase)
+    : input.target.kind === "checkpoint"
+      ? `checkpoint=${JSON.stringify(targetId)}`
+      : JSON.stringify(targetId);
 
-  const messages: Array<{ role: string; content: string }> = [];
+  const uploads: Array<{ varName: string; kind: "image" | "audio"; name: string }> = [];
+  const registerUpload = (att: Pick<PlaygroundAttachment, "kind" | "name">): string => {
+    const idx = uploads.length + 1;
+    const varName = att.kind === "image" ? `img_${idx}` : `aud_${idx}`;
+    uploads.push({ varName, kind: att.kind, name: att.name });
+    return varName;
+  };
+
+  const formatUserContent = (text: string, atts: readonly PlaygroundAttachment[]): string => {
+    if (atts.length === 0) return JSON.stringify(text);
+    const parts: string[] = [];
+    if (text) parts.push(`{"type": "text", "text": ${JSON.stringify(text)}}`);
+    for (const att of atts) {
+      parts.push(`${registerUpload(att)}.to_content_part()`);
+    }
+    return `[${parts.join(", ")}]`;
+  };
+
+  const messageLines: string[] = [];
+  let hasUserMessage = false;
   if (input.systemPrompt.trim()) {
-    messages.push({ role: "system", content: input.systemPrompt.trim() });
+    messageLines.push(`{"role": "system", "content": ${JSON.stringify(input.systemPrompt.trim())}},`);
   }
   for (const t of input.turns) {
     const reply = t.replies.A;
     if (!reply || reply.loading || reply.error) continue;
-    messages.push({ role: "user", content: t.userText || "(multimodal message)" });
-    messages.push({ role: "assistant", content: reply.content });
+    hasUserMessage = true;
+    messageLines.push(`{"role": "user", "content": ${formatUserContent(t.userText, t.attachments)}},`);
+    messageLines.push(`{"role": "assistant", "content": ${JSON.stringify(reply.content)}},`);
   }
-  if (input.draft.trim() || messages.every((m) => m.role !== "user")) {
-    messages.push({ role: "user", content: input.draft.trim() || "Hello!" });
+  const pendingAtts = input.attachments ?? [];
+  if (input.draft.trim() || pendingAtts.length > 0 || !hasUserMessage) {
+    messageLines.push(`{"role": "user", "content": ${formatUserContent(input.draft.trim() || (pendingAtts.length > 0 ? "" : "Hello!"), pendingAtts)}},`);
   }
 
   const sampleArgs = [
@@ -343,27 +490,54 @@ export const buildPythonSnippet = (input: PythonSnippetInput): string => {
   if (input.topLogprobs > 0) {
     sampleArgs.push(`top_logprobs=${input.topLogprobs}`);
   }
+  if (input.hotSwapWeights) {
+    sampleArgs.push(`weights=${JSON.stringify(input.hotSwapWeights)}`);
+  }
 
-  const formattedMessages = messages.map((m) => `    {"role": ${JSON.stringify(m.role)}, "content": ${JSON.stringify(m.content)}},`).join("\n");
+  const openLine = `    with client.open_sampler(${targetArg}, max_cost_usd=${Math.max(0.01, input.maxCostUsd)}, idle_timeout_s=${Math.min(900, Math.max(30, Math.round(input.idleTimeoutS)))}) as sampler:`;
+  const streamLines = [
+    `        with sampler.sample_stream([{"messages": messages}], ${sampleArgs.join(", ")}) as stream:`,
+    '            for delta in stream:',
+    '                print(delta.text, end="", flush=True)',
+    "            print()",
+    "            out = stream.result()",
+  ];
 
+  if (uploads.length > 0) {
+    const uploadLines = uploads.map(
+      (u) => `    ${u.varName} = grad.${u.kind === "image" ? "Image" : "Audio"}.upload(client, ${JSON.stringify(u.name)})`,
+    );
+    const indentedMessages = messageLines.map((line) => `        ${line}`).join("\n");
+    return [
+      "# Uses GRADIATED_API_KEY (or `grad login` credentials) — never hardcode secrets.",
+      "import grad",
+      "",
+      "with grad.Grad() as client:",
+      ...uploadLines,
+      "    messages = [",
+      indentedMessages,
+      "    ]",
+      openLine,
+      ...streamLines,
+    ].join("\n");
+  }
+
+  const indentedMessages = messageLines.map((line) => `    ${line}`).join("\n");
   return [
     "# Uses GRADIATED_API_KEY (or `grad login` credentials) — never hardcode secrets.",
     "import grad",
     "",
     "messages = [",
-    formattedMessages,
+    indentedMessages,
     "]",
     "",
     "with grad.Grad() as client:",
-    `    with client.open_sampler(${targetArg}, max_cost_usd=${Math.max(0.01, input.maxCostUsd)}, idle_timeout_s=${Math.min(900, Math.max(30, Math.round(input.idleTimeoutS)))}) as sampler:`,
-    `        out = sampler.sample([{"messages": messages}], ${sampleArgs.join(", ")}).result()`,
-    "        print(out.results[0].samples[0].text)",
+    openLine,
+    ...streamLines,
   ].join("\n");
 };
 
 const targetLabel = (t: PlaygroundTarget): string => `${t.kind}: ${t.id}`;
-
-const isSessionActive = (trainer: Trainer | null): boolean => Boolean(trainer && trainer.status !== "closed" && trainer.status !== "failed");
 
 const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
   new Promise((resolve) => {
@@ -387,6 +561,7 @@ const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
 interface SlotState {
   target: PlaygroundTarget;
   trainer: Trainer | null;
+  hotSwapped: boolean;
   starting: boolean;
   closing: boolean;
   sending: boolean;
@@ -397,6 +572,7 @@ interface SlotState {
 const emptySlot = (target: PlaygroundTarget): SlotState => ({
   target,
   trainer: null,
+  hotSwapped: false,
   starting: false,
   closing: false,
   sending: false,
@@ -441,6 +617,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
 
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<PlaygroundAttachment[]>([]);
+  const [uploadingAttachments, setUploadingAttachments] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
@@ -448,26 +625,36 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const abortRef = useRef<AbortController | null>(null);
+  const turnAbortRef = useRef<AbortController | null>(null);
   const seqRef = useRef<{ A: number; B: number }>({ A: 1, B: 1 });
   const genRef = useRef<{ A: number; B: number }>({ A: 0, B: 0 });
   const sendingRef = useRef(false);
   const startingRef = useRef<{ A: Promise<Trainer | null> | null; B: Promise<Trainer | null> | null }>({ A: null, B: null });
   const slotRef = useRef<{ A: SlotState; B: SlotState }>({ A: slotA, B: slotB });
   slotRef.current = { A: slotA, B: slotB };
+  const artifactsRef = useRef<Artifact[]>(artifacts);
+  artifactsRef.current = artifacts;
+  const checkpointsRef = useRef<CheckpointOption[]>(checkpoints);
+  checkpointsRef.current = checkpoints;
 
   useEffect(() => {
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     return () => {
       clearTimeout(copyTimerRef.current);
+      turnAbortRef.current?.abort();
       ctrl.abort();
       genRef.current.A += 1;
       genRef.current.B += 1;
+      const toClose = new Set<string>();
       for (const key of ["A", "B"] as const) {
         const active = slotRef.current[key].trainer;
         if (isSessionActive(active) && active) {
-          void api.client.closeTrainer(active.id, { abort: true }).catch(() => {});
+          toClose.add(active.id);
         }
+      }
+      for (const id of toClose) {
+        void api.client.closeTrainer(id, { abort: true }).catch(() => {});
       }
     };
   }, [api]);
@@ -605,7 +792,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
 
       const gen = genRef.current[key];
       const run = (async (): Promise<Trainer | null> => {
-        setSlot(key, (s) => ({ ...s, starting: true, error: null, pendingSwitch: null }));
+        setSlot(key, (s) => ({ ...s, starting: true, hotSwapped: false, error: null, pendingSwitch: null }));
         try {
           const created = await api.client.createTrainer(
             {
@@ -658,7 +845,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       startingRef.current[key] = null;
       const current = slotRef.current[key].trainer;
       if (!current) {
-        if (nextTarget) setSlot(key, (s) => ({ ...s, target: nextTarget, pendingSwitch: null }));
+        if (nextTarget) setSlot(key, (s) => ({ ...s, target: nextTarget, hotSwapped: false, pendingSwitch: null }));
         return;
       }
       setSlot(key, (s) => ({ ...s, closing: true, sending: false, starting: false, error: null }));
@@ -668,6 +855,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
           ...s,
           trainer: nextTarget ? null : closed,
           target: nextTarget ?? s.target,
+          hotSwapped: false,
           closing: false,
           pendingSwitch: null,
         }));
@@ -682,12 +870,24 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
   const requestTargetChange = useCallback(
     (key: "A" | "B", next: PlaygroundTarget) => {
       const cur = slotRef.current[key];
-      if (isSessionActive(cur.trainer)) {
+      if (isSessionActive(cur.trainer) && cur.trainer) {
+        const nextBase = resolveTargetBaseModel(next, artifactsRef.current, checkpointsRef.current, cur.trainer);
+        if (nextBase && nextBase === cur.trainer.model) {
+          const changed = next.kind !== cur.target.kind || next.id.trim() !== cur.target.id.trim();
+          setSlot(key, (s) => ({
+            ...s,
+            target: next,
+            hotSwapped: s.hotSwapped || changed || isHotSwappedTarget(next, cur.trainer),
+            error: null,
+            pendingSwitch: null,
+          }));
+          return;
+        }
         setSlot(key, (s) => ({ ...s, pendingSwitch: next }));
       } else {
         genRef.current[key] += 1;
         startingRef.current[key] = null;
-        setSlot(key, (s) => ({ ...s, target: next, trainer: null, error: null, pendingSwitch: null }));
+        setSlot(key, (s) => ({ ...s, target: next, trainer: null, hotSwapped: false, error: null, pendingSwitch: null }));
       }
     },
     [setSlot],
@@ -706,98 +906,236 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
   const onAttachFiles = async (e: ChangeEvent<HTMLInputElement>) => {
     const files = [...(e.target.files ?? [])];
     e.target.value = "";
+    if (files.length === 0) return;
     setAttachError(null);
-    for (const file of files) {
-      try {
-        const att = await readAttachment(file);
-        setAttachments((prev) => [...prev, att]);
-      } catch (err) {
-        setAttachError(errorMessage(err));
+    setUploadingAttachments(true);
+    try {
+      for (const file of files) {
+        try {
+          const att = await uploadAttachment(api, file, abortRef.current?.signal);
+          if (abortRef.current?.signal.aborted) return;
+          setAttachments((prev) => [...prev, att]);
+        } catch (err) {
+          if (abortRef.current?.signal.aborted) return;
+          setAttachError(errorMessage(err));
+        }
       }
+    } finally {
+      if (!abortRef.current?.signal.aborted) setUploadingAttachments(false);
     }
   };
 
-  const sampleSlot = useCallback(
-    async (key: "A" | "B", turnId: string, historyBefore: ChatTurn[], userContent: string | Array<Record<string, unknown>>) => {
-      const gen = genRef.current[key];
-      setSlot(key, (s) => ({ ...s, sending: true, error: null }));
-      const setReply = (reply: SlotReply) =>
-        setTurns((prev) => prev.map((t) => (t.id === turnId ? { ...t, replies: { ...t.replies, [key]: reply } } : t)));
+  const baseA = useMemo(
+    () => resolveTargetBaseModel(slotA.target, artifacts, checkpoints, slotA.trainer),
+    [artifacts, checkpoints, slotA.target, slotA.trainer],
+  );
+  const sharedSession = useMemo(
+    () => canShareWarmSession(compare, slotA.target, slotB.target, artifacts, checkpoints, slotA.trainer) && !isSessionActive(slotB.trainer),
+    [artifacts, checkpoints, compare, slotA.target, slotA.trainer, slotB.target, slotB.trainer],
+  );
+  const hotSwapA = isSessionActive(slotA.trainer) && (slotA.hotSwapped || isHotSwappedTarget(slotA.target, slotA.trainer));
+  const hotSwapB = !sharedSession && isSessionActive(slotB.trainer) && (slotB.hotSwapped || isHotSwappedTarget(slotB.target, slotB.trainer));
+
+  const ensureTrainerReady = useCallback(
+    async (ownerKey: "A" | "B", gen: number): Promise<Trainer | null> => {
+      let trainer = slotRef.current[ownerKey].trainer;
+      if (!trainer || trainer.status === "closed" || trainer.status === "failed") {
+        trainer = await startSession(ownerKey);
+      } else if (trainer.status === "queued" || trainer.status === "loading") {
+        trainer = await pollUntilReady(ownerKey, trainer, gen);
+      }
+      return trainer;
+    },
+    [pollUntilReady, startSession],
+  );
+
+  const submitSampleOp = useCallback(
+    async (
+      ownerKey: "A" | "B",
+      trainer: Trainer,
+      slotKey: "A" | "B",
+      historyBefore: ChatTurn[],
+      userContent: string | Array<Record<string, unknown>>,
+      weights: string | undefined,
+      signal: AbortSignal,
+    ): Promise<TrainerOp> => {
+      const seq = seqRef.current[ownerKey];
+      const messages = buildMessages(systemPrompt, historyBefore, slotKey, userContent);
+      const parsedTopK = topK.trim() ? Math.max(1, Math.min(1000, Math.round(Number(topK)))) : undefined;
+
+      const op = await api.client.trainerSample(
+        trainer.id,
+        {
+          seq,
+          prompts: [{ messages }],
+          numSamples: 1,
+          maxTokens: Math.max(1, Math.min(8192, Math.round(maxTokens))),
+          temperature,
+          topP,
+          stream: true,
+          ...(weights ? { weights } : {}),
+          ...(parsedTopK !== undefined && Number.isFinite(parsedTopK) ? { topK: parsedTopK } : {}),
+          ...(topLogprobs > 0 ? { topLogprobs } : {}),
+        },
+        { signal },
+      );
+      // Only advance local seq once the server accepted the op so a 4xx rejection never desyncs seq.
+      seqRef.current[ownerKey] = Math.max(seqRef.current[ownerKey], (op.seq ?? seq) + 1);
+      return op;
+    },
+    [api, maxTokens, systemPrompt, temperature, topK, topLogprobs, topP],
+  );
+
+  const refreshTrainer = useCallback(
+    async (ownerKey: "A" | "B", trainer: Trainer, op: TrainerOp | null, fallbackTokens: number, gen: number, signal?: AbortSignal) => {
+      const refreshed = await api.client.getTrainer(trainer.id, signal ? { signal } : undefined).catch(() => null);
+      if (abortRef.current?.signal.aborted || genRef.current[ownerKey] !== gen) return;
+      if (refreshed) {
+        seqRef.current[ownerKey] = refreshed.nextSeq;
+        setSlot(ownerKey, (s) => (s.trainer?.id === refreshed.id ? { ...s, trainer: refreshed } : s));
+        return;
+      }
+      if (!op) return;
+      setSlot(ownerKey, (s) =>
+        s.trainer?.id === trainer.id
+          ? {
+              ...s,
+              trainer: {
+                ...s.trainer,
+                usage: {
+                  tokens: s.trainer.usage.tokens + op.usage.tokens,
+                  costUsd: s.trainer.usage.costUsd + op.usage.costUsd,
+                  sampledTokens: (s.trainer.usage.sampledTokens ?? 0) + (op.usage.sampledTokens ?? fallbackTokens),
+                  promptTokens: (s.trainer.usage.promptTokens ?? 0) + (op.usage.promptTokens ?? 0),
+                },
+              },
+            }
+          : s,
+      );
+    },
+    [api, setSlot],
+  );
+
+  const resolveSampleOp = useCallback(
+    async (
+      ownerKey: "A" | "B",
+      trainer: Trainer,
+      slotKey: "A" | "B",
+      turnId: string,
+      initialOp: TrainerOp,
+      gen: number,
+      signal: AbortSignal,
+    ): Promise<{ op: TrainerOp | null; tokenCount: number }> => {
+      const setReply = (updater: SlotReply | ((prev: SlotReply | undefined) => SlotReply)) =>
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === turnId
+              ? { ...t, replies: { ...t.replies, [slotKey]: typeof updater === "function" ? updater(t.replies[slotKey]) : updater } }
+              : t,
+          ),
+        );
+
+      let op = initialOp;
+      let streamedText = "";
+      let streamedTokens = 0;
 
       try {
-        let trainer = slotRef.current[key].trainer;
-        if (!trainer || trainer.status === "closed" || trainer.status === "failed") {
-          trainer = await startSession(key);
-        } else if (trainer.status === "queued" || trainer.status === "loading") {
-          trainer = await pollUntilReady(key, trainer, gen);
+        if (op.status === "queued" || op.status === "running") {
+          const outcome = await streamSampleOp(
+            api,
+            trainer.id,
+            op.id,
+            (delta) => {
+              if (signal.aborted || genRef.current[ownerKey] !== gen || delta.index !== 0) return;
+              streamedText += delta.deltaText;
+              streamedTokens += delta.deltaTokens.length > 0 ? delta.deltaTokens.length : delta.deltaText ? 1 : 0;
+              const { thinking, answer } = splitThinking(streamedText);
+              setReply({
+                loading: true,
+                streaming: true,
+                content: answer,
+                thinking,
+                tokens: [],
+                sampledTokens: streamedTokens,
+              });
+            },
+            signal,
+          );
+          if (signal.aborted || genRef.current[ownerKey] !== gen) {
+            if (!abortRef.current?.signal.aborted && genRef.current[ownerKey] === gen) {
+              setReply((prev) => ({
+                ...(prev ?? { loading: false, content: "", thinking: null, tokens: [] }),
+                loading: false,
+                streaming: false,
+                stopped: true,
+              }));
+            }
+            return { op: null, tokenCount: streamedTokens };
+          }
+          if (outcome.kind === "done") {
+            op = outcome.op;
+          } else if (outcome.kind === "error") {
+            setReply({
+              loading: false,
+              streaming: false,
+              content: "",
+              thinking: null,
+              tokens: [],
+              error: `${outcome.error.code}: ${outcome.error.message}`,
+            });
+            return { op: null, tokenCount: 0 };
+          } else {
+            // Graceful fallback to existing op polling when SSE drops or is unavailable.
+            while ((op.status === "queued" || op.status === "running") && !signal.aborted && genRef.current[ownerKey] === gen) {
+              op = await api.client.getTrainerOp(trainer.id, op.id, { wait: 20 }, { signal });
+            }
+          }
         }
-        if (abortRef.current?.signal.aborted || genRef.current[key] !== gen) return;
-        if (!trainer || trainer.status === "failed" || trainer.status === "closed") {
-          setReply({ loading: false, content: "", thinking: null, tokens: [], error: errorMessage(slotRef.current[key].error ?? "Session unavailable.") });
-          setSlot(key, (s) => ({ ...s, sending: false }));
-          return;
+        if (signal.aborted || genRef.current[ownerKey] !== gen) {
+          if (!abortRef.current?.signal.aborted && genRef.current[ownerKey] === gen) {
+            setReply((prev) => ({
+              ...(prev ?? { loading: false, content: "", thinking: null, tokens: [] }),
+              loading: false,
+              streaming: false,
+              stopped: true,
+            }));
+          }
+          return { op: null, tokenCount: streamedTokens };
         }
-
-        const seq = seqRef.current[key];
-        const messages = buildMessages(systemPrompt, historyBefore, key, userContent);
-        const parsedTopK = topK.trim() ? Math.max(1, Math.min(1000, Math.round(Number(topK)))) : undefined;
-
-        let op = await api.client.trainerSample(
-          trainer.id,
-          {
-            seq,
-            prompts: [{ messages }],
-            numSamples: 1,
-            maxTokens: Math.max(1, Math.min(8192, Math.round(maxTokens))),
-            temperature,
-            topP,
-            ...(parsedTopK !== undefined && Number.isFinite(parsedTopK) ? { topK: parsedTopK } : {}),
-            ...(topLogprobs > 0 ? { topLogprobs } : {}),
-          },
-          { signal: abortRef.current?.signal },
-        );
-        // Only advance local seq once the server accepted the op so a 4xx rejection never desyncs seq.
-        seqRef.current[key] = Math.max(seqRef.current[key], (op.seq ?? seq) + 1);
-
-        const signal = abortRef.current?.signal;
-        while ((op.status === "queued" || op.status === "running") && !signal?.aborted && genRef.current[key] === gen) {
-          op = await api.client.getTrainerOp(trainer.id, op.id, { wait: 20 }, { signal });
-        }
-        if (signal?.aborted || genRef.current[key] !== gen) return;
 
         if (op.status === "failed") {
           setReply({
             loading: false,
+            streaming: false,
             content: "",
             thinking: null,
             tokens: [],
             error: op.error ? `${op.error.code}: ${op.error.message}` : "Sample op failed.",
           });
-          setSlot(key, (s) => ({ ...s, sending: false }));
-          return;
+          return { op, tokenCount: 0 };
         }
 
         let sampleResult: SampleResult | undefined = op.result?.type === "sample" ? op.result : undefined;
         const safeResultUrl = safeUrl(op.resultUrl);
         if (!sampleResult && safeResultUrl) {
-          const res = await fetch(safeResultUrl, { credentials: "omit", signal: signal ?? null });
+          const res = await fetch(safeResultUrl, { credentials: "omit", signal });
           if (res.ok) {
             sampleResult = convertKeys(CODEC, "SampleResult", await res.json(), "decode") as SampleResult;
           }
         }
-        if (signal?.aborted || genRef.current[key] !== gen) return;
+        if (signal.aborted || genRef.current[ownerKey] !== gen) return { op: null, tokenCount: streamedTokens };
 
         const first = sampleResult?.results[0]?.samples[0];
         if (!first) {
-          setReply({ loading: false, content: "", thinking: null, tokens: [], error: "No completion returned." });
-          setSlot(key, (s) => ({ ...s, sending: false }));
-          return;
+          setReply({ loading: false, streaming: false, content: "", thinking: null, tokens: [], error: "No completion returned." });
+          return { op, tokenCount: 0 };
         }
 
         const { thinking, answer } = splitThinking(first.message?.content ?? first.text, first.message?.reasoningContent);
         const tokens = decodeSampleTokens(first);
         setReply({
           loading: false,
+          streaming: false,
           content: answer,
           thinking,
           finishReason: first.finishReason,
@@ -805,43 +1143,117 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
           sampledTokens: op.usage.sampledTokens ?? tokens.length,
           computeMs: op.computeMs,
         });
+        return { op, tokenCount: tokens.length };
+      } catch (e) {
+        if (abortRef.current?.signal.aborted || genRef.current[ownerKey] !== gen) return { op: null, tokenCount: 0 };
+        if (signal.aborted) {
+          setReply((prev) => ({
+            ...(prev ?? { loading: false, content: "", thinking: null, tokens: [] }),
+            loading: false,
+            streaming: false,
+            stopped: true,
+          }));
+          return { op: null, tokenCount: streamedTokens };
+        }
+        setReply({ loading: false, streaming: false, content: "", thinking: null, tokens: [], error: errorMessage(e) });
+        setSlot(slotKey, (s) => ({ ...s, error: e }));
+        return { op: null, tokenCount: 0 };
+      }
+    },
+    [api, setSlot],
+  );
 
-        // Refresh trainer usage (sampled_tokens + cost_usd + next_seq).
-        const refreshed = await api.client.getTrainer(trainer.id, { signal }).catch(() => null);
-        if (signal?.aborted || genRef.current[key] !== gen) return;
-        if (refreshed) {
-          seqRef.current[key] = refreshed.nextSeq;
-          setSlot(key, (s) => (s.trainer?.id === refreshed.id ? { ...s, trainer: refreshed, sending: false } : { ...s, sending: false }));
-        } else {
-          setSlot(key, (s) =>
-            s.trainer?.id === trainer.id
-              ? {
-                  ...s,
-                  sending: false,
-                  trainer: {
-                    ...s.trainer,
-                    usage: {
-                      tokens: s.trainer.usage.tokens + op.usage.tokens,
-                      costUsd: s.trainer.usage.costUsd + op.usage.costUsd,
-                      sampledTokens: (s.trainer.usage.sampledTokens ?? 0) + (op.usage.sampledTokens ?? tokens.length),
-                      promptTokens: (s.trainer.usage.promptTokens ?? 0) + (op.usage.promptTokens ?? 0),
-                    },
-                  },
-                }
-              : { ...s, sending: false },
-          );
+  const runIndependentSlot = useCallback(
+    async (
+      key: "A" | "B",
+      turnId: string,
+      historyBefore: ChatTurn[],
+      userContent: string | Array<Record<string, unknown>>,
+      signal: AbortSignal,
+    ) => {
+      const gen = genRef.current[key];
+      setSlot(key, (s) => ({ ...s, sending: true, error: null }));
+      const setErrReply = (error: string) =>
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === turnId
+              ? { ...t, replies: { ...t.replies, [key]: { loading: false, streaming: false, content: "", thinking: null, tokens: [], error } } }
+              : t,
+          ),
+        );
+
+      try {
+        const trainer = await ensureTrainerReady(key, gen);
+        if (signal.aborted || abortRef.current?.signal.aborted || genRef.current[key] !== gen) return;
+        if (!trainer || trainer.status === "failed" || trainer.status === "closed") {
+          setErrReply(errorMessage(slotRef.current[key].error ?? "Session unavailable."));
+          return;
+        }
+        const curSlot = slotRef.current[key];
+        const useWeights = curSlot.hotSwapped || isHotSwappedTarget(curSlot.target, trainer) ? targetWeights(curSlot.target) : undefined;
+        const op = await submitSampleOp(key, trainer, key, historyBefore, userContent, useWeights, signal);
+        const { op: finalOp, tokenCount } = await resolveSampleOp(key, trainer, key, turnId, op, gen, signal);
+        if (!signal.aborted && !abortRef.current?.signal.aborted && genRef.current[key] === gen) {
+          await refreshTrainer(key, trainer, finalOp, tokenCount, gen, abortRef.current?.signal);
         }
       } catch (e) {
         if (abortRef.current?.signal.aborted || genRef.current[key] !== gen) return;
-        setReply({ loading: false, content: "", thinking: null, tokens: [], error: errorMessage(e) });
-        setSlot(key, (s) => ({ ...s, sending: false, error: e }));
+        if (signal.aborted) {
+          setTurns((prev) =>
+            prev.map((t) =>
+              t.id === turnId
+                ? {
+                    ...t,
+                    replies: {
+                      ...t.replies,
+                      [key]: {
+                        ...(t.replies[key] ?? { loading: false, content: "", thinking: null, tokens: [] }),
+                        loading: false,
+                        streaming: false,
+                        stopped: true,
+                      },
+                    },
+                  }
+                : t,
+            ),
+          );
+          return;
+        }
+        setErrReply(errorMessage(e));
+        setSlot(key, (s) => ({ ...s, error: e }));
+      } finally {
+        if (!abortRef.current?.signal.aborted) {
+          setSlot(key, (s) => ({ ...s, sending: false }));
+        }
       }
     },
-    [api, maxTokens, pollUntilReady, setSlot, startSession, systemPrompt, temperature, topK, topLogprobs, topP],
+    [ensureTrainerReady, refreshTrainer, resolveSampleOp, setSlot, submitSampleOp],
   );
 
+  const stopStreaming = useCallback(() => {
+    turnAbortRef.current?.abort();
+    turnAbortRef.current = null;
+    sendingRef.current = false;
+    setSlotA((s) => ({ ...s, sending: false }));
+    setSlotB((s) => ({ ...s, sending: false }));
+    setTurns((prev) =>
+      prev.map((t) => {
+        const nextReplies = { ...t.replies };
+        let changed = false;
+        for (const key of ["A", "B"] as const) {
+          const r = nextReplies[key];
+          if (r && (r.loading || r.streaming)) {
+            nextReplies[key] = { ...r, loading: false, streaming: false, stopped: true };
+            changed = true;
+          }
+        }
+        return changed ? { ...t, replies: nextReplies } : t;
+      }),
+    );
+  }, []);
+
   const send = useCallback(async () => {
-    if (sendingRef.current) return;
+    if (sendingRef.current || uploadingAttachments) return;
     const text = draft.trim();
     if (!text && attachments.length === 0) return;
 
@@ -859,6 +1271,11 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       replies: Object.fromEntries(activeSlots.map((k) => [k, { loading: true, content: "", thinking: null, tokens: [] }])),
     };
 
+    const turnCtrl = new AbortController();
+    turnAbortRef.current = turnCtrl;
+    const onUnmountAbort = () => turnCtrl.abort();
+    abortRef.current?.signal.addEventListener("abort", onUnmountAbort, { once: true });
+
     sendingRef.current = true;
     setTurns((prev) => [...prev, newTurn]);
     setDraft("");
@@ -866,24 +1283,84 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
     setAttachError(null);
 
     try {
-      await Promise.all(activeSlots.map((k) => sampleSlot(k, turnId, historyBefore, userContent)));
+      if (sharedSession) {
+        const genA = genRef.current.A;
+        setSlotA((s) => ({ ...s, sending: true, error: null }));
+        setSlotB((s) => ({ ...s, sending: true, error: null }));
+        const setSharedErr = (slotKey: "A" | "B", error: string) =>
+          setTurns((prev) =>
+            prev.map((t) =>
+              t.id === turnId
+                ? { ...t, replies: { ...t.replies, [slotKey]: { loading: false, streaming: false, content: "", thinking: null, tokens: [], error } } }
+                : t,
+            ),
+          );
+
+        try {
+          const trainer = await ensureTrainerReady("A", genA);
+          if (turnCtrl.signal.aborted || abortRef.current?.signal.aborted || genRef.current.A !== genA) return;
+          if (!trainer || trainer.status === "failed" || trainer.status === "closed") {
+            const msg = errorMessage(slotRef.current.A.error ?? "Session unavailable.");
+            setSharedErr("A", msg);
+            setSharedErr("B", msg);
+            return;
+          }
+
+          // Submit A then B in seq order on the shared trainer so they never 409 seq_conflict,
+          // then stream both SSE op streams concurrently!
+          const submitted: Array<{ slotKey: "A" | "B"; op: TrainerOp }> = [];
+          for (const slotKey of ["A", "B"] as const) {
+            const weights = targetWeights(slotRef.current[slotKey].target);
+            try {
+              const op = await submitSampleOp("A", trainer, slotKey, historyBefore, userContent, weights, turnCtrl.signal);
+              submitted.push({ slotKey, op });
+            } catch (e) {
+              if (turnCtrl.signal.aborted || abortRef.current?.signal.aborted) break;
+              setSharedErr(slotKey, errorMessage(e));
+              setSlot(slotKey, (s) => ({ ...s, error: e }));
+            }
+          }
+
+          const settled = await Promise.all(
+            submitted.map(({ slotKey, op }) => resolveSampleOp("A", trainer, slotKey, turnId, op, genA, turnCtrl.signal)),
+          );
+          if (!turnCtrl.signal.aborted && !abortRef.current?.signal.aborted && genRef.current.A === genA) {
+            const lastOp = [...settled].reverse().find((r) => r.op)?.op ?? null;
+            const totalFallback = settled.reduce((acc, r) => acc + r.tokenCount, 0);
+            await refreshTrainer("A", trainer, lastOp, totalFallback, genA, abortRef.current?.signal);
+          }
+        } finally {
+          if (!abortRef.current?.signal.aborted) {
+            setSlotA((s) => ({ ...s, sending: false }));
+            setSlotB((s) => ({ ...s, sending: false }));
+          }
+        }
+      } else {
+        await Promise.all(activeSlots.map((k) => runIndependentSlot(k, turnId, historyBefore, userContent, turnCtrl.signal)));
+      }
     } finally {
-      sendingRef.current = false;
+      abortRef.current?.signal.removeEventListener("abort", onUnmountAbort);
+      if (turnAbortRef.current === turnCtrl) {
+        turnAbortRef.current = null;
+        sendingRef.current = false;
+      }
     }
-  }, [attachments, compare, draft, sampleSlot, turns]);
+  }, [attachments, compare, draft, ensureTrainerReady, refreshTrainer, resolveSampleOp, runIndependentSlot, setSlot, sharedSession, submitSampleOp, turns, uploadingAttachments]);
 
   const anyBusy = slotA.sending || (compare && slotB.sending);
 
   const onComposerKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      if (!anyBusy && !sendingRef.current) void send();
+      if (!anyBusy && !uploadingAttachments && !sendingRef.current) void send();
     }
   };
 
   const toggleCompare = useCallback(() => {
     setCompare((prev) => {
-      if (prev && isSessionActive(slotRef.current.B.trainer)) {
+      const trainerB = slotRef.current.B.trainer;
+      const trainerA = slotRef.current.A.trainer;
+      if (prev && isSessionActive(trainerB) && trainerB && trainerB.id !== trainerA?.id) {
         void closeSession("B");
       }
       return !prev;
@@ -893,6 +1370,9 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
   const copyPython = useCallback(async () => {
     const snippet = buildPythonSnippet({
       target: slotA.target,
+      baseModel: baseA,
+      hotSwapWeights: hotSwapA ? targetWeights(slotA.target) : undefined,
+      attachments,
       systemPrompt,
       turns,
       draft,
@@ -913,7 +1393,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
     } catch {
       toast("Copy failed: clipboard unavailable");
     }
-  }, [draft, idleTimeoutS, maxCostUsd, maxTokens, slotA.target, systemPrompt, temperature, toast, topK, topLogprobs, topP, turns]);
+  }, [attachments, baseA, draft, hotSwapA, idleTimeoutS, maxCostUsd, maxTokens, slotA.target, systemPrompt, temperature, toast, topK, topLogprobs, topP, turns]);
 
   const applyExample = useCallback((example: PlaygroundExample) => {
     if (example.compare) setCompare(true);
@@ -957,6 +1437,8 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
           slotKey="A"
           title={compare ? "Target A" : "Target"}
           state={slotA}
+          hotSwapped={hotSwapA}
+          activeWeights={hotSwapA || sharedSession ? targetWeights(slotA.target) : undefined}
           loadingTargets={loadingTargets}
           models={models}
           artifacts={artifacts}
@@ -972,12 +1454,16 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
             slotKey="B"
             title="Target B"
             state={slotB}
+            hotSwapped={hotSwapB}
+            sharedWithA={sharedSession}
+            sharedTrainer={sharedSession ? slotA.trainer : null}
+            activeWeights={hotSwapB || sharedSession ? targetWeights(slotB.target) : undefined}
             loadingTargets={loadingTargets}
             models={models}
             artifacts={artifacts}
             checkpoints={checkpoints}
             onChangeTarget={(next) => requestTargetChange("B", next)}
-            onStart={() => void startSession("B")}
+            onStart={() => void startSession(sharedSession ? "A" : "B")}
             onClose={() => void closeSession("B")}
             onConfirmSwitch={() => slotB.pendingSwitch && void closeSession("B", slotB.pendingSwitch)}
             onCancelSwitch={() => setSlotB((s) => ({ ...s, pendingSwitch: null }))}
@@ -1124,6 +1610,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
                               <span className="chip">WAV</span>
                             )}
                             <span className="small">{att.name}</span>
+                            {att.mediaId && <span className="chip mono">{att.mediaId}</span>}
                           </div>
                         ))}
                       </div>
@@ -1163,6 +1650,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
                     )}
                     <span className="small">{att.name}</span>
                     <span className="faint small">{bytes(att.size)}</span>
+                    {att.mediaId && <span className="chip mono">{att.mediaId}</span>}
                     <button
                       type="button"
                       className="btn ghost sm icon"
@@ -1190,23 +1678,30 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
             />
             <div className="pg-composer-foot">
               <label className="btn sm" title="Attach image (PNG/JPEG/WebP, max 5 MB) or audio (WAV, max 10 MB)">
-                <IconPaperclip />
-                Attach image / WAV
+                {uploadingAttachments ? <span className="spinner" /> : <IconPaperclip />}
+                {uploadingAttachments ? "Uploading…" : "Attach image / WAV"}
                 <input
                   type="file"
                   className="sr-only"
                   aria-label="Attach image or audio"
                   accept="image/png,image/jpeg,image/webp,audio/wav,.wav"
                   multiple
+                  disabled={uploadingAttachments}
                   onChange={(e) => void onAttachFiles(e)}
                 />
               </label>
               <span className="small faint">PNG/JPEG/WebP ≤ 5 MB · WAV ≤ 10 MB</span>
               <div className="grow" />
+              {anyBusy && (
+                <button type="button" className="btn danger sm" onClick={stopStreaming}>
+                  <IconStop />
+                  Stop
+                </button>
+              )}
               <button
                 type="button"
                 className="btn primary"
-                disabled={anyBusy || (!draft.trim() && attachments.length === 0)}
+                disabled={anyBusy || uploadingAttachments || (!draft.trim() && attachments.length === 0)}
                 onClick={() => void send()}
               >
                 {anyBusy && <span className="spinner" />}
@@ -1226,6 +1721,10 @@ const TargetSlotCard = ({
   slotKey,
   title,
   state,
+  hotSwapped = false,
+  sharedWithA = false,
+  sharedTrainer = null,
+  activeWeights,
   loadingTargets,
   models,
   artifacts,
@@ -1239,6 +1738,10 @@ const TargetSlotCard = ({
   slotKey: "A" | "B";
   title: string;
   state: SlotState;
+  hotSwapped?: boolean;
+  sharedWithA?: boolean;
+  sharedTrainer?: Trainer | null;
+  activeWeights?: string | undefined;
   loadingTargets: boolean;
   models: TrainableModel[];
   artifacts: Artifact[];
@@ -1249,7 +1752,7 @@ const TargetSlotCard = ({
   onConfirmSwitch: () => void;
   onCancelSwitch: () => void;
 }) => {
-  const t = state.trainer;
+  const t = sharedWithA ? sharedTrainer : state.trainer;
   const active = isSessionActive(t);
   const kind = state.target.kind;
 
@@ -1268,8 +1771,17 @@ const TargetSlotCard = ({
       title={title}
       actions={
         <div className="actions">
+          {sharedWithA && <Badge tone="green">1 GPU · shared warm session</Badge>}
+          {!sharedWithA && hotSwapped && <Badge tone="green">Warm hot-swap</Badge>}
           {t && <StatusBadge status={t.status} />}
-          {active ? (
+          {sharedWithA ? (
+            !active && (
+              <button type="button" className="btn sm primary" disabled={state.starting || !state.target.id.trim()} onClick={onStart}>
+                {state.starting ? <span className="spinner" /> : <IconPlay />}
+                Start Session
+              </button>
+            )
+          ) : active ? (
             <button type="button" className="btn danger sm" disabled={state.closing} onClick={onClose}>
               {state.closing ? <span className="spinner" /> : <IconStop />}
               Close Session
@@ -1362,6 +1874,12 @@ const TargetSlotCard = ({
         {t && (
           <div className="pg-session-meta">
             <span className="mono small">{t.id}</span>
+            {activeWeights && (
+              <>
+                <span className="sep" />
+                <span className="mono small">{activeWeights}</span>
+              </>
+            )}
             <span className="sep" />
             <span className="small muted num">
               {compact(t.usage.sampledTokens ?? 0)} sampled tok
@@ -1419,11 +1937,17 @@ const AssistantBubble = ({ label, reply }: { label: string; reply: SlotReply }) 
       <div className="pg-bubble-head">
         <span className="mono small">{label}</span>
         <div className="actions">
+          {reply.streaming && (
+            <Badge tone="accent" live>
+              Streaming
+            </Badge>
+          )}
+          {!reply.streaming && reply.stopped && !reply.finishReason && <span className="chip">stopped</span>}
           {reply.finishReason && <span className="chip">{reply.finishReason}</span>}
           {reply.sampledTokens !== undefined && reply.sampledTokens > 0 && (
             <span className="chip num">{int(reply.sampledTokens)} tok</span>
           )}
-          {reply.tokens.length > 0 && (
+          {!reply.streaming && reply.tokens.length > 0 && (
             <button
               type="button"
               className={`btn sm${showLogprobs ? " primary" : ""}`}
@@ -1439,7 +1963,7 @@ const AssistantBubble = ({ label, reply }: { label: string; reply: SlotReply }) 
         </div>
       </div>
 
-      {reply.loading && (
+      {reply.loading && !reply.streaming && (
         <div className="traj-loading muted small">
           <span className="spinner" /> Sampling…
         </div>
@@ -1447,19 +1971,19 @@ const AssistantBubble = ({ label, reply }: { label: string; reply: SlotReply }) 
 
       {reply.error && <Banner tone="error">{reply.error}</Banner>}
 
-      {!reply.loading && !reply.error && (
+      {!reply.error && (!reply.loading || reply.streaming) && (
         <>
           {reply.thinking && (
             <div className="traj-thinking">
               <button type="button" className="btn ghost sm" aria-expanded={showThinking} onClick={() => setShowThinking((v) => !v)}>
                 <IconChevron className={`traj-chev${showThinking ? " open" : ""}`} width={12} height={12} />
-                Thinking
+                {reply.streaming && !reply.content ? "Thinking…" : "Thinking"}
               </button>
               {showThinking && <div className="pg-text muted small">{reply.thinking}</div>}
             </div>
           )}
 
-          {showLogprobs && reply.tokens.length > 0 ? (
+          {showLogprobs && !reply.streaming && reply.tokens.length > 0 ? (
             <div className="lp-wrap">
               <div className="lp-tokens" role="group" aria-label="Generated tokens colored by probability">
                 {reply.tokens.map((tok) => {
@@ -1520,6 +2044,17 @@ const AssistantBubble = ({ label, reply }: { label: string; reply: SlotReply }) 
                 </div>
               )}
             </div>
+          ) : reply.streaming ? (
+            reply.content ? (
+              <div className="pg-text">
+                {reply.content}
+                <span className="pg-cursor" aria-hidden="true" />
+              </div>
+            ) : !reply.thinking ? (
+              <div className="traj-loading muted small">
+                <span className="spinner" /> Streaming…
+              </div>
+            ) : null
           ) : (
             <div className="pg-text">{reply.content || <span className="faint">(empty response)</span>}</div>
           )}

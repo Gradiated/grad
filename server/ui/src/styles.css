@@ -2473,6 +2473,29 @@ details.disclosure:not([open]) > summary.card-header {
   line-height: 1.55;
 }
 
+.pg-cursor {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: -0.15em;
+  border-radius: 1px;
+  background: var(--accent);
+  animation: pg-blink 1s steps(2, start) infinite;
+}
+
+@keyframes pg-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pg-cursor {
+    animation: none;
+  }
+}
+
 .pg-composer {
   display: grid;
   gap: 10px;
