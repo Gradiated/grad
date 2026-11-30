@@ -81,4 +81,22 @@ spec:
     {{- with .Values.networkPolicy.inferenceEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+{{- if .Values.networkPolicy.redisEgress }}
+---
+# Additive egress rules for API pods to reach Redis/Valkey (e.g. port 6379).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "grad.fullname" . }}-api-redis
+  labels:
+    {{- include "grad.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: api
+  policyTypes: [Egress]
+  egress:
+    {{- toYaml .Values.networkPolicy.redisEgress | nindent 4 }}
+{{- end }}
 {{- end }}

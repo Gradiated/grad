@@ -136,6 +136,17 @@ spec:
             {{- end }}
             {{- include "grad.secretEnv" (list . "GRAD_CLOUD_AUTH_DATABASE_URL" "cloud-auth-database-url" true) | nindent 12 }}
             {{- include "grad.secretEnv" (list . "DATABASE_URL" "database-url" false) | nindent 12 }}
+            {{- if .Values.redis.existingSecret }}
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.redis.existingSecret }}
+                  key: {{ .Values.redis.existingSecretKey | default "redis-url" }}
+            {{- else if .Values.redis.url }}
+            - {name: REDIS_URL, value: {{ .Values.redis.url | quote }}}
+            {{- else }}
+            {{- include "grad.secretEnv" (list . "REDIS_URL" "redis-url" true) | nindent 12 }}
+            {{- end }}
             {{- if $ca }}
             # verify-full against database.caBundle (server/api/src/store/postgres/tls.ts).
             - {name: PGSSLROOTCERT, value: /etc/grad/postgres-ca/ca.pem}

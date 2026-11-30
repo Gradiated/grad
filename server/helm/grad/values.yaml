@@ -30,6 +30,7 @@ secrets:
   #   cloud-auth-database-url  AUTH_MODE=cloud: read-only URL (role grad_auth_reader) of the product DB's auth view
   #   cloud-gateway-token   Cloud evals: the gateway service credential (eval workers only)
   #   metrics-token         bearer token for /metrics and /metrics/queue (metrics.requireToken)
+  #   redis-url             optional Redis/Valkey URL for cross-replica trainer SSE (`REDIS_URL`)
   #   orchestrator-keys-json  workers.auth with lease: GRAD_ORCHESTRATOR_KEYS_JSON, who may mint lease tokens
   #                         [{"label": "gpu-fleet", "sha256": "<hex of the key>", "kinds": ["train"]}]
   #   aws-access-key-id / aws-secret-access-key   static S3 keys (SeaweedFS, MinIO, R2); omit them with Pod Identity or IRSA
@@ -48,6 +49,8 @@ secrets:
   cloudGatewayToken: ""
   # Bearer token for /metrics (metrics.requireToken); empty generates one.
   metricsToken: ""
+  # Optional Redis/Valkey URL when secrets.create=true (for URLs with credentials).
+  redisUrl: ""
   # workers.auth with lease: who may mint lease tokens (GRAD_ORCHESTRATOR_KEYS_JSON),
   # e.g. '[{"label": "gpu-fleet", "sha256": "<sha256 hex of the key>", "kinds": ["train"]}]'.
   orchestratorKeysJson: ""
@@ -74,6 +77,17 @@ database:
     # ...or the PEM itself (--set-file database.caBundle.pem=global-bundle.pem);
     # the chart puts it in the ConfigMap <release>-grad-postgres-ca.
     pem: ""
+
+# Optional Redis / Valkey Streams backend for cross-replica trainer SSE token
+# streaming (`GET /v1/trainers/{id}/ops/{op_id}/stream`). When unset, each API
+# replica uses an in-memory stream bus (sufficient for single-replica deploys).
+redis:
+  # Plain URL (e.g. redis://valkey.training.svc:6379). For URLs with a password,
+  # prefer redis.existingSecret or secrets.redisUrl instead.
+  url: ""
+  # Existing Secret holding the Redis/Valkey URL (cannot be set with redis.url).
+  existingSecret: ""
+  existingSecretKey: redis-url
 
 api:
   replicaCount: 2
@@ -449,6 +463,11 @@ networkPolicy:
   #  - to: [{podSelector: {matchLabels: {app: vllm}}}]
   #    ports: [{protocol: TCP, port: 8000}]
   inferenceEgress: []
+  # Optional additive egress rules allowing API pods to reach Redis/Valkey
+  # (e.g., when a namespace default-deny egress policy is enforced):
+  #  - to: [{podSelector: {matchLabels: {app.kubernetes.io/name: valkey}}}]
+  #    ports: [{protocol: TCP, port: 6379}]
+  redisEgress: []
 
 # The web UI (runs, datasets, artifacts, evals, usage, worker health), served by grad-server
 # at / on the API Service and so behind the ingress below. It calls only the

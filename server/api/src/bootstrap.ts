@@ -21,6 +21,7 @@ import { assertMigrated } from "./migrations.js";
 import { resolveUiBundle, type UiBundle } from "./ui.js";
 import { S3ObjectStore } from "./storage/s3.js";
 import { createSecretsCipher } from "./secrets.js";
+import { createOpStreamBus } from "./services/op-stream-bus.js";
 import { createPostgresStore } from "./store/postgres/index.js";
 import { log } from "./telemetry/log.js";
 import { instrumentObjectStore } from "./telemetry/storage.js";
@@ -114,10 +115,16 @@ export const buildDependencies = async (
   // The first price list before serving; an outage keeps going (creates 503).
   await prices?.refresh(true);
 
+  const opStreamBus = createOpStreamBus({
+    redisUrl: env.REDIS_URL,
+    caFile: env.REDIS_CA_FILE,
+  });
+
   return {
     store,
     storage,
     ui,
+    opStreamBus,
     auth,
     jwt,
     prices,

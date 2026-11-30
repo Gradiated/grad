@@ -19,6 +19,7 @@ import { createImportService, type ImportService } from "./imports.js";
 import { createJobQueue, type JobQueue } from "./jobs.js";
 import { createMaintenance, type Maintenance } from "./maintenance.js";
 import { createMediaService, type MediaService } from "./media.js";
+import { createMemoryOpStreamBus, type OpStreamBus } from "./op-stream-bus.js";
 import { createRunLifecycle, type RunLifecycle } from "./runs.js";
 import {
   createTrainerSignals,
@@ -46,6 +47,8 @@ export interface Services {
   media: MediaService;
   /** The replica's trainer long-poll wake-ups (one LISTEN). */
   trainerSignals: TrainerSignals;
+  /** Ephemeral stream bus for trainer sample SSE (Redis/Valkey or in-memory). */
+  opStreamBus: OpStreamBus;
   usage: UsageService;
   evals: EvalService;
   queue: JobQueue;
@@ -88,9 +91,11 @@ export const createServices = (deps: AppDependencies): Services => {
     secrets,
   });
   const trainerSignals = createTrainerSignals(deps.store);
+  const opStreamBus = deps.opStreamBus ?? createMemoryOpStreamBus();
   const trainers = createTrainerService(deps, {
     uploads,
     signals: trainerSignals,
+    opStreamBus,
   });
   const media = createMediaService(deps);
   const queue = createJobQueue(deps, {
@@ -129,6 +134,7 @@ export const createServices = (deps: AppDependencies): Services => {
     trainers,
     media,
     trainerSignals,
+    opStreamBus,
     usage,
     evals,
     queue,

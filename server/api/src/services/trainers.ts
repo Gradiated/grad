@@ -16,6 +16,7 @@ import {
   MAX_TRAINER_SEQ,
   tensorLength,
   type PER_TOKEN_FIELDS,
+  type SampleChunk,
   type TRAINER_OP_TYPES,
 } from "../contracts/trainers.js";
 import { consoleUrlField, type AppDependencies } from "../deps.js";
@@ -36,7 +37,6 @@ import type {
   JobRow,
   Page,
   TrainerOpAdapterRef,
-  TrainerOpChunkRecord,
   TrainerOpError,
   TrainerOpRecord,
   TrainerRecord,
@@ -54,6 +54,11 @@ import {
   RELEASE,
   type JobKindHandler,
 } from "./jobs.js";
+import {
+  DEFAULT_OP_STREAM_TTL_SECONDS,
+  type OpStreamBus,
+  type StreamEntry,
+} from "./op-stream-bus.js";
 import type { TrainerSignals } from "./trainer-signals.js";
 import {
   artifactKey,
@@ -76,10 +81,10 @@ type OpType = (typeof TRAINER_OP_TYPES)[number];
 export const INLINE_PAYLOAD_BYTES = 256 * 1024;
 /** Large results are kept this long after their op finished. */
 const RESULT_TTL_HOURS = 24;
-/** Streaming delta chunks are ephemeral and swept after 1 hour. */
-const CHUNK_TTL_HOURS = 1;
-/** Maximum streaming chunks stored for a single op (hard cap). */
+/** Maximum streaming chunks accepted for a single op (hard cap). */
 export const MAX_CHUNKS_PER_OP = 32_768;
+const MAX_TRACKED_CHUNK_OPS = 10_000;
+const CHUNK_SEQ_TTL_MS = DEFAULT_OP_STREAM_TTL_SECONDS * 1_000;
 /** A parked trainer closes this long after its last op. */
 const PARKED_DAYS = 7;
 /** Saved states expire like run checkpoints (checkpoint_ttl_days' default). */
@@ -318,16 +323,16 @@ export interface TrainerService {
     id: string,
     opId: string,
   ): Promise<TrainerOpRecord>;
-  /** Lists delta chunks after `afterSeq` and the current public op once finished. */
+  /** Reads streaming delta entries after `afterId` and returns the terminal `TrainerOp` once finished. */
   pollOpStream(
     workspaceId: string,
     id: string,
     opId: string,
-    afterSeq: number,
+    afterId: string,
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<{
-    chunks: TrainerOpChunkRecord[];
+    entries: StreamEntry[];
     op: TrainerOp | null;
     terminal: boolean;
   }>;
@@ -340,7 +345,7 @@ export interface TrainerService {
       worker_id: string;
       attempt: number;
       start_seq?: number | undefined;
-      chunks: readonly Record<string, unknown>[];
+      chunks: readonly SampleChunk[];
     },
   ): Promise<{ accepted: number }>;
   nextOp(
@@ -489,9 +494,31 @@ export interface TrainerService {
 
 export const createTrainerService = (
   deps: AppDependencies,
-  { uploads, signals }: { uploads: UploadService; signals: TrainerSignals },
+  {
+    uploads,
+    signals,
+    opStreamBus,
+  }: {
+    uploads: UploadService;
+    signals: TrainerSignals;
+    opStreamBus: OpStreamBus;
+  },
 ): TrainerService => {
   const { store, storage, clock, catalog, settings } = deps;
+  const chunkSeqState = new Map<
+    string,
+    { maxSeq: number; count: number; expiresAt: number }
+  >();
+
+  const notifyStreamEof = async (opId: string, trainerId: string) => {
+    try {
+      await opStreamBus.append(opId, [
+        { index: 0, delta_tokens: [], delta_text: "", eof: true },
+      ]);
+    } catch (error) {
+      log("warn", "op-stream eof append failed", { error, job_id: trainerId });
+    }
+  };
 
   const load = async (workspaceId: string, id: string) => {
     const t = await store.trainers.get(workspaceId, id);
@@ -1589,43 +1616,32 @@ export const createTrainerService = (
       return op;
     },
 
-    pollOpStream: async (
-      workspaceId,
-      id,
-      opId,
-      afterSeq,
-      timeoutMs,
-      signal,
-    ) => {
+    pollOpStream: async (workspaceId, id, opId, afterId, timeoutMs, signal) => {
       const t = await load(workspaceId, id);
-      const check = async () => {
-        const chunks = await store.trainers.listOpChunks(
-          t.id,
-          opId,
-          afterSeq,
-          256,
-        );
-        const op = await store.trainers.getOp(t.id, opId);
-        if (!op) throw notFound("trainer_op", opId);
-        const terminal = op.status === "done" || op.status === "failed";
-        if (chunks.length > 0 || terminal) {
-          return {
-            chunks,
-            op: terminal ? await publicOp(op) : null,
-            terminal,
-          };
-        }
-
-        return null;
-      };
-
-      return (
-        (await signals.waitFor(t.id, timeoutMs, check, signal)) ?? {
-          chunks: [],
-          op: null,
-          terminal: false,
-        }
+      const op = await store.trainers.getOp(t.id, opId);
+      if (!op) throw notFound("trainer_op", opId);
+      const terminal = op.status === "done" || op.status === "failed";
+      const entries = await opStreamBus.read(
+        opId,
+        afterId,
+        terminal ? 0 : timeoutMs,
+        signal,
       );
+      if (!terminal && entries.some((e) => e.chunk.eof)) {
+        const latest = await store.trainers.getOp(t.id, opId);
+        if (
+          latest &&
+          (latest.status === "done" || latest.status === "failed")
+        ) {
+          return { entries, op: await publicOp(latest), terminal: true };
+        }
+      }
+
+      return {
+        entries,
+        op: terminal ? await publicOp(op) : null,
+        terminal,
+      };
     },
 
     postOpChunks: async (principal, id, opId, body) => {
@@ -1635,16 +1651,54 @@ export const createTrainerService = (
       if (op.status !== "running" || op.attempt !== body.attempt) {
         return { accepted: 0 };
       }
-      const accepted = await store.trainers.insertOpChunks({
-        trainerId: id,
-        opId,
-        attempt: body.attempt,
-        startSeq: body.start_seq,
-        chunks: body.chunks,
-        maxChunksPerOp: MAX_CHUNKS_PER_OP,
-      });
+      const nowMs = Date.now();
+      let state = chunkSeqState.get(opId);
+      if (state && state.expiresAt <= nowMs) {
+        chunkSeqState.delete(opId);
+        state = undefined;
+      }
+      if (!state) {
+        if (chunkSeqState.size >= MAX_TRACKED_CHUNK_OPS) {
+          for (const [k, v] of chunkSeqState) {
+            if (v.expiresAt <= nowMs) chunkSeqState.delete(k);
+          }
+          while (chunkSeqState.size >= MAX_TRACKED_CHUNK_OPS) {
+            const oldest = chunkSeqState.keys().next().value;
+            if (oldest === undefined) break;
+            chunkSeqState.delete(oldest);
+          }
+        }
+        state = { maxSeq: 0, count: 0, expiresAt: nowMs + CHUNK_SEQ_TTL_MS };
+      } else {
+        chunkSeqState.delete(opId);
+        state.expiresAt = nowMs + CHUNK_SEQ_TTL_MS;
+      }
+      chunkSeqState.set(opId, state);
 
-      return { accepted };
+      const toAppend: SampleChunk[] = [];
+      if (body.start_seq !== undefined) {
+        for (let i = 0; i < body.chunks.length; i += 1) {
+          const seq = body.start_seq + i;
+          const chunk = body.chunks[i];
+          if (!chunk || seq <= state.maxSeq || seq > MAX_CHUNKS_PER_OP) {
+            continue;
+          }
+          toAppend.push(chunk);
+          state.maxSeq = seq;
+          state.count += 1;
+        }
+      } else {
+        for (const chunk of body.chunks) {
+          if (state.count >= MAX_CHUNKS_PER_OP) break;
+          toAppend.push(chunk);
+          state.count += 1;
+          state.maxSeq = Math.max(state.maxSeq, state.count);
+        }
+      }
+      if (toAppend.length === 0) return { accepted: 0 };
+      const ids = await opStreamBus.append(opId, toAppend);
+
+      return { accepted: ids.length };
     },
 
     getOp: async (workspaceId, id, opId, waitS, signal) => {
@@ -2153,7 +2207,10 @@ export const createTrainerService = (
         return done;
       });
       if (!finished && resultKey) await deleteQuietly([resultKey]);
-      if (finished) await deleteQuietly([finished.request_key]);
+      if (finished) {
+        await deleteQuietly([finished.request_key]);
+        await notifyStreamEof(opId, id);
+      }
 
       return { accepted: finished !== null };
     },
@@ -2337,7 +2394,10 @@ export const createTrainerService = (
         return done;
       });
       if (!finished && resultKey) await deleteQuietly([resultKey]);
-      if (finished) await deleteQuietly([finished.request_key, ...sampleKeys]);
+      if (finished) {
+        await deleteQuietly([finished.request_key, ...sampleKeys]);
+        if (op.type === "sample") await notifyStreamEof(op.id, id);
+      }
 
       return { accepted: finished !== null };
     },
@@ -2596,10 +2656,6 @@ export const createTrainerService = (
         500,
       );
       await deleteQuietly(keys);
-      await store.trainers.deleteChunksBefore(
-        new Date(now.getTime() - CHUNK_TTL_HOURS * 3_600_000),
-        5_000,
-      );
 
       return keys.length;
     },

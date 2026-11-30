@@ -2,7 +2,6 @@ import type { Clock } from "../../clock.js";
 import { newId } from "../../ids.js";
 import { decodeCursor, toPage } from "../cursor.js";
 import type {
-  TrainerOpChunkRecord,
   TrainerOpFinish,
   TrainerOpRecord,
   TrainerRecord,
@@ -665,73 +664,5 @@ export const createTrainerRepository = (
           [cutoff.toISOString(), limit],
         )
       ).map((r) => sn(r.result_key)),
-
-    insertOpChunks: async (input) => {
-      if (input.chunks.length === 0) return 0;
-      const payloads = input.chunks.map((c) => JSON.stringify(c));
-      const rows = await db.query(
-        `WITH active AS (
-           SELECT id FROM grad_trainer_ops
-           WHERE trainer_id = $1 AND id = $2 AND status = 'running' AND attempt = $3
-         ),
-         base AS (
-           SELECT COALESCE($4::int, COALESCE((SELECT max(seq) FROM grad_trainer_op_chunks WHERE op_id = $2), 0) + 1) AS start_seq
-         ),
-         items AS (
-           SELECT (base.start_seq + ord::int - 1) AS seq, payload::jsonb AS payload
-           FROM active, base, unnest($5::text[]) WITH ORDINALITY AS u(payload, ord)
-           WHERE (base.start_seq + ord::int - 1) <= $6
-         )
-         INSERT INTO grad_trainer_op_chunks (trainer_id, op_id, seq, payload, created_at)
-         SELECT $1, $2, seq, payload, $7::timestamptz FROM items
-         ON CONFLICT (op_id, seq) DO NOTHING
-         RETURNING seq`,
-        [
-          input.trainerId,
-          input.opId,
-          input.attempt,
-          input.startSeq ?? null,
-          payloads,
-          input.maxChunksPerOp,
-          nowIso(clock),
-        ],
-      );
-
-      return rows.length;
-    },
-
-    listOpChunks: async (trainerId, opId, afterSeq, limit) =>
-      (
-        await db.query(
-          `SELECT trainer_id, op_id, seq, payload, created_at
-           FROM grad_trainer_op_chunks
-           WHERE trainer_id = $1 AND op_id = $2 AND seq > $3
-           ORDER BY seq ASC
-           LIMIT $4`,
-          [trainerId, opId, afterSeq, limit],
-        )
-      ).map(
-        (r): TrainerOpChunkRecord => ({
-          trainer_id: String(r.trainer_id),
-          op_id: String(r.op_id),
-          seq: n(r.seq),
-          payload: (r.payload ?? {}) as Record<string, unknown>,
-          created_at: iso(r.created_at),
-        }),
-      ),
-
-    deleteChunksBefore: async (cutoff, limit) =>
-      (
-        await db.query(
-          `DELETE FROM grad_trainer_op_chunks
-           WHERE ctid IN (
-             SELECT ctid FROM grad_trainer_op_chunks
-             WHERE created_at < $1::timestamptz
-             LIMIT $2
-           )
-           RETURNING op_id`,
-          [cutoff.toISOString(), limit],
-        )
-      ).length,
   };
 };

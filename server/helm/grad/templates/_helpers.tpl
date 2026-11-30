@@ -132,6 +132,11 @@ capabilities:
 {{- fail "database.caBundle: set configMap.name or pem, not both." -}}
 {{- end -}}
 {{- end -}}
+{{- with .Values.redis -}}
+{{- if and .url .existingSecret -}}
+{{- fail "redis: set url or existingSecret, not both." -}}
+{{- end -}}
+{{- end -}}
 {{- if .Values.keda.enabled -}}
 {{- if not .Values.metrics.enabled -}}
 {{- fail "keda.enabled needs metrics.enabled: KEDA reads the queue depth grad-server exports." -}}

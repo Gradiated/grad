@@ -69,6 +69,7 @@ const main = async () => {
     tracing: tracing ? "otlp" : "off",
     worker_auth: env.workerAuth.modes.join(","),
     internal: internalPort !== undefined ? `:${internalPort}` : "off",
+    op_stream: env.REDIS_URL ? "redis" : "memory",
     ui: deps.ui ? `http://${env.HOST}:${env.PORT}/` : "disabled",
   });
 
@@ -89,6 +90,8 @@ const main = async () => {
         await services.events.close();
         // Ends trainer long-polls now; SDKs and workers poll again elsewhere.
         await services.trainerSignals.close();
+        // Ends trainer sample SSE streams and closes Redis/Valkey readers.
+        await services.opStreamBus.close();
       },
       closeResources: async () => {
         await deps.store.close();

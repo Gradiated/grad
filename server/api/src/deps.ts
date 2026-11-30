@@ -5,6 +5,7 @@ import type { CloudPrices } from "./cloud/prices.js";
 import type { ModelCatalog } from "./catalog.js";
 import type { Clock } from "./clock.js";
 import type { SecretsCipher } from "./secrets.js";
+import type { OpStreamBus } from "./services/op-stream-bus.js";
 import type { ObjectStore } from "./storage/types.js";
 import type { JobKind, QueueCaps, Store } from "./store/types.js";
 import type { UiBundle } from "./ui.js";
@@ -160,4 +161,6 @@ export interface AppDependencies {
   traces?: TracesAdapter | null | undefined;
   /** The built web UI, served at `/` (null or absent: UI disabled or not built). */
   ui?: UiBundle | null | undefined;
+  /** Ephemeral stream bus for trainer sample SSE (defaults to in-memory when omitted). */
+  opStreamBus?: OpStreamBus | undefined;
 }

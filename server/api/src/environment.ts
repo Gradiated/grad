@@ -4,6 +4,7 @@ import { cloudUrl } from "./cloud/http.js";
 import { DEFAULT_SETTINGS } from "./deps.js";
 import { issuesOf } from "./errors.js";
 import type { TrainerKey } from "./adapters.js";
+import { validateRedisUrl } from "./services/op-stream-bus.js";
 import {
   parseKeyList,
   parseWorkerAuthConfig,
@@ -202,6 +203,10 @@ export const EnvironmentSchema = z.object({
     .min(100)
     .max(60_000)
     .default(DEFAULT_SETTINGS.ssePollMs),
+  /** Optional Redis / Valkey Streams URL for cross-replica trainer SSE (`redis://` or `rediss://`); unset: in-memory bus. */
+  REDIS_URL: optionalString,
+  /** Optional PEM CA bundle path for `rediss://` connections. */
+  REDIS_CA_FILE: optionalString,
   /** Serve Prometheus metrics at /metrics. */
   METRICS_ENABLED: booleanFlag("true"),
   /** Scrapes must send this bearer token. */
@@ -395,6 +400,10 @@ export const parseServerEnvironment = (
     },
     warnings,
   );
+
+  if (env.REDIS_URL) {
+    validateRedisUrl(env.REDIS_URL);
+  }
 
   const consoleUrl = env.GRAD_CONSOLE_URL
     ? env.GRAD_CONSOLE_URL.replace(/\/+$/, "")

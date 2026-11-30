@@ -61,6 +61,30 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
+  # Ephemeral stream bus for token-by-token trainer sample SSE (`REDIS_URL`).
+  # Not published: only grad-server talks to it, over the compose network.
+  valkey:
+    image: valkey/valkey:8-alpine@sha256:9971099af41c36e887aabdfe22b80c0fe45df949163dfc9cb434febc57cfc3fc
+    command:
+      - valkey-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - allkeys-lru
+    mem_limit: ${GRAD_VALKEY_MEMORY:-256m}
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
   # Applies database migrations once, then exits (the Helm chart's migrations Job).
   migrate:
     build:
@@ -87,12 +111,15 @@ services:
         condition: service_healthy
       seaweedfs:
         condition: service_healthy
+      valkey:
+        condition: service_healthy
       migrate:
         condition: service_completed_successfully
     environment:
       HOST: "0.0.0.0"
       PORT: "8787"
       DATABASE_URL: "postgres://grad:${GRAD_POSTGRES_PASSWORD:-grad_local_dev_only}@postgres:5432/grad"
+      REDIS_URL: "redis://valkey:6379"
       # Local development default; the port is published on loopback only, so only this
       # machine and the compose network reach it (AUTH_MODE=none needs that opt-in).
       AUTH_MODE: "${GRAD_AUTH_MODE:-none}"

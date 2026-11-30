@@ -173,6 +173,7 @@ export const makeTestApp = async (
     },
     close: async () => {
       await services.events.close();
+      await services.opStreamBus.close();
       await dispose();
       s3.close();
     },

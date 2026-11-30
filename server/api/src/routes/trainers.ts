@@ -42,6 +42,7 @@ import { idempotencyOf, replayAware } from "../idempotency.js";
 import { conflict } from "../errors.js";
 import { jobKindOf } from "../ids.js";
 import type { Services } from "../services/index.js";
+import { DEFAULT_OP_STREAM_READ_COUNT } from "../services/op-stream-bus.js";
 import {
   defaultErrors,
   IdParamSchema,
@@ -110,13 +111,27 @@ const SnapshotParamSchema = z.object({
   seq: z.coerce.number().int().min(1).max(MAX_TRAINER_SEQ),
 });
 
+const OP_STREAM_BLOCK_MS = 2_000;
 const OP_STREAM_KEEPALIVE_MS = 15_000;
 
-const lastEventSeqOf = (header: string | undefined): number => {
-  if (!header) return 0;
-  const parsed = Number.parseInt(header.trim(), 10);
+const parseLastEventId = (
+  header: string | undefined,
+): { cursor: string; skipCount: number } => {
+  const trimmed = header?.trim() ?? "";
+  if (!trimmed || trimmed === "0" || trimmed === "0-0") {
+    return { cursor: "0-0", skipCount: 0 };
+  }
+  if (/^\d+-\d+$/.test(trimmed)) {
+    return { cursor: trimmed, skipCount: 0 };
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const parsed = Number.parseInt(trimmed, 10);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      return { cursor: "0-0", skipCount: parsed };
+    }
+  }
 
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+  return { cursor: "0-0", skipCount: 0 };
 };
 
 export const registerTrainerRoutes = (
@@ -132,14 +147,16 @@ export const registerTrainerRoutes = (
     workspaceId: string,
     trainerId: string,
     opId: string,
-    initialSeq: number,
+    resume: { cursor: string; skipCount: number },
     reqSignal: AbortSignal,
   ): Promise<void> => {
     const abort = new AbortController();
     const stop = () => abort.abort();
     reqSignal.addEventListener("abort", stop, { once: true });
     stream.onAbort(stop);
-    let cursor = initialSeq;
+    let cursor = resume.cursor;
+    let skipCount = resume.skipCount;
+    let lastWriteAt = Date.now();
     try {
       while (!abort.signal.aborted) {
         const step = await services.trainers.pollOpStream(
@@ -147,21 +164,27 @@ export const registerTrainerRoutes = (
           trainerId,
           opId,
           cursor,
-          OP_STREAM_KEEPALIVE_MS,
+          OP_STREAM_BLOCK_MS,
           abort.signal,
         );
-        for (const chunk of step.chunks) {
+        for (const entry of step.entries) {
           if (abort.signal.aborted) return;
-          cursor = chunk.seq;
+          cursor = entry.id;
+          if (entry.chunk.eof) continue;
+          if (skipCount > 0) {
+            skipCount -= 1;
+            continue;
+          }
           await stream.writeSSE({
             event: "delta",
-            id: String(chunk.seq),
-            data: JSON.stringify(chunk.payload),
+            id: entry.id,
+            data: JSON.stringify(entry.chunk),
           });
+          lastWriteAt = Date.now();
         }
         if (step.terminal && step.op) {
-          if (step.chunks.length === 256) {
-            // Drain any remaining chunks before emitting the terminal frame.
+          if (step.entries.length >= DEFAULT_OP_STREAM_READ_COUNT) {
+            // Drain any remaining entries before emitting the terminal frame.
             continue;
           }
           if (step.op.status === "failed" || step.op.error) {
@@ -182,8 +205,13 @@ export const registerTrainerRoutes = (
           }
           return;
         }
-        if (step.chunks.length === 0 && !abort.signal.aborted) {
+        if (
+          step.entries.length === 0 &&
+          !abort.signal.aborted &&
+          Date.now() - lastWriteAt >= OP_STREAM_KEEPALIVE_MS
+        ) {
           await stream.write(": keepalive\n\n");
+          lastWriteAt = Date.now();
         }
       }
     } finally {
@@ -426,19 +454,12 @@ export const registerTrainerRoutes = (
       const { id, op_id } = c.req.valid("param");
       await services.trainers.getOpRecord(workspaceId, id, op_id);
       c.header("X-Accel-Buffering", "no");
-      const initialSeq = lastEventSeqOf(c.req.header("last-event-id"));
+      const resume = parseLastEventId(c.req.header("last-event-id"));
 
       const res = streamSSE(
         c,
         reserveStream(c, (stream) =>
-          streamOp(
-            stream,
-            workspaceId,
-            id,
-            op_id,
-            initialSeq,
-            c.req.raw.signal,
-          ),
+          streamOp(stream, workspaceId, id, op_id, resume, c.req.raw.signal),
         ),
       );
       res.headers.set("Cache-Control", "no-store");

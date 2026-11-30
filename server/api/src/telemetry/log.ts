@@ -55,7 +55,10 @@ const SECRETS: Array<[RegExp, string]> = [
   [/(X-Amz-(?:Signature|Credential|Security-Token)=)[^&"\s\\]+/gi, "$1***"],
   [/\bsk-[A-Za-z0-9_-]{16,}/g, "sk-***"],
   [/\bhf_[A-Za-z0-9]{16,}\b/g, "hf_***"],
-  [/((?:https?|postgres(?:ql)?):\/\/)[^/\s@"'`\\]+:[^/\s@"'`\\]+@/gi, "$1***@"],
+  [
+    /((?:https?|postgres(?:ql)?|rediss?):\/\/)[^/\s@"'`\\]*:[^/\s@"'`\\]+@/gi,
+    "$1***@",
+  ],
 ];
 
 /** `text` with credential-shaped substrings masked. */

@@ -1505,14 +1505,6 @@ export interface TrainerOpAdapterRef {
   checkpoint_id?: string | undefined;
 }
 
-export interface TrainerOpChunkRecord {
-  trainer_id: string;
-  op_id: string;
-  seq: number;
-  payload: Record<string, unknown>;
-  created_at: string;
-}
-
 export interface TrainerOpRecord {
   trainer_id: string;
   /** Null on the sample lane. */
@@ -1767,24 +1759,6 @@ export interface TrainerRepository {
    * per op cleared, its result object's key or null.
    */
   expireResults(cutoff: Date, limit: number): Promise<Array<string | null>>;
-  /** Appends streaming delta chunks for a running op (idempotent when `startSeq` is set). */
-  insertOpChunks(input: {
-    trainerId: string;
-    opId: string;
-    attempt: number;
-    startSeq?: number | undefined;
-    chunks: readonly Record<string, unknown>[];
-    maxChunksPerOp: number;
-  }): Promise<number>;
-  /** Lists streaming delta chunks for an op with `seq > afterSeq`, ascending. */
-  listOpChunks(
-    trainerId: string,
-    opId: string,
-    afterSeq: number,
-    limit: number,
-  ): Promise<TrainerOpChunkRecord[]>;
-  /** Deletes ephemeral streaming chunks older than `cutoff`. */
-  deleteChunksBefore(cutoff: Date, limit: number): Promise<number>;
 }
 
 // --- Workspace lifecycle (Cloud) ---------------------------------------------------
