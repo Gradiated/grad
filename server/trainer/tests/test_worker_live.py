@@ -74,7 +74,10 @@ class LiveWorkerTest(unittest.TestCase):
                 f"{base}/v1/artifacts/{urllib.request.quote(artifact_id)}/download"
             )
             self.assertEqual(hashlib.sha256(blob).hexdigest(), artifact["sha256"])
-            self.assertEqual(headers.get("X-Artifact-Sha256"), artifact["sha256"])
+            self.assertEqual(
+                {k.lower(): v for k, v in headers.items()}.get("x-artifact-sha256"),
+                artifact["sha256"],
+            )
 
             _, body, _ = _http(f"{base}/v1/runs/{run_id}/checkpoints")
             self.assertEqual([c["step"] for c in json.loads(body)["data"]], [2])
