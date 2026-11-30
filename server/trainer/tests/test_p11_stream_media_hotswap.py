@@ -82,6 +82,36 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
             with self.assertRaises(RecipeConfigError):
                 _vllm_max_model_len(fake_engine)  # type: ignore[arg-type]
 
+    def test_estimate_kv_bytes_handles_heterogeneous_per_layer_config(self) -> None:
+        from grad_trainer.sampler import _estimate_kv_bytes_per_token
+
+        class _AmbiguousGlobalAttrError(ValueError):
+            pass
+
+        class _HeterogeneousTextConfig:
+            def __init__(self) -> None:
+                self.num_hidden_layers = 4
+                self.num_attention_heads = 8
+                self.num_key_value_heads = 1
+                self.per_layer_config = [
+                    SimpleNamespace(num_attention_heads=8, num_key_value_heads=1, head_dim=256),
+                    SimpleNamespace(num_attention_heads=8, num_key_value_heads=1, head_dim=256),
+                    SimpleNamespace(num_attention_heads=8, num_key_value_heads=1, head_dim=256),
+                    SimpleNamespace(num_attention_heads=8, num_key_value_heads=1, head_dim=512),
+                ]
+
+            def __getattribute__(self, name: str) -> Any:
+                if name == "head_dim":
+                    raise _AmbiguousGlobalAttrError("'head_dim' is a per-layer attribute")
+                return super().__getattribute__(name)
+
+        class _CompositeConfig:
+            def get_text_config(self) -> Any:
+                return _HeterogeneousTextConfig()
+
+        # 3 layers * (2 * 1 * 256 * 2) + 1 layer * (2 * 1 * 512 * 2) = 3072 + 2048 = 5120 bytes/tok
+        self.assertEqual(_estimate_kv_bytes_per_token(_CompositeConfig()), 5120)
+
 
 class StreamingTests(TorchCase):
     def test_incremental_decoder_holds_incomplete_utf8(self) -> None:

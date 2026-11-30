@@ -689,6 +689,18 @@ def _estimate_base_bytes(engine: LoraEngine) -> int:
 
 def _estimate_kv_bytes_per_token(config: Any) -> int:
     text_cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
+    per_layer = getattr(text_cfg, "per_layer_config", None)
+    if per_layer:
+        total = 0
+        for layer_cfg in per_layer:
+            attn_heads = int(getattr(layer_cfg, "num_attention_heads", 16) or 16)
+            kv_heads = int(getattr(layer_cfg, "num_key_value_heads", None) or attn_heads)
+            head_dim = getattr(layer_cfg, "head_dim", None)
+            if not head_dim:
+                head_dim = int(getattr(layer_cfg, "hidden_size", 2048) or 2048) // max(1, attn_heads)
+            total += 2 * kv_heads * int(head_dim) * 2
+        if total > 0:
+            return total
     layers = int(getattr(text_cfg, "num_hidden_layers", 32) or 32)
     attn_heads = int(getattr(text_cfg, "num_attention_heads", 16) or 16)
     kv_heads = int(getattr(text_cfg, "num_key_value_heads", None) or attn_heads)
