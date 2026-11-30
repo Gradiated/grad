@@ -131,6 +131,31 @@ from .media import Audio, Image, MediaItem, audio_part, extract_media, image_par
 from .records import Context, PreferencePair, Record, Task, TokenSegment, Trajectory, Triplet
 from .rubrics import GroupScorer, Judge, Rubric, Scorer, StatefulScorer, combine
 from . import sources
+from . import sandboxes
+from .sandboxes import (
+    DockerProvider,
+    DockerSandbox,
+    ExecResult,
+    ModalProvider,
+    ModalSandbox,
+    RemoteSandbox,
+    RemoteSandboxProvider,
+    RouterProvider,
+    Sandbox,
+    SandboxError,
+    SandboxProvider,
+    SandboxSpec,
+    SandboxTimeoutError,
+)
+from .sandbox_env import HarnessEnvironment, SandboxEnvironment
+from .harbor import (
+    HarborEnvironment,
+    HarborTask,
+    OracleResult,
+    init_harbor_task,
+    load_harbor,
+    swebench_to_harbor,
+)
 from .proxy import SnapshotProxy
 from .trainers import (
     CustomLossOutput,
@@ -333,4 +358,26 @@ __all__ = [
     "sources",
     "splits",
     "validators",
+    "DockerProvider",
+    "DockerSandbox",
+    "ExecResult",
+    "HarborEnvironment",
+    "HarborTask",
+    "HarnessEnvironment",
+    "ModalProvider",
+    "ModalSandbox",
+    "OracleResult",
+    "RemoteSandbox",
+    "RemoteSandboxProvider",
+    "RouterProvider",
+    "Sandbox",
+    "SandboxEnvironment",
+    "SandboxError",
+    "SandboxProvider",
+    "SandboxSpec",
+    "SandboxTimeoutError",
+    "init_harbor_task",
+    "load_harbor",
+    "sandboxes",
+    "swebench_to_harbor",
 ]

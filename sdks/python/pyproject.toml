@@ -40,6 +40,8 @@ torch = ["torch>=2.2"]
 inspect = ["inspect-ai>=0.3.0"]
 # Pinned verifiers v1 environment adapter (grad.integrations.verifiers).
 verifiers = ["verifiers>=0.4.0,<0.5.0"]
+# Optional Modal cloud sandbox provider (grad.sandboxes.ModalProvider).
+modal = ["modal>=0.64"]
 
 [tool.setuptools.dynamic]
 version = { attr = "grad._version.__version__" }

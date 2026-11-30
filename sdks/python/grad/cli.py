@@ -421,18 +421,25 @@ def proxy_cmd(argv: Sequence[str], *, wait: Callable[[], None] | None = None) ->
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] not in ("env-eval", "proxy"):
+    if not argv or argv[0] not in ("env-eval", "proxy", "envs"):
         print(
-            "usage: python -m grad.cli {env-eval|proxy} ...\n"
+            "usage: python -m grad.cli {env-eval|proxy|envs} ...\n"
             "  env-eval --env MODULE:ATTR --models A,B --inference-url URL ...\n"
-            "  proxy --trainer TRN_ID [--snapshot SEQ] [--port 0]",
+            "  proxy --trainer TRN_ID [--snapshot SEQ] [--port 0]\n"
+            "  envs {init|verify|import-harbor} ...",
             file=sys.stderr,
         )
         return EXIT_USAGE
     cmd = argv[0]
     json_mode = "--json" in argv
     try:
-        return env_eval(argv[1:]) if cmd == "env-eval" else proxy_cmd(argv[1:])
+        if cmd == "env-eval":
+            return env_eval(argv[1:])
+        if cmd == "proxy":
+            return proxy_cmd(argv[1:])
+        from .cli_envs import envs_cmd
+
+        return envs_cmd(argv[1:])
     except UsageError as exc:
         if json_mode:
             print(json.dumps({"ok": False, "error": {"code": "usage_error", "message": str(exc), "exit_code": EXIT_USAGE}}), file=sys.stderr)
