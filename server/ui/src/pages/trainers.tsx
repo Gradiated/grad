@@ -4,11 +4,11 @@ import type { SampleResult, Snapshot, Trainer, TrainerOp } from "@sdk/generated/
 
 import { ChartCard, LineChart, smooth, type ChartColor } from "../components/chart.js";
 import { CheckpointEditor } from "../components/checkpoint-editor.js";
-import { IconChevron, IconEdit, IconPlayground, IconSearch, IconStop, IconTrainers } from "../components/icons.js";
-import { Badge, Banner, Card, Confirm, CopyButton, CopyLinkButton, DetailSkeleton, Empty, ErrorBanner, LoadMore, Meter, RowTitle, rowLink, SearchBox, Segmented, SkeletonRows, Stat, StatusBadge, useToast, type Tone } from "../components/ui.js";
+import { IconChevron, IconEdit, IconPlayground, IconStop } from "../components/icons.js";
+import { Badge, Banner, Card, Confirm, CopyButton, CopyLinkButton, DetailSkeleton, Empty, ErrorBanner, LoadMore, Meter, Segmented, SkeletonRows, Stat, StatusBadge, useToast, type Tone } from "../components/ui.js";
 import { useApi } from "../lib/api.js";
 import { ago, compact, dateTime, duration, int, num, pct, time, usd } from "../lib/format.js";
-import { useDebounced, useNow, usePagedList, useResource, useTitle } from "../lib/hooks.js";
+import { useNow, usePagedList, useResource, useTitle } from "../lib/hooks.js";
 import { Link, setQuery, useLocation } from "../lib/router.js";
 
 /** A closed or failed trainer never changes again. */
@@ -43,7 +43,13 @@ export const trainerActivitySummary = (
     return { label: "Failed", short: `Failed · ${stepLabel}`, detail: t.error ?? "Trainer failed", tone: "red", live: false };
   }
   if (t.status === "parked") {
-    return { label: "Parked ($0/hr)", short: `Parked ($0/hr) · ${stepLabel}`, detail: "State saved · no GPU held · resumes on next op", tone: "amber", live: false };
+    return {
+      label: "Paused ($0/hr)",
+      short: `Paused ($0/hr) · ${stepLabel}`,
+      detail: "Idle — state saved, no GPU held; resumes automatically on next step",
+      tone: "amber",
+      live: false,
+    };
   }
   if (t.status === "queued") {
     return { label: "Queued", short: "Queued for GPU", detail: t.queueMessage ?? "Waiting for a GPU worker", tone: "amber", live: true };
@@ -271,120 +277,7 @@ export const formatSecs = (s: number | null | undefined): string => {
 
 const formatTtl = (s: number): string => (s % 60 === 0 && s >= 60 ? `${s / 60} min` : `${int(s)} s`);
 
-const STATUS_NOTE: Record<string, string> = {
-  queued: "waiting for a GPU",
-  loading: "loading the base",
-  ready: "on a GPU",
-  parked: "idle, no GPU held",
-};
-
 const adapterOf = (t: Trainer): string => `LoRA r${t.adapter.rank} α${t.adapter.alpha}`;
-
-export const TrainersPage = () => {
-  const { client } = useApi();
-  const now = useNow();
-  const { query } = useLocation();
-  const q = query.get("q") ?? "";
-  const search = useDebounced(q.trim());
-  const list = usePagedList((cursor, signal) => client.listTrainers({ limit: 50, cursor, q: search || undefined }, { signal }), [search], {
-    pollMs: (page) => (page?.data.some(isBusy) ? 3000 : 15_000),
-  });
-  return (
-    <div className="page">
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">Trainers</h1>
-          <div className="page-sub">LoRAs a client drives op by op (custom training loops), newest first.</div>
-        </div>
-      </div>
-      <div className="toolbar">
-        <div className="grow" />
-        <SearchBox value={q} onChange={(v) => setQuery({ q: v }, { replace: true })} placeholder="Filter by name or id" label="Filter trainers" />
-      </div>
-      <ErrorBanner error={list.error} onRetry={list.reload} stale={list.items.length > 0} />
-      <div className="card">
-        <div className="table-wrap" tabIndex={0}>
-          <table className="table">
-            <thead>
-              <tr>
-                <th>Trainer</th>
-                <th>Status</th>
-                <th>Model</th>
-                <th className="right">Step</th>
-                <th className="right">Cost</th>
-                <th className="right">Created</th>
-              </tr>
-            </thead>
-            <tbody aria-busy={list.loading}>
-              {list.loading && <SkeletonRows cols={6} />}
-              {list.items.map((t) => {
-                const href = `/trainers/${encodeURIComponent(t.id)}`;
-                const samples = sampleQueueDepth(t);
-                const note =
-                  t.closing && !isEndedTrainer(t)
-                    ? "closing"
-                    : t.pendingOps > 0 && samples > 0
-                      ? `${int(t.pendingOps)} pending · ${int(samples)} sample`
-                      : t.pendingOps > 0
-                        ? `${int(t.pendingOps)} pending`
-                        : samples > 0
-                          ? `${int(samples)} sample queued`
-                          : (STATUS_NOTE[t.status] ?? (t.closedAt ? `closed ${ago(t.closedAt, now)}` : "—"));
-                return (
-                  <tr key={t.id} {...rowLink(href)}>
-                    <td>
-                      <div className="cell-main">
-                        <RowTitle href={href}>{t.name}</RowTitle>
-                        <span className="sub">{t.id}</span>
-                      </div>
-                    </td>
-                    <td className="cell-status">
-                      <div className="cell-stack">
-                        <span className="actions">
-                          <StatusBadge status={t.status} />
-                          <Badge tone={(t.mode ?? "train") === "sample" ? "accent" : ""}>{t.mode ?? "train"}</Badge>
-                          {t.closing && !isEndedTrainer(t) && <Badge tone="amber">closing</Badge>}
-                        </span>
-                        <span className="small muted">{note}</span>
-                      </div>
-                    </td>
-                    <td className="clip" title={t.model}>
-                      <div className="cell-main">
-                        <span className="title mono">{t.model}</span>
-                        <span className="sub">{adapterOf(t)}</span>
-                      </div>
-                    </td>
-                    <td className="right num">{int(t.step)}</td>
-                    <td className="right num">
-                      <div className="cell-main">
-                        <span>{usd(t.usage.costUsd)}</span>
-                        <span className="faint small">of {usd(t.maxCostUsd)}</span>
-                      </div>
-                    </td>
-                    <td className="right muted" title={t.createdAt}>
-                      {ago(t.createdAt, now)}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-        {!list.loading &&
-          !list.error &&
-          list.items.length === 0 &&
-          (search ? (
-            <Empty title="No trainers match" icon={<IconSearch />} />
-          ) : (
-            <Empty title="No trainers yet" icon={<IconTrainers />}>
-              Start one with <code>client.trainers.create(...)</code> to write your own training loop.
-            </Empty>
-          ))}
-        <LoadMore list={list} label="Load older trainers" />
-      </div>
-    </div>
-  );
-};
 
 /** An op's run time: most take well under a second, so "0.18s" below 10 s. */
 const took = (ms: number): string => (ms >= 0 && ms < 10_000 ? `${(ms / 1000).toFixed(2)}s` : duration(ms));
@@ -558,7 +451,11 @@ export const TrainerDetailPage = ({ id }: { id: string }) => {
       )}
       {t.closing && !ended && <Banner tone="info">Closing: finishing submitted ops, saving the final checkpoint and releasing the GPU. New ops are refused.</Banner>}
       {t.status === "queued" && t.queueMessage && <Banner tone="info">{t.queueMessage}</Banner>}
-      {t.status === "parked" && <Banner tone="info">Parked after {t.idleTimeoutS % 60 === 0 ? `${t.idleTimeoutS / 60} min` : `${t.idleTimeoutS} s`} without an op: its state is saved and it holds no GPU or cost. The next op resumes it.</Banner>}
+      {t.status === "parked" && (
+        <Banner tone="info">
+          Paused ($0/hr) after {t.idleTimeoutS % 60 === 0 ? `${t.idleTimeoutS / 60} min` : `${t.idleTimeoutS} s`} idle — state saved, no GPU held; resumes automatically on next step.
+        </Banner>
+      )}
       {!ended && t.maxCostUsd > 0 && committed >= t.maxCostUsd * 0.85 && (
         <Banner tone="warn">
           {usd(committed)} of the {usd(t.maxCostUsd)} cap is spent or reserved. At the cap, ops that process tokens are refused; optim_step, save_state, export, render and close still work.
@@ -793,7 +690,7 @@ const RecentSamples = ({ list }: { list: ReturnType<typeof usePagedList<TrainerO
 
 const Crumbs = ({ name }: { name: string }) => (
   <div className="crumbs">
-    <Link href="/trainers">Trainers</Link>
+    <Link href="/runs?kind=interactive">Runs</Link>
     <IconChevron width={12} height={12} />
     <span>{name}</span>
   </div>

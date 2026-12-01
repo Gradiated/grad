@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/app.js";
 import { navigate } from "../src/lib/router.js";
-import { byText, click, fakeServer, json, mount, type, waitFor, type Mounted } from "./helpers.js";
+import { byText, click, fakeServer, json, mount, problem, type, waitFor, type Mounted } from "./helpers.js";
 
 const ENV_HARBOR = {
   id: "env_0123456789abcdef01234567",
@@ -65,11 +65,13 @@ let mounted: Mounted | null = null;
 beforeEach(() => {
   sessionStorage.clear();
   history.replaceState(null, "", "/environments");
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => (String(input).endsWith("/health/ready") ? json({ status: "ready" }) : problem(404, "route_not_found")));
 });
 
 afterEach(() => {
   mounted?.unmount();
   mounted = null;
+  vi.unstubAllGlobals();
 });
 
 describe("Environments UI", () => {

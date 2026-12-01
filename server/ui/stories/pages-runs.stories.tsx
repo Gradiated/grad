@@ -14,6 +14,16 @@ type Story = StoryObj<typeof meta>;
 
 export const Wide: Story = {};
 
+export const ManagedOnly: Story = {
+  name: "Kind / Managed",
+  args: { path: "/runs?kind=managed" },
+};
+
+export const InteractiveOnly: Story = {
+  name: "Kind / Interactive",
+  args: { path: "/runs?kind=interactive" },
+};
+
 export const WithSampleSessions: Story = {
   name: "Unified With Sample Sessions",
   args: { path: "/runs?samples=1" },

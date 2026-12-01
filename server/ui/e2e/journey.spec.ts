@@ -173,9 +173,10 @@ test("compares two runs: tab counts, overlaid curves, results and the settings t
 
   // Tab counts come from GET /v1/runs/counts and follow the filter like the list.
   await open(page, `/runs?q=${RUN}`);
-  await expect(page.getByRole("button", { name: "All" })).toHaveText("All2");
-  await expect(page.getByRole("button", { name: "Completed" })).toHaveText("Completed2");
-  await expect(page.getByRole("button", { name: "Failed" })).toHaveText("Failed0");
+  const statusGroup = page.getByRole("group", { name: "Status" });
+  await expect(statusGroup.getByRole("button", { name: "All" })).toHaveText("All2");
+  await expect(statusGroup.getByRole("button", { name: "Completed" })).toHaveText("Completed2");
+  await expect(statusGroup.getByRole("button", { name: "Failed" })).toHaveText("Failed0");
 
   await page.getByLabel(`Compare ${RUN}`, { exact: true }).check();
   await expect(page.getByRole("button", { name: "Compare 1" })).toBeDisabled();

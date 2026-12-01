@@ -941,6 +941,38 @@ export const ENVIRONMENTS: Wire[] = [
   },
 ];
 
+export const SECRETS: Wire[] = [
+  {
+    name: "hf_token",
+    workspace_id: "ws_demo",
+    allowed_hosts: ["huggingface.co"],
+    created_at: iso(NOW - 7 * 86_400_000),
+    updated_at: iso(NOW - 2 * 86_400_000),
+  },
+  {
+    name: "langfuse_prod",
+    workspace_id: "ws_demo",
+    allowed_hosts: ["cloud.langfuse.com", "us.cloud.langfuse.com"],
+    created_at: iso(NOW - 14 * 86_400_000),
+    updated_at: iso(NOW - 6 * 3_600_000),
+  },
+  {
+    name: "wandb_key",
+    workspace_id: "ws_demo",
+    allowed_hosts: ["api.wandb.ai"],
+    created_at: iso(NOW - 3 * 86_400_000),
+    updated_at: iso(NOW - 3 * 86_400_000),
+  },
+];
+
+export const WHOAMI: Wire = {
+  workspace_id: "ws_demo",
+  workspace_name: "Demo Workspace",
+  deployment_mode: "self-hosted",
+  auth_kind: "api_key",
+  capabilities: ["runs", "trainers", "evals", "environments", "secrets"],
+};
+
 export const TRAINERS = {
   ready: trainer({
     id: LIVE_TRAINER_ID,
@@ -1069,6 +1101,10 @@ export const workspace = (over: Routes = {}): Routes => {
     },
     "PATCH /v1/checkpoints/:id": (url) => json({ ...(checkpoints as { data: Wire[] }).data[0], id: url.pathname.split("/").pop(), expires_at: null, metadata: { updated: true } }),
     "POST /v1/trainers": () => json(trainer({ id: "trn_playground_demo", name: "playground-a", mode: "sample", status: "ready", created_at: iso(Date.now()) })),
+    "GET /v1/secrets": { data: SECRETS, next_cursor: null },
+    "POST /v1/secrets": () => json({ name: "new_secret", workspace_id: "ws_demo", allowed_hosts: ["huggingface.co"], created_at: iso(Date.now()), updated_at: iso(Date.now()) }, 201),
+    "DELETE /v1/secrets/:name": () => new Response(null, { status: 204 }),
+    "GET /v1/whoami": WHOAMI,
     "GET /health/ready": { status: "ready" },
     ...over,
   };

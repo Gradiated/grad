@@ -172,6 +172,28 @@ export const IconClose = () => (
     <path d="m4 4 8 8M12 4l-8 8" />
   </Svg>
 );
+export const IconSettings = () => (
+  <Svg>
+    <circle cx="8" cy="8" r="2.25" />
+    <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.06 1.06M11.34 11.34l1.06 1.06M3.6 12.4l1.06-1.06M11.34 4.66l1.06-1.06" />
+  </Svg>
+);
+export const IconKey = () => (
+  <Svg>
+    <circle cx="5.5" cy="8" r="3" />
+    <path d="M8.5 8h5.75M12 8v2.25M14.25 8v1.75" />
+  </Svg>
+);
+export const IconPlus = () => (
+  <Svg>
+    <path d="M8 3.25v9.5M3.25 8h9.5" />
+  </Svg>
+);
+export const IconTrash = () => (
+  <Svg>
+    <path d="M3 4.5h10M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.25 4.5l.6 8.5a1 1 0 0 0 1 .93h4.3a1 1 0 0 0 1-.93l.6-8.5" />
+  </Svg>
+);
 
 /** The GRAD wordmark (docs/assets/grad-wordmark.svg) in currentColor so it adapts to light and dark themes. */
 export const Wordmark = ({ className = "wordmark" }: { className?: string }) => (

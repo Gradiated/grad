@@ -13,6 +13,7 @@ import { Link, setQuery, useLocation } from "../lib/router.js";
 import { isEndedTrainer, trainerActivitySummary } from "./trainers.js";
 
 export type StatusFilter = "all" | "active" | "completed" | "failed" | "stopped";
+export type KindFilter = "all" | "managed" | "interactive";
 
 /** Each tab's statuses, filtered by the server so a tab is right past the first page. */
 export const STATUS_QUERY: Record<StatusFilter, string | undefined> = {
@@ -49,7 +50,14 @@ const TABS: { value: StatusFilter; label: string }[] = [
   { value: "stopped", label: "Stopped" },
 ];
 
+const KIND_TABS: { value: KindFilter; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "managed", label: "Managed" },
+  { value: "interactive", label: "Interactive" },
+];
+
 const isFilter = (v: string | null): v is StatusFilter => v !== null && v in STATUS_QUERY;
+const isKind = (v: string | null): v is KindFilter => v === "all" || v === "managed" || v === "interactive";
 
 const PAGE = 50;
 
@@ -60,6 +68,8 @@ export const RunsPage = () => {
   const { query } = useLocation();
   const raw = query.get("status");
   const status: StatusFilter = isFilter(raw) ? raw : "all";
+  const rawKind = query.get("kind");
+  const kind: KindFilter = isKind(rawKind) ? rawKind : "all";
   const q = query.get("q") ?? "";
   const search = useDebounced(q.trim());
   const showSampleSessions = query.get("samples") === "1";
@@ -68,12 +78,15 @@ export const RunsPage = () => {
   const list = usePagedList((cursor, signal) => client.listRuns({ limit: PAGE, cursor, status: STATUS_QUERY[status], q: search || undefined }, { signal }), [status, search], {
     pollMs: (page) => (page?.data.some((r) => !isTerminalRun(r)) ? 3000 : 10_000),
   });
-  const trainers = useResource(
-    (signal) =>
+  const trainers = usePagedList(
+    (cursor, signal) =>
       client
-        .listTrainers({ limit: PAGE, q: search || undefined }, { signal })
-        .catch(() => ({ data: [] as Trainer[], nextCursor: null })),
-    [search],
+        .listTrainers({ limit: PAGE, cursor, q: search || undefined }, { signal })
+        .catch((e: unknown) => {
+          if (kind === "interactive") throw e;
+          return { data: [] as Trainer[], nextCursor: null };
+        }),
+    [search, kind === "interactive"],
     {
       pollMs: (page) => (page?.data.some((t) => !isEndedTrainer(t)) ? 3000 : 15_000),
     },
@@ -82,45 +95,57 @@ export const RunsPage = () => {
     pollMs: (c) => (c && c.byStatus.queued + c.byStatus.running > 0 ? 5000 : 15_000),
   });
 
-  const allTrainers = trainers.data?.data ?? [];
+  const allTrainers = trainers.items;
+  const sampleFilteredTrainers = useMemo(
+    () => allTrainers.filter((t) => showSampleSessions || (t.mode ?? "train") !== "sample"),
+    [allTrainers, showSampleSessions],
+  );
   const hiddenSampleCount = allTrainers.filter((t) => (t.mode ?? "train") === "sample" && trainerMatchesStatus(t, status)).length;
   const visibleTrainers = useMemo(
-    () =>
-      allTrainers.filter((t) => {
-        const mode = t.mode ?? "train";
-        if (mode === "sample" && !showSampleSessions) return false;
-        return trainerMatchesStatus(t, status);
-      }),
-    [allTrainers, showSampleSessions, status],
+    () => sampleFilteredTrainers.filter((t) => trainerMatchesStatus(t, status)),
+    [sampleFilteredTrainers, status],
   );
 
   const merged = useMemo<UnifiedItem[]>(() => {
     const items: UnifiedItem[] = [
-      ...list.items.map((run) => ({ kind: "run" as const, createdAt: run.createdAt, run })),
-      ...visibleTrainers.map((trainer) => ({ kind: "trainer" as const, createdAt: trainer.createdAt, trainer })),
+      ...(kind === "interactive" ? [] : list.items.map((run) => ({ kind: "run" as const, createdAt: run.createdAt, run }))),
+      ...(kind === "managed" ? [] : visibleTrainers.map((trainer) => ({ kind: "trainer" as const, createdAt: trainer.createdAt, trainer }))),
     ];
     items.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     return items;
-  }, [list.items, visibleTrainers]);
+  }, [kind, list.items, visibleTrainers]);
 
-  const filtered = status !== "all" || search !== "";
+  const loading = kind === "interactive" ? trainers.loading : list.loading;
+  const activeError = kind === "interactive" ? trainers.error : list.error;
+  const reloadActive = kind === "interactive" ? trainers.reload : list.reload;
+  const filtered = status !== "all" || kind === "managed" || search !== "";
+  const interactiveEmpty = kind === "interactive" && status === "all" && search === "";
   // Runs ticked for comparison, in the order ticked; kept across tabs and searches.
   const [picked, setPicked] = useState<string[]>([]);
   const toggle = (id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : p.length < MAX_COMPARE ? [...p, id] : p));
+
+  const statusTabCount = (tab: StatusFilter): number | undefined => {
+    if (kind === "interactive") {
+      if (trainers.loading) return undefined;
+      return sampleFilteredTrainers.filter((t) => trainerMatchesStatus(t, tab)).length;
+    }
+    return countOf(counts.data, tab);
+  };
 
   return (
     <div className="page">
       <div className="page-header">
         <div>
           <h1 className="page-title">Runs</h1>
-          <div className="page-sub">Managed training runs and interactive trainers in this workspace, newest first.</div>
+          <div className="page-sub">Managed recipe runs and interactive training sessions in this workspace, newest first.</div>
         </div>
       </div>
 
       <div className="toolbar">
-        <Segmented label="Status" value={status} onChange={(v) => setQuery({ status: v === "all" ? undefined : v })} options={TABS.map((t) => ({ ...t, count: countOf(counts.data, t.value) }))} />
+        <Segmented label="Status" value={status} onChange={(v) => setQuery({ status: v === "all" ? undefined : v })} options={TABS.map((t) => ({ ...t, count: statusTabCount(t.value) }))} />
+        <Segmented label="Kind" value={kind} onChange={(v) => setQuery({ kind: v === "all" ? undefined : v })} options={KIND_TABS} />
         <div className="grow" />
-        {(hiddenSampleCount > 0 || showSampleSessions) && (
+        {kind !== "managed" && (hiddenSampleCount > 0 || showSampleSessions) && (
           <label className="field-inline small muted" title="Include ephemeral Playground and mode=sample sessions">
             <input
               type="checkbox"
@@ -149,7 +174,7 @@ export const RunsPage = () => {
         </div>
       </div>
 
-      <ErrorBanner error={list.error} onRetry={list.reload} stale={merged.length > 0} />
+      <ErrorBanner error={activeError} onRetry={reloadActive} stale={merged.length > 0} />
 
       <div className="card">
         <div className="table-wrap" tabIndex={0}>
@@ -166,8 +191,8 @@ export const RunsPage = () => {
                 <th className="right">Created</th>
               </tr>
             </thead>
-            <tbody aria-busy={list.loading}>
-              {list.loading && <SkeletonRows cols={6} />}
+            <tbody aria-busy={loading}>
+              {loading && <SkeletonRows cols={6} />}
               {merged.map((item) =>
                 item.kind === "run" ? (
                   <RunRow key={item.run.id} run={item.run} now={now} picked={picked.includes(item.run.id)} full={picked.length >= MAX_COMPARE} onPick={() => toggle(item.run.id)} />
@@ -178,9 +203,16 @@ export const RunsPage = () => {
             </tbody>
           </table>
         </div>
-        {!list.loading && !list.error && merged.length === 0 && (
-          <Empty title={filtered ? "No runs match" : "No runs yet"} icon={filtered ? <IconSearch /> : <IconRuns />}>
-            {filtered ? (
+        {!loading && !activeError && merged.length === 0 && (
+          <Empty
+            title={interactiveEmpty ? "No interactive runs yet" : filtered ? "No runs match" : "No runs yet"}
+            icon={filtered && !interactiveEmpty ? <IconSearch /> : <IconRuns />}
+          >
+            {interactiveEmpty ? (
+              <>
+                Start one with <code>client.trainers.create(...)</code> to drive a custom training loop.
+              </>
+            ) : filtered ? (
               "Try another status or filter."
             ) : (
               <>
@@ -189,7 +221,7 @@ export const RunsPage = () => {
             )}
           </Empty>
         )}
-        <LoadMore list={list} label="Load older runs" />
+        {kind === "interactive" ? <LoadMore list={trainers} label="Load older sessions" /> : <LoadMore list={list} label="Load older runs" />}
       </div>
     </div>
   );
@@ -204,7 +236,7 @@ const TrainerUnifiedRow = ({ trainer, now }: { trainer: Trainer; now: number }) 
   return (
     <tr {...rowLink(href)} className="clickable">
       <td className="cell-check">
-        <span className="faint" title="Interactive trainers cannot be compared in the managed-run compare view">
+        <span className="faint" title="Interactive sessions cannot be compared in the managed-run compare view">
           —
         </span>
       </td>
@@ -228,7 +260,9 @@ const TrainerUnifiedRow = ({ trainer, now }: { trainer: Trainer; now: number }) 
               {phase.short}
             </span>
           ) : (
-            <span className={`small ${!isEndedTrainer(trainer) ? "muted" : "faint"}`}>{phase.short}</span>
+            <span className={`small ${!isEndedTrainer(trainer) ? "muted" : "faint"}`} title={phase.detail}>
+              {phase.short}
+            </span>
           )}
         </div>
       </td>
@@ -267,7 +301,10 @@ const RunRow = ({ run, now, picked, full, onPick }: { run: Run; now: number; pic
       </td>
       <td>
         <div className="cell-main">
-          <RowTitle href={href}>{run.name}</RowTitle>
+          <span className="actions">
+            <RowTitle href={href}>{run.name}</RowTitle>
+            <Badge title={`Managed ${run.recipeKind} run`}>{run.recipeKind}</Badge>
+          </span>
           <span className="sub">{run.id}</span>
         </div>
       </td>

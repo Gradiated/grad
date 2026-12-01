@@ -169,18 +169,21 @@ export interface Api {
   client: ApiClient;
   transport: TransportLike;
   baseURL: string;
+  apiKey: string | undefined;
+  fetch: typeof fetch;
 }
 
 export const createApi = (baseURL: string, apiKey: string | undefined, fetchImpl?: typeof fetch): Api => {
+  const rawFetch: typeof fetch = fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
   const transport = new Transport({
     baseURL,
     apiKey,
     // Same-origin browser requests: keep retries short so the UI stays snappy.
     maxRetries: 1,
     timeoutMs: 30_000,
-    fetch: fetchImpl ?? ((input, init) => globalThis.fetch(input, init)),
+    fetch: rawFetch,
   });
-  return { client: new ApiClient(transport), transport, baseURL };
+  return { client: new ApiClient(transport), transport, baseURL, apiKey, fetch: rawFetch };
 };
 
 export const ApiContext = createContext<Api | null>(null);
