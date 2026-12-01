@@ -1324,5 +1324,207 @@ mod tests {
         assert!(warnings.is_empty());
         assert!(tasks[0].has_tests);
         assert!(tasks[0].has_solution);
+
+        // 6. Test `--base` / `--head`, custom `--test-glob`, `--test-cmd`, `--instruction` (inline & file), and auto-name.
+        let inst_file = tmp.path.join("prompt.md");
+        std::fs::write(&inst_file, "# Custom Prompt\nDo X.\n").unwrap();
+        from_git(
+            &ctx,
+            EnvFromGitArgs {
+                source: repo.to_string_lossy().into_owned(),
+                base: Some("HEAD~1".into()),
+                head: Some("HEAD".into()),
+                commit: None,
+                name: None,
+                dir: out_parent.clone(),
+                test_globs: vec!["tests/**".into()],
+                test_cmd: Some("python3 -m pytest".into()),
+                instruction: Some(inst_file.to_string_lossy().into_owned()),
+            },
+        )
+        .unwrap();
+        // Also test inline instruction text + same-commit error + missing base error.
+        let err_same = from_git(
+            &ctx,
+            EnvFromGitArgs {
+                source: repo.to_string_lossy().into_owned(),
+                base: Some("HEAD".into()),
+                head: Some("HEAD".into()),
+                commit: None,
+                name: Some("same-err".into()),
+                dir: out_parent.clone(),
+                test_globs: vec![],
+                test_cmd: None,
+                instruction: Some("Inline instruction".into()),
+            },
+        )
+        .unwrap_err();
+        assert!(err_same.message.contains("same commit"));
+
+        assert!(from_git(
+            &ctx,
+            EnvFromGitArgs {
+                source: repo.to_string_lossy().into_owned(),
+                base: None,
+                head: None,
+                commit: None,
+                name: None,
+                dir: out_parent.clone(),
+                test_globs: vec![],
+                test_cmd: None,
+                instruction: None,
+            },
+        )
+        .is_err());
+
+        // Non-git directory and invalid source URL errors.
+        let non_git = tmp.path.join("not-a-repo");
+        std::fs::create_dir_all(&non_git).unwrap();
+        assert!(resolve_git_source(&non_git.to_string_lossy()).is_err());
+        assert!(resolve_git_source("not-a-valid-source").is_err());
+    }
+
+    #[test]
+    fn detect_stack_and_init_from_cover_node_rust_go_compose_and_globs() {
+        let tmp = TempEnvDir::new("grad-stack-detect").unwrap();
+        let ctx = test_ctx();
+
+        // Node/TS with pnpm + scripts.test + existing compose.
+        let node_pnpm = tmp.path.join("node-pnpm");
+        std::fs::create_dir_all(&node_pnpm).unwrap();
+        std::fs::write(
+            node_pnpm.join("package.json"),
+            r#"{"name":"x","scripts":{"test":"vitest run"}}"#,
+        )
+        .unwrap();
+        std::fs::write(node_pnpm.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        std::fs::write(node_pnpm.join("tsconfig.json"), "{}\n").unwrap();
+        std::fs::write(
+            node_pnpm.join("docker-compose.yml"),
+            "services:\n  app:\n    image: node:22-slim\n",
+        )
+        .unwrap();
+        let st = detect_stack(&node_pnpm);
+        assert_eq!(st.stack_label, "node-ts");
+        assert_eq!(st.test_cmd, "pnpm test");
+        assert!(st.has_compose.is_some());
+
+        // Init --from with compose auto-detected.
+        let out_dir = tmp.path.join("scaffolded");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        init(
+            &ctx,
+            EnvInitArgs {
+                name: Some("from-node".into()),
+                from_dir: Some(node_pnpm.clone()),
+                template: None,
+                compose: false,
+                dir: out_dir.clone(),
+            },
+        )
+        .unwrap();
+        assert!(out_dir
+            .join("from-node/environment/docker-compose.yaml")
+            .is_file());
+
+        // Node with yarn and without scripts.test.
+        let node_yarn = tmp.path.join("node-yarn");
+        std::fs::create_dir_all(&node_yarn).unwrap();
+        std::fs::write(node_yarn.join("package.json"), r#"{"name":"y"}"#).unwrap();
+        std::fs::write(node_yarn.join("yarn.lock"), "").unwrap();
+        let st_yarn = detect_stack(&node_yarn);
+        assert_eq!(st_yarn.stack_label, "node");
+        assert_eq!(st_yarn.test_cmd, "node --test");
+
+        // Node with npm package-lock.json.
+        let node_npm = tmp.path.join("node-npm");
+        std::fs::create_dir_all(&node_npm).unwrap();
+        std::fs::write(
+            node_npm.join("package.json"),
+            r#"{"name":"z","scripts":{"test":"jest"}}"#,
+        )
+        .unwrap();
+        std::fs::write(node_npm.join("package-lock.json"), "{}").unwrap();
+        assert_eq!(detect_stack(&node_npm).test_cmd, "npm test");
+
+        // Rust Cargo.toml.
+        let rust_dir = tmp.path.join("rust-proj");
+        std::fs::create_dir_all(&rust_dir).unwrap();
+        std::fs::write(rust_dir.join("Cargo.toml"), "[package]\nname = \"r\"\n").unwrap();
+        let st_rust = detect_stack(&rust_dir);
+        assert_eq!(st_rust.stack_label, "rust");
+        assert_eq!(st_rust.test_cmd, "cargo test");
+
+        // Go go.mod.
+        let go_dir = tmp.path.join("go-proj");
+        std::fs::create_dir_all(&go_dir).unwrap();
+        std::fs::write(go_dir.join("go.mod"), "module example.com/m\n").unwrap();
+        let st_go = detect_stack(&go_dir);
+        assert_eq!(st_go.stack_label, "go");
+        assert_eq!(st_go.test_cmd, "go test ./...");
+
+        // Generic dir + requirements.txt.
+        let req_dir = tmp.path.join("req-proj");
+        std::fs::create_dir_all(&req_dir).unwrap();
+        std::fs::write(req_dir.join("requirements.txt"), "pytest\n").unwrap();
+        assert_eq!(detect_stack(&req_dir).stack_label, "python");
+
+        let gen_dir = tmp.path.join("gen-proj");
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        assert_eq!(detect_stack(&gen_dir).stack_label, "generic");
+
+        // Init error cases: missing name & from, already exists, non-existent --from.
+        assert!(init(
+            &ctx,
+            EnvInitArgs {
+                name: None,
+                from_dir: None,
+                template: None,
+                compose: false,
+                dir: out_dir.clone(),
+            },
+        )
+        .is_err());
+        assert!(init(
+            &ctx,
+            EnvInitArgs {
+                name: Some("from-node".into()),
+                from_dir: None,
+                template: None,
+                compose: false,
+                dir: out_dir.clone(),
+            },
+        )
+        .is_err());
+        assert!(init(
+            &ctx,
+            EnvInitArgs {
+                name: Some("missing-src".into()),
+                from_dir: Some(tmp.path.join("nope")),
+                template: None,
+                compose: false,
+                dir: out_dir.clone(),
+            },
+        )
+        .is_err());
+
+        // Helper coverage: test path heuristics, globs, sensitive files, dockerignore negation.
+        assert!(is_default_test_path("tests/unit/foo.py"));
+        assert!(is_default_test_path("pkg/calc_test.go"));
+        assert!(is_default_test_path("src/app.spec.ts"));
+        assert!(!is_default_test_path("src/app.ts"));
+        assert!(simple_glob_match("tests/**/*.py", "tests/a/b/c.py"));
+        assert!(simple_glob_match("src/?.rs", "src/a.rs"));
+        assert!(!simple_glob_match("src/*.rs", "src/a/b.rs"));
+        assert!(is_sensitive_filename(".env"));
+        assert!(is_sensitive_filename(".env.local"));
+        assert!(!is_sensitive_filename(".env.example"));
+        assert!(is_sensitive_filename("prod.pem"));
+
+        let di = SimpleDockerIgnore {
+            rules: vec![(false, "*.log".into()), (true, "keep.log".into())],
+        };
+        assert!(di.is_ignored("a/drop.log", false));
+        assert!(!di.is_ignored("keep.log", false));
     }
 }

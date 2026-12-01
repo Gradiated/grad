@@ -160,7 +160,15 @@ async fn run_remote_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
     }))
 }
 
+fn docker_bin() -> String {
+    std::env::var("GRAD_DOCKER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "docker".into())
+}
+
 struct LocalContainerGuard {
+    docker: String,
     container_id: Option<String>,
     temp_image: Option<String>,
     compose_project: Option<(String, PathBuf)>,
@@ -169,21 +177,21 @@ struct LocalContainerGuard {
 impl Drop for LocalContainerGuard {
     fn drop(&mut self) {
         if let Some(cid) = self.container_id.take() {
-            let _ = Command::new("docker")
+            let _ = Command::new(&self.docker)
                 .args(["rm", "-f", &cid])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
         }
         if let Some(img) = self.temp_image.take() {
-            let _ = Command::new("docker")
+            let _ = Command::new(&self.docker)
                 .args(["rmi", "-f", &img])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
         }
         if let Some((project, file)) = self.compose_project.take() {
-            let _ = Command::new("docker")
+            let _ = Command::new(&self.docker)
                 .args([
                     "compose",
                     "-p",
@@ -204,7 +212,9 @@ impl Drop for LocalContainerGuard {
 }
 
 fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> CliResult {
+    let docker = docker_bin();
     let mut guard = LocalContainerGuard {
+        docker: docker.clone(),
         container_id: None,
         temp_image: None,
         compose_project: None,
@@ -221,7 +231,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
         let project = format!("grad-shell-{}", suffix);
         guard.compose_project = Some((project.clone(), compose_file.clone()));
 
-        let up = Command::new("docker")
+        let up = Command::new(&docker)
             .args([
                 "compose",
                 "-p",
@@ -252,7 +262,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
 
         let service = task.primary_service.as_deref().unwrap_or("main");
         let shell_bin = a.shell.clone().unwrap_or_else(|| "sh".into());
-        let mut cmd = Command::new("docker");
+        let mut cmd = Command::new(&docker);
         cmd.args([
             "compose",
             "-p",
@@ -291,7 +301,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
         if !ctx.out.json {
             eprintln!("Building image {} from {} ...", tag, df.display());
         }
-        let build = Command::new("docker")
+        let build = Command::new(&docker)
             .args([
                 "build",
                 "-t",
@@ -328,7 +338,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
         ));
     };
 
-    let mut run = Command::new("docker");
+    let mut run = Command::new(&docker);
     run.args([
         "run",
         "-d",
@@ -376,7 +386,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
     let shell_bin = match &a.shell {
         Some(s) => s.clone(),
         None => {
-            let has_bash = Command::new("docker")
+            let has_bash = Command::new(&docker)
                 .args(["exec", &cid, "sh", "-c", "command -v bash >/dev/null 2>&1"])
                 .status()
                 .map(|s| s.success())
@@ -389,7 +399,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
         }
     };
 
-    let mut exec_cmd = Command::new("docker");
+    let mut exec_cmd = Command::new(&docker);
     exec_cmd.arg("exec");
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         exec_cmd.arg("-it");

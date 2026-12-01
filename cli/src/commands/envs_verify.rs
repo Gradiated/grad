@@ -1512,7 +1512,9 @@ mod tests {
                     .unwrap()
                     .push(format!("{} {}", method, path));
 
-                let (status, resp_body) = if method == "POST" && path == "/v1/sandboxes" {
+                let (status, resp_body): (&str, String) = if method == "POST"
+                    && path == "/v1/sandboxes"
+                {
                     next_id += 1;
                     ("201 Created", format!("{{\"id\":\"sbx_{}\"}}", next_id))
                 } else if method == "DELETE" && path.starts_with("/v1/sandboxes/") {
@@ -1613,5 +1615,363 @@ mod tests {
                 .count(),
             1
         );
+
+        // Case 3: Baseline-only mode (`run_oracle = false`, `check_baseline = true`).
+        let (url3, log3) = spawn_mock_sandboxd(r#"{"reward": 0.0}"#, r#"{"reward": 1.0}"#).await;
+        let client3 = SandboxdHttpClient::new(url3, None).unwrap();
+        let res3 = verify_tasks_remote(&client3, &tasks, false, true).await;
+        assert!(res3[0].passed);
+        assert_eq!(res3[0].baseline_passed, Some(true));
+        assert_eq!(
+            log3.lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.starts_with("DELETE /v1/sandboxes/"))
+                .count(),
+            1
+        );
+
+        // Case 4: Missing solve.sh fails cleanly without calling sandboxd.
+        let mut no_sol = tasks.clone();
+        no_sol[0].has_solution = false;
+        let res4 = verify_tasks_remote(&client3, &no_sol, true, false).await;
+        assert!(!res4[0].passed);
+        assert!(res4[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Missing oracle script"));
+    }
+
+    #[test]
+    fn toml_parser_memory_compose_workdir_and_native_validation_branches() {
+        let doc = SimpleToml::parse(
+            r#"
+            # top comment
+            version = "1.0"
+            [metadata]
+            name = 'single#quoted' # trailing comment
+            desc = "escaped \"quote\" # not comment"
+            [environment]
+            cpus = 2_0
+            allow_internet = true
+            egress_allowlist = ["a.com", 'b,c.com', 42, true]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            doc.get_str("metadata", "name").as_deref(),
+            Some("single#quoted")
+        );
+        assert_eq!(
+            doc.get_str("metadata", "desc").as_deref(),
+            Some("escaped \"quote\" # not comment")
+        );
+        assert_eq!(doc.get_f64("environment", "cpus"), Some(20.0));
+        assert_eq!(doc.get_bool("environment", "allow_internet"), Some(true));
+        assert_eq!(
+            doc.get_str_array("environment", "egress_allowlist"),
+            vec!["a.com", "b,c.com", "42", "true"]
+        );
+
+        assert!(SimpleToml::parse("[[array_table]]\n").is_err());
+        assert!(SimpleToml::parse("not_a_kv\n").is_err());
+        assert!(SimpleToml::parse(" = 1\n").is_err());
+        assert!(SimpleToml::parse("x = invalid_bareword\n").is_err());
+
+        assert_eq!(parse_memory_mb(Some(&TomlVal::Float(512.0)), 1024), 512);
+        assert_eq!(
+            parse_memory_mb(Some(&TomlVal::Str("2g".into())), 1024),
+            2048
+        );
+        assert_eq!(
+            parse_memory_mb(Some(&TomlVal::Str("2048k".into())), 1024),
+            2
+        );
+        assert_eq!(
+            parse_memory_mb(Some(&TomlVal::Str("512m".into())), 1024),
+            512
+        );
+        assert_eq!(
+            parse_memory_mb(Some(&TomlVal::Str("bogus".into())), 1024),
+            1024
+        );
+        assert_eq!(parse_memory_mb(None, 1024), 1024);
+
+        assert_eq!(parse_reward_json("true").unwrap().0, 1.0);
+        assert_eq!(parse_reward_json("false").unwrap().0, 0.0);
+        let (mean, sc) = parse_reward_json(r#"{"scores":{"a":1.0,"b":0.5}}"#).unwrap();
+        assert!((mean - 0.75).abs() < 1e-9);
+        assert_eq!(sc.get("reward"), Some(&0.75));
+        assert!(parse_reward_json(r#"{"scores":{}}"#).is_none());
+        assert!(parse_reward_json(r#"{"metrics":{"k":1}}"#).is_none());
+        assert!(parse_reward_json("not json").is_none());
+
+        let tmp = TempEnvDir::new("grad-verify-branches").unwrap();
+        let suite = tmp.path.join("suite");
+        let t1 = suite.join("t1");
+        let t2 = suite.join("t2");
+        std::fs::create_dir_all(t1.join("environment")).unwrap();
+        std::fs::create_dir_all(t2.join("environment")).unwrap();
+        std::fs::write(
+            t1.join("task.toml"),
+            "[metadata]\nname = \"t1\"\n[environment]\nnetwork = \"allowlist\"\negress_allowlist = [\"pypi.org\"]\n[environment.env]\nFOO = \"bar\"\nNUM = 3\nFLAG = true\nLIST = [\"a\", \"b\"]\n",
+        )
+        .unwrap();
+        std::fs::write(t1.join("instruction.md"), "Task 1\n").unwrap();
+        std::fs::write(
+            t1.join("environment/Dockerfile"),
+            "FROM python:3.12-slim\nWORKDIR \"/opt/app\"\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            t2.join("task.toml"),
+            "[metadata]\nname = \"t2\"\n[environment]\nallow_internet = true\nprimary_service = \"client\"\n",
+        )
+        .unwrap();
+        std::fs::write(t2.join("instruction.md"), "Task 2\n").unwrap();
+        std::fs::write(
+            t2.join("environment/docker-compose.yaml"),
+            "services:\n  db:\n    image: postgres\n  client:\n    image: alpine\n",
+        )
+        .unwrap();
+
+        let (tasks, warnings) = validate_directory_native(&suite).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].workdir, "/opt/app");
+        assert_eq!(tasks[0].network, "egress_allowlist");
+        assert_eq!(tasks[0].env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(tasks[0].env.get("NUM").map(String::as_str), Some("3"));
+        assert_eq!(tasks[0].env.get("FLAG").map(String::as_str), Some("true"));
+        assert_eq!(tasks[0].env.get("LIST").map(String::as_str), Some("a,b"));
+        assert_eq!(tasks[1].mode, "compose");
+        assert_eq!(tasks[1].network, "full");
+        assert_eq!(tasks[1].primary_service.as_deref(), Some("client"));
+        assert_eq!(warnings.len(), 2);
+
+        let sb_df = tmp.path.join("sb-df");
+        std::fs::create_dir_all(&sb_df).unwrap();
+        std::fs::write(sb_df.join("Dockerfile"), "FROM alpine\nWORKDIR /srv\n").unwrap();
+        let (sb_tasks, _) = validate_directory_native(&sb_df).unwrap();
+        assert_eq!(sb_tasks[0].mode, "sandbox");
+        assert_eq!(sb_tasks[0].workdir, "/srv");
+
+        let sb_comp = tmp.path.join("sb-comp");
+        std::fs::create_dir_all(&sb_comp).unwrap();
+        std::fs::write(
+            sb_comp.join("compose.yml"),
+            "services:\n  worker:\n    image: alpine\n",
+        )
+        .unwrap();
+        let (comp_tasks, _) = validate_directory_native(&sb_comp).unwrap();
+        assert_eq!(comp_tasks[0].mode, "compose");
+        assert_eq!(comp_tasks[0].primary_service.as_deref(), Some("worker"));
+
+        assert!(validate_directory_native(&tmp.path.join("missing")).is_err());
+        let file_path = tmp.path.join("not-a-dir.txt");
+        std::fs::write(&file_path, "hi").unwrap();
+        assert!(validate_directory_native(&file_path).is_err());
+        let empty_dir = tmp.path.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert!(validate_directory_native(&empty_dir).is_err());
+
+        let bad = tmp.path.join("bad-harbor");
+        std::fs::create_dir_all(bad.join("environment")).unwrap();
+        std::fs::write(bad.join("instruction.md"), "   \n").unwrap();
+        std::fs::write(bad.join("task.toml"), "[metadata]\nname = \"bad\"\n").unwrap();
+        assert!(validate_directory_native(&bad).is_err());
+
+        std::fs::write(bad.join("instruction.md"), "ok\n").unwrap();
+        assert!(validate_directory_native(&bad).is_err());
+
+        std::fs::write(
+            bad.join("task.toml"),
+            "[environment]\ndocker_image = \"alpine\"\ncpus = 0\n",
+        )
+        .unwrap();
+        assert!(validate_directory_native(&bad).is_err());
+
+        std::fs::write(
+            bad.join("task.toml"),
+            "[agent]\ntimeout_sec = 0\n[environment]\ndocker_image = \"alpine\"\n",
+        )
+        .unwrap();
+        assert!(validate_directory_native(&bad).is_err());
+
+        std::fs::write(
+            bad.join("task.toml"),
+            "[environment]\ndocker_image = \"alpine\"\nnetwork = \"bogus\"\n",
+        )
+        .unwrap();
+        assert!(validate_directory_native(&bad).is_err());
+
+        let bad_comp = tmp.path.join("bad-compose.yaml");
+        std::fs::write(&bad_comp, "services: {}\n").unwrap();
+        assert!(detect_compose_primary(&bad_comp).is_err());
+        std::fs::write(&bad_comp, "version: '3'\n").unwrap();
+        assert!(detect_compose_primary(&bad_comp).is_err());
+        std::fs::write(&bad_comp, ":::\n  - [invalid").unwrap();
+        assert!(detect_compose_primary(&bad_comp).is_err());
+
+        let wrapped = TempEnvDir::new("grad-wrap").unwrap();
+        std::fs::create_dir_all(wrapped.path.join("nested")).unwrap();
+        std::fs::write(wrapped.path.join("nested/Dockerfile"), "FROM alpine\n").unwrap();
+        assert_eq!(wrapped.unwrapped_root(), wrapped.path.join("nested"));
+    }
+
+    #[tokio::test]
+    async fn sandboxd_client_dockerfile_compose_reward_txt_and_http_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let bodies_clone = bodies.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = sock.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let Some(end) = header_end else {
+                    continue;
+                };
+                let hdr_str = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let body_str = String::from_utf8_lossy(&buf[end..]).into_owned();
+                let first_line = hdr_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                let (status, resp_body): (&str, String) = if method == "POST"
+                    && path == "/v1/sandboxes"
+                {
+                    bodies_clone.lock().unwrap().push(body_str.clone());
+                    if body_str.contains("fail_create") {
+                        ("500 Internal Server Error", "{\"error\":\"boom\"}".into())
+                    } else {
+                        ("201 Created", "{\"id\":\"sbx_dc\"}".into())
+                    }
+                } else if method == "POST" && path.contains("/archive/upload") {
+                    ("200 OK", "{\"ok\":true}".into())
+                } else if method == "PUT" && path.contains("/files") {
+                    if path.contains("fail_put") {
+                        ("500 Internal Server Error", "write err".into())
+                    } else {
+                        ("200 OK", "{\"ok\":true}".into())
+                    }
+                } else if method == "POST" && path.ends_with("/exec") {
+                    if body_str.contains("fail_exec") {
+                        ("500 Internal Server Error", "exec err".into())
+                    } else {
+                        (
+                            "200 OK",
+                            "{\"exit_code\":0,\"stdout\":\"out\",\"stderr\":\"err\",\"duration_s\":0.1,\"timed_out\":false}".into(),
+                        )
+                    }
+                } else if method == "GET" && path.contains("reward.txt") {
+                    ("200 OK", "1.0\n".into())
+                } else if method == "DELETE" {
+                    ("200 OK", "{\"deleted\":true}".into())
+                } else {
+                    ("404 Not Found", "{}".into())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client =
+            SandboxdHttpClient::new(format!("http://{}", addr), Some("tok".into())).unwrap();
+
+        let tmp = TempEnvDir::new("grad-sbx-payloads").unwrap();
+        let df_dir = tmp.path.join("df");
+        std::fs::create_dir_all(df_dir.join("environment")).unwrap();
+        std::fs::create_dir_all(df_dir.join("tests")).unwrap();
+        std::fs::create_dir_all(df_dir.join("solution")).unwrap();
+        std::fs::write(
+            df_dir.join("task.toml"),
+            "[metadata]\nname = \"df-task\"\n[environment]\nshm_size_mb = 256\nnetwork = \"allowlist\"\negress_allowlist = [\"example.com\"]\n",
+        )
+        .unwrap();
+        std::fs::write(df_dir.join("instruction.md"), "Fix.\n").unwrap();
+        std::fs::write(df_dir.join("environment/Dockerfile"), "FROM alpine\n").unwrap();
+        std::fs::write(df_dir.join("tests/test.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(df_dir.join("solution/solve.sh"), "#!/bin/sh\n").unwrap();
+
+        let (df_tasks, _) = validate_directory_native(&df_dir).unwrap();
+        let res = verify_tasks_remote(&client, &df_tasks, true, false).await;
+        assert!(res[0].passed, "{:?}", res[0]);
+        assert_eq!(res[0].reward, 1.0);
+
+        let comp_dir = tmp.path.join("comp");
+        std::fs::create_dir_all(comp_dir.join("environment")).unwrap();
+        std::fs::write(
+            comp_dir.join("task.toml"),
+            "[metadata]\nname = \"comp-task\"\n",
+        )
+        .unwrap();
+        std::fs::write(comp_dir.join("instruction.md"), "Fix.\n").unwrap();
+        std::fs::write(
+            comp_dir.join("environment/docker-compose.yaml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+        let (comp_tasks, _) = validate_directory_native(&comp_dir).unwrap();
+        let sbx_id = client.create_sandbox(&comp_tasks[0], "r1").await.unwrap();
+        assert_eq!(sbx_id, "sbx_dc");
+
+        let sent = bodies.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].contains("\"dockerfile_tar_b64\""));
+        assert!(sent[0].contains("\"shm_size_mb\":256"));
+        assert!(sent[0].contains("\"egress_allowlist\":[\"example.com\"]"));
+        assert!(sent[1].contains("\"compose_files_tar_b64\""));
+        assert!(sent[1].contains("\"primary_service\":\"app\""));
+
+        assert!(client
+            .create_sandbox(&comp_tasks[0], "fail_create")
+            .await
+            .is_err());
+        assert!(client
+            .exec("sbx_dc", "fail_exec", None, 10.0)
+            .await
+            .is_err());
+        assert!(client
+            .write_file("sbx_dc", "/fail_put", b"x")
+            .await
+            .is_err());
     }
 }
