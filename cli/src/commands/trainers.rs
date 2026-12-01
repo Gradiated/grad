@@ -1,4 +1,4 @@
-//! `grad trainers`: list, get, watch, snapshots and close trainers (LoRAs a client drives op by op).
+//! Interactive trainer helpers backing `grad runs` (get, watch, snapshots, stop/cancel).
 
 use grad_sdk::{
     models::Snapshot, Client, Error as SdkError, ListParams, SnapshotStatus, Trainer, TrainerOp,
@@ -8,22 +8,26 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 
 use super::train::parse_ts;
-use super::{more_hint, on_interrupt, page, Ctx};
-use crate::cli::{TrainerSnapshotsCmd, TrainersCmd};
+use super::{on_interrupt, Ctx};
+use crate::cli::RunSnapshotsCmd;
 use crate::output::{
-    compact, num, opt, thousands, usd, when, CliError, CliResult, Out, EXIT_CONFLICT,
+    compact, num, opt, thousands, trainer_status_detail, usd, when, CliError, CliResult, Out,
     EXIT_NOT_FOUND,
 };
 use crate::tui;
 
 /// Closed and failed trainers take no more ops.
-fn is_open(t: &Trainer) -> bool {
+pub(crate) fn is_open(t: &Trainer) -> bool {
     !matches!(t.status, TrainerStatus::Closed | TrainerStatus::Failed)
 }
 
-/// A trainer id, or the trainer with this exact name. Names aren't unique: `show`
-/// takes the newest (and says so); `close` needs exactly one open trainer.
-async fn resolve(c: &Client, out: &Out, arg: &str, to_close: bool) -> CliResult<Trainer> {
+/// Resolve a trainer id (`trn_...`) or name for trainer-specific subcommands like `snapshots`.
+async fn resolve_trainer(c: &Client, out: &Out, arg: &str) -> CliResult<Trainer> {
+    if arg.starts_with("run_") {
+        return Err(CliError::usage(
+            "sampling snapshots are only supported for interactive trainers (`trn_...`), not managed runs",
+        ));
+    }
     if arg.starts_with("trn_") {
         return Ok(c.trainers().get(arg).await?);
     }
@@ -38,66 +42,23 @@ async fn resolve(c: &Client, out: &Out, arg: &str, to_close: bool) -> CliResult<
         return Err(CliError::new(
             EXIT_NOT_FOUND,
             "trainer_not_found",
-            format!("no trainer with id or name '{}'", arg),
+            format!("no interactive trainer with id or name '{}'", arg),
         )
-        .hint("List trainers with `grad trainers list`."));
+        .hint("List interactive trainers with `grad runs list --kind interactive`."));
     };
-    if !to_close {
-        if named.len() > 1 {
-            out.warn(format!(
-                "{} trainers match '{}'; showing the newest ({}). Pass a trainer id to choose.",
-                named.len(),
-                arg,
-                newest.id
-            ));
-        }
-        return Ok(newest.clone());
+    if named.len() > 1 {
+        out.warn(format!(
+            "{} interactive trainers match '{}'; showing the newest ({}). Pass a trainer id to choose.",
+            named.len(),
+            arg,
+            newest.id
+        ));
     }
-    let open: Vec<&Trainer> = named.iter().filter(|t| is_open(t)).collect();
-    match open.as_slice() {
-        [] => Ok(newest.clone()),
-        [one] => Ok((*one).clone()),
-        many => Err(CliError::new(
-            EXIT_CONFLICT,
-            "ambiguous_trainer_name",
-            format!(
-                "{} open trainers are named '{}': {}",
-                many.len(),
-                arg,
-                many.iter()
-                    .map(|t| format!("{} ({}, created {})", t.id, t.status.as_str(), t.created_at))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        )
-        .hint(format!(
-            "Pass a trainer id: `grad trainers close {}`.",
-            many[0].id
-        ))),
-    }
-}
-
-fn trainer_rows(ts: &[Trainer]) -> Vec<Vec<String>> {
-    ts.iter()
-        .map(|t| {
-            vec![
-                t.id.clone(),
-                t.name.clone(),
-                t.model.clone(),
-                t.status.as_str().to_string(),
-                t.step.to_string(),
-                usd(t.usage.cost_usd),
-                when(&t.created_at),
-            ]
-        })
-        .collect()
+    Ok(newest.clone())
 }
 
 fn trainer_kv_rows(t: &Trainer) -> Vec<(&'static str, String)> {
-    let mut status = t.status.as_str().to_string();
-    if let Some(m) = &t.queue_message {
-        status = format!("{} ({})", status, m);
-    }
+    let status = trainer_status_detail(&t.status, t.queue_message.as_deref());
     let reserved = if t.reserved_cost_usd > 0.0 {
         format!(", {} reserved", usd(t.reserved_cost_usd))
     } else {
@@ -281,7 +242,7 @@ pub(crate) fn op_outcome(op: &TrainerOp) -> String {
 }
 
 /// Milliseconds since the epoch, keeping an RFC 3339 timestamp's fraction.
-fn ts_ms(ts: &str) -> Option<i64> {
+pub(crate) fn ts_ms(ts: &str) -> Option<i64> {
     let secs = parse_ts(ts)?;
     let frac = ts
         .get(19..)
@@ -379,7 +340,7 @@ async fn watch_plain(
 ) -> CliResult<Trainer> {
     let out = &ctx.out;
     on_interrupt(format!(
-        "stopped watching; trainer {} keeps running on the server (`grad trainers watch {}`)",
+        "stopped watching; trainer {} keeps running on the server (`grad runs watch {}`)",
         initial.id, initial.id
     ));
     let started = Instant::now();
@@ -444,203 +405,193 @@ fn validate_release_args(seq: Option<i64>, all: bool) -> CliResult<Option<i64>> 
     }
 }
 
-pub async fn trainers(ctx: &Ctx, action: TrainersCmd) -> CliResult {
-    let c = ctx.client().await?;
-    let out = &ctx.out;
-    match action {
-        TrainersCmd::List { search, page: p } => {
-            let res = c.trainers().list(search.as_deref(), &page(&p)).await?;
-            out.table(
-                &["id", "name", "model", "status", "step", "cost", "created"],
-                trainer_rows(&res.data),
-            );
-            more_hint(
-                out,
-                "/v1/trainers",
-                &p,
-                res.data.len(),
-                res.next_cursor.as_deref(),
-            )?;
-            out.done(&res)
-        }
-        TrainersCmd::Get { trainer, ops } => {
-            let t = resolve(&c, out, &trainer, false).await?;
-            let page = if ops == 0 {
-                None
-            } else {
-                Some(
-                    c.trainers()
-                        .ops(
-                            &t.id,
-                            &ListParams {
-                                limit: Some(ops),
-                                cursor: None,
-                            },
-                        )
-                        .await?,
+/// Print a trainer summary and its latest ops (`grad runs get <trn_...>`).
+pub(crate) async fn show_trainer(out: &Out, c: &Client, t: Trainer, ops: u32) -> CliResult {
+    let page = if ops == 0 {
+        None
+    } else {
+        Some(
+            c.trainers()
+                .ops(
+                    &t.id,
+                    &ListParams {
+                        limit: Some(ops),
+                        cursor: None,
+                    },
                 )
-            };
-            print_trainer(out, &t);
-            if let Some(p) = &page {
-                out.line("");
-                out.line(format!("Last {} ops (newest first):", p.data.len()));
-                out.table(
-                    &["seq", "type", "status", "result", "tokens", "took"],
-                    op_rows(&p.data),
-                );
-                if p.next_cursor.is_some() {
-                    out.note(format!(
-                        "more: grad trainers get {} --ops {}",
-                        t.id,
-                        (ops * 2).min(grad_sdk::LIST_TRAINER_OPS_LIMIT_MAX)
+                .await?,
+        )
+    };
+    print_trainer(out, &t);
+    if let Some(p) = &page {
+        out.line("");
+        out.line(format!("Last {} ops (newest first):", p.data.len()));
+        out.table(
+            &["seq", "type", "status", "result", "tokens", "took"],
+            op_rows(&p.data),
+        );
+        if p.next_cursor.is_some() {
+            out.note(format!(
+                "more: grad runs get {} --ops {}",
+                t.id,
+                (ops * 2).min(grad_sdk::LIST_TRAINER_OPS_LIMIT_MAX)
+            ));
+        }
+    }
+    let ops = page.map(|p| p.data).unwrap_or_default();
+    out.done(&json!({ "trainer": t, "ops": ops }))
+}
+
+/// Watch a trainer live in TUI or plain mode (`grad runs watch <trn_...>`).
+pub(crate) async fn watch_trainer(
+    ctx: &Ctx,
+    c: &Client,
+    t: Trainer,
+    timeout: Duration,
+) -> CliResult {
+    let out = &ctx.out;
+    let final_t = if tui::enabled(ctx.out.json, ctx.global.plain) {
+        let initial_ops = c
+            .trainers()
+            .ops(
+                &t.id,
+                &ListParams {
+                    limit: Some(100),
+                    cursor: None,
+                },
+            )
+            .await
+            .map(|p| p.data)
+            .unwrap_or_default();
+        match tui::trainer::watch(c, &t, initial_ops, timeout).await? {
+            tui::trainer::WatchOutcome::Finished(done) => done,
+            tui::trainer::WatchOutcome::Detached(cur) => {
+                return Err(CliError::interrupted(format!(
+                    "detached; trainer {} keeps running on the server",
+                    cur.id
+                ))
+                .hint(format!(
+                    "Reattach with `grad runs watch {}`; close with `grad runs stop {}`",
+                    cur.id, cur.id
+                )));
+            }
+            tui::trainer::WatchOutcome::TimedOut(cur) => {
+                return Err(SdkError::WaitTimeout {
+                    what: "trainer".into(),
+                    id: cur.id.clone(),
+                    status: cur.status.as_str().to_string(),
+                    after: timeout,
+                }
+                .into());
+            }
+        }
+    } else {
+        watch_plain(ctx, c, t, timeout).await?
+    };
+    print_trainer(out, &final_t);
+    out.done(&final_t)
+}
+
+/// Close an interactive trainer (`grad runs cancel` / `grad runs stop`).
+pub(crate) async fn close_trainer(out: &Out, c: &Client, t: Trainer, abort: bool) -> CliResult {
+    let pending = t.pending_ops;
+    let t = c.trainers().close(&t.id, abort).await?;
+    if !is_open(&t) {
+        out.line(format!("✓ Trainer {} is {}", t.id, t.status.as_str()));
+    } else if abort {
+        // The ops its worker already took finish (the final state includes them).
+        let taken = t.pending_ops;
+        let failed = pending.saturating_sub(taken);
+        out.line(format!(
+            "✓ Closing trainer {}: {} pending op{} failed (trainer_closed){}; it saves its final state and releases the GPU",
+            t.id,
+            failed,
+            if failed == 1 { "" } else { "s" },
+            if taken > 0 {
+                format!(
+                    ", the {} its worker took finish{} first",
+                    taken,
+                    if taken == 1 { "es" } else { "" }
+                )
+            } else {
+                String::new()
+            }
+        ));
+    } else {
+        out.line(format!(
+            "✓ Closing trainer {}: {} pending op{} run{} first, then it saves its final state and releases the GPU",
+            t.id,
+            pending,
+            if pending == 1 { "" } else { "s" },
+            if pending == 1 { "s" } else { "" }
+        ));
+    }
+    if let Some(k) = &t.last_checkpoint {
+        out.line(format!(
+            "  Its saved state: checkpoint {} (resume with from_checkpoint)",
+            k
+        ));
+    }
+    out.done(&t)
+}
+
+/// List or release an interactive trainer's sampling snapshots (`grad runs snapshots`).
+pub(crate) async fn snapshots(out: &Out, c: &Client, action: RunSnapshotsCmd) -> CliResult {
+    match action {
+        RunSnapshotsCmd::List { trainer } => {
+            let t = resolve_trainer(c, out, &trainer).await?;
+            let snaps = c.trainers().snapshots(&t.id).await?;
+            out.table(
+                &[
+                    "seq",
+                    "step",
+                    "status",
+                    "created",
+                    "last sample",
+                    "released",
+                ],
+                snapshot_rows(&snaps),
+            );
+            out.done(&json!({ "trainer_id": t.id, "data": snaps }))
+        }
+        RunSnapshotsCmd::Release { trainer, seq, all } => {
+            let target_seq = validate_release_args(seq, all)?;
+            let t = resolve_trainer(c, out, &trainer).await?;
+            match target_seq {
+                Some(s) => {
+                    let snap = c.trainers().release_snapshot(&t.id, s).await?;
+                    out.line(format!(
+                        "✓ Released snapshot #{} (step {}) on {}",
+                        snap.seq,
+                        snap.step.map_or_else(|| "-".into(), |v| v.to_string()),
+                        t.id
                     ));
+                    out.done(&snap)
+                }
+                None => {
+                    let snaps = c.trainers().snapshots(&t.id).await?;
+                    let active: Vec<Snapshot> = snaps
+                        .into_iter()
+                        .filter(|s| s.status != SnapshotStatus::Released)
+                        .collect();
+                    if active.is_empty() {
+                        out.line(format!("No active snapshots to release on {}", t.id));
+                        return out.done(&json!({ "trainer_id": t.id, "released": [] }));
+                    }
+                    let mut released = Vec::with_capacity(active.len());
+                    for s in active {
+                        let r = c.trainers().release_snapshot(&t.id, s.seq).await?;
+                        released.push(r);
+                    }
+                    out.line(format!(
+                        "✓ Released {} snapshot{} on {}",
+                        released.len(),
+                        if released.len() == 1 { "" } else { "s" },
+                        t.id
+                    ));
+                    out.done(&json!({ "trainer_id": t.id, "released": released }))
                 }
             }
-            let ops = page.map(|p| p.data).unwrap_or_default();
-            out.done(&json!({ "trainer": t, "ops": ops }))
-        }
-        TrainersCmd::Watch { trainer, timeout } => {
-            let t = resolve(&c, out, &trainer, false).await?;
-            let timeout = Duration::from_secs(timeout);
-            let final_t = if tui::enabled(ctx.out.json, ctx.global.plain) {
-                let initial_ops = c
-                    .trainers()
-                    .ops(
-                        &t.id,
-                        &ListParams {
-                            limit: Some(100),
-                            cursor: None,
-                        },
-                    )
-                    .await
-                    .map(|p| p.data)
-                    .unwrap_or_default();
-                match tui::trainer::watch(&c, &t, initial_ops, timeout).await? {
-                    tui::trainer::WatchOutcome::Finished(done) => done,
-                    tui::trainer::WatchOutcome::Detached(cur) => {
-                        return Err(CliError::interrupted(format!(
-                            "detached; trainer {} keeps running on the server",
-                            cur.id
-                        ))
-                        .hint(format!(
-                            "Reattach with `grad trainers watch {}`; close with `grad trainers close {}`",
-                            cur.id, cur.id
-                        )));
-                    }
-                    tui::trainer::WatchOutcome::TimedOut(cur) => {
-                        return Err(SdkError::WaitTimeout {
-                            what: "trainer".into(),
-                            id: cur.id.clone(),
-                            status: cur.status.as_str().to_string(),
-                            after: timeout,
-                        }
-                        .into());
-                    }
-                }
-            } else {
-                watch_plain(ctx, &c, t, timeout).await?
-            };
-            print_trainer(out, &final_t);
-            out.done(&final_t)
-        }
-        TrainersCmd::Snapshots { action } => match action {
-            TrainerSnapshotsCmd::List { trainer } => {
-                let t = resolve(&c, out, &trainer, false).await?;
-                let snaps = c.trainers().snapshots(&t.id).await?;
-                out.table(
-                    &[
-                        "seq",
-                        "step",
-                        "status",
-                        "created",
-                        "last sample",
-                        "released",
-                    ],
-                    snapshot_rows(&snaps),
-                );
-                out.done(&json!({ "trainer_id": t.id, "data": snaps }))
-            }
-            TrainerSnapshotsCmd::Release { trainer, seq, all } => {
-                let target_seq = validate_release_args(seq, all)?;
-                let t = resolve(&c, out, &trainer, false).await?;
-                match target_seq {
-                    Some(s) => {
-                        let snap = c.trainers().release_snapshot(&t.id, s).await?;
-                        out.line(format!(
-                            "✓ Released snapshot #{} (step {}) on {}",
-                            snap.seq,
-                            snap.step.map_or_else(|| "-".into(), |v| v.to_string()),
-                            t.id
-                        ));
-                        out.done(&snap)
-                    }
-                    None => {
-                        let snaps = c.trainers().snapshots(&t.id).await?;
-                        let active: Vec<Snapshot> = snaps
-                            .into_iter()
-                            .filter(|s| s.status != SnapshotStatus::Released)
-                            .collect();
-                        if active.is_empty() {
-                            out.line(format!("No active snapshots to release on {}", t.id));
-                            return out.done(&json!({ "trainer_id": t.id, "released": [] }));
-                        }
-                        let mut released = Vec::with_capacity(active.len());
-                        for s in active {
-                            let r = c.trainers().release_snapshot(&t.id, s.seq).await?;
-                            released.push(r);
-                        }
-                        out.line(format!(
-                            "✓ Released {} snapshot{} on {}",
-                            released.len(),
-                            if released.len() == 1 { "" } else { "s" },
-                            t.id
-                        ));
-                        out.done(&json!({ "trainer_id": t.id, "released": released }))
-                    }
-                }
-            }
-        },
-        TrainersCmd::Close { trainer, abort } => {
-            let t = resolve(&c, out, &trainer, true).await?;
-            let pending = t.pending_ops;
-            let t = c.trainers().close(&t.id, abort).await?;
-            if !is_open(&t) {
-                out.line(format!("✓ Trainer {} is {}", t.id, t.status.as_str()));
-            } else if abort {
-                // The ops its worker already took finish (the final state includes them).
-                let taken = t.pending_ops;
-                let failed = pending.saturating_sub(taken);
-                out.line(format!(
-                    "✓ Closing trainer {}: {} pending op{} failed (trainer_closed){}; it saves its final state and releases the GPU",
-                    t.id,
-                    failed,
-                    if failed == 1 { "" } else { "s" },
-                    if taken > 0 {
-                        format!(
-                            ", the {} its worker took finish{} first",
-                            taken,
-                            if taken == 1 { "es" } else { "" }
-                        )
-                    } else {
-                        String::new()
-                    }
-                ));
-            } else {
-                out.line(format!(
-                    "✓ Closing trainer {}: {} pending op{} run{} first, then it saves its final state and releases the GPU",
-                    t.id,
-                    pending,
-                    if pending == 1 { "" } else { "s" },
-                    if pending == 1 { "s" } else { "" }
-                ));
-            }
-            if let Some(k) = &t.last_checkpoint {
-                out.line(format!(
-                    "  Its saved state: checkpoint {} (resume with from_checkpoint)",
-                    k
-                ));
-            }
-            out.done(&t)
         }
     }
 }
@@ -779,6 +730,41 @@ mod tests {
         assert!(line.contains("Sampling · 16 running, 4 queued"), "{line}");
         assert!(line.contains("step 12/100"), "{line}");
         assert!(line.contains("mean_reward=0.65"), "{line}");
+    }
+
+    #[test]
+    fn parked_trainer_displays_paused_copy_in_table_kv_and_watch_line() {
+        let t: Trainer = serde_json::from_value(json!({
+            "id": "trn_000000000000000000000002",
+            "name": "grpo-idle",
+            "model": "qwen/qwen3-8b",
+            "mode": "train",
+            "adapter": { "kind": "lora", "rank": 32, "alpha": 64 },
+            "status": "parked",
+            "step": 7,
+            "next_seq": 21,
+            "pending_ops": 0,
+            "sample_queue": { "running": 0, "queued": 0 },
+            "usage": { "tokens": 10000, "cost_usd": 0.02 },
+            "max_cost_usd": 10.0,
+            "price_per_million_tokens": 1.2,
+            "created_at": "2026-11-30T10:00:00Z"
+        }))
+        .unwrap();
+
+        let kv = trainer_kv_rows(&t);
+        let status = kv
+            .iter()
+            .find(|(k, _)| *k == "status")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            status,
+            Some("Paused ($0/hr) — Idle — state saved, no GPU held; resumes on next op")
+        );
+
+        let line = watch_plain_line(&t);
+        assert!(line.contains("Paused ($0/hr)"), "{line}");
+        assert_eq!(serde_json::to_value(&t).unwrap()["status"], "parked");
     }
 
     #[test]

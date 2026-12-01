@@ -4144,6 +4144,7 @@ fn trainer_obj(id: &str, name: &str, status: &str) -> Value {
 #[test]
 fn trainers_list_show_and_close() {
     let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/runs") => Reply::json(200, json!({"data": [], "next_cursor": null})),
         // Two pages: the four trainers, then an empty last page.
         ("GET", "/v1/trainers") if r.query().contains("cursor=c2") => {
             Reply::json(200, json!({"data": [], "next_cursor": null}))
@@ -4195,20 +4196,29 @@ fn trainers_list_show_and_close() {
 
     let r = run(
         sb.grad(u),
-        &["trainers", "list", "--search", "du", "--limit", "4"],
+        &[
+            "runs",
+            "list",
+            "--kind",
+            "interactive",
+            "--search",
+            "du",
+            "--limit",
+            "4",
+        ],
     );
     expect(&r, 0);
     let lines: Vec<&str> = r.stdout.lines().collect();
     assert_eq!(
         lines[0].split_whitespace().collect::<Vec<_>>(),
-        ["ID", "NAME", "MODEL", "STATUS", "STEP", "COST", "CREATED"]
+        ["ID", "NAME", "TYPE", "STATUS", "STEP", "COST", "CREATED"]
     );
     assert_eq!(
         lines[1].split_whitespace().collect::<Vec<_>>(),
         [
             "trn_new",
             "dup",
-            "test/tiny-qwen3",
+            "interactive",
             "ready",
             "12",
             "$0.43",
@@ -4221,16 +4231,19 @@ fn trainers_list_show_and_close() {
         srv.last("GET", "/v1/trainers").unwrap().query(),
         "q=du&limit=4"
     );
-    let r = run(sb.grad(u), &["--json", "trainers", "list"]);
+    let r = run(
+        sb.grad(u),
+        &["--json", "runs", "list", "--kind", "interactive"],
+    );
     expect(&r, 0);
     assert_eq!(r.json()["data"]["data"][3]["id"], "trn_solo");
 
     // A name several trainers share shows the newest, and says so.
-    let r = run(sb.grad(u), &["trainers", "show", "dup", "--ops", "3"]);
+    let r = run(sb.grad(u), &["runs", "show", "dup", "--ops", "3"]);
     expect(&r, 0);
     assert!(
         r.stderr
-            .contains("3 trainers match 'dup'; showing the newest (trn_new)"),
+            .contains("3 interactive trainers match 'dup'; showing the newest (trn_new)"),
         "{}",
         r.stderr
     );
@@ -4285,7 +4298,7 @@ fn trainers_list_show_and_close() {
         ]
     );
     assert!(
-        r.stderr.contains("more: grad trainers get trn_new --ops 6"),
+        r.stderr.contains("more: grad runs get trn_new --ops 6"),
         "{}",
         r.stderr
     );
@@ -4294,7 +4307,7 @@ fn trainers_list_show_and_close() {
         "limit=3"
     );
 
-    let r = run(sb.grad(u), &["--json", "trainers", "get", "trn_new"]);
+    let r = run(sb.grad(u), &["--json", "runs", "get", "trn_new"]);
     expect(&r, 0);
     let v = r.json();
     assert_eq!(v["data"]["trainer"]["id"], "trn_new");
@@ -4302,23 +4315,23 @@ fn trainers_list_show_and_close() {
     assert_eq!(v["data"]["ops"][2]["error"]["code"], "invalid_datum");
     let r = run(
         sb.grad(u),
-        &["--json", "trainers", "show", "trn_x", "--ops", "0"],
+        &["--json", "runs", "show", "trn_x", "--ops", "0"],
     );
     expect(&r, 0);
     assert_eq!(r.json()["data"]["ops"], json!([]));
     expect(
-        &run(sb.grad(u), &["trainers", "show", "trn_x", "--ops", "201"]),
+        &run(sb.grad(u), &["runs", "show", "trn_x", "--ops", "201"]),
         2,
     );
-    let r = run(sb.grad(u), &["--json", "trainers", "show", "nobody"]);
+    let r = run(sb.grad(u), &["--json", "runs", "show", "nobody"]);
     expect(&r, 4);
-    assert_eq!(r.err_json()["error"]["code"], "trainer_not_found");
+    assert_eq!(r.err_json()["error"]["code"], "run_not_found");
 
-    // Close never picks one of several open trainers by name.
-    let r = run(sb.grad(u), &["--json", "trainers", "close", "dup"]);
+    // Stop never picks one of several open trainers by name.
+    let r = run(sb.grad(u), &["--json", "runs", "stop", "dup"]);
     expect(&r, 5);
     let e = r.err_json();
-    assert_eq!(e["error"]["code"], "ambiguous_trainer_name");
+    assert_eq!(e["error"]["code"], "ambiguous_run_name");
     let msg = e["error"]["message"].as_str().unwrap();
     assert!(
         msg.contains("trn_new") && msg.contains("trn_old") && !msg.contains("trn_done"),
@@ -4327,7 +4340,7 @@ fn trainers_list_show_and_close() {
     );
     assert!(srv.last("POST", "/v1/trainers/trn_new/close").is_none());
 
-    let r = run(sb.grad(u), &["trainers", "close", "trn_new", "--abort"]);
+    let r = run(sb.grad(u), &["runs", "stop", "trn_new", "--abort"]);
     expect(&r, 0);
     assert_eq!(
         srv.last("POST", "/v1/trainers/trn_new/close")
@@ -4341,7 +4354,7 @@ fn trainers_list_show_and_close() {
         "{}",
         r.stdout
     );
-    let r = run(sb.grad(u), &["trainers", "close", "solo"]);
+    let r = run(sb.grad(u), &["runs", "stop", "solo"]);
     expect(&r, 0);
     // Without --abort the body never asks to abort (`{}` or `{"abort": false}`).
     let body = srv
@@ -4831,8 +4844,8 @@ fn checkpoints_update_and_console_url_and_sampled_usage() {
         json!({"ttl_s": null, "metadata": {"stage": "gold"}})
     );
 
-    // `grad trainers show` displays mode, prompt/sampled tokens, and console URL
-    let tr = run(sb.grad(Some(&srv.url)), &["trainers", "show", "trn_p9"]);
+    // `grad runs show` on a trainer displays mode, prompt/sampled tokens, and console URL
+    let tr = run(sb.grad(Some(&srv.url)), &["runs", "show", "trn_p9"]);
     expect(&tr, 0);
     assert!(tr.stdout.contains("sample"), "{}", tr.stdout);
     assert!(tr.stdout.contains("8 prompt, 10 sampled"), "{}", tr.stdout);
@@ -5394,10 +5407,7 @@ fn standardized_verbs_commands_and_aliases() {
     );
     expect(&run(sb.grad(u), &["sources", "get", "src_1"]), 0);
     expect(&run(sb.grad(u), &["sources", "rm", "src_1"]), 0);
-    expect(
-        &run(sb.grad(u), &["trainers", "get", "trn_1", "--ops", "0"]),
-        0,
-    );
+    expect(&run(sb.grad(u), &["runs", "get", "trn_1", "--ops", "0"]), 0);
     expect(
         &run(sb.grad(u), &["usage", "summary", "--group-by", "day"]),
         0,
@@ -5409,4 +5419,460 @@ fn standardized_verbs_commands_and_aliases() {
     expect(&help, 0);
     assert!(help.stdout.contains("--plan"), "{}", help.stdout);
     assert!(!help.stdout.contains("--dry-run"), "{}", help.stdout);
+}
+
+#[test]
+fn unified_runs_list_merges_managed_and_interactive_and_filters_samples_and_kinds() {
+    let mut r_running = run_obj("run_a", "sft-prod", "running");
+    r_running["recipe_kind"] = json!("sft");
+    r_running["created_at"] = json!("2026-11-30T11:30:00.000Z");
+
+    let mut r_done = run_obj("run_b", "router-prod", "completed");
+    r_done["recipe_kind"] = json!("router");
+    r_done["created_at"] = json!("2026-11-30T09:00:00.000Z");
+
+    let mut t_ready = trainer_obj("trn_ready", "grpo-math", "ready");
+    t_ready["mode"] = json!("train");
+    t_ready["total_steps"] = json!(50);
+    t_ready["created_at"] = json!("2026-11-30T12:00:00.000Z");
+
+    let mut t_parked = trainer_obj("trn_parked", "grpo-idle", "parked");
+    t_parked["mode"] = json!("train");
+    t_parked["created_at"] = json!("2026-11-30T11:00:00.000Z");
+
+    let mut t_closed = trainer_obj("trn_closed", "grpo-done", "closed");
+    t_closed["mode"] = json!("train");
+    t_closed["created_at"] = json!("2026-11-30T10:00:00.000Z");
+
+    let mut t_sample = trainer_obj("trn_sample", "playground-chat", "ready");
+    t_sample["mode"] = json!("sample");
+    t_sample["created_at"] = json!("2026-11-30T13:00:00.000Z");
+
+    let all_runs = [r_running, r_done];
+    let all_trainers = [t_sample, t_ready, t_parked, t_closed];
+
+    let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/runs") => {
+            let qm = r.query_map();
+            let filtered: Vec<Value> = all_runs
+                .iter()
+                .filter(|item| {
+                    if let Some(st) = qm.get("status") {
+                        let allowed: Vec<&str> = st.split(',').collect();
+                        if !allowed.contains(&item["status"].as_str().unwrap_or("")) {
+                            return false;
+                        }
+                    }
+                    if let Some(q) = qm.get("q") {
+                        let ql = q.to_lowercase();
+                        let name = item["name"].as_str().unwrap_or("").to_lowercase();
+                        let id = item["id"].as_str().unwrap_or("").to_lowercase();
+                        if !name.contains(&ql) && !id.contains(&ql) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .cloned()
+                .collect();
+            Reply::json(200, json!({"data": filtered, "next_cursor": null}))
+        }
+        ("GET", "/v1/trainers") => {
+            let qm = r.query_map();
+            if qm.get("cursor").map(String::as_str) == Some("t_page2") {
+                return Reply::json(200, json!({"data": [], "next_cursor": null}));
+            }
+            let filtered: Vec<Value> = all_trainers
+                .iter()
+                .filter(|item| {
+                    if let Some(q) = qm.get("q") {
+                        let ql = q.to_lowercase();
+                        let name = item["name"].as_str().unwrap_or("").to_lowercase();
+                        let id = item["id"].as_str().unwrap_or("").to_lowercase();
+                        if !name.contains(&ql) && !id.contains(&ql) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .cloned()
+                .collect();
+            Reply::json(200, json!({"data": filtered, "next_cursor": null}))
+        }
+        _ => Reply::problem(404, "not_found", "no route"),
+    });
+
+    let sb = Sandbox::new("unified-runs-list");
+    let u = Some(srv.url.as_str());
+
+    // Default `grad runs list`: merges managed + interactive newest-first, hides mode="sample",
+    // shows TYPE column and `Paused ($0/hr)` for parked trainers.
+    let r = run(sb.grad(u), &["runs", "list"]);
+    expect(&r, 0);
+    let lines: Vec<&str> = r.stdout.lines().collect();
+    assert_eq!(
+        lines[0].split_whitespace().collect::<Vec<_>>(),
+        ["ID", "NAME", "TYPE", "STATUS", "STEP", "COST", "CREATED"]
+    );
+    let ids: Vec<&str> = lines[1..]
+        .iter()
+        .map(|l| l.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["trn_ready", "run_a", "trn_parked", "trn_closed", "run_b"],
+        "{}",
+        r.stdout
+    );
+    assert!(lines[1].contains("interactive"), "{}", lines[1]);
+    assert!(lines[2].contains("sft"), "{}", lines[2]);
+    assert!(lines[3].contains("Paused ($0/hr)"), "{}", lines[3]);
+    assert!(!r.stdout.contains("trn_sample"), "{}", r.stdout);
+    assert!(
+        r.stderr
+            .contains("hid 1 sample session; pass --samples to include"),
+        "{}",
+        r.stderr
+    );
+
+    // `--samples` includes mode="sample" sessions with TYPE = sample.
+    let r = run(sb.grad(u), &["runs", "list", "--samples"]);
+    expect(&r, 0);
+    let lines: Vec<&str> = r.stdout.lines().collect();
+    assert!(lines[1].starts_with("trn_sample"), "{}", lines[1]);
+    assert!(lines[1].contains("sample"), "{}", lines[1]);
+
+    // `--json` preserves raw `"parked"` status and tags each item with `"kind"`.
+    let r = run(sb.grad(u), &["--json", "runs", "list"]);
+    expect(&r, 0);
+    let data = r.json()["data"]["data"].as_array().unwrap().clone();
+    assert_eq!(data.len(), 5);
+    assert_eq!(data[0]["id"], "trn_ready");
+    assert_eq!(data[0]["kind"], "interactive");
+    assert_eq!(data[1]["id"], "run_a");
+    assert_eq!(data[1]["kind"], "managed");
+    assert_eq!(data[2]["id"], "trn_parked");
+    assert_eq!(data[2]["status"], "parked");
+
+    // `--kind managed` shows only managed runs.
+    let r = run(sb.grad(u), &["--json", "runs", "list", "--kind", "managed"]);
+    expect(&r, 0);
+    let data = r.json()["data"]["data"].as_array().unwrap().clone();
+    assert_eq!(data.len(), 2);
+    assert!(data.iter().all(|x| x["kind"] == "managed"));
+
+    // `--kind interactive` shows only interactive trainers (still hiding sample by default).
+    let r = run(
+        sb.grad(u),
+        &["--json", "runs", "list", "--kind", "interactive"],
+    );
+    expect(&r, 0);
+    let data = r.json()["data"]["data"].as_array().unwrap().clone();
+    assert_eq!(data.len(), 3);
+    assert!(data.iter().all(|x| x["kind"] == "interactive"));
+
+    // `--status running` matches running managed runs AND loading/ready trainers.
+    let r = run(
+        sb.grad(u),
+        &["--json", "runs", "list", "--status", "running"],
+    );
+    expect(&r, 0);
+    let ids: Vec<String> = r.json()["data"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, vec!["trn_ready", "run_a"]);
+
+    // `--status paused` and `--status parked` match parked trainers cleanly.
+    for st in ["paused", "parked"] {
+        let r = run(sb.grad(u), &["--json", "runs", "list", "--status", st]);
+        expect(&r, 0);
+        let items = r.json()["data"]["data"].as_array().unwrap().clone();
+        assert_eq!(items.len(), 1, "status={st}");
+        assert_eq!(items[0]["id"], "trn_parked");
+        assert_eq!(items[0]["status"], "parked");
+    }
+
+    // `--status completed` matches completed managed runs AND closed trainers.
+    let r = run(
+        sb.grad(u),
+        &["--json", "runs", "list", "--status", "completed"],
+    );
+    expect(&r, 0);
+    let ids: Vec<String> = r.json()["data"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, vec!["trn_closed", "run_b"]);
+
+    // `--search` filters both managed runs and interactive trainers.
+    let r = run(sb.grad(u), &["--json", "runs", "list", "--search", "grpo"]);
+    expect(&r, 0);
+    let ids: Vec<String> = r.json()["data"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, vec!["trn_ready", "trn_parked", "trn_closed"]);
+
+    // `--limit` truncates the merged chronological list.
+    let r = run(sb.grad(u), &["--json", "runs", "list", "--limit", "2"]);
+    expect(&r, 0);
+    let ids: Vec<String> = r.json()["data"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, vec!["trn_ready", "run_a"]);
+
+    // `grad runs list --kind interactive` displays `Paused ($0/hr)` in human output
+    // while keeping raw `"parked"` in `--json`, and `grad trainers` is removed.
+    let r = run(sb.grad(u), &["runs", "list", "--kind", "interactive"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("Paused ($0/hr)"), "{}", r.stdout);
+    let r = run(
+        sb.grad(u),
+        &["--json", "runs", "list", "--kind", "interactive"],
+    );
+    expect(&r, 0);
+    let parked = r.json()["data"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "trn_parked")
+        .unwrap()
+        .clone();
+    assert_eq!(parked["status"], "parked");
+    expect(&run(sb.grad(u), &["trainers", "list"]), 2);
+}
+
+#[test]
+fn unified_runs_get_watch_and_stop_auto_dispatch_runs_and_trainers() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let watch_polls = Arc::new(AtomicUsize::new(0));
+    let watch_polls_srv = watch_polls.clone();
+
+    let mut r_shared = run_obj("run_shared", "shared-exp", "running");
+    r_shared["created_at"] = json!("2026-11-30T10:00:00.000Z");
+
+    let mut t_shared = trainer_obj("trn_shared", "shared-exp", "ready");
+    t_shared["created_at"] = json!("2026-11-30T12:00:00.000Z");
+
+    let mut t_parked = trainer_obj("trn_idle", "grpo-idle", "parked");
+    t_parked["created_at"] = json!("2026-11-30T11:00:00.000Z");
+
+    let mut t_watch = trainer_obj("trn_watch", "grpo-watch", "parked");
+    t_watch["created_at"] = json!("2026-11-30T11:30:00.000Z");
+
+    let runs_list = vec![r_shared.clone()];
+    let trainers_list = vec![t_shared.clone(), t_watch.clone(), t_parked.clone()];
+
+    let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/runs") => Reply::json(200, json!({"data": runs_list, "next_cursor": null})),
+        ("GET", "/v1/runs/run_shared") => Reply::json(200, r_shared.clone()),
+        ("POST", "/v1/runs/run_shared/cancel") => {
+            Reply::json(200, run_obj("run_shared", "shared-exp", "cancelled"))
+        }
+        ("GET", "/v1/trainers") => {
+            Reply::json(200, json!({"data": trainers_list, "next_cursor": null}))
+        }
+        ("GET", "/v1/trainers/trn_idle") => Reply::json(200, t_parked.clone()),
+        ("GET", "/v1/trainers/trn_shared") => Reply::json(200, t_shared.clone()),
+        ("GET", "/v1/trainers/trn_watch") => {
+            let n = watch_polls_srv.fetch_add(1, Ordering::SeqCst);
+            let mut t = t_watch.clone();
+            if n >= 1 {
+                t["status"] = json!("closed");
+                t["closed_at"] = json!("2026-11-30T11:35:00.000Z");
+            }
+            Reply::json(200, t)
+        }
+        ("GET", p) if p.starts_with("/v1/trainers/") && p.ends_with("/ops") => Reply::json(
+            200,
+            json!({"data": [
+                {"id": "op_1", "trainer_id": "trn_idle", "seq": 1, "type": "optim_step", "status": "done",
+                 "result": {"type": "optim_step", "step": 12, "grad_norm": 0.5, "skipped": false},
+                 "usage": {"tokens": 0, "cost_usd": 0}, "created_at": "t",
+                 "started_at": "2026-11-30T11:00:01Z", "finished_at": "2026-11-30T11:00:02Z"}
+            ], "next_cursor": null}),
+        ),
+        ("GET", "/v1/trainers/trn_idle/snapshots") => Reply::json(
+            200,
+            json!({"data": [
+                {"seq": 4, "step": 12, "status": "live", "created_at": "2026-11-30T11:00:00Z"}
+            ]}),
+        ),
+        ("DELETE", "/v1/trainers/trn_idle/snapshots/4") => Reply::json(
+            200,
+            json!({"seq": 4, "step": 12, "status": "released", "created_at": "2026-11-30T11:00:00Z", "released_at": "2026-11-30T11:01:00Z"}),
+        ),
+        ("POST", p) if p.starts_with("/v1/trainers/") && p.ends_with("/close") => {
+            let id = p.split('/').nth(3).unwrap();
+            let status = if r.json()["abort"] == json!(true) {
+                "ready"
+            } else {
+                "closed"
+            };
+            let mut t = trainer_obj(id, "grpo-idle", status);
+            if r.json()["abort"] == json!(true) {
+                t["pending_ops"] = json!(1);
+            }
+            Reply::json(200, t)
+        }
+        ("GET", _) => Reply::problem(404, "not_found", "not found"),
+        _ => Reply::problem(404, "not_found", "no route"),
+    });
+
+    let sb = Sandbox::new("unified-runs-dispatch");
+    let u = Some(srv.url.as_str());
+
+    // 1. `grad runs get trn_...` (and aliases `inspect`, `show`) dispatches to trainer get,
+    // displaying Paused ($0/hr) + detail text in human output and raw `"parked"` in JSON.
+    for verb in ["get", "inspect", "show"] {
+        let r = run(sb.grad(u), &["runs", verb, "trn_idle"]);
+        expect(&r, 0);
+        assert!(
+            r.stdout
+                .contains("Paused ($0/hr) — Idle — state saved, no GPU held; resumes on next op"),
+            "verb={verb}:\n{}",
+            r.stdout
+        );
+        assert!(r.stdout.contains("optim_step"), "{}", r.stdout);
+    }
+
+    let r = run(sb.grad(u), &["--json", "runs", "get", "trn_idle"]);
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["trainer"]["id"], "trn_idle");
+    assert_eq!(r.json()["data"]["trainer"]["status"], "parked");
+
+    // `--yaml` on a trainer errors cleanly (exit 2); `--ops` on a managed run errors cleanly (exit 2).
+    let r = run(sb.grad(u), &["runs", "get", "trn_idle", "--yaml"]);
+    expect(&r, 2);
+    assert!(r.stderr.contains("--yaml"), "{}", r.stderr);
+
+    let r = run(sb.grad(u), &["runs", "get", "run_shared", "--ops", "5"]);
+    expect(&r, 2);
+    assert!(r.stderr.contains("--ops"), "{}", r.stderr);
+
+    // 2. Name resolution on `grad runs get <name>`:
+    // Unambiguous trainer name resolves directly to the trainer.
+    let r = run(sb.grad(u), &["--json", "runs", "get", "grpo-idle"]);
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["trainer"]["id"], "trn_idle");
+
+    // Shared name across managed run + interactive trainer picks newest (`trn_shared`)
+    // and emits a clear disambiguation warning naming both ids.
+    let r = run(sb.grad(u), &["--json", "runs", "get", "shared-exp"]);
+    expect(&r, 0);
+    let j = r.json();
+    assert_eq!(j["data"]["trainer"]["id"], "trn_shared");
+    let warnings = j["warnings"].as_array().unwrap();
+    assert!(
+        warnings[0].as_str().unwrap().contains("run_shared")
+            && warnings[0].as_str().unwrap().contains("trn_shared"),
+        "{:?}",
+        warnings
+    );
+
+    // 3. `grad runs watch trn_...` (plain mode on non-TTY) shows Paused ($0/hr) and finishes when closed.
+    let r = run(sb.grad(u), &["--plain", "runs", "watch", "trn_watch"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("Paused ($0/hr)"), "{}", r.stdout);
+    assert!(r.stdout.contains("closed"), "{}", r.stdout);
+
+    // `grad runs watch <trainer-name>` resolves by name and watches the trainer (now closed).
+    let r = run(sb.grad(u), &["--json", "runs", "watch", "grpo-watch"]);
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["id"], "trn_watch");
+    assert_eq!(r.json()["data"]["status"], "closed");
+
+    // 4. `grad runs cancel trn_...` and `grad runs stop trn_...` close the trainer,
+    // with and without `--abort`.
+    let r = run(sb.grad(u), &["runs", "stop", "trn_idle"]);
+    expect(&r, 0);
+    assert!(
+        r.stdout.contains("✓ Trainer trn_idle is closed"),
+        "{}",
+        r.stdout
+    );
+    assert_ne!(
+        srv.last("POST", "/v1/trainers/trn_idle/close")
+            .unwrap()
+            .json()["abort"],
+        json!(true)
+    );
+
+    let r = run(sb.grad(u), &["runs", "cancel", "trn_shared", "--abort"]);
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("POST", "/v1/trainers/trn_shared/close")
+            .unwrap()
+            .json(),
+        json!({"abort": true})
+    );
+    assert!(
+        r.stdout.contains("✓ Closing trainer trn_shared"),
+        "{}",
+        r.stdout
+    );
+
+    // `--abort` on a managed run fails cleanly with exit 2.
+    let r = run(sb.grad(u), &["runs", "stop", "run_shared", "--abort"]);
+    expect(&r, 2);
+    assert!(r.stderr.contains("--abort"), "{}", r.stderr);
+
+    // `grad runs stop <name>` on unambiguous open trainer name closes it.
+    let r = run(sb.grad(u), &["runs", "stop", "grpo-idle"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("trn_idle"), "{}", r.stdout);
+
+    // `grad runs stop <shared-name>` fails with exit 5 (`ambiguous_run_name`) showing both ids,
+    // and `--latest` picks the newest (`trn_shared`).
+    let r = run(sb.grad(u), &["--json", "runs", "stop", "shared-exp"]);
+    expect(&r, 5);
+    let e = r.err_json();
+    assert_eq!(e["error"]["code"], "ambiguous_run_name");
+    let msg = e["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("run_shared") && msg.contains("trn_shared"),
+        "{msg}"
+    );
+
+    let r = run(sb.grad(u), &["runs", "stop", "shared-exp", "--latest"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("trn_shared"), "{}", r.stdout);
+
+    // 5. `grad runs snapshots list|release` manages sampling snapshots on interactive trainers
+    // and rejects managed runs cleanly.
+    let r = run(sb.grad(u), &["runs", "snapshots", "list", "trn_idle"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("live"), "{}", r.stdout);
+    let r = run(sb.grad(u), &["runs", "snapshots", "list", "grpo-idle"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("live"), "{}", r.stdout);
+    let r = run(
+        sb.grad(u),
+        &["runs", "snapshots", "release", "trn_idle", "4"],
+    );
+    expect(&r, 0);
+    assert!(r.stdout.contains("Released snapshot #4"), "{}", r.stdout);
+    let r = run(
+        sb.grad(u),
+        &["runs", "snapshots", "release", "trn_idle", "--all"],
+    );
+    expect(&r, 0);
+    assert!(r.stdout.contains("Released 1 snapshot"), "{}", r.stdout);
+    let r = run(sb.grad(u), &["runs", "snapshots", "list", "run_shared"]);
+    expect(&r, 2);
+    assert!(r.stderr.contains("interactive trainers"), "{}", r.stderr);
 }

@@ -2,18 +2,23 @@
 
 use grad_sdk::{
     Artifact, ArtifactFormat, AttemptKind, CheckpointUpdate, Client, CreateOptions,
-    Error as SdkError, EvalReport, MetricPoint, MetricsQuery, PhaseEvent, PlanRunRequest,
-    PlanRunResponse, Run, RunEvent, RunFilter, RunPhase, RunStatus,
+    Error as SdkError, EvalReport, ListParams, MetricPoint, MetricsQuery, Page, PhaseEvent,
+    PlanRunRequest, PlanRunResponse, Run, RunEvent, RunFilter, RunPhase, RunStatus, Trainer,
+    TrainerMode, TrainerStatus,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 use super::{
-    in_range, more_hint, on_interrupt, page, positive, resolve_run, resolve_run_to_change, Ctx,
+    cmp_created_newest_first, in_range, more_hint, on_interrupt, page, positive, resolve_run,
+    resolve_run_or_trainer, resolve_run_or_trainer_to_change, resolve_run_to_change, Ctx,
+    ResolvedTarget,
 };
-use crate::cli::{CheckpointsCmd, RunSpecArgs, RunsCmd, TrainArgs};
+use crate::cli::{CheckpointsCmd, RunListKind, RunSpecArgs, RunsCmd, TrainArgs};
 use crate::output::{
-    self, bytes, compact, num, opt, pct, thousands, usd, when, CliError, CliResult, Out,
+    self, bytes, compact, num, opt, pct, thousands, trainer_status_label, usd, when, CliError,
+    CliResult, Out,
 };
 use crate::trainfile::{self, RunFile};
 use crate::tui;
@@ -982,10 +987,139 @@ fn event_row(ev: &RunEvent) -> Vec<String> {
     ]
 }
 
-fn run_rows(runs: &[Run]) -> Vec<Vec<String>> {
-    runs.iter()
-        .map(|r| {
-            vec![
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum UnifiedListItem {
+    Managed(Box<Run>),
+    Interactive(Box<Trainer>),
+}
+
+impl UnifiedListItem {
+    fn created_at(&self) -> &str {
+        match self {
+            UnifiedListItem::Managed(r) => &r.created_at,
+            UnifiedListItem::Interactive(t) => &t.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct UnifiedListResponse {
+    data: Vec<UnifiedListItem>,
+    next_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trainers_next_cursor: Option<String>,
+}
+
+fn is_trainer_only_status(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "loading" | "ready" | "parked" | "paused" | "closed"
+    )
+}
+
+fn is_managed_only_status(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "cancelled" | "stopped_budget" | "stopped_balance"
+    )
+}
+
+/// Returns `Some(vec![])` when unfiltered, `Some(statuses)` for managed runs to query,
+/// or `None` when every requested `--status` is trainer-only (so `/v1/runs` can be skipped).
+fn managed_status_filters(status: &[String]) -> Option<Vec<RunStatus>> {
+    if status.is_empty() {
+        return Some(Vec::new());
+    }
+    let mapped: Vec<RunStatus> = status
+        .iter()
+        .filter(|s| !is_trainer_only_status(s))
+        .map(|s| s.as_str().into())
+        .collect();
+    if mapped.is_empty() {
+        None
+    } else {
+        Some(mapped)
+    }
+}
+
+fn statuses_could_match_trainer(status: &[String]) -> bool {
+    status.is_empty() || status.iter().any(|s| !is_managed_only_status(s))
+}
+
+fn trainer_matches_statuses(t: &Trainer, status: &[String]) -> bool {
+    if status.is_empty() {
+        return true;
+    }
+    status
+        .iter()
+        .any(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "queued" => t.status == TrainerStatus::Queued,
+            "running" => matches!(t.status, TrainerStatus::Loading | TrainerStatus::Ready),
+            "loading" => t.status == TrainerStatus::Loading,
+            "ready" => t.status == TrainerStatus::Ready,
+            "paused" | "parked" => t.status == TrainerStatus::Parked,
+            "completed" | "closed" => t.status == TrainerStatus::Closed,
+            "failed" => t.status == TrainerStatus::Failed,
+            other => matches!(&t.status, TrainerStatus::Other(x) if x.eq_ignore_ascii_case(other)),
+        })
+}
+
+fn trainer_matches_search(t: &Trainer, search: Option<&str>) -> bool {
+    let Some(q) = search.map(str::trim).filter(|q| !q.is_empty()) else {
+        return true;
+    };
+    let ql = q.to_ascii_lowercase();
+    t.id.to_ascii_lowercase().contains(&ql) || t.name.to_ascii_lowercase().contains(&ql)
+}
+
+fn filter_trainers(
+    trainers: Vec<Trainer>,
+    samples: bool,
+    status: &[String],
+    search: Option<&str>,
+) -> (Vec<Trainer>, usize) {
+    let mut visible = Vec::new();
+    let mut hidden_samples = 0usize;
+    for t in trainers {
+        if !trainer_matches_statuses(&t, status) || !trainer_matches_search(&t, search) {
+            continue;
+        }
+        if !samples && t.mode == TrainerMode::Sample {
+            hidden_samples += 1;
+            continue;
+        }
+        visible.push(t);
+    }
+    (visible, hidden_samples)
+}
+
+fn merge_unified_items(
+    runs: Vec<Run>,
+    trainers: Vec<Trainer>,
+    limit: Option<u32>,
+) -> Vec<UnifiedListItem> {
+    let mut items: Vec<UnifiedListItem> = runs
+        .into_iter()
+        .map(|r| UnifiedListItem::Managed(Box::new(r)))
+        .chain(
+            trainers
+                .into_iter()
+                .map(|t| UnifiedListItem::Interactive(Box::new(t))),
+        )
+        .collect();
+    items.sort_by(|a, b| cmp_created_newest_first(a.created_at(), b.created_at()));
+    if let Some(n) = limit {
+        items.truncate(n as usize);
+    }
+    items
+}
+
+fn unified_rows(items: &[UnifiedListItem]) -> Vec<Vec<String>> {
+    items
+        .iter()
+        .map(|item| match item {
+            UnifiedListItem::Managed(r) => vec![
                 r.id.clone(),
                 r.name.clone(),
                 r.recipe_kind.to_string(),
@@ -993,7 +1127,27 @@ fn run_rows(runs: &[Run]) -> Vec<Vec<String>> {
                 format!("{}/{}", r.current_step, r.total_steps),
                 usd(r.cost_usd),
                 when(&r.created_at),
-            ]
+            ],
+            UnifiedListItem::Interactive(t) => {
+                let kind_label = if t.mode == TrainerMode::Sample {
+                    "sample"
+                } else {
+                    "interactive"
+                };
+                let step = match t.total_steps {
+                    Some(tot) if tot > 0 => format!("{}/{}", t.step, tot),
+                    _ => t.step.to_string(),
+                };
+                vec![
+                    t.id.clone(),
+                    t.name.clone(),
+                    kind_label.to_string(),
+                    trainer_status_label(&t.status),
+                    step,
+                    usd(t.usage.cost_usd),
+                    when(&t.created_at),
+                ]
+            }
         })
         .collect()
 }
@@ -1114,27 +1268,107 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     match action {
         RunsCmd::Plan(_) | RunsCmd::Create(_) => unreachable!(),
         RunsCmd::List {
+            kind,
+            samples,
             status,
             search,
             page: p,
         } => {
-            let filter = RunFilter {
-                status: status.iter().map(|s| s.as_str().into()).collect(),
-                search,
+            let mut runs_page: Page<Run> = Page::default();
+            let mut trainers_page: Page<Trainer> = Page::default();
+            let mut fetched_runs = false;
+            let mut fetched_trainers_primary = false;
+
+            if matches!(kind, RunListKind::All | RunListKind::Managed) {
+                if let Some(managed_statuses) = managed_status_filters(&status) {
+                    let filter = RunFilter {
+                        status: managed_statuses,
+                        search: search.clone(),
+                    };
+                    runs_page = c.runs().list(&filter, &page(&p)).await?;
+                    fetched_runs = true;
+                }
+            }
+
+            if matches!(kind, RunListKind::All | RunListKind::Interactive)
+                && statuses_could_match_trainer(&status)
+            {
+                let primary = kind == RunListKind::Interactive || !fetched_runs;
+                if primary {
+                    trainers_page = c.trainers().list(search.as_deref(), &page(&p)).await?;
+                    fetched_trainers_primary = true;
+                } else if p.cursor.is_none() {
+                    let tp = ListParams {
+                        limit: p.limit,
+                        cursor: None,
+                    };
+                    match c.trainers().list(search.as_deref(), &tp).await {
+                        Ok(pg) => trainers_page = pg,
+                        Err(
+                            SdkError::NotFound(_)
+                            | SdkError::PermissionDenied(_)
+                            | SdkError::FeatureUnavailable(_),
+                        ) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+
+            let raw_runs_len = runs_page.data.len();
+            let raw_trainers_len = trainers_page.data.len();
+            let (visible_trainers, hidden_samples) =
+                filter_trainers(trainers_page.data, samples, &status, search.as_deref());
+            let limit = if kind == RunListKind::All {
+                p.limit
+            } else {
+                None
             };
-            let res = c.runs().list(&filter, &page(&p)).await?;
+            let items = merge_unified_items(runs_page.data, visible_trainers, limit);
+
+            let (next_cursor, trainers_next_cursor) = if fetched_trainers_primary {
+                more_hint(
+                    out,
+                    "/v1/trainers",
+                    &p,
+                    raw_trainers_len,
+                    trainers_page.next_cursor.as_deref(),
+                )?;
+                (trainers_page.next_cursor, None)
+            } else {
+                if fetched_runs {
+                    more_hint(
+                        out,
+                        "/v1/runs",
+                        &p,
+                        raw_runs_len,
+                        runs_page.next_cursor.as_deref(),
+                    )?;
+                }
+                if let Some(tc) = &trainers_page.next_cursor {
+                    out.note(format!(
+                        "more interactive sessions: grad runs list --kind interactive --cursor {}",
+                        tc
+                    ));
+                }
+                (runs_page.next_cursor, trainers_page.next_cursor)
+            };
+
             out.table(
-                &["id", "name", "recipe", "status", "step", "cost", "created"],
-                run_rows(&res.data),
+                &["id", "name", "type", "status", "step", "cost", "created"],
+                unified_rows(&items),
             );
-            more_hint(
-                out,
-                "/v1/runs",
-                &p,
-                res.data.len(),
-                res.next_cursor.as_deref(),
-            )?;
-            out.done(&res)
+            if hidden_samples > 0 && !samples {
+                out.note(format!(
+                    "hid {} sample session{}; pass --samples to include",
+                    hidden_samples,
+                    if hidden_samples == 1 { "" } else { "s" }
+                ));
+            }
+            out.done(&UnifiedListResponse {
+                data: items,
+                next_cursor,
+                trainers_next_cursor,
+            })
         }
         RunsCmd::Counts { search } => {
             let n = c.runs().counts(search.as_deref()).await?;
@@ -1157,19 +1391,33 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             );
             out.done(&n)
         }
-        RunsCmd::Get { run, yaml } => {
-            let r = resolve_run(&c, out, &run).await?;
-            if yaml {
-                let text = trainfile::export(&r)?;
-                if out.json {
-                    return out.done(&json!({ "yaml": text, "run_id": r.id }));
+        RunsCmd::Get { run, yaml, ops } => match resolve_run_or_trainer(&c, out, &run).await? {
+            ResolvedTarget::Run(r) => {
+                if ops.is_some() {
+                    return Err(CliError::usage(
+                        "--ops is only supported for interactive trainers (`trn_...`), not managed runs",
+                    ));
                 }
-                output::stdout(format_args!("{}", text));
-                return Ok(());
+                if yaml {
+                    let text = trainfile::export(&r)?;
+                    if out.json {
+                        return out.done(&json!({ "yaml": text, "run_id": r.id }));
+                    }
+                    output::stdout(format_args!("{}", text));
+                    return Ok(());
+                }
+                print_run(out, &r);
+                out.done(&r)
             }
-            print_run(out, &r);
-            out.done(&r)
-        }
+            ResolvedTarget::Trainer(t) => {
+                if yaml {
+                    return Err(CliError::usage(
+                        "--yaml is only supported for managed runs (`run_...`), not interactive trainers",
+                    ));
+                }
+                super::trainers::show_trainer(out, &c, *t, ops.unwrap_or(20)).await
+            }
+        },
         RunsCmd::Metrics {
             run,
             follow,
@@ -1246,24 +1494,40 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             out.done(&json!({ "run_id": id, "events": collected }))
         }
         RunsCmd::Wait { run, timeout } | RunsCmd::Watch { run, timeout } => {
-            let r = resolve_run(&c, out, &run).await?;
-            if r.status.is_terminal() {
-                if r.status != RunStatus::Completed {
-                    return Err(SdkError::RunFailed(Box::new(r)).into());
+            match resolve_run_or_trainer(&c, out, &run).await? {
+                ResolvedTarget::Run(r) => {
+                    if r.status.is_terminal() {
+                        if r.status != RunStatus::Completed {
+                            return Err(SdkError::RunFailed(r).into());
+                        }
+                        let art = report_finished(ctx, &c, &r).await;
+                        return out.done(&json!({ "run": r, "artifact": art }));
+                    }
+                    let finished = follow_run(ctx, &c, &r, Duration::from_secs(timeout)).await?;
+                    let art = report_finished(ctx, &c, &finished).await;
+                    out.done(&json!({ "run": finished, "artifact": art }))
                 }
-                let art = report_finished(ctx, &c, &r).await;
-                return out.done(&json!({ "run": r, "artifact": art }));
+                ResolvedTarget::Trainer(t) => {
+                    super::trainers::watch_trainer(ctx, &c, *t, Duration::from_secs(timeout)).await
+                }
             }
-            let finished = follow_run(ctx, &c, &r, Duration::from_secs(timeout)).await?;
-            let art = report_finished(ctx, &c, &finished).await;
-            out.done(&json!({ "run": finished, "artifact": art }))
         }
-        RunsCmd::Cancel { run, latest } => {
-            let r = resolve_run_to_change(&c, &run, latest, "cancel", |r| !r.status.is_terminal())
-                .await?;
-            let r = c.runs().cancel(&r.id).await?;
-            out.line(format!("✓ Run {} is {}", r.id, r.status));
-            out.done(&r)
+        RunsCmd::Cancel { run, latest, abort } => {
+            match resolve_run_or_trainer_to_change(&c, &run, latest, "cancel").await? {
+                ResolvedTarget::Run(r) => {
+                    if abort {
+                        return Err(CliError::usage(
+                            "--abort is only supported when closing an interactive trainer (`trn_...`), not a managed run",
+                        ));
+                    }
+                    let r = c.runs().cancel(&r.id).await?;
+                    out.line(format!("✓ Run {} is {}", r.id, r.status));
+                    out.done(&r)
+                }
+                ResolvedTarget::Trainer(t) => {
+                    super::trainers::close_trainer(out, &c, *t, abort).await
+                }
+            }
         }
         RunsCmd::Resume {
             run,
@@ -1325,6 +1589,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             );
             out.done(&res)
         }
+        RunsCmd::Snapshots { action } => super::trainers::snapshots(out, &c, action).await,
         RunsCmd::Promote { checkpoint, name } => {
             let a = c
                 .checkpoints()
@@ -1727,5 +1992,157 @@ mod tests {
             format_recipe_params(&params),
             "matryoshka_dims=[128, 256], pool=last_token, temp=0.05"
         );
+    }
+
+    #[test]
+    fn unified_runs_list_filtering_merging_and_formatting() {
+        let mk_run = |id: &str, name: &str, created_at: &str| -> Run {
+            serde_json::from_value(json!({
+                "id": id,
+                "name": name,
+                "recipe_kind": "sft",
+                "status": "completed",
+                "current_step": 10,
+                "total_steps": 10,
+                "cost_usd": 1.25,
+                "created_at": created_at
+            }))
+            .unwrap()
+        };
+        let mk_trainer =
+            |id: &str, name: &str, mode: &str, status: &str, created_at: &str| -> Trainer {
+                serde_json::from_value(json!({
+                    "id": id,
+                    "name": name,
+                    "model": "qwen/qwen3-8b",
+                    "mode": mode,
+                    "status": status,
+                    "step": 4,
+                    "total_steps": 20,
+                    "usage": { "tokens": 1000, "cost_usd": 0.5 },
+                    "created_at": created_at
+                }))
+                .unwrap()
+            };
+
+        let trainers = vec![
+            mk_trainer(
+                "trn_ready",
+                "grpo-math",
+                "train",
+                "ready",
+                "2026-11-30T12:00:00Z",
+            ),
+            mk_trainer(
+                "trn_load",
+                "grpo-load",
+                "train",
+                "loading",
+                "2026-11-30T11:30:00Z",
+            ),
+            mk_trainer(
+                "trn_parked",
+                "grpo-idle",
+                "train",
+                "parked",
+                "2026-11-30T11:00:00Z",
+            ),
+            mk_trainer(
+                "trn_closed",
+                "grpo-done",
+                "train",
+                "closed",
+                "2026-11-30T10:30:00Z",
+            ),
+            mk_trainer(
+                "trn_sample",
+                "playground",
+                "sample",
+                "ready",
+                "2026-11-30T13:00:00Z",
+            ),
+        ];
+
+        // Status mapping checks.
+        assert!(trainer_matches_statuses(&trainers[0], &["running".into()]));
+        assert!(trainer_matches_statuses(&trainers[1], &["running".into()]));
+        assert!(trainer_matches_statuses(&trainers[1], &["loading".into()]));
+        assert!(trainer_matches_statuses(&trainers[0], &["ready".into()]));
+        assert!(trainer_matches_statuses(&trainers[2], &["paused".into()]));
+        assert!(trainer_matches_statuses(&trainers[2], &["parked".into()]));
+        assert!(trainer_matches_statuses(
+            &trainers[3],
+            &["completed".into()]
+        ));
+        assert!(trainer_matches_statuses(&trainers[3], &["closed".into()]));
+        assert!(!trainer_matches_statuses(
+            &trainers[0],
+            &["cancelled".into()]
+        ));
+
+        // Managed status filter splitting.
+        assert_eq!(managed_status_filters(&[]), Some(vec![]));
+        assert_eq!(managed_status_filters(&["paused".into()]), None);
+        assert_eq!(
+            managed_status_filters(&["parked".into(), "loading".into()]),
+            None
+        );
+        assert_eq!(
+            managed_status_filters(&["running".into(), "paused".into()]),
+            Some(vec![RunStatus::Running])
+        );
+        assert!(!statuses_could_match_trainer(&["cancelled".into()]));
+        assert!(statuses_could_match_trainer(&["running".into()]));
+
+        // Default hides mode="sample" trainers; --samples reveals them.
+        let (vis, hidden) = filter_trainers(trainers.clone(), false, &[], None);
+        assert_eq!(hidden, 1);
+        assert_eq!(vis.len(), 4);
+        assert!(vis.iter().all(|t| t.id != "trn_sample"));
+
+        let (vis_all, hidden_all) = filter_trainers(trainers.clone(), true, &[], None);
+        assert_eq!(hidden_all, 0);
+        assert_eq!(vis_all.len(), 5);
+
+        // Search filter matches name or id case-insensitively.
+        let (searched, _) = filter_trainers(trainers.clone(), true, &[], Some("IDLE"));
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].id, "trn_parked");
+
+        // Chronological merge (newest first) + table formatting + raw JSON preservation.
+        let runs = vec![mk_run("run_mid", "support-sft", "2026-11-30T11:45:00Z")];
+        let merged = merge_unified_items(runs, vis_all, None);
+        let ids: Vec<&str> = merged
+            .iter()
+            .map(|i| match i {
+                UnifiedListItem::Managed(r) => r.id.as_str(),
+                UnifiedListItem::Interactive(t) => t.id.as_str(),
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "trn_sample",
+                "trn_ready",
+                "run_mid",
+                "trn_load",
+                "trn_parked",
+                "trn_closed",
+            ]
+        );
+
+        let rows = unified_rows(&merged);
+        assert_eq!(rows[0][2], "sample");
+        assert_eq!(rows[1][2], "interactive");
+        assert_eq!(rows[2][2], "sft");
+        assert_eq!(rows[4][3], "Paused ($0/hr)");
+        assert_eq!(rows[4][4], "4/20");
+
+        // JSON preserves raw `"parked"` status and adds `"kind"` tag.
+        let j = serde_json::to_value(&merged).unwrap();
+        assert_eq!(j[0]["kind"], "interactive");
+        assert_eq!(j[2]["kind"], "managed");
+        assert_eq!(j[4]["kind"], "interactive");
+        assert_eq!(j[4]["status"], "parked");
     }
 }

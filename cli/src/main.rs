@@ -31,7 +31,6 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Render(a) => data::render(ctx, a).await,
         Command::Train(a) => train::train(ctx, *a).await,
         Command::Runs { action } => train::runs(ctx, action).await,
-        Command::Trainers { action } => trainers::trainers(ctx, action).await,
         Command::Eval(a) => eval::eval(ctx, *a).await,
         Command::Evals { action } => eval::evals(ctx, action).await,
         Command::Artifacts { action } => artifacts::artifacts(ctx, action).await,
