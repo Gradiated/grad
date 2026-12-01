@@ -46,6 +46,15 @@ __all__ = [
 
 _PY_ONLY_REGEX = re.compile(r"\(\?P[<=>]|\(\?#|\\[AZz]|\(\?[aLx]")
 _FOUR_PLACES = decimal.Decimal("0.0001")
+_LEADING_THINK_RE = re.compile(r"^(?:\s*<think>[\s\S]*?</think>\s*)+")
+
+
+def _strip_leading_think(text: str) -> str:
+    return _LEADING_THINK_RE.sub("", text)
+
+
+def _strip_for_reference(text: str, reference: str | None) -> str:
+    return text if (reference is not None and "<think>" in reference) else _strip_leading_think(text)
 
 
 def _round4(value: float) -> float:
@@ -80,7 +89,7 @@ _MAX_MATH_DEPTH = 64
 
 _BOXED_RE = re.compile(r"\\(?:boxed|fbox)\b")
 _ANSWER_LINE_RE = re.compile(
-    r"(?:the\s+final\s+answer\s+is|final\s+answer\s*[:=]|the\s+answer\s+is|answer\s*[:=])\s*([^\r\n]+)",
+    r"(?:the\s+final\s+answer\s+is\s*[:=]?|final\s+answer\s*[:=]|the\s+answer\s+is\s*[:=]?|answer\s*[:=])\s*([^\r\n]+)",
     re.IGNORECASE,
 )
 _UNWRAP_CMD_RE = re.compile(
@@ -254,7 +263,7 @@ def _read_latex_arg(text: str, start: int) -> tuple[str, int] | None:
 def _normalize_latex_shorthand(text: str, depth: int = 0) -> str:
     if depth > 16:
         return text
-    out = re.sub(r"\\(?:d|t|c)frac\b", r"\\frac", text)
+    out = re.sub(r"\\(?:d|t|c)frac(?![A-Za-z])", r"\\frac", text)
 
     res: list[str] = []
     i = 0
@@ -484,7 +493,7 @@ def _tokenize_math(expr: str) -> list[_MathToken] | None:
                     tokens.append(("ident", letter))
             i += len(word)
             continue
-        if ch in "+-*/^()[]{}!%|":
+        if ch in "+-*/^_()[]{}!%|":
             tokens.append(("op", ch))
             i += 1
             continue
@@ -691,6 +700,15 @@ def _eval_tokens(tokens: Sequence[_MathToken], env: Mapping[str, float]) -> comp
             return v if (v is not None and match_op(")")) else None
         return parse_unary()
 
+    def parse_subscript() -> complex | None:
+        if match_op("{"):
+            v = parse_expr()
+            return v if (v is not None and match_op("}")) else None
+        if match_op("("):
+            v = parse_expr()
+            return v if (v is not None and match_op(")")) else None
+        return parse_primary()
+
     def apply_real_func(name: str, arg: complex) -> complex | None:
         if name == "abs":
             return complex(math.hypot(arg.real, arg.imag), 0.0)
@@ -805,15 +823,35 @@ def _eval_tokens(tokens: Sequence[_MathToken], env: Mapping[str, float]) -> comp
                 inv = _c_div(complex(1.0, 0.0), root)
                 return _c_pow(arg, inv) if inv is not None else None
             if name in _KNOWN_FUNCS:
+                log_base: complex | None = None
+                if name == "log" and match_op("_"):
+                    log_base = parse_subscript()
+                    if log_base is None:
+                        return None
                 func_pow: complex | None = None
                 if match_op("^"):
                     func_pow = parse_unary()
                     if func_pow is None:
                         return None
+                if name == "log" and log_base is None and match_op("_"):
+                    log_base = parse_subscript()
+                    if log_base is None:
+                        return None
                 arg = parse_group_arg()
                 if arg is None:
                     return None
-                base = apply_real_func(name, arg)
+                if name == "log" and log_base is not None:
+                    if abs(arg.imag) > 1e-12 or abs(log_base.imag) > 1e-12:
+                        return None
+                    if arg.real <= 0.0 or log_base.real <= 0.0 or log_base.real == 1.0:
+                        return None
+                    try:
+                        v = math.log(arg.real) / math.log(log_base.real)
+                    except (ValueError, OverflowError, ZeroDivisionError):
+                        return None
+                    base = complex(v, 0.0) if math.isfinite(v) else None
+                else:
+                    base = apply_real_func(name, arg)
                 if base is None:
                     return None
                 return _c_pow(base, func_pow) if func_pow is not None else base
@@ -914,8 +952,12 @@ def _math_equal_normalized(a: str, b: str, depth: int = 0) -> bool:
         a_parts = a.split("=")
         b_parts = b.split("=")
         if len(a_parts) == 2 and len(b_parts) == 2:
-            return _math_equal_normalized(a_parts[0].strip(), b_parts[0].strip(), depth + 1) and _math_equal_normalized(
-                a_parts[1].strip(), b_parts[1].strip(), depth + 1
+            a0, a1 = a_parts[0].strip(), a_parts[1].strip()
+            b0, b1 = b_parts[0].strip(), b_parts[1].strip()
+            return (
+                _math_equal_normalized(a0, b0, depth + 1) and _math_equal_normalized(a1, b1, depth + 1)
+            ) or (
+                _math_equal_normalized(a0, b1, depth + 1) and _math_equal_normalized(a1, b0, depth + 1)
             )
 
     ba = _unwrap_outer_brackets(a)
@@ -1018,20 +1060,20 @@ _STOPWORDS: dict[str, frozenset[str]] = {
     "ru": frozenset(["и", "в", "не", "на", "что", "это", "для", "как", "из", "по", "или", "быть", "он", "она", "они", "мы", "вы", "но", "так", "все"]),
     "bg": frozenset(["че", "за", "на", "от", "да", "не", "са", "се", "ще", "като", "това", "един", "или", "който", "които", "също", "може", "при", "след", "така"]),
     "uk": frozenset(["і", "в", "на", "що", "це", "для", "як", "з", "по", "або", "він", "вона", "вони", "але", "та", "до", "від", "про", "при", "які"]),
-    "en": frozenset(["the", "and", "is", "of", "to", "in", "that", "it", "for", "on", "with", "as", "are", "this", "was", "have", "from", "not", "you", "your"]),
-    "de": frozenset(["der", "die", "das", "und", "ist", "ein", "eine", "nicht", "mit", "für", "auf", "zu", "den", "von", "sich", "des", "dem", "im", "auch", "wie"]),
-    "fi": frozenset(["ja", "on", "ei", "että", "hän", "ole", "ovat", "mutta", "kuin", "myös", "se", "oli", "kun", "niin", "tai", "sen", "voi", "sekä", "jos", "he"]),
-    "it": frozenset(["che", "il", "la", "di", "un", "una", "per", "con", "non", "sono", "della", "degli", "nel", "nella", "del", "dei", "gli", "anche", "come", "questo"]),
-    "pt": frozenset(["que", "de", "do", "da", "em", "um", "uma", "para", "com", "não", "por", "mais", "como", "são", "dos", "das", "seu", "sua", "foi", "está"]),
-    "sw": frozenset(["na", "ya", "wa", "kwa", "ni", "katika", "la", "za", "ili", "au", "kama", "kuwa", "hii", "hayo", "watu", "sana", "pia", "lakini", "kutoka", "baada"]),
-    "es": frozenset(["el", "la", "de", "que", "y", "en", "los", "las", "por", "para", "con", "del", "una", "un", "es", "son", "como", "más", "pero", "este"]),
-    "fr": frozenset(["le", "la", "les", "de", "des", "du", "et", "est", "dans", "pour", "pas", "que", "une", "un", "avec", "sur", "qui", "sont", "mais", "plus"]),
+    "en": frozenset(["the", "and", "is", "of", "to", "in", "that", "it", "for", "on", "with", "as", "are", "this", "was", "have", "from", "not", "you", "your", "hello", "yes", "please", "thanks", "thank", "good", "morning", "what", "how", "why", "where", "when", "who", "would", "should", "about", "there", "their", "they", "she", "but", "my"]),
+    "de": frozenset(["der", "die", "das", "und", "ist", "ein", "eine", "nicht", "mit", "für", "auf", "zu", "den", "von", "sich", "des", "dem", "im", "auch", "wie", "guten", "morgen", "abend", "danke", "bitte", "nein", "gut", "sehr", "ich", "wir", "haben", "sein", "werden", "kann", "sind", "oder", "aber", "wenn", "noch", "nur", "schon", "mehr", "über", "heute", "welt", "tschüss", "tschuss"]),
+    "fi": frozenset(["ja", "on", "ei", "että", "hän", "ole", "ovat", "mutta", "kuin", "myös", "se", "oli", "kun", "niin", "tai", "sen", "voi", "sekä", "jos", "he", "moi", "terve", "kiitos", "hyvä", "hyvää", "huomenta", "päivää", "minä", "sinä", "maailma", "ystävä"]),
+    "it": frozenset(["che", "il", "la", "di", "un", "una", "per", "con", "non", "sono", "della", "degli", "nel", "nella", "del", "dei", "gli", "anche", "come", "questo", "ciao", "buongiorno", "buonasera", "grazie", "prego", "bene", "molto", "amici", "tutto", "tutti", "siamo", "essere", "avere", "oggi", "questa", "questi", "queste", "dove", "perché", "perche"]),
+    "pt": frozenset(["que", "de", "do", "da", "em", "um", "uma", "para", "com", "não", "por", "mais", "como", "são", "dos", "das", "seu", "sua", "foi", "está", "olá", "ola", "obrigado", "obrigada", "bom", "boa", "sim", "tarde", "noite", "muito", "tudo", "você", "voce", "nós", "eles", "agora", "também", "tambem", "fazer", "isso", "onde"]),
+    "sw": frozenset(["na", "ya", "wa", "kwa", "ni", "katika", "la", "za", "ili", "au", "kama", "kuwa", "hii", "hayo", "watu", "sana", "pia", "lakini", "kutoka", "baada", "habari", "jambo", "asante", "karibu", "nzuri", "sawa", "mimi", "wewe", "yeye", "sisi", "wao", "rafiki"]),
+    "es": frozenset(["el", "la", "de", "que", "y", "en", "los", "las", "por", "para", "con", "del", "una", "un", "es", "son", "como", "más", "pero", "este", "hola", "buenos", "buenas", "días", "dias", "tardes", "noches", "gracias", "amigo", "amigos", "amiga", "muy", "todos", "estoy", "eres", "soy", "nosotros", "ustedes", "ellos", "ella", "aquí", "aqui", "ahora", "también", "tambien", "puede", "hacer", "tengo", "tiene", "donde", "cuando", "cómo", "qué", "adios", "adiós", "mundo"]),
+    "fr": frozenset(["le", "la", "les", "de", "des", "du", "et", "est", "dans", "pour", "pas", "que", "une", "un", "avec", "sur", "qui", "sont", "mais", "plus", "bonjour", "bonsoir", "salut", "merci", "beaucoup", "oui", "bien", "très", "tres", "vous", "nous", "je", "cette", "aussi", "tout", "toujours", "être", "etre", "avoir", "faire", "ici", "monde", "ami", "amis"]),
     "vi": frozenset(["và", "của", "là", "trong", "có", "được", "cho", "các", "một", "không", "những", "người", "này", "với", "từ", "để", "về", "như", "khi", "đã"]),
-    "nl": frozenset(["de", "het", "een", "van", "en", "in", "is", "op", "te", "dat", "die", "voor", "met", "zijn", "niet", "aan", "ook", "als", "maar", "om"]),
-    "pl": frozenset(["i", "w", "na", "z", "do", "nie", "się", "że", "jest", "to", "o", "od", "po", "za", "jak", "ale", "przez", "dla", "tym", "są"]),
-    "tr": frozenset(["ve", "bir", "bu", "için", "ile", "da", "de", "olan", "olarak", "daha", "çok", "en", "gibi", "ama", "ne", "var", "her", "kadar", "sonra", "ancak"]),
-    "sv": frozenset(["och", "att", "det", "som", "en", "på", "är", "av", "för", "med", "till", "den", "har", "de", "inte", "om", "ett", "men", "från", "kan"]),
-    "id": frozenset(["yang", "dan", "di", "dari", "untuk", "dengan", "ini", "itu", "pada", "adalah", "tidak", "dalam", "ke", "juga", "atau", "akan", "oleh", "sebagai", "bisa", "ada"]),
+    "nl": frozenset(["de", "het", "een", "van", "en", "in", "is", "op", "te", "dat", "die", "voor", "met", "zijn", "niet", "aan", "ook", "als", "maar", "om", "goedemorgen", "goedendag", "bedankt", "alsjeblieft", "goed", "heel", "jij", "wij", "jullie", "zij", "hebben", "bent", "wereld", "vriend", "vrienden", "vandaag", "waar", "wanneer", "hoe"]),
+    "pl": frozenset(["i", "w", "na", "z", "do", "nie", "się", "że", "jest", "to", "o", "od", "po", "za", "jak", "ale", "przez", "dla", "tym", "są", "cześć", "czesc", "dzień", "dzien", "dobry", "dziękuję", "dziekuje", "proszę", "prosze", "dobrze", "bardzo", "jestem", "świat", "przyjaciel"]),
+    "tr": frozenset(["ve", "bir", "bu", "için", "ile", "da", "de", "olan", "olarak", "daha", "çok", "en", "gibi", "ama", "ne", "var", "her", "kadar", "sonra", "ancak", "merhaba", "selam", "teşekkür", "tesekkur", "evet", "hayır", "hayir", "güzel", "guzel", "iyi", "günler", "gunler", "dünya", "dunya", "arkadaş", "arkadas"]),
+    "sv": frozenset(["och", "att", "det", "som", "en", "på", "är", "av", "för", "med", "till", "den", "har", "de", "inte", "om", "ett", "men", "från", "kan", "hej", "hallå", "tack", "morgon", "bra", "mycket", "jag", "världen", "vän", "här", "idag"]),
+    "id": frozenset(["yang", "dan", "di", "dari", "untuk", "dengan", "ini", "itu", "pada", "adalah", "tidak", "dalam", "ke", "juga", "atau", "akan", "oleh", "sebagai", "bisa", "ada", "halo", "selamat", "pagi", "siang", "malam", "terima", "kasih", "baik", "saya", "kamu", "kita", "kami", "mereka", "teman", "dunia"]),
 }
 
 
@@ -1224,8 +1266,8 @@ def detect_language(text: str) -> str:
         return "vi"
 
     latin_candidates = ("en", "de", "fi", "it", "pt", "sw", "es", "fr", "nl", "pl", "tr", "sv", "id")
-    best_lang = "en"
-    best_score = -1.0
+    best_lang = "unknown"
+    best_score = 0.0
     for lang in latin_candidates:
         sw = _STOPWORDS.get(lang, frozenset())
         score = float(sum(1 for w in words if w in sw))
@@ -1267,8 +1309,8 @@ def _check_number_highlighted_sections(output: str, kw: Mapping[str, Any]) -> bo
 
 def _check_number_bullet_lists(output: str, kw: Mapping[str, Any]) -> bool:
     expected = _kw_num(kw.get("num_bullets"), 1)
-    stars = len(re.findall(r"^\s*\*[^*\n].*$", output, re.MULTILINE))
-    dashes = len(re.findall(r"^\s*-[^-\n].*$", output, re.MULTILINE))
+    stars = len(re.findall(r"^[ \t]*\*[ \t]+\S.*$", output, re.MULTILINE))
+    dashes = len(re.findall(r"^[ \t]*-[ \t]+\S.*$", output, re.MULTILINE))
     return stars + dashes == expected
 
 
@@ -1561,7 +1603,7 @@ class JSON(Validator):
         """Score ``output`` locally."""
         text, _ = _text_and_expected(output, expected)
         try:
-            json.loads(text.strip())
+            json.loads(_strip_leading_think(text).strip())
         except ValueError:
             return 0.0
         return 1.0
@@ -1589,7 +1631,9 @@ class ExactMatch(Validator):
         """Score ``output`` locally against ``expected`` (or the trajectory's ``expected_output``)."""
         text, exp = _text_and_expected(output, expected)
         ref = _expected_text(exp)
-        return 1.0 if ref is not None and text.strip() == ref.strip() else 0.0
+        if ref is None:
+            return 0.0
+        return 1.0 if _strip_for_reference(text, ref).strip() == ref.strip() else 0.0
 
 
 class MathEquivalence(Validator):
@@ -1602,7 +1646,7 @@ class MathEquivalence(Validator):
         """Score ``output`` locally with the same MATH-500 equivalence grader the server runs."""
         text, exp = _text_and_expected(output, expected)
         ref = _expected_text(exp)
-        return 1.0 if math_equivalence_matches(text.strip(), ref) else 0.0
+        return 1.0 if math_equivalence_matches(_strip_for_reference(text, ref).strip(), ref) else 0.0
 
 
 class IFEval(Validator):
@@ -1615,7 +1659,7 @@ class IFEval(Validator):
         """Score ``output`` locally against the IFEval constraint spec in ``expected``."""
         text, exp = _text_and_expected(output, expected)
         ref = _expected_text(exp)
-        return ifeval_score(text, ref)
+        return ifeval_score(_strip_for_reference(text, ref), ref)
 
 
 class Regex(Validator):

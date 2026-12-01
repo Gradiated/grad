@@ -162,9 +162,7 @@ class ProviderContract:
             self.assertNotIn(part, blob)
         self.assertNotIn("you_sent", blob, "response bodies never reach error messages")
 
-    def test_late_correction_trains_sft_on_the_fix_and_pairs_dpo(self) -> None:
-        # docs: integrations/langsmith.mdx, braintrust.mdx and recipes/sft.mdx "Turn production
-        # misses into your next dataset": the fix is the SFT target, and the DPO chosen side.
+    def test_late_correction_merges_expected_output_without_overwriting_assistant_or_synthesizing_dpo(self) -> None:
         first, wm = self.sync()
         fix = "Open Billing > Invoices and click Download."
         try:
@@ -174,14 +172,12 @@ class ProviderContract:
         second, _ = self.sync(wm.watermark, now=LATER)
         record = {r["id"]: r for r in merge_records(first + second)}[self.fx.trace_id(1)]
         self.assertEqual(record["expected_output"], fix)
+        # expected_output is a verifier/eval target: never silently overwrite the logged assistant turn
+        # or synthesize a DPO preference pair from it.
         sft = record_messages(record)
-        self.assertEqual(sft, [{"role": "user", "content": "question 1"}, {"role": "assistant", "content": fix}])
+        self.assertEqual(sft, [{"role": "user", "content": "question 1"}, {"role": "assistant", "content": "answer 1"}])
         pairs, dropped = extract_pairs([record])
-        self.assertEqual(dropped, 0)
-        self.assertEqual(
-            pairs,
-            [([{"role": "user", "content": "question 1"}], [{"role": "assistant", "content": fix}], [{"role": "assistant", "content": "answer 1"}], self.fx.trace_id(1))],
-        )
+        self.assertEqual((pairs, dropped), ([], 1))
 
     def test_metadata_mapping(self) -> None:
         records, _ = self.sync()

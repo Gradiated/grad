@@ -10,19 +10,20 @@ import {
   type ChatMessage,
   type DatasetRecord,
 } from "../src/contracts.js";
+import { ApiError } from "../src/errors.js";
 import { planRun } from "../src/planner.js";
 import { renderMessages } from "../src/render.js";
 import {
   assessRecipeUsability,
-  correctionPair,
-  ownConversation,
+  preferenceItems,
   recordConversation,
 } from "../src/records.js";
 
 /**
  * Shared with the trainer (server/trainer/tests/test_training_targets.py,
  * which checks the real token masks): the conversation each record trains
- * on, and the DPO pair a synced correction makes.
+ * on, and that expected_output never overwrites an existing assistant turn
+ * or synthesizes DPO/reward pairs.
  */
 const FIXTURE = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -34,7 +35,6 @@ interface Case {
   record: DatasetRecord;
   conversation: ChatMessage[];
   sft_usable: boolean;
-  correction_pair: { chosen: ChatMessage[]; rejected: ChatMessage[] } | null;
 }
 
 const { cases } = JSON.parse(readFileSync(FIXTURE, "utf8")) as {
@@ -45,13 +45,9 @@ const records = cases.map((c) => c.record);
 describe("training targets (shared with the trainer)", () => {
   it.each(cases)("$name trains on its documented conversation", (c) => {
     expect(recordConversation(c.record)).toEqual(c.conversation);
-    const pair = correctionPair(c.record);
-    expect(pair && { chosen: pair[1], rejected: pair[2] }).toEqual(
-      c.correction_pair,
-    );
   });
 
-  it("previews the loss mask: the prompt is context, only the answer trains", () => {
+  it("previews the loss mask: the prompt is context, only the answer trains, and CoT is preserved", () => {
     for (const c of cases.filter((x) => x.sft_usable)) {
       const rendered = renderMessages(
         c.record.id ?? "r",
@@ -63,10 +59,18 @@ describe("training targets (shared with the trainer)", () => {
           preserve_thinking: false,
         },
       );
-      const trained = rendered.spans.filter((s) => s.trained);
-      expect(trained.map((s) => s.text)).toEqual([
-        `${c.conversation.at(-1)?.content as string}<|im_end|>`,
-      ]);
+      const trained = rendered.spans
+        .filter((s) => s.trained)
+        .map((s) => s.text)
+        .join("");
+      const lastContent = c.conversation.at(-1)?.content as string;
+      if (lastContent.includes("<think>")) {
+        expect(trained).toContain("20 + 13 = 33");
+        expect(trained).toContain("</think>");
+        expect(trained).toContain("33<|im_end|>");
+      } else {
+        expect(trained).toBe(`${lastContent}<|im_end|>`);
+      }
       const context = rendered.spans
         .filter((s) => !s.trained)
         .map((s) => s.text)
@@ -74,27 +78,30 @@ describe("training targets (shared with the trainer)", () => {
       for (const m of c.conversation.slice(0, -1)) {
         expect(context).toContain(m.content as string);
       }
-      const rejected = c.correction_pair?.rejected[0]?.content;
-      if (rejected) {
-        expect(JSON.stringify(rendered.spans)).not.toContain(rejected);
-        expect(ownConversation(c.record).at(-1)?.content).toBe(rejected);
-      }
     }
   });
 
-  it("counts the same usable records as the trainer, and reports the rest", () => {
+  it("counts the same usable records as the trainer and rejects SFT+expected_output for DPO/reward", () => {
     const sft = assessRecipeUsability("sft", records);
     expect(sft.usable).toBe(cases.filter((c) => c.sft_usable).length);
     expect(sft.unusable).toBe(cases.length - sft.usable);
     expect(sft.examples).toEqual(["np", "ao", "po"]);
 
     const dpo = assessRecipeUsability("dpo", records);
-    expect(dpo.usable).toBe(cases.filter((c) => c.correction_pair).length);
-    expect(dpo.unusable).toBe(cases.length - dpo.usable);
+    expect(dpo.usable).toBe(0);
+    expect(dpo.unusable).toBe(cases.length);
+    expect(preferenceItems(records)).toEqual([]);
+
+    const reward = assessRecipeUsability("reward", records);
+    expect(reward.usable).toBe(0);
+    expect(reward.unusable).toBe(cases.length);
   });
 
-  it("warns in the plan with the count, the reasons and example ids", () => {
+  it("warns in the SFT plan and rejects DPO/reward plans when no explicit pairs exist", () => {
     const catalog = createModelCatalog();
+    const many = Array.from({ length: 10 }, (_, i) =>
+      records.map((r) => ({ ...r, id: `${r.id}-${i}`, session_id: `s${i}` })),
+    ).flat();
     const plan = (kind: string) =>
       planRun(
         PlanRunRequestSchema.parse({
@@ -105,20 +112,23 @@ describe("training targets (shared with the trainer)", () => {
         many,
         { catalog, datasetVersion: 1 },
       );
-    const many = Array.from({ length: 10 }, (_, i) =>
-      records.map((r) => ({ ...r, id: `${r.id}-${i}`, session_id: `s${i}` })),
-    ).flat();
+
     const sft = plan("sft");
     const warning = sft.warnings.find((w) => w.includes("cannot be used"));
     expect(warning).toMatch(
-      /^30 of 180 records cannot be used by 'sft' and will be skipped \(record has no prompt .*; record has no assistant answer .*\); for example 'np-0', 'ao-0', 'po-0'\.$/,
+      /^30 of 190 records cannot be used by 'sft' and will be skipped \(record has no prompt .*; record has no assistant answer .*\); for example 'np-0', 'ao-0', 'po-0'\.$/,
     );
-    expect(sft.usable_records).toBe(150);
+    expect(sft.usable_records).toBe(160);
 
-    const dpo = plan("dpo");
-    expect(dpo.usable_records).toBe(40);
-    expect(dpo.warnings.join(" ")).toMatch(
-      /140 of 180 records cannot be used by 'dpo'.*for example 'pc-0', 'pcm-0', 'pe-0'/,
-    );
+    for (const kind of ["dpo", "reward"] as const) {
+      let caught: unknown;
+      try {
+        plan(kind);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ApiError);
+      expect((caught as ApiError).code).toBe("no_usable_records");
+    }
   });
 });

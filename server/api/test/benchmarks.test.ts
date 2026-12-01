@@ -96,6 +96,14 @@ describe("benchmark answer checks", () => {
       ["\\boxed{\\dfrac{14}{3}}", "\\frac{14}{3}"],
       ["\\boxed{\\tfrac{3}{56}}", "3/56"],
       ["\\boxed{\\frac12}", "0.5"],
+      ["\\boxed{\\dfrac12}", "0.5"],
+      ["\\boxed{\\tfrac12}", "0.5"],
+      ["\\boxed{\\cfrac12}", "0.5"],
+      ["Therefore, the final answer is: 3/4.", "0.75"],
+      ["x + 1 = 3", "3 = x + 1"],
+      ["\\log_2(8)", "3"],
+      ["\\log_{10}(1000)", "3"],
+      ["\\log_2^2(8)", "9"],
       ["\\boxed{\\frac{6}{4}}", "\\frac{3}{2}"],
       // Mixed numbers
       ["\\boxed{2\\frac{1}{3}}", "\\frac{7}{3}"],
@@ -487,6 +495,28 @@ describe("benchmark answer checks", () => {
     expect(
       detectLanguage("Você tem três livros para ler com seu avô hoje."),
     ).toBe("pt");
+
+    // Short non-English phrases must not tie-break to English
+    expect(detectLanguage("Bonjour!")).toBe("fr");
+    expect(detectLanguage("Hola amigo")).toBe("es");
+    expect(detectLanguage("Guten Tag")).toBe("de");
+    expect(detectLanguage("xyzzy")).toBe("unknown");
+
+    // Markdown *italic* at line start must not be counted as a bullet
+    expect(
+      verifyIFEvalInstruction(
+        "detectable_format:number_bullet_lists",
+        "*italic text*\n* real bullet 1\n* real bullet 2",
+        { num_bullets: 2 },
+      ),
+    ).toBe(true);
+    expect(
+      verifyIFEvalInstruction(
+        "detectable_format:number_bullet_lists",
+        "*italic text*",
+        { num_bullets: 1 },
+      ),
+    ).toBe(false);
 
     // Unicode forbidden words, contractions in capital frequency, empty interior two_responses
     expect(

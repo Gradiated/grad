@@ -212,28 +212,39 @@ export const parseJudgeScore = (text: string): number | null => {
   return null;
 };
 
+/** Strips leading `<think>...</think>` blocks from a model response. */
+export const stripLeadingThink = (text: string): string =>
+  text.replace(/^(?:\s*<think>[\s\S]*?<\/think>\s*)+/, "");
+
+const stripForReference = (output: string, reference: string | null): string =>
+  reference?.includes("<think>") ? output : stripLeadingThink(output);
+
 const validatorScore = (item: EvalRubricItem, input: ScoringInput): number => {
   const output = input.output.trim();
+  const stripped = stripForReference(input.output, input.reference).trim();
   switch (item.validator) {
     case "json":
       try {
-        JSON.parse(output);
+        JSON.parse(stripLeadingThink(input.output).trim());
         return 1;
       } catch {
         return 0;
       }
     case "exact_match":
-      return input.reference !== null && output === input.reference.trim()
+      return input.reference !== null && stripped === input.reference.trim()
         ? 1
         : 0;
     case "final_number":
-      return finalNumberMatches(output, input.reference) ? 1 : 0;
+      return finalNumberMatches(stripped, input.reference) ? 1 : 0;
     case "choice":
-      return choiceMatches(output, input.reference) ? 1 : 0;
+      return choiceMatches(stripped, input.reference) ? 1 : 0;
     case "math_equivalence":
-      return mathEquivalenceMatches(output, input.reference) ? 1 : 0;
+      return mathEquivalenceMatches(stripped, input.reference) ? 1 : 0;
     case "ifeval":
-      return ifevalScore(input.output, input.reference);
+      return ifevalScore(
+        stripForReference(input.output, input.reference),
+        input.reference,
+      );
     default:
       return output.length > 0 ? 1 : 0;
   }

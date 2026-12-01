@@ -90,7 +90,7 @@ def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
         elif "from" in item or "value" in item:
             raw_role = str(item.get("from", "user")).strip().lower()
             role = _SHAREGPT_ROLES.get(raw_role, raw_role or "user")
-            out.append(message({"role": role, "content": item.get("value", "")}, role))
+            out.append(message({**item, "role": role, "content": item.get("value", "")}, role))
     return out
 
 

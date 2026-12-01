@@ -226,10 +226,12 @@ describe("planRun", () => {
       records.map((r) => ({
         ...r,
         state: { a: 1 },
+        questions: { label: { type: "choice", criteria: ["yes", "no"] } },
         expected_output: { label: "yes" },
       })),
     );
     expect(decision.resolved_config.model).toBe("gradiated/linden-1");
+    expect(decision.min_gpu_memory_gb).toBe(16);
 
     const embedding = plan(
       { kind: "embedding" },
@@ -319,6 +321,95 @@ describe("planRun", () => {
       () => plan({ kind: "decision" }, [{ metadata: {} }]),
       "no_usable_records",
     );
+    expectCode(
+      () =>
+        plan(
+          { kind: "decision" },
+          records.map((r) => ({ ...r, expected_output: "33" })),
+        ),
+      "no_usable_records",
+      /questions/,
+    );
+    expectCode(
+      () =>
+        plan({ kind: "decision" }, [
+          {
+            state: { ticket: "refund" },
+            questions: { route: { type: "regression", criteria: ["a", "b"] } },
+            expected_output: { route: "a" },
+          },
+        ]),
+      "invalid_decision_schema",
+      /unknown type 'regression'/,
+    );
+    expectCode(
+      () =>
+        plan({ kind: "decision" }, [
+          {
+            state: { ticket: "refund" },
+            questions: { route: { type: "choice", criteria: ["only_one"] } },
+            expected_output: { route: "only_one" },
+          },
+        ]),
+      "invalid_decision_schema",
+      /at least two criteria/,
+    );
+    expectCode(
+      () =>
+        plan({ kind: "decision" }, [
+          {
+            state: { ticket: "refund" },
+            questions: { ok: { type: "noul" } },
+            expected_output: { ok: 1.5 },
+          },
+        ]),
+      "invalid_decision_schema",
+      /must be in \[0, 1\]/,
+    );
+    expectCode(
+      () =>
+        plan({ kind: "decision" }, [
+          {
+            state: { ticket: "refund" },
+            questions: {
+              sev: { type: "score", criteria: ["low", "medium", "high"] },
+            },
+            expected_output: { sev: "critical" },
+          },
+        ]),
+      "invalid_decision_schema",
+      /not one of/,
+    );
+    expectCode(
+      () =>
+        plan({ kind: "decision" }, [
+          {
+            state: { ticket: "refund" },
+            questions: { route: { type: "choice", criteria: ["a", "b"] } },
+            expected_output: "a",
+          },
+        ]),
+      "invalid_decision_schema",
+      /must map question -> answer/,
+    );
+    expectCode(
+      () =>
+        plan({ kind: "decision" }, [
+          {
+            state: { ticket: "1" },
+            questions: { route: { type: "choice", criteria: ["a", "b"] } },
+            expected_output: { route: "a" },
+          },
+          {
+            state: { ticket: "2" },
+            questions: { route: { type: "choice", criteria: ["a", "c"] } },
+            expected_output: { route: "a" },
+          },
+        ]),
+      "invalid_decision_schema",
+      /defined differently across records/,
+    );
+    expect(catalog.find("gradiated/linden-1")?.min_gpu_memory_gb).toBe(16);
     expectCode(() => plan({ kind: "sft" }, []), "empty_dataset");
     const partial = plan({ kind: "sft" }, [...records, { query: "x" }]);
     expect(partial.usable_records).toBe(40);
@@ -1010,7 +1101,14 @@ describe("record helpers", () => {
     ).toBe(1);
     expect(
       assessRecipeUsability("decision", [
-        { input: { features: {} }, scores: { ok: 1 } },
+        {
+          state: { x: 1 },
+          questions: {
+            ok: { type: "noul" },
+            tier: { type: "score", criteria: ["low", "high"] },
+          },
+          expected_output: { ok: 1, tier: 0 },
+        },
       ]).usable,
     ).toBe(1);
     expect(

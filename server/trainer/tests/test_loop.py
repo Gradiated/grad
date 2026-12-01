@@ -311,8 +311,8 @@ class RecordShapeTests(TempDirCase):
         self.assertEqual(prompt_messages(traj), [{"role": "user", "content": "q"}])
         self.assertEqual(record_messages({"prompt": "q", "expected_output": {"content": "a"}})[1]["content"], "a")
         self.assertEqual(record_messages({"prompt": "q", "expected_output": True}), [{"role": "user", "content": "q"}])
-        # A correction (expected_output) replaces the logged completion; more cases in test_training_targets.
-        self.assertEqual(record_messages({"prompt": "q", "completion": "c", "expected_output": "e"})[1]["content"], "e")
+        # expected_output never overwrites an existing assistant completion; more cases in test_training_targets.
+        self.assertEqual(record_messages({"prompt": "q", "completion": "c", "expected_output": "e"})[1]["content"], "c")
         chat = {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]}
         self.assertEqual(prompt_messages(chat), [{"role": "user", "content": "q"}])
         self.assertEqual(prompt_messages({"prompt": [{"role": "user", "content": "p"}]})[0]["content"], "p")

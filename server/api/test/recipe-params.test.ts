@@ -231,6 +231,7 @@ const FULL_REQUESTS: Record<
     records: chats.map((r, i) => ({
       ...r,
       state: { ticket: i },
+      questions: { label: { type: "choice", criteria: ["yes", "no"] } },
       expected_output: { label: i % 2 ? "yes" : "no" },
     })),
   },
@@ -367,7 +368,11 @@ describe("recipe parameters", () => {
       () =>
         plan(
           { kind: "decision", loss: { kind: "cross_entropy" } },
-          chats.map((r) => ({ ...r, expected_output: { label: "a" } })),
+          chats.map((r) => ({
+            ...r,
+            questions: { label: { type: "choice", criteria: ["a", "b"] } },
+            expected_output: { label: "a" },
+          })),
         ),
       "loss_unsupported",
       /per question type/,

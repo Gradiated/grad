@@ -115,18 +115,40 @@ def _anthropic_tool_calls(content: Any) -> list[dict[str, Any]]:
     ]
 
 
+def _has_media_parts(content: Any) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(b, dict) and b.get("type") in ("image_url", "input_audio") for b in content
+    )
+
+
 def message(item: dict[str, Any], default_role: str) -> dict[str, Any]:
     content = item.get("content")
-    msg: dict[str, Any] = {"role": str(item.get("role", default_role)), "content": _flatten_content(content)}
     calls = item.get("tool_calls") or _anthropic_tool_calls(content)
+    is_tool_result = isinstance(content, list) and any(
+        isinstance(b, dict) and b.get("type") == "tool_result" for b in content
+    )
+    msg: dict[str, Any] = {
+        "role": "tool" if is_tool_result else str(item.get("role", default_role)),
+    }
+    if _has_media_parts(content):
+        msg["content"] = content
+    elif content is None and calls:
+        if "content" in item:
+            msg["content"] = None
+    else:
+        msg["content"] = _flatten_content(content)
     if calls:
         msg["tool_calls"] = calls
     if item.get("tool_call_id") is not None:
         msg["tool_call_id"] = str(item["tool_call_id"])
-    if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
-        msg["role"] = "tool"
+    if isinstance(item.get("name"), str):
+        msg["name"] = item["name"]
+    if isinstance(item.get("train"), bool):
+        msg["train"] = item["train"]
     if isinstance(item.get("reasoning_content"), str):
         msg["reasoning_content"] = item["reasoning_content"]
+    if isinstance(item.get("reasoning"), str):
+        msg["reasoning"] = item["reasoning"]
     return msg
 
 

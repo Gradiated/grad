@@ -46,6 +46,21 @@ class MathEquivalenceTests(unittest.TestCase):
             (r"\frac{1}{2}", "0.5"),
             (r"\dfrac{3}{6}", r"\tfrac{1}{2}"),
             (r"\frac12", "0.5"),
+            (r"\dfrac12", "0.5"),
+            (r"\tfrac12", "0.5"),
+            (r"\cfrac12", "0.5"),
+            ("Therefore, the final answer is: 3/4.", "0.75"),
+            ("Therefore, the final answer is = 3/4.", "3/4"),
+            ("x + 1 = 3", "3 = x + 1"),
+            ("y = 2x + 1", "1 + 2x = y"),
+            (r"\log_2(8)", "3"),
+            (r"\log_{2}(8)", "3"),
+            (r"\log_2 8", "3"),
+            (r"\log_{10}(1000)", "3"),
+            (r"\log_{1/2}(4)", "-2"),
+            (r"\log_2^2(8)", "9"),
+            (r"\log^2_2(8)", "9"),
+            (r"\log_e(e^3)", "3"),
             (r"2\frac{1}{3}", r"\frac{7}{3}"),
             (r"0.\overline{3}", r"\frac{1}{3}"),
             (r"\sqrt{8}", r"2\sqrt{2}"),
@@ -64,6 +79,22 @@ class MathEquivalenceTests(unittest.TestCase):
         self.assertEqual(self.v("3 + 4i", "3 - 4i"), 0.0)
         self.assertEqual(self.v(r"\infty", r"-\infty"), 0.0)
         self.assertEqual(self.v("101_2", "5"), 0.0)
+        self.assertEqual(self.v(r"\log_1(8)", "3"), 0.0)
+        self.assertEqual(self.v(r"\log_2(-8)", "3"), 0.0)
+        self.assertEqual(self.v("x + 1 = 3", "4 = x + 1"), 0.0)
+
+    def test_cot_think_stripping_in_local_validators(self) -> None:
+        exact = validators.ExactMatch()
+        self.assertEqual(exact("<think>20 + 13 = 33</think>33", "33"), 1.0)
+        self.assertEqual(exact("<think>20 + 13 = 33</think>\n33", "33"), 1.0)
+        self.assertEqual(exact("<think>wrong</think>34", "33"), 0.0)
+        # Preserve <think> comparison when expected_output itself contains <think>
+        self.assertEqual(exact("<think>a</think>33", "<think>a</think>33"), 1.0)
+        self.assertEqual(exact("<think>a</think>33", "<think>b</think>33"), 0.0)
+
+        as_json = validators.JSON()
+        self.assertEqual(as_json('<think>build json</think>\n{"ok": true}'), 1.0)
+        self.assertEqual(self.v("<think>guess 99</think>\\boxed{33}", "33"), 1.0)
 
     def test_symbolic_sets_tuples_intervals_pm_and_units(self) -> None:
         cases_match = [
@@ -213,6 +244,10 @@ class IFEvalTests(unittest.TestCase):
     def test_format_combination_startend_case_punctuation(self) -> None:
         self._check("* one\n* two\n* three", "detectable_format:number_bullet_lists", {"num_bullets": 3}, 1.0)
         self._check("* one\n* two", "detectable_format:number_bullet_lists", {"num_bullets": 3}, 0.0)
+        # Markdown *italic text* at line start must not be counted as a bullet
+        self._check("*italic text*\n* one\n* two", "detectable_format:number_bullet_lists", {"num_bullets": 2}, 1.0)
+        self._check("*italic text*", "detectable_format:number_bullet_lists", {"num_bullets": 1}, 0.0)
+        self._check("-1 is negative\n- real bullet", "detectable_format:number_bullet_lists", {"num_bullets": 1}, 1.0)
         self._check("My answer is yes.", "detectable_format:constrained_response", {}, 1.0)
         self._check("I am not sure at all.", "detectable_format:constrained_response", {}, 0.0)
         self._check("Look at *this* and *that*.", "detectable_format:number_highlighted_sections", {"num_highlights": 2}, 1.0)
@@ -283,6 +318,13 @@ class IFEvalTests(unittest.TestCase):
             ("Hallo vrienden, dit is een Nederlandse tekst met het en een.", "nl"),
             ("Halo teman, ini adalah bahasa Indonesia yang baik dan benar.", "id"),
             ("Habari rafiki, hii ni lugha ya Kiswahili na ni nzuri sana.", "sw"),
+            ("Bonjour!", "fr"),
+            ("Hola amigo", "es"),
+            ("Guten Tag", "de"),
+            ("Ciao!", "it"),
+            ("Olá!", "pt"),
+            ("Hello!", "en"),
+            ("xyzzy", "unknown"),
         ]
         for text, expected in samples:
             with self.subTest(expected=expected):

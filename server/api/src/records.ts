@@ -157,34 +157,19 @@ export const promptMessages = (record: DatasetRecord): ChatMessage[] =>
 
 /**
  * The conversation a record trains on (trainer `record_messages`).
- * `expected_output` is the target: it replaces the record's own final answer
- * (a synced correction), or answers a prompt that has none. A record without
- * a prompt trains on nothing.
+ * `expected_output` is used as the assistant completion only when the record
+ * has no assistant turn yet (e.g. `prompt` + `expected_output` or user-only
+ * `messages` + `expected_output`); an existing assistant turn is never
+ * overwritten. A record without a prompt trains on nothing.
  */
 export const recordConversation = (record: DatasetRecord): ChatMessage[] => {
   const conversation = ownConversation(record);
-  const target = expectedTurns(record.expected_output);
   const [prompt] = splitAnswer(conversation);
   if (prompt.length === 0) return [];
-
-  return target.length > 0 ? [...prompt, ...target] : conversation;
-};
-
-/**
- * (prompt, chosen, rejected) for a record whose `expected_output` corrects
- * its own answer: the correction is chosen, the logged answer rejected.
- */
-export const correctionPair = (
-  record: DatasetRecord,
-): [ChatMessage[], ChatMessage[], ChatMessage[]] | null => {
+  if (conversation.some((m) => m.role === "assistant")) return conversation;
   const target = expectedTurns(record.expected_output);
-  const [prompt, answer] = splitAnswer(ownConversation(record));
-  if (target.length === 0 || prompt.length === 0 || answer.length === 0) {
-    return null;
-  }
-  if (sortedJson(answer) === sortedJson(target)) return null;
 
-  return [prompt, target, answer];
+  return target.length > 0 ? [...conversation, ...target] : conversation;
 };
 
 /**
@@ -354,17 +339,127 @@ export interface RecipeUsability {
   discoveredModels?: string[];
 }
 
+type DecisionQuestionType = "choice" | "noul" | "score";
+
+interface DecisionQuestionSpec {
+  type: DecisionQuestionType;
+  options: string[];
+}
+
+const parseDecisionQuestions = (
+  records: readonly DatasetRecord[],
+): Map<string, DecisionQuestionSpec> => {
+  const questions = new Map<string, DecisionQuestionSpec>();
+  records.forEach((r, index) => {
+    const rawQuestions = r.questions;
+    if (!rawQuestions) return;
+    for (const [name, raw] of Object.entries(rawQuestions)) {
+      if (!name || name.includes(".")) {
+        throw invalid(
+          "invalid_decision_schema",
+          `Question name '${name}' must be non-empty and contain no '.'.`,
+        );
+      }
+      if (!isObject(raw)) {
+        throw invalid(
+          "invalid_decision_schema",
+          `Record '${recordLabel(r, index)}': question '${name}' must be an object.`,
+        );
+      }
+      const kind = String(raw.type ?? raw.kind ?? "").toLowerCase();
+      const criteria = raw.criteria;
+      let options: string[];
+      if (kind === "choice") {
+        options = Array.isArray(criteria)
+          ? criteria.map(String)
+          : isObject(criteria)
+            ? Object.keys(criteria)
+            : [];
+        if (options.length < 2) {
+          throw invalid(
+            "invalid_decision_schema",
+            `Choice question '${name}' needs at least two criteria.`,
+          );
+        }
+      } else if (kind === "score") {
+        options = Array.isArray(criteria) ? criteria.map(String) : [];
+        if (options.length < 2) {
+          throw invalid(
+            "invalid_decision_schema",
+            `Score question '${name}' needs an ordered list of at least two criteria.`,
+          );
+        }
+      } else if (kind === "noul") {
+        options = [];
+      } else {
+        throw invalid(
+          "invalid_decision_schema",
+          `Question '${name}' has unknown type '${kind}' (expected choice, noul, or score).`,
+        );
+      }
+      const spec: DecisionQuestionSpec = { type: kind, options };
+      const existing = questions.get(name);
+      if (existing && sortedJson(existing) !== sortedJson(spec)) {
+        throw invalid(
+          "invalid_decision_schema",
+          `Question '${name}' is defined differently across records.`,
+        );
+      }
+      questions.set(name, spec);
+    }
+  });
+
+  return questions;
+};
+
+const validateDecisionAnswer = (
+  question: DecisionQuestionSpec,
+  answer: unknown,
+  name: string,
+): boolean => {
+  if (answer === undefined || answer === null) return false;
+  if (question.type === "noul") {
+    if (typeof answer === "boolean") return true;
+    if (
+      typeof answer === "number" &&
+      Number.isFinite(answer) &&
+      answer >= 0 &&
+      answer <= 1
+    ) {
+      return true;
+    }
+    throw invalid(
+      "invalid_decision_schema",
+      `Answer for noul question '${name}' must be in [0, 1], got ${JSON.stringify(answer)}.`,
+    );
+  }
+  if (
+    question.type === "score" &&
+    typeof answer === "number" &&
+    Number.isInteger(answer) &&
+    answer >= 0 &&
+    answer < question.options.length
+  ) {
+    return true;
+  }
+  if (question.options.includes(String(answer))) return true;
+  throw invalid(
+    "invalid_decision_schema",
+    `Answer ${JSON.stringify(answer)} for question '${name}' is not one of [${question.options.join(", ")}].`,
+  );
+};
+
 const SHAPE_HELP: Record<string, string> = {
-  sft: 'SFT needs a prompt and an answer: {"messages": [{"role": "user", ...}, {"role": "assistant", ...}]}, {"input": {"messages": [...]}, "output": {"turns": [...]}}, {"prompt": ..., "completion": ...}, or any of these with "expected_output" as the answer.',
-  dpo: 'DPO needs preference pairs {"prompt", "chosen", "rejected"}, grad.trajectory/1 records sharing a group_id with role "chosen" and role "rejected", or a logged answer with a correction in "expected_output" (the correction is chosen).',
+  sft: 'SFT needs a prompt and an answer: {"messages": [{"role": "user", ...}, {"role": "assistant", ...}]}, {"input": {"messages": [...]}, "output": {"turns": [...]}}, {"prompt": ..., "completion": ...}, or a prompt with "expected_output" when there is no assistant turn yet.',
+  dpo: 'DPO needs explicit preference pairs {"prompt", "chosen", "rejected"} (or grad.trajectory/1 records sharing a group_id with role "chosen" and role "rejected").',
   reward:
-    'Reward models need preference pairs {"prompt", "chosen", "rejected"} (or grad.trajectory/1 records sharing a group_id with role "chosen" and role "rejected"), or, with recipe.rubric, answers carrying that score in [0, 1]: {"messages": [..., {"role": "assistant", ...}], "scores": {"resolved": 1.0}}.',
+    'Reward models need explicit preference pairs {"prompt", "chosen", "rejected"} (or grad.trajectory/1 records sharing a group_id with role "chosen" and role "rejected"), or, with recipe.rubric, answers carrying that score in [0, 1]: {"messages": [..., {"role": "assistant", ...}], "scores": {"resolved": 1.0}}.',
   distill:
     'Distillation needs prompts: {"messages": [{"role": "user", ...}]} (trailing assistant turns are ignored), a grad.trajectory/1 record, or {"prompt": ...}.',
   router:
     'Router training needs scored responses: one record per response with {"messages": [...], "metadata": {"model": "qwen/qwen3-8b"}, "scores": {"resolved": 1.0}} (pass recipe.rubric when records carry several scores), or one record per prompt with "scores" keyed by model id, e.g. {"qwen/qwen3-8b": 0.4, "qwen/qwen3-32b": 0.9}.',
   decision:
-    'Decision models need a state and a label: {"state": {...} | "messages": [...], "expected_output": {"label": ...}} or "scores".',
+    'Decision models need a state, a question schema, and answers: {"state": {...} | "messages": [...], "questions": {"name": {"type": "choice" | "noul" | "score", "criteria": [...]}}, "expected_output": {"name": answer}}.',
   embedding:
     'Embedding training needs {"query": ..., "positive": ..., "negatives"?: [...]}.',
 };
@@ -433,15 +528,11 @@ export const assessRecipeUsability = (
         groups.set(r.group_id, group);
         return;
       }
-      if (correctionPair(r)) {
-        usable += 1;
-        return;
-      }
       skip(
         recordLabel(r, index),
         pointwise === undefined
-          ? "record is neither a {prompt, chosen, rejected} pair, a chosen/rejected trajectory nor an answer with a differing expected_output"
-          : `record is neither a {prompt, chosen, rejected} pair, a chosen/rejected trajectory, an answer with a differing expected_output nor an answer with a '${pointwise}' score`,
+          ? "record is neither a {prompt, chosen, rejected} pair nor a chosen/rejected trajectory"
+          : `record is neither a {prompt, chosen, rejected} pair, a chosen/rejected trajectory nor an answer with a '${pointwise}' score`,
       );
     });
     for (const { roles, labels } of groups.values()) {
@@ -455,6 +546,53 @@ export const assessRecipeUsability = (
         }
       }
     }
+
+    return result(usable);
+  }
+
+  if (kind === "decision") {
+    const questions = parseDecisionQuestions(records);
+    let usable = 0;
+    records.forEach((r, index) => {
+      if (questions.size === 0) {
+        skip(
+          recordLabel(r, index),
+          "record has no 'questions' schema (DecisionModelRecipe needs questions with type choice, noul, or score)",
+        );
+        return;
+      }
+      const hasState =
+        r.state !== undefined ||
+        (Array.isArray(r.messages) && r.messages.length > 0);
+      const rawExpected = r.expected_output;
+      if (
+        rawExpected !== undefined &&
+        rawExpected !== null &&
+        !isObject(rawExpected)
+      ) {
+        throw invalid(
+          "invalid_decision_schema",
+          `Record '${recordLabel(r, index)}': expected_output must map question -> answer.`,
+        );
+      }
+      const expected = rawExpected ?? {};
+      let hasAnswer = false;
+      for (const [name, q] of questions) {
+        if (validateDecisionAnswer(q, expected[name], name)) {
+          hasAnswer = true;
+        }
+      }
+      if (hasState && hasAnswer) {
+        usable += 1;
+      } else {
+        skip(
+          recordLabel(r, index),
+          !hasState
+            ? "record needs 'state' or non-empty 'messages'"
+            : "record has no expected_output answers for any declared question",
+        );
+      }
+    });
 
     return result(usable);
   }
@@ -492,19 +630,6 @@ export const assessRecipeUsability = (
       ok = hasPrompt && (routerOptions.labelled || observed.models.length > 0);
       if (ok) observed.models.forEach((m) => models.add(m));
       else reason = observed.reason ?? "record has no prompt";
-    } else if (kind === "decision") {
-      const hasState =
-        r.state !== undefined ||
-        r.input?.features !== undefined ||
-        recordConversation(r).length > 0;
-      const hasLabel =
-        r.expected_output !== undefined ||
-        Object.keys(r.scores ?? {}).length > 0;
-      ok = hasState && hasLabel;
-      if (!ok) {
-        reason =
-          "record needs a state (state, input.features or messages) and a label (expected_output or scores)";
-      }
     } else if (kind === "embedding") {
       const q =
         r.query !== undefined
@@ -674,8 +799,6 @@ export const preferenceItems = (
       continue;
     }
     if (r.chosen === undefined || r.rejected === undefined) {
-      const correction = correctionPair(r);
-      if (correction) pair(...correction);
       continue;
     }
     let chosen = asMessages(r.chosen, "assistant");

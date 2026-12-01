@@ -1,5 +1,5 @@
 {
-  "description": "Shared by server/api/test/training-targets.test.ts and server/trainer/tests/test_training_targets.py: the conversation each record trains on (SFT; [] = unusable, no prompt), and the DPO pair a synced correction makes (chosen = expected_output, rejected = the logged answer).",
+  "description": "Shared by server/api/test/training-targets.test.ts and server/trainer/tests/test_training_targets.py: the conversation each record trains on (SFT; [] = unusable, no prompt). expected_output is used as the assistant answer only when no assistant turn exists yet; existing assistant turns are never overwritten and never turned into synthetic DPO pairs.",
   "cases": [
     {
       "name": "prompt + completion",
@@ -18,8 +18,7 @@
           "content": "4"
         }
       ],
-      "sft_usable": true,
-      "correction_pair": null
+      "sft_usable": true
     },
     {
       "name": "prompt + completion as messages",
@@ -56,8 +55,7 @@
           "content": "Lima"
         }
       ],
-      "sft_usable": true,
-      "correction_pair": null
+      "sft_usable": true
     },
     {
       "name": "prompt + expected_output (Hugging Face answer=)",
@@ -76,8 +74,31 @@
           "content": "Paris"
         }
       ],
-      "sft_usable": true,
-      "correction_pair": null
+      "sft_usable": true
+    },
+    {
+      "name": "user-only messages + expected_output",
+      "record": {
+        "id": "ue",
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 20 + 13?"
+          }
+        ],
+        "expected_output": "33"
+      },
+      "conversation": [
+        {
+          "role": "user",
+          "content": "What is 20 + 13?"
+        },
+        {
+          "role": "assistant",
+          "content": "33"
+        }
+      ],
+      "sft_usable": true
     },
     {
       "name": "input + expected_output",
@@ -103,8 +124,7 @@
           "content": "Open Settings and choose Reset Password."
         }
       ],
-      "sft_usable": true,
-      "correction_pair": null
+      "sft_usable": true
     },
     {
       "name": "trajectory with expected_output and no turns",
@@ -133,8 +153,7 @@
           "content": "Open API Keys and click Regenerate."
         }
       ],
-      "sft_usable": true,
-      "correction_pair": null
+      "sft_usable": true
     },
     {
       "name": "trajectory with output turns",
@@ -168,53 +187,38 @@
           "content": "bonjour"
         }
       ],
-      "sft_usable": true,
-      "correction_pair": null
+      "sft_usable": true
     },
     {
-      "name": "chat with a synced correction",
+      "name": "chat with assistant turn and expected_output preserves assistant turn",
       "record": {
         "id": "cc",
         "messages": [
           {
             "role": "user",
-            "content": "Where are invoices?"
+            "content": "What is 20 + 13?"
           },
           {
             "role": "assistant",
-            "content": "I don't know."
+            "content": "<think>20 + 13 = 33</think>33"
           }
         ],
-        "expected_output": "Open Billing > Invoices and click Download."
+        "expected_output": "33"
       },
       "conversation": [
         {
           "role": "user",
-          "content": "Where are invoices?"
+          "content": "What is 20 + 13?"
         },
         {
           "role": "assistant",
-          "content": "Open Billing > Invoices and click Download."
+          "content": "<think>20 + 13 = 33</think>33"
         }
       ],
-      "sft_usable": true,
-      "correction_pair": {
-        "chosen": [
-          {
-            "role": "assistant",
-            "content": "Open Billing > Invoices and click Download."
-          }
-        ],
-        "rejected": [
-          {
-            "role": "assistant",
-            "content": "I don't know."
-          }
-        ]
-      }
+      "sft_usable": true
     },
     {
-      "name": "trajectory with a correction",
+      "name": "trajectory with output turns and expected_output preserves output turns",
       "record": {
         "id": "tc",
         "schema": "grad.trajectory/1",
@@ -230,11 +234,11 @@
           "turns": [
             {
               "role": "assistant",
-              "content": "truncated code"
+              "content": "assistant merge"
             }
           ]
         },
-        "expected_output": "clean merged code"
+        "expected_output": "verifier target"
       },
       "conversation": [
         {
@@ -243,31 +247,17 @@
         },
         {
           "role": "assistant",
-          "content": "clean merged code"
+          "content": "assistant merge"
         }
       ],
-      "sft_usable": true,
-      "correction_pair": {
-        "chosen": [
-          {
-            "role": "assistant",
-            "content": "clean merged code"
-          }
-        ],
-        "rejected": [
-          {
-            "role": "assistant",
-            "content": "truncated code"
-          }
-        ]
-      }
+      "sft_usable": true
     },
     {
-      "name": "prompt + completion + correction",
+      "name": "prompt + completion + expected_output preserves completion",
       "record": {
         "id": "pcc",
         "prompt": "SQL for all users",
-        "completion": "SELECT users",
+        "completion": "SELECT id, name FROM users;",
         "expected_output": "SELECT * FROM users;"
       },
       "conversation": [
@@ -277,27 +267,13 @@
         },
         {
           "role": "assistant",
-          "content": "SELECT * FROM users;"
+          "content": "SELECT id, name FROM users;"
         }
       ],
-      "sft_usable": true,
-      "correction_pair": {
-        "chosen": [
-          {
-            "role": "assistant",
-            "content": "SELECT * FROM users;"
-          }
-        ],
-        "rejected": [
-          {
-            "role": "assistant",
-            "content": "SELECT users"
-          }
-        ]
-      }
+      "sft_usable": true
     },
     {
-      "name": "multi-turn correction replaces only the final answer",
+      "name": "multi-turn chat with expected_output preserves all assistant turns",
       "record": {
         "id": "mt",
         "messages": [
@@ -319,10 +295,10 @@
           },
           {
             "role": "assistant",
-            "content": "wrong"
+            "content": "Second A"
           }
         ],
-        "expected_output": "Second A"
+        "expected_output": "verifier label"
       },
       "conversation": [
         {
@@ -346,21 +322,7 @@
           "content": "Second A"
         }
       ],
-      "sft_usable": true,
-      "correction_pair": {
-        "chosen": [
-          {
-            "role": "assistant",
-            "content": "Second A"
-          }
-        ],
-        "rejected": [
-          {
-            "role": "assistant",
-            "content": "wrong"
-          }
-        ]
-      }
+      "sft_usable": true
     },
     {
       "name": "expected_output as messages",
@@ -384,8 +346,7 @@
           "content": "a"
         }
       ],
-      "sft_usable": true,
-      "correction_pair": null
+      "sft_usable": true
     },
     {
       "name": "expected_output as a one-key object (LangSmith outputs)",
@@ -406,8 +367,7 @@
           "content": "a"
         }
       ],
-      "sft_usable": true,
-      "correction_pair": null
+      "sft_usable": true
     },
     {
       "name": "expected_output as a structured object",
@@ -429,8 +389,7 @@
           "content": "{\"a\":\"x\",\"b\":1}"
         }
       ],
-      "sft_usable": true,
-      "correction_pair": null
+      "sft_usable": true
     },
     {
       "name": "expected_output as a number",
@@ -449,11 +408,10 @@
           "content": "3"
         }
       ],
-      "sft_usable": true,
-      "correction_pair": null
+      "sft_usable": true
     },
     {
-      "name": "correction equal to the logged answer",
+      "name": "expected_output equal to the logged answer",
       "record": {
         "id": "eq",
         "messages": [
@@ -478,8 +436,7 @@
           "content": "a"
         }
       ],
-      "sft_usable": true,
-      "correction_pair": null
+      "sft_usable": true
     },
     {
       "name": "expected_output without a prompt",
@@ -488,8 +445,7 @@
         "expected_output": "x"
       },
       "conversation": [],
-      "sft_usable": false,
-      "correction_pair": null
+      "sft_usable": false
     },
     {
       "name": "an answer without a prompt",
@@ -503,8 +459,7 @@
         ]
       },
       "conversation": [],
-      "sft_usable": false,
-      "correction_pair": null
+      "sft_usable": false
     },
     {
       "name": "a prompt without an answer",
@@ -518,8 +473,7 @@
           "content": "q"
         }
       ],
-      "sft_usable": false,
-      "correction_pair": null
+      "sft_usable": false
     }
   ]
 }
