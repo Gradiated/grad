@@ -7,6 +7,7 @@ import gzip
 import io
 import math
 import os
+import posixpath
 import re
 import tarfile
 from abc import ABC, abstractmethod
@@ -18,6 +19,8 @@ from typing import Any, Literal
 from .._errors import GradError
 
 __all__ = [
+    "DEFAULT_IGNORE_DIRS",
+    "DockerIgnore",
     "ExecResult",
     "MAX_CONTEXT_BYTES",
     "Sandbox",
@@ -26,6 +29,7 @@ __all__ = [
     "SandboxSpec",
     "SandboxTimeoutError",
     "detect_compose_primary_service",
+    "is_sensitive_file",
     "pack_directory_tar",
     "pack_directory_tar_gz",
     "resolve_dockerfile_context",
@@ -34,13 +38,132 @@ __all__ = [
     "validate_remote_path",
 ]
 
-MAX_CONTEXT_BYTES = 50 * 1024 * 1024
-"""Maximum compressed or raw build/compose context size (50 MiB)."""
+MAX_CONTEXT_BYTES = 64 * 1024 * 1024
+"""Maximum compressed build/compose context size (64 MiB)."""
 
 _MAX_EXTRACT_BYTES = 512 * 1024 * 1024
 _PREFERRED_PRIMARY_SERVICES = ("main", "client", "app")
 _NETWORK_MODES = ("none", "egress_allowlist", "full")
 _SERVICE_KEY_RE = re.compile(r"""^([ \t]+)(['"]?)([A-Za-z0-9._-]+)\2\s*:""")
+
+DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".aws",
+        ".ssh",
+    }
+)
+
+
+def is_sensitive_file(name: str) -> bool:
+    """Return True for credential/secret files excluded by default from archives."""
+    lower = name.lower()
+    if lower == ".env" or (lower.startswith(".env.") and lower != ".env.example"):
+        return True
+    if lower.endswith((".pem", ".key")):
+        return True
+    if lower.startswith(("id_rsa", "id_ed25519")):
+        return True
+    return False
+
+
+def _compile_dockerignore_pattern(pattern: str) -> re.Pattern[str]:
+    """Compile a single normalized .dockerignore pattern (POSIX relative path) to a regex."""
+    parts: list[str] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    parts.append("(?:.+/)?")
+                    i += 3
+                else:
+                    parts.append(".*")
+                    i += 2
+            else:
+                parts.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            parts.append("[^/]")
+            i += 1
+        elif ch == "[":
+            end = pattern.find("]", i + 1)
+            if end == -1:
+                parts.append(re.escape(ch))
+                i += 1
+            else:
+                inner = pattern[i + 1 : end]
+                if inner.startswith("!"):
+                    inner = "^" + inner[1:]
+                parts.append(f"[{inner}]")
+                i = end + 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    body = "".join(parts)
+    # A pattern matches either the exact path or anything beneath it as a directory prefix.
+    return re.compile(f"^{body}(?:/.*)?$")
+
+
+class DockerIgnore:
+    """Matcher implementing Docker's ``.dockerignore`` rules (comments, globs, ``**``, ``!`` negation)."""
+
+    def __init__(self, rules: Sequence[tuple[bool, re.Pattern[str], bool]]) -> None:
+        self._rules = list(rules)
+
+    @classmethod
+    def from_file(cls, path: Path) -> DockerIgnore:
+        if not path.is_file():
+            return cls(())
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return cls(())
+        return cls.from_text(text)
+
+    @classmethod
+    def from_text(cls, text: str) -> DockerIgnore:
+        rules: list[tuple[bool, re.Pattern[str], bool]] = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            negated = False
+            if line.startswith("!"):
+                negated = True
+                line = line[1:].strip()
+                if not line:
+                    continue
+            dir_only = line.endswith("/")
+            cleaned = posixpath.normpath(line.lstrip("/").rstrip("/"))
+            if cleaned in ("", "."):
+                continue
+            rules.append((negated, _compile_dockerignore_pattern(cleaned), dir_only))
+        return cls(rules)
+
+    def has_negations(self) -> bool:
+        return any(neg for neg, _, _ in self._rules)
+
+    def is_ignored(self, rel_posix_path: str, *, is_dir: bool = False) -> bool:
+        norm = rel_posix_path.strip("/")
+        if not norm or norm == ".":
+            return False
+        ignored = False
+        for negated, regex, dir_only in self._rules:
+            if dir_only and not is_dir:
+                # Still match files inside the ignored directory via (?:/.*)? if parent path matched.
+                if "/" not in norm:
+                    continue
+            if regex.match(norm):
+                ignored = not negated
+        return ignored
 
 
 class SandboxError(GradError):
@@ -135,10 +258,23 @@ def resolve_dockerfile_context(dockerfile: str | Path) -> tuple[Path, str]:
     return resolved.parent, resolved.name
 
 
-def _add_directory_to_tar(tar: tarfile.TarFile, root: Path, *, max_bytes: int) -> None:
+def _add_directory_to_tar(
+    tar: tarfile.TarFile,
+    root: Path,
+    *,
+    max_uncompressed_bytes: int,
+    respect_ignores: bool = True,
+) -> None:
     root_resolved = root.resolve()
     if not root_resolved.is_dir():
         raise SandboxError(f"Context directory does not exist: {root}", code="invalid_context")
+
+    dockerignore = (
+        DockerIgnore.from_file(root_resolved / ".dockerignore")
+        if respect_ignores
+        else DockerIgnore(())
+    )
+    has_negations = dockerignore.has_negations()
 
     total_bytes = 0
     for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
@@ -147,8 +283,12 @@ def _add_directory_to_tar(tar: tarfile.TarFile, root: Path, *, max_bytes: int) -
         current_dir = Path(dirpath)
         rel_dir = current_dir.relative_to(root_resolved)
 
-        for name in list(dirnames):
+        kept_dirs: list[str] = []
+        for name in dirnames:
+            if respect_ignores and name in DEFAULT_IGNORE_DIRS:
+                continue
             entry = current_dir / name
+            rel_sub = (rel_dir / name).as_posix()
             if entry.is_symlink():
                 target = entry.resolve()
                 if not _is_within(target, root_resolved):
@@ -156,10 +296,18 @@ def _add_directory_to_tar(tar: tarfile.TarFile, root: Path, *, max_bytes: int) -
                         f"Symlink {entry.relative_to(root_resolved)} escapes context directory {root_resolved}.",
                         code="unsafe_context",
                     )
+            if respect_ignores and not has_negations and dockerignore.is_ignored(rel_sub, is_dir=True):
+                continue
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
 
         for name in filenames:
+            if respect_ignores and is_sensitive_file(name):
+                continue
             entry = current_dir / name
             rel_path = (rel_dir / name).as_posix()
+            if respect_ignores and dockerignore.is_ignored(rel_path, is_dir=False):
+                continue
             if entry.is_symlink():
                 link_target = os.readlink(entry)
                 if os.path.isabs(link_target):
@@ -186,9 +334,9 @@ def _add_directory_to_tar(tar: tarfile.TarFile, root: Path, *, max_bytes: int) -
 
             st = entry.stat()
             total_bytes += st.st_size
-            if total_bytes > max_bytes:
+            if total_bytes > max_uncompressed_bytes:
                 raise SandboxError(
-                    f"Context directory {root} exceeds maximum size of {max_bytes} bytes.",
+                    f"Context directory {root} exceeds maximum uncompressed size of {max_uncompressed_bytes} bytes.",
                     code="context_too_large",
                 )
             info = tar.gettarinfo(str(entry), arcname=rel_path)
@@ -208,20 +356,46 @@ def _is_within(target: Path, root: Path) -> bool:
         return False
 
 
-def pack_directory_tar(root: str | Path, *, max_bytes: int = MAX_CONTEXT_BYTES) -> bytes:
+def pack_directory_tar(
+    root: str | Path,
+    *,
+    max_bytes: int = MAX_CONTEXT_BYTES,
+    respect_ignores: bool = True,
+) -> bytes:
     """Pack a local directory into a deterministic uncompressed tar archive with safety checks."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
-        _add_directory_to_tar(tar, Path(root), max_bytes=max_bytes)
+        _add_directory_to_tar(
+            tar,
+            Path(root),
+            max_uncompressed_bytes=max_bytes,
+            respect_ignores=respect_ignores,
+        )
     return buf.getvalue()
 
 
-def pack_directory_tar_gz(root: str | Path, *, max_bytes: int = MAX_CONTEXT_BYTES) -> bytes:
-    """Pack a local directory into a deterministic gzipped tar archive with safety checks."""
+def pack_directory_tar_gz(
+    root: str | Path,
+    *,
+    max_bytes: int = MAX_CONTEXT_BYTES,
+    respect_ignores: bool = True,
+) -> bytes:
+    """Pack a local directory into a deterministic gzipped tar archive with safety checks.
+
+    Honors ``.dockerignore`` and default exclusions (``.git``, ``node_modules``, ``.venv``,
+    ``__pycache__``, ``.env``, ``*.pem``, ``*.key``, etc.) and caps the **compressed** archive
+    size at ``max_bytes`` (default 64 MiB).
+    """
     buf = io.BytesIO()
+    uncompressed_cap = max(_MAX_EXTRACT_BYTES, max_bytes)
     with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w") as tar:
-            _add_directory_to_tar(tar, Path(root), max_bytes=max_bytes)
+            _add_directory_to_tar(
+                tar,
+                Path(root),
+                max_uncompressed_bytes=uncompressed_cap,
+                respect_ignores=respect_ignores,
+            )
     data = buf.getvalue()
     if len(data) > max_bytes:
         raise SandboxError(
@@ -361,6 +535,7 @@ class SandboxSpec:
     cpu: float = 2.0
     memory_mb: int = 2048
     disk_mb: int = 10240
+    shm_size_mb: int | None = None
     gpu: int = 0
     network: Literal["none", "egress_allowlist", "full"] = "none"
     egress_allowlist: tuple[str, ...] = ()
@@ -379,6 +554,10 @@ class SandboxSpec:
             raise ValueError(f"memory_mb must be a positive integer, got {self.memory_mb!r}.")
         if isinstance(self.disk_mb, bool) or not isinstance(self.disk_mb, int) or self.disk_mb <= 0:
             raise ValueError(f"disk_mb must be a positive integer, got {self.disk_mb!r}.")
+        if self.shm_size_mb is not None and (
+            isinstance(self.shm_size_mb, bool) or not isinstance(self.shm_size_mb, int) or self.shm_size_mb <= 0
+        ):
+            raise ValueError(f"shm_size_mb must be a positive integer when set, got {self.shm_size_mb!r}.")
         if isinstance(self.gpu, bool) or not isinstance(self.gpu, int) or self.gpu < 0:
             raise ValueError(f"gpu must be a non-negative integer, got {self.gpu!r}.")
         if self.network not in _NETWORK_MODES:
@@ -441,6 +620,8 @@ class SandboxSpec:
             "timeout_s": self.timeout_s,
             "labels": dict(self.labels),
         }
+        if self.shm_size_mb is not None:
+            payload["shm_size_mb"] = self.shm_size_mb
         if self.image is not None:
             payload["image"] = self.image
         if self.snapshot_id is not None:

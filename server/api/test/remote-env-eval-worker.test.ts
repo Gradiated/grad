@@ -145,11 +145,15 @@ describe("remote-env eval worker end-to-end", () => {
         const body = JSON.parse(raw.toString("utf8")) as { command: string };
         events.push(`sandbox:exec:${body.command}`);
         if (body.command.includes("/tests/test.sh")) {
-          // Verifier writes reward.json with overall reward + sub-scorers.
+          // Verifier writes strict reward.json with overall reward + scores + metrics.
           files.set(
             "/logs/verifier/reward.json",
             Buffer.from(
-              JSON.stringify({ reward: 0.85, unit_tests: 1.0, lint: 0.7 }),
+              JSON.stringify({
+                reward: 0.85,
+                scores: { unit_tests: 1.0, lint: 0.7 },
+                metrics: { tests_passed: 4, tests_failed: 1, tests_total: 5 },
+              }),
             ),
           );
           res.setHeader("Content-Type", "application/json");
@@ -964,5 +968,44 @@ describe("remote-env eval worker end-to-end", () => {
     expect(readToolOutputs[0]).toBe(
       "2: beta\n3: gamma\n... (2 more lines; total 5 lines)",
     );
+  });
+
+  it("enforces strict reward.json parity without flattening or clamping metrics/counters", async () => {
+    const { parseRewardJson } = await import(
+      "../src/worker/remote-env-runner.js"
+    );
+
+    expect(
+      parseRewardJson({
+        reward: 0.8,
+        tests_passed: 4,
+        tests_failed: 1,
+        tests_total: 5,
+      }),
+    ).toEqual({ reward: 0.8, scores: { reward: 0.8 } });
+
+    expect(
+      parseRewardJson({
+        reward: 0.6,
+        scores: { unit: 1.0, lint: 0.2, invalid_count: 4 },
+        metrics: { tests_passed: 4, tests_failed: 1 },
+        metadata: { duration_s: 1.0 },
+      }),
+    ).toEqual({
+      reward: 0.6,
+      scores: { unit: 1.0, lint: 0.2, reward: 0.6 },
+    });
+
+    expect(parseRewardJson({ scores: { a: 1.0, b: 0.5 } })).toEqual({
+      reward: 0.75,
+      scores: { a: 1.0, b: 0.5, reward: 0.75 },
+    });
+
+    expect(parseRewardJson({ tests_passed: 4, tests_failed: 1 })).toBeNull();
+    expect(parseRewardJson(0.75)).toEqual({
+      reward: 0.75,
+      scores: { reward: 0.75 },
+    });
+    expect(parseRewardJson(4)).toBeNull();
   });
 });

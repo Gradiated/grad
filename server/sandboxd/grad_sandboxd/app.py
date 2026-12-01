@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hmac
 import logging
 import os
@@ -319,14 +320,54 @@ def create_app(
         dependencies=[Depends(require_auth)],
     )
     async def create_sandbox(
+        request: Request,
         body: CreateSandboxRequest,
         owner_id: str | None = Depends(get_owner_id),
     ) -> SandboxResponse:
         driver = await router.select(body.driver, body.spec)
         await leases.reserve_slot()
         sandbox_id = f"sbx_{secrets.token_hex(8)}"
+        handle: SandboxHandle | None = None
+        committed = False
+
+        async def _watch_disconnect() -> None:
+            while True:
+                await asyncio.sleep(0.25)
+                try:
+                    if await request.is_disconnected():
+                        return
+                except Exception:
+                    return
+
+        create_task = asyncio.create_task(driver.create(sandbox_id, body.spec))
+        disconnect_task = asyncio.create_task(_watch_disconnect())
         try:
-            handle = await driver.create(sandbox_id, body.spec)
+            done, _pending = await asyncio.wait(
+                {create_task, disconnect_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if disconnect_task in done and not create_task.done():
+                create_task.cancel()
+                try:
+                    handle = await create_task
+                except asyncio.CancelledError:
+                    handle = None
+                except Exception:
+                    handle = None
+                raise SandboxError(
+                    "client_disconnected",
+                    "Client disconnected while creating sandbox",
+                    499,
+                )
+
+            handle = await create_task
+            if await request.is_disconnected():
+                raise SandboxError(
+                    "client_disconnected",
+                    "Client disconnected while creating sandbox",
+                    499,
+                )
+
             lease = await leases.commit_lease(
                 handle,
                 ttl_s=body.ttl_s,
@@ -334,10 +375,36 @@ def create_app(
                 owner_id=owner_id,
                 consume_reservation=True,
             )
+            committed = True
             return lease.to_response()
-        except Exception:
-            await leases.release_reservation()
+        except BaseException:
+            if not create_task.done():
+                create_task.cancel()
+                try:
+                    maybe_handle = await create_task
+                    if handle is None:
+                        handle = maybe_handle
+                except BaseException:
+                    pass
+            if handle is not None and not committed:
+                try:
+                    await asyncio.shield(_destroy_handle(handle))
+                except Exception:
+                    logger.warning(
+                        "Failed to clean up sandbox %s after cancelled/failed create",
+                        sandbox_id,
+                        exc_info=True,
+                    )
+            if not committed:
+                await leases.release_reservation()
             raise
+        finally:
+            if not disconnect_task.done():
+                disconnect_task.cancel()
+                try:
+                    await disconnect_task
+                except asyncio.CancelledError:
+                    pass
 
     @app.get(
         "/v1/sandboxes",

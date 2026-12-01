@@ -59,6 +59,7 @@ export interface RuntimeEnvironmentTask {
   cpus: number;
   memoryMb: number;
   diskMb: number;
+  shmSizeMb: number | null;
   gpu: number;
   network: "none" | "egress_allowlist" | "full";
   egressAllowlist: string[];
@@ -71,6 +72,8 @@ export interface RuntimeEnvironmentTask {
   requiresCompose: boolean;
   environmentFiles: Map<string, Uint8Array>;
   testsFiles: Map<string, Uint8Array>;
+  environmentFileModes?: Map<string, number> | undefined;
+  testsFileModes?: Map<string, number> | undefined;
 }
 
 const bundleError = (detail: string) =>
@@ -331,6 +334,7 @@ export const parseTarGz = async (
 /** Deterministic async `.tar.gz` packer via `tar-stream` + `createGzip`. */
 export const packTarGz = async (
   files: ReadonlyMap<string, Uint8Array>,
+  modes?: ReadonlyMap<string, number> | undefined,
 ): Promise<Buffer> => {
   const pack = tar.pack();
   const gzip = createGzip();
@@ -352,12 +356,22 @@ export const packTarGz = async (
     const clean = validateArchivePath(relPath);
     if (!clean) continue;
 
+    const explicitMode = modes?.get(relPath);
+    const mode =
+      explicitMode !== undefined
+        ? (explicitMode & 0o111) !== 0 || clean.endsWith(".sh")
+          ? 0o755
+          : 0o644
+        : clean.endsWith(".sh")
+          ? 0o755
+          : 0o644;
+
     await new Promise<void>((resolve, reject) => {
       pack.entry(
         {
           name: clean,
           size: content.byteLength,
-          mode: clean.endsWith(".sh") ? 0o755 : 0o644,
+          mode,
           mtime: new Date(0),
         },
         Buffer.from(content),
@@ -597,6 +611,9 @@ const buildHarborRuntimeTask = (
     envCfg.storage_mb ?? envCfg.disk_mb ?? defaultSpec.disk_mb,
     10240,
   );
+  const rawShm =
+    envCfg.shm_size_mb ?? envCfg.shm_size ?? defaultSpec.shm_size_mb;
+  const shmSizeMb = rawShm !== undefined ? parseMemoryMb(rawShm, 64) : null;
   const gpu = Math.max(
     0,
     Math.floor(
@@ -612,14 +629,22 @@ const buildHarborRuntimeTask = (
   const testsPrefix = prefixPath(taskPrefix, "tests/");
   const environmentFiles = new Map<string, Uint8Array>();
   const testsFiles = new Map<string, Uint8Array>();
+  const environmentFileModes = new Map<string, number>();
+  const testsFileModes = new Map<string, number>();
 
   for (const [filePath, entry] of files) {
     if (filePath.startsWith(envPrefix)) {
       const rel = filePath.slice(envPrefix.length);
-      if (rel) environmentFiles.set(rel, entry.content);
+      if (rel) {
+        environmentFiles.set(rel, entry.content);
+        environmentFileModes.set(rel, entry.mode);
+      }
     } else if (filePath.startsWith(testsPrefix)) {
       const rel = filePath.slice(testsPrefix.length);
-      if (rel) testsFiles.set(rel, entry.content);
+      if (rel) {
+        testsFiles.set(rel, entry.content);
+        testsFileModes.set(rel, entry.mode);
+      }
     }
   }
 
@@ -641,6 +666,8 @@ const buildHarborRuntimeTask = (
         ? detectComposePrimaryService(composeYaml)
         : null;
 
+  const rawAllowlist = envCfg.egress_allowlist ?? defaultSpec.egress_allowlist;
+
   return {
     meta: {
       name,
@@ -658,13 +685,14 @@ const buildHarborRuntimeTask = (
       cpus,
       memoryMb,
       diskMb,
+      shmSizeMb,
       gpu,
       network: resolveNetwork(
-        defaultSpec.network,
+        envCfg.network ?? defaultSpec.network,
         envCfg.allow_internet === true,
       ),
-      egressAllowlist: Array.isArray(defaultSpec.egress_allowlist)
-        ? defaultSpec.egress_allowlist.map(String)
+      egressAllowlist: Array.isArray(rawAllowlist)
+        ? rawAllowlist.map(String)
         : [],
       env: mergeEnvVars(asRecord(defaultSpec.env), envVarsCfg),
       workdir: resolveWorkdir(
@@ -682,6 +710,8 @@ const buildHarborRuntimeTask = (
       requiresCompose,
       environmentFiles,
       testsFiles,
+      environmentFileModes,
+      testsFileModes,
     },
   };
 };
@@ -702,20 +732,29 @@ const buildSandboxRuntimeTask = (
 
   const environmentFiles = new Map<string, Uint8Array>();
   const testsFiles = new Map<string, Uint8Array>();
+  const environmentFileModes = new Map<string, number>();
+  const testsFileModes = new Map<string, number>();
 
   for (const [filePath, entry] of files) {
     if (filePath.startsWith("tests/")) {
       const rel = filePath.slice("tests/".length);
-      if (rel) testsFiles.set(rel, entry.content);
+      if (rel) {
+        testsFiles.set(rel, entry.content);
+        testsFileModes.set(rel, entry.mode);
+      }
     } else if (filePath.startsWith("solution/")) {
       continue;
     } else if (useEnvDir) {
       if (filePath.startsWith("environment/")) {
         const rel = filePath.slice("environment/".length);
-        if (rel) environmentFiles.set(rel, entry.content);
+        if (rel) {
+          environmentFiles.set(rel, entry.content);
+          environmentFileModes.set(rel, entry.mode);
+        }
       }
     } else {
       environmentFiles.set(filePath, entry.content);
+      environmentFileModes.set(filePath, entry.mode);
     }
   }
 
@@ -737,6 +776,10 @@ const buildSandboxRuntimeTask = (
   const cpus = parsePositiveNumber(defaultSpec.cpus ?? defaultSpec.cpu, 2);
   const memoryMb = parseMemoryMb(defaultSpec.memory_mb, 2048);
   const diskMb = parseMemoryMb(defaultSpec.disk_mb, 10240);
+  const shmSizeMb =
+    defaultSpec.shm_size_mb !== undefined
+      ? parseMemoryMb(defaultSpec.shm_size_mb, 64)
+      : null;
   const timeoutS = parsePositiveNumber(defaultSpec.timeout_s, 600);
   const image =
     typeof defaultSpec.image === "string" && defaultSpec.image.trim()
@@ -760,6 +803,7 @@ const buildSandboxRuntimeTask = (
       cpus,
       memoryMb,
       diskMb,
+      shmSizeMb,
       gpu: 0,
       network: resolveNetwork(defaultSpec.network, false),
       egressAllowlist: Array.isArray(defaultSpec.egress_allowlist)
@@ -779,6 +823,8 @@ const buildSandboxRuntimeTask = (
       requiresCompose,
       environmentFiles,
       testsFiles,
+      environmentFileModes,
+      testsFileModes,
     },
   };
 };

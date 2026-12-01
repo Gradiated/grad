@@ -59,8 +59,9 @@ async def test_docker_driver_single_container_commands(tmp_path: Path) -> None:
             return CommandResult(0, b"cid_abc123\n", b"")
         if cmd[:2] == ["docker", "exec"]:
             return CommandResult(0, b"ok-out\n", b"", duration_s=0.02)
-        if cmd[:2] == ["docker", "cp"] and cmd[2].startswith("cid_abc123:"):
-            if "missing" in cmd[2]:
+        if cmd[:2] == ["docker", "cp"] and "-L" in cmd:
+            src_arg = cmd[3]
+            if "missing" in src_arg:
                 return CommandResult(1, b"", b"Could not find the file")
             return CommandResult(0, single_file_tar("hello.txt", b"hello-docker"), b"")
         if cmd[:2] == ["docker", "cp"] and cmd[2] == "-":
@@ -211,6 +212,8 @@ async def test_docker_driver_custom_dockerfile_path_and_network_modes(tmp_path: 
 
     run_cmd = calls[2]
     assert run_cmd[run_cmd.index("--network") + 1] == "bridge"
+    assert "--add-host" in run_cmd
+    assert run_cmd[run_cmd.index("--add-host") + 1] == "host.docker.internal:host-gateway"
 
     # egress_allowlist must fail closed with 422 unsupported_network_mode
     spec_allow = SandboxSpec(
@@ -430,6 +433,138 @@ async def test_docker_driver_reap_orphans_cleans_containers_and_networks(tmp_pat
     assert ["docker", "network", "rm", "net_orphan"] in calls
     assert ["docker", "network", "rm", "net_compose"] in calls
     assert ["docker", "network", "rm", "net_bridge"] not in calls
+
+
+async def test_docker_driver_non_root_mkdir_and_shm_size(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    async def fake_runner(
+        cmd: list[str],
+        stdin_bytes: bytes | None,
+        timeout_s: float | None,
+        cwd: str | None,
+    ) -> CommandResult:
+        calls.append(cmd)
+        if cmd[:2] == ["docker", "run"]:
+            return CommandResult(0, b"cid_nonroot\n", b"")
+        if cmd[:2] == ["docker", "exec"] and "mkdir" in cmd and "/fail-dir" in cmd:
+            return CommandResult(1, b"", b"permission denied")
+        return CommandResult(0, b"", b"")
+
+    driver = DockerSandboxDriver(work_dir=tmp_path, runner=fake_runner)
+    spec = SandboxSpec(image="node:22-slim", shm_size_mb=512, network="none")
+    handle = await driver.create("sbx_nr", spec)
+
+    run_cmd = calls[0]
+    assert "--shm-size" in run_cmd
+    assert run_cmd[run_cmd.index("--shm-size") + 1] == "512m"
+
+    await driver.upload_archive(handle, "/tests", make_tar_gz({"test.sh": b"#!/bin/sh\n"}))
+    mkdir_calls = [c for c in calls if c[:2] == ["docker", "exec"] and "mkdir" in c]
+    assert any("-u" in c and "0" in c and "/tests" in c for c in mkdir_calls)
+    chmod_calls = [c for c in calls if c[:2] == ["docker", "exec"] and "chmod" in c]
+    assert any("-u" in c and "0" in c and "a+rX" in c and "/tests" in c for c in chmod_calls)
+
+    with pytest.raises(SandboxError) as exc_info:
+        await driver.upload_archive(handle, "/fail-dir", make_tar_gz({"a.txt": b"x"}))
+    assert exc_info.value.code == "archive_upload_failed"
+    assert "permission denied" in exc_info.value.message
+
+    with pytest.raises(SandboxError) as write_exc:
+        await driver.write_file(handle, "/fail-dir/out.txt", b"hello")
+    assert write_exc.value.code == "file_write_failed"
+    assert "permission denied" in write_exc.value.message
+
+
+async def test_docker_driver_compose_primary_preference_limits_and_workdir(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    async def fake_runner(
+        cmd: list[str],
+        stdin_bytes: bytes | None,
+        timeout_s: float | None,
+        cwd: str | None,
+    ) -> CommandResult:
+        calls.append(cmd)
+        if "ps" in cmd and "-q" in cmd:
+            return CommandResult(0, b"cid_app_1\n", b"")
+        return CommandResult(0, b"", b"")
+
+    compose_yaml = """
+services:
+  db:
+    image: postgres:17-alpine
+  app:
+    image: python:3.12-slim
+networks:
+  backend: {}
+"""
+    driver = DockerSandboxDriver(work_dir=tmp_path, runner=fake_runner)
+    spec = SandboxSpec(
+        compose_yaml=compose_yaml,
+        cpu=2.5,
+        memory_mb=1024,
+        shm_size_mb=256,
+        network="none",
+        workdir="/app/work",
+    )
+    handle = await driver.create("sbx_pref", spec)
+    assert handle.metadata["primary_service"] == "app"
+
+    override_text = (Path(handle.metadata["project_dir"]) / "docker-compose.grad-override.yml").read_text()
+    assert "cpus: 2.5" in override_text
+    assert "mem_limit: 1024m" in override_text
+    assert "pids_limit: 512" in override_text
+    assert "shm_size: 256m" in override_text
+    assert "backend:" in override_text
+    assert "internal: true" in override_text
+
+    mkdir_calls = [c for c in calls if "mkdir" in c and "/app/work" in c]
+    assert len(mkdir_calls) == 1
+    assert "-u" in mkdir_calls[0] and "0" in mkdir_calls[0]
+    await driver.destroy(handle)
+
+
+async def test_docker_driver_attach_proxy_network_none_uses_exec_bridge_and_cleans_up(
+    tmp_path: Path,
+) -> None:
+    from grad_sandboxd.proxy import ProxyManager, SSRFPolicy
+
+    closed = False
+
+    class _FakeBridge:
+        container_port = 43210
+
+        async def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    async def fake_bridge_factory(**kwargs):
+        assert kwargs["container_id"] == "cid_none_1"
+        assert kwargs["target_host"] == "127.0.0.1"
+        assert isinstance(kwargs["target_port"], int)
+        return _FakeBridge()
+
+    async def fake_runner(cmd, stdin_bytes, timeout_s, cwd):
+        if cmd[:2] == ["docker", "run"]:
+            return CommandResult(0, b"cid_none_1\n", b"")
+        return CommandResult(0, b"", b"")
+
+    driver = DockerSandboxDriver(
+        work_dir=tmp_path,
+        runner=fake_runner,
+        exec_bridge_factory=fake_bridge_factory,
+    )
+    pm = ProxyManager(policy=SSRFPolicy(allow_private_targets=True))
+    try:
+        handle = await driver.create("sbx_prx", SandboxSpec(image="node:22-slim", network="none"))
+        route = pm.register_route(handle.sandbox_id, "http://127.0.0.1:9999")
+        url = await driver.attach_proxy(handle, route, pm)
+        assert url == f"http://127.0.0.1:43210/p/{route.route_secret}"
+        await driver.destroy(handle)
+        assert closed is True
+    finally:
+        await pm.close()
 
 
 @pytest.mark.docker_live

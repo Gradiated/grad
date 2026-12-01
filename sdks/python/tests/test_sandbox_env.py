@@ -400,6 +400,57 @@ class SandboxEnvironmentTests(unittest.TestCase):
             env_t.evaluate(sb, Trajectory())
         env_t.teardown(sb)
 
+    def test_strict_reward_json_and_search_default_exclusions(self) -> None:
+        from grad.sandbox_env import parse_reward_json
+
+        # Strict reward.json: metrics/metadata/counters never flattened or clamped
+        self.assertEqual(
+            parse_reward_json({"reward": 0.8, "tests_passed": 4, "tests_failed": 1, "tests_total": 5}),
+            {"reward": 0.8},
+        )
+        self.assertEqual(
+            parse_reward_json(
+                {
+                    "reward": 0.6,
+                    "scores": {"unit": 1.0, "lint": 0.2, "overflow": 5},
+                    "metrics": {"tests_passed": 4, "tests_failed": 1},
+                    "metadata": {"runner": "pytest", "ok": 1},
+                }
+            ),
+            {"unit": 1.0, "lint": 0.2, "reward": 0.6},
+        )
+        self.assertEqual(parse_reward_json({"scores": {"a": 1.0, "b": 0.5}}), {"a": 1.0, "b": 0.5, "reward": 0.75})
+        self.assertIsNone(parse_reward_json({"tests_passed": 4, "tests_failed": 1}))
+        self.assertEqual(parse_reward_json(0.5), {"reward": 0.5})
+        self.assertIsNone(parse_reward_json(4))
+
+        # list_files and grep default exclusions
+        seen_cmds: list[str] = []
+
+        def cap_exec(sb: _MemorySandbox, cmd: Any, **kw: Any) -> ExecResult:
+            seen_cmds.append(str(cmd))
+            return ExecResult(0, "ok\n", "", 0.01)
+
+        prov = _MemoryProvider(exec_handler=cap_exec)
+        env = SandboxEnvironment(image="a", provider=prov)
+        sb = env.setup(Task(prompt="x"), "ro_excl")
+        env.step(
+            sb,
+            Action(
+                tool_calls=[
+                    ToolCall("list_files", {"path": "src"}, id="lf1"),
+                    ToolCall("grep", {"pattern": "TODO", "path": "src"}, id="gr1"),
+                ]
+            ),
+        )
+        env.teardown(sb)
+        self.assertEqual(len(seen_cmds), 2)
+        for excluded in ("node_modules", ".git", "dist", "build", ".next", "coverage", ".venv", "__pycache__"):
+            self.assertIn(excluded, seen_cmds[0])
+            self.assertIn(f"--exclude-dir={excluded}", seen_cmds[1])
+        self.assertIn("/workspace/src", seen_cmds[0])
+        self.assertIn("/workspace/src", seen_cmds[1])
+
 
 class HarnessEnvironmentTests(unittest.TestCase):
     def test_policy_proxy_openai_and_anthropic(self) -> None:

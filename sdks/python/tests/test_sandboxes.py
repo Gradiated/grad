@@ -524,19 +524,34 @@ class DockerProviderUnitTests(unittest.TestCase):
                     provider.create(SandboxSpec(image="alpine", gpu=1))
                 self.assertEqual(cm2.exception.code, "docker_run_failed")
 
-            # Inline compose with custom networks warning + up failure rollback
+            # Inline compose with custom networks marks custom network internal: true + up failure rollback uses --rmi local
             custom_yaml = "services:\n  main:\n    image: alpine\nnetworks:\n  custom: {}\n"
-            with mock.patch(
-                "grad.sandboxes.docker.subprocess.run",
-                side_effect=[
-                    subprocess.CompletedProcess([], 1, b"", b"compose boom"),
-                    subprocess.CompletedProcess([], 0, b"", b""),
-                ],
-            ):
-                with self.assertWarns(UserWarning):
-                    with self.assertRaises(SandboxError) as cm3:
-                        provider.create(SandboxSpec(compose_yaml=custom_yaml, network="none"))
+            override_captured: list[str] = []
+            teardown_cmds: list[list[str]] = []
+
+            def _compose_side_effect(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                if "up" in cmd:
+                    # Capture generated override file before teardown deletes temp_dir
+                    for idx, tok in enumerate(cmd):
+                        if tok == "-f" and idx + 1 < len(cmd) and cmd[idx + 1].endswith("grad-override.yaml"):
+                            override_captured.append(Path(cmd[idx + 1]).read_text(encoding="utf-8"))
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"compose boom")
+                teardown_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with mock.patch("grad.sandboxes.docker.subprocess.run", side_effect=_compose_side_effect):
+                with self.assertRaises(SandboxError) as cm3:
+                    provider.create(
+                        SandboxSpec(compose_yaml=custom_yaml, network="none", cpu=2.0, memory_mb=1024, shm_size_mb=256)
+                    )
                 self.assertEqual(cm3.exception.code, "docker_compose_failed")
+            self.assertEqual(len(override_captured), 1)
+            self.assertIn('"custom":', override_captured[0])
+            self.assertIn("internal: true", override_captured[0])
+            self.assertIn("cpus: 2", override_captured[0])
+            self.assertIn("mem_limit: 1024m", override_captured[0])
+            self.assertIn("shm_size: 256m", override_captured[0])
+            self.assertTrue(any("--rmi" in c and "local" in c for c in teardown_cmds))
 
             # Compose ps empty triggers teardown
             with mock.patch(
@@ -1013,6 +1028,140 @@ class ModalProviderTests(unittest.TestCase):
             sb_no_open.close()
             with self.assertRaises(SandboxError):
                 sb_no_open.exec("echo hi")
+
+
+class Batch3SandboxUnitTests(unittest.TestCase):
+    def test_dockerignore_and_compressed_64mib_cap(self) -> None:
+        from grad.sandboxes.base import DockerIgnore, MAX_CONTEXT_BYTES, pack_directory_tar_gz
+
+        self.assertEqual(MAX_CONTEXT_BYTES, 64 * 1024 * 1024)
+        ig = DockerIgnore.from_text("# comment\n*.log\nbuild/\n!important.log\n**/*.tmp\n")
+        self.assertTrue(ig.is_ignored("debug.log"))
+        self.assertFalse(ig.is_ignored("important.log"))
+        self.assertTrue(ig.is_ignored("build/out.js"))
+        self.assertTrue(ig.is_ignored("a/b/c.tmp"))
+        self.assertFalse(ig.is_ignored("src/main.py"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".dockerignore").write_text("*.log\nignored_dir/\n!keep.log\n", encoding="utf-8")
+            (root / "app.py").write_text("print('hi')\n", encoding="utf-8")
+            (root / "debug.log").write_text("noise", encoding="utf-8")
+            (root / "keep.log").write_text("keep", encoding="utf-8")
+            (root / ".env").write_text("SECRET=1", encoding="utf-8")
+            (root / ".env.example").write_text("SECRET=", encoding="utf-8")
+            (root / "cert.pem").write_text("KEY", encoding="utf-8")
+            (root / ".git").mkdir()
+            (root / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (root / "node_modules").mkdir()
+            (root / "node_modules" / "pkg.js").write_text("x", encoding="utf-8")
+            (root / "ignored_dir").mkdir()
+            (root / "ignored_dir" / "a.txt").write_text("skip", encoding="utf-8")
+            (root / "zeros.txt").write_bytes(b"A" * 100_000)
+
+            archive = pack_directory_tar_gz(root, max_bytes=16_384)
+            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tf:
+                names = set(tf.getnames())
+            self.assertIn("app.py", names)
+            self.assertIn("keep.log", names)
+            self.assertIn(".env.example", names)
+            self.assertIn("zeros.txt", names)
+            self.assertNotIn("debug.log", names)
+            self.assertNotIn(".env", names)
+            self.assertNotIn("cert.pem", names)
+            self.assertFalse(any(n.startswith(".git") or n.startswith("node_modules") or n.startswith("ignored_dir") for n in names))
+
+    def test_remote_sandbox_relative_paths_and_build_timeout(self) -> None:
+        seen_params: list[tuple[str, str, dict[str, str]]] = []
+        seen_timeouts: list[tuple[str, float]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_params.append((request.method, request.url.path, dict(request.url.params)))
+            if request.method == "POST" and request.url.path == "/v1/sandboxes":
+                return httpx.Response(201, json={"id": "sbx_rel", "driver": "docker", "status": "running"})
+            if request.method == "GET" and request.url.path.endswith("/files"):
+                return httpx.Response(200, content=b"hello")
+            if request.method == "PUT" and request.url.path.endswith("/files"):
+                return httpx.Response(204)
+            if request.method == "POST" and request.url.path.endswith("/archive/upload"):
+                return httpx.Response(204)
+            if request.method == "GET" and request.url.path.endswith("/archive/download"):
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                    info = tarfile.TarInfo("f.txt")
+                    info.size = 2
+                    tf.addfile(info, io.BytesIO(b"ok"))
+                return httpx.Response(200, content=buf.getvalue())
+            if request.method == "POST" and request.url.path.endswith("/exec"):
+                body = json.loads(request.content.decode("utf-8"))
+                seen_params.append(("EXEC_BODY", body.get("cwd") or "", {"cmd": str(body.get("command"))}))
+                return httpx.Response(200, json={"exit_code": 0, "stdout": "/app/src/a.py\n", "stderr": "", "duration_s": 0.01, "timed_out": False})
+            if request.method == "DELETE":
+                return httpx.Response(204)
+            raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+        provider = RemoteSandboxProvider(
+            base_url="http://sandboxd.test",
+            token="tok",
+            timeout_s=60.0,
+            build_timeout_s=420.0,
+            heartbeat_interval_s=0.0,
+            transport=httpx.MockTransport(handler),
+        )
+        self.assertEqual(provider.build_timeout_s, 420.0)
+
+        orig_request = provider._client.request
+
+        def spy_request(method: str, url: str, **kwargs: Any) -> httpx.Response:
+            if kwargs.get("timeout") is not None:
+                seen_timeouts.append((url, float(kwargs["timeout"])))
+            return orig_request(method, url, **kwargs)
+
+        with mock.patch.object(provider._client, "request", side_effect=spy_request):
+            spec = SandboxSpec(image="alpine:3.20", workdir="/app", shm_size_mb=256)
+            self.assertEqual(spec.to_wire()["shm_size_mb"], 256)
+            with provider.create(spec) as sb:
+                self.assertEqual(sb.read_file("src/main.py"), b"hello")
+                sb.write_file("src/out.py", "x = 1")
+                with tempfile.TemporaryDirectory() as td:
+                    up = Path(td) / "up"
+                    up.mkdir()
+                    (up / "a.txt").write_text("a", encoding="utf-8")
+                    sb.upload_dir(up, "sub/dir")
+                    sb.download_dir("sub/dir", Path(td) / "down")
+                sb.exec("pwd", cwd="src")
+                sb.list_files("src")
+                sb.grep("hello", "src")
+
+        provider.close()
+        self.assertIn(("/v1/sandboxes", 420.0), seen_timeouts)
+        self.assertIn(("GET", "/v1/sandboxes/sbx_rel/files", {"path": "/app/src/main.py"}), seen_params)
+        self.assertIn(("PUT", "/v1/sandboxes/sbx_rel/files", {"path": "/app/src/out.py"}), seen_params)
+        self.assertIn(("POST", "/v1/sandboxes/sbx_rel/archive/upload", {"dest": "/app/sub/dir"}), seen_params)
+        self.assertIn(("GET", "/v1/sandboxes/sbx_rel/archive/download", {"src": "/app/sub/dir"}), seen_params)
+        self.assertTrue(any(m == "EXEC_BODY" and p == "/app/src" for m, p, _ in seen_params))
+        self.assertTrue(any(m == "EXEC_BODY" and "/app/src" in d["cmd"] and "--exclude-dir=node_modules" in d["cmd"] for m, _, d in seen_params))
+
+    def test_exec_proxy_bridge_runtime_detection_and_stderr(self) -> None:
+        from grad.sandboxes.docker import _bridge_command, _detect_bridge_runtime
+
+        with mock.patch(
+            "grad.sandboxes.docker.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, b"node\n", b""),
+        ):
+            rt = _detect_bridge_runtime("docker", "cid_node")
+        self.assertEqual(rt, "node")
+        argv = _bridge_command("docker", "cid_node", "node")
+        self.assertEqual(argv[:5], ["docker", "exec", "-i", "cid_node", "node"])
+
+        with mock.patch(
+            "grad.sandboxes.docker.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, b"", b"sh: not found"),
+        ):
+            with self.assertRaises(SandboxError) as cm:
+                _detect_bridge_runtime("docker", "cid_empty")
+            self.assertEqual(cm.exception.code, "proxy_bridge_failed")
+            self.assertIn("sh: not found", str(cm.exception))
 
 
 @unittest.skipUnless(_docker_available(), "Docker daemon not available")

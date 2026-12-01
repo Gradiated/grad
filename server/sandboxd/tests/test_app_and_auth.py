@@ -555,3 +555,74 @@ async def test_multi_tenant_workspace_lease_scoping(tmp_path: Path) -> None:
             assert (await client.delete(f"/v1/sandboxes/{sid_u}", headers=unscoped)).status_code == 204
     finally:
         await proxies.close()
+
+
+async def test_create_sandbox_disconnect_cancels_and_cleans_up_without_leak(tmp_path: Path) -> None:
+    from grad_sandboxd.models import SandboxHandle
+
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    destroyed: list[str] = []
+
+    class SlowDriver(FakeSandboxDriver):
+        async def create(self, sandbox_id: str, spec):  # type: ignore[override]
+            started.set()
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return SandboxHandle(sandbox_id=sandbox_id, driver=self.name, spec=spec)
+
+        async def destroy(self, handle: SandboxHandle) -> None:
+            destroyed.append(handle.sandbox_id)
+
+    driver = SlowDriver("docker", root_dir=tmp_path)
+    app = create_app(
+        config=DaemonConfig(token="tok", max_sandboxes=1),
+        drivers=[driver],
+    )
+
+    body = b'{"spec":{"image":"alpine:3.20"}}'
+    sent_body = False
+    disconnect_event = asyncio.Event()
+    responses: list[dict] = []
+
+    async def receive():
+        nonlocal sent_body
+        if not sent_body:
+            sent_body = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await disconnect_event.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(msg):
+        responses.append(msg)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/sandboxes",
+        "raw_path": b"/v1/sandboxes",
+        "query_string": b"",
+        "headers": [
+            (b"authorization", b"Bearer tok"),
+            (b"content-type", b"application/json"),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+
+    req_task = asyncio.create_task(app(scope, receive, send))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    disconnect_event.set()
+    await asyncio.wait_for(req_task, timeout=3.0)
+
+    assert cancelled.is_set()
+    assert app.state.leases.active_count == 0
+    # Reservation slot was released (max_sandboxes=1 can now accept a new request)
+    assert app.state.leases._reserved == 0
+    assert any(m.get("type") == "http.response.start" and m.get("status") == 499 for m in responses)

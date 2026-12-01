@@ -1907,6 +1907,10 @@ profile follows it. `grad local status` prints the real URLs.")]
         /// GRAD_GRAFANA_PORT, default 18788, and GRAD_PROMETHEUS_PORT, default 18789)
         #[arg(long)]
         observability: bool,
+        /// Add grad-sandboxd for remote isolated environments and evals (exposes API on
+        /// GRAD_SANDBOXD_PORT, default 8790, and proxy on GRAD_SANDBOXD_PROXY_PORT, default 8791)
+        #[arg(long)]
+        sandboxes: bool,
         /// Build images from this source checkout instead of pulling them
         #[arg(long)]
         build: bool,
@@ -1983,6 +1987,9 @@ pub struct PageArgs {
 pub enum EnvsCmd {
     /// Scaffold a Harbor task directory (`task.toml`, `instruction.md`, `environment/`, `solution/`, `tests/`)
     Init(EnvInitArgs),
+    /// Turn a Git PR or commit range into a leak-free Harbor task directory
+    #[command(name = "from-git")]
+    FromGit(EnvFromGitArgs),
     /// Pack and register an environment directory or `.tar.gz` bundle on the server
     Push(EnvPushArgs),
     /// List registered environments
@@ -1994,8 +2001,10 @@ pub enum EnvsCmd {
     /// Soft-delete a registered environment
     #[command(alias = "rm")]
     Delete(EnvDeleteArgs),
-    /// Validate Harbor tasks and optionally run oracle verification (`solution/solve.sh` + `tests/test.sh`)
+    /// Validate Harbor/sandbox tasks and optionally run baseline & oracle verification
     Verify(EnvVerifyArgs),
+    /// Launch an interactive shell inside a local or remote environment sandbox
+    Shell(EnvShellArgs),
     /// Import external benchmark environments
     Import {
         #[command(subcommand)]
@@ -2005,14 +2014,50 @@ pub enum EnvsCmd {
 
 #[derive(Args, Debug)]
 pub struct EnvInitArgs {
-    /// Environment / task name slug
-    pub name: String,
+    /// Environment / task name slug (optional when --from is provided)
+    pub name: Option<String>,
+    /// Auto-detect project layout from an existing repository directory (read-only)
+    #[arg(long = "from", value_name = "DIR", conflicts_with = "template")]
+    pub from_dir: Option<PathBuf>,
+    /// Greenfield template (`minimal`, `python-uv`, or `node-ts`)
+    #[arg(long, value_parser = ["minimal", "python-uv", "node-ts"])]
+    pub template: Option<String>,
     /// Include a multi-service `environment/docker-compose.yaml` stack
     #[arg(long)]
     pub compose: bool,
     /// Parent directory to scaffold the task in
     #[arg(long, default_value = ".", value_name = "DIR")]
     pub dir: PathBuf,
+}
+
+#[derive(Args, Debug)]
+pub struct EnvFromGitArgs {
+    /// Local Git repository path or remote Git URL (`https://...`, `git@...`, `github:owner/repo`)
+    pub source: String,
+    /// Base Git ref (commit, tag, or branch) for the unpatched starting state
+    #[arg(long, value_name = "REF", conflicts_with = "commit")]
+    pub base: Option<String>,
+    /// Head Git ref (commit, tag, or branch) containing the solution and tests (default: HEAD)
+    #[arg(long, value_name = "REF", conflicts_with = "commit")]
+    pub head: Option<String>,
+    /// Single commit SHA shortcut (equivalent to `--base <SHA>~1 --head <SHA>`)
+    #[arg(long, value_name = "SHA")]
+    pub commit: Option<String>,
+    /// Environment / task name slug (derived from repo and ref when omitted)
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Parent directory to write the generated Harbor task into
+    #[arg(long, default_value = ".", value_name = "DIR")]
+    pub dir: PathBuf,
+    /// Glob pattern(s) identifying held-back test files (repeatable; auto-detected when omitted)
+    #[arg(long = "test-glob", value_name = "GLOB")]
+    pub test_globs: Vec<String>,
+    /// Explicit test command for `tests/test.sh` (auto-detected from repository stack when omitted)
+    #[arg(long, value_name = "CMD")]
+    pub test_cmd: Option<String>,
+    /// Custom task instruction text or path to a Markdown file
+    #[arg(long, value_name = "TEXT_OR_FILE")]
+    pub instruction: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -2061,11 +2106,17 @@ pub struct EnvDeleteArgs {
 
 #[derive(Args, Debug)]
 pub struct EnvVerifyArgs {
-    /// Path to a Harbor task directory or multi-task directory
-    pub path: PathBuf,
+    /// Path to a Harbor/sandbox directory, or a registered ref (`name@v1`, `env_...`) with --remote
+    pub path: String,
     /// Execute `solution/solve.sh` and verify `tests/test.sh` passes
     #[arg(long)]
     pub oracle: bool,
+    /// Verify `reward == 0` on the unpatched environment before running `solution/solve.sh`
+    #[arg(long)]
+    pub check_baseline: bool,
+    /// Verify remotely via `grad-sandboxd` without requiring local Docker or Python SDK
+    #[arg(long)]
+    pub remote: bool,
     /// Verify only one named task from a multi-task directory
     #[arg(long)]
     pub task: Option<String>,
@@ -2078,6 +2129,27 @@ pub struct EnvVerifyArgs {
     /// Bearer token for remote `grad-sandboxd`
     #[arg(long, value_name = "TOKEN")]
     pub sandbox_token: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct EnvShellArgs {
+    /// Local Harbor/sandbox directory or registered environment ref (`name@v1`, `env_...`)
+    pub target: String,
+    /// Task name inside a multi-task Harbor directory
+    #[arg(long)]
+    pub task: Option<String>,
+    /// Run shell session against remote `grad-sandboxd` instead of local Docker
+    #[arg(long)]
+    pub remote: bool,
+    /// Remote `grad-sandboxd` base URL (implies --remote)
+    #[arg(long, value_name = "URL")]
+    pub sandbox_url: Option<String>,
+    /// Bearer token for remote `grad-sandboxd`
+    #[arg(long, value_name = "TOKEN")]
+    pub sandbox_token: Option<String>,
+    /// Shell executable to start inside the sandbox (default: auto-detect bash or sh)
+    #[arg(long, value_name = "BIN")]
+    pub shell: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]

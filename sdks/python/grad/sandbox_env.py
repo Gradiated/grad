@@ -18,6 +18,7 @@ import inspect
 import json
 import math
 import os
+import posixpath
 import secrets
 import shlex
 import threading
@@ -45,7 +46,20 @@ __all__ = [
     "HarnessEnvironment",
     "SandboxEnvironment",
     "default_sandbox_provider",
+    "parse_reward_json",
 ]
+
+_DEFAULT_SEARCH_EXCLUDES: tuple[str, ...] = (
+    "node_modules",
+    ".git",
+    "dist",
+    "build",
+    ".next",
+    "coverage",
+    ".venv",
+    "__pycache__",
+)
+_NON_SCORE_REWARD_KEYS: frozenset[str] = frozenset({"metadata", "metrics"})
 
 
 def default_sandbox_provider() -> SandboxProvider:
@@ -84,21 +98,44 @@ def _coerce_score_value(value: Any) -> float | None:
     return None
 
 
-def _flatten_score_dict(obj: Mapping[str, Any], prefix: str = "") -> dict[str, float]:
-    out: dict[str, float] = {}
-    for key, val in obj.items():
-        name = f"{prefix}.{key}" if prefix else str(key)
-        if isinstance(val, Mapping):
-            out.update(_flatten_score_dict(val, prefix=name))
-        else:
-            coerced = _coerce_score_value(val)
-            if coerced is not None:
-                out[name] = coerced
-    return out
+def parse_reward_json(parsed: Any) -> dict[str, float] | None:
+    """Parse a strict ``reward.json`` payload into a ``{name: float in [0, 1]}`` score mapping.
+
+    Contract:
+    - Bare scalar in ``[0, 1]`` (or bool) -> ``{"reward": val}``.
+    - JSON object with ``reward`` (scalar in ``[0, 1]``) and/or ``scores`` (``{name: float in [0, 1]}``):
+      ``metadata``, ``metrics``, and arbitrary sibling counters (e.g. ``tests_passed``,
+      ``tests_failed``, ``tests_total``, durations) are NEVER flattened or clamped into ``scores``.
+    - Returns ``None`` if neither a valid ``reward`` nor any valid ``scores`` entry is found.
+    """
+    if isinstance(parsed, Mapping):
+        if "reward" not in parsed and "scores" not in parsed:
+            return None
+        out: dict[str, float] = {}
+        raw_scores = parsed.get("scores")
+        if isinstance(raw_scores, Mapping):
+            for key, val in raw_scores.items():
+                coerced = _coerce_score_value(val)
+                if coerced is not None:
+                    out[str(key)] = coerced
+        if "reward" in parsed:
+            reward_val = _coerce_score_value(parsed["reward"])
+            if reward_val is not None:
+                out["reward"] = reward_val
+        if not out:
+            return None
+        if "reward" not in out:
+            out["reward"] = sum(out.values()) / len(out)
+        return out
+
+    coerced_scalar = _coerce_score_value(parsed)
+    if coerced_scalar is not None:
+        return {"reward": coerced_scalar}
+    return None
 
 
 def _parse_verify_output(result: ExecResult) -> dict[str, float]:
-    """Parse verifier stdout (JSON score dict, JSON/plain float in [0, 1]) or fall back to exit code."""
+    """Parse verifier stdout (strict ``reward.json``, flat score dict, or float in [0, 1]) or exit code."""
     text = result.stdout.strip()
     candidates = [text]
     if "\n" in text:
@@ -113,14 +150,25 @@ def _parse_verify_output(result: ExecResult) -> dict[str, float]:
             parsed = json.loads(candidate)
         except ValueError:
             parsed = None
-        if isinstance(parsed, Mapping):
-            flat = _flatten_score_dict(parsed)
-            if flat:
-                return flat
-        else:
-            coerced = _coerce_score_value(parsed)
-            if coerced is not None:
-                return {"reward": coerced}
+        if parsed is not None:
+            strict = parse_reward_json(parsed)
+            if strict:
+                return strict
+            # Legacy flat verify_cmd stdout such as {"score": 0.5}: only accept if all
+            # non-metadata values are valid scalars in [0, 1] (never clamp counts like 4).
+            if isinstance(parsed, Mapping):
+                legacy: dict[str, float] = {}
+                all_valid = True
+                for key, val in parsed.items():
+                    if str(key) in _NON_SCORE_REWARD_KEYS:
+                        continue
+                    coerced = _coerce_score_value(val)
+                    if coerced is None:
+                        all_valid = False
+                        break
+                    legacy[str(key)] = coerced
+                if all_valid and legacy:
+                    return legacy
 
         try:
             num = float(candidate)
@@ -184,19 +232,31 @@ def _make_builtin_tools(mode: Literal["coding", "bash"], max_output_chars: int) 
         sandbox.write_file(path, updated)
         return f"Updated {path} (1 replacement)."
 
+    def _resolve_tool_path(sandbox: Sandbox, raw_path: str) -> str:
+        trimmed = raw_path.strip() or "."
+        if trimmed.startswith("/"):
+            return posixpath.normpath(trimmed)
+        return posixpath.normpath(posixpath.join(sandbox.spec.workdir, trimmed))
+
     def list_files(sandbox: Sandbox, path: str = ".") -> str:
-        """List files and directories under path (up to depth 3, ignoring hidden dotfiles)."""
-        quoted = shlex.quote(path)
-        cmd = f"find {quoted} -maxdepth 3 -not -path '*/.*' 2>/dev/null | sort | head -n 500"
+        """List files and directories under path (up to depth 3, excluding build/VCS/dep caches)."""
+        target = _resolve_tool_path(sandbox, path)
+        prune_expr = " -o ".join(f"-name {shlex.quote(d)}" for d in _DEFAULT_SEARCH_EXCLUDES)
+        cmd = (
+            f"find {shlex.quote(target)} -maxdepth 3 \\( {prune_expr} \\) -prune "
+            "-o -not -path '*/.*' -print 2>/dev/null | sort | head -n 500"
+        )
         res = sandbox.exec(cmd, timeout_s=30.0)
         if not res.ok and not res.stdout:
             raise SandboxError(res.stderr.strip() or f"Failed to list files at {path!r}.")
         return _truncate(res.stdout.strip() or "(no files)", max_output_chars)
 
     def grep(sandbox: Sandbox, pattern: str, path: str = ".") -> str:
-        """Search files under path for a regular expression pattern."""
+        """Search files under path for a regular expression pattern (excluding build/VCS/dep caches)."""
+        target = _resolve_tool_path(sandbox, path)
+        excludes = " ".join(f"--exclude-dir={shlex.quote(d)}" for d in _DEFAULT_SEARCH_EXCLUDES)
         cmd = (
-            f"grep -rn --binary-files=without-match -E -- {shlex.quote(pattern)} {shlex.quote(path)} "
+            f"grep -rn --binary-files=without-match -E {excludes} -- {shlex.quote(pattern)} {shlex.quote(target)} "
             "2>/dev/null | head -n 200"
         )
         res = sandbox.exec(cmd, timeout_s=30.0)

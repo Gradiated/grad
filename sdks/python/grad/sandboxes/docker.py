@@ -12,23 +12,26 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
 import time
 import urllib.parse
 import uuid
-import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .base import (
+    DEFAULT_IGNORE_DIRS,
+    DockerIgnore,
     ExecResult,
     Sandbox,
     SandboxError,
     SandboxProvider,
     SandboxSpec,
+    is_sensitive_file,
     pack_directory_tar,
     resolve_dockerfile_context,
     unpack_tar_safe,
@@ -159,7 +162,140 @@ finally:
         pass
 """
 
-_HAS_TOP_LEVEL_NETWORKS_RE = re.compile(r"""^(['"]?)networks\1\s*:""", re.MULTILINE)
+_NODE_BRIDGE_SCRIPT = r"""
+const net = require("net");
+const OPEN = 1, DATA = 2, CLOSE = 3;
+const conns = new Map();
+let nextId = 1;
+function sendFrame(cid, kind, payload) {
+  const buf = payload ? Buffer.from(payload) : Buffer.alloc(0);
+  const hdr = Buffer.alloc(9);
+  hdr.writeUInt32BE(cid, 0);
+  hdr.writeUInt8(kind, 4);
+  hdr.writeUInt32BE(buf.length, 5);
+  try {
+    process.stdout.write(hdr);
+    if (buf.length > 0) process.stdout.write(buf);
+  } catch (_) {}
+}
+let pending = Buffer.alloc(0);
+process.stdin.on("data", (chunk) => {
+  pending = Buffer.concat([pending, chunk]);
+  while (pending.length >= 9) {
+    const cid = pending.readUInt32BE(0);
+    const kind = pending.readUInt8(4);
+    const len = pending.readUInt32BE(5);
+    if (pending.length < 9 + len) break;
+    const payload = pending.subarray(9, 9 + len);
+    pending = pending.subarray(9 + len);
+    const sock = conns.get(cid);
+    if (kind === DATA && sock) {
+      try { sock.write(payload); } catch (_) { conns.delete(cid); sock.destroy(); sendFrame(cid, CLOSE); }
+    } else if (kind === CLOSE && sock) {
+      conns.delete(cid);
+      sock.end();
+    }
+  }
+});
+process.stdin.on("end", () => {
+  for (const sock of conns.values()) sock.destroy();
+  conns.clear();
+  process.exit(0);
+});
+const srv = net.createServer((client) => {
+  const cid = nextId++;
+  conns.set(cid, client);
+  sendFrame(cid, OPEN);
+  client.on("data", (data) => sendFrame(cid, DATA, data));
+  client.on("error", () => {});
+  client.on("close", () => {
+    if (conns.delete(cid)) sendFrame(cid, CLOSE);
+  });
+});
+srv.listen(0, "127.0.0.1", () => {
+  process.stderr.write(`READY ${srv.address().port}\n`);
+});
+"""
+
+_PERL_BRIDGE_SCRIPT = r"""
+use strict;
+use warnings;
+use IO::Socket::INET;
+use IO::Select;
+binmode(STDIN);
+binmode(STDOUT);
+select(STDOUT); $| = 1;
+select(STDERR); $| = 1;
+my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Proto => 'tcp', Listen => 64, ReuseAddr => 1) or die $!;
+print STDERR "READY " . $srv->sockport() . "\n";
+my $sel = IO::Select->new($srv, \*STDIN);
+my (%conns, %fd_to_cid);
+my $next_id = 1;
+my $inbuf = '';
+sub send_frame {
+    my ($cid, $kind, $payload) = @_;
+    $payload = '' unless defined $payload;
+    print STDOUT pack('NCN', $cid, $kind, length($payload)) . $payload;
+}
+while (1) {
+    for my $fh ($sel->can_read()) {
+        if ($fh == $srv) {
+            my $c = $srv->accept() or next;
+            $c->blocking(0);
+            my $cid = $next_id++;
+            $conns{$cid} = $c;
+            $fd_to_cid{fileno($c)} = $cid;
+            $sel->add($c);
+            send_frame($cid, 1, '');
+        } elsif ($fh == \*STDIN) {
+            my $chunk = '';
+            my $n = sysread(STDIN, $chunk, 65536);
+            exit 0 if !defined($n) || $n == 0;
+            $inbuf .= $chunk;
+            while (length($inbuf) >= 9) {
+                my ($cid, $kind, $len) = unpack('NCN', substr($inbuf, 0, 9));
+                last if length($inbuf) < 9 + $len;
+                my $payload = substr($inbuf, 9, $len);
+                substr($inbuf, 0, 9 + $len, '');
+                my $c = $conns{$cid};
+                next unless $c;
+                if ($kind == 2) {
+                    my $off = 0;
+                    while ($off < length($payload)) {
+                        my $w = syswrite($c, $payload, length($payload) - $off, $off);
+                        if (!defined($w)) {
+                            $sel->remove($c); delete $fd_to_cid{fileno($c)}; delete $conns{$cid}; close($c);
+                            send_frame($cid, 3, '');
+                            last;
+                        }
+                        $off += $w;
+                    }
+                } elsif ($kind == 3) {
+                    $sel->remove($c); delete $fd_to_cid{fileno($c)}; delete $conns{$cid}; close($c);
+                }
+            }
+        } else {
+            my $cid = $fd_to_cid{fileno($fh)};
+            next unless defined $cid;
+            my $data = '';
+            my $n = sysread($fh, $data, 65536);
+            if (!defined($n) || $n == 0) {
+                $sel->remove($fh); delete $fd_to_cid{fileno($fh)}; delete $conns{$cid}; close($fh);
+                send_frame($cid, 3, '');
+            } else {
+                send_frame($cid, 2, $data);
+            }
+        }
+    }
+}
+"""
+
+_RUNTIME_PROBE_CMD = (
+    'for b in python3 python node perl; do '
+    'command -v "$b" >/dev/null 2>&1 && { echo "$b"; exit 0; }; '
+    'done; exit 1'
+)
+
 _DISALLOWED_COMPOSE_SCALAR_DIRECTIVES: tuple[str, ...] = (
     "network_mode",
     "pid",
@@ -594,19 +730,33 @@ def _is_loopback_host(host: str | None) -> bool:
 
 
 def _hash_build_context(context_dir: Path, dockerfile_rel: str) -> str:
-    """Compute a deterministic content hash for a Docker build context."""
+    """Compute a deterministic content hash for a Docker build context (respecting .dockerignore)."""
     hasher = hashlib.sha256()
     hasher.update(dockerfile_rel.encode("utf-8"))
     hasher.update(b"\x00")
     root = context_dir.resolve()
+    dockerignore = DockerIgnore.from_file(root / ".dockerignore")
+    has_negations = dockerignore.has_negations()
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames.sort()
-        filenames.sort()
         cur = Path(dirpath)
         rel_dir = cur.relative_to(root)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in DEFAULT_IGNORE_DIRS:
+                continue
+            rel_sub = (rel_dir / d).as_posix()
+            if not has_negations and dockerignore.is_ignored(rel_sub, is_dir=True):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        filenames.sort()
         for name in filenames:
+            if is_sensitive_file(name):
+                continue
             entry = cur / name
             rel = (rel_dir / name).as_posix()
+            if dockerignore.is_ignored(rel, is_dir=False):
+                continue
             hasher.update(rel.encode("utf-8"))
             hasher.update(b"\x00")
             if entry.is_symlink():
@@ -628,6 +778,36 @@ def _hash_build_context(context_dir: Path, dockerfile_rel: str) -> str:
     return hasher.hexdigest()
 
 
+def _detect_bridge_runtime(docker_bin: str, container_id: str) -> str:
+    """Detect an available bridge runtime inside ``container_id`` (python3, python, node, perl)."""
+    proc = subprocess.run(
+        [docker_bin, "exec", container_id, "sh", "-c", _RUNTIME_PROBE_CMD],
+        capture_output=True,
+        timeout=10.0,
+        check=False,
+    )
+    out = proc.stdout.decode("utf-8", errors="replace").strip()
+    runtime = out.splitlines()[0].strip() if out else ""
+    if proc.returncode != 0 or not runtime:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        detail = f" (stderr: {err})" if err else ""
+        raise SandboxError(
+            f"No supported proxy bridge runtime (python3, python, node, perl) found in container {container_id}{detail}",
+            code="proxy_bridge_failed",
+        )
+    return runtime
+
+
+def _bridge_command(docker_bin: str, container_id: str, runtime: str) -> list[str]:
+    if runtime in ("python3", "python"):
+        return [docker_bin, "exec", "-i", container_id, runtime, "-u", "-c", _CONTAINER_BRIDGE_SCRIPT]
+    if runtime == "node":
+        return [docker_bin, "exec", "-i", container_id, "node", "-e", _NODE_BRIDGE_SCRIPT]
+    if runtime == "perl":
+        return [docker_bin, "exec", "-i", container_id, "perl", "-e", _PERL_BRIDGE_SCRIPT]
+    raise SandboxError(f"Unsupported proxy bridge runtime {runtime!r}.", code="proxy_bridge_failed")
+
+
 class _ExecProxyBridge:
     """Host side of the multiplexed stdio-to-TCP proxy tunnel over ``docker exec -i``."""
 
@@ -646,8 +826,9 @@ class _ExecProxyBridge:
         self._write_lock = threading.Lock()
         self._closed = False
 
+        runtime = _detect_bridge_runtime(docker_bin, container_id)
         self._proc = subprocess.Popen(
-            [docker_bin, "exec", "-i", container_id, "python3", "-u", "-c", _CONTAINER_BRIDGE_SCRIPT],
+            _bridge_command(docker_bin, container_id, runtime),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -656,14 +837,15 @@ class _ExecProxyBridge:
         assert self._proc.stdout is not None
         assert self._proc.stderr is not None
 
-        ready_line = self._read_ready_line(timeout_s=10.0)
-        if not ready_line or not ready_line.startswith("READY "):
+        ready_port, stderr_detail = self._read_ready_port(timeout_s=10.0)
+        if ready_port is None:
             self.close()
+            detail = stderr_detail or "bridge exited without READY"
             raise SandboxError(
-                f"Failed to start sandbox proxy bridge inside container {container_id}: {ready_line!r}",
+                f"Failed to start sandbox proxy bridge ({runtime}) inside container {container_id}: {detail}",
                 code="proxy_bridge_failed",
             )
-        self.container_port = int(ready_line.split()[1])
+        self.container_port = ready_port
         self.sandbox_url = f"http://127.0.0.1:{self.container_port}{target_path}"
 
         self._reader_thread = threading.Thread(
@@ -673,19 +855,32 @@ class _ExecProxyBridge:
         )
         self._reader_thread.start()
 
-    def _read_ready_line(self, *, timeout_s: float) -> str:
+    def _read_ready_port(self, *, timeout_s: float) -> tuple[int | None, str]:
         assert self._proc.stderr is not None
-        result: list[str] = []
+        port_box: list[int] = []
+        err_lines: list[str] = []
 
         def _read() -> None:
             assert self._proc.stderr is not None
-            raw = self._proc.stderr.readline()
-            result.append(raw.decode("utf-8", errors="replace").strip())
+            while True:
+                raw = self._proc.stderr.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line.startswith("READY "):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        port_box.append(int(parts[1]))
+                        return
+                if line:
+                    err_lines.append(line)
 
         t = threading.Thread(target=_read, daemon=True)
         t.start()
         t.join(timeout=timeout_s)
-        return result[0] if result else ""
+        if port_box:
+            return port_box[0], ""
+        return None, "; ".join(err_lines)
 
     def _send_frame(self, cid: int, kind: int, payload: bytes = b"") -> None:
         if self._closed or self._proc.stdin is None:
@@ -862,7 +1057,7 @@ class DockerSandbox(Sandbox):
         cmd: list[str] = [self._docker_bin, "exec"]
         if stdin is not None:
             cmd.append("-i")
-        effective_cwd = cwd if cwd is not None else self.spec.workdir
+        effective_cwd = self._resolve_container_path(cwd) if cwd is not None else self.spec.workdir
         if effective_cwd:
             cmd.extend(["-w", effective_cwd])
         if env:
@@ -918,6 +1113,16 @@ class DockerSandbox(Sandbox):
             return posixpath.normpath(clean)
         return posixpath.normpath(posixpath.join(self.spec.workdir, clean))
 
+    _resolve_path = _resolve_container_path
+
+    def _exec_as_root(self, args: Sequence[str], *, timeout_s: float = 30.0) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [self._docker_bin, "exec", "-u", "0", self.container_id, *args],
+            capture_output=True,
+            timeout=timeout_s,
+            check=False,
+        )
+
     def read_file(self, path: str) -> bytes:
         self._check_open()
         remote = self._resolve_container_path(path)
@@ -950,9 +1155,10 @@ class DockerSandbox(Sandbox):
             raise SandboxError(f"Invalid target file path: {path!r}.", code="invalid_path")
 
         if parent != "/":
-            mk = self.exec(["mkdir", "-p", parent], cwd="/", timeout_s=30.0)
-            if not mk.ok:
-                raise SandboxError(f"Failed to create parent directory {parent}: {mk.stderr}", code="write_file_failed")
+            mk = self._exec_as_root(["mkdir", "-p", parent], timeout_s=30.0)
+            if mk.returncode != 0:
+                err = mk.stderr.decode("utf-8", errors="replace").strip()
+                raise SandboxError(f"Failed to create parent directory {parent}: {err}", code="write_file_failed")
 
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -971,13 +1177,17 @@ class DockerSandbox(Sandbox):
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             raise SandboxError(f"Failed to write {remote} in sandbox {self.id}: {err}", code="write_file_failed")
 
+        if parent == "/logs/verifier" or parent.startswith("/logs/verifier/"):
+            self._exec_as_root(["chmod", "-R", "a+rwX", parent], timeout_s=15.0)
+
     def upload_dir(self, local_dir: str | Path, remote_dir: str) -> None:
         self._check_open()
         remote = self._resolve_container_path(remote_dir)
         tar_bytes = pack_directory_tar(local_dir)
-        mk = self.exec(["mkdir", "-p", remote], cwd="/", timeout_s=30.0)
-        if not mk.ok:
-            raise SandboxError(f"Failed to create remote directory {remote}: {mk.stderr}", code="upload_failed")
+        mk = self._exec_as_root(["mkdir", "-p", remote], timeout_s=30.0)
+        if mk.returncode != 0:
+            err = mk.stderr.decode("utf-8", errors="replace").strip()
+            raise SandboxError(f"Failed to create remote directory {remote}: {err}", code="upload_failed")
         proc = subprocess.run(
             [self._docker_bin, "cp", "-", f"{self.container_id}:{remote}"],
             input=tar_bytes,
@@ -987,6 +1197,8 @@ class DockerSandbox(Sandbox):
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             raise SandboxError(f"Failed to upload directory to {remote}: {err}", code="upload_failed")
+        perm_mode = "a+rwX" if (remote == "/logs/verifier" or remote.startswith("/logs/verifier/")) else "a+rX"
+        self._exec_as_root(["chmod", "-R", perm_mode, remote], timeout_s=15.0)
 
     def download_dir(self, remote_dir: str, local_dir: str | Path) -> None:
         self._check_open()
@@ -1065,7 +1277,7 @@ class DockerSandbox(Sandbox):
                 cmd = [self._docker_bin, "compose", "-p", self._compose_project]
                 for cf in self._compose_files:
                     cmd.extend(["-f", cf])
-                cmd.extend(["down", "-v", "--remove-orphans"])
+                cmd.extend(["down", "-v", "--remove-orphans", "--rmi", "local"])
                 subprocess.run(cmd, capture_output=True, check=False, timeout=60.0)
             else:
                 subprocess.run(
@@ -1089,9 +1301,16 @@ class DockerProvider(SandboxProvider):
     supports_compose = True
     supports_snapshots = True
 
-    def __init__(self, *, docker_bin: str = "docker", pids_limit: int = 512) -> None:
+    def __init__(
+        self,
+        *,
+        docker_bin: str = "docker",
+        pids_limit: int = 512,
+        stream_build_progress: bool = False,
+    ) -> None:
         self.docker_bin = docker_bin
         self.pids_limit = pids_limit
+        self.stream_build_progress = stream_build_progress
         self._build_locks_guard = threading.Lock()
         self._build_locks: dict[str, threading.Lock] = {}
         self._built_tags: set[str] = set()
@@ -1123,16 +1342,31 @@ class DockerProvider(SandboxProvider):
                 return tag
 
             dockerfile_abs = str(context_dir / dockerfile_rel)
-            build_proc = subprocess.run(
-                [self.docker_bin, "build", "-t", tag, "-f", dockerfile_abs, str(context_dir)],
-                capture_output=True,
-                check=False,
-            )
-            if build_proc.returncode != 0:
-                err = build_proc.stderr.decode("utf-8", errors="replace").strip()
-                out = build_proc.stdout.decode("utf-8", errors="replace").strip()
-                detail = err or out or "unknown docker build error"
-                raise SandboxError(f"docker build failed for {dockerfile}: {detail}", code="docker_build_failed")
+            build_cmd = [self.docker_bin, "build", "-t", tag, "-f", dockerfile_abs, str(context_dir)]
+            stream = self.stream_build_progress or os.environ.get("GRAD_STREAM_BUILD_PROGRESS") == "1"
+            if stream:
+                build_proc = subprocess.run(
+                    build_cmd,
+                    stdout=sys.stderr,
+                    stderr=sys.stderr,
+                    check=False,
+                )
+                if build_proc.returncode != 0:
+                    raise SandboxError(
+                        f"docker build failed for {dockerfile} (exit {build_proc.returncode})",
+                        code="docker_build_failed",
+                    )
+            else:
+                build_proc = subprocess.run(
+                    build_cmd,
+                    capture_output=True,
+                    check=False,
+                )
+                if build_proc.returncode != 0:
+                    err = build_proc.stderr.decode("utf-8", errors="replace").strip()
+                    out = build_proc.stdout.decode("utf-8", errors="replace").strip()
+                    detail = err or out or "unknown docker build error"
+                    raise SandboxError(f"docker build failed for {dockerfile}: {detail}", code="docker_build_failed")
             self._built_tags.add(tag)
             return tag
 
@@ -1185,6 +1419,8 @@ class DockerProvider(SandboxProvider):
             "--workdir",
             spec.workdir,
         ]
+        if spec.shm_size_mb is not None:
+            cmd.extend(["--shm-size", f"{spec.shm_size_mb}m"])
         if rollout_id:
             cmd.extend(["--label", f"grad.rollout_id={rollout_id}"])
         for k, v in spec.labels.items():
@@ -1245,7 +1481,8 @@ class DockerProvider(SandboxProvider):
             compose_files.append(str(compose_path))
 
         try:
-            validate_compose_yaml(compose_text, project_dir=project_dir, allow_ports=True)
+            parsed_compose = _parse_compose_document(compose_text)
+            services = validate_compose_yaml(compose_text, project_dir=project_dir, allow_ports=True)
         except Exception:
             if temp_dir is not None:
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1260,19 +1497,35 @@ class DockerProvider(SandboxProvider):
                 code="invalid_spec",
             )
 
+        if temp_dir is None:
+            temp_dir = Path(tempfile.mkdtemp(prefix=f"{project}-"))
+        override_lines: list[str] = ["services:"]
+        for svc_name in services:
+            override_lines.append(f"  {json.dumps(svc_name)}:")
+            override_lines.append(f"    cpus: {spec.cpu:g}")
+            override_lines.append(f"    mem_limit: {spec.memory_mb}m")
+            override_lines.append(f"    pids_limit: {self.pids_limit}")
+            if spec.shm_size_mb is not None:
+                override_lines.append(f"    shm_size: {spec.shm_size_mb}m")
+            if spec.network != "none":
+                override_lines.append("    extra_hosts:")
+                override_lines.append('      - "host.docker.internal:host-gateway"')
+
         if spec.network == "none":
-            if _HAS_TOP_LEVEL_NETWORKS_RE.search(compose_text):
-                warnings.warn(
-                    "Compose file defines custom networks; network='none' cannot override custom Compose networks.",
-                    UserWarning,
-                    stacklevel=2,
-                )
-            else:
-                if temp_dir is None:
-                    temp_dir = Path(tempfile.mkdtemp(prefix=f"{project}-"))
-                override_path = temp_dir / "grad-network-override.yaml"
-                override_path.write_text("networks:\n  default:\n    internal: true\n", encoding="utf-8")
-                compose_files.append(str(override_path))
+            override_lines.append("networks:")
+            override_lines.append("  default:")
+            override_lines.append("    internal: true")
+            raw_nets = parsed_compose.get("networks")
+            if isinstance(raw_nets, Mapping):
+                for net_name in raw_nets:
+                    net_str = str(net_name)
+                    if net_str != "default":
+                        override_lines.append(f"  {json.dumps(net_str)}:")
+                        override_lines.append("    internal: true")
+
+        override_path = temp_dir / "grad-override.yaml"
+        override_path.write_text("\n".join(override_lines) + "\n", encoding="utf-8")
+        compose_files.append(str(override_path))
 
         up_cmd = [self.docker_bin, "compose", "-p", project]
         for cf in compose_files:
@@ -1327,7 +1580,7 @@ class DockerProvider(SandboxProvider):
         cmd = [self.docker_bin, "compose", "-p", project]
         for cf in compose_files:
             cmd.extend(["-f", cf])
-        cmd.extend(["down", "-v", "--remove-orphans"])
+        cmd.extend(["down", "-v", "--remove-orphans", "--rmi", "local"])
         try:
             subprocess.run(cmd, capture_output=True, check=False, timeout=60.0)
         except (OSError, subprocess.TimeoutExpired):
@@ -1409,7 +1662,7 @@ class DockerProvider(SandboxProvider):
                     stale_projects.add(proj)
             for proj in sorted(stale_projects):
                 down = subprocess.run(
-                    [self.docker_bin, "compose", "-p", proj, "down", "-v", "--remove-orphans"],
+                    [self.docker_bin, "compose", "-p", proj, "down", "-v", "--remove-orphans", "--rmi", "local"],
                     capture_output=True,
                     check=False,
                 )

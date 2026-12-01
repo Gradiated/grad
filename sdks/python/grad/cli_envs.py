@@ -41,6 +41,11 @@ def envs_parser() -> argparse.ArgumentParser:
     p_verify = sub.add_parser("verify", help="Validate Harbor tasks and optionally run oracle verification.")
     p_verify.add_argument("path", help="Path to a Harbor task directory or multi-task directory")
     p_verify.add_argument("--oracle", action="store_true", help="Execute solution/solve.sh and verify tests/test.sh passes")
+    p_verify.add_argument(
+        "--check-baseline",
+        action="store_true",
+        help="Verify reward == 0 on the unpatched environment before running solution/solve.sh",
+    )
     p_verify.add_argument("--task", help="Verify only one named task from a multi-task directory")
     p_verify.add_argument(
         "--provider",
@@ -75,7 +80,21 @@ def _select_provider(args: argparse.Namespace) -> SandboxProvider:
     choice = args.provider or ("remote" if sandbox_url else "docker")
     if choice == "remote":
         return RemoteSandboxProvider(base_url=sandbox_url, token=args.sandbox_token)
-    return DockerProvider()
+    return DockerProvider(stream_build_progress=not bool(getattr(args, "json", False)))
+
+
+def _detect_git_context_warnings(tasks: Sequence[Any]) -> list[str]:
+    warnings: list[str] = []
+    seen: set[Path] = set()
+    for t in tasks:
+        for candidate in (t.path / ".git", t.path / "environment" / ".git"):
+            if candidate.exists() and candidate not in seen:
+                seen.add(candidate)
+                warnings.append(
+                    f"Build context contains {candidate}: `grad envs push` strips .git/ "
+                    "(set SETUPTOOLS_SCM_PRETEND_VERSION or avoid git-dependent builds remotely)."
+                )
+    return warnings
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -107,7 +126,14 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if args.task and not any(t.name == args.task for t in tasks):
         raise UsageError(f"Task {args.task!r} not found in {args.path}; available: {[t.name for t in tasks]}.")
 
-    if not args.oracle:
+    selected_tasks = [t for t in tasks if args.task is None or t.name == args.task]
+    git_warnings = _detect_git_context_warnings(selected_tasks)
+    if not args.json:
+        for w in git_warnings:
+            print(f"Warning: {w}", file=sys.stderr)
+
+    run_oracle = bool(args.oracle or args.check_baseline)
+    if not run_oracle:
         summary = [
             {
                 "name": t.name,
@@ -116,11 +142,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 "has_tests": t.tests_dir.is_dir(),
                 "has_solution": t.solution_script is not None,
             }
-            for t in tasks
-            if args.task is None or t.name == args.task
+            for t in selected_tasks
         ]
         if args.json:
-            print(json.dumps({"ok": True, "oracle": False, "tasks": summary}))
+            print(json.dumps({"ok": True, "oracle": False, "warnings": git_warnings, "tasks": summary}))
         else:
             print(f"Validated {len(summary)} Harbor task(s) in {args.path}:")
             for item in summary:
@@ -132,7 +157,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     provider = _select_provider(args)
     try:
         env = HarborEnvironment(tasks, provider=provider)
-        results = env.verify_oracle(task_name=args.task)
+        results = env.verify_oracle(task_name=args.task, check_baseline=bool(args.check_baseline))
     finally:
         provider.close()
 
@@ -143,15 +168,21 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 {
                     "ok": all_passed,
                     "oracle": True,
+                    "check_baseline": bool(args.check_baseline),
                     "provider": provider.name,
+                    "warnings": git_warnings,
                     "results": [
                         {
                             "task_name": r.task_name,
                             "passed": r.passed,
                             "reward": r.reward,
                             "scores": r.scores,
+                            "baseline_reward": r.baseline_reward,
+                            "baseline_passed": r.baseline_passed,
                             "solve_exit_code": r.solve_exit_code,
+                            "solve_output": r.solve_output,
                             "verifier_exit_code": r.verifier_exit_code,
+                            "verifier_output": r.verifier_output,
                             "duration_s": round(r.duration_s, 3),
                             "error": r.error,
                         }
@@ -164,10 +195,17 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         for r in results:
             mark = "PASS" if r.passed else "FAIL"
             detail = f" ({r.error})" if r.error else ""
-            print(f"  [{mark}] {r.task_name}: reward={r.reward:.3f} ({r.duration_s:.2f}s){detail}")
-            if not r.passed and r.verifier_output:
-                for line in r.verifier_output.strip().splitlines()[-10:]:
-                    print(f"         {line}", file=sys.stderr)
+            base_part = f" baseline={r.baseline_reward:.3f}" if r.baseline_reward is not None else ""
+            print(f"  [{mark}] {r.task_name}: reward={r.reward:.3f}{base_part} ({r.duration_s:.2f}s){detail}")
+            if not r.passed:
+                if r.solve_output.strip():
+                    print("         --- solve.sh output ---", file=sys.stderr)
+                    for line in r.solve_output.strip().splitlines()[-20:]:
+                        print(f"         {line}", file=sys.stderr)
+                if r.verifier_output.strip():
+                    print("         --- test.sh output ---", file=sys.stderr)
+                    for line in r.verifier_output.strip().splitlines()[-20:]:
+                        print(f"         {line}", file=sys.stderr)
     return 0 if all_passed else EXIT_ERROR
 
 

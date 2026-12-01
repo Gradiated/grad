@@ -31,8 +31,7 @@ from .records import Task, Trajectory
 from .sandbox_env import (
     HarnessEnvironment,
     SandboxEnvironment,
-    _coerce_score_value,
-    _flatten_score_dict,
+    parse_reward_json,
 )
 from .sandboxes.base import ExecResult, Sandbox, SandboxError, SandboxProvider, SandboxSpec
 
@@ -211,9 +210,27 @@ def _parse_harbor_task_dir(task_dir: Path) -> HarborTask:
     cpus = float(env_cfg.get("cpus", env_cfg.get("cpu", 2.0)))
     memory_mb = _parse_memory_mb(env_cfg.get("memory_mb", env_cfg.get("memory")), default=2048)
     disk_mb = _parse_memory_mb(env_cfg.get("storage_mb", env_cfg.get("disk_mb")), default=10240)
+    raw_shm = env_cfg.get("shm_size_mb", env_cfg.get("shm_size"))
+    shm_size_mb: int | None = _parse_memory_mb(raw_shm, default=64) if raw_shm is not None else None
     gpu = int(env_cfg.get("gpus", env_cfg.get("gpu", 0)))
     allow_internet = bool(env_cfg.get("allow_internet", False))
-    network: Literal["none", "egress_allowlist", "full"] = "full" if allow_internet else "none"
+    raw_network = env_cfg.get("network")
+    network_aliases = {"allowlist": "egress_allowlist", "bridge": "full"}
+    if isinstance(raw_network, str) and raw_network.strip():
+        normalized_net = network_aliases.get(raw_network.strip().lower(), raw_network.strip().lower())
+        if normalized_net not in ("none", "egress_allowlist", "full"):
+            raise SandboxError(
+                f"Invalid environment.network {raw_network!r} in {toml_path}; expected 'none', 'egress_allowlist', or 'full'.",
+                code="invalid_harbor_task",
+            )
+        network: Literal["none", "egress_allowlist", "full"] = normalized_net  # type: ignore[assignment]
+    else:
+        network = "full" if allow_internet else "none"
+    raw_allowlist = env_cfg.get("egress_allowlist")
+    if isinstance(raw_allowlist, (list, tuple)):
+        egress_allowlist = tuple(str(item).strip() for item in raw_allowlist if str(item).strip())
+    else:
+        egress_allowlist = ()
     docker_image = env_cfg.get("docker_image") or env_cfg.get("image")
     primary_service = env_cfg.get("primary_service")
     raw_env_vars = env_cfg.get("env")
@@ -249,8 +266,10 @@ def _parse_harbor_task_dir(task_dir: Path) -> HarborTask:
         cpu=cpus,
         memory_mb=memory_mb,
         disk_mb=disk_mb,
+        shm_size_mb=shm_size_mb,
         gpu=gpu,
         network=network,
+        egress_allowlist=egress_allowlist,
         env=env_vars,
         workdir=workdir,
         timeout_s=max(agent_timeout + verifier_timeout, 60.0),
@@ -351,6 +370,8 @@ class OracleResult:
     verifier_output: str
     duration_s: float
     error: str | None = None
+    baseline_reward: float | None = None
+    baseline_passed: bool | None = None
 
 
 class HarborEnvironment(SandboxEnvironment):
@@ -472,14 +493,9 @@ class HarborEnvironment(SandboxEnvironment):
             raw_json = sandbox.read_text("/logs/verifier/reward.json").strip()
             if raw_json:
                 parsed = json.loads(raw_json)
-                if isinstance(parsed, Mapping):
-                    flat = _flatten_score_dict(parsed)
-                    if flat:
-                        return flat
-                else:
-                    coerced = _coerce_score_value(parsed)
-                    if coerced is not None:
-                        return {"reward": coerced}
+                strict = parse_reward_json(parsed)
+                if strict:
+                    return strict
         except (SandboxError, ValueError):
             pass
 
@@ -509,7 +525,10 @@ class HarborEnvironment(SandboxEnvironment):
 
         if ht.tests_dir.is_dir():
             handle.upload_dir(ht.tests_dir, "/tests")
-        handle.exec("mkdir -p /logs/verifier", cwd="/", timeout_s=30.0)
+        try:
+            handle.write_file("/logs/verifier/.keep", b"")
+        except SandboxError:
+            handle.exec("mkdir -p /logs/verifier", cwd="/", timeout_s=30.0)
         verifier_res = handle.exec("bash /tests/test.sh", cwd=ht.spec.workdir, timeout_s=ht.verifier_timeout_s)
         with self._active_lock:
             self._last_verifier_results[handle.id] = verifier_res
@@ -612,8 +631,17 @@ class HarborEnvironment(SandboxEnvironment):
             preserve_thinking=preserve_thinking,
         )
 
-    def verify_oracle(self, task_name: str | None = None) -> list[OracleResult]:
-        """Verify Harbor tasks by running ``solution/solve.sh`` inside a fresh sandbox and grading with ``tests/test.sh``."""
+    def verify_oracle(
+        self,
+        task_name: str | None = None,
+        *,
+        check_baseline: bool = False,
+    ) -> list[OracleResult]:
+        """Verify Harbor tasks by running ``solution/solve.sh`` inside a fresh sandbox and grading with ``tests/test.sh``.
+
+        When ``check_baseline=True``, first runs ``tests/test.sh`` on a fresh unpatched sandbox
+        and requires ``reward == 0.0`` so broken verifiers that always return ``1.0`` fail immediately.
+        """
         if task_name is not None:
             if task_name not in self.harbor_tasks:
                 raise SandboxError(
@@ -644,6 +672,64 @@ class HarborEnvironment(SandboxEnvironment):
                 )
                 continue
 
+            baseline_reward: float | None = None
+            baseline_passed: bool | None = None
+            if check_baseline:
+                base_sb: Sandbox | None = None
+                try:
+                    task = ht.to_task()
+                    base_sb = self.setup(task, f"baseline_{ht.name}")
+                    dummy_traj = Trajectory(messages=task.prompt_messages(), task_id=ht.name, metadata=dict(task.metadata))
+                    base_scores = self.evaluate(base_sb, dummy_traj)
+                    with self._active_lock:
+                        base_ver = self._last_verifier_results.get(base_sb.id)
+                    baseline_reward = float(
+                        base_scores.get("reward", sum(base_scores.values()) / len(base_scores) if base_scores else 0.0)
+                    )
+                    baseline_passed = baseline_reward == 0.0
+                    if not baseline_passed:
+                        results.append(
+                            OracleResult(
+                                task_name=ht.name,
+                                passed=False,
+                                reward=0.0,
+                                scores=dict(base_scores),
+                                solve_exit_code=-1,
+                                solve_output="",
+                                verifier_exit_code=base_ver.exit_code if base_ver is not None else -1,
+                                verifier_output=base_ver.output if base_ver is not None else "",
+                                duration_s=time.monotonic() - start,
+                                error=(
+                                    f"Baseline check failed: verifier returned reward={baseline_reward:.3f} "
+                                    "(expected 0.0) before running solution/solve.sh"
+                                ),
+                                baseline_reward=baseline_reward,
+                                baseline_passed=False,
+                            )
+                        )
+                        continue
+                except Exception as exc:
+                    results.append(
+                        OracleResult(
+                            task_name=ht.name,
+                            passed=False,
+                            reward=0.0,
+                            scores={},
+                            solve_exit_code=-1,
+                            solve_output="",
+                            verifier_exit_code=-1,
+                            verifier_output="",
+                            duration_s=time.monotonic() - start,
+                            error=f"Baseline check error ({type(exc).__name__}): {exc}",
+                            baseline_reward=None,
+                            baseline_passed=False,
+                        )
+                    )
+                    continue
+                finally:
+                    if base_sb is not None:
+                        self.teardown(base_sb)
+
             sandbox: Sandbox | None = None
             try:
                 task = ht.to_task()
@@ -668,6 +754,8 @@ class HarborEnvironment(SandboxEnvironment):
                         verifier_exit_code=ver_res.exit_code if ver_res is not None else -1,
                         verifier_output=ver_res.output if ver_res is not None else "",
                         duration_s=time.monotonic() - start,
+                        baseline_reward=baseline_reward,
+                        baseline_passed=baseline_passed,
                     )
                 )
             except Exception as exc:
@@ -683,6 +771,8 @@ class HarborEnvironment(SandboxEnvironment):
                         verifier_output="",
                         duration_s=time.monotonic() - start,
                         error=f"{type(exc).__name__}: {exc}",
+                        baseline_reward=baseline_reward,
+                        baseline_passed=baseline_passed,
                     )
                 )
             finally:
@@ -873,6 +963,7 @@ timeout_sec = 120.0
 cpus = 2
 memory_mb = 1024
 storage_mb = 4096
+allow_internet = false
 workdir = "/workspace"
 """
     (task_dir / "task.toml").write_text(task_toml, encoding="utf-8")
@@ -916,11 +1007,11 @@ set -uo pipefail
 mkdir -p /logs/verifier
 
 if python3 -c "import sys; sys.path.insert(0, '/workspace'); from app import add; assert add(2, 3) == 5 and add(-1, 4) == 3"; then
-    echo "1" > /logs/verifier/reward.txt
+    printf '{"reward": 1.0}\\n' > /logs/verifier/reward.json
     echo "PASS: app.add behaves correctly"
     exit 0
 else
-    echo "0" > /logs/verifier/reward.txt
+    printf '{"reward": 0.0}\\n' > /logs/verifier/reward.json
     echo "FAIL: app.add assertion failed"
     exit 1
 fi
