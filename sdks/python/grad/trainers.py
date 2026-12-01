@@ -326,7 +326,7 @@ def _datum(item: Any) -> dict[str, Any]:
     if isinstance(item, PreferencePair):
         raise TypeError(
             "A PreferencePair is two chats: pass Record(messages=prompt + [chosen]) and Record(messages=prompt + [rejected]) "
-            "and pair them in your CustomLoss (out.logprobs[2k], out.logprobs[2k + 1])."
+            "as adjacent [chosen, rejected] datums for losses.SimPO() / losses.ORPO() or a CustomLoss (out.logprobs[2k], out.logprobs[2k + 1])."
         )
     raise TypeError(
         "A datum is grad.Datum(tokens=..., weights=...), Record(messages=...) or a dict with tokens or messages, "
@@ -510,7 +510,11 @@ class OptimStepResult(APIObject):
 
 @dataclass(frozen=True)
 class StepResult:
-    """Result of one pipelined ``forward_backward`` + ``optim_step`` via :meth:`Trainer.train_step`."""
+    """Result of one pipelined ``forward_backward`` + ``optim_step`` via :meth:`Trainer.train_step`.
+
+    ``metrics`` holds the server-side ``forward_backward`` diagnostics (such as ``token_accuracy``,
+    ``margin_mean``, or ``kl_ref``).
+    """
 
     step: int
     loss: float
@@ -1543,21 +1547,30 @@ class Trainer(APIObject):
         self,
         data: Any,
         *,
-        loss: Any,
         optim: Any,
+        loss: Any = None,
         temperature: float | None = None,
         metrics: Mapping[str, float] | None = None,
         log: bool = True,
+        timeout: float | None = None,
     ) -> StepResult:
-        """Pipeline ``forward_backward`` + ``optim_step``, wait for both, optionally log metrics,
-        and return a :class:`StepResult`."""
+        """Pipeline ``forward_backward`` + ``optim_step``, wait for both, optionally log
+        ``{"loss": fb.loss, **metrics}`` (best-effort) at ``optim_step.step``, and return a
+        :class:`StepResult`. ``loss`` defaults to :meth:`losses.CrossEntropy`."""
+        from ._rl import Batch
+
+        if isinstance(data, Batch) and not data:
+            raise ValueError(
+                "Cannot run train_step on an empty Batch (no groups had non-zero advantages); skip it with `if not batch: continue`."
+            )
         fb = self.forward_backward(data, loss=loss, temperature=temperature)
         opt = self.optim_step(optim)
-        fb_res = fb.result()
-        opt_res = opt.result()
+        fb_res = fb.result(timeout=timeout)
+        opt_res = opt.result(timeout=timeout)
         if log:
             to_log: dict[str, float] = {"loss": fb_res.loss, **(metrics or {})}
-            self.log_metrics(opt_res.step, to_log)
+            with contextlib.suppress(Exception):
+                self.log_metrics(opt_res.step, to_log)
         return StepResult(
             step=opt_res.step,
             loss=fb_res.loss,
@@ -1571,20 +1584,27 @@ class Trainer(APIObject):
         self,
         data: Any,
         *,
-        loss: Any,
         optim: Any,
+        loss: Any = None,
         temperature: float | None = None,
         metrics: Mapping[str, float] | None = None,
         log: bool = True,
     ) -> StepResult:
-        """Async counterpart to :meth:`train_step`."""
+        """Async counterpart to :meth:`train_step`. ``loss`` defaults to :meth:`losses.CrossEntropy`."""
+        from ._rl import Batch
+
+        if isinstance(data, Batch) and not data:
+            raise ValueError(
+                "Cannot run train_step_async on an empty Batch (no groups had non-zero advantages); skip it with `if not batch: continue`."
+            )
         fb = self.forward_backward(data, loss=loss, temperature=temperature)
         opt = self.optim_step(optim)
         fb_res = await fb
         opt_res = await opt
         if log:
             to_log: dict[str, float] = {"loss": fb_res.loss, **(metrics or {})}
-            await asyncio.to_thread(self.log_metrics, opt_res.step, to_log)
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self.log_metrics, opt_res.step, to_log)
         return StepResult(
             step=opt_res.step,
             loss=fb_res.loss,

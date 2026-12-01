@@ -332,11 +332,13 @@ export type OptimStepOutput = Omit<OptimStepResult, "type">;
 
 /** Options for `trainer.trainStep(data, options)`. */
 export interface StepOptions {
-  loss: LossInput;
+  /** Loss to optimize (default: `losses.crossEntropy()`). */
+  loss?: LossInput | undefined;
   optim: AdamWInput;
   temperature?: number | undefined;
+  /** Extra client-side scalars logged alongside `loss` at `optimStep.step` when `log` is `true`. */
   metrics?: Record<string, number> | undefined;
-  /** Log `{ loss, ...metrics }` at `optimStep.step` (default: `true`). */
+  /** Best-effort log `{ loss, ...metrics }` at `optimStep.step` (default: `true`). */
   log?: boolean | undefined;
 }
 
@@ -345,6 +347,7 @@ export interface StepResult {
   step: number;
   loss: number;
   gradNorm: number | null;
+  /** Server-side `forwardBackward` loss diagnostics (e.g. `tokenAccuracy`, `marginMean`, `klRef`). */
   metrics: ForwardBackwardOutput["metrics"];
   forwardBackward: ForwardBackwardOutput;
   optimStep: OptimStepOutput;
@@ -603,7 +606,7 @@ export class Trainer {
     return this.#submit("optim_step", () => toOptimStep(adamW), (r) => strip(r as OptimStepResult));
   }
 
-  /** Pipelines `forwardBackward` + `optimStep`, awaits both, optionally logs metrics at `optimStep.step`, and returns a `StepResult`. */
+  /** Pipelines `forwardBackward` + `optimStep`, awaits both, optionally logs metrics (best-effort) at `optimStep.step`, and returns a `StepResult`. */
   async trainStep(data: readonly DatumInput[], options: StepOptions): Promise<StepResult> {
     const fb = this.forwardBackward(
       data,
@@ -613,7 +616,11 @@ export class Trainer {
     const opt = this.optimStep(options.optim);
     const [fbRes, optRes] = await Promise.all([fb.result(), opt.result()]);
     if (options.log ?? true) {
-      await this.logMetrics(optRes.step, { loss: fbRes.loss, ...(options.metrics ?? {}) });
+      try {
+        await this.logMetrics(optRes.step, { loss: fbRes.loss, ...(options.metrics ?? {}) });
+      } catch {
+        // Best-effort telemetry: never fail a completed optimizer step.
+      }
     }
     return {
       step: optRes.step,

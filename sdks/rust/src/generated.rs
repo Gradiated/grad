@@ -1221,14 +1221,17 @@ string_enum! {
 pub struct HfColumnMapping {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages: Option<String>,
+    /// System prompt column; prepended to messages or combined with prompt/completion into messages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion: Option<String>,
+    /// Alpaca-style secondary input (appended to prompt when both are strings, or mapped to prompt/record input).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+    /// Output column (mapped to completion unless completion is also set, or preserved as structured record output).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1249,6 +1252,7 @@ pub struct HfColumnMapping {
     pub negatives: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scores: Option<String>,
+    /// Numeric or boolean label column mapped into scores.label when scores is not explicitly set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

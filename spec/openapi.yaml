@@ -1410,6 +1410,7 @@ components:
           minLength: 1
           maxLength: 128
           pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+          description: System prompt column; prepended to messages or combined with prompt/completion into messages.
         prompt:
           type: string
           minLength: 1
@@ -1425,11 +1426,13 @@ components:
           minLength: 1
           maxLength: 128
           pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+          description: Alpaca-style secondary input (appended to prompt when both are strings, or mapped to prompt/record input).
         output:
           type: string
           minLength: 1
           maxLength: 128
           pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+          description: Output column (mapped to completion unless completion is also set, or preserved as structured record output).
         chosen:
           type: string
           minLength: 1
@@ -1480,6 +1483,7 @@ components:
           minLength: 1
           maxLength: 128
           pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+          description: Numeric or boolean label column mapped into scores.label when scores is not explicitly set.
         id:
           type: string
           minLength: 1

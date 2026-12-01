@@ -1455,11 +1455,14 @@ const (
 
 // HFColumnMapping is generated from the OpenAPI schema.
 type HFColumnMapping struct {
-	Messages       *string `json:"messages,omitempty"`
-	System         *string `json:"system,omitempty"`
-	Prompt         *string `json:"prompt,omitempty"`
-	Completion     *string `json:"completion,omitempty"`
-	Input          *string `json:"input,omitempty"`
+	Messages *string `json:"messages,omitempty"`
+	// System System prompt column; prepended to messages or combined with prompt/completion into messages.
+	System     *string `json:"system,omitempty"`
+	Prompt     *string `json:"prompt,omitempty"`
+	Completion *string `json:"completion,omitempty"`
+	// Input Alpaca-style secondary input (appended to prompt when both are strings, or mapped to prompt/record input).
+	Input *string `json:"input,omitempty"`
+	// Output Output column (mapped to completion unless completion is also set, or preserved as structured record output).
 	Output         *string `json:"output,omitempty"`
 	Chosen         *string `json:"chosen,omitempty"`
 	Rejected       *string `json:"rejected,omitempty"`
@@ -1470,10 +1473,11 @@ type HFColumnMapping struct {
 	Positive       *string `json:"positive,omitempty"`
 	Negatives      *string `json:"negatives,omitempty"`
 	Scores         *string `json:"scores,omitempty"`
-	Label          *string `json:"label,omitempty"`
-	ID             *string `json:"id,omitempty"`
-	GroupID        *string `json:"group_id,omitempty"`
-	SessionID      *string `json:"session_id,omitempty"`
+	// Label Numeric or boolean label column mapped into scores.label when scores is not explicitly set.
+	Label     *string `json:"label,omitempty"`
+	ID        *string `json:"id,omitempty"`
+	GroupID   *string `json:"group_id,omitempty"`
+	SessionID *string `json:"session_id,omitempty"`
 }
 
 // ImportJob is generated from the OpenAPI schema.

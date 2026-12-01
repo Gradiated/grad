@@ -39,27 +39,16 @@ export interface FromHfOptions extends WaitOptions {
   revision?: string;
   limit?: number;
   connector?: Connector;
-  /** Column mapping (also accepted at the top level: `prompt: "data.question"`). */
+  /** Column mapping (common shorthands are also accepted at the top level; full 19-field mapping goes in `columns`). */
   columns?: HfColumnMapping;
   messages?: string;
-  system?: string;
   prompt?: string;
   completion?: string;
-  input?: string;
-  output?: string;
   chosen?: string;
   rejected?: string;
   answer?: string;
-  expectedOutput?: string;
-  tools?: string;
   query?: string;
   positive?: string;
-  negatives?: string;
-  scores?: string;
-  label?: string;
-  id?: string;
-  groupId?: string;
-  sessionId?: string;
   /** Map of metadata key to HF column name to preserve in each record's `metadata`. */
   metadataColumns?: Record<string, string>;
   /** Preserve all unmapped HF columns in each record's `metadata`. */
@@ -344,27 +333,7 @@ const importFile = async (core: Core, name: string, path: string, options: Impor
 
 const hfColumns = (options: FromHfOptions): HfColumnMapping => {
   const columns: HfColumnMapping = { ...(options.columns ?? {}) };
-  for (const key of [
-    "messages",
-    "system",
-    "prompt",
-    "completion",
-    "input",
-    "output",
-    "chosen",
-    "rejected",
-    "answer",
-    "expectedOutput",
-    "tools",
-    "query",
-    "positive",
-    "negatives",
-    "scores",
-    "label",
-    "id",
-    "groupId",
-    "sessionId",
-  ] as const) {
+  for (const key of ["messages", "prompt", "completion", "chosen", "rejected", "answer", "query", "positive"] as const) {
     const value = options[key];
     if (value !== undefined) columns[key] = value;
   }

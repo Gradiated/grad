@@ -849,10 +849,13 @@ export interface GpuInfo {
 
 export interface HfColumnMapping {
   messages?: string | undefined;
+  /** System prompt column; prepended to messages or combined with prompt/completion into messages. */
   system?: string | undefined;
   prompt?: string | undefined;
   completion?: string | undefined;
+  /** Alpaca-style secondary input (appended to prompt when both are strings, or mapped to prompt/record input). */
   input?: string | undefined;
+  /** Output column (mapped to completion unless completion is also set, or preserved as structured record output). */
   output?: string | undefined;
   chosen?: string | undefined;
   rejected?: string | undefined;
@@ -863,6 +866,7 @@ export interface HfColumnMapping {
   positive?: string | undefined;
   negatives?: string | undefined;
   scores?: string | undefined;
+  /** Numeric or boolean label column mapped into scores.label when scores is not explicitly set. */
   label?: string | undefined;
   id?: string | undefined;
   groupId?: string | undefined;

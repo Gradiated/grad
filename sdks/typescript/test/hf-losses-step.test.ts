@@ -102,18 +102,20 @@ describe("HF column mapping expansion, promoted losses, and trainer.trainStep", 
     const { grad } = makeGrad(server);
     await grad.datasets.fromHf("org/nested", {
       name: "hf-nested",
-      system: "data.system",
       prompt: "data.question",
-      input: "data.input",
-      output: "data.output",
-      expectedOutput: "data.gold",
-      tools: "meta.tools",
-      negatives: "ret.negs",
-      scores: "rm.scores",
-      label: "rm.label",
-      id: "meta.id",
-      groupId: "meta.group_id",
-      sessionId: "meta.session_id",
+      columns: {
+        system: "data.system",
+        input: "data.input",
+        output: "data.output",
+        expectedOutput: "data.gold",
+        tools: "meta.tools",
+        negatives: "ret.negs",
+        scores: "rm.scores",
+        label: "rm.label",
+        id: "meta.id",
+        groupId: "meta.group_id",
+        sessionId: "meta.session_id",
+      },
     });
 
     const importCall = server.calls.find((c) => c.url.pathname.endsWith("/imports"));
@@ -274,11 +276,17 @@ describe("HF column mapping expansion, promoted losses, and trainer.trainStep", 
     expect(logged).toEqual([{ step: 1, metrics: { loss: 1.25, reward: 0.8 } }]);
 
     const res2 = await trainer.trainStep(data, {
-      loss: losses.crossEntropy(),
       optim: optim.adamW({ lr: 1e-4 }),
       log: false,
     });
     expect(res2.step).toBe(2);
     expect(logged).toHaveLength(1);
+
+    // Best-effort telemetry: a failing /metrics POST never fails a completed step
+    server.on("POST", "/v1/trainers/trn_step/metrics", () => json({ detail: "down" }, 503));
+    const res3 = await trainer.trainStep(data, {
+      optim: optim.adamW({ lr: 1e-4 }),
+    });
+    expect(res3.step).toBe(3);
   });
 });

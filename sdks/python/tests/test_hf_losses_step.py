@@ -278,27 +278,42 @@ class TrainerStepHelperTests(unittest.TestCase):
         self.assertEqual(len(metrics_calls), 1)
         self.assertEqual(metrics_calls[0], {"step": 1, "metrics": {"loss": 1.5, "mean_reward": 0.75}})
 
-        # log=False skips /metrics
+        # log=False skips /metrics and loss defaults to CrossEntropy()
         res2 = trainer.train_step(
             batch,
-            loss=losses.CrossEntropy(),
             optim=optim.AdamW(lr=1e-4),
             log=False,
         )
         self.assertEqual(res2.step, 2)
         self.assertEqual(len(metrics_calls), 1)
 
-        # Async counterpart
+        # Async counterpart (also with default loss)
         res3 = asyncio.run(
             trainer.train_step_async(
                 batch,
-                loss=losses.CrossEntropy(),
                 optim=optim.AdamW(lr=1e-4),
                 metrics={"acc": 0.9},
             )
         )
         self.assertEqual(res3.step, 3)
         self.assertEqual(metrics_calls[-1], {"step": 3, "metrics": {"loss": 1.5, "acc": 0.9}})
+
+        # Transient /metrics failure never crashes a completed step
+        def flaky_metrics(sent: Any) -> Any:
+            if sent.method == "POST" and sent.path.endswith("/metrics"):
+                return json_reply({"detail": "unavailable"}, 503)
+            return handler(sent)
+
+        sender.handler = flaky_metrics
+        res4 = trainer.train_step(batch, optim=optim.AdamW(lr=1e-4))
+        self.assertEqual(res4.step, 4)
+
+        # Empty RL Batch fails cleanly before submitting optim_step
+        empty_batch = grad._rl.Batch([], temperature=1.0)
+        with self.assertRaisesRegex(ValueError, "empty Batch"):
+            trainer.train_step(empty_batch, optim=optim.AdamW(lr=1e-4))
+        with self.assertRaisesRegex(ValueError, "empty Batch"):
+            asyncio.run(trainer.train_step_async(empty_batch, optim=optim.AdamW(lr=1e-4)))
 
 
 class ExpandedHfColumnsClientTests(unittest.TestCase):
@@ -347,18 +362,20 @@ class ExpandedHfColumnsClientTests(unittest.TestCase):
         client.datasets.from_hf(
             "org/custom",
             name="custom-ds",
-            system="data.sys",
             prompt="data.question",
-            input="data.ctx",
-            output="data.out",
-            expected_output="data.gold",
-            tools="meta.tools",
-            negatives="ret.negs",
-            scores="rm.scores",
-            label="rm.label",
-            id="meta.id",
-            group_id="meta.gid",
-            session_id="meta.sid",
+            columns={
+                "system": "data.sys",
+                "input": "data.ctx",
+                "output": "data.out",
+                "expected_output": "data.gold",
+                "tools": "meta.tools",
+                "negatives": "ret.negs",
+                "scores": "rm.scores",
+                "label": "rm.label",
+                "id": "meta.id",
+                "group_id": "meta.gid",
+                "session_id": "meta.sid",
+            },
             wait=False,
         )
         cols = seen[0]["source"]["columns"]

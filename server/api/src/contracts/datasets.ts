@@ -255,11 +255,20 @@ export const HfColumnPathSchema = z
 export const HfColumnMappingSchema = z
   .strictObject({
     messages: HfColumnPathSchema.optional(),
-    system: HfColumnPathSchema.optional(),
+    system: HfColumnPathSchema.optional().openapi({
+      description:
+        "System prompt column; prepended to messages or combined with prompt/completion into messages.",
+    }),
     prompt: HfColumnPathSchema.optional(),
     completion: HfColumnPathSchema.optional(),
-    input: HfColumnPathSchema.optional(),
-    output: HfColumnPathSchema.optional(),
+    input: HfColumnPathSchema.optional().openapi({
+      description:
+        "Alpaca-style secondary input (appended to prompt when both are strings, or mapped to prompt/record input).",
+    }),
+    output: HfColumnPathSchema.optional().openapi({
+      description:
+        "Output column (mapped to completion unless completion is also set, or preserved as structured record output).",
+    }),
     chosen: HfColumnPathSchema.optional(),
     rejected: HfColumnPathSchema.optional(),
     answer: HfColumnPathSchema.optional(),
@@ -269,7 +278,10 @@ export const HfColumnMappingSchema = z
     positive: HfColumnPathSchema.optional(),
     negatives: HfColumnPathSchema.optional(),
     scores: HfColumnPathSchema.optional(),
-    label: HfColumnPathSchema.optional(),
+    label: HfColumnPathSchema.optional().openapi({
+      description:
+        "Numeric or boolean label column mapped into scores.label when scores is not explicitly set.",
+    }),
     id: HfColumnPathSchema.optional(),
     group_id: HfColumnPathSchema.optional(),
     session_id: HfColumnPathSchema.optional(),

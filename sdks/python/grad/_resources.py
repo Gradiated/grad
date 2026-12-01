@@ -244,24 +244,13 @@ class Datasets(_Resource):
         revision: str | None = None,
         columns: Mapping[str, str] | None = None,
         messages: str | None = None,
-        system: str | None = None,
         prompt: str | None = None,
         completion: str | None = None,
-        input: str | None = None,
-        output: str | None = None,
         answer: str | None = None,
-        expected_output: str | None = None,
         chosen: str | None = None,
         rejected: str | None = None,
-        tools: str | None = None,
         query: str | None = None,
         positive: str | None = None,
-        negatives: str | None = None,
-        scores: str | None = None,
-        label: str | None = None,
-        id: str | None = None,
-        group_id: str | None = None,
-        session_id: str | None = None,
         metadata_columns: Mapping[str, str] | Sequence[str] | None = None,
         keep_extra_metadata: bool = False,
         limit: int | None = None,
@@ -276,11 +265,12 @@ class Datasets(_Resource):
         For gated or private datasets pass ``secret=client.secrets.get("hf-token")``: the worker
         receives the token from the workspace secret store, never from this process.
 
-        Column mappings (``messages=``, ``system=``, ``prompt=``, ``completion=``, ``input=``,
-        ``output=``, ``answer=``/``expected_output=``, ``chosen=``/``rejected=``, ``tools=``,
-        ``query=``/``positive=``/``negatives=``, ``scores=``, ``label=``, ``id=``, ``group_id=``,
-        ``session_id=``) accept top-level names or dotted nested paths (e.g. ``"data.question"``).
-        When omitted, standard ShareGPT/OpenHermes, Alpaca, and QA/Math layouts are auto-detected.
+        Common column shorthands (``messages=``, ``prompt=``, ``completion=``, ``answer=``,
+        ``chosen=``/``rejected=``, ``query=``/``positive=``) and the full ``columns={...}`` mapping
+        (also supporting ``system``, ``input``, ``output``, ``expected_output``, ``tools``,
+        ``negatives``, ``scores``, ``label``, ``id``, ``group_id``, ``session_id``) accept top-level
+        column names or dotted nested paths (e.g. ``"data.question"``). When omitted, standard
+        ShareGPT/OpenHermes, Alpaca, and QA/Math layouts are auto-detected.
         Pass ``metadata_columns={"key": "column"}`` (or a list of column names) to preserve
         specific non-native columns in ``record["metadata"]``, or ``keep_extra_metadata=True``
         to preserve all unmapped columns. ``subset`` is an alias of ``config``. The dataset name
@@ -297,24 +287,13 @@ class Datasets(_Resource):
             columns=columns,
             column_kwargs={
                 "messages": messages,
-                "system": system,
                 "prompt": prompt,
                 "completion": completion,
-                "input": input,
-                "output": output,
                 "answer": answer,
-                "expected_output": expected_output,
                 "chosen": chosen,
                 "rejected": rejected,
-                "tools": tools,
                 "query": query,
                 "positive": positive,
-                "negatives": negatives,
-                "scores": scores,
-                "label": label,
-                "id": id,
-                "group_id": group_id,
-                "session_id": session_id,
             },
             metadata_columns=metadata_columns,
             keep_extra_metadata=keep_extra_metadata,

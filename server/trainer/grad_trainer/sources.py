@@ -34,18 +34,7 @@ HF_MAPPABLE = (*NATIVE_FIELDS, *HF_FIELD_ALIASES, *HF_EXTRA_FIELDS)
 
 _COL_PATH_RE = re.compile(r"^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$")
 
-_LABEL_STRINGS: dict[str, float] = {
-    "true": 1.0,
-    "yes": 1.0,
-    "desirable": 1.0,
-    "chosen": 1.0,
-    "positive": 1.0,
-    "false": 0.0,
-    "no": 0.0,
-    "undesirable": 0.0,
-    "rejected": 0.0,
-    "negative": 0.0,
-}
+_LABEL_BOOLS: dict[str, float] = {"true": 1.0, "false": 0.0}
 
 _AUX_HF_FIELDS = (
     "id",
@@ -107,8 +96,8 @@ def _coerce_label(value: Any) -> float | None:
         return f if math.isfinite(f) else None
     if isinstance(value, str):
         low = value.strip().lower()
-        if low in _LABEL_STRINGS:
-            return _LABEL_STRINGS[low]
+        if low in _LABEL_BOOLS:
+            return _LABEL_BOOLS[low]
         try:
             f = float(low)
             return f if math.isfinite(f) else None
