@@ -12,6 +12,7 @@ import os
 import posixpath
 import re
 import shutil
+import struct
 import tarfile
 import tempfile
 import time
@@ -88,6 +89,16 @@ async def default_command_runner(
             pass
         stdout_b, stderr_b = await proc.communicate()
         rc = 124
+    except asyncio.CancelledError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            await proc.wait()
+        except Exception:
+            pass
+        raise
 
     return CommandResult(
         returncode=rc,
@@ -327,8 +338,550 @@ def validate_compose_yaml(
     return services
 
 
+_PREFERRED_PRIMARY_SERVICES: tuple[str, ...] = ("main", "client", "app")
+_BRIDGE_FRAME_HEADER = struct.Struct("!IBI")
+_FRAME_OPEN = 1
+_FRAME_DATA = 2
+_FRAME_CLOSE = 3
+
+_PY_BRIDGE_SCRIPT = r"""
+import socket, struct, sys, threading
+HDR = struct.Struct("!IBI")
+OPEN, DATA, CLOSE = 1, 2, 3
+out_lock, conns_lock, conns, next_id = threading.Lock(), threading.Lock(), {}, 1
+stdin_buf, stdout_buf = sys.stdin.buffer, sys.stdout.buffer
+def send_frame(cid, kind, payload=b""):
+    with out_lock:
+        try:
+            stdout_buf.write(HDR.pack(cid, kind, len(payload)))
+            if payload:
+                stdout_buf.write(payload)
+            stdout_buf.flush()
+        except Exception:
+            pass
+def read_exact(n):
+    chunks, rem = [], n
+    while rem > 0:
+        c = stdin_buf.read(rem)
+        if not c:
+            return None
+        chunks.append(c)
+        rem -= len(c)
+    return b"".join(chunks)
+def handle_client(cid, sock):
+    try:
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            send_frame(cid, DATA, data)
+    except Exception:
+        pass
+    finally:
+        with conns_lock:
+            conns.pop(cid, None)
+        try:
+            sock.close()
+        except Exception:
+            pass
+        send_frame(cid, CLOSE)
+def host_reader():
+    while True:
+        hdr = read_exact(HDR.size)
+        if hdr is None:
+            break
+        cid, kind, length = HDR.unpack(hdr)
+        payload = read_exact(length) if length else b""
+        if payload is None:
+            break
+        with conns_lock:
+            sock = conns.get(cid)
+        if kind == DATA and sock is not None:
+            try:
+                sock.sendall(payload)
+            except Exception:
+                with conns_lock:
+                    conns.pop(cid, None)
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                send_frame(cid, CLOSE)
+        elif kind == CLOSE and sock is not None:
+            with conns_lock:
+                conns.pop(cid, None)
+            try:
+                sock.close()
+            except Exception:
+                pass
+    with conns_lock:
+        for sock in list(conns.values()):
+            try:
+                sock.close()
+            except Exception:
+                pass
+        conns.clear()
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(64)
+sys.stderr.write(f"READY {srv.getsockname()[1]}\n")
+sys.stderr.flush()
+threading.Thread(target=host_reader, daemon=True).start()
+try:
+    while True:
+        client, _ = srv.accept()
+        with conns_lock:
+            cid = next_id
+            next_id += 1
+            conns[cid] = client
+        send_frame(cid, OPEN)
+        threading.Thread(target=handle_client, args=(cid, client), daemon=True).start()
+except Exception:
+    pass
+finally:
+    try:
+        srv.close()
+    except Exception:
+        pass
+"""
+
+_NODE_BRIDGE_SCRIPT = r"""
+const net = require("net");
+const OPEN = 1, DATA = 2, CLOSE = 3;
+const conns = new Map();
+let nextId = 1;
+function sendFrame(cid, kind, payload) {
+  const buf = payload ? Buffer.from(payload) : Buffer.alloc(0);
+  const hdr = Buffer.alloc(9);
+  hdr.writeUInt32BE(cid, 0);
+  hdr.writeUInt8(kind, 4);
+  hdr.writeUInt32BE(buf.length, 5);
+  try {
+    process.stdout.write(hdr);
+    if (buf.length > 0) process.stdout.write(buf);
+  } catch (_) {}
+}
+let pending = Buffer.alloc(0);
+process.stdin.on("data", (chunk) => {
+  pending = Buffer.concat([pending, chunk]);
+  while (pending.length >= 9) {
+    const cid = pending.readUInt32BE(0);
+    const kind = pending.readUInt8(4);
+    const len = pending.readUInt32BE(5);
+    if (pending.length < 9 + len) break;
+    const payload = pending.subarray(9, 9 + len);
+    pending = pending.subarray(9 + len);
+    const sock = conns.get(cid);
+    if (kind === DATA && sock) {
+      try { sock.write(payload); } catch (_) { conns.delete(cid); sock.destroy(); sendFrame(cid, CLOSE); }
+    } else if (kind === CLOSE && sock) {
+      conns.delete(cid);
+      sock.end();
+    }
+  }
+});
+process.stdin.on("end", () => {
+  for (const sock of conns.values()) sock.destroy();
+  conns.clear();
+  process.exit(0);
+});
+const srv = net.createServer((client) => {
+  const cid = nextId++;
+  conns.set(cid, client);
+  sendFrame(cid, OPEN);
+  client.on("data", (data) => sendFrame(cid, DATA, data));
+  client.on("error", () => {});
+  client.on("close", () => {
+    if (conns.delete(cid)) sendFrame(cid, CLOSE);
+  });
+});
+srv.listen(0, "127.0.0.1", () => {
+  process.stderr.write(`READY ${srv.address().port}\n`);
+});
+"""
+
+_PERL_BRIDGE_SCRIPT = r"""
+use strict;
+use warnings;
+use IO::Socket::INET;
+use IO::Select;
+binmode(STDIN);
+binmode(STDOUT);
+select(STDOUT); $| = 1;
+select(STDERR); $| = 1;
+my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Proto => 'tcp', Listen => 64, ReuseAddr => 1) or die $!;
+print STDERR "READY " . $srv->sockport() . "\n";
+my $sel = IO::Select->new($srv, \*STDIN);
+my %conns;
+my %fd_to_cid;
+my $next_id = 1;
+my $inbuf = '';
+sub send_frame {
+    my ($cid, $kind, $payload) = @_;
+    $payload = '' unless defined $payload;
+    print STDOUT pack('NCN', $cid, $kind, length($payload)) . $payload;
+}
+while (1) {
+    my @ready = $sel->can_read();
+    for my $fh (@ready) {
+        if ($fh == $srv) {
+            my $c = $srv->accept() or next;
+            $c->blocking(0);
+            my $cid = $next_id++;
+            $conns{$cid} = $c;
+            $fd_to_cid{fileno($c)} = $cid;
+            $sel->add($c);
+            send_frame($cid, 1, '');
+        } elsif ($fh == \*STDIN) {
+            my $chunk = '';
+            my $n = sysread(STDIN, $chunk, 65536);
+            if (!defined($n) || $n == 0) {
+                exit 0;
+            }
+            $inbuf .= $chunk;
+            while (length($inbuf) >= 9) {
+                my ($cid, $kind, $len) = unpack('NCN', substr($inbuf, 0, 9));
+                last if length($inbuf) < 9 + $len;
+                my $payload = substr($inbuf, 9, $len);
+                substr($inbuf, 0, 9 + $len, '');
+                my $c = $conns{$cid};
+                next unless $c;
+                if ($kind == 2) {
+                    my $off = 0;
+                    while ($off < length($payload)) {
+                        my $w = syswrite($c, $payload, length($payload) - $off, $off);
+                        if (!defined($w)) {
+                            $sel->remove($c);
+                            delete $fd_to_cid{fileno($c)};
+                            delete $conns{$cid};
+                            close($c);
+                            send_frame($cid, 3, '');
+                            last;
+                        }
+                        $off += $w;
+                    }
+                } elsif ($kind == 3) {
+                    $sel->remove($c);
+                    delete $fd_to_cid{fileno($c)};
+                    delete $conns{$cid};
+                    close($c);
+                }
+            }
+        } else {
+            my $cid = $fd_to_cid{fileno($fh)};
+            next unless defined $cid;
+            my $data = '';
+            my $n = sysread($fh, $data, 65536);
+            if (!defined($n) || $n == 0) {
+                $sel->remove($fh);
+                delete $fd_to_cid{fileno($fh)};
+                delete $conns{$cid};
+                close($fh);
+                send_frame($cid, 3, '');
+            } else {
+                send_frame($cid, 2, $data);
+            }
+        }
+    }
+}
+"""
+
+_RUNTIME_PROBE_CMD = (
+    'for b in python3 python node perl; do '
+    'command -v "$b" >/dev/null 2>&1 && { echo "$b"; exit 0; }; '
+    'done; exit 1'
+)
+
+
+def _bridge_exec_argv(docker_bin: str, container_id: str, runtime: str) -> list[str]:
+    if runtime in ("python3", "python"):
+        return [docker_bin, "exec", "-i", container_id, runtime, "-u", "-c", _PY_BRIDGE_SCRIPT]
+    if runtime == "node":
+        return [docker_bin, "exec", "-i", container_id, "node", "-e", _NODE_BRIDGE_SCRIPT]
+    if runtime == "perl":
+        return [docker_bin, "exec", "-i", container_id, "perl", "-e", _PERL_BRIDGE_SCRIPT]
+    raise SandboxError("proxy_bridge_failed", f"Unsupported bridge runtime {runtime!r}", 500)
+
+
+class _AsyncExecProxyBridge:
+    """Async multiplexed stdio-to-TCP proxy tunnel over ``docker exec -i`` for network=none containers."""
+
+    def __init__(
+        self,
+        proc: asyncio.subprocess.Process,
+        container_port: int,
+        target_host: str,
+        target_port: int,
+    ) -> None:
+        self._proc = proc
+        self.container_port = container_port
+        self._target_host = target_host
+        self._target_port = target_port
+        self._conns: dict[int, asyncio.StreamWriter] = {}
+        self._write_lock = asyncio.Lock()
+        self._closed = False
+        self._reader_task = asyncio.create_task(self._read_loop())
+        self._pipe_tasks: set[asyncio.Task[None]] = set()
+
+    @classmethod
+    async def start(
+        cls,
+        *,
+        docker_bin: str,
+        container_id: str,
+        target_host: str,
+        target_port: int,
+        runner: CommandRunner,
+    ) -> _AsyncExecProxyBridge:
+        probe = await runner(
+            [docker_bin, "exec", container_id, "sh", "-c", _RUNTIME_PROBE_CMD],
+            None,
+            10.0,
+            None,
+        )
+        runtime = probe.stdout.decode("utf-8", errors="replace").strip().splitlines()[0].strip() if probe.stdout.strip() else ""
+        if probe.returncode != 0 or not runtime:
+            err = probe.stderr.decode("utf-8", errors="replace").strip()
+            detail = f" (stderr: {err})" if err else ""
+            raise SandboxError(
+                "proxy_bridge_failed",
+                f"No supported proxy bridge runtime (python3, python, node, perl) found inside container {container_id}{detail}",
+                500,
+            )
+
+        argv = _bridge_exec_argv(docker_bin, container_id, runtime)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+
+        stderr_lines: list[str] = []
+        container_port: int | None = None
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                raw_line = await asyncio.wait_for(proc.stderr.readline(), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
+            if not raw_line:
+                break
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if text.startswith("READY "):
+                parts = text.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    container_port = int(parts[1])
+                    break
+            if text:
+                stderr_lines.append(text)
+
+        if container_port is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                rest_err = await asyncio.wait_for(proc.stderr.read(), timeout=1.0)
+                if rest_err:
+                    stderr_lines.append(rest_err.decode("utf-8", errors="replace").strip())
+            except Exception:
+                pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            detail = "; ".join(line for line in stderr_lines if line) or "bridge exited without READY"
+            raise SandboxError(
+                "proxy_bridge_failed",
+                f"Failed to start proxy bridge ({runtime}) inside container {container_id}: {detail}",
+                500,
+            )
+
+        return cls(proc, container_port, target_host, target_port)
+
+    async def _send_frame(self, cid: int, kind: int, payload: bytes = b"") -> None:
+        if self._closed or self._proc.stdin is None:
+            return
+        async with self._write_lock:
+            if self._closed or self._proc.stdin is None:
+                return
+            try:
+                self._proc.stdin.write(_BRIDGE_FRAME_HEADER.pack(cid, kind, len(payload)))
+                if payload:
+                    self._proc.stdin.write(payload)
+                await self._proc.stdin.drain()
+            except Exception:
+                pass
+
+    async def _pipe_target_to_container(
+        self, cid: int, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            while not self._closed:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                await self._send_frame(cid, _FRAME_DATA, data)
+        except Exception:
+            pass
+        finally:
+            self._conns.pop(cid, None)
+            try:
+                writer.close()
+            except Exception:
+                pass
+            await self._send_frame(cid, _FRAME_CLOSE)
+
+    async def _read_loop(self) -> None:
+        assert self._proc.stdout is not None
+        try:
+            while not self._closed:
+                try:
+                    hdr = await self._proc.stdout.readexactly(_BRIDGE_FRAME_HEADER.size)
+                except asyncio.IncompleteReadError:
+                    break
+                cid, kind, length = _BRIDGE_FRAME_HEADER.unpack(hdr)
+                if length:
+                    try:
+                        payload = await self._proc.stdout.readexactly(length)
+                    except asyncio.IncompleteReadError:
+                        break
+                else:
+                    payload = b""
+
+                if kind == _FRAME_OPEN:
+                    try:
+                        r, w = await asyncio.wait_for(
+                            asyncio.open_connection(self._target_host, self._target_port),
+                            timeout=15.0,
+                        )
+                    except Exception:
+                        await self._send_frame(cid, _FRAME_CLOSE)
+                        continue
+                    self._conns[cid] = w
+                    task = asyncio.create_task(self._pipe_target_to_container(cid, r, w))
+                    self._pipe_tasks.add(task)
+                    task.add_done_callback(self._pipe_tasks.discard)
+                elif kind == _FRAME_DATA:
+                    writer = self._conns.get(cid)
+                    if writer is not None:
+                        try:
+                            writer.write(payload)
+                            await writer.drain()
+                        except Exception:
+                            self._conns.pop(cid, None)
+                            try:
+                                writer.close()
+                            except Exception:
+                                pass
+                            await self._send_frame(cid, _FRAME_CLOSE)
+                elif kind == _FRAME_CLOSE:
+                    writer = self._conns.pop(cid, None)
+                    if writer is not None:
+                        try:
+                            writer.close()
+                        except Exception:
+                            pass
+        except asyncio.CancelledError:
+            pass
+        finally:
+            for writer in list(self._conns.values()):
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            self._conns.clear()
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for writer in list(self._conns.values()):
+            try:
+                writer.close()
+            except Exception:
+                pass
+        self._conns.clear()
+        for task in list(self._pipe_tasks):
+            task.cancel()
+        self._reader_task.cancel()
+        if self._proc.stdin is not None:
+            try:
+                self._proc.stdin.close()
+            except Exception:
+                pass
+        try:
+            self._proc.terminate()
+            await asyncio.wait_for(self._proc.wait(), timeout=1.5)
+        except (ProcessLookupError, asyncio.TimeoutError):
+            try:
+                self._proc.kill()
+                await asyncio.wait_for(self._proc.wait(), timeout=1.5)
+            except Exception:
+                pass
+
+
 def _parse_compose_services(compose_yaml: str) -> list[str]:
     return validate_compose_yaml(compose_yaml, allow_ports=False)
+
+
+def _select_primary_service(services: list[str], explicit: str | None) -> str:
+    if explicit:
+        if explicit not in services:
+            raise SandboxError(
+                "invalid_spec",
+                f"primary_service {explicit!r} not found in compose services {services}",
+                400,
+            )
+        return explicit
+    for preferred in _PREFERRED_PRIMARY_SERVICES:
+        if preferred in services:
+            return preferred
+    return services[0]
+
+
+def _build_compose_override(
+    compose_yaml: str,
+    spec: SandboxSpec,
+    *,
+    pids_limit: int = 512,
+) -> str:
+    """Create a Compose override enforcing network isolation, host-gateway, and resource limits."""
+    parsed = yaml.safe_load(compose_yaml) or {}
+    override: dict[str, Any] = {}
+
+    raw_services = parsed.get("services")
+    if isinstance(raw_services, dict):
+        svc_overrides: dict[str, Any] = {}
+        for svc_name in raw_services:
+            cfg: dict[str, Any] = {
+                "cpus": float(spec.cpu),
+                "mem_limit": f"{spec.memory_mb}m",
+                "pids_limit": pids_limit,
+            }
+            if spec.shm_size_mb is not None:
+                cfg["shm_size"] = f"{spec.shm_size_mb}m"
+            if spec.network != "none":
+                cfg["extra_hosts"] = ["host.docker.internal:host-gateway"]
+            svc_overrides[str(svc_name)] = cfg
+        if svc_overrides:
+            override["services"] = svc_overrides
+
+    if spec.network == "none":
+        networks: dict[str, Any] = {"default": {"internal": True}}
+        raw_nets = parsed.get("networks")
+        if isinstance(raw_nets, dict):
+            for net_name in raw_nets:
+                networks[str(net_name)] = {"internal": True}
+        override["networks"] = networks
+
+    return yaml.safe_dump(override, sort_keys=False)
 
 
 def _build_internal_network_override(compose_yaml: str) -> str:
@@ -355,6 +908,7 @@ class DockerSandboxDriver(SandboxDriver):
         work_dir: Path | None = None,
         runner: CommandRunner = default_command_runner,
         proxy_advertise_host: str | None = None,
+        exec_bridge_factory: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         self.docker_bin = docker_bin
         self.work_dir = work_dir or Path(
@@ -364,8 +918,10 @@ class DockerSandboxDriver(SandboxDriver):
         self.proxy_advertise_host = proxy_advertise_host or os.environ.get(
             "GRAD_SANDBOX_DOCKER_PROXY_HOST", "host.docker.internal"
         )
+        self._exec_bridge_factory = exec_bridge_factory
         self._snapshots: dict[str, dict[str, Any]] = {}
         self._build_locks: dict[str, asyncio.Lock] = {}
+        self._proxy_bridges: dict[str, list[Any]] = {}
 
     async def is_available(self) -> bool:
         if self.runner is default_command_runner and shutil.which(self.docker_bin) is None:
@@ -432,6 +988,9 @@ class DockerSandboxDriver(SandboxDriver):
             "no-new-privileges:true",
         ]
 
+        if spec.shm_size_mb is not None:
+            cmd.extend(["--shm-size", f"{spec.shm_size_mb}m"])
+
         for k, v in spec.labels.items():
             cmd.extend(["--label", f"grad.user.{_sanitize_name(k)}={v}"])
 
@@ -439,6 +998,7 @@ class DockerSandboxDriver(SandboxDriver):
             cmd.extend(["--network", "none"])
         elif spec.network in ("full", "bridge"):
             cmd.extend(["--network", "bridge"])
+            cmd.extend(["--add-host", "host.docker.internal:host-gateway"])
         else:
             raise SandboxError(
                 "unsupported_network_mode",
@@ -458,13 +1018,30 @@ class DockerSandboxDriver(SandboxDriver):
         cmd.extend(
             [
                 "-c",
-                'mkdir -p "$1" && trap "exit 0" TERM INT; while :; do sleep 3600 & wait $!; done',
+                '(mkdir -p "$1" 2>/dev/null || true) && trap "exit 0" TERM INT; while :; do sleep 3600 & wait $!; done',
                 "--",
                 spec.workdir,
             ]
         )
 
-        res = await self.runner(cmd, None, 120.0, None)
+        try:
+            res = await self.runner(cmd, None, 120.0, None)
+        except BaseException:
+            try:
+                await asyncio.shield(
+                    self.runner([self.docker_bin, "rm", "-f", container_name], None, 15.0, None)
+                )
+            except Exception:
+                pass
+            if built_image and not cached_image:
+                try:
+                    await asyncio.shield(
+                        self.runner([self.docker_bin, "rmi", "-f", built_image], None, 30.0, None)
+                    )
+                except Exception:
+                    pass
+            raise
+
         if res.returncode != 0:
             if built_image and not cached_image:
                 await self.runner([self.docker_bin, "rmi", "-f", built_image], None, 30.0, None)
@@ -565,13 +1142,7 @@ class DockerSandboxDriver(SandboxDriver):
     async def _create_compose(self, sandbox_id: str, spec: SandboxSpec) -> SandboxHandle:
         assert spec.compose_yaml is not None
         services = _parse_compose_services(spec.compose_yaml)
-        primary = spec.primary_service or services[0]
-        if primary not in services:
-            raise SandboxError(
-                "invalid_spec",
-                f"primary_service {primary!r} not found in compose services {services}",
-                400,
-            )
+        primary = _select_primary_service(services, spec.primary_service)
 
         project_name = f"grad_sbx_{_sanitize_name(sandbox_id)}"
         project_dir = self.work_dir / "compose" / _sanitize_name(sandbox_id)
@@ -597,13 +1168,12 @@ class DockerSandboxDriver(SandboxDriver):
             compose_file.write_text(spec.compose_yaml, encoding="utf-8")
 
             compose_files = ["-f", str(compose_file)]
-            if spec.network == "none":
-                override_file = project_dir / "docker-compose.grad-override.yml"
-                override_file.write_text(
-                    _build_internal_network_override(spec.compose_yaml),
-                    encoding="utf-8",
-                )
-                compose_files.extend(["-f", str(override_file)])
+            override_file = project_dir / "docker-compose.grad-override.yml"
+            override_file.write_text(
+                _build_compose_override(spec.compose_yaml, spec),
+                encoding="utf-8",
+            )
+            compose_files.extend(["-f", str(override_file)])
 
             up_cmd = [
                 self.docker_bin,
@@ -634,6 +1204,35 @@ class DockerSandboxDriver(SandboxDriver):
                     500,
                 )
 
+            if spec.workdir:
+                mk_res = await self.runner(
+                    [
+                        self.docker_bin,
+                        "compose",
+                        "-p",
+                        project_name,
+                        *compose_files,
+                        "exec",
+                        "-T",
+                        "-u",
+                        "0",
+                        primary,
+                        "mkdir",
+                        "-p",
+                        spec.workdir,
+                    ],
+                    None,
+                    15.0,
+                    str(project_dir),
+                )
+                if mk_res.returncode != 0:
+                    err = mk_res.stderr.decode("utf-8", errors="replace").strip()
+                    raise SandboxError(
+                        "compose_workdir_failed",
+                        f"Failed to create workdir {spec.workdir!r} in Compose primary service {primary!r}: {err}",
+                        500,
+                    )
+
             return SandboxHandle(
                 sandbox_id=sandbox_id,
                 driver=self.name,
@@ -648,23 +1247,28 @@ class DockerSandboxDriver(SandboxDriver):
                     "container_id": primary_cid,
                 },
             )
-        except Exception:
-            await self.runner(
-                [
-                    self.docker_bin,
-                    "compose",
-                    "-p",
-                    project_name,
-                    "down",
-                    "-v",
-                    "--remove-orphans",
-                    "--rmi",
-                    "local",
-                ],
-                None,
-                30.0,
-                str(project_dir),
-            )
+        except BaseException:
+            try:
+                await asyncio.shield(
+                    self.runner(
+                        [
+                            self.docker_bin,
+                            "compose",
+                            "-p",
+                            project_name,
+                            "down",
+                            "-v",
+                            "--remove-orphans",
+                            "--rmi",
+                            "local",
+                        ],
+                        None,
+                        30.0,
+                        str(project_dir),
+                    )
+                )
+            except Exception:
+                pass
             shutil.rmtree(project_dir, ignore_errors=True)
             raise
 
@@ -719,7 +1323,7 @@ class DockerSandboxDriver(SandboxDriver):
     async def read_file(self, handle: SandboxHandle, path: str) -> bytes:
         path = validate_abs_path(path, "path")
         cid = str(handle.metadata["container_id"])
-        res = await self.runner([self.docker_bin, "cp", f"{cid}:{path}", "-"], None, 60.0, None)
+        res = await self.runner([self.docker_bin, "cp", "-L", f"{cid}:{path}", "-"], None, 60.0, None)
         if res.returncode != 0:
             err = res.stderr.decode("utf-8", errors="replace").lower()
             if "no such" in err or "could not find" in err or "not found" in err:
@@ -746,13 +1350,20 @@ class DockerSandboxDriver(SandboxDriver):
         if not filename:
             raise SandboxError("invalid_path", "path must reference a file, not a directory", 400)
 
-        # Ensure parent directory exists
-        await self.runner(
-            [self.docker_bin, "exec", cid, "mkdir", "-p", parent_dir],
-            None,
-            15.0,
-            None,
-        )
+        if parent_dir != "/":
+            mk_res = await self.runner(
+                [self.docker_bin, "exec", "-u", "0", cid, "mkdir", "-p", parent_dir],
+                None,
+                15.0,
+                None,
+            )
+            if mk_res.returncode != 0:
+                err = mk_res.stderr.decode("utf-8", errors="replace").strip()
+                raise SandboxError(
+                    "file_write_failed",
+                    f"Failed to create parent directory {parent_dir!r} in sandbox: {err}",
+                    500,
+                )
 
         tar_payload = single_file_tar(filename, data)
         res = await self.runner(
@@ -765,6 +1376,14 @@ class DockerSandboxDriver(SandboxDriver):
             err = res.stderr.decode("utf-8", errors="replace").strip()
             raise SandboxError("file_write_failed", f"docker cp write failed: {err}", 500)
 
+        if parent_dir.startswith("/logs/verifier") or parent_dir == "/logs":
+            await self.runner(
+                [self.docker_bin, "exec", "-u", "0", cid, "chmod", "-R", "a+rwX", parent_dir],
+                None,
+                15.0,
+                None,
+            )
+
     async def upload_archive(
         self, handle: SandboxHandle, dest: str, tar_gz_bytes: bytes
     ) -> None:
@@ -772,12 +1391,20 @@ class DockerSandboxDriver(SandboxDriver):
         safe_tar = validate_tar_gz(tar_gz_bytes)
         cid = str(handle.metadata["container_id"])
 
-        await self.runner(
-            [self.docker_bin, "exec", cid, "mkdir", "-p", dest],
+        mk_res = await self.runner(
+            [self.docker_bin, "exec", "-u", "0", cid, "mkdir", "-p", dest],
             None,
             15.0,
             None,
         )
+        if mk_res.returncode != 0:
+            err = mk_res.stderr.decode("utf-8", errors="replace").strip()
+            raise SandboxError(
+                "archive_upload_failed",
+                f"Failed to create destination directory {dest!r} in sandbox: {err}",
+                500,
+            )
+
         res = await self.runner(
             [self.docker_bin, "cp", "-", f"{cid}:{dest}"],
             safe_tar,
@@ -788,12 +1415,20 @@ class DockerSandboxDriver(SandboxDriver):
             err = res.stderr.decode("utf-8", errors="replace").strip()
             raise SandboxError("archive_upload_failed", f"docker cp upload failed: {err}", 500)
 
+        perm_mode = "a+rwX" if (dest == "/logs/verifier" or dest.startswith("/logs/verifier/")) else "a+rX"
+        await self.runner(
+            [self.docker_bin, "exec", "-u", "0", cid, "chmod", "-R", perm_mode, dest],
+            None,
+            15.0,
+            None,
+        )
+
     async def download_archive(self, handle: SandboxHandle, src: str) -> bytes:
         src = validate_abs_path(src, "src")
         cid = str(handle.metadata["container_id"])
 
         res = await self.runner(
-            [self.docker_bin, "cp", f"{cid}:{src}", "-"],
+            [self.docker_bin, "cp", "-L", f"{cid}:{src}", "-"],
             None,
             120.0,
             None,
@@ -878,9 +1513,42 @@ class DockerSandboxDriver(SandboxDriver):
         route: ProxyRoute,
         proxy_manager: ProxyManager,
     ) -> str:
+        if handle.spec.network == "none":
+            port = await proxy_manager.ensure_tcp_server()
+            target_host = (
+                "127.0.0.1"
+                if proxy_manager.bind_host in ("0.0.0.0", "::", "")
+                else proxy_manager.bind_host
+            )
+            cid = str(handle.metadata["container_id"])
+            if self._exec_bridge_factory is not None:
+                bridge = await self._exec_bridge_factory(
+                    docker_bin=self.docker_bin,
+                    container_id=cid,
+                    target_host=target_host,
+                    target_port=port,
+                    runner=self.runner,
+                )
+            else:
+                bridge = await _AsyncExecProxyBridge.start(
+                    docker_bin=self.docker_bin,
+                    container_id=cid,
+                    target_host=target_host,
+                    target_port=port,
+                    runner=self.runner,
+                )
+            self._proxy_bridges.setdefault(handle.sandbox_id, []).append(bridge)
+            return f"http://127.0.0.1:{bridge.container_port}/p/{route.route_secret}"
+
         return await proxy_manager.tcp_sandbox_url(route, host_override=self.proxy_advertise_host)
 
     async def destroy(self, handle: SandboxHandle) -> None:
+        bridges = self._proxy_bridges.pop(handle.sandbox_id, [])
+        for bridge in bridges:
+            try:
+                await bridge.close()
+            except Exception:
+                pass
         mode = handle.metadata.get("mode", "single")
         if mode == "compose":
             project_name = str(handle.metadata.get("project_name", ""))

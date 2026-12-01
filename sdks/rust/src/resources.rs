@@ -2349,9 +2349,160 @@ fn is_sensitive_env_file(name: &str) -> bool {
 }
 
 const MAX_ENV_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ENV_UNPACK_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Parsed `.dockerignore` rule set supporting comments, `!` negation, `*`, `?`, and `**`.
+#[derive(Debug, Clone, Default)]
+struct DockerIgnore {
+    rules: Vec<DockerIgnoreRule>,
+}
+
+#[derive(Debug, Clone)]
+struct DockerIgnoreRule {
+    negated: bool,
+    pattern: String,
+    dir_only: bool,
+}
+
+impl DockerIgnore {
+    fn from_file(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_text(&text),
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn from_text(text: &str) -> Self {
+        let mut rules = Vec::new();
+        for raw_line in text.lines() {
+            let mut line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let negated = if let Some(rest) = line.strip_prefix('!') {
+                line = rest.trim();
+                true
+            } else {
+                false
+            };
+            if line.is_empty() {
+                continue;
+            }
+            let dir_only = line.ends_with('/');
+            let cleaned = normalize_ignore_pattern(line);
+            if cleaned.is_empty() || cleaned == "." {
+                continue;
+            }
+            rules.push(DockerIgnoreRule {
+                negated,
+                pattern: cleaned,
+                dir_only,
+            });
+        }
+        Self { rules }
+    }
+
+    fn has_negations(&self) -> bool {
+        self.rules.iter().any(|r| r.negated)
+    }
+
+    fn is_ignored(&self, rel_posix: &str, is_dir: bool) -> bool {
+        let norm = rel_posix.trim_matches('/');
+        if norm.is_empty() || norm == "." {
+            return false;
+        }
+        let mut ignored = false;
+        for rule in &self.rules {
+            if rule.dir_only && !is_dir && !norm.contains('/') {
+                continue;
+            }
+            if dockerignore_matches(&rule.pattern, norm) {
+                ignored = !rule.negated;
+            }
+        }
+        ignored
+    }
+}
+
+fn normalize_ignore_pattern(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for seg in raw.trim_matches('/').split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+fn dockerignore_matches(pattern: &str, path: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').collect();
+    let path_segs: Vec<&str> = path.split('/').collect();
+    if match_segments(&pat_segs, &path_segs) {
+        return true;
+    }
+    // Also match directory prefixes: e.g. `build` ignores `build/out.js`.
+    for prefix_len in 1..path_segs.len() {
+        if match_segments(&pat_segs, &path_segs[..prefix_len]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_segments(pat: &[&str], path: &[&str]) -> bool {
+    if pat.is_empty() {
+        return path.is_empty();
+    }
+    if pat[0] == "**" {
+        if pat.len() == 1 {
+            return true;
+        }
+        for i in 0..=path.len() {
+            if match_segments(&pat[1..], &path[i..]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if path.is_empty() {
+        return false;
+    }
+    glob_segment_match(pat[0], path[0]) && match_segments(&pat[1..], &path[1..])
+}
+
+fn glob_segment_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_p: Option<usize> = None;
+    let mut star_t: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
 
 /// Safely pack a local environment directory (or read an existing `.tar.gz`) into a deterministic
-/// `.tar.gz` byte buffer, skipping VCS/cache directories and rejecting escaping symlinks.
+/// `.tar.gz` byte buffer, honoring `.dockerignore` and default exclusions, preserving executable
+/// file permissions, rejecting escaping symlinks, and capping compressed size at 64 MiB.
 pub fn pack_environment_dir(path: &Path) -> Result<Vec<u8>> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| Error::io(path, e))?;
     if meta.is_file() {
@@ -2380,8 +2531,10 @@ pub fn pack_environment_dir(path: &Path) -> Result<Vec<u8>> {
     }
 
     let root = std::fs::canonicalize(path).map_err(|e| Error::io(path, e))?;
+    let root_ignore = DockerIgnore::from_file(&root.join(".dockerignore"));
+    let env_ignore = DockerIgnore::from_file(&root.join("environment/.dockerignore"));
     let mut files = Vec::new();
-    collect_env_files(&root, &root, &mut files)?;
+    collect_env_files(&root, &root, &root_ignore, &env_ignore, &mut files)?;
     if files.is_empty() {
         return Err(Error::InvalidInput(format!(
             "{} contains no files to pack",
@@ -2397,10 +2550,22 @@ pub fn pack_environment_dir(path: &Path) -> Result<Vec<u8>> {
         for rel in &files {
             let src = root.join(rel);
             let mut f = std::fs::File::open(&src).map_err(|e| Error::io(&src, e))?;
-            let len = f.metadata().map_err(|e| Error::io(&src, e))?.len();
+            let meta = f.metadata().map_err(|e| Error::io(&src, e))?;
+            let len = meta.len();
             let mut header = tar::Header::new_gnu();
             header.set_size(len);
-            let mode = if rel.ends_with(".sh") { 0o755 } else { 0o644 };
+            #[cfg(unix)]
+            let is_exec = {
+                use std::os::unix::fs::PermissionsExt;
+                (meta.permissions().mode() & 0o111) != 0
+            };
+            #[cfg(not(unix))]
+            let is_exec = false;
+            let mode = if is_exec || rel.ends_with(".sh") {
+                0o755
+            } else {
+                0o644
+            };
             header.set_mode(mode);
             header.set_mtime(0);
             header.set_entry_type(tar::EntryType::Regular);
@@ -2421,7 +2586,112 @@ pub fn pack_environment_dir(path: &Path) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn collect_env_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+/// Safely unpack a gzipped environment bundle `.tar.gz` into `dest`, rejecting path traversal,
+/// absolute paths, unsafe links, and archives exceeding safety limits.
+pub fn unpack_environment_bundle(raw: &[u8], dest: &Path) -> Result<()> {
+    use std::io::Read;
+
+    if raw.len() > MAX_ENV_BUNDLE_BYTES {
+        return Err(Error::InvalidInput(format!(
+            "environment bundle ({} bytes) exceeds {} byte limit",
+            raw.len(),
+            MAX_ENV_BUNDLE_BYTES
+        )));
+    }
+    std::fs::create_dir_all(dest).map_err(|e| Error::io(dest, e))?;
+    let dest_root = std::fs::canonicalize(dest).map_err(|e| Error::io(dest, e))?;
+
+    let gz = flate2::read::GzDecoder::new(raw);
+    let mut archive = tar::Archive::new(gz);
+    let entries = archive.entries().map_err(|e| Error::io(dest, e))?;
+    let mut total_bytes: u64 = 0;
+
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| Error::io(dest, e))?;
+        let entry_path = entry.path().map_err(|e| Error::io(dest, e))?.into_owned();
+        if entry_path.is_absolute() {
+            return Err(Error::InvalidInput(format!(
+                "archive entry '{}' uses an absolute path",
+                entry_path.display()
+            )));
+        }
+        let mut clean = std::path::PathBuf::new();
+        for comp in entry_path.components() {
+            match comp {
+                std::path::Component::Normal(p) => clean.push(p),
+                std::path::Component::CurDir => {}
+                _ => {
+                    return Err(Error::InvalidInput(format!(
+                        "archive entry '{}' escapes destination",
+                        entry_path.display()
+                    )));
+                }
+            }
+        }
+        if clean.as_os_str().is_empty() {
+            continue;
+        }
+        let out_path = dest_root.join(&clean);
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&out_path).map_err(|e| Error::io(&out_path, e))?;
+            continue;
+        }
+        if !entry_type.is_file() {
+            continue;
+        }
+
+        let size = entry.header().size().map_err(|e| Error::io(dest, e))?;
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > MAX_ENV_UNPACK_BYTES {
+            return Err(Error::InvalidInput(format!(
+                "decompressed environment bundle exceeds {} bytes",
+                MAX_ENV_UNPACK_BYTES
+            )));
+        }
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+        }
+        let mut content = Vec::with_capacity(size.min(1024 * 1024) as usize);
+        entry
+            .read_to_end(&mut content)
+            .map_err(|e| Error::io(&out_path, e))?;
+        std::fs::write(&out_path, &content).map_err(|e| Error::io(&out_path, e))?;
+        #[cfg(unix)]
+        if let Ok(mode) = entry.header().mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode & 0o777));
+        }
+    }
+    Ok(())
+}
+
+fn is_dockerignored(
+    rel_posix: &str,
+    is_dir: bool,
+    root_ignore: &DockerIgnore,
+    env_ignore: &DockerIgnore,
+) -> bool {
+    if root_ignore.is_ignored(rel_posix, is_dir) {
+        return true;
+    }
+    if let Some(sub) = rel_posix.strip_prefix("environment/") {
+        if env_ignore.is_ignored(sub, is_dir) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_env_files(
+    root: &Path,
+    dir: &Path,
+    root_ignore: &DockerIgnore,
+    env_ignore: &DockerIgnore,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let has_negations = root_ignore.has_negations() || env_ignore.has_negations();
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .map_err(|e| Error::io(dir, e))?
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -2439,6 +2709,12 @@ fn collect_env_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(
         if !kind.is_dir() && is_sensitive_env_file(&name_str) {
             continue;
         }
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let rel_posix = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
         if kind.is_symlink() {
             let resolved = std::fs::canonicalize(&path).map_err(|_| {
                 Error::InvalidInput(format!(
@@ -2454,28 +2730,124 @@ fn collect_env_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(
                     root.display()
                 )));
             }
-            if resolved.is_file() {
-                let rel = path.strip_prefix(root).unwrap_or(&path);
-                out.push(
-                    rel.components()
-                        .map(|c| c.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                );
+            if resolved.is_file() && !is_dockerignored(&rel_posix, false, root_ignore, env_ignore) {
+                out.push(rel_posix);
             }
             continue;
         }
         if kind.is_dir() {
-            collect_env_files(root, &path, out)?;
+            if !has_negations && is_dockerignored(&rel_posix, true, root_ignore, env_ignore) {
+                continue;
+            }
+            collect_env_files(root, &path, root_ignore, env_ignore, out)?;
         } else if kind.is_file() {
-            let rel = path.strip_prefix(root).unwrap_or(&path);
-            out.push(
-                rel.components()
-                    .map(|c| c.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/"),
-            );
+            if is_dockerignored(&rel_posix, false, root_ignore, env_ignore) {
+                continue;
+            }
+            out.push(rel_posix);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod env_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn pack_and_unpack_honor_dockerignore_preserve_exec_mode_and_reject_traversal() {
+        let tmp = std::env::temp_dir().join(format!(
+            "grad-sdk-bundle-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = tmp.join("src");
+        std::fs::create_dir_all(src.join("environment/bin")).unwrap();
+        std::fs::create_dir_all(src.join("environment/ignored_sub")).unwrap();
+        std::fs::write(
+            src.join(".dockerignore"),
+            "*.log\nenvironment/ignored_sub/\n!keep.log\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("task.toml"), "[metadata]\nname = \"demo\"\n").unwrap();
+        std::fs::write(src.join("environment/Dockerfile"), "FROM alpine\n").unwrap();
+        std::fs::write(src.join("drop.log"), "drop").unwrap();
+        std::fs::write(src.join("keep.log"), "keep").unwrap();
+        std::fs::write(src.join("environment/ignored_sub/nope.txt"), "nope").unwrap();
+        std::fs::write(src.join(".env"), "SECRET=1").unwrap();
+        let tool_path = src.join("environment/bin/run-tool");
+        std::fs::write(&tool_path, "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let packed = pack_environment_dir(&src).unwrap();
+        let out_dir = tmp.join("unpacked");
+        unpack_environment_bundle(&packed, &out_dir).unwrap();
+
+        assert!(out_dir.join("task.toml").is_file());
+        assert!(out_dir.join("keep.log").is_file());
+        assert!(!out_dir.join("drop.log").exists());
+        assert!(!out_dir.join("environment/ignored_sub/nope.txt").exists());
+        assert!(!out_dir.join(".env").exists());
+        assert!(out_dir.join("environment/bin/run-tool").is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(out_dir.join("environment/bin/run-tool"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0, "expected +x preserved on non-.sh file");
+        }
+
+        // Verify path-traversal archive is rejected cleanly.
+        let mut raw_tar = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut raw_tar, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o644);
+            header.set_cksum();
+            // Write raw header bytes directly via append_data on a relative path, then tamper is unnecessary:
+            // use tar crate's low-level append with an absolute path check.
+            let _ = tar.append_data(&mut header, "ok.txt", &b"good"[..]);
+            tar.finish().unwrap();
+        }
+        // Build a malicious tar containing `../evil.txt` in raw header bytes.
+        let mut evil_tar = vec![0u8; 1024 + 512];
+        evil_tar[..11].copy_from_slice(b"../evil.txt");
+        evil_tar[100..107].copy_from_slice(b"0000644");
+        evil_tar[108..115].copy_from_slice(b"0000000");
+        evil_tar[116..123].copy_from_slice(b"0000000");
+        evil_tar[124..135].copy_from_slice(b"00000000004");
+        evil_tar[136..147].copy_from_slice(b"00000000000");
+        evil_tar[148..156].copy_from_slice(b"        ");
+        evil_tar[156] = b'0';
+        let cksum: u32 = evil_tar[..512].iter().map(|&b| b as u32).sum();
+        let cksum_str = format!("{:06o}\0 ", cksum);
+        evil_tar[148..156].copy_from_slice(cksum_str.as_bytes());
+        evil_tar[512..516].copy_from_slice(b"boom");
+
+        let mut evil_gz = Vec::new();
+        {
+            use std::io::Write;
+            let mut enc =
+                flate2::write::GzEncoder::new(&mut evil_gz, flate2::Compression::default());
+            enc.write_all(&evil_tar).unwrap();
+            enc.finish().unwrap();
+        }
+        let evil_dir = tmp.join("evil");
+        let err = unpack_environment_bundle(&evil_gz, &evil_dir).unwrap_err();
+        assert!(err.to_string().contains("escapes"), "{}", err);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

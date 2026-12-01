@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 import os
+import posixpath
 import random
+import shlex
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -102,6 +104,12 @@ class RemoteSandbox(Sandbox):
         if self._closed:
             raise SandboxError(f"Sandbox {self.id} is already closed.", code="sandbox_closed")
 
+    def _resolve_path(self, path: str) -> str:
+        clean = validate_remote_path(path)
+        if clean.startswith("/"):
+            return posixpath.normpath(clean)
+        return posixpath.normpath(posixpath.join(self.spec.workdir, clean))
+
     def heartbeat(self, *, ttl_s: float | None = None) -> dict[str, Any]:
         """Extend the remote sandbox lease."""
         self._check_open()
@@ -134,7 +142,7 @@ class RemoteSandbox(Sandbox):
             "timeout_s": timeout_s,
         }
         if cwd is not None:
-            payload["cwd"] = cwd
+            payload["cwd"] = self._resolve_path(cwd)
         if env is not None:
             payload["env"] = {str(k): str(v) for k, v in env.items()}
         if stdin is not None:
@@ -158,7 +166,7 @@ class RemoteSandbox(Sandbox):
 
     def read_file(self, path: str) -> bytes:
         self._check_open()
-        clean = validate_remote_path(path)
+        clean = self._resolve_path(path)
         resp = self._provider._request(
             "GET",
             f"/v1/sandboxes/{self.id}/files",
@@ -169,7 +177,7 @@ class RemoteSandbox(Sandbox):
 
     def write_file(self, path: str, data: bytes | str) -> None:
         self._check_open()
-        clean = validate_remote_path(path)
+        clean = self._resolve_path(path)
         content = data.encode("utf-8") if isinstance(data, str) else bytes(data)
         self._provider._request(
             "PUT",
@@ -182,7 +190,7 @@ class RemoteSandbox(Sandbox):
 
     def upload_dir(self, local_dir: str | Path, remote_dir: str) -> None:
         self._check_open()
-        clean = validate_remote_path(remote_dir)
+        clean = self._resolve_path(remote_dir)
         archive = pack_directory_tar_gz(local_dir)
         self._provider._request(
             "POST",
@@ -195,7 +203,7 @@ class RemoteSandbox(Sandbox):
 
     def download_dir(self, remote_dir: str, local_dir: str | Path) -> None:
         self._check_open()
-        clean = validate_remote_path(remote_dir)
+        clean = self._resolve_path(remote_dir)
         resp = self._provider._request(
             "GET",
             f"/v1/sandboxes/{self.id}/archive/download",
@@ -203,6 +211,37 @@ class RemoteSandbox(Sandbox):
             idempotent=True,
         )
         unpack_tar_gz_safe(resp.content, local_dir)
+
+    def list_files(self, path: str = ".") -> str:
+        """List files under ``path`` (resolved against ``spec.workdir`` when relative)."""
+        self._check_open()
+        target = self._resolve_path(path)
+        prune = (
+            "\\( -name node_modules -o -name .git -o -name dist -o -name build "
+            "-o -name .next -o -name coverage -o -name .venv -o -name __pycache__ \\) -prune -o"
+        )
+        cmd = f"find {shlex.quote(target)} -maxdepth 3 {prune} -not -path '*/.*' -print 2>/dev/null | sort | head -n 500"
+        res = self.exec(cmd, timeout_s=30.0)
+        if not res.ok and not res.stdout:
+            raise SandboxError(res.stderr.strip() or f"Failed to list files at {target!r}.")
+        return res.stdout.strip()
+
+    def grep(self, pattern: str, path: str = ".") -> str:
+        """Search files under ``path`` (resolved against ``spec.workdir`` when relative)."""
+        self._check_open()
+        target = self._resolve_path(path)
+        excludes = " ".join(
+            f"--exclude-dir={d}"
+            for d in ("node_modules", ".git", "dist", "build", ".next", "coverage", ".venv", "__pycache__")
+        )
+        cmd = (
+            f"grep -rn --binary-files=without-match -E {excludes} -- {shlex.quote(pattern)} {shlex.quote(target)} "
+            "2>/dev/null | head -n 200"
+        )
+        res = self.exec(cmd, timeout_s=30.0)
+        if res.exit_code not in (0, 1) and not res.stdout:
+            raise SandboxError(res.stderr.strip() or f"grep failed (exit {res.exit_code}).")
+        return res.stdout.strip()
 
     def snapshot(self, name: str | None = None) -> str:
         self._check_open()
@@ -269,6 +308,7 @@ class RemoteSandboxProvider(SandboxProvider):
         token: str | None = None,
         driver: str | None = None,
         timeout_s: float = 120.0,
+        build_timeout_s: float = 360.0,
         heartbeat_interval_s: float = 30.0,
         default_ttl_s: float = 600.0,
         max_retries: int = 3,
@@ -283,6 +323,8 @@ class RemoteSandboxProvider(SandboxProvider):
             )
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError(f"timeout_s must be a positive finite number, got {timeout_s!r}.")
+        if isinstance(build_timeout_s, bool) or not isinstance(build_timeout_s, (int, float)) or not math.isfinite(build_timeout_s) or build_timeout_s <= 0:
+            raise ValueError(f"build_timeout_s must be a positive finite number, got {build_timeout_s!r}.")
         if isinstance(heartbeat_interval_s, bool) or not isinstance(heartbeat_interval_s, (int, float)) or not math.isfinite(heartbeat_interval_s) or heartbeat_interval_s < 0:
             raise ValueError(f"heartbeat_interval_s must be non-negative, got {heartbeat_interval_s!r}.")
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
@@ -297,6 +339,7 @@ class RemoteSandboxProvider(SandboxProvider):
         self.token = resolved_token.strip() if resolved_token and resolved_token.strip() else None
         self.driver = driver
         self.timeout_s = float(timeout_s)
+        self.build_timeout_s = float(build_timeout_s)
         self.heartbeat_interval_s = float(heartbeat_interval_s)
         self.default_ttl_s = float(default_ttl_s)
         self.max_retries = max_retries
@@ -448,7 +491,14 @@ class RemoteSandboxProvider(SandboxProvider):
         if rollout_id is not None:
             body["rollout_id"] = rollout_id
 
-        data = self._request_json("POST", "/v1/sandboxes", json_body=body, idempotent=False)
+        create_timeout = max(self.timeout_s, self.build_timeout_s)
+        data = self._request_json(
+            "POST",
+            "/v1/sandboxes",
+            json_body=body,
+            idempotent=False,
+            timeout_s=create_timeout,
+        )
         sandbox_id = data.get("id")
         if not isinstance(sandbox_id, str) or not sandbox_id:
             raise SandboxError(f"POST /v1/sandboxes response missing id: {data!r}", code="invalid_response")

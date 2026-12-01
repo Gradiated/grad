@@ -126,6 +126,7 @@ class SandboxSpec(BaseModel):
     cpu: float = Field(default=2.0, gt=0.0, le=128.0)
     memory_mb: int = Field(default=2048, ge=64, le=524288)
     disk_mb: int = Field(default=10240, ge=64, le=2097152)
+    shm_size_mb: int | None = Field(default=None, ge=16, le=65536)
     gpu: int = Field(default=0, ge=0, le=16)
     network: NetworkMode = "none"
     egress_allowlist: list[str] = Field(default_factory=list)

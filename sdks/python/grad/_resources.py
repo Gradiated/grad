@@ -1613,6 +1613,223 @@ class Environments(_Resource):
         """Soft-delete a registered environment by id or ``name@version``."""
         return dict(self._wire.delete_environment(h.environment_ref(ref)))
 
+    def load(
+        self,
+        ref: Any,
+        *,
+        provider: Any = None,
+        local: bool = False,
+        sandbox_url: str | None = None,
+        sandbox_token: str | None = None,
+        driver: str | None = None,
+        cache_dir: str | os.PathLike[str] | None = None,
+        tools: Any = "coding",
+        max_turns: int = 30,
+        harness_cmd: Any = None,
+        api_format: Any = "openai",
+        agent_env: Mapping[str, str] | None = None,
+        rubric: Any = None,
+        system_prompt: str | None = None,
+        max_output_chars: int = 16_000,
+        compaction: Any = None,
+    ) -> Any:
+        """Fetch a registered environment bundle and return a ready-to-rollout :class:`HarborEnvironment` or :class:`SandboxEnvironment`.
+
+        Uses :class:`RemoteSandboxProvider` by default (from ``sandbox_url=`` or ``GRAD_SANDBOX_URL``),
+        or local :class:`DockerProvider` when ``local=True``. Pass ``provider=`` to override.
+        """
+        from .harbor import HarborEnvironment, _discover_harbor_dirs
+        from .records import Task
+        from .sandbox_env import SandboxEnvironment
+        from .sandboxes.base import SandboxError, SandboxSpec, unpack_tar_gz_safe
+        from .sandboxes.docker import DockerProvider
+        from .sandboxes.remote import RemoteSandboxProvider
+
+        meta = self.get(ref, include_bundle_url=True)
+        if not meta.bundle_url:
+            raise InvalidResponseError(
+                f"Environment {meta.ref!r} response did not include bundle_url.",
+                method="GET",
+                url=self._client._transport.url(f"/v1/environments/{meta.id}"),
+                status=200,
+                request_id=None,
+            )
+
+        base_cache = (
+            Path(cache_dir).expanduser().resolve()
+            if cache_dir is not None
+            else (Path.home() / ".cache" / "grad" / "environments").resolve()
+        )
+        cache_key = meta.bundle_sha256 or hashlib.sha256(f"{meta.id}:{meta.version}".encode("utf-8")).hexdigest()
+        extract_dir = base_cache / cache_key
+        ready_marker = extract_dir / ".grad_ready"
+
+        if not ready_marker.is_file():
+            raw_bytes = self._download_bundle(meta.bundle_url, expected_sha256=meta.bundle_sha256 or None)
+            base_cache.mkdir(parents=True, exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix=f"{cache_key[:12]}-", dir=str(base_cache)))
+            try:
+                unpack_tar_gz_safe(raw_bytes, staging)
+                (staging / ".grad_ready").write_text(meta.ref + "\n", encoding="utf-8")
+                if extract_dir.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+                else:
+                    staging.rename(extract_dir)
+            except Exception:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise
+
+        root = _unwrap_single_env_dir(extract_dir)
+        resolved_provider: Any
+        if provider is not None:
+            resolved_provider = provider
+        elif local:
+            resolved_provider = DockerProvider()
+        else:
+            resolved_provider = RemoteSandboxProvider(
+                base_url=sandbox_url,
+                token=sandbox_token,
+                driver=driver,
+            )
+
+        if meta.format == "harbor" or _discover_harbor_dirs(root):
+            return HarborEnvironment.from_source(
+                root,
+                provider=resolved_provider,
+                tools=tools,
+                max_turns=max_turns,
+                harness_cmd=harness_cmd,
+                api_format=api_format,
+                agent_env=agent_env,
+                rubric=rubric,
+                system_prompt=system_prompt,
+                max_output_chars=max_output_chars,
+                compaction=compaction,
+                version=meta.version,
+            )
+
+        spec = _sandbox_spec_from_extracted_dir(root, meta.default_spec)
+        inst_file = root / "instruction.md"
+        readme_file = root / "README.md"
+        instruction = (
+            inst_file.read_text(encoding="utf-8")
+            if inst_file.is_file()
+            else (readme_file.read_text(encoding="utf-8") if readme_file.is_file() else f"Complete the task in {meta.ref}.")
+        )
+        tests_dir = root / "tests"
+        verify_files: dict[str, Path] | None = {"/tests": tests_dir} if tests_dir.is_dir() else None
+        verify_cmd = "bash /tests/test.sh" if (tests_dir / "test.sh").is_file() else None
+        task = Task(prompt=instruction, id=meta.name, metadata={"environment": meta.ref, "environment_id": meta.id})
+
+        if spec is None:
+            raise SandboxError(
+                f"Registered environment {meta.ref!r} has neither Harbor tasks nor a Dockerfile/Compose file.",
+                code="invalid_environment_bundle",
+            )
+        return SandboxEnvironment(
+            spec=spec,
+            provider=resolved_provider,
+            tools=tools,
+            verify_cmd=verify_cmd,
+            verify_files=verify_files,
+            rubric=rubric,
+            tasks=[task],
+            max_turns=max_turns,
+            system_prompt=system_prompt,
+            max_output_chars=max_output_chars,
+            compaction=compaction,
+            version=meta.version,
+            _default_reward_rubric=verify_cmd is not None and rubric is None,
+        )
+
+    def _download_bundle(self, bundle_url: str, *, expected_sha256: str | None) -> bytes:
+        resp = httpx.get(bundle_url, timeout=max(self._client._transport.timeout, 120.0), follow_redirects=True)
+        if resp.status_code >= 400:
+            raise GradAPIError(
+                status=resp.status_code,
+                code="bundle_download_failed",
+                title="Bundle download failed",
+                detail=f"Failed to download environment bundle (HTTP {resp.status_code}).",
+                request_id=resp.headers.get("x-request-id"),
+                method="GET",
+                url=bundle_url,
+            )
+        raw = resp.content
+        if expected_sha256:
+            actual = hashlib.sha256(raw).hexdigest()
+            if actual != expected_sha256:
+                raise InvalidResponseError(
+                    f"Environment bundle SHA-256 mismatch: expected {expected_sha256}, got {actual}.",
+                    method="GET",
+                    url=bundle_url,
+                    status=resp.status_code,
+                    request_id=resp.headers.get("x-request-id"),
+                )
+        return raw
+
+
+def _unwrap_single_env_dir(root: Path) -> Path:
+    entries = [p for p in root.iterdir() if p.name != ".grad_ready"]
+    if len(entries) == 1 and entries[0].is_dir():
+        inner = entries[0]
+        compose_names = ("docker-compose.yaml", "docker-compose.yml", "compose.yaml", "compose.yml")
+        is_env = (
+            (inner / "task.toml").is_file()
+            or (inner / "Dockerfile").is_file()
+            or (inner / "environment" / "Dockerfile").is_file()
+            or any((inner / c).is_file() or (inner / "environment" / c).is_file() for c in compose_names)
+        )
+        if is_env:
+            return inner
+    return root
+
+
+def _sandbox_spec_from_extracted_dir(root: Path, default_spec: Mapping[str, Any]) -> Any:
+    from .sandboxes.base import SandboxSpec
+
+    compose_names = ("docker-compose.yaml", "docker-compose.yml", "compose.yaml", "compose.yml")
+    env_dir = root / "environment"
+    search_dir = env_dir if env_dir.is_dir() else root
+
+    compose_file: Path | None = None
+    for name in compose_names:
+        candidate = search_dir / name
+        if candidate.is_file():
+            compose_file = candidate
+            break
+    dockerfile: Path | None = None
+    if compose_file is None and (search_dir / "Dockerfile").is_file():
+        dockerfile = search_dir / "Dockerfile"
+
+    image_val = default_spec.get("image")
+    image = str(image_val).strip() if isinstance(image_val, str) and image_val.strip() else None
+    if image is None and compose_file is None and dockerfile is None:
+        return None
+
+    raw_net = default_spec.get("network")
+    network: typing.Literal["none", "egress_allowlist", "full"] = (
+        raw_net if raw_net in ("none", "egress_allowlist", "full") else "none"
+    )
+    raw_shm = default_spec.get("shm_size_mb")
+    shm_size_mb = int(raw_shm) if isinstance(raw_shm, int) and not isinstance(raw_shm, bool) and raw_shm > 0 else None
+    raw_env = default_spec.get("env")
+    env_vars = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, Mapping) else {}
+    return SandboxSpec(
+        image=image,
+        dockerfile=None if (image or compose_file) else dockerfile,
+        compose_file=compose_file,
+        cpu=float(default_spec.get("cpus", default_spec.get("cpu", 2.0))),
+        memory_mb=int(default_spec.get("memory_mb", 2048)),
+        disk_mb=int(default_spec.get("disk_mb", 10240)),
+        shm_size_mb=shm_size_mb,
+        gpu=int(default_spec.get("gpu", 0)),
+        network=network,
+        egress_allowlist=tuple(str(x) for x in (default_spec.get("egress_allowlist") or ())),
+        env=env_vars,
+        workdir=str(default_spec.get("workdir") or "/workspace"),
+        timeout_s=float(default_spec.get("timeout_s", 600.0)),
+    )
+
 
 class Media(_Resource):
     """``client.media``: content-addressed image & WAV audio uploads for multimodal trainer ops."""

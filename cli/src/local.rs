@@ -32,10 +32,11 @@ pub const LOCAL_PROFILE: &str = "local";
 /// binary, `main` for a build from a checkout.
 pub const DEFAULT_IMAGE_TAG: &str = env!("GRAD_DEFAULT_IMAGE_TAG");
 /// Image overrides honoured by the embedded compose file.
-const IMAGE_OVERRIDES: [&str; 3] = [
+const IMAGE_OVERRIDES: [&str; 4] = [
     "GRAD_SERVER_IMAGE",
     "GRAD_TRAINER_IMAGE",
     "GRAD_TRAINER_GPU_IMAGE",
+    "GRAD_SANDBOXD_IMAGE",
 ];
 
 fn data_dir() -> CliResult<PathBuf> {
@@ -172,6 +173,15 @@ struct Ports {
     /// Whether the last `up` started Grafana and Prometheus.
     #[serde(default)]
     observability: bool,
+    /// grad-sandboxd HTTP API port (`--sandboxes`).
+    #[serde(default = "default_sandboxd_port")]
+    sandboxd: u16,
+    /// grad-sandboxd reverse-proxy port (`--sandboxes`).
+    #[serde(default = "default_sandboxd_proxy_port")]
+    sandboxd_proxy: u16,
+    /// Whether the last `up` started grad-sandboxd.
+    #[serde(default)]
+    sandboxes: bool,
 }
 
 /// An unpopular block below the Linux ephemeral range (32768+), so neither
@@ -182,10 +192,21 @@ const DEFAULT_PORTS: Ports = Ports {
     prometheus: 18789,
     s3: 18786,
     observability: false,
+    sandboxd: 8790,
+    sandboxd_proxy: 8791,
+    sandboxes: false,
 };
 
 fn default_s3_port() -> u16 {
     DEFAULT_PORTS.s3
+}
+
+fn default_sandboxd_port() -> u16 {
+    DEFAULT_PORTS.sandboxd
+}
+
+fn default_sandboxd_proxy_port() -> u16 {
+    DEFAULT_PORTS.sandboxd_proxy
 }
 /// Where a busy default (or saved) port falls back to: the 20 ports after the block.
 const FALLBACK_PORTS: std::ops::RangeInclusive<u16> = 18790..=18809;
@@ -319,6 +340,7 @@ fn choose_ports(
     ctx: &Ctx,
     pinned_api: Option<u16>,
     observability: bool,
+    sandboxes: bool,
     saved: Option<Ports>,
     ours: &[u16],
 ) -> CliResult<Ports> {
@@ -326,12 +348,17 @@ fn choose_ports(
     let grafana = env_port("GRAD_GRAFANA_PORT")?;
     let prometheus = env_port("GRAD_PROMETHEUS_PORT")?;
     let s3 = env_port("GRAD_S3_PORT")?;
+    let sandboxd = env_port("GRAD_SANDBOXD_PORT")?;
+    let sandboxd_proxy = env_port("GRAD_SANDBOXD_PROXY_PORT")?;
     let mut chosen = Ports {
         api: pinned_api.unwrap_or(base.api),
         grafana: grafana.unwrap_or(base.grafana),
         prometheus: prometheus.unwrap_or(base.prometheus),
         s3: s3.unwrap_or(base.s3),
         observability,
+        sandboxd: sandboxd.unwrap_or(base.sandboxd),
+        sandboxd_proxy: sandboxd_proxy.unwrap_or(base.sandboxd_proxy),
+        sandboxes,
     };
     let mut services = vec![
         (
@@ -353,7 +380,28 @@ fn choose_ports(
             prometheus.map(|_| "GRAD_PROMETHEUS_PORT"),
         ));
     }
-    if [pinned_api, grafana, prometheus, s3].contains(&Some(0)) {
+    if sandboxes {
+        services.push((
+            "Sandboxd",
+            &mut chosen.sandboxd,
+            sandboxd.map(|_| "GRAD_SANDBOXD_PORT"),
+        ));
+        services.push((
+            "Sandboxd proxy",
+            &mut chosen.sandboxd_proxy,
+            sandboxd_proxy.map(|_| "GRAD_SANDBOXD_PROXY_PORT"),
+        ));
+    }
+    if [
+        pinned_api,
+        grafana,
+        prometheus,
+        s3,
+        sandboxd,
+        sandboxd_proxy,
+    ]
+    .contains(&Some(0))
+    {
         return Err(CliError::usage(
             "port 0 is not a fixed port: pick one from 1 to 65535",
         ));
@@ -378,7 +426,9 @@ fn port_env(cmd: &mut tokio::process::Command, ports: Ports) {
     cmd.env("GRAD_PORT", ports.api.to_string())
         .env("GRAD_GRAFANA_PORT", ports.grafana.to_string())
         .env("GRAD_PROMETHEUS_PORT", ports.prometheus.to_string())
-        .env("GRAD_S3_PORT", ports.s3.to_string());
+        .env("GRAD_S3_PORT", ports.s3.to_string())
+        .env("GRAD_SANDBOXD_PORT", ports.sandboxd.to_string())
+        .env("GRAD_SANDBOXD_PROXY_PORT", ports.sandboxd_proxy.to_string());
 }
 
 fn url(port: u16) -> String {
@@ -397,6 +447,8 @@ fn docker_bin() -> String {
 struct Profiles {
     gpu: bool,
     observability: bool,
+    /// grad-sandboxd, the isolated remote sandbox daemon (`--sandboxes`).
+    sandboxes: bool,
     /// grad-dev-inference, the CPU inference endpoint `--dev-models` evals call.
     dev_models: bool,
 }
@@ -405,6 +457,7 @@ fn profiles(cmd: &mut tokio::process::Command, p: Profiles) {
     for (on, name) in [
         (p.gpu, "gpu"),
         (p.observability, "observability"),
+        (p.sandboxes, "sandboxes"),
         (p.dev_models, "dev-models"),
     ] {
         if on {
@@ -615,6 +668,8 @@ struct LocalKeys {
     /// GRAD_S3_ACCESS_KEY / GRAD_S3_SECRET_KEY: the S3 store's only identity.
     s3_access: String,
     s3_secret: String,
+    /// GRAD_SANDBOX_TOKEN: bearer token shared between grad-server/eval-worker and grad-sandboxd.
+    sandbox_token: String,
     created: bool,
 }
 
@@ -625,7 +680,7 @@ fn new_secrets_key() -> String {
     base64::engine::general_purpose::STANDARD.encode(buf)
 }
 
-fn ensure_keys(profile: &str, base_url: &str) -> CliResult<LocalKeys> {
+fn ensure_keys(profile: &str, base_url: &str, sandbox_url: Option<&str>) -> CliResult<LocalKeys> {
     let mut out = None;
     save_profile(profile, |p| {
         let admin = p.api_key.clone().filter(|k| !k.is_empty());
@@ -640,24 +695,31 @@ fn ensure_keys(profile: &str, base_url: &str) -> CliResult<LocalKeys> {
         let secrets = extra("secrets_key");
         let s3_access = extra("s3_access_key");
         let s3_secret = extra("s3_secret_key");
+        let sandbox_token = extra("sandbox_token");
         let created = admin.is_none() || trainer.is_none();
         let admin = admin.unwrap_or_else(|| new_key("grad_local_"));
         let trainer = trainer.unwrap_or_else(|| new_key("grad_trainer_"));
         let secrets = secrets.unwrap_or_else(new_secrets_key);
         let s3_access = s3_access.unwrap_or_else(|| new_key("grad").chars().take(20).collect());
         let s3_secret = s3_secret.unwrap_or_else(|| new_key(""));
+        let sandbox_token = sandbox_token.unwrap_or_else(|| new_key("grad_sbx_"));
         p.api_key = Some(admin.clone());
         p.base_url = Some(base_url.to_string());
         p.extra.insert("trainer_key".into(), json!(trainer));
         p.extra.insert("secrets_key".into(), json!(secrets));
         p.extra.insert("s3_access_key".into(), json!(s3_access));
         p.extra.insert("s3_secret_key".into(), json!(s3_secret));
+        p.extra.insert("sandbox_token".into(), json!(sandbox_token));
+        if let Some(sbx_url) = sandbox_url {
+            p.extra.insert("sandbox_url".into(), json!(sbx_url));
+        }
         out = Some(LocalKeys {
             admin,
             trainer,
             secrets,
             s3_access,
             s3_secret,
+            sandbox_token,
             created,
         });
     })?;
@@ -742,6 +804,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             compose: args,
             gpu,
             observability,
+            sandboxes,
             mut build,
             dev_models,
             image_tag,
@@ -753,6 +816,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             let enabled = Profiles {
                 gpu,
                 observability,
+                sandboxes,
                 dev_models,
             };
             let overrides = if dev_models {
@@ -765,10 +829,11 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             let profile = local_profile(ctx)?;
             let ours = own_ports(&args.project_name).await;
             let saved = saved_ports(&args.project_name);
-            let ports = choose_ports(ctx, port, observability, saved, &ours)?;
+            let ports = choose_ports(ctx, port, observability, sandboxes, saved, &ours)?;
             let base_url = url(ports.api);
+            let sandboxd_url = sandboxes.then(|| url(ports.sandboxd));
             // The profile's URL is what the CLI, every SDK and `grad ui` use.
-            let keys = ensure_keys(profile, &base_url)?;
+            let keys = ensure_keys(profile, &base_url, sandboxd_url.as_deref())?;
             save_ports(&args.project_name, ports)?;
             out.note(format!(
                 "Starting grad on {} ({})",
@@ -817,6 +882,10 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             if dev_models {
                 // grad-dev-inference reads the artifacts it serves with the profile's key.
                 cmd.env("GRAD_DEV_INFERENCE_API_KEY", &keys.admin);
+            }
+            if sandboxes {
+                cmd.env("GRAD_SANDBOX_URL", "http://grad-sandboxd:8790")
+                    .env("GRAD_SANDBOX_TOKEN", &keys.sandbox_token);
             }
             port_env(&mut cmd, ports);
             ctx.out.note("Starting the containers");
@@ -885,6 +954,12 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     g, p
                 ));
             }
+            if let Some(sbx) = &sandboxd_url {
+                out.line(format!(
+                    "  Sandboxd:   {}  (saved in profile '{}'; use `grad envs verify --remote` / `grad envs shell --remote`)",
+                    sbx, profile
+                ));
+            }
             out.line("  Next:");
             out.line(format!("    grad --profile {} models list", profile));
             out.line(format!(
@@ -900,6 +975,8 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 "s3_url": url(ports.s3),
                 "grafana_url": grafana_url,
                 "prometheus_url": prometheus_url,
+                "sandboxd_url": sandboxd_url,
+                "sandboxes": sandboxes,
                 "ports": ports,
                 "profile": profile,
                 "compose_files": files,
@@ -961,6 +1038,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             let obs = saved.filter(|p| p.observability);
             let grafana_url = obs.map(|p| format!("{}/", url(p.grafana)));
             let prometheus_url = obs.map(|p| format!("{}/", url(p.prometheus)));
+            let sandboxd_url = saved.filter(|p| p.sandboxes).map(|p| url(p.sandboxd));
             out.line(format!(
                 "API:        {} ({})",
                 base_url,
@@ -972,12 +1050,16 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 out.line(format!("Grafana:    {}", g));
                 out.line(format!("Prometheus: {}", p));
             }
+            if let Some(sbx) = &sandboxd_url {
+                out.line(format!("Sandboxd:   {}", sbx));
+            }
             out.done(&json!({
                 "base_url": base_url,
                 "ui_url": ui_url,
                 "playground_url": playground_url,
                 "grafana_url": grafana_url,
                 "prometheus_url": prometheus_url,
+                "sandboxd_url": sandboxd_url,
                 "healthy": healthy,
             }))
         }
@@ -1026,6 +1108,8 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 p.extra.remove("secrets_key");
                 p.extra.remove("s3_access_key");
                 p.extra.remove("s3_secret_key");
+                p.extra.remove("sandbox_token");
+                p.extra.remove("sandbox_url");
             })?;
             out.line("✓ Deleted the local stack's data and keys; `grad local up` starts fresh");
             out.done(&json!({ "project": args.project_name, "profile": profile }))
@@ -1241,5 +1325,25 @@ mod tests {
             .unwrap();
         assert!(service.starts_with("    profiles: [\"dev-models\"]\n"));
         assert!(service.contains("GRADIATED_API_KEY: \"${GRAD_DEV_INFERENCE_API_KEY:-}\""));
+    }
+
+    #[test]
+    fn sandboxes_profile_and_ports_wire_cleanly() {
+        assert!(EMBEDDED_COMPOSE.contains("grad-sandboxd:"));
+        assert!(EMBEDDED_COMPOSE.contains("profiles: [\"sandboxes\"]"));
+        assert!(EMBEDDED_COMPOSE.contains("127.0.0.1:${GRAD_SANDBOXD_PORT:-8790}:8790"));
+        assert!(EMBEDDED_COMPOSE.contains("127.0.0.1:${GRAD_SANDBOXD_PROXY_PORT:-8791}:8791"));
+        assert!(EMBEDDED_COMPOSE.contains("GRAD_SANDBOX_URL: \"${GRAD_SANDBOX_URL:-}\""));
+        assert!(EMBEDDED_COMPOSE.contains("GRAD_SANDBOX_TOKEN: \"${GRAD_SANDBOX_TOKEN:-}\""));
+
+        // Older ports.json without sandboxd fields deserializes with defaults.
+        let old: Ports = serde_json::from_str(
+            r#"{"api": 18790, "grafana": 18788, "prometheus": 18789, "observability": true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (old.sandboxd, old.sandboxd_proxy, old.sandboxes),
+            (8790, 8791, false)
+        );
     }
 }

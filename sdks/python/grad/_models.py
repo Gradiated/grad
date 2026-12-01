@@ -1125,6 +1125,10 @@ class RegisteredEnvironment(APIObject):
         """Soft-delete this registered environment."""
         return bool(self._need_client().environments.delete(self.id))
 
+    def load(self, **kwargs: Any) -> Any:
+        """Fetch this environment's bundle and return a ready-to-rollout :class:`HarborEnvironment` or :class:`SandboxEnvironment`."""
+        return self._need_client().environments.load(self, **kwargs)
+
 
 # ------------------------------------------------------------------------------- evals
 

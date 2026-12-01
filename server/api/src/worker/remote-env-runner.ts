@@ -27,6 +27,16 @@ type OutputInput = z.input<typeof EvalOutputInputSchema>;
 
 const MAX_TOOL_OUTPUT_CHARS = 16_384;
 const DEFAULT_MAX_TURNS = 20;
+const DEFAULT_SEARCH_EXCLUDES = [
+  "node_modules",
+  ".git",
+  "dist",
+  "build",
+  ".next",
+  "coverage",
+  ".venv",
+  "__pycache__",
+] as const;
 
 export interface SandboxdConfig {
   baseUrl: string;
@@ -439,8 +449,11 @@ const executeToolCall = async (
         workdir,
         typeof args.path === "string" ? args.path : workdir,
       );
+      const pruneExpr = DEFAULT_SEARCH_EXCLUDES.map(
+        (d) => `-name ${shellQuote(d)}`,
+      ).join(" -o ");
       const res = await sandbox.exec(sandboxId, {
-        command: `find ${shellQuote(target)} -maxdepth 3 -not -path '*/.*' 2>/dev/null | sort | head -n 200`,
+        command: `find ${shellQuote(target)} -maxdepth 3 \\( ${pruneExpr} \\) -prune -o -not -path '*/.*' -print 2>/dev/null | sort | head -n 200`,
         cwd: workdir,
         timeout_s: 30,
       });
@@ -455,8 +468,11 @@ const executeToolCall = async (
         workdir,
         typeof args.path === "string" ? args.path : workdir,
       );
+      const excludeFlags = DEFAULT_SEARCH_EXCLUDES.map(
+        (d) => `--exclude-dir=${shellQuote(d)}`,
+      ).join(" ");
       const res = await sandbox.exec(sandboxId, {
-        command: `grep -rn -- ${shellQuote(pattern)} ${shellQuote(target)} 2>/dev/null | head -n 200`,
+        command: `grep -rn --binary-files=without-match -E ${excludeFlags} -- ${shellQuote(pattern)} ${shellQuote(target)} 2>/dev/null | head -n 200`,
         cwd: workdir,
         timeout_s: 30,
       });
@@ -470,8 +486,80 @@ const executeToolCall = async (
   }
 };
 
-const clampScore = (v: number): number =>
-  Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+const coerceScoreValue = (value: unknown): number | null => {
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= 1
+  ) {
+    return value;
+  }
+
+  return null;
+};
+
+/**
+ * Strict `reward.json` parser matching Python SDK `parse_reward_json`:
+ * - Bare scalar in `[0, 1]` (or boolean) -> `{ reward, scores: { reward } }`.
+ * - Object with `reward` (scalar in `[0, 1]`) and/or `scores` (`{ [name]: number in [0, 1] }`):
+ *   `metadata`, `metrics`, and arbitrary sibling counters (e.g. `tests_passed`, `tests_failed`,
+ *   `tests_total`, durations) are NEVER flattened or clamped into `scores`.
+ */
+export const parseRewardJson = (
+  parsed: unknown,
+): { reward: number; scores: Record<string, number> } | null => {
+  const scalar = coerceScoreValue(parsed);
+  if (scalar !== null) {
+    return { reward: scalar, scores: { reward: scalar } };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  const hasReward = Object.prototype.hasOwnProperty.call(obj, "reward");
+  const hasScores = Object.prototype.hasOwnProperty.call(obj, "scores");
+  if (!hasReward && !hasScores) {
+    return null;
+  }
+
+  const scores: Record<string, number> = {};
+  if (
+    obj.scores &&
+    typeof obj.scores === "object" &&
+    !Array.isArray(obj.scores)
+  ) {
+    for (const [key, val] of Object.entries(
+      obj.scores as Record<string, unknown>,
+    )) {
+      const coerced = coerceScoreValue(val);
+      if (coerced !== null) {
+        scores[key] = coerced;
+      }
+    }
+  }
+
+  const topReward = hasReward ? coerceScoreValue(obj.reward) : null;
+  if (topReward !== null) {
+    scores.reward = topReward;
+  }
+
+  const entries = Object.values(scores);
+  if (entries.length === 0) {
+    return null;
+  }
+
+  const reward =
+    scores.reward !== undefined
+      ? scores.reward
+      : entries.reduce((a, b) => a + b, 0) / entries.length;
+  scores.reward = reward;
+
+  return { reward, scores };
+};
 
 const parseVerifierReward = async (
   sandbox: SandboxClient,
@@ -487,36 +575,8 @@ const parseVerifierReward = async (
       const parsed = JSON.parse(
         Buffer.from(jsonBytes).toString("utf8"),
       ) as unknown;
-      if (typeof parsed === "number") {
-        const reward = clampScore(parsed);
-        return { reward, scores: { reward } };
-      }
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const scores: Record<string, number> = {};
-        for (const [key, val] of Object.entries(
-          parsed as Record<string, unknown>,
-        )) {
-          if (typeof val === "number" && Number.isFinite(val)) {
-            scores[key] = clampScore(val);
-          } else if (typeof val === "boolean") {
-            scores[key] = val ? 1 : 0;
-          }
-        }
-        const reward =
-          scores.reward !== undefined
-            ? scores.reward
-            : Object.keys(scores).length > 0
-              ? clampScore(
-                  Object.values(scores).reduce((a, b) => a + b, 0) /
-                    Object.values(scores).length,
-                )
-              : exitCode === 0
-                ? 1
-                : 0;
-        scores.reward = reward;
-
-        return { reward, scores };
-      }
+      const strict = parseRewardJson(parsed);
+      if (strict !== null) return strict;
     } catch {
       // Fall through to reward.txt / exit code.
     }
@@ -527,11 +587,11 @@ const parseVerifierReward = async (
     "/logs/verifier/reward.txt",
   );
   if (txtBytes !== null) {
-    const text = Buffer.from(txtBytes).toString("utf8").trim();
-    const num = Number.parseFloat(text);
-    if (Number.isFinite(num)) {
-      const reward = clampScore(num);
-      return { reward, scores: { reward } };
+    const firstLine =
+      Buffer.from(txtBytes).toString("utf8").trim().split(/\r?\n/, 1)[0] ?? "";
+    const num = Number.parseFloat(firstLine.trim());
+    if (Number.isFinite(num) && num >= 0 && num <= 1) {
+      return { reward: num, scores: { reward: num } };
     }
   }
 
@@ -556,6 +616,7 @@ const buildCreateSandboxPayload = async (
     cpu: task.cpus,
     memory_mb: task.memoryMb,
     disk_mb: task.diskMb,
+    ...(task.shmSizeMb !== null ? { shm_size_mb: task.shmSizeMb } : {}),
     gpu: task.gpu,
     network: task.network,
     egress_allowlist: task.egressAllowlist,
@@ -574,16 +635,16 @@ const buildCreateSandboxPayload = async (
     spec.compose_yaml = task.composeYaml;
     if (task.environmentFiles.size > 0) {
       spec.compose_files_tar_b64 = (
-        await packTarGz(task.environmentFiles)
+        await packTarGz(task.environmentFiles, task.environmentFileModes)
       ).toString("base64");
     }
     if (task.primaryService) {
       spec.primary_service = task.primaryService;
     }
   } else if (task.environmentFiles.size > 0) {
-    spec.dockerfile_tar_b64 = (await packTarGz(task.environmentFiles)).toString(
-      "base64",
-    );
+    spec.dockerfile_tar_b64 = (
+      await packTarGz(task.environmentFiles, task.environmentFileModes)
+    ).toString("base64");
     if (task.dockerfilePath && task.dockerfilePath !== "Dockerfile") {
       spec.dockerfile_path = task.dockerfilePath;
     }
@@ -838,9 +899,16 @@ export const runRemoteEnvRollout = async (
 
     // Anti-cheating holdback: upload `tests/` ONLY AFTER the model rollout ends.
     if (task.testsFiles.size > 0) {
-      const testsArchive = await packTarGz(task.testsFiles);
+      const testsArchive = await packTarGz(
+        task.testsFiles,
+        task.testsFileModes,
+      );
       await sandbox.uploadArchive(sandboxId, "/tests", testsArchive);
     }
+
+    await sandbox
+      .writeFile(sandboxId, "/logs/verifier/.keep", new Uint8Array())
+      .catch(() => undefined);
 
     const verifyRes = await sandbox.exec(sandboxId, {
       command: "mkdir -p /logs/verifier && bash /tests/test.sh",

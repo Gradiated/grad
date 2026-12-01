@@ -395,29 +395,53 @@ def pack_environment_bundle(path: str | os.PathLike[str]) -> bytes:
             raise ValueError(f"Environment bundle exceeds {MAX_ENVIRONMENT_BUNDLE_BYTES} bytes.")
         return raw
 
+    from .sandboxes.base import DockerIgnore
+
     root = source.resolve()
+    root_ignore = DockerIgnore.from_file(root / ".dockerignore")
+    env_ignore = DockerIgnore.from_file(root / "environment" / ".dockerignore")
+    has_negations = root_ignore.has_negations() or env_ignore.has_negations()
+
+    def _is_dockerignored(rel_posix: str, *, is_dir: bool) -> bool:
+        if root_ignore.is_ignored(rel_posix, is_dir=is_dir):
+            return True
+        if rel_posix.startswith("environment/"):
+            sub_rel = rel_posix[len("environment/") :]
+            if env_ignore.is_ignored(sub_rel, is_dir=is_dir):
+                return True
+        return False
+
     buf = io.BytesIO()
     count = 0
     with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
             for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-                dirnames[:] = sorted(d for d in dirnames if d not in _ENV_BUNDLE_SKIP_DIRS)
-                filenames.sort()
                 cur = Path(dirpath)
                 rel_dir = cur.relative_to(root)
-                for name in list(dirnames):
-                    entry = cur / name
+                kept_dirs: list[str] = []
+                for d in sorted(dirnames):
+                    if d in _ENV_BUNDLE_SKIP_DIRS:
+                        continue
+                    rel_sub = (rel_dir / d).as_posix()
+                    entry = cur / d
                     if entry.is_symlink():
                         resolved = entry.resolve()
                         try:
                             resolved.relative_to(root)
                         except ValueError:
                             raise ValueError(f"Symlink {entry.relative_to(root)} escapes environment root {root}.") from None
+                    if not has_negations and _is_dockerignored(rel_sub, is_dir=True):
+                        continue
+                    kept_dirs.append(d)
+                dirnames[:] = kept_dirs
+                filenames.sort()
                 for name in filenames:
                     if _is_sensitive_env_file(name):
                         continue
                     entry = cur / name
                     rel_path = (rel_dir / name).as_posix()
+                    if _is_dockerignored(rel_path, is_dir=False):
+                        continue
                     if entry.is_symlink():
                         target = os.readlink(entry)
                         resolved = Path(target).resolve() if os.path.isabs(target) else (entry.parent / target).resolve()

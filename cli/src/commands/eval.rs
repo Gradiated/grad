@@ -494,10 +494,62 @@ pub fn env_eval_args(ctx: &Ctx, a: &EvalRunArgs) -> CliResult<Vec<String>> {
     Ok(args)
 }
 
+/// Validate `--env` before invoking the Python runner so users who meant `--environment`
+/// (registered remote environment or local Harbor directory) get a clear actionable hint.
+pub fn validate_env_spec(raw: &str) -> CliResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::usage(
+            "--env requires a Python spec 'module:attr' or 'path/to/env.py:attr'",
+        ));
+    }
+    let path = Path::new(trimmed);
+    if path.is_dir() {
+        let slug = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("my-env")
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>();
+        let slug = slug.trim_matches(|c| matches!(c, '-' | '.' | '_'));
+        let slug = if slug.is_empty() { "my-env" } else { slug };
+        return Err(CliError::usage(format!(
+            "--env expects a Python environment spec 'module:attr' or 'path/to/env.py:attr', not directory '{}'",
+            trimmed
+        ))
+        .hint(format!(
+            "To evaluate a local Harbor/sandbox directory remotely, push it first:\n  grad envs push {} --name {}\n  grad evals create --environment {}@v1 --models <MODEL>",
+            trimmed, slug, slug
+        )));
+    }
+    if !trimmed.contains(':') {
+        return Err(CliError::usage(format!(
+            "--env expects a Python environment spec 'module:attr' or 'path/to/env.py:attr' (got '{}')",
+            trimmed
+        ))
+        .hint(format!(
+            "For a registered remote environment, use `--environment {}` instead of `--env` (or push a local directory first with `grad envs push <DIR> --name <NAME>`).",
+            trimmed
+        )));
+    }
+    Ok(())
+}
+
 /// `grad eval --env`: the environment is Python, so the Python SDK's runner runs it here
 /// (`${GRAD_PYTHON:-python3} -m grad.cli env-eval ...`) with this CLI's credentials; its exit code
 /// (0, 8 regressed, 9 too many failed rollouts) is this command's.
 fn env_eval(ctx: &Ctx, a: &EvalRunArgs) -> CliResult {
+    if let Some(raw) = a.env.as_deref() {
+        validate_env_spec(raw)?;
+    }
     let python = std::env::var("GRAD_PYTHON").unwrap_or_else(|_| "python3".into());
     let args = env_eval_args(ctx, a)?;
     let probe = std::process::Command::new(&python)
@@ -1062,5 +1114,30 @@ mod tests {
         assert_eq!(format_output_preview(&outputs[1]), "final env reply");
         assert_eq!(format_output_preview(&outputs[2]), "ERR: timeout");
         assert_eq!(format_trajectory_col(&outputs[1]), "3t (stop)");
+    }
+
+    #[test]
+    fn validate_env_spec_gives_actionable_hints_for_dirs_and_bad_refs() {
+        let tmp = std::env::temp_dir().join(format!("grad-eval-envspec-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let err = validate_env_spec(&tmp.to_string_lossy()).unwrap_err();
+        assert!(err.message.contains("directory"), "{}", err.message);
+        assert!(
+            err.hint.as_deref().unwrap_or("").contains("--environment"),
+            "{:?}",
+            err.hint
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let err2 = validate_env_spec("my-env@v1").unwrap_err();
+        assert!(err2.message.contains("module:attr"), "{}", err2.message);
+        assert!(
+            err2.hint.as_deref().unwrap_or("").contains("--environment"),
+            "{:?}",
+            err2.hint
+        );
+
+        assert!(validate_env_spec("agent/env.py:env").is_ok());
+        assert!(validate_env_spec("pkg.mod:build_env").is_ok());
     }
 }

@@ -315,6 +315,88 @@ class TestEnvironmentsRegistry(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_environments_load_harbor_and_sandbox_with_cache(self) -> None:
+        import hashlib
+        from unittest import mock
+        from grad._helpers import pack_environment_bundle
+        from grad.harbor import HarborEnvironment, init_harbor_task
+        from grad.sandbox_env import SandboxEnvironment
+        from grad.sandboxes.docker import DockerProvider
+        from grad.sandboxes.remote import RemoteSandboxProvider
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            harbor_dir = init_harbor_task(root, "load-me")
+            harbor_tar = pack_environment_bundle(harbor_dir)
+            harbor_sha = hashlib.sha256(harbor_tar).hexdigest()
+
+            sbx_dir = root / "plain-sbx"
+            (sbx_dir / "environment").mkdir(parents=True)
+            (sbx_dir / "tests").mkdir(parents=True)
+            (sbx_dir / "environment" / "Dockerfile").write_text("FROM alpine:3.20\n", encoding="utf-8")
+            (sbx_dir / "instruction.md").write_text("Fix sandbox issue\n", encoding="utf-8")
+            (sbx_dir / "tests" / "test.sh").write_text("#!/bin/sh\necho 1.0 > /logs/verifier/reward.txt\n", encoding="utf-8")
+            sbx_tar = pack_environment_bundle(sbx_dir)
+            sbx_sha = hashlib.sha256(sbx_tar).hexdigest()
+
+            def api_handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/load-me@v1"):
+                    d = _sample_env_dict(name="load-me", version="v1")
+                    d["bundle_sha256"] = harbor_sha
+                    d["bundle_url"] = "https://storage.example/load-me.tar.gz"
+                    return httpx.Response(200, json=d)
+                if request.url.path.endswith("/plain-sbx@v1"):
+                    d = _sample_env_dict(name="plain-sbx", version="v1")
+                    d["format"] = "sandbox"
+                    d["bundle_sha256"] = sbx_sha
+                    d["bundle_url"] = "https://storage.example/plain-sbx.tar.gz"
+                    return httpx.Response(200, json=d)
+                raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+            dl_count = 0
+
+            def fake_httpx_get(url: str, **kwargs: Any) -> httpx.Response:
+                nonlocal dl_count
+                dl_count += 1
+                if url.endswith("load-me.tar.gz"):
+                    return httpx.Response(200, content=harbor_tar)
+                if url.endswith("plain-sbx.tar.gz"):
+                    return httpx.Response(200, content=sbx_tar)
+                return httpx.Response(404)
+
+            cache_dir = root / "cache"
+            client = Grad(
+                api_key="grad_test",
+                base_url="http://127.0.0.1:8787",
+                _http_transport=httpx.MockTransport(api_handler),
+            )
+            try:
+                with mock.patch("grad._resources.httpx.get", side_effect=fake_httpx_get):
+                    env_remote = client.environments.load(
+                        "load-me@v1",
+                        sandbox_url="http://127.0.0.1:8790",
+                        sandbox_token="sbx-tok",
+                        cache_dir=cache_dir,
+                    )
+                    self.assertIsInstance(env_remote, HarborEnvironment)
+                    self.assertIsInstance(env_remote.provider, RemoteSandboxProvider)
+                    self.assertEqual(dl_count, 1)
+
+                    # Second load hits SHA-256 cache without re-downloading
+                    env_local = client.environments.load("load-me@v1", local=True, cache_dir=cache_dir)
+                    self.assertIsInstance(env_local, HarborEnvironment)
+                    self.assertIsInstance(env_local.provider, DockerProvider)
+                    self.assertEqual(dl_count, 1)
+
+                    # Plain sandbox format loads as SandboxEnvironment
+                    sbx_env = client.environments.load("plain-sbx@v1", local=True, cache_dir=cache_dir)
+                    self.assertIsInstance(sbx_env, SandboxEnvironment)
+                    self.assertNotIsInstance(sbx_env, HarborEnvironment)
+                    self.assertEqual(sbx_env.verify_cmd, "bash /tests/test.sh")
+                    self.assertEqual(dl_count, 2)
+            finally:
+                client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

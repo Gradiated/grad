@@ -2,12 +2,16 @@
 
 Prerequisites:
   1. Start grad-server + grad-eval-worker + grad-sandboxd:
+       grad local up --sandboxes
+     (or from a checkout:
        docker compose -f server/docker-compose.yml \\
-                      -f deploy/compose/docker-compose.sandboxd.yml up -d
-  2. Export GRAD_BASE_URL and GRAD_API_KEY (or run ``grad login``).
+                      -f deploy/compose/docker-compose.sandboxd.yml up -d)
+  2. Export GRADIATED_BASE_URL and GRADIATED_API_KEY (or run ``grad login`` /
+     ``export GRADIATED_PROFILE=local``).
 
 CLI equivalent:
   grad envs init fix-bug
+  grad envs verify ./fix-bug --oracle --check-baseline --remote
   grad envs push ./fix-bug --name fix-bug
   grad evals create --environment fix-bug@v1 --models qwen/qwen3-8b --env-tools coding
 """
@@ -15,6 +19,7 @@ CLI equivalent:
 from __future__ import annotations
 
 import argparse
+import os
 import tempfile
 from pathlib import Path
 
@@ -24,10 +29,15 @@ from grad import Grad
 def _write_sample_harbor_task(root: Path) -> Path:
     task_dir = root / "fix-greeting"
     (task_dir / "environment").mkdir(parents=True)
+    (task_dir / "solution").mkdir(parents=True)
     (task_dir / "tests").mkdir(parents=True)
 
     (task_dir / "task.toml").write_text(
-        '[task]\nname = "fix-greeting"\n\n[environment]\ncpus = 1\nmemory_mb = 1024\ntimeout_s = 300\n',
+        'version = "1.0"\n\n'
+        '[metadata]\nname = "fix-greeting"\n\n'
+        "[agent]\ntimeout_sec = 300\n\n"
+        "[verifier]\ntimeout_sec = 120\n\n"
+        "[environment]\ncpus = 1\nmemory_mb = 1024\nallow_internet = false\nworkdir = \"/workspace\"\n",
         encoding="utf-8",
     )
     (task_dir / "instruction.md").write_text(
@@ -40,17 +50,28 @@ def _write_sample_harbor_task(root: Path) -> Path:
         "RUN printf 'def greet(name: str) -> str:\\n    return name\\n' > /workspace/greet.py\n",
         encoding="utf-8",
     )
-    (task_dir / "tests" / "test.sh").write_text(
+    solve_sh = task_dir / "solution" / "solve.sh"
+    solve_sh.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "printf 'def greet(name: str) -> str:\\n    return f\"hello, {name}!\"\\n' > /workspace/greet.py\n",
+        encoding="utf-8",
+    )
+    os.chmod(solve_sh, 0o755)
+    test_sh = task_dir / "tests" / "test.sh"
+    test_sh.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         "mkdir -p /logs/verifier\n"
-        'if python3 -c "import greet; assert greet.greet(\'world\') == \'hello, world!\'"; then\n'
-        "  echo 1.0 > /logs/verifier/reward.txt\n"
+        'if python3 -c "import sys; sys.path.insert(0, \'/workspace\'); import greet; assert greet.greet(\'world\') == \'hello, world!\'"; then\n'
+        "  printf '{\"reward\": 1.0, \"scores\": {\"greet\": 1.0}}\\n' > /logs/verifier/reward.json\n"
         "else\n"
-        "  echo 0.0 > /logs/verifier/reward.txt\n"
+        "  printf '{\"reward\": 0.0, \"scores\": {\"greet\": 0.0}}\\n' > /logs/verifier/reward.json\n"
+        "  exit 1\n"
         "fi\n",
         encoding="utf-8",
     )
+    os.chmod(test_sh, 0o755)
     return task_dir
 
 

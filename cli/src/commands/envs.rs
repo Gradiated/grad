@@ -1,32 +1,40 @@
-//! `grad envs`: scaffold, push, manage, verify and import Harbor & sandbox environments.
+//! `grad envs`: scaffold, push, manage, verify, shell and import Harbor & sandbox environments.
 
 use grad_sdk::{Environment, EnvironmentFilter, EnvironmentFormat};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+use super::envs_scaffold;
+use super::envs_shell;
+use super::envs_verify::{
+    download_registered_env, resolve_sandboxd_config, validate_directory_native,
+    verify_tasks_remote, ParsedTask, SandboxdHttpClient, StructuralTaskSummary, TempEnvDir,
+};
 use super::{more_hint, page, Ctx};
 use crate::cli::{
-    EnvDeleteArgs, EnvGetArgs, EnvImportCmd, EnvImportHarborArgs, EnvInitArgs, EnvListArgs,
-    EnvPushArgs, EnvVerifyArgs, EnvsCmd,
+    EnvDeleteArgs, EnvGetArgs, EnvImportCmd, EnvImportHarborArgs, EnvListArgs, EnvPushArgs,
+    EnvVerifyArgs, EnvsCmd,
 };
 use crate::output::{bytes, when, CliError, CliResult, Out, EXIT_ERROR};
 
 pub async fn envs(ctx: &Ctx, cmd: EnvsCmd) -> CliResult {
     match cmd {
-        EnvsCmd::Init(a) => init(ctx, a),
+        EnvsCmd::Init(a) => envs_scaffold::init(ctx, a),
+        EnvsCmd::FromGit(a) => envs_scaffold::from_git(ctx, a),
         EnvsCmd::Push(a) => push(ctx, a).await,
         EnvsCmd::List(a) => list(ctx, a).await,
         EnvsCmd::Get(a) => get_env(ctx, a).await,
         EnvsCmd::Delete(a) => delete_env(ctx, a).await,
         EnvsCmd::Verify(a) => verify(ctx, a).await,
+        EnvsCmd::Shell(a) => envs_shell::shell(ctx, a).await,
         EnvsCmd::Import { action } => match action {
             EnvImportCmd::Harbor(a) => import_harbor(ctx, a).await,
         },
     }
 }
 
-fn validate_slug(name: &str) -> CliResult<()> {
+pub(crate) fn validate_slug(name: &str) -> CliResult<()> {
     let ok = !name.is_empty()
         && name.len() <= 64
         && name
@@ -45,7 +53,7 @@ fn validate_slug(name: &str) -> CliResult<()> {
     Ok(())
 }
 
-fn slug_from_source(source: &str) -> String {
+pub(crate) fn slug_from_source(source: &str) -> String {
     let tail = source
         .trim_end_matches('/')
         .rsplit('/')
@@ -76,7 +84,7 @@ fn slug_from_source(source: &str) -> String {
     }
 }
 
-fn write_file(path: &Path, content: &str, executable: bool) -> CliResult<()> {
+pub(crate) fn write_file(path: &Path, content: &str, executable: bool) -> CliResult<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             CliError::new(
@@ -98,65 +106,6 @@ fn write_file(path: &Path, content: &str, executable: bool) -> CliResult<()> {
     #[cfg(not(unix))]
     let _ = executable;
     Ok(())
-}
-
-fn init(ctx: &Ctx, a: EnvInitArgs) -> CliResult {
-    validate_slug(&a.name)?;
-    let task_dir = a.dir.join(&a.name);
-    if task_dir.exists() {
-        return Err(CliError::usage(format!(
-            "directory '{}' already exists",
-            task_dir.display()
-        )));
-    }
-
-    let task_toml = format!(
-        "[metadata]\nname = \"{}\"\n\n[agent]\ntimeout_sec = 600\n\n[verifier]\ntimeout_sec = 300\n\n[environment]\ncpus = 2\nmemory_mb = 2048\nallow_internet = false\n",
-        a.name
-    );
-    let instruction_md = format!(
-        "# {}\n\nImplement the required solution in `/workspace/app.py` so that `solve()` returns `42`.\n",
-        a.name
-    );
-    let dockerfile = "FROM python:3.12-slim\nWORKDIR /workspace\nRUN printf 'def solve():\\n    return 0\\n' > /workspace/app.py\n";
-    let compose_yaml = "services:\n  main:\n    build: .\n    command: [\"sleep\", \"infinity\"]\n    working_dir: /workspace\n";
-    let solve_sh = "#!/usr/bin/env bash\nset -euo pipefail\nprintf 'def solve():\\n    return 42\\n' > /workspace/app.py\n";
-    let test_sh = "#!/usr/bin/env bash\nset -euo pipefail\nmkdir -p /logs/verifier\nif python3 -c 'import sys; sys.path.insert(0, \"/workspace\"); import app; assert app.solve() == 42'; then\n  printf '{\"reward\": 1.0}\\n' > /logs/verifier/reward.json\nelse\n  printf '{\"reward\": 0.0}\\n' > /logs/verifier/reward.json\n  exit 1\nfi\n";
-
-    write_file(&task_dir.join("task.toml"), &task_toml, false)?;
-    write_file(&task_dir.join("instruction.md"), &instruction_md, false)?;
-    write_file(&task_dir.join("environment/Dockerfile"), dockerfile, false)?;
-    if a.compose {
-        write_file(
-            &task_dir.join("environment/docker-compose.yaml"),
-            compose_yaml,
-            false,
-        )?;
-    }
-    write_file(&task_dir.join("solution/solve.sh"), solve_sh, true)?;
-    write_file(&task_dir.join("tests/test.sh"), test_sh, true)?;
-
-    let kind = if a.compose {
-        "Harbor (Compose)"
-    } else {
-        "Harbor"
-    };
-    ctx.out.line(format!(
-        "Created {} environment '{}' at {}",
-        kind,
-        a.name,
-        task_dir.display()
-    ));
-    ctx.out.note(format!(
-        "push: grad envs push {} --name {}",
-        task_dir.display(),
-        a.name
-    ));
-    ctx.out.done(&json!({
-        "name": a.name,
-        "path": task_dir,
-        "compose": a.compose,
-    }))
 }
 
 async fn push(ctx: &Ctx, a: EnvPushArgs) -> CliResult {
@@ -298,8 +247,44 @@ fn print_environment(out: &Out, e: &Environment) {
     out.kv(&fields);
 }
 
-fn run_python_envs(ctx: &Ctx, args: &[String], extra_env: &[(&str, String)]) -> CliResult {
-    let python = std::env::var("GRAD_PYTHON").unwrap_or_else(|_| "python3".into());
+fn python_bin() -> String {
+    std::env::var("GRAD_PYTHON").unwrap_or_else(|_| "python3".into())
+}
+
+fn probe_python_sdk(python: &str) -> CliResult<()> {
+    let check = Command::new(python)
+        .args(["-c", "import grad.cli"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| {
+            CliError::new(
+                EXIT_ERROR,
+                "python_sdk_unavailable",
+                format!("Failed to launch '{}': {}", python, e),
+            )
+            .hint("Install the Python SDK (`pip install grad-sdk`) or set GRAD_PYTHON.")
+        })?;
+    if !check.success() {
+        return Err(CliError::new(
+            EXIT_ERROR,
+            "python_sdk_unavailable",
+            format!("Python SDK `grad` is not importable by '{}'", python),
+        )
+        .hint("Install the Python SDK (`pip install grad-sdk`) or set GRAD_PYTHON, or pass `--remote` to verify via grad-sandboxd without Python."));
+    }
+    Ok(())
+}
+
+fn run_python_envs(
+    ctx: &Ctx,
+    args: &[String],
+    extra_env: &[(&str, String)],
+    failure_code: &str,
+) -> CliResult {
+    let python = python_bin();
+    probe_python_sdk(&python)?;
+
     let mut cmd = Command::new(&python);
     cmd.args(["-m", "grad.cli", "envs"]).args(args);
     if let Ok(c) = ctx.client_sync() {
@@ -312,37 +297,208 @@ fn run_python_envs(ctx: &Ctx, args: &[String], extra_env: &[(&str, String)]) -> 
         cmd.env(k, v);
     }
 
+    if ctx.out.json {
+        let out = cmd.output().map_err(|e| {
+            CliError::new(
+                EXIT_ERROR,
+                "python_sdk_unavailable",
+                format!("Failed to launch '{}': {}", python, e),
+            )
+        })?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let parsed = serde_json::from_str::<Value>(stdout.trim()).ok();
+
+        if out.status.success() {
+            if let Some(val) = parsed {
+                return ctx.out.done(&val);
+            }
+            return ctx.out.done(&json!({ "ok": true }));
+        }
+
+        let code = out.status.code().unwrap_or(EXIT_ERROR);
+        let msg = parsed
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let s = stderr.trim();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            })
+            .unwrap_or_else(|| {
+                format!(
+                    "`{} -m grad.cli envs {}` exited with status {}",
+                    python,
+                    args.first().map(String::as_str).unwrap_or(""),
+                    code
+                )
+            });
+        let mut err = CliError::new(code, failure_code, msg);
+        err.data = parsed;
+        return Err(err);
+    }
+
     let status = cmd.status().map_err(|e| {
         CliError::new(
             EXIT_ERROR,
             "python_sdk_unavailable",
             format!("Failed to launch '{}': {}", python, e),
         )
-        .hint("Install the Python SDK (`pip install grad-sdk`) or set GRAD_PYTHON.")
     })?;
     if !status.success() {
         let code = status.code().unwrap_or(EXIT_ERROR);
         return Err(CliError::new(
             code,
-            "envs_python_failed",
+            failure_code,
             format!(
                 "`{} -m grad.cli envs {}` exited with status {}",
                 python,
                 args.first().map(String::as_str).unwrap_or(""),
                 code
             ),
-        )
-        .hint(
-            "Ensure `grad-sdk` is installed in this Python environment (`pip install grad-sdk`).",
         ));
     }
     Ok(())
 }
 
+fn filter_tasks(tasks: Vec<ParsedTask>, task_filter: Option<&str>) -> CliResult<Vec<ParsedTask>> {
+    let Some(name) = task_filter else {
+        return Ok(tasks);
+    };
+    let filtered: Vec<ParsedTask> = tasks.into_iter().filter(|t| t.name == name).collect();
+    if filtered.is_empty() {
+        return Err(CliError::usage(format!("task '{}' not found", name)));
+    }
+    Ok(filtered)
+}
+
 async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
-    let mut args = vec!["verify".to_string(), a.path.to_string_lossy().into_owned()];
+    let run_exec = a.oracle || a.check_baseline;
+    let is_remote = a.remote || a.provider.as_deref() == Some("remote") || a.sandbox_url.is_some();
+
+    let local_path = Path::new(&a.path);
+    let (_tmp_download, root): (Option<TempEnvDir>, PathBuf) = if local_path.exists() {
+        (None, local_path.to_path_buf())
+    } else if is_remote {
+        let tmp = download_registered_env(ctx, &a.path).await?;
+        let unwrapped = tmp.unwrapped_root();
+        (Some(tmp), unwrapped)
+    } else {
+        return Err(CliError::usage(format!(
+            "path '{}' does not exist (pass `--remote` to verify a registered environment ref)",
+            a.path
+        )));
+    };
+
+    // Always run pure-Rust structural validation first (zero Python needed).
+    let (all_tasks, warnings) = validate_directory_native(&root)?;
+    let tasks = filter_tasks(all_tasks, a.task.as_deref())?;
+
+    if !ctx.out.json {
+        for w in &warnings {
+            eprintln!("warning: {}", w);
+        }
+    }
+
+    if !run_exec {
+        let summaries: Vec<StructuralTaskSummary> = tasks
+            .iter()
+            .map(|t| StructuralTaskSummary {
+                name: t.name.clone(),
+                path: t.path.display().to_string(),
+                mode: t.mode.clone(),
+                has_tests: t.has_tests,
+                has_solution: t.has_solution,
+            })
+            .collect();
+        if !ctx.out.json {
+            for t in &summaries {
+                ctx.out.line(format!(
+                    "OK   {} (mode={}, tests={}, solution={})",
+                    t.name,
+                    t.mode,
+                    if t.has_tests { "yes" } else { "no" },
+                    if t.has_solution { "yes" } else { "no" },
+                ));
+            }
+        }
+        return ctx.out.done(&json!({
+            "ok": true,
+            "tasks": summaries,
+            "warnings": warnings,
+        }));
+    }
+
+    // Remote verification runs natively in Rust directly against `grad-sandboxd` v1 HTTP API.
+    if is_remote {
+        let (base_url, token) =
+            resolve_sandboxd_config(ctx, a.sandbox_url.as_deref(), a.sandbox_token.as_deref())?;
+        let client = SandboxdHttpClient::new(base_url, token)?;
+        let results = verify_tasks_remote(&client, &tasks, a.oracle, a.check_baseline).await;
+        let all_ok = results.iter().all(|r| r.passed);
+
+        if !ctx.out.json {
+            for r in &results {
+                let status = if r.passed { "PASS" } else { "FAIL" };
+                let baseline_note = match (r.baseline_reward, r.baseline_passed) {
+                    (Some(br), Some(bp)) => {
+                        format!(" baseline={:.3}({})", br, if bp { "ok" } else { "FAIL" })
+                    }
+                    _ => String::new(),
+                };
+                ctx.out.line(format!(
+                    "{} {} reward={:.3}{} duration={:.1}s",
+                    status, r.task_name, r.reward, baseline_note, r.duration_s
+                ));
+                if !r.passed {
+                    if let Some(err) = &r.error {
+                        eprintln!("  error: {}", err);
+                    }
+                    if !r.solve_output.trim().is_empty() {
+                        eprintln!("  solve_output (exit={}):", r.solve_exit_code);
+                        for line in r.solve_output.trim().lines() {
+                            eprintln!("    {}", line);
+                        }
+                    }
+                    if !r.verifier_output.trim().is_empty() {
+                        eprintln!("  verifier_output (exit={}):", r.verifier_exit_code);
+                        for line in r.verifier_output.trim().lines() {
+                            eprintln!("    {}", line);
+                        }
+                    }
+                }
+            }
+        }
+
+        let payload = json!({
+            "ok": all_ok,
+            "provider": "remote",
+            "warnings": warnings,
+            "results": results,
+        });
+        if all_ok {
+            return ctx.out.done(&payload);
+        }
+        let mut err = CliError::new(
+            EXIT_ERROR,
+            "oracle_failed",
+            "one or more environment verification checks failed",
+        );
+        err.data = Some(payload);
+        return Err(err);
+    }
+
+    // Local Docker verification delegates to Python SDK `grad.cli envs verify` with single-envelope JSON & no misleading hints.
+    let mut args = vec!["verify".to_string(), root.to_string_lossy().into_owned()];
     if a.oracle {
         args.push("--oracle".into());
+    }
+    if a.check_baseline {
+        args.push("--check-baseline".into());
     }
     if let Some(task) = a.task {
         args.push("--task".into());
@@ -366,7 +522,7 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
     if ctx.out.json {
         args.push("--json".into());
     }
-    run_python_envs(ctx, &args, &extra_env)
+    run_python_envs(ctx, &args, &extra_env, "oracle_failed")
 }
 
 async fn import_harbor(ctx: &Ctx, a: EnvImportHarborArgs) -> CliResult {
@@ -404,5 +560,5 @@ async fn import_harbor(ctx: &Ctx, a: EnvImportHarborArgs) -> CliResult {
     if ctx.out.json {
         args.push("--json".into());
     }
-    run_python_envs(ctx, &args, &[])
+    run_python_envs(ctx, &args, &[], "import_harbor_failed")
 }

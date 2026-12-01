@@ -166,10 +166,22 @@ class HarborUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             task_dir = init_harbor_task(Path(td), "score-modes")
 
-            # 1. reward.json takes priority (including nested keys)
+            # 1. Strict reward.json takes priority; metrics/metadata/counters never flattened or clamped
             def exec_json(sb: _FakeHarborSandbox, cmd: str, **kwargs: Any) -> ExecResult:
                 if cmd == "bash /tests/test.sh":
-                    sb.write_file("/logs/verifier/reward.json", json.dumps({"accuracy": 1.0, "sub": {"style": 0.5}}))
+                    sb.write_file(
+                        "/logs/verifier/reward.json",
+                        json.dumps(
+                            {
+                                "reward": 0.75,
+                                "scores": {"accuracy": 1.0, "style": 0.5, "bad_count": 4},
+                                "metrics": {"tests_passed": 4, "tests_failed": 1, "tests_total": 5},
+                                "metadata": {"duration_s": 1.0},
+                                "tests_failed": 1,
+                                "tests_passed": 4,
+                            }
+                        ),
+                    )
                     sb.write_file("/logs/verifier/reward.txt", "0.0\n")
                     return ExecResult(1, "", "", 0.01)
                 return ExecResult(0, "", "", 0.01)
@@ -180,9 +192,7 @@ class HarborUnitTests(unittest.TestCase):
             self.assertFalse(any(k.startswith("/tests") or k.startswith("/solution") for k in sb1.files))
             scores1 = env1.evaluate(sb1, Trajectory(task_id="score-modes"))
             self.assertTrue(any(k.startswith("/tests/") for k in sb1.files))
-            self.assertEqual(scores1["accuracy"], 1.0)
-            self.assertEqual(scores1["sub.style"], 0.5)
-            self.assertAlmostEqual(scores1["reward"], 0.75)
+            self.assertEqual(scores1, {"accuracy": 1.0, "style": 0.5, "reward": 0.75})
             env1.teardown(sb1)
             self.assertTrue(sb1.closed)
 
@@ -416,6 +426,72 @@ class HarborUnitTests(unittest.TestCase):
                 env.run_rollout(object(), env.tasks[0])
             with self.assertRaises(SandboxError):
                 env.verify_oracle(task_name="does-not-exist")
+
+    def test_harbor_network_egress_shm_and_baseline_check(self) -> None:
+        from grad.cli_envs import envs_cmd
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = init_harbor_task(root, "net-task")
+            (tdir / "task.toml").write_text(
+                """version = "1.0"
+[metadata]
+name = "net-task"
+[environment]
+cpus = 2
+memory_mb = 2048
+shm_size_mb = 512
+network = "egress_allowlist"
+egress_allowlist = ["pypi.org", "registry.npmjs.org"]
+workdir = "/workspace"
+""",
+                encoding="utf-8",
+            )
+            loaded = load_harbor(tdir)
+            self.assertEqual(loaded[0].spec.network, "egress_allowlist")
+            self.assertEqual(loaded[0].spec.egress_allowlist, ("pypi.org", "registry.npmjs.org"))
+            self.assertEqual(loaded[0].spec.shm_size_mb, 512)
+
+            # check_baseline catches a broken verifier that always returns 1.0
+            def always_pass(sb: _FakeHarborSandbox, cmd: str, **kwargs: Any) -> ExecResult:
+                if cmd == "bash /tests/test.sh":
+                    sb.write_file("/logs/verifier/reward.json", '{"reward": 1.0}')
+                return ExecResult(0, "always pass", "", 0.01)
+
+            env_bad = HarborEnvironment(loaded, provider=_FakeHarborProvider(exec_fn=always_pass))
+            bad_res = env_bad.verify_oracle(check_baseline=True)[0]
+            self.assertFalse(bad_res.passed)
+            self.assertEqual(bad_res.baseline_reward, 1.0)
+            self.assertFalse(bad_res.baseline_passed)
+            self.assertIn("Baseline check failed", bad_res.error or "")
+
+            # check_baseline passes when baseline=0.0 and oracle=1.0
+            def good_task(sb: _FakeHarborSandbox, cmd: str, **kwargs: Any) -> ExecResult:
+                if cmd == "bash /solution/solve.sh":
+                    sb.write_file("/workspace/solved", "1")
+                    return ExecResult(0, "patched", "", 0.01)
+                if cmd == "bash /tests/test.sh":
+                    solved = "/workspace/solved" in sb.files
+                    sb.write_file("/logs/verifier/reward.json", '{"reward": 1.0}' if solved else '{"reward": 0.0}')
+                    return ExecResult(0 if solved else 1, "ok" if solved else "fail", "", 0.01)
+                return ExecResult(0, "", "", 0.01)
+
+            env_good = HarborEnvironment(loaded, provider=_FakeHarborProvider(exec_fn=good_task))
+            good_res = env_good.verify_oracle(check_baseline=True)[0]
+            self.assertTrue(good_res.passed)
+            self.assertEqual(good_res.baseline_reward, 0.0)
+            self.assertTrue(good_res.baseline_passed)
+            self.assertEqual(good_res.reward, 1.0)
+
+            # .git/ warning emitted in cli_envs verify --json
+            (tdir / "environment" / ".git").mkdir()
+            out_buf = io.StringIO()
+            with mock.patch("sys.stdout", out_buf):
+                rc = envs_cmd(["verify", str(tdir), "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(out_buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertTrue(any(".git" in w for w in payload["warnings"]))
 
 
 @unittest.skipUnless(_docker_available(), "Docker daemon not available")
