@@ -879,10 +879,41 @@ async fn import_file_uploads_without_the_bearer_token() {
 }
 
 #[tokio::test]
-async fn push_file_validates_then_sends_bounded_batches() {
-    let srv = MockServer::start(|r| {
-        let n = r.json()["records"].as_array().map(|a| a.len()).unwrap_or(0);
-        Reply::json(200, json!({"name": "ds", "version": 1, "record_count": n}))
+async fn push_file_validates_then_commits_atomically_and_whoami_works() {
+    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("POST", "/v1/uploads") => {
+            let sha = r.json()["sha256"].as_str().unwrap_or("").to_string();
+            Reply::json(
+                201,
+                json!({
+                    "upload_id": sha,
+                    "method": "PUT",
+                    "url": "/uploads/staged",
+                    "headers": {},
+                    "expires_at": "2030-01-01T00:00:00Z",
+                }),
+            )
+        }
+        ("PUT", "/uploads/staged") => Reply::bytes(200, vec![], vec![]),
+        ("POST", "/v1/datasets/ds/records") => {
+            let body = r.json();
+            let count = body["records"].as_array().map(|a| a.len()).unwrap_or(2500);
+            Reply::json(
+                200,
+                json!({"name": "ds", "version": 1, "record_count": count}),
+            )
+        }
+        ("GET", "/v1/whoami") => Reply::json(
+            200,
+            json!({
+                "workspace_id": "ws_rs",
+                "workspace_name": "Rust Org",
+                "auth_kind": "api_key",
+                "deployment_mode": "cloud",
+                "capabilities": {"inference_evals": false},
+            }),
+        ),
+        _ => Reply::problem(404, "not_found", "nope"),
     });
     let dir = tmpdir("push");
     let file = dir.join("train.jsonl");
@@ -898,15 +929,41 @@ async fn push_file_validates_then_sends_bounded_batches() {
     }
     std::fs::write(&file, &s).unwrap();
     let c = client(&srv.url);
+    let me = c.whoami().await.unwrap();
+    assert_eq!(me.workspace_id, "ws_rs");
+    assert_eq!(me.workspace_name.as_deref(), Some("Rust Org"));
+    assert_eq!(me.deployment_mode, DeploymentMode::Cloud);
+    assert!(!me.capabilities.inference_evals);
+
     let mut progress = vec![];
-    c.datasets()
+    let ds = c
+        .datasets()
         .push_file("ds", &file, &PushOptions::default(), |p| {
             progress.push(p.records_sent)
         })
         .await
         .unwrap();
-    assert_eq!(progress, vec![1000, 2000, 2500]);
-    assert_eq!(srv.count("POST", "/v1/datasets/ds/records"), 3);
+    assert_eq!(ds.version, 1);
+    assert_eq!(progress, vec![2500]);
+    assert_eq!(srv.count("POST", "/v1/uploads"), 1);
+    assert_eq!(srv.count("PUT", "/uploads/staged"), 1);
+    assert_eq!(srv.count("POST", "/v1/datasets/ds/records"), 1);
+
+    // Small file fitting in 1 inline batch skips /v1/uploads.
+    let small = dir.join("small.jsonl");
+    std::fs::write(
+        &small,
+        "{\"messages\": [{\"role\": \"user\", \"content\": \"hi\"}]}\n",
+    )
+    .unwrap();
+    let small_ds = c
+        .datasets()
+        .push_file("ds", &small, &PushOptions::default(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(small_ds.record_count, 1);
+    assert_eq!(srv.count("POST", "/v1/uploads"), 1);
+    assert_eq!(srv.count("POST", "/v1/datasets/ds/records"), 2);
 
     let bad = dir.join("bad.jsonl");
     std::fs::write(&bad, "{\"a\": 1}\n[1, 2]\n").unwrap();

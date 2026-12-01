@@ -480,6 +480,65 @@ export type CheckpointEvalSpec = NonNullable<
 
 export type ResolvedRunConfig = z.infer<typeof ResolvedRunConfigSchema>;
 
+export const RouterModelSummarySchema = z
+  .object({
+    records: z.number().int().min(0),
+    groups: z.number().int().min(0),
+    mean_score: z.number().nullable(),
+    missing_cost_records: z.number().int().min(0),
+  })
+  .openapi("RouterModelSummary");
+
+export const RouterSplitCountsSchema = z
+  .object({
+    train_groups: z.number().int().min(0),
+    selection_groups: z.number().int().min(0),
+    heldout_groups: z.number().int().min(0),
+  })
+  .openapi("RouterSplitCounts");
+
+export const RouterSessionSkewSchema = z
+  .object({
+    unique_sessions: z.number().int().min(0),
+    top_session_share: z.number().min(0).max(1),
+    max_session_records: z.number().int().min(0),
+  })
+  .openapi("RouterSessionSkew");
+
+export const RouterPromptTokensSummarySchema = z
+  .object({
+    p50: z.number().int().min(0),
+    p95: z.number().int().min(0),
+    max: z.number().int().min(0),
+    estimated_truncated_groups: z.number().int().min(0),
+    max_seq_len: z.number().int().min(1),
+    truncation_side: z.literal("left"),
+    estimation_method: z.literal("chars_div_4"),
+  })
+  .openapi("RouterPromptTokensSummary");
+
+export const RouterPlanSummarySchema = z
+  .object({
+    sampled: z.boolean().openapi({
+      description:
+        "True when the plan inspected a bounded sample of the dataset version (counts are scaled to the dataset size).",
+    }),
+    total_groups: z.number().int().min(0),
+    complete_groups: z.number().int().min(0),
+    partial_groups: z.number().int().min(0),
+    fallback_model: z.string(),
+    missing_fallback_groups: z.number().int().min(0),
+    missing_cost_records: z.number().int().min(0),
+    all_candidates_priced: z.boolean(),
+    per_model: z.record(z.string(), RouterModelSummarySchema),
+    split_counts: RouterSplitCountsSchema,
+    session_skew: nullable(RouterSessionSkewSchema),
+    estimated_prompt_tokens: RouterPromptTokensSummarySchema,
+  })
+  .openapi("RouterPlanSummary");
+
+export type RouterPlanSummary = z.infer<typeof RouterPlanSummarySchema>;
+
 export const PlanRunResponseSchema = z
   .object({
     resolved_config: ResolvedRunConfigSchema,
@@ -566,6 +625,10 @@ export const PlanRunResponseSchema = z
         description:
           "estimated_cost_usd split by what bills it; the parts sum to it (to rounding).",
       }),
+    router_summary: nullable(RouterPlanSummarySchema).optional().openapi({
+      description:
+        "Pre-flight router data health summary (populated for router recipes; null otherwise).",
+    }),
     warnings: z.array(z.string()),
   })
   .openapi("PlanRunResponse");

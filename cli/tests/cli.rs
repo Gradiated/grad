@@ -822,7 +822,22 @@ fn api_errors_map_to_exit_codes_and_json_envelopes() {
             "artifact_not_found",
             "Artifact 'missing@latest' not found.",
         ),
-        "/v1/evals" => Reply::problem(501, "inference_unavailable", "No inference endpoint."),
+        "/v1/evals" => Reply::problem(
+            501,
+            "inference_unavailable",
+            "Server-side evals aren't available on Gradiated Cloud yet.",
+        ),
+        "/v1/evals/plan" => Reply::problem(501, "inference_unavailable", ""),
+        "/v1/whoami" => Reply::json(
+            200,
+            json!({
+                "workspace_id": "ws_cli",
+                "workspace_name": "CLI Team",
+                "auth_kind": "api_key",
+                "deployment_mode": "cloud",
+                "capabilities": {"inference_evals": false},
+            }),
+        ),
         "/v1/keys" => Reply::problem(403, "insufficient_scope", "This key lacks the admin scope."),
         "/v1/runs/plan" => Reply::problem(
             422,
@@ -871,7 +886,33 @@ fn api_errors_map_to_exit_codes_and_json_envelopes() {
     expect(&r, 2);
     let r = run(sb.grad(u), &["eval", "--models", "a", "--dataset", "d"]);
     expect(&r, 6);
-    assert!(r.stderr.contains("INFERENCE_BASE_URL"));
+    assert!(r.stderr.contains("available on Gradiated Cloud yet"));
+    assert!(
+        !r.stderr.contains("INFERENCE_BASE_URL"),
+        "Cloud 501 must not inject self-hosted env hint: {}",
+        r.stderr
+    );
+    // Empty detail falls back to generic hint without self-hosted env vars.
+    let r = run(
+        sb.grad(u),
+        &["eval", "--models", "a", "--dataset", "d", "--plan"],
+    );
+    expect(&r, 6);
+    assert!(r.stderr.contains("not enabled on this server"));
+    assert!(!r.stderr.contains("INFERENCE_BASE_URL"));
+
+    // grad whoami (human + JSON)
+    let r = run(sb.grad(u), &["whoami"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("CLI Team (ws_cli)"));
+    assert!(r.stdout.contains("cloud"));
+    assert!(r.stdout.contains("disabled"));
+    let r = run(sb.grad(u), &["--json", "whoami"]);
+    expect(&r, 0);
+    let me = r.json();
+    assert_eq!(me["data"]["workspace_id"], "ws_cli");
+    assert_eq!(me["data"]["deployment_mode"], "cloud");
+    assert_eq!(me["data"]["capabilities"]["inference_evals"], false);
     let r = run(
         sb.grad(u),
         &["keys", "create", "--name", "k", "--scopes", "admin"],
@@ -1715,10 +1756,21 @@ fn datasets_commands() {
     );
     expect(&r, 0);
     assert_eq!(
-        srv.count("POST", "/v1/datasets/support-sft/records"),
-        3,
-        "2,500 records in 1,000-record batches"
+        srv.count("POST", "/v1/uploads"),
+        1,
+        "2,500 records stage one gzipped JSONL upload"
     );
+    assert_eq!(
+        srv.count("POST", "/v1/datasets/support-sft/records"),
+        1,
+        "2,500 records commit in one atomic dataset version"
+    );
+    let commit = srv
+        .last("POST", "/v1/datasets/support-sft/records")
+        .unwrap()
+        .json();
+    assert_eq!(commit["format"], "jsonl.gz");
+    assert!(commit["upload_id"].as_str().is_some_and(|s| !s.is_empty()));
     std::fs::write(sb.path("bad.jsonl"), "{\"a\": 1}\nnot json\n").unwrap();
     let r = run(
         sb.grad(u),

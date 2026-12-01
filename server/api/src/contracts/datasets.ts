@@ -122,17 +122,62 @@ export const CreateDatasetRequestSchema = z
   .openapi("CreateDatasetRequest");
 
 export const MAX_PUSH_RECORDS = 50_000;
+/** Max records accepted in one synchronous staged-upload push. */
+export const MAX_STAGED_PUSH_RECORDS = 200_000;
+/** Max staged upload size (compressed or raw) accepted by synchronous push. */
+export const MAX_STAGED_PUSH_BYTES = 128 * 1024 * 1024;
+/** Max uncompressed JSONL size accepted by synchronous staged push. */
+export const MAX_STAGED_PUSH_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
+
+export const PushDatasetFormatSchema = z
+  .enum(["jsonl", "jsonl.gz"])
+  .openapi("PushDatasetFormat", {
+    description:
+      "Format of a staged upload (`jsonl` or `jsonl.gz`). When omitted, gzip magic bytes are auto-detected.",
+  });
+
+export type PushDatasetFormat = z.infer<typeof PushDatasetFormatSchema>;
 
 export const PushDatasetRequestSchema = z
   .strictObject({
-    records: z.array(DatasetRecordSchema).min(1).max(MAX_PUSH_RECORDS).openapi({
+    records: z
+      .array(DatasetRecordSchema)
+      .min(1)
+      .max(MAX_PUSH_RECORDS)
+      .optional()
+      .openapi({
+        description:
+          "Records to append inline; together they become the next dataset version. Mutually exclusive with `upload_id`.",
+      }),
+    upload_id: Sha256HexSchema.optional().openapi({
       description:
-        "Records to append; together they become the next dataset version.",
+        'Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all records atomically as one dataset version; mutually exclusive with `records`.',
+    }),
+    format: PushDatasetFormatSchema.optional().openapi({
+      description:
+        "Format of the staged upload (`jsonl` or `jsonl.gz`); only valid with `upload_id`. Defaults to auto-detection via gzip magic bytes.",
     }),
     metadata: z
       .record(z.string(), z.unknown())
       .optional()
       .openapi({ description: "Keys merged into the dataset's metadata." }),
+  })
+  .superRefine((v, ctx) => {
+    const hasRecords = v.records !== undefined;
+    const hasUpload = v.upload_id !== undefined;
+    if (hasRecords === hasUpload) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Provide exactly one of 'records' or 'upload_id'.",
+      });
+    }
+    if (v.format !== undefined && !hasUpload) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["format"],
+        message: "'format' is only valid when 'upload_id' is provided.",
+      });
+    }
   })
   .openapi("PushDatasetRequest");
 

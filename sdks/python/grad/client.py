@@ -11,6 +11,7 @@ import httpx
 from . import _resources as r
 from ._config import ResolvedConfig, resolve_config
 from ._generated.client import GeneratedApiClient
+from ._models import Whoami
 from ._transport import Clock, RetryPolicy, Transport
 from .trainers import SamplingClient, Trainers
 
@@ -92,6 +93,10 @@ class Grad:
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(base_url={self.base_url!r}, api_key={'set' if self._config.api_key else 'none'})"
+
+    def whoami(self) -> Whoami:
+        """Identify the authenticated workspace, auth kind, deployment mode, and capabilities (``GET /v1/whoami``)."""
+        return Whoami.from_api(self.wire.whoami(), self)
 
     def open_sampler(
         self,

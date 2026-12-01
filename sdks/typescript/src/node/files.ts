@@ -170,6 +170,29 @@ export const packArtifact = async (target: string): Promise<{ path: string; clea
   return { path: out, cleanup: () => rm(dir, { recursive: true, force: true }) };
 };
 
+export const packJsonlGz = async (
+  lines: AsyncIterable<string>,
+  filename: string,
+): Promise<{ path: string; filename: string; sizeBytes: number; sha256: string; cleanup: () => Promise<void> }> => {
+  const dir = await mkdtemp(path.join(tmpdir(), "grad-push-"));
+  const safeName = filename.slice(0, 255) || "dataset.jsonl.gz";
+  const out = path.join(dir, "records.jsonl.gz");
+  try {
+    await pipeline(Readable.from(lines), createGzip(), createWriteStream(out));
+    const info = await describeFile(out);
+    return {
+      path: out,
+      filename: safeName,
+      sizeBytes: info.sizeBytes,
+      sha256: info.sha256,
+      cleanup: () => rm(dir, { recursive: true, force: true }),
+    };
+  } catch (error) {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+};
+
 export const readTextFile = async (file: string): Promise<string> => {
   const { readFile } = await import("node:fs/promises");
   return readFile(file, "utf8");

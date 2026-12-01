@@ -523,6 +523,19 @@ class RenderPreview(APIObject):
         return format_render(self)
 
 
+@dataclass(kw_only=True, repr=False, eq=False)
+class Whoami(APIObject):
+    """Authenticated caller identity, workspace, deployment mode, and server capabilities."""
+
+    workspace_id: str = ""
+    workspace_name: str | None = None
+    auth_kind: str = ""
+    deployment_mode: str = ""
+    capabilities: dict[str, bool] = field(default_factory=dict)
+
+    _repr_fields = ("workspace_id", "auth_kind", "deployment_mode")
+
+
 # -------------------------------------------------------------------------------- runs
 
 
@@ -549,6 +562,8 @@ class Plan(APIObject):
     """On-policy distillation: the teacher's scoring tokens and cost (included in the estimate)."""
     cost_breakdown: dict[str, Any] | None = None
     """``estimated_cost_usd`` by what bills it: ``train_usd``, ``teacher_usd``, ``eval_usd`` (labeling, recipe.evals)."""
+    router_summary: dict[str, Any] | None = None
+    """Pre-flight router data health summary (router recipes only)."""
     warnings: list[str] = field(default_factory=list)
     max_cost_usd: float | None = None
 

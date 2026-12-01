@@ -406,6 +406,22 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// WhoamiResponse identifies the authenticated caller, workspace, deployment mode, and capabilities.
+type (
+	WhoamiResponse     = generated.WhoamiResponse
+	WhoamiCapabilities = generated.WhoamiCapabilities
+	DeploymentMode     = generated.DeploymentMode
+)
+
+// Whoami identifies the authenticated workspace, auth kind, deployment mode, and capabilities (GET /v1/whoami).
+func (c *Client) Whoami(ctx context.Context) (*WhoamiResponse, error) {
+	api, err := c.api()
+	if err != nil {
+		return nil, err
+	}
+	return api.Whoami(ctx)
+}
+
 // OpenSampler starts a decoupled sample-only client (mode "sample") on a model, artifact or checkpoint.
 func (c *Client) OpenSampler(ctx context.Context, p SamplerParams) (*SamplingClient, error) {
 	return c.Trainers.OpenSampler(ctx, p)

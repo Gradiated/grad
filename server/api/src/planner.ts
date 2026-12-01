@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { ModelCatalog } from "./catalog.js";
 import { isArtifactRef, resolveContinuation } from "./continued-training.js";
 import { planDistill, type DistillPlan } from "./distill-plan.js";
+import { analyzeRouterPlan } from "./router-plan.js";
 import {
   messageText,
   V0_RECIPE_KINDS,
@@ -15,6 +16,7 @@ import {
   type PlanRunResponse,
   type RecipeKind,
   type ResolvedRunConfig,
+  type RouterPlanSummary,
   type TrainableModel,
 } from "./contracts.js";
 import { closest, invalid } from "./errors.js";
@@ -428,8 +430,6 @@ const resolveAdapter = (
 const resolveRouterCandidates = (
   recipe: PlanRunRequest["recipe"],
   usability: RecipeUsability,
-  records: readonly DatasetRecord[],
-  warnings: string[],
 ): string[] => {
   const candidates = recipe.models ?? usability.discoveredModels ?? [];
   if (candidates.length < 2) {
@@ -451,17 +451,6 @@ const resolveRouterCandidates = (
     throw invalid(
       "router_pricing_not_candidate",
       `recipe.pricing names models that are not candidates: ${unknownPrices.join(", ")}.`,
-    );
-  }
-  const unpriced = candidates.filter((m) => recipe.pricing?.[m] === undefined);
-  const loggedCosts = records.some(
-    (r) => typeof r.metrics?.cost_usd === "number",
-  );
-  // A Judge or Rubric labels the prompts in an eval, which records each call's cost.
-  const labeled = typeof recipe.rubric === "object" && recipe.rubric !== null;
-  if (unpriced.length > 0 && !loggedCosts && !labeled) {
-    warnings.push(
-      `No per-request serving price for ${unpriced.join(", ")} (pass recipe.pricing, or log metrics.cost_usd on your records): the router maximizes offload rate and cost_savings_pct is null.`,
     );
   }
 
@@ -769,13 +758,10 @@ export const planRun = (
   if ((labelled || offPolicy) && !context.labeling) {
     throw new Error("This run trains on a labeling eval and needs its plan.");
   }
+  let routerCandidates: string[] | null = null;
   if (recipe.kind === "router") {
-    recipeParams.models = resolveRouterCandidates(
-      recipe,
-      usability,
-      records,
-      warnings,
-    );
+    routerCandidates = resolveRouterCandidates(recipe, usability);
+    recipeParams.models = routerCandidates;
   }
 
   const evalFraction =
@@ -831,6 +817,24 @@ export const planRun = (
   if (recipe.kind === "sft" && thinking === "auto") {
     const thinkingWarning = thinkingAutoGuardrailWarning(model, train);
     if (thinkingWarning) warnings.push(thinkingWarning);
+  }
+
+  let routerSummary: RouterPlanSummary | null = null;
+  if (recipe.kind === "router" && routerCandidates) {
+    const analyzed = analyzeRouterPlan({
+      recipe,
+      candidates: routerCandidates,
+      allRecords: records,
+      trainRecords: train,
+      evalRecords: evalSet,
+      splitSeed,
+      maxSeqLen,
+      renderOptions,
+      scale,
+      groupKeyOf: routerGroupKey,
+    });
+    routerSummary = analyzed.summary;
+    warnings.push(...analyzed.warnings);
   }
 
   let distill: DistillPlan | null = null;
@@ -989,6 +993,7 @@ export const planRun = (
       teacher_usd: teacherUsd,
       eval_usd: Number(evalUsd.toFixed(4)),
     },
+    router_summary: routerSummary,
     warnings,
   };
 };

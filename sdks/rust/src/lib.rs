@@ -299,6 +299,11 @@ impl Client {
         self.transport.json(req).await
     }
 
+    /// `GET /v1/whoami`: identify the authenticated workspace, auth kind, deployment mode, and capabilities.
+    pub async fn whoami(&self) -> Result<WhoamiResponse> {
+        self.transport.json(transport::Req::get("/v1/whoami")).await
+    }
+
     pub fn models(&self) -> Models<'_> {
         Models { c: self }
     }

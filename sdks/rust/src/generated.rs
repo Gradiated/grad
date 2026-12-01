@@ -630,6 +630,14 @@ pub struct DeleteEnvironmentResponse {
     pub deleted: bool,
 }
 
+string_enum! {
+    /// Whether this server is Gradiated Cloud (`cloud`) or a self-hosted deployment (`self-hosted`).
+    DeploymentMode {
+        Cloud => "cloud",
+        SelfHosted => "self-hosted",
+    }
+}
+
 /// Generated from the OpenAPI schema `Environment`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1715,6 +1723,9 @@ pub struct PlanRunResponse {
     /// On-policy distill runs: the teacher's scoring tokens at the teacher's price (included in estimated_tokens as student-price tokens, and in estimated_cost_usd).
     pub teacher: Option<PlanRunResponseTeacher>,
     pub cost_breakdown: PlanCostBreakdown,
+    /// Pre-flight router data health summary (populated for router recipes; null otherwise).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router_summary: Option<RouterPlanSummary>,
     pub warnings: Vec<String>,
 }
 
@@ -2264,6 +2275,16 @@ string_enum! {
     }
 }
 
+/// Generated from the OpenAPI schema `RouterModelSummary`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterModelSummary {
+    pub records: i64,
+    pub groups: i64,
+    pub mean_score: Option<f64>,
+    pub missing_cost_records: i64,
+}
+
 /// Router quality vs. cost on the held-out report fold, against the fallback model. Values are null when no report prompt was scored for every candidate.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -2281,6 +2302,70 @@ pub struct RouterParetoSummary {
     /// Members not declared in the schema (round-tripped verbatim).
     #[serde(flatten)]
     pub additional_properties: BTreeMap<String, Value>,
+}
+
+/// Generated from the OpenAPI schema `RouterPlanSummary`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterPlanSummary {
+    /// True when the plan inspected a bounded sample of the dataset version (counts are scaled to the dataset size).
+    pub sampled: bool,
+    pub total_groups: i64,
+    pub complete_groups: i64,
+    pub partial_groups: i64,
+    pub fallback_model: String,
+    pub missing_fallback_groups: i64,
+    pub missing_cost_records: i64,
+    pub all_candidates_priced: bool,
+    pub per_model: BTreeMap<String, RouterModelSummary>,
+    pub split_counts: RouterSplitCounts,
+    pub session_skew: Option<RouterSessionSkew>,
+    pub estimated_prompt_tokens: RouterPromptTokensSummary,
+}
+
+/// Generated from the OpenAPI schema `RouterPromptTokensSummary`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterPromptTokensSummary {
+    pub p50: i64,
+    pub p95: i64,
+    pub max: i64,
+    pub estimated_truncated_groups: i64,
+    pub max_seq_len: i64,
+    pub truncation_side: RouterPromptTokensSummaryTruncationSide,
+    pub estimation_method: RouterPromptTokensSummaryEstimationMethod,
+}
+
+string_enum! {
+    /// Allowed values of `RouterPromptTokensSummaryEstimationMethod`.
+    RouterPromptTokensSummaryEstimationMethod {
+        CharsDiv4 => "chars_div_4",
+    }
+}
+
+string_enum! {
+    /// Allowed values of `RouterPromptTokensSummaryTruncationSide`.
+    RouterPromptTokensSummaryTruncationSide {
+        Left => "left",
+    }
+}
+
+/// Generated from the OpenAPI schema `RouterSessionSkew`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterSessionSkew {
+    pub unique_sessions: i64,
+    pub top_session_share: f64,
+    pub max_session_records: i64,
+}
+
+/// Generated from the OpenAPI schema `RouterSplitCounts`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterSplitCounts {
+    pub train_groups: i64,
+    pub selection_groups: i64,
+    pub heldout_groups: i64,
 }
 
 /// Generated from the OpenAPI schema `Run`.
@@ -3219,6 +3304,28 @@ pub struct UsageSummary {
     pub group_by: Option<UsageGroupBy>,
     /// With group_by: one entry per group with usage, oldest first for time groups and costliest first otherwise.
     pub groups: Vec<UsageGroup>,
+}
+
+/// Generated from the OpenAPI schema `WhoamiCapabilities`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WhoamiCapabilities {
+    /// Whether server-side evals, LLM judges, and prompt-labeling evals are enabled on this server.
+    pub inference_evals: bool,
+}
+
+/// Generated from the OpenAPI schema `WhoamiResponse`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WhoamiResponse {
+    /// Authenticated workspace id.
+    pub workspace_id: String,
+    /// Workspace display name when available, else null.
+    pub workspace_name: Option<String>,
+    /// How the request authenticated (e.g. `"api_key"`, `"session"`, `"dev"`, `"worker"`).
+    pub auth_kind: String,
+    pub deployment_mode: DeploymentMode,
+    pub capabilities: WhoamiCapabilities,
 }
 
 /// Largest `limit` accepted by `list_api_keys` (the server clamps larger values).

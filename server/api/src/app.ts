@@ -29,6 +29,7 @@ import { registerSourceRoutes } from "./routes/sources.js";
 import { registerTrainerJobRoutes } from "./routes/trainer-jobs.js";
 import { registerTrainerRoutes } from "./routes/trainers.js";
 import { registerUsageRoutes } from "./routes/usage.js";
+import { registerWhoamiRoutes } from "./routes/whoami.js";
 import { createServices, type Services } from "./services/index.js";
 import { registerMetricsEndpoints } from "./telemetry/endpoint.js";
 import { httpTelemetry } from "./telemetry/http.js";
@@ -339,6 +340,7 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
   documentIdempotencyHeader(app);
 
   registerBaseModelRoutes(app, deps);
+  registerWhoamiRoutes(app, deps);
   registerKeyRoutes(app, deps);
   registerDatasetRoutes(app, services);
   registerEnvironmentRoutes(app, services);

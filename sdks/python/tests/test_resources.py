@@ -82,23 +82,88 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(sender.sent[1].json["dataset"], "support")
         self.assertIsInstance(plan, grad.Plan)
 
-    def test_push_chunks_and_renumbers_validation_errors(self) -> None:
+    def test_push_exceeding_one_chunk_stages_gzip_upload_atomically(self) -> None:
+        import gzip as gzip_mod
+
+        uploaded_bytes: list[bytes] = []
+
+        def handle_put(req: Any) -> Any:
+            uploaded_bytes.append(bytes(req.content))
+            return httpx.Response(200)
+
+        ticket = fixture("python-upload-ticket.json")
         client, sender, _ = make_client(
             {
-                "POST /v1/datasets/big/records": [
-                    json_reply({**DATASET, "name": "big", "version": 1}),
-                    problem(422, "validation_error", "records.1.messages.0.role: Invalid option"),
-                ]
+                "POST /v1/uploads": json_reply(ticket, status=201),
+                "PUT /uploads/staged": handle_put,
+                "POST /v1/datasets/big/records": json_reply({**DATASET, "name": "big", "version": 1, "record_count": 5}),
             }
         )
         records = ({"messages": [{"role": "user", "content": str(i)}]} for i in range(5))
-        with self.assertRaises(grad.ValidationError) as ctx:
-            client.datasets.push("big", records, chunk_size=3)
-        self.assertIn("records.4.messages.0.role", ctx.exception.detail)
-        self.assertIn("records 3–4", ctx.exception.detail)
-        self.assertEqual(ctx.exception.errors[0].path, "records.4.messages.0.role")
-        self.assertEqual([len(s.json["records"]) for s in sender.sent], [3, 2])
-        self.assertNotIn("metadata", sender.sent[1].json)
+        ds = client.datasets.push(
+            "big",
+            records,
+            chunk_size=3,
+            metadata={"source": "unit"},
+            idempotency_key="push-atomic-key-1",
+        )
+        self.assertEqual(ds.version, 1)
+        self.assertEqual(ds.record_count, 5)
+        self.assertEqual([f"{s.method} {s.path}" for s in sender.sent], [
+            "POST /v1/uploads",
+            "PUT /uploads/staged",
+            "POST /v1/datasets/big/records",
+        ])
+        self.assertEqual(sender.sent[0].json["purpose"], "dataset_import")
+        self.assertEqual(sender.sent[2].json, {
+            "upload_id": ticket["upload_id"],
+            "format": "jsonl.gz",
+            "metadata": {"source": "unit"},
+        })
+        self.assertEqual(sender.sent[2].headers.get("idempotency-key"), "push-atomic-key-1")
+        decompressed = gzip_mod.decompress(uploaded_bytes[0]).decode("utf-8").strip().splitlines()
+        self.assertEqual(len(decompressed), 5)
+
+        # Validation error renumbering helper still works cleanly.
+        from grad._helpers import renumber_validation
+        from grad._errors import FieldError
+
+        exc = grad.ValidationError(
+            status=422,
+            code="validation_error",
+            title="Validation failed",
+            detail="records.1.messages.0.role: Invalid option",
+            request_id="req_1",
+            method="POST",
+            url="https://api.test/v1/datasets/big/records",
+            errors=[FieldError("records.1.messages.0.role", "Invalid option")],
+        )
+        shifted = renumber_validation(exc, 3, 2)
+        self.assertIn("records.4.messages.0.role", shifted.detail)
+        self.assertEqual(shifted.errors[0].path, "records.4.messages.0.role")
+
+    def test_whoami(self) -> None:
+        client, sender, _ = make_client(
+            {
+                "GET /v1/whoami": json_reply(
+                    {
+                        "workspace_id": "ws_abc",
+                        "workspace_name": "Acme",
+                        "auth_kind": "api_key",
+                        "deployment_mode": "cloud",
+                        "capabilities": {"inference_evals": False},
+                    }
+                )
+            }
+        )
+        me = client.whoami()
+        self.assertIsInstance(me, grad.Whoami)
+        self.assertEqual(me.workspace_id, "ws_abc")
+        self.assertEqual(me.workspace_name, "Acme")
+        self.assertEqual(me.auth_kind, "api_key")
+        self.assertEqual(me.deployment_mode, "cloud")
+        self.assertEqual(me.capabilities, {"inference_evals": False})
+        self.assertEqual(sender.sent[0].path, "/v1/whoami")
 
     def test_push_byte_budget_splits_chunks(self) -> None:
         from grad._helpers import chunk_records

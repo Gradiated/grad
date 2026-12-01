@@ -9,9 +9,13 @@ import {
   type WorkerPrincipal,
 } from "./worker-auth/principal.js";
 
+export type AuthKind = "api_key" | "session" | "dev" | "worker";
+
 export interface AuthPrincipal {
   kind: "workspace" | "worker" | "dev";
   workspaceId: string;
+  workspaceName?: string | null | undefined;
+  authKind?: AuthKind | undefined;
   actor: string;
   scopes: readonly Scope[];
   /**
@@ -141,6 +145,7 @@ export const hasScope = (principal: AuthPrincipal, required: Scope): boolean =>
 export const createLocalNoneAuth = (workspaceId = "local"): AuthAdapter => ({
   authenticate: async () => ({
     kind: "dev",
+    authKind: "dev",
     workspaceId,
     actor: "local-dev",
     scopes: ["admin", "trainer:worker"],
@@ -239,6 +244,7 @@ export const createLocalApiKeyAuth = (options: {
     if (options.adminKeyHash && safeDigestEqual(digest, options.adminKeyHash)) {
       return {
         kind: "workspace",
+        authKind: "api_key",
         workspaceId: defaultWorkspaceId,
         actor: "bootstrap-admin",
         scopes: ["admin"],
@@ -250,6 +256,7 @@ export const createLocalApiKeyAuth = (options: {
 
     return {
       kind: "workspace",
+      authKind: "api_key",
       workspaceId: key.workspace_id,
       actor: `key:${key.name}`,
       scopes: key.scopes as ApiKeyScope[],

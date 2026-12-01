@@ -1133,6 +1133,8 @@ class RolloutSession:
         reward: float,
         *,
         scores: Mapping[str, float] | None = None,
+        metrics: Mapping[str, float] | None = None,
+        group_id: str | None = None,
         feedback: str | None = None,
         model: str | None = None,
         messages: Sequence[Mapping[str, Any]] | None = None,
@@ -1171,21 +1173,27 @@ class RolloutSession:
         if self._system_prompt is not None:
             merged_meta.setdefault("prompt_override_hash", _prompt_hash(self._system_prompt))
 
-        metrics: dict[str, float] = dict(proxied.metrics) if proxied is not None else {}
-        metrics.setdefault("latency_ms", round(elapsed_ms, 3))
-        metrics.setdefault("input_tokens", 0.0)
-        metrics.setdefault("output_tokens", 0.0)
+        resolved_metrics: dict[str, float] = dict(proxied.metrics) if proxied is not None else {}
+        resolved_metrics.setdefault("latency_ms", round(elapsed_ms, 3))
+        resolved_metrics.setdefault("input_tokens", 0.0)
+        resolved_metrics.setdefault("output_tokens", 0.0)
         turns = proxied.turns if proxied is not None and proxied.turns else sum(1 for m in final_messages if m.get("role") == "assistant")
-        metrics["turns"] = float(turns)
+        resolved_metrics["turns"] = float(turns)
+        if metrics is not None:
+            for k, v in metrics.items():
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                    raise ValueError(f"metrics[{k!r}] must be a finite number, got {v!r}.")
+                resolved_metrics[str(k)] = float(v)
 
+        effective_group_id = group_id if group_id is not None else self.task_id
         score_map = {str(k): float(v) for k, v in (scores or {}).items()}
         traj = Trajectory(
             messages=final_messages,
             session_id=self.session_id,
-            group_id=self.task_id,
+            group_id=effective_group_id,
             tools=copy.deepcopy(proxied.tools) if proxied is not None else None,
             scores=score_map,
-            metrics=metrics,
+            metrics=resolved_metrics,
             metadata=merged_meta,
             segments=list(proxied.segments) if proxied is not None else [],
             reward=reward_val,
@@ -1193,7 +1201,7 @@ class RolloutSession:
             error=_redact_secrets(error) if error is not None else None,
             policy=dict(proxied.policy) if proxied is not None else {},
             sampling=dict(proxied.sampling) if proxied is not None else {},
-            usage=dict(proxied.usage) if proxied is not None else {"prompt_tokens": int(metrics["input_tokens"]), "completion_tokens": int(metrics["output_tokens"])},
+            usage=dict(proxied.usage) if proxied is not None else {"prompt_tokens": int(resolved_metrics["input_tokens"]), "completion_tokens": int(resolved_metrics["output_tokens"])},
             turns=turns,
             task_id=self.task_id,
             rollout_id=proxied.rollout_id if proxied is not None and proxied.rollout_id else f"ro_{uuid.uuid4().hex[:16]}",

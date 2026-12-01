@@ -471,6 +471,11 @@ export interface DeleteEnvironmentResponse {
   deleted: boolean;
 }
 
+/** Whether this server is Gradiated Cloud (`cloud`) or a self-hosted deployment (`self-hosted`). */
+export type DeploymentMode = "cloud" | "self-hosted";
+
+export const DeploymentModeValues = ["cloud", "self-hosted"] as const;
+
 /** `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`. */
 export interface DroLoss {
   type: "dro";
@@ -1218,6 +1223,8 @@ export interface PlanRunResponse {
     estimatedCostUsd: number;
   } | null;
   costBreakdown: PlanCostBreakdown;
+  /** Pre-flight router data health summary (populated for router recipes; null otherwise). */
+  routerSummary?: RouterPlanSummary | null | undefined;
   warnings: Array<string>;
 }
 
@@ -1261,9 +1268,17 @@ export interface PromoteCheckpointRequest {
   name?: string | undefined;
 }
 
+/** Format of the staged upload (`jsonl` or `jsonl.gz`); only valid with `upload_id`. Defaults to auto-detection via gzip magic bytes. */
+export type PushDatasetFormat = "jsonl" | "jsonl.gz";
+
+export const PushDatasetFormatValues = ["jsonl", "jsonl.gz"] as const;
+
 export interface PushDatasetRequest {
-  /** Records to append; together they become the next dataset version. */
-  records: Array<DatasetRecord>;
+  /** Records to append inline; together they become the next dataset version. Mutually exclusive with `upload_id`. */
+  records?: Array<DatasetRecord> | undefined;
+  /** Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all records atomically as one dataset version; mutually exclusive with `records`. */
+  uploadId?: string | undefined;
+  format?: PushDatasetFormat | undefined;
   /** Keys merged into the dataset's metadata. */
   metadata?: Record<string, unknown> | undefined;
 }
@@ -1485,6 +1500,13 @@ export type RolloutSpec = {
   maxNewTokens?: number | undefined;
 };
 
+export interface RouterModelSummary {
+  records: number;
+  groups: number;
+  meanScore: number | null;
+  missingCostRecords: number;
+}
+
 /** Router quality vs. cost on the held-out report fold, against the fallback model. Values are null when no report prompt was scored for every candidate. */
 export interface RouterParetoSummary {
   targetMaxDrop: number;
@@ -1498,6 +1520,44 @@ export interface RouterParetoSummary {
   threshold: number | null;
   temperature: number;
   [key: string]: unknown;
+}
+
+export interface RouterPlanSummary {
+  /** True when the plan inspected a bounded sample of the dataset version (counts are scaled to the dataset size). */
+  sampled: boolean;
+  totalGroups: number;
+  completeGroups: number;
+  partialGroups: number;
+  fallbackModel: string;
+  missingFallbackGroups: number;
+  missingCostRecords: number;
+  allCandidatesPriced: boolean;
+  perModel: Record<string, RouterModelSummary>;
+  splitCounts: RouterSplitCounts;
+  sessionSkew: RouterSessionSkew | null;
+  estimatedPromptTokens: RouterPromptTokensSummary;
+}
+
+export interface RouterPromptTokensSummary {
+  p50: number;
+  p95: number;
+  max: number;
+  estimatedTruncatedGroups: number;
+  maxSeqLen: number;
+  truncationSide: "left";
+  estimationMethod: "chars_div_4";
+}
+
+export interface RouterSessionSkew {
+  uniqueSessions: number;
+  topSessionShare: number;
+  maxSessionRecords: number;
+}
+
+export interface RouterSplitCounts {
+  trainGroups: number;
+  selectionGroups: number;
+  heldoutGroups: number;
 }
 
 export interface Run {
@@ -2284,4 +2344,20 @@ export interface WarningEvent {
   timestamp: string;
   step: number | null;
   message: string;
+}
+
+export interface WhoamiCapabilities {
+  /** Whether server-side evals, LLM judges, and prompt-labeling evals are enabled on this server. */
+  inferenceEvals: boolean;
+}
+
+export interface WhoamiResponse {
+  /** Authenticated workspace id. */
+  workspaceId: string;
+  /** Workspace display name when available, else null. */
+  workspaceName: string | null;
+  /** How the request authenticated (e.g. `"api_key"`, `"session"`, `"dev"`, `"worker"`). */
+  authKind: string;
+  deploymentMode: DeploymentMode;
+  capabilities: WhoamiCapabilities;
 }

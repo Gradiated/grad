@@ -380,22 +380,60 @@ impl Datasets<'_> {
         get(self.c, Req::post("/v1/datasets").json(b)).await
     }
 
-    /// Append records as a new dataset version (one request; creates the dataset if needed).
+    /// Append records as a new dataset version (creates the dataset if needed).
+    /// Small pushes go inline; pushes exceeding inline limits are gzipped, uploaded via
+    /// `/v1/uploads`, and committed atomically as a single version.
     pub async fn push(&self, name: &str, records: &[Value]) -> Result<Dataset> {
         check_path_param("dataset name", name)?;
         if records.is_empty() {
             return Err(Error::InvalidInput("push needs at least one record".into()));
         }
+        const INLINE_MAX_RECORDS: usize = 50_000;
+        const INLINE_MAX_BYTES: usize = 16 * 1024 * 1024;
+        let inline_bytes: usize = records
+            .iter()
+            .take(INLINE_MAX_RECORDS)
+            .map(|r| serde_json::to_vec(r).map(|v| v.len() + 1).unwrap_or(0))
+            .sum();
+        if records.len() <= INLINE_MAX_RECORDS && inline_bytes <= INLINE_MAX_BYTES {
+            return get(
+                self.c,
+                Req::post(format!("/v1/datasets/{}/records", seg(name)))
+                    .json(json!({ "records": records })),
+            )
+            .await;
+        }
+        let mut tmp = TempFile::new_in(&std::env::temp_dir(), &format!("grad-push-{}", name))?;
+        {
+            use flate2::write::GzEncoder;
+            use flate2::Compression;
+            use std::io::Write;
+            let file = tmp
+                .file
+                .take()
+                .ok_or_else(|| Error::InvalidInput("temp file unavailable".into()))?;
+            let mut gz = GzEncoder::new(file, Compression::default());
+            for rec in records {
+                let line = serde_json::to_vec(rec).map_err(enc)?;
+                gz.write_all(&line).map_err(|e| Error::io(&tmp.path, e))?;
+                gz.write_all(b"\n").map_err(|e| Error::io(&tmp.path, e))?;
+            }
+            gz.finish().map_err(|e| Error::io(&tmp.path, e))?;
+        }
+        let ticket = self.c.upload_file(&tmp.path).await?;
         get(
             self.c,
-            Req::post(format!("/v1/datasets/{}/records", seg(name)))
-                .json(json!({ "records": records })),
+            Req::post(format!("/v1/datasets/{}/records", seg(name))).json(json!({
+                "upload_id": ticket.upload_id,
+                "format": "jsonl.gz",
+            })),
         )
         .await
     }
 
-    /// Stream a JSONL file and push it in batches (each batch appends a version).
-    /// Lines are validated as JSON objects before anything is sent.
+    /// Stream a JSONL file and push it as a single atomic dataset version.
+    /// Small files go in one inline request; larger files are gzipped, uploaded via
+    /// `/v1/uploads`, and committed atomically. Lines are validated before anything is sent.
     pub async fn push_file(
         &self,
         name: &str,
@@ -405,10 +443,13 @@ impl Datasets<'_> {
     ) -> Result<Dataset> {
         check_path_param("dataset name", name)?;
         let batch_records = opts.batch_records.clamp(1, 50_000);
-        // First pass: validate every line so a bad line 40,000 never leaves a half-pushed dataset.
+        // First pass: validate every line so a bad line never leaves a half-pushed dataset.
         let mut total = 0u64;
-        for_each_jsonl(path, |_, _| {
+        let mut total_bytes = 0usize;
+        for_each_jsonl(path, |_, v| {
             total += 1;
+            total_bytes = total_bytes
+                .saturating_add(serde_json::to_vec(&v).map(|b| b.len() + 1).unwrap_or(0));
             Ok(())
         })?;
         if total == 0 {
@@ -417,44 +458,61 @@ impl Datasets<'_> {
                 path.display()
             )));
         }
-        let mut batch: Vec<Value> = Vec::new();
-        let mut batch_bytes = 0usize;
-        let mut progress = PushProgress {
-            records_sent: 0,
-            batches_sent: 0,
-        };
-        let mut last: Option<Dataset> = None;
-        // Second pass: read lazily and send batch by batch (bounded memory).
-        let file = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
-        let reader = std::io::BufReader::new(file);
-        let mut lines = reader.lines();
-        loop {
-            let line = lines.next().transpose().map_err(|e| Error::io(path, e))?;
-            let at_end = line.is_none();
-            if let Some(line) = line {
+        if total as usize <= batch_records && total_bytes <= opts.batch_bytes {
+            let mut batch: Vec<Value> = Vec::with_capacity(total as usize);
+            for_each_jsonl(path, |_, v| {
+                batch.push(v);
+                Ok(())
+            })?;
+            let ds = get(
+                self.c,
+                Req::post(format!("/v1/datasets/{}/records", seg(name)))
+                    .json(json!({ "records": batch })),
+            )
+            .await?;
+            on_progress(PushProgress {
+                records_sent: total,
+                batches_sent: 1,
+            });
+            return Ok(ds);
+        }
+        let mut tmp = TempFile::new_in(&std::env::temp_dir(), &format!("grad-push-{}", name))?;
+        {
+            use flate2::write::GzEncoder;
+            use flate2::Compression;
+            use std::io::Write;
+            let file = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
+            let reader = std::io::BufReader::new(file);
+            let out = tmp
+                .file
+                .take()
+                .ok_or_else(|| Error::InvalidInput("temp file unavailable".into()))?;
+            let mut gz = GzEncoder::new(out, Compression::default());
+            for line in reader.lines() {
+                let line = line.map_err(|e| Error::io(path, e))?;
                 let t = line.trim();
                 if !t.is_empty() {
-                    let v: Value =
-                        serde_json::from_str(t).map_err(|e| Error::InvalidInput(e.to_string()))?;
-                    batch_bytes += t.len();
-                    batch.push(v);
+                    gz.write_all(t.as_bytes())
+                        .map_err(|e| Error::io(&tmp.path, e))?;
+                    gz.write_all(b"\n").map_err(|e| Error::io(&tmp.path, e))?;
                 }
             }
-            let full = batch.len() >= batch_records || batch_bytes >= opts.batch_bytes;
-            if !batch.is_empty() && (full || at_end) {
-                let n = batch.len() as u64;
-                last = Some(self.push(name, &batch).await?);
-                batch.clear();
-                batch_bytes = 0;
-                progress.records_sent += n;
-                progress.batches_sent += 1;
-                on_progress(progress);
-            }
-            if at_end {
-                break;
-            }
+            gz.finish().map_err(|e| Error::io(&tmp.path, e))?;
         }
-        last.ok_or_else(|| Error::InvalidInput(format!("{} has no records", path.display())))
+        let ticket = self.c.upload_file(&tmp.path).await?;
+        let ds = get(
+            self.c,
+            Req::post(format!("/v1/datasets/{}/records", seg(name))).json(json!({
+                "upload_id": ticket.upload_id,
+                "format": "jsonl.gz",
+            })),
+        )
+        .await?;
+        on_progress(PushProgress {
+            records_sent: total,
+            batches_sent: 1,
+        });
+        Ok(ds)
     }
 
     pub async fn records(

@@ -1,4 +1,4 @@
-//! `grad login`, `grad logout`, `grad config`, `grad keys`.
+//! `grad login`, `grad logout`, `grad whoami`, `grad config`, `grad keys`.
 
 use grad_sdk::config::{self, ConfigFile, Profile, Source, DEFAULT_BASE_URL, DEFAULT_PROFILE};
 use grad_sdk::{Client, Error as SdkError};
@@ -412,6 +412,35 @@ pub async fn logout(ctx: &Ctx) -> CliResult {
     }
     ctx.out
         .done(&json!({ "profile": name, "removed": removed, "revoked": revoked }))
+}
+
+pub async fn whoami(ctx: &Ctx) -> CliResult {
+    let client = ctx.client().await?;
+    let me = client.whoami().await?;
+    let workspace = match &me.workspace_name {
+        Some(name) if !name.is_empty() => format!("{} ({})", name, me.workspace_id),
+        _ => me.workspace_id.clone(),
+    };
+    let evals = if me.capabilities.inference_evals {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    ctx.out.kv(&[
+        ("workspace", workspace),
+        ("auth", me.auth_kind.clone()),
+        ("api", client.base_url().to_string()),
+        ("mode", me.deployment_mode.as_str().to_string()),
+        ("inference_evals", evals.to_string()),
+    ]);
+    ctx.out.done(&json!({
+        "base_url": client.base_url(),
+        "workspace_id": me.workspace_id,
+        "workspace_name": me.workspace_name,
+        "auth_kind": me.auth_kind,
+        "deployment_mode": me.deployment_mode,
+        "capabilities": me.capabilities,
+    }))
 }
 
 pub fn config(ctx: &Ctx, action: ConfigCmd) -> CliResult {

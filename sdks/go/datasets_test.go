@@ -93,8 +93,44 @@ func TestDatasetsCreateGetListPushRecordsRender(t *testing.T) {
 
 func TestPushBatchesByCountAndBytes(t *testing.T) {
 	ctx := context.Background()
-	f := newFake(t, map[string]route{"POST /v1/datasets/big/records": jsonBody(200, wire(t, "dataset.json"))})
+	var uploadedGz []byte
+	var f *fake
+	f = newFake(t, map[string]route{
+		"POST /v1/uploads": func(w http.ResponseWriter, _ *http.Request, body []byte) {
+			var b map[string]any
+			_ = json.Unmarshal(body, &b)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"upload_id":  b["sha256"],
+				"method":     "PUT",
+				"url":        f.srv.URL + "/uploads/staged",
+				"headers":    map[string]string{"content-type": "application/octet-stream"},
+				"expires_at": "2030-01-01T00:00:00Z",
+			})
+		},
+		"PUT /uploads/staged": func(w http.ResponseWriter, _ *http.Request, body []byte) {
+			uploadedGz = append([]byte(nil), body...)
+			w.WriteHeader(http.StatusOK)
+		},
+		"POST /v1/datasets/big/records": jsonBody(200, wire(t, "dataset.json")),
+		"GET /v1/whoami": jsonBody(200, []byte(`{
+			"workspace_id": "ws_go",
+			"workspace_name": "Go Corp",
+			"auth_kind": "api_key",
+			"deployment_mode": "self-hosted",
+			"capabilities": {"inference_evals": true}
+		}`)),
+	})
 	c, _ := f.client()
+	me, err := c.Whoami(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if me.WorkspaceID != "ws_go" || me.DeploymentMode != "self-hosted" || !me.Capabilities.InferenceEvals {
+		t.Fatalf("unexpected whoami: %+v", me)
+	}
+
 	records := make([]grad.Trajectory, 2500)
 	for i := range records {
 		records[i] = grad.TrajectoryFromMessages([]grad.Message{{Role: "user", Content: fmt.Sprintf("q%d", i)}})
@@ -103,28 +139,44 @@ func TestPushBatchesByCountAndBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	reqs := f.requests()
-	if len(reqs) != 3 {
-		t.Fatalf("%d requests, want 3", len(reqs))
+	if len(reqs) != 4 {
+		t.Fatalf("%d requests (whoami + upload + put + commit), want 4", len(reqs))
 	}
-	sizes := []int{}
-	for i, r := range reqs {
-		body := r.JSON(t)
-		sizes = append(sizes, len(body["records"].([]any)))
-		if _, has := body["metadata"]; has != (i == 0) {
-			t.Fatalf("metadata only on the first batch: request %d %v", i, has)
-		}
+	commitBody := reqs[3].JSON(t)
+	if commitBody["format"] != "jsonl.gz" || commitBody["upload_id"] == "" {
+		t.Fatalf("expected atomic upload commit, got %v", commitBody)
 	}
-	if fmt.Sprint(sizes) != "[1000 1000 500]" {
-		t.Fatalf("batch sizes %v", sizes)
+	if commitBody["metadata"] == nil {
+		t.Fatalf("expected metadata on atomic commit, got %v", commitBody)
+	}
+	if len(uploadedGz) < 2 || uploadedGz[0] != 0x1f || uploadedGz[1] != 0x8b {
+		t.Fatalf("expected gzipped JSONL upload, got %d bytes", len(uploadedGz))
 	}
 
-	f2 := newFake(t, map[string]route{"POST /v1/datasets/big/records": jsonBody(200, wire(t, "dataset.json"))})
+	var f2 *fake
+	f2 = newFake(t, map[string]route{
+		"POST /v1/uploads": func(w http.ResponseWriter, _ *http.Request, body []byte) {
+			var b map[string]any
+			_ = json.Unmarshal(body, &b)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"upload_id":  b["sha256"],
+				"method":     "PUT",
+				"url":        f2.srv.URL + "/uploads/staged",
+				"headers":    map[string]string{},
+				"expires_at": "2030-01-01T00:00:00Z",
+			})
+		},
+		"PUT /uploads/staged":           func(w http.ResponseWriter, _ *http.Request, _ []byte) { w.WriteHeader(http.StatusOK) },
+		"POST /v1/datasets/big/records": jsonBody(200, wire(t, "dataset.json")),
+	})
 	c2, _ := f2.client()
 	if _, err := c2.Datasets.Push(ctx, "big", records[:10], grad.WithBatchBytes(200), grad.WithBatchSize(1000)); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(f2.requests()); n < 3 {
-		t.Fatalf("byte cap should split 10 records into several requests, got %d", n)
+	if n := len(f2.requests()); n != 3 {
+		t.Fatalf("byte cap should trigger 1 atomic staged upload (ticket + PUT + commit), got %d requests", n)
 	}
 	var gerr *grad.GradError
 	if _, err := c2.Datasets.Push(ctx, "big", nil); !errors.As(err, &gerr) || gerr.Code != "empty_push" {
@@ -134,19 +186,44 @@ func TestPushBatchesByCountAndBytes(t *testing.T) {
 
 func TestPushFileStreamsJSONL(t *testing.T) {
 	ctx := context.Background()
-	f := newFake(t, map[string]route{"POST /v1/datasets/f/records": jsonBody(200, wire(t, "dataset.json"))})
+	var f *fake
+	f = newFake(t, map[string]route{
+		"POST /v1/uploads": func(w http.ResponseWriter, _ *http.Request, body []byte) {
+			var b map[string]any
+			_ = json.Unmarshal(body, &b)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"upload_id":  b["sha256"],
+				"method":     "PUT",
+				"url":        f.srv.URL + "/uploads/staged",
+				"headers":    map[string]string{},
+				"expires_at": "2030-01-01T00:00:00Z",
+			})
+		},
+		"PUT /uploads/staged":         func(w http.ResponseWriter, _ *http.Request, _ []byte) { w.WriteHeader(http.StatusOK) },
+		"POST /v1/datasets/f/records": jsonBody(200, wire(t, "dataset.json")),
+	})
 	c, _ := f.client()
 	path := filepath.Join(t.TempDir(), "traces.jsonl")
 	lines := `{"session_id":"a","messages":[{"role":"user","content":"x","reasoning_content":"keep me"}]}` + "\n\n" + `{"session_id":"b","messages":[{"role":"user","content":"y"}]}` + "\n"
 	if err := os.WriteFile(path, []byte(lines), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Datasets.PushFile(ctx, "f", path, grad.WithBatchSize(1)); err != nil {
+	// Small file fitting in 1 inline batch sends 1 inline POST preserving raw fields.
+	if _, err := c.Datasets.PushFile(ctx, "f", path, grad.WithBatchSize(10)); err != nil {
 		t.Fatal(err)
 	}
 	reqs := f.requests()
-	if len(reqs) != 2 || !strings.Contains(string(reqs[0].Body), `"reasoning_content":"keep me"`) {
-		t.Fatalf("requests %d, first %s", len(reqs), reqs[0].Body)
+	if len(reqs) != 1 || !strings.Contains(string(reqs[0].Body), `"reasoning_content":"keep me"`) {
+		t.Fatalf("inline requests %d, first %s", len(reqs), reqs[0].Body)
+	}
+	// Exceeding 1 batch switches to atomic staged upload.
+	if _, err := c.Datasets.PushFile(ctx, "f", path, grad.WithBatchSize(1)); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.requests()) != 4 {
+		t.Fatalf("expected 1 inline + 3 staged requests, got %d", len(f.requests()))
 	}
 	bad := filepath.Join(t.TempDir(), "bad.jsonl")
 	_ = os.WriteFile(bad, []byte("{\"ok\":1}\nnot json\n"), 0o600)

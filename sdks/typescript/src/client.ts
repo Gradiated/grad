@@ -1,4 +1,5 @@
 import { ApiClient } from "./generated/client.js";
+import type { WhoamiResponse } from "./generated/models.js";
 import {
   APIConnectionError,
   AuthenticationError,
@@ -511,6 +512,11 @@ export class Grad {
     this.sources = new SourcesResource(this.#core);
     this.usage = new UsageResource(this.#core);
     this.trainers = new TrainersResource(this.#core);
+  }
+
+  /** Identifies the authenticated workspace, auth kind, deployment mode, and capabilities (`GET /v1/whoami`). */
+  whoami(options?: RequestOptions): Promise<WhoamiResponse> {
+    return this.api.whoami(options);
   }
 
   /** Opens a decoupled sample-only client (`mode: "sample"`) on a model, artifact or checkpoint. */

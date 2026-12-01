@@ -1,4 +1,8 @@
-import { checkpointEvalsUnsupported, evalsOnCloud } from "../cloud/gateway.js";
+import {
+  checkpointEvalsUnsupported,
+  evalsOnCloud,
+  isCloudMode,
+} from "../cloud/gateway.js";
 import { isArtifactRef } from "../continued-training.js";
 import {
   PlanEvalRequestSchema,
@@ -71,11 +75,16 @@ export const createRunPlanner = (
       : null;
     const labelRequest = labelingEvalRequest(request, resolved.version.version);
     if (labelRequest && !deps.inferenceConfigured) {
+      const cloud = isCloudMode(deps);
       throw unavailable(
         "inference_unavailable",
         request.recipe.kind === "router"
-          ? 'This router labels your prompts with an eval (it replays them through recipe.models and scores the answers), which needs a model endpoint: set GRAD_INFERENCE_BASE_URL on the server (for `grad local up`, export it before starting the stack), or train on scores already in your records (rubric="resolved", a score name).'
-          : "Off-policy distillation generates the teacher's answers with an eval, which needs a model endpoint: set GRAD_INFERENCE_BASE_URL on the server (for `grad local up`, export it before starting the stack), or use rollout=OnPolicy(...).",
+          ? cloud
+            ? 'Server-side prompt labeling and judging aren\'t available on Gradiated Cloud yet. Pre-score your records locally and pass rubric="<score_name>" (e.g. rubric="resolved") to train a router.'
+            : 'This router labels your prompts with an eval (it replays them through recipe.models and scores the answers), which needs a model endpoint: set GRAD_INFERENCE_BASE_URL on the server (for `grad local up`, export it before starting the stack), or train on scores already in your records (rubric="resolved", a score name).'
+          : cloud
+            ? "Server-side teacher generation for off-policy distillation isn't available on Gradiated Cloud yet. Use rollout=OnPolicy(...) instead."
+            : "Off-policy distillation generates the teacher's answers with an eval, which needs a model endpoint: set GRAD_INFERENCE_BASE_URL on the server (for `grad local up`, export it before starting the stack), or use rollout=OnPolicy(...).",
       );
     }
     const labeling = labelRequest

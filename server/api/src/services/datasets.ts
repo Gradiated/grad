@@ -1,14 +1,27 @@
 import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
+import { createGunzip } from "node:zlib";
 
-import type {
-  Dataset,
-  DatasetRecord,
-  FilterDatasetRequest,
-  RenderDatasetRequest,
-  RenderDatasetResponse,
+import {
+  DatasetRecordSchema,
+  MAX_STAGED_PUSH_BYTES,
+  MAX_STAGED_PUSH_RECORDS,
+  MAX_STAGED_PUSH_UNCOMPRESSED_BYTES,
+  type Dataset,
+  type DatasetRecord,
+  type FilterDatasetRequest,
+  type PushDatasetFormat,
+  type RenderDatasetRequest,
+  type RenderDatasetResponse,
 } from "../contracts.js";
 import type { AppDependencies } from "../deps.js";
-import { conflict, invalid, notFound } from "../errors.js";
+import {
+  conflict,
+  invalid,
+  issuesOf,
+  notFound,
+  validationFailed,
+} from "../errors.js";
 import { createOnce, type Created } from "../idempotency.js";
 import { newId } from "../ids.js";
 import {
@@ -18,6 +31,7 @@ import {
 } from "../media.js";
 import { renderMessages } from "../render.js";
 import { recordConversation } from "../records.js";
+import type { ObjectStore } from "../storage/types.js";
 import { decodeIntCursor, encodeCursor } from "../store/cursor.js";
 import type {
   DatasetPart,
@@ -36,6 +50,7 @@ import {
   type VersionIndex,
 } from "./dataset-pages.js";
 import { writeRecordsPart } from "./dataset-records.js";
+import { stagingKey, type UploadService } from "./uploads.js";
 
 export interface ResolvedDatasetVersion {
   dataset: Dataset;
@@ -63,6 +78,20 @@ export interface DatasetService {
     name: string,
     records: readonly DatasetRecord[],
     metadata?: Record<string, unknown>,
+    idempotency?: IdempotencyInput,
+  ): Promise<Created<Dataset>>;
+  /**
+   * Commits a staged JSONL / gzipped JSONL upload (`upload_id`) as one single
+   * atomic dataset version, validating every record before writing.
+   */
+  pushStaged(
+    workspaceId: string,
+    name: string,
+    input: {
+      uploadId: string;
+      format?: PushDatasetFormat | undefined;
+      metadata?: Record<string, unknown> | undefined;
+    },
     idempotency?: IdempotencyInput,
   ): Promise<Created<Dataset>>;
   /** Pins `version` (default: current) of a dataset; throws 404 / 422. */
@@ -151,9 +180,18 @@ export const datasetPartKey = (
  * records within a batch, or in different batches, stay distinct records.
  */
 const pushRecordIds = (records: readonly DatasetRecord[]): DatasetRecord[] => {
-  const batch = createHash("sha256")
-    .update(canonicalJson(records))
-    .digest("hex");
+  if (records.every((record) => Boolean(record.id))) {
+    return [...records];
+  }
+
+  const hash = createHash("sha256");
+  hash.update("[");
+  for (let i = 0; i < records.length; i += 1) {
+    if (i > 0) hash.update(",");
+    hash.update(canonicalJson(records[i]));
+  }
+  hash.update("]");
+  const batch = hash.digest("hex");
 
   return records.map((record, i) =>
     record.id
@@ -165,13 +203,132 @@ const pushRecordIds = (records: readonly DatasetRecord[]): DatasetRecord[] => {
   );
 };
 
+const isGzipBytes = (bytes: Uint8Array): boolean =>
+  bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+
+const gunzipBounded = async (
+  compressed: Uint8Array,
+  maxBytes: number,
+): Promise<Buffer> =>
+  new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const gunzip = createGunzip();
+    const source = Readable.from([compressed]);
+
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      source.destroy();
+      gunzip.destroy();
+      reject(error);
+    };
+
+    gunzip.on("data", (chunk: Buffer) => {
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        fail(
+          invalid(
+            "upload_too_large",
+            `Staged dataset upload exceeds the ${maxBytes / (1024 * 1024)} MiB uncompressed limit; use POST /v1/datasets/{name}/imports for larger files.`,
+          ),
+        );
+        return;
+      }
+      chunks.push(chunk);
+    });
+    gunzip.on("error", () =>
+      fail(
+        invalid(
+          "invalid_upload_format",
+          "Staged dataset upload is not valid gzip (jsonl.gz).",
+        ),
+      ),
+    );
+    gunzip.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks, total));
+    });
+    source.on("error", fail);
+    source.pipe(gunzip);
+  });
+
+const loadStagedPushRecords = async (
+  storage: ObjectStore,
+  staged: { key: string; sizeBytes: number },
+  format?: PushDatasetFormat,
+): Promise<DatasetRecord[]> => {
+  if (staged.sizeBytes > MAX_STAGED_PUSH_BYTES) {
+    throw invalid(
+      "upload_too_large",
+      `Staged dataset upload (${staged.sizeBytes} bytes) exceeds the ${MAX_STAGED_PUSH_BYTES / (1024 * 1024)} MiB limit for synchronous push; use POST /v1/datasets/{name}/imports for larger files.`,
+    );
+  }
+
+  const raw = await storage.get(staged.key);
+  const useGzip = format === "jsonl.gz" || isGzipBytes(raw);
+  const jsonlBytes = useGzip
+    ? await gunzipBounded(raw, MAX_STAGED_PUSH_UNCOMPRESSED_BYTES)
+    : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+
+  if (!useGzip && jsonlBytes.byteLength > MAX_STAGED_PUSH_UNCOMPRESSED_BYTES) {
+    throw invalid(
+      "upload_too_large",
+      `Staged dataset upload exceeds the ${MAX_STAGED_PUSH_UNCOMPRESSED_BYTES / (1024 * 1024)} MiB uncompressed limit; use POST /v1/datasets/{name}/imports for larger files.`,
+    );
+  }
+
+  const lines = jsonlBytes.toString("utf8").split("\n");
+  const records: DatasetRecord[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = (lines[i] ?? "").trim();
+    if (!trimmed) continue;
+
+    if (records.length >= MAX_STAGED_PUSH_RECORDS) {
+      throw invalid(
+        "too_many_records",
+        `Staged dataset upload exceeds the ${MAX_STAGED_PUSH_RECORDS} record limit for synchronous push; use POST /v1/datasets/{name}/imports for larger files.`,
+      );
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "invalid JSON";
+      throw validationFailed(`Line ${i + 1}: invalid JSON (${msg}).`);
+    }
+
+    const checked = DatasetRecordSchema.safeParse(parsed);
+    if (!checked.success) {
+      throw validationFailed(
+        `Line ${i + 1} (records.${records.length}): ${issuesOf(checked.error)}`,
+      );
+    }
+
+    records.push(checked.data);
+  }
+
+  if (records.length === 0) {
+    throw validationFailed("Staged dataset upload contains no records.");
+  }
+
+  return records;
+};
+
 /** Records per page when a version is read through (`records`, `sample`). */
 const RECORDS_PAGE = 5000;
 /** Records per part a filtered view writes. */
 const FILTER_PART_RECORDS = 20_000;
 
-export const createDatasetService = (deps: AppDependencies): DatasetService => {
+export const createDatasetService = (
+  deps: AppDependencies,
+  collaborators: { uploads: UploadService },
+): DatasetService => {
   const { store, storage } = deps;
+  const { uploads } = collaborators;
   const indexes = createVersionIndexCache(storage);
   const partLines = createPartLinesCache(storedPartLines(storage));
 
@@ -402,6 +559,55 @@ export const createDatasetService = (deps: AppDependencies): DatasetService => {
           });
           if (!appended) return get(workspaceId, name);
           // Only caller-chosen ids can repeat ones the dataset holds.
+          return appended.version > 1 && records.some((r) => r.id)
+            ? settleCount(appended)
+            : appended;
+        },
+      );
+    },
+    pushStaged: async (workspaceId, name, input, idempotency) => {
+      const findExistingPush = async (key: string) => {
+        const existing = await store.datasets.get(workspaceId, name);
+        return existing
+          ? store.datasets.findIdempotentPush(existing.id, key)
+          : null;
+      };
+
+      return createOnce(
+        idempotency,
+        findExistingPush,
+        () => get(workspaceId, name),
+        async () => {
+          const staged = await uploads.commit(input.uploadId, (sha) =>
+            stagingKey(workspaceId, sha),
+          );
+          const records = await loadStagedPushRecords(
+            storage,
+            staged,
+            input.format,
+          );
+          validateRecordsMedia(records);
+
+          const dataset = await store.datasets.getOrCreate({
+            workspaceId,
+            name,
+            metadata: {},
+          });
+          const part = await writePart(
+            workspaceId,
+            dataset.id,
+            pushRecordIds(records),
+          );
+          const appended = await store.datasets.appendPush({
+            datasetId: dataset.id,
+            part,
+            ...(input.metadata ? { metadata: input.metadata } : {}),
+            idempotency,
+          });
+          await storage.delete(staged.key).catch(() => undefined);
+
+          if (!appended) return get(workspaceId, name);
+
           return appended.version > 1 && records.some((r) => r.id)
             ? settleCount(appended)
             : appended;

@@ -882,6 +882,35 @@ class GepaTests(unittest.TestCase):
         self.assertEqual(perfect.best_score, 1.0)
         self.assertIn("GEPA Prompt Optimization", perfect.format_summary())
 
+    def test_rollout_session_finish_preserves_metrics_group_id_and_model(self) -> None:
+        session = RolloutSession(task_id="task-default", model="qwen/qwen3-8b")
+        session.add_message("user", "Solve 2+2")
+        session.add_message("assistant", "4")
+        traj = session.finish(
+            1.0,
+            scores={"resolved": 1.0},
+            metrics={"cost_usd": 0.0042, "latency_ms": 123.5},
+            group_id="prompt-group-42",
+            metadata={"model": "qwen/qwen3-1.7b", "tier": "fast"},
+        )
+        self.assertEqual(traj.group_id, "prompt-group-42")
+        self.assertEqual(traj.metadata["model"], "qwen/qwen3-1.7b")
+        self.assertEqual(traj.metadata["tier"], "fast")
+        self.assertAlmostEqual(traj.metrics["cost_usd"], 0.0042)
+        self.assertAlmostEqual(traj.metrics["latency_ms"], 123.5)
+
+        wire = traj.to_record()
+        self.assertEqual(wire["group_id"], "prompt-group-42")
+        self.assertEqual(wire["metadata"]["model"], "qwen/qwen3-1.7b")
+        self.assertAlmostEqual(wire["metrics"]["cost_usd"], 0.0042)
+        self.assertAlmostEqual(wire["metrics"]["latency_ms"], 123.5)
+        self.assertEqual(wire["scores"]["resolved"], 1.0)
+
+        with self.assertRaises(ValueError):
+            RolloutSession().finish(1.0, metrics={"cost_usd": float("nan")})
+        with self.assertRaises(ValueError):
+            RolloutSession().finish(1.0, metrics={"cost_usd": True})  # type: ignore[dict-item]
+
 
 if __name__ == "__main__":
     unittest.main()

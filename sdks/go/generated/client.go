@@ -1768,3 +1768,15 @@ func (c *Client) WaitTrainerOps(ctx context.Context, id string, body *WaitTraine
 	}
 	return &out, nil
 }
+
+// Whoami calls GET /v1/whoami.
+//
+// Identify the authenticated caller, workspace, and server mode.
+func (c *Client) Whoami(ctx context.Context, opts ...RequestOption) (*WhoamiResponse, error) {
+	spec := RequestSpec{Method: "GET", Path: "/v1/whoami"}
+	var out WhoamiResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
