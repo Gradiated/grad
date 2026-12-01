@@ -85,6 +85,123 @@ class LiveWorkerTest(unittest.TestCase):
             print(server.log_tail())
             raise
 
+    def test_import_file_and_push_produce_identical_stored_records_and_render(self) -> None:
+        server = LiveServer(self)
+        base = server.base
+        tmp_dir = server.dir
+        try:
+            records = [
+                {
+                    "id": "trace-tool-1",
+                    "messages": [
+                        {"role": "user", "content": "What is 20 + 13?"},
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "calc", "arguments": '{"a": 20, "b": 13}'},
+                                }
+                            ],
+                            "train": False,
+                        },
+                        {
+                            "role": "tool",
+                            "tool_call_id": "call_1",
+                            "name": "calc",
+                            "content": "33",
+                        },
+                        {
+                            "role": "assistant",
+                            "content": "<think>The calculator returned 33.</think>33",
+                        },
+                    ],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {"name": "calc", "description": "Add two numbers"},
+                        }
+                    ],
+                    "expected_output": "33",
+                }
+            ]
+            status, _, _ = _http(f"{base}/v1/datasets/pushed/records", "POST", {"records": records})
+            self.assertEqual(status, 200)
+
+            payload = ("\n".join(json.dumps(r) for r in records) + "\n").encode("utf-8")
+            sha256 = hashlib.sha256(payload).hexdigest()
+            status, body, _ = _http(
+                f"{base}/v1/uploads",
+                "POST",
+                {
+                    "purpose": "dataset_import",
+                    "filename": "traces.jsonl",
+                    "size_bytes": len(payload),
+                    "sha256": sha256,
+                },
+            )
+            self.assertEqual(status, 201)
+            ticket = json.loads(body)
+            req = urllib.request.Request(
+                ticket["url"],
+                data=payload,
+                method=ticket["method"],
+                headers=ticket["headers"],
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                self.assertIn(resp.status, (200, 201, 204))
+
+            status, body, _ = _http(
+                f"{base}/v1/datasets/imported/imports",
+                "POST",
+                {
+                    "source": {"kind": "upload", "upload_id": ticket["upload_id"], "format": "jsonl"},
+                    "connector": "auto",
+                },
+            )
+            self.assertEqual(status, 202)
+            import_id = json.loads(body)["id"]
+
+            worker = TrainerWorker(
+                server_url=base,
+                worker_id="import-worker",
+                workdir=tmp_dir / "work-import",
+                kinds=["import"],
+            )
+            self.assertIsNotNone(worker.run_once())
+
+            _, body, _ = _http(f"{base}/v1/imports/{import_id}")
+            self.assertEqual(json.loads(body)["status"], "completed")
+
+            _, pushed_body, _ = _http(f"{base}/v1/datasets/pushed/records")
+            _, imported_body, _ = _http(f"{base}/v1/datasets/imported/records")
+            pushed_records = json.loads(pushed_body)["data"]
+            imported_records = json.loads(imported_body)["data"]
+            self.assertEqual(imported_records, pushed_records)
+            self.assertIs(imported_records[0]["messages"][1]["train"], False)
+            self.assertEqual(imported_records[0]["messages"][2]["name"], "calc")
+
+            render_req = {
+                "model": "qwen/qwen3-8b",
+                "train_on": "all_assistant",
+                "thinking": "on",
+            }
+            p_status, p_render, _ = _http(f"{base}/v1/datasets/pushed/render", "POST", render_req)
+            i_status, i_render, _ = _http(f"{base}/v1/datasets/imported/render", "POST", render_req)
+            self.assertEqual(p_status, 200)
+            self.assertEqual(i_status, 200)
+            p_ex = json.loads(p_render)["examples"]
+            i_ex = json.loads(i_render)["examples"]
+            self.assertEqual(i_ex, p_ex)
+            trained_text = "".join(s["text"] for s in i_ex[0]["spans"] if s["trained"])
+            self.assertIn("The calculator returned 33.", trained_text)
+            self.assertIn("33<|im_end|>", trained_text)
+        except Exception:
+            print(server.log_tail())
+            raise
+
 
 class LiveLeaseTokenTest(unittest.TestCase):
     """GRAD_WORKER_AUTH=lease end to end: the orchestrator mints a token on the internal

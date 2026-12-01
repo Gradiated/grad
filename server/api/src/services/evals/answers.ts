@@ -138,7 +138,7 @@ export const extractMathAnswer = (text: string): string => {
 
   const answerMatches = [
     ...text.matchAll(
-      /(?:the\s+final\s+answer\s+is|final\s+answer\s*[:=]|the\s+answer\s+is|answer\s*[:=])\s*([^\r\n]+)/gi,
+      /(?:the\s+final\s+answer\s+is\s*[:=]?|final\s+answer\s*[:=]|the\s+answer\s+is\s*[:=]?|answer\s*[:=])\s*([^\r\n]+)/gi,
     ),
   ];
   const lastAnswer = answerMatches.at(-1)?.[1]?.trim();
@@ -203,7 +203,7 @@ const readLatexArg = (
 /** Normalizes shorthand `\frac12`, `\frac 1 2`, `\sqrt2` into braced forms (recursively). */
 const normalizeLatexShorthand = (input: string, depth = 0): string => {
   if (depth > 16) return input;
-  let out = input.replace(/\\(?:d|t|c)frac\b/g, "\\frac");
+  let out = input.replace(/\\(?:d|t|c)frac(?![A-Za-z])/g, "\\frac");
 
   // Normalize \frac arguments into \frac{a}{b}
   let res = "";
@@ -496,7 +496,7 @@ const tokenizeMath = (expr: string): MathToken[] | null => {
       }
       continue;
     }
-    if ("+-*/^()[]{}!%|".includes(ch)) {
+    if ("+-*/^_()[]{}!%|".includes(ch)) {
       tokens.push({ kind: "op", value: ch });
       i += 1;
       continue;
@@ -736,6 +736,19 @@ const evalTokens = (
     return parseUnary();
   };
 
+  const parseSubscript = (): Complex | null => {
+    if (matchOp("{")) {
+      const v = parseExpr();
+      return v && matchOp("}") ? v : null;
+    }
+    if (matchOp("(")) {
+      const v = parseExpr();
+      return v && matchOp(")") ? v : null;
+    }
+
+    return parsePrimary();
+  };
+
   const applyRealFunc = (name: string, arg: Complex): Complex | null => {
     if (name === "abs") return { re: Math.hypot(arg.re, arg.im), im: 0 };
     if (name === "sqrt") return cPow(arg, { re: 0.5, im: 0 });
@@ -861,15 +874,36 @@ const evalTokens = (
         return inv ? cPow(arg, inv) : null;
       }
       if (KNOWN_FUNCS.has(name)) {
-        // Support \sin^2(x)
+        // Support \log_2(8), \log_2^2(8), and \sin^2(x)
+        let logBase: Complex | null = null;
+        if (name === "log" && matchOp("_")) {
+          logBase = parseSubscript();
+          if (!logBase) return null;
+        }
         let funcPow: Complex | null = null;
         if (matchOp("^")) {
           funcPow = parseUnary();
           if (!funcPow) return null;
         }
+        if (name === "log" && !logBase && matchOp("_")) {
+          logBase = parseSubscript();
+          if (!logBase) return null;
+        }
         const arg = parseGroupArg();
         if (!arg) return null;
-        const base = applyRealFunc(name, arg);
+        let base: Complex | null;
+        if (name === "log" && logBase) {
+          if (Math.abs(arg.im) > 1e-12 || Math.abs(logBase.im) > 1e-12) {
+            return null;
+          }
+          if (arg.re <= 0 || logBase.re <= 0 || logBase.re === 1) {
+            return null;
+          }
+          const v = Math.log(arg.re) / Math.log(logBase.re);
+          base = Number.isFinite(v) ? { re: v, im: 0 } : null;
+        } else {
+          base = applyRealFunc(name, arg);
+        }
         if (!base) return null;
         return funcPow ? cPow(base, funcPow) : base;
       }
@@ -1014,13 +1048,15 @@ const mathEqualNormalized = (a: string, b: string, depth = 0): boolean => {
     const [aL, ...aRest] = a.split("=");
     const [bL, ...bRest] = b.split("=");
     if (aRest.length === 1 && bRest.length === 1) {
+      const a0 = (aL ?? "").trim();
+      const a1 = (aRest[0] ?? "").trim();
+      const b0 = (bL ?? "").trim();
+      const b1 = (bRest[0] ?? "").trim();
       return (
-        mathEqualNormalized((aL ?? "").trim(), (bL ?? "").trim(), depth + 1) &&
-        mathEqualNormalized(
-          (aRest[0] ?? "").trim(),
-          (bRest[0] ?? "").trim(),
-          depth + 1,
-        )
+        (mathEqualNormalized(a0, b0, depth + 1) &&
+          mathEqualNormalized(a1, b1, depth + 1)) ||
+        (mathEqualNormalized(a0, b1, depth + 1) &&
+          mathEqualNormalized(a1, b0, depth + 1))
       );
     }
   }

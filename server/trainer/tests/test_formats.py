@@ -226,6 +226,73 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         self.assertEqual((recs[2]["prompt"], recs[2]["expected_output"]), ("2+2?", "4"))
         self.assertEqual((recs[3]["prompt"], recs[3]["expected_output"]), ("3*3?", "9"))
 
+    def test_import_preserves_train_name_reasoning_and_media_identically_to_push(self) -> None:
+        native = {
+            "id": "trace-1",
+            "messages": [
+                {"role": "system", "content": "You are a tool-using assistant."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Compute 20 + 13 from this image."},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "add", "arguments": '{"a": 20, "b": 13}'},
+                        }
+                    ],
+                    "train": False,
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "name": "add",
+                    "content": "33",
+                },
+                {
+                    "role": "assistant",
+                    "content": "33",
+                    "reasoning_content": "The calculator returned 33.",
+                    "train": True,
+                },
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "add", "description": "Add two numbers"},
+                }
+            ],
+            "expected_output": "33",
+        }
+        for connector in ("auto", "grad_trajectories", "openai_chat"):
+            with self.subTest(connector=connector):
+                parsed, reason = parse_row(native, connector)
+                self.assertIsNone(reason)
+                self.assertEqual(parsed, native)
+
+        # Tool-call turn without a content key and with reasoning alias are preserved identically too.
+        no_content_turn = {
+            "id": "trace-2",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}],
+                    "train": False,
+                },
+                {"role": "tool", "tool_call_id": "c1", "name": "ping", "content": "pong"},
+                {"role": "assistant", "content": "done", "reasoning": "checked"},
+            ],
+        }
+        self.assertEqual(parse_row(no_content_turn, "auto")[0], no_content_turn)
+
 
 if __name__ == "__main__":
     unittest.main()

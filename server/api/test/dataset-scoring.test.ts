@@ -385,6 +385,72 @@ describe("POST /v1/datasets/{name}/score", () => {
     }
   });
 
+  it("strips leading <think> blocks in exact_match and deterministic validators unless expected_output contains <think>", async () => {
+    h = await makeEvalHarness();
+    const t = await makeTestApp();
+    try {
+      await seedDataset(t, "cot", [
+        {
+          id: "cot-match",
+          messages: [
+            { role: "user", content: "What is 20 + 13?" },
+            { role: "assistant", content: "<think>20 + 13 = 33</think>33" },
+          ],
+          expected_output: "33",
+        },
+        {
+          id: "cot-mismatch",
+          messages: [
+            { role: "user", content: "What is 20 + 13?" },
+            { role: "assistant", content: "<think>20 + 13 = 33</think>34" },
+          ],
+          expected_output: "33",
+        },
+        {
+          id: "cot-expected-has-think",
+          messages: [
+            { role: "user", content: "Echo think" },
+            { role: "assistant", content: "<think>a</think>33" },
+          ],
+          expected_output: "<think>b</think>33",
+        },
+        {
+          id: "cot-json",
+          messages: [
+            { role: "user", content: "Return JSON" },
+            {
+              role: "assistant",
+              content: '<think>formatting</think>\n{"ans": 33}',
+            },
+          ],
+          expected_output: '{"ans": 33}',
+        },
+      ]);
+      const created = await t.json<Json>("/v1/datasets/cot/score", {
+        body: {
+          rubric: [
+            { name: "exact", kind: "validator", validator: "exact_match" },
+            { name: "json", kind: "validator", validator: "json" },
+          ],
+        },
+      });
+      expect(created.status).toBe(202);
+      const worker = startEvalWorker(t, unconfiguredInference());
+      await worker.drain();
+      await worker.close();
+
+      const records = await t.json<Json>("/v1/datasets/cot/records");
+      expect(records.body.data?.map((r) => [r.id, r.scores])).toEqual([
+        ["cot-match", { exact: 1, json: 1 }],
+        ["cot-mismatch", { exact: 0, json: 1 }],
+        ["cot-expected-has-think", { exact: 0, json: 1 }],
+        ["cot-json", { exact: 1, json: 1 }],
+      ]);
+    } finally {
+      await t.close();
+    }
+  });
+
   it("rejects bad requests", async () => {
     h = await makeEvalHarness();
     await seedDataset(h.t, "logs", qaRecords(1));

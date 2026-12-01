@@ -204,7 +204,7 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     max_context_tokens: 16_384,
     template_revision: "systemone@1",
     calibrated_lrs: { decision: 3e-4 },
-    min_gpu_memory_gb: null,
+    min_gpu_memory_gb: 16,
   },
   encoder(
     "baai/bge-small-en-v1.5",

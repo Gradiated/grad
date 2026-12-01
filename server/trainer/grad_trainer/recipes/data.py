@@ -103,25 +103,18 @@ def split_answer(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
 
 
 def record_messages(rec: dict[str, Any]) -> list[dict[str, Any]]:
-    """The conversation a record trains on. ``expected_output`` (a gold answer or a synced
-    correction) is the target: it replaces the record's own final answer, or answers a prompt
-    that has none. Without a prompt, a record trains on nothing."""
+    """The conversation a record trains on. ``expected_output`` is used as the assistant
+    completion only when the record has no assistant turn yet (for example ``prompt`` +
+    ``expected_output`` or user-only ``messages`` + ``expected_output``); an existing
+    assistant turn is never overwritten. Without a prompt, a record trains on nothing."""
     conversation = own_messages(rec)
-    target = expected_turns(rec.get("expected_output"))
     prompt, _ = split_answer(conversation)
-    if not target or not prompt:
-        return conversation if prompt else []
-    return prompt + target
-
-
-def correction_pair(rec: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] | None:
-    """(prompt, chosen, rejected) for a record whose ``expected_output`` corrects its own answer:
-    the correction is chosen and the logged answer rejected."""
+    if not prompt:
+        return []
+    if any(m.get("role") == "assistant" for m in conversation):
+        return conversation
     target = expected_turns(rec.get("expected_output"))
-    prompt, answer = split_answer(own_messages(rec))
-    if not target or not prompt or not answer or answer == target:
-        return None
-    return prompt, target, answer
+    return conversation + target if target else conversation
 
 
 def scored_messages(rec: dict[str, Any]) -> list[dict[str, Any]]:
@@ -213,12 +206,7 @@ def iter_pairs(records: Iterable[dict[str, Any]], dropped: list[int]) -> Iterato
             groups.setdefault(str(group), {"chosen": [], "rejected": []})[role].append(rec)
             continue
         if rec.get("chosen") is None or rec.get("rejected") is None:
-            # A synced correction: the fix (expected_output) is chosen, the logged answer rejected.
-            correction = correction_pair(rec)
-            if correction is None:
-                dropped[0] += 1
-            elif (pair := valid((*correction, rid))) is not None:
-                yield pair
+            dropped[0] += 1
             continue
         chosen = as_messages(rec["chosen"], "assistant")
         rejected = as_messages(rec["rejected"], "assistant")

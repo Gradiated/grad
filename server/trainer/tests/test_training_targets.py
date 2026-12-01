@@ -1,4 +1,4 @@
-"""Which tokens a record trains on, for every prompt-plus-answer shape and for synced corrections.
+"""Which tokens a record trains on, for every prompt-plus-answer shape.
 
 The cases live in ``tests/fixtures/records/training-targets.json``, which the server's planner
 test reads too, so the plan counts exactly the records the trainer can train on.
@@ -13,7 +13,8 @@ from pathlib import Path
 from helpers import QWEN_ID, TorchCase
 
 from grad_trainer.config import parse_train_spec
-from grad_trainer.recipes.data import correction_pair, extract_pairs, prompt_messages, record_messages
+from grad_trainer.errors import RecipeDataError
+from grad_trainer.recipes.data import extract_pairs, record_messages
 
 FIXTURE = Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "records" / "training-targets.json"
 CASES = json.loads(FIXTURE.read_text())["cases"]
@@ -30,17 +31,10 @@ class TrainingTargetTests(unittest.TestCase):
             with self.subTest(case["name"]):
                 self.assertEqual(record_messages(case["record"]), case["conversation"])
 
-    def test_a_correction_pairs_as_chosen_against_the_logged_answer(self) -> None:
-        for case in CASES:
-            with self.subTest(case["name"]):
-                pair = correction_pair(case["record"])
-                want = case["correction_pair"]
-                self.assertEqual(None if pair is None else {"chosen": pair[1], "rejected": pair[2]}, want)
-                if pair is not None:
-                    self.assertEqual(pair[0], prompt_messages(case["record"]))
+    def test_expected_output_never_synthesizes_preference_pairs(self) -> None:
         pairs, dropped = extract_pairs([c["record"] for c in CASES])
-        self.assertEqual(len(pairs), sum(1 for c in CASES if c["correction_pair"]))
-        self.assertEqual(dropped, len(CASES) - len(pairs), "every other record is counted as dropped")
+        self.assertEqual(pairs, [])
+        self.assertEqual(dropped, len(CASES))
 
 
 class TrainingTokenMaskTests(TorchCase):
@@ -62,13 +56,16 @@ class TrainingTokenMaskTests(TorchCase):
                 text = task.tokenizer.decode(list(ids))
                 target = task.tokenizer.decode([i for i, t in zip(ids, trained) if t])
                 context = task.tokenizer.decode([i for i, t in zip(ids, trained) if not t])
-                self.assertEqual(target.removesuffix("<|im_end|>").strip(), answer_text(case["conversation"]))
+                expected_ans = answer_text(case["conversation"])
+                if "<think>" in expected_ans:
+                    self.assertIn("20 + 13 = 33", target)
+                    self.assertIn("</think>", target)
+                    self.assertIn("33<|im_end|>", target)
+                else:
+                    self.assertEqual(target.removesuffix("<|im_end|>").strip(), expected_ans)
                 for message in case["conversation"][:-1]:
                     self.assertIn(message["content"], context)
                     self.assertIn(f"<|im_start|>{message['role']}", text)
-                rejected = (case["correction_pair"] or {}).get("rejected")
-                if rejected:
-                    self.assertNotIn(rejected[0]["content"], text, "the logged answer a correction replaced is gone")
         warnings = task.final_report()["warnings"]
         self.assertIn("2 records had no prompt and answer to train on and were skipped.", warnings)
         self.assertTrue(any("1 records had no trained tokens left" in w for w in warnings), warnings)
@@ -83,20 +80,15 @@ class TrainingTokenMaskTests(TorchCase):
         self.assertIn("Second A", decode(every))
         self.assertNotIn("Second Q", decode(every))
 
-    def test_dpo_trains_the_correction_as_chosen(self) -> None:
+    def test_dpo_and_reward_reject_sft_records_with_expected_output(self) -> None:
         from grad_trainer.recipes.dpo import DPOTask
+        from grad_trainer.recipes.reward import RewardTask
 
         records = [c["record"] for c in CASES]
-        task = DPOTask(parse_train_spec("dpo", CONFIG), records, [], self.tmpdir())
-        paired = [c for c in CASES if c["correction_pair"]]
-        self.assertEqual(len(task.train_pairs), len(paired))
-        self.assertEqual(task.dropped, len(CASES) - len(paired))
-        for case, (chosen, rejected) in zip(paired, task.train_pairs):
-            with self.subTest(case["name"]):
-                for side, (ids, trained) in (("chosen", chosen), ("rejected", rejected)):
-                    target = task.tokenizer.decode([i for i, t in zip(ids, trained) if t])
-                    self.assertEqual(target.removesuffix("<|im_end|>").strip(), case["correction_pair"][side][0]["content"])
-                    self.assertIn(case["conversation"][-2]["content"], task.tokenizer.decode(list(ids)))
+        with self.assertRaisesRegex(RecipeDataError, "preference pairs"):
+            DPOTask(parse_train_spec("dpo", CONFIG), records, [], self.tmpdir())
+        with self.assertRaisesRegex(RecipeDataError, "preference pairs"):
+            RewardTask(parse_train_spec("reward", CONFIG), records, [], self.tmpdir())
 
 
 if __name__ == "__main__":

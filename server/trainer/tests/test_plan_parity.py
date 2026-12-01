@@ -20,6 +20,17 @@ SCRIPT = Path(__file__).resolve().parent / "fixtures" / "plan_parity.mts"
 
 TRACES = [json.loads(line) for line in (REPO / "examples" / "support_traces.jsonl").read_text().splitlines()]
 CHAT = [{**r, "id": f"r{i}"} for i, r in enumerate(TRACES)]
+COT_WITH_EXPECTED = [
+    {
+        "id": f"cot{i}",
+        "messages": [
+            {"role": "user", "content": f"What is {i} + 13?"},
+            {"role": "assistant", "content": f"<think>{i} + 13 = {i + 13}</think>{i + 13}"},
+        ],
+        "expected_output": str(i + 13),
+    }
+    for i in range(40)
+]
 PAIRS = [
     {
         "id": f"p{i}",
@@ -65,6 +76,7 @@ def case(name: str, recipe: dict, records: list[dict]) -> dict:
 # larger, multi-epoch runs.
 CASES = [
     case("s-sft", {"kind": "sft"}, CHAT[:40]),
+    case("sft-cot-expected", {"kind": "sft", "thinking": "on"}, COT_WITH_EXPECTED),
     case("sft-epochs", {"kind": "sft", "epochs": 3, "batch_size": 16}, CHAT),
     case("s-dpo", {"kind": "dpo"}, PAIRS[:40]),
     case("dpo-ultrafeedback", {"kind": "dpo"}, ULTRAFEEDBACK_PAIRS[:40]),
