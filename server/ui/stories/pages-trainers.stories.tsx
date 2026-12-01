@@ -49,7 +49,7 @@ export const Queued: Story = {
 };
 
 export const ParkedNearCap: Story = {
-  name: "Detail / Parked Near Cap",
+  name: "Detail / Paused ($0/hr) Near Cap",
   args: { path: `/trainers/${idOf(TRAINERS.parked)}` },
 };
 

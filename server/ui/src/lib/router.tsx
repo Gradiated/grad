@@ -45,6 +45,11 @@ export const RouterProvider = ({ children }: { children: ReactNode }) => {
       setLoc(next);
     };
     addEventListener("popstate", on);
+    // Sync if a child effect (such as a route redirect) navigated before this listener attached.
+    setLoc((prev) => {
+      const next = current();
+      return prev.path === next.path && prev.query.toString() === next.query.toString() ? prev : next;
+    });
     return () => removeEventListener("popstate", on);
   }, []);
   return <RouterContext.Provider value={loc}>{children}</RouterContext.Provider>;

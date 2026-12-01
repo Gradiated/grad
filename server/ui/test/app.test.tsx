@@ -1040,23 +1040,27 @@ describe("trainers", () => {
       ...extra,
     });
 
-  it("lists trainers with status, model, step, cost and created; the server filters by name", async () => {
+  it("lists interactive runs with status, model, cost and created; the server filters by name", async () => {
     const { container, server } = await boot(fakeServer(trainerRoutes()), "/runs");
-    await waitFor(() => expect(byText(container, ".nav-item", "Trainers")).toBeTruthy());
-    await click(byText(container, ".nav-item", "Trainers"));
+    await waitFor(() => expect(byText(container, ".segmented button", "Interactive")).toBeTruthy());
+    expect(byText(container, ".nav-item", "Trainers")).toBeUndefined();
+    await click(byText(container, ".segmented button", "Interactive"));
     await waitFor(() => expect(container.querySelectorAll("tbody tr.clickable").length).toBe(2));
-    expect(document.title).toBe("Trainers · grad");
+    expect(location.search).toBe("?kind=interactive");
+    expect(document.title).toBe("Runs · grad");
     const row = byText(container, "tbody tr", "rl-math")?.textContent ?? "";
-    expect(row).toMatch(/trn_0123456789abcdef01234567.*ready.*1 pending.*test\/tiny-qwen3.*LoRA r32 α32.*12.*\$0\.43.*of \$20\.00.*10m ago/);
+    expect(row).toMatch(/rl-math.*Interactive.*trn_0123456789abcdef01234567.*ready.*test\/tiny-qwen3.*LoRA r32 α32.*\$0\.43.*of \$20\.00.*10m ago/);
     expect(byText(container, "tbody tr", "lost-one")?.textContent).toContain("failed");
     await type(container.querySelector("input[type=search]"), "lost");
     await waitFor(() => expect(container.querySelectorAll("tbody tr.clickable").length).toBe(1));
     expect(server.calls.some((c) => c.path === "/v1/trainers?limit=50&q=lost")).toBe(true);
   });
 
-  it("shows an empty state", async () => {
+  it("shows an empty state when /trainers redirects to /runs?kind=interactive", async () => {
     const { container } = await boot(fakeServer(trainerRoutes({ "GET /v1/trainers": { data: [], next_cursor: null } })), "/trainers");
-    await waitFor(() => expect(container.textContent).toContain("No trainers yet"));
+    await waitFor(() => expect(container.textContent).toContain("No interactive runs yet"));
+    expect(location.pathname).toBe("/runs");
+    expect(location.search).toBe("?kind=interactive");
   });
 
   it("opens a trainer: status, step, usage against the cap, last checkpoint and its ops newest first", async () => {
@@ -1064,6 +1068,7 @@ describe("trainers", () => {
     await waitFor(() => expect(byText(container, "tbody tr", "rl-math")).toBeTruthy());
     await click(byText(container, "tbody tr a", "rl-math"));
     await waitFor(() => expect(container.querySelectorAll(".card tbody tr").length).toBe(5));
+    expect(byText(container, ".nav-item.active", "Runs")).toBeTruthy();
     const text = container.textContent ?? "";
     for (const want of ["rl-math", "ready", "LoRA r32 α32", "next seq 6", "of $20.00 cap · $0.02 reserved", "ckpt_aaaabbbbccccddddeeeeffff", "$9.00 / M"]) expect(text).toContain(want);
     const rows = [...container.querySelectorAll(".card tbody tr")].map((r) => r.textContent ?? "");

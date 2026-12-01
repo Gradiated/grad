@@ -13,6 +13,7 @@ export type Tone = "green" | "red" | "amber" | "blue" | "accent" | "";
 const STATUS_TONE: Record<string, Tone> = {
   queued: "amber",
   pending: "amber",
+  parked: "amber",
   stopped_balance: "amber",
   running: "blue",
   loading: "blue",
@@ -29,21 +30,26 @@ const STATUS_TONE: Record<string, Tone> = {
 };
 
 const STATUS_LABEL: Record<string, string> = {
+  parked: "Paused",
   stopped_budget: "stopped at cap",
   stopped_balance: "out of balance",
   awaiting_outputs: "awaiting outputs",
   awaiting_scores: "awaiting scores",
 };
 
-export const Badge = ({ tone = "", live, status, children }: { tone?: Tone; live?: boolean; status?: string; children: ReactNode }) => (
-  <span className={`badge${tone ? ` ${tone}` : ""}${live ? " live" : ""}`} data-status={status}>
+const STATUS_TITLE: Record<string, string> = {
+  parked: "Idle — state saved, no GPU held; resumes automatically on next step",
+};
+
+export const Badge = ({ tone = "", live, status, title, children }: { tone?: Tone; live?: boolean; status?: string; title?: string | undefined; children: ReactNode }) => (
+  <span className={`badge${tone ? ` ${tone}` : ""}${live ? " live" : ""}`} data-status={status} title={title}>
     <span className="dot" aria-hidden="true" />
     {children}
   </span>
 );
 
 export const StatusBadge = ({ status }: { status: string }) => (
-  <Badge tone={STATUS_TONE[status] ?? ""} live={status === "running" || status === "ready"} status={status}>
+  <Badge tone={STATUS_TONE[status] ?? ""} live={status === "running" || status === "ready"} status={status} title={STATUS_TITLE[status]}>
     {STATUS_LABEL[status] ?? humanize(status)}
   </Badge>
 );

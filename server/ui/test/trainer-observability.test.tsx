@@ -83,7 +83,9 @@ describe("trainer observability & unified runs console", () => {
       model: "qwen/qwen3-8b",
       idleTimeoutS: 300,
     });
-    expect(parked.label).toBe("Parked ($0/hr)");
+    expect(parked.label).toBe("Paused ($0/hr)");
+    expect(parked.short).toBe("Paused ($0/hr) · step 12 / 50");
+    expect(parked.detail).toBe("Idle — state saved, no GPU held; resumes automatically on next step");
 
     const training = trainerActivitySummary({
       status: "ready",

@@ -1,22 +1,24 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
-import { IconArtifacts, IconDatasets, IconEnvironments, IconEvals, IconHealth, IconLogout, IconMoon, IconPlayground, IconRuns, IconSun, IconTrainers, IconUsage, Wordmark } from "./components/icons.js";
+import { IconArtifacts, IconDatasets, IconEnvironments, IconEvals, IconLogout, IconMoon, IconPlayground, IconRuns, IconSettings, IconSun, IconUsage, Wordmark } from "./components/icons.js";
 import { Empty, ToastProvider } from "./components/ui.js";
 import { ApiContext, APIError, createApi, errorMessage, isUnauthorized, type Api } from "./lib/api.js";
 import { maskKey, sessionKeyStore, takeFragmentKey, type KeyStore } from "./lib/auth.js";
-import { Link, match, RouterProvider, useLocation } from "./lib/router.js";
+import { useResource } from "./lib/hooks.js";
+import { Link, match, navigate, RouterProvider, useLocation } from "./lib/router.js";
 import { setTheme, useTheme } from "./lib/theme.js";
 import { ArtifactDetailPage, ArtifactsPage } from "./pages/artifacts.js";
 import { ComparePage } from "./pages/compare.js";
 import { DatasetDetailPage, DatasetsPage } from "./pages/datasets.js";
 import { EnvironmentDetailPage, EnvironmentsPage } from "./pages/environments.js";
 import { EvalDetailPage, EvalsPage } from "./pages/evals.js";
-import { HealthPage } from "./pages/health.js";
+import { readiness } from "./pages/health.js";
 import { LoginPage } from "./pages/login.js";
 import { PlaygroundPage } from "./pages/playground.js";
 import { RunDetailPage } from "./pages/run-detail.js";
 import { RunsPage } from "./pages/runs.js";
-import { TrainerDetailPage, TrainersPage } from "./pages/trainers.js";
+import { SettingsPage } from "./pages/settings.js";
+import { TrainerDetailPage } from "./pages/trainers.js";
 import { UsagePage } from "./pages/usage.js";
 
 type Session = { state: "checking" } | { state: "login"; reason?: string; offered?: string } | { state: "ready"; api: Api; key: string | undefined };
@@ -93,26 +95,51 @@ export const App = ({ baseURL = location.origin, store: given, fetch: fetchImpl 
   );
 };
 
-const NAV: { href: string; label: string; icon: ReactNode; prefix: string[] }[] = [
-  { href: "/runs", label: "Runs", icon: <IconRuns />, prefix: ["/", "/runs"] },
-  { href: "/trainers", label: "Trainers", icon: <IconTrainers />, prefix: ["/trainers"] },
-  { href: "/playground", label: "Playground", icon: <IconPlayground />, prefix: ["/playground"] },
+interface NavItem {
+  href: string;
+  label: string;
+  icon: ReactNode;
+  prefix: string[];
+}
+
+const PRIMARY_NAV: NavItem[] = [
   { href: "/datasets", label: "Datasets", icon: <IconDatasets />, prefix: ["/datasets"] },
   { href: "/environments", label: "Environments", icon: <IconEnvironments />, prefix: ["/environments"] },
-  { href: "/artifacts", label: "Artifacts", icon: <IconArtifacts />, prefix: ["/artifacts"] },
+  { href: "/runs", label: "Runs", icon: <IconRuns />, prefix: ["/", "/runs", "/trainers"] },
   { href: "/evals", label: "Evals", icon: <IconEvals />, prefix: ["/evals"] },
+  { href: "/artifacts", label: "Artifacts", icon: <IconArtifacts />, prefix: ["/artifacts"] },
+  { href: "/playground", label: "Playground", icon: <IconPlayground />, prefix: ["/playground"] },
+];
+
+const SECONDARY_NAV: NavItem[] = [
   { href: "/usage", label: "Usage", icon: <IconUsage />, prefix: ["/usage"] },
-  { href: "/health", label: "Health", icon: <IconHealth />, prefix: ["/health"] },
+  { href: "/settings", label: "Settings", icon: <IconSettings />, prefix: ["/settings", "/health"] },
 ];
 
 const isActive = (path: string, prefixes: string[]) => prefixes.some((p) => (p === "/" ? path === "/" : path === p || path.startsWith(`${p}/`)));
 
 const Shell = ({ apiKey, onSignOut }: { apiKey: string | undefined; onSignOut: () => void }) => {
   const { path } = useLocation();
-  const page = route(path);
+  const ready = useResource(readiness, [], { pollMs: 30_000 });
+  const serverUnready = ready.data !== undefined && !ready.data.ok && ready.data.status !== null;
+  const page = route(path, { apiKey, onSignOut });
   useEffect(() => {
     document.title = page.title ? `${page.title} · grad` : "grad";
   }, [page.title]);
+
+  const renderNavItem = (n: NavItem) => {
+    const active = isActive(path, n.prefix);
+    return (
+      <Link key={n.href} href={n.href} className={`nav-item${active ? " active" : ""}`} aria-current={active ? "page" : undefined}>
+        {n.icon}
+        {n.label}
+        {n.href === "/settings" && serverUnready && (
+          <span className="nav-dot" title={`Server not ready: ${ready.data?.detail ?? "unready"}`} aria-label="Server not ready" />
+        )}
+      </Link>
+    );
+  };
+
   return (
     <div className="shell">
       <a className="skip" href="#main">
@@ -125,12 +152,9 @@ const Shell = ({ apiKey, onSignOut }: { apiKey: string | undefined; onSignOut: (
             <span className="brand-sub caps">Training</span>
           </Link>
           <div className="nav-list">
-            {NAV.map((n) => (
-              <Link key={n.href} href={n.href} className={`nav-item${isActive(path, n.prefix) ? " active" : ""}`} aria-current={isActive(path, n.prefix) ? "page" : undefined}>
-                {n.icon}
-                {n.label}
-              </Link>
-            ))}
+            {PRIMARY_NAV.map(renderNavItem)}
+            <div className="nav-divider" role="separator" aria-hidden="true" />
+            {SECONDARY_NAV.map(renderNavItem)}
           </div>
           <div className="sidebar-foot">
             <div className="row" title={location.origin}>
@@ -185,13 +209,36 @@ const ThemeToggle = () => {
   );
 };
 
+const Redirect = ({ to, preserveQuery }: { to: string; preserveQuery?: boolean }) => {
+  const { query } = useLocation();
+  useEffect(() => {
+    let target = to;
+    if (preserveQuery && query.toString()) {
+      const [basePath, baseSearch = ""] = to.split("?");
+      const next = new URLSearchParams(baseSearch);
+      for (const [k, v] of query.entries()) {
+        if (!next.has(k)) next.set(k, v);
+      }
+      const qs = next.toString();
+      target = `${basePath ?? to}${qs ? `?${qs}` : ""}`;
+    }
+    navigate(target, { replace: true });
+  }, [preserveQuery, query, to]);
+  return null;
+};
+
+export interface RouteContext {
+  apiKey?: string | undefined;
+  onSignOut?: (() => void) | undefined;
+}
+
 /** Maps a path to its page. */
-export const route = (path: string): { node: ReactNode; title: string } => {
+export const route = (path: string, ctx?: RouteContext): { node: ReactNode; title: string } => {
   let m: Record<string, string> | null;
   if (path === "/" || path === "/runs") return { node: <RunsPage />, title: "Runs" };
   if (path === "/runs/compare") return { node: <ComparePage />, title: "Compare runs" };
   if ((m = match("/runs/:id", path))) return { node: <RunDetailPage key={m.id} id={m.id as string} />, title: m.id as string };
-  if (path === "/trainers") return { node: <TrainersPage />, title: "Trainers" };
+  if (path === "/trainers") return { node: <Redirect to="/runs?kind=interactive" preserveQuery />, title: "Runs" };
   if ((m = match("/trainers/:id", path))) return { node: <TrainerDetailPage key={m.id} id={m.id as string} />, title: m.id as string };
   if (path === "/playground") return { node: <PlaygroundPage />, title: "Playground" };
   if (path === "/datasets") return { node: <DatasetsPage />, title: "Datasets" };
@@ -203,7 +250,8 @@ export const route = (path: string): { node: ReactNode; title: string } => {
   if (path === "/evals") return { node: <EvalsPage />, title: "Evals" };
   if ((m = match("/evals/:id", path))) return { node: <EvalDetailPage key={m.id} id={m.id as string} />, title: m.id as string };
   if (path === "/usage") return { node: <UsagePage />, title: "Usage" };
-  if (path === "/health") return { node: <HealthPage />, title: "Health" };
+  if (path === "/settings") return { node: <SettingsPage apiKey={ctx?.apiKey} onSignOut={ctx?.onSignOut} />, title: "Settings" };
+  if (path === "/health") return { node: <Redirect to="/settings?section=health" />, title: "Settings" };
   return {
     title: "Not found",
     node: (

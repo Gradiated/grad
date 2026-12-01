@@ -54,15 +54,22 @@ export const poolState = (p: PoolView): { label: string; tone: Tone } => {
   return { label: "idle", tone: "green" };
 };
 
-const readiness = async (signal: AbortSignal): Promise<{ ok: boolean; detail: string }> => {
+export interface ReadinessStatus {
+  ok: boolean;
+  /** HTTP status from `/health/ready`, or null when the fetch threw before receiving a response. */
+  status: number | null;
+  detail: string;
+}
+
+export const readiness = async (signal: AbortSignal): Promise<ReadinessStatus> => {
   try {
     const res = await fetch("/health/ready", { signal, headers: { accept: "application/json" } });
-    if (res.ok) return { ok: true, detail: "ready" };
+    if (res.ok) return { ok: true, status: res.status, detail: "ready" };
     const body = (await res.json().catch(() => ({}))) as { detail?: string };
-    return { ok: false, detail: body.detail ?? `HTTP ${res.status}` };
+    return { ok: false, status: res.status, detail: body.detail ?? `HTTP ${res.status}` };
   } catch (e) {
     if (signal.aborted) throw e;
-    return { ok: false, detail: "unreachable" };
+    return { ok: false, status: null, detail: "unreachable" };
   }
 };
 
@@ -76,7 +83,7 @@ const allowed = <T,>(page: Promise<T>): Promise<T | null> =>
 /** In-flight jobs per kind and status this page reads; more show as "100+". */
 const CAP = 100;
 
-export const HealthPage = () => {
+export const HealthSection = () => {
   const { client } = useApi();
   const now = useNow(5000);
   const ready = useResource(readiness, [], { pollMs: 5000 });
@@ -105,13 +112,7 @@ export const HealthPage = () => {
   const more = (page: { nextCursor: string | null } | null | undefined) => (page?.nextCursor ? "+" : "");
 
   return (
-    <div className="page">
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">Health</h1>
-          <div className="page-sub">Server readiness, worker pools and the job queue. Refreshes every 5 seconds.</div>
-        </div>
-      </div>
+    <div className="stack">
       {ready.data && !ready.data.ok && <Banner>grad-server is not ready: {ready.data.detail}</Banner>}
       <ErrorBanner error={work.error} onRetry={work.reload} />
       {lacking.length > 0 && (
