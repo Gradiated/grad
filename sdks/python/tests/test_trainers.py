@@ -1218,6 +1218,48 @@ class ResultAndPollResilience(unittest.TestCase):
         self.assertEqual(server.status, "closed")
         self.assertEqual([s for s in sender.sent if s.method == "POST" and s.path.endswith("/close")][-1].json, {"abort": False})
 
+    def test_log_metrics_and_batch_auto_forwarding_and_total_steps(self) -> None:
+        trainer, server, sender = setup()
+        client = trainer._need_client()
+        orig_handler = sender.handler
+
+        logged: list[dict[str, Any]] = []
+
+        def handler(sent: Any) -> Any:
+            if sent.method == "POST" and sent.path.endswith("/metrics"):
+                logged.append(sent.json)
+                return json_reply(
+                    {"step": sent.json["step"], "metrics": sent.json["metrics"], "timestamp": "2026-04-01T00:00:00Z"},
+                    status=201,
+                )
+            return orig_handler(sent)
+
+        sender.handler = handler
+        tr = client.trainers.create("test/tiny-qwen3", max_cost_usd=5.0, total_steps=50)
+        create_body = [s for s in sender.sent if s.method == "POST" and s.path == "/v1/trainers"][-1].json
+        self.assertEqual(create_body["total_steps"], 50)
+
+        res = tr.log_metrics(3, {"mean_reward": 0.75, "mean_turns": 2.0})
+        self.assertEqual(res.step, 3)
+        self.assertEqual(res.metrics["mean_reward"], 0.75)
+
+        with self.assertRaises(ValueError):
+            tr.log_metrics(-1, {"a": 1.0})
+        with self.assertRaises(ValueError):
+            tr.log_metrics(1, {"a": float("nan")})
+        with self.assertRaises(ValueError):
+            tr.log_metrics(1, {})
+
+        # Batch.metrics finite scalars auto-forward on forward_backward.
+        batch = grad.Batch(
+            [Datum(tokens=[1, 2, 3], weights=[0, 1, 1], sampling_logprobs=[0, -0.5, -0.5], advantages=[0, 1.0, 1.0])],
+            temperature=1.0,
+            metrics={"mean_reward": 0.85, "mean_turns": 1.5, "bad_nan": float("nan")},
+        )
+        tr.forward_backward(batch, loss=losses.PPO()).result()
+        self.assertEqual(len(logged), 2)
+        self.assertEqual(logged[-1]["metrics"], {"mean_reward": 0.85, "mean_turns": 1.5})
+
 
 if __name__ == "__main__":
     unittest.main()

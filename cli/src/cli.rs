@@ -187,12 +187,14 @@ Examples:
         action: RunsCmd,
     },
 
-    /// List, get and close trainers (LoRAs an SDK drives op by op)
+    /// List, get, watch and close trainers (LoRAs an SDK drives op by op)
     #[command(after_help = "\
 Examples:
   grad trainers list
   grad trainers get grpo-math               # the trainer and its last 20 ops
-  grad trainers get trn_7c2e4a91b03d5f6e8a1c2b3d --ops 100 --json
+  grad trainers watch grpo-math             # live TUI: activity, sample queue, metrics & ops
+  grad trainers snapshots release grpo-math 128
+  grad trainers snapshots release grpo-math --all
   grad trainers close grpo-math             # runs the pending ops first
   grad trainers close trn_7c2e4a91b03d5f6e8a1c2b3d --abort
 
@@ -570,6 +572,12 @@ Example:
         /// Map a field to a column, e.g. --column prompt=question (repeatable)
         #[arg(long = "column", value_name = "FIELD=COLUMN")]
         columns: Vec<String>,
+        /// Preserve a column in record.metadata as KEY=COLUMN (repeatable)
+        #[arg(long = "metadata-column", value_name = "KEY=COLUMN")]
+        metadata_columns: Vec<String>,
+        /// Preserve all unmapped Hugging Face columns in record.metadata
+        #[arg(long)]
+        keep_extra_metadata: bool,
         /// Workspace secret holding a Hugging Face token (gated or private datasets)
         #[arg(long, value_name = "NAME")]
         secret: Option<String>,
@@ -739,6 +747,12 @@ pub struct RunSpecArgs {
     /// Cartridge: number of trained prefix tokens
     #[arg(long)]
     pub num_tokens: Option<u32>,
+    /// Embedding: pooling strategy (mean, cls, last_token)
+    #[arg(long, value_parser = ["mean", "cls", "last_token"])]
+    pub pool: Option<String>,
+    /// Embedding / cartridge: contrastive or distillation temperature (positive float)
+    #[arg(long, value_name = "FLOAT")]
+    pub temp: Option<f64>,
     /// Held-out split strategy
     #[arg(long, value_parser = ["by_session", "by_group", "random"])]
     pub split: Option<String>,
@@ -968,6 +982,22 @@ pub enum TrainersCmd {
         #[arg(long, value_name = "N", default_value_t = 20, value_parser = clap::value_parser!(u32).range(0..=200))]
         ops: u32,
     },
+    /// Watch a trainer live: full-screen TUI on a terminal, plain lines otherwise
+    #[command(after_help = "\
+Keys: q detach, ? help.
+Use --plain or GRAD_NO_TUI=1 for line output.")]
+    Watch {
+        /// Trainer id or name (a name several trainers share watches the newest)
+        trainer: String,
+        /// Give up after this many seconds
+        #[arg(long, value_name = "SECS", default_value_t = 86_400)]
+        timeout: u64,
+    },
+    /// List or release a trainer's sampling snapshots
+    Snapshots {
+        #[command(subcommand)]
+        action: TrainerSnapshotsCmd,
+    },
     /// Close a trainer: run its pending ops, save the final state as a checkpoint, release the GPU
     Close {
         /// Trainer id or name (a name must match one open trainer)
@@ -975,6 +1005,26 @@ pub enum TrainersCmd {
         /// Fail the pending ops (trainer_closed) instead of running them
         #[arg(long)]
         abort: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TrainerSnapshotsCmd {
+    /// List pending and live sampling snapshots
+    #[command(alias = "ls")]
+    List {
+        /// Trainer id or name (a name several trainers share shows the newest)
+        trainer: String,
+    },
+    /// Release one snapshot sequence number, or every live snapshot (--all)
+    Release {
+        /// Trainer id or name (a name several trainers share uses the newest)
+        trainer: String,
+        /// Snapshot sequence number to release
+        seq: Option<i64>,
+        /// Release all non-released snapshots on this trainer
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -1231,6 +1281,9 @@ pub enum EvalsCmd {
     Get {
         /// Eval id or name (the newest eval with that name)
         id: String,
+        /// Also print per-scorer mean scores broken down by model
+        #[arg(long)]
+        by_scorer: bool,
     },
     /// List evals (newest first)
     #[command(alias = "ls")]
@@ -1259,6 +1312,22 @@ pub enum EvalsCmd {
         /// Only this model
         #[arg(long)]
         model: Option<String>,
+        #[command(flatten)]
+        page: PageArgs,
+    },
+    /// Per-task outputs, scores and trajectories
+    #[command(after_help = "Examples:
+  grad evals outputs eval_01J... --limit 20
+  grad evals outputs eval_01J... --model sql-agent@latest --failed-only")]
+    Outputs {
+        /// Eval id or name (the newest eval with that name)
+        id: String,
+        /// Only this model
+        #[arg(long)]
+        model: Option<String>,
+        /// Only failing outputs (errored or score below the eval's pass threshold)
+        #[arg(long)]
+        failed_only: bool,
         #[command(flatten)]
         page: PageArgs,
     },
@@ -1292,7 +1361,11 @@ pub enum LegacyEvalCmd {
     #[command(hide = true)]
     Create(Box<EvalRunArgs>),
     #[command(hide = true, aliases = ["status", "show", "inspect"])]
-    Get { id: String },
+    Get {
+        id: String,
+        #[arg(long)]
+        by_scorer: bool,
+    },
     #[command(hide = true, alias = "ls")]
     List {
         #[arg(long, value_name = "STATUS", value_delimiter = ',')]
@@ -1317,6 +1390,16 @@ pub enum LegacyEvalCmd {
         page: PageArgs,
     },
     #[command(hide = true)]
+    Outputs {
+        id: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        failed_only: bool,
+        #[command(flatten)]
+        page: PageArgs,
+    },
+    #[command(hide = true)]
     Failures {
         id: String,
         #[arg(long)]
@@ -1335,7 +1418,7 @@ impl From<LegacyEvalCmd> for EvalsCmd {
         match cmd {
             LegacyEvalCmd::Plan(a) => EvalsCmd::Plan(a),
             LegacyEvalCmd::Create(a) => EvalsCmd::Create(a),
-            LegacyEvalCmd::Get { id } => EvalsCmd::Get { id },
+            LegacyEvalCmd::Get { id, by_scorer } => EvalsCmd::Get { id, by_scorer },
             LegacyEvalCmd::List {
                 status,
                 search,
@@ -1347,6 +1430,17 @@ impl From<LegacyEvalCmd> for EvalsCmd {
             },
             LegacyEvalCmd::Wait { id, timeout } => EvalsCmd::Wait { id, timeout },
             LegacyEvalCmd::Results { id, model, page } => EvalsCmd::Results { id, model, page },
+            LegacyEvalCmd::Outputs {
+                id,
+                model,
+                failed_only,
+                page,
+            } => EvalsCmd::Outputs {
+                id,
+                model,
+                failed_only,
+                page,
+            },
             LegacyEvalCmd::Failures {
                 id,
                 model,

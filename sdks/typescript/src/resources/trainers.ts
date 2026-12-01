@@ -12,6 +12,7 @@ import type {
   TopLogprob,
   Trainer as TrainerData,
   TrainerLoss,
+  TrainerMetricPoint,
   TrainerOp,
   TrainerOpType,
 } from "../generated/models.js";
@@ -493,6 +494,20 @@ export class Trainer {
   async refresh(options?: RequestOptions): Promise<this> {
     Object.assign(this, await this.#core.api.getTrainer(this.id, options));
     return this;
+  }
+
+  /** Logs client-side scalar metrics (e.g. `mean_reward`, `mean_turns`) for `step`. */
+  async logMetrics(
+    step: number,
+    metrics: Record<string, number>,
+    options?: { timestamp?: string } & RequestOptions,
+  ): Promise<TrainerMetricPoint> {
+    const { timestamp, ...request } = options ?? {};
+    return this.#core.api.logTrainerMetrics(
+      this.id,
+      { step, metrics, ...(timestamp !== undefined ? { timestamp } : {}) },
+      request,
+    );
   }
 
   /**
@@ -1301,11 +1316,13 @@ export interface TrainerOptions {
   snapshotTtlS?: number | undefined;
   /** TTL in seconds (300 to 7776000) for automatic `autosave` and `park` checkpoints. */
   checkpointTtlS?: number | undefined;
+  /** Optional target optimizer step count for console/TUI progress indicators. */
+  totalSteps?: number | undefined;
   name?: string | undefined;
 }
 
 const trainerBody = (options: TrainerOptions, withAdapter: boolean) => {
-  const { maxCostUsd, mode, adapter, idleTimeoutS, autosaveEvery, maxSnapshots, snapshotTtlS, checkpointTtlS, name, ...rest } = options as TrainerOptions & Record<string, unknown>;
+  const { maxCostUsd, mode, adapter, idleTimeoutS, autosaveEvery, maxSnapshots, snapshotTtlS, checkpointTtlS, totalSteps, name, ...rest } = options as TrainerOptions & Record<string, unknown>;
   const unknown = Object.keys(rest).filter((k) => rest[k] !== undefined);
   if (unknown.length > 0) throw new GradUsageError(`trainers do not take ${unknown.map((k) => `'${k}'`).join(", ")}.`, "invalid_trainer");
   if (mode !== undefined && mode !== "train" && mode !== "sample") {
@@ -1337,6 +1354,7 @@ const trainerBody = (options: TrainerOptions, withAdapter: boolean) => {
     ...(maxSnapshots !== undefined ? { maxSnapshots } : {}),
     ...(snapshotTtlS !== undefined ? { snapshotTtlS } : {}),
     ...(checkpointTtlS !== undefined ? { checkpointTtlS } : {}),
+    ...(totalSteps !== undefined ? { totalSteps } : {}),
     ...(name !== undefined ? { name } : {}),
   };
 };

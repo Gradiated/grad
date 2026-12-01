@@ -247,6 +247,8 @@ class Datasets(_Resource):
         rejected: str | None = None,
         query: str | None = None,
         positive: str | None = None,
+        metadata_columns: Mapping[str, str] | Sequence[str] | None = None,
+        keep_extra_metadata: bool = False,
         limit: int | None = None,
         name: str | None = None,
         connector: str = "auto",
@@ -261,7 +263,10 @@ class Datasets(_Resource):
 
         Column mappings (``messages="messages"``, ``prompt="question"``, ``answer=``,
         ``chosen=``/``rejected=``, ``query=``/``positive=``) say which columns hold what.
-        ``subset`` is an alias of ``config``. The dataset name defaults to the repo slug.
+        Pass ``metadata_columns={"key": "column"}`` (or a list of column names) to preserve
+        specific non-native columns in ``record["metadata"]``, or ``keep_extra_metadata=True``
+        to preserve all unmapped columns. ``subset`` is an alias of ``config``. The dataset name
+        defaults to the repo slug.
         """
         if subset is not None and config is not None and subset != config:
             raise ValueError("Pass either config= or subset= (they are the same setting).")
@@ -282,6 +287,8 @@ class Datasets(_Resource):
                 "query": query,
                 "positive": positive,
             },
+            metadata_columns=metadata_columns,
+            keep_extra_metadata=keep_extra_metadata,
             limit=limit,
         )
         token = secret_name(secret)

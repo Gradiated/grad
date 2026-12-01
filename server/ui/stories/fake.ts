@@ -786,10 +786,69 @@ const loopOps = (trainerId: string, steps: number, start: number): Wire[] => {
     t += ms + 60;
   };
   for (let step = 1; step <= steps; step++) {
-    push("sample", { type: "sample", results: Array.from({ length: 8 }, () => ({ prompt_tokens: { dtype: "int32", b64: "" }, samples: Array.from({ length: 4 }, () => ({})) })) }, 8 * 4 * 900, 9_000 + r() * 3000);
+    const sampleText =
+      step % 2 === 0
+        ? `Let x = ${step + 3}. Solving 2x + 7 = ${2 * (step + 3) + 7} yields x = ${step + 3}.\n\\boxed{${step + 3}}`
+        : `Factor the quadratic cleanly: (n - ${step})(n + 2) = 0, so the positive root is ${step}.\n\\boxed{${step}}`;
+    const sampleReasoning = `Check arithmetic step-by-step for step ${step}: verify substitution gives exact equality.`;
+    // 48-byte base64 -> 12 int32 tokens; 96-byte base64 -> 24 int32 tokens.
+    const promptB64 = "AQAAAA==".repeat(12);
+    const genB64 = "AgAAAA==".repeat(24);
+    push(
+      "sample",
+      {
+        type: "sample",
+        results: [
+          {
+            prompt_tokens: { dtype: "int32", b64: promptB64 },
+            samples: [
+              {
+                tokens: { dtype: "int32", b64: genB64 },
+                logprobs: { dtype: "float32", b64: genB64 },
+                text: sampleText,
+                finish_reason: "stop",
+                message: { role: "assistant", content: sampleText, reasoning_content: sampleReasoning },
+                parsed: true,
+              },
+            ],
+          },
+        ],
+      },
+      8 * 4 * 900,
+      9_000 + r() * 3000,
+    );
     const loss = 1.9 * Math.exp(-step / 30) + 0.35 + r() * 0.08;
-    push("forward_backward", { type: "forward_backward", loss, loss_sum: loss * 26_000, weight_sum: 26_000, metrics: { tokens: 32_768, trained_tokens: 26_000, token_accuracy: 0.42 + step / 200 } }, 32_768, 2_400 + r() * 400);
-    push("optim_step", { type: "optim_step", step, grad_norm: 0.4 + r() * 0.6, skipped: false }, 0, 180);
+    push(
+      "forward_backward",
+      {
+        type: "forward_backward",
+        loss,
+        loss_sum: loss * 26_000,
+        weight_sum: 26_000,
+        metrics: {
+          tokens: 32_768,
+          trained_tokens: 26_000,
+          token_accuracy: 0.42 + step / 200,
+          entropy: Math.max(0.25, 1.35 - step * 0.018 + r() * 0.05),
+          clip_fraction: 0.04 + r() * 0.06,
+          kl_sample_train: 0.008 + step * 0.0004 + r() * 0.003,
+        },
+      },
+      32_768,
+      2_400 + r() * 400,
+    );
+    push(
+      "optim_step",
+      {
+        type: "optim_step",
+        step,
+        grad_norm: 0.4 + r() * 0.6,
+        lr: 3e-5 * Math.cos(((step / 100) * Math.PI) / 2),
+        skipped: false,
+      },
+      0,
+      180,
+    );
     if (step % 10 === 0) push("save_state", { type: "save_state", checkpoint: { id: `ckpt_${trainerId.slice(4, 12)}${String(step).padStart(16, "0")}`, step } }, 0, 4_200);
   }
   const last = ops[ops.length - 1] as Wire;
@@ -800,6 +859,21 @@ const loopOps = (trainerId: string, steps: number, start: number): Wire[] => {
 
 const LIVE_TRAINER_ID = "trn_7c2e4a91b03d5f6e8a1c2b3d";
 const LIVE_OPS = loopOps(LIVE_TRAINER_ID, 42, NOW - 45 * 60_000);
+const LIVE_LOGGED_METRICS = (() => {
+  const r = rng(19);
+  return Array.from({ length: 21 }, (_, idx) => {
+    const step = (idx + 1) * 2;
+    return {
+      step,
+      metrics: {
+        mean_reward: Number((0.28 + (step / 42) * 0.54 + (r() - 0.5) * 0.07).toFixed(4)),
+        mean_turns: Number((3.6 - (step / 42) * 1.4 + (r() - 0.5) * 0.25).toFixed(3)),
+        kl_policy_ref: Number((0.012 + (step / 42) * 0.03 + r() * 0.005).toFixed(4)),
+      },
+      timestamp: iso(NOW - (42 - step) * 60_000),
+    };
+  });
+})();
 const tokensOf = (ops: Wire[]) => ops.reduce((n, o) => n + Number((o.usage as { tokens: number }).tokens), 0);
 
 export const TRAINERS = {
@@ -808,6 +882,7 @@ export const TRAINERS = {
     name: "grpo-math-qwen3-8b",
     status: "ready",
     step: 42,
+    total_steps: 100,
     next_seq: Number(LIVE_OPS[0]?.seq) + 1,
     pending_ops: 2,
     sample_queue: { queued: 8, running: 4 },
@@ -816,12 +891,14 @@ export const TRAINERS = {
     reserved_cost_usd: 0.08,
     last_checkpoint: "ckpt_7c2e4a910000000000000040",
     from_artifact: "math-sft@2026-11-28-1",
+    logged_metrics: LIVE_LOGGED_METRICS,
     created_at: iso(NOW - 46 * 60_000),
   }),
-  parked: trainer({ id: "trn_1a9f3c5e7b2d4068a1c3e5f7", name: "dpo-support-custom-loss", model: "qwen/qwen3-4b", adapter: { kind: "lora", rank: 16, alpha: 32 }, status: "parked", step: 180, next_seq: 541, usage: { tokens: 7_100_000, cost_usd: 8.52 }, max_cost_usd: 10, last_checkpoint: "ckpt_1a9f3c5e0000000000000180", created_at: iso(NOW - 5 * 3_600_000) }),
+  parked: trainer({ id: "trn_1a9f3c5e7b2d4068a1c3e5f7", name: "dpo-support-custom-loss", model: "qwen/qwen3-4b", adapter: { kind: "lora", rank: 16, alpha: 32 }, status: "parked", step: 180, total_steps: 250, next_seq: 541, usage: { tokens: 7_100_000, cost_usd: 8.52 }, max_cost_usd: 10, last_checkpoint: "ckpt_1a9f3c5e0000000000000180", created_at: iso(NOW - 5 * 3_600_000) }),
   queued: trainer({ id: "trn_4d6b8f0a2c4e6a8c0e2a4c6e", name: "sft-sweep-lr-3e-4", status: "queued", pending_ops: 3, next_seq: 4, queue_message: "Waiting for a GPU with 24 GB: 2 trainers and 1 run ahead.", created_at: iso(NOW - 2 * 60_000) }),
   failed: trainer({ id: "trn_9e1c3a5b7d9f1b3d5f7a9c1e", name: "rl-agent-tools", status: "failed", step: 61, next_seq: 190, usage: { tokens: 3_100_000, cost_usd: 3.72 }, last_checkpoint: "ckpt_9e1c3a5b0000000000000060", error: "The worker was lost (lease expired at seq 187); ops after the last saved state (step 60, seq 181) are gone.", created_at: iso(NOW - 26 * 3_600_000) }),
-  closed: trainer({ id: "trn_2b4d6f8a0c2e4f6a8b0d2f4a", name: "custom-loop-demo", model: "test/tiny-qwen3", status: "closed", step: 20, next_seq: 63, usage: { tokens: 410_000, cost_usd: 0.04 }, max_cost_usd: 1, last_checkpoint: "ckpt_2b4d6f8a0000000000000020", created_at: iso(NOW - 3 * 86_400_000), closed_at: iso(NOW - 3 * 86_400_000 + 900_000) }),
+  closed: trainer({ id: "trn_2b4d6f8a0c2e4f6a8b0d2f4a", name: "custom-loop-demo", model: "test/tiny-qwen3", status: "closed", step: 20, total_steps: 20, next_seq: 63, usage: { tokens: 410_000, cost_usd: 0.04 }, max_cost_usd: 1, last_checkpoint: "ckpt_2b4d6f8a0000000000000020", created_at: iso(NOW - 3 * 86_400_000), closed_at: iso(NOW - 3 * 86_400_000 + 900_000) }),
+  playground: trainer({ id: "trn_5e7f9a1b3c5d7e9f1a3b5c7d", name: "playground-qwen3-8b", mode: "sample", status: "ready", step: 0, next_seq: 5, usage: { tokens: 18_400, prompt_tokens: 12_100, sampled_tokens: 6_300, cost_usd: 0.02 }, max_cost_usd: 2, created_at: iso(NOW - 12 * 60_000) }),
 };
 
 export const workspace = (over: Routes = {}): Routes => {

@@ -1182,6 +1182,25 @@ func (c *Client) ListUsage(ctx context.Context, params *ListUsageParams, opts ..
 	return &out, nil
 }
 
+// LogTrainerMetrics calls POST /v1/trainers/{id}/metrics.
+//
+// Log client-side scalar metrics (e.g. mean_reward, mean_turns) for a trainer step.
+func (c *Client) LogTrainerMetrics(ctx context.Context, id string, body *LogTrainerMetricsRequest, opts ...RequestOption) (*TrainerMetricPoint, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "LogTrainerMetrics: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/metrics", Body: body, Idempotent: true}
+	var out TrainerMetricPoint
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // PlanEval calls POST /v1/evals/plan.
 //
 // Estimate tasks, model/judge calls, and cost before running an eval.

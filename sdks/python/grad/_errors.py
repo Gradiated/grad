@@ -414,9 +414,40 @@ _CODE_CLASSES: dict[str, type[GradAPIError]] = {
 _CODE_HINTS: dict[str, str] = {
     "checkpoint_expired": "Checkpoint expired; pass a longer ttl_s or call checkpoints.update(id, ttl_s=None) to keep it permanent.",
     "uncalibrated_model": "Pass an explicit learning rate, e.g. AdamW(lr=3e-5).",
-    "unsupported_modality": "Use a multimodal model such as 'qwen/qwen3.5-2b' (vision) or 'google/gemma-4-e2b-it' (vision + audio).",
     "sample_only_trainer": "This session was opened in mode='sample'; open a training session with client.trainers.create(...) to run training ops.",
 }
+
+_SELF_HOSTED_EXTRA_MODELS_RE = re.compile(
+    r"\s*;\s*self-hosted servers can add models with GRAD_EXTRA_MODELS_JSON\.?",
+    re.IGNORECASE,
+)
+
+
+def _is_gradiated_cloud(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host == "api.gradiated.com" or host.endswith(".gradiated.com")
+
+
+def _strip_cloud_self_hosted_hint(detail: str, url: str) -> str:
+    if not _is_gradiated_cloud(url) or "GRAD_EXTRA_MODELS_JSON" not in detail:
+        return detail
+    cleaned = _SELF_HOSTED_EXTRA_MODELS_RE.sub(".", detail)
+    if "GRAD_EXTRA_MODELS_JSON" in cleaned:
+        cleaned = re.sub(r"[^.;]*GRAD_EXTRA_MODELS_JSON[^.;]*\.?", "", cleaned)
+    cleaned = re.sub(r"\.\.+", ".", cleaned).strip()
+    return cleaned
+
+
+def _unsupported_modality_hint(problem: Mapping[str, Any]) -> str:
+    for key in ("available_models", "multimodal_models", "models"):
+        raw = problem.get(key)
+        if isinstance(raw, list):
+            names = [str(m).strip() for m in raw if isinstance(m, str) and m.strip()]
+            if names:
+                shown = ", ".join(repr(m) for m in names[:5])
+                suffix = f" (+{len(names) - 5} more)" if len(names) > 5 else ""
+                return f"Use a multimodal model available on this server ({shown}{suffix}), or run `grad models list` (GET /v1/base-models)."
+    return "Run `grad models list` (GET /v1/base-models) to see multimodal models available on this server."
 
 _FIELD_RE = re.compile(r"^([A-Za-z0-9_.\[\]-]+): (.+)$")
 
@@ -489,6 +520,7 @@ def error_from_response(
     if not isinstance(detail, str) or not detail:
         snippet = " ".join(text.split())[:300]
         detail = snippet if snippet and not problem else title
+    detail = _strip_cloud_self_hosted_hint(detail, url)
     request_id = headers.get("x-request-id") or problem.get("request_id")
     request_id = str(request_id) if request_id else None
     if status == 404 and "code" not in problem and urllib.parse.urlsplit(url).hostname == "api.gradiated.com":
@@ -506,6 +538,10 @@ def error_from_response(
     if hint is None:
         if status == 401:
             hint = _LOGIN_HINT
+        elif code == "unsupported_modality":
+            candidate = _unsupported_modality_hint(problem)
+            if candidate not in detail:
+                hint = candidate
         elif code in _CODE_HINTS and _CODE_HINTS[code] not in detail:
             hint = _CODE_HINTS[code]
     return cls(

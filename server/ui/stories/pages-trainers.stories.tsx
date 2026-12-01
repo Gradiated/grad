@@ -21,8 +21,26 @@ export const Empty: Story = {
 };
 
 export const ReadyLoop: Story = {
-  name: "Detail / Running a Loop",
+  name: "Detail / Live Sampling & RL Metrics",
   args: { path: `/trainers/${idOf(TRAINERS.ready)}` },
+};
+
+export const RecentSamplesTab: Story = {
+  name: "Detail / Recent Samples Tab",
+  args: { path: `/trainers/${idOf(TRAINERS.ready)}?tab=samples` },
+};
+
+export const TrainingPhase: Story = {
+  name: "Detail / Training Phase Bar",
+  args: {
+    path: `/trainers/${idOf(TRAINERS.ready)}`,
+    routes: workspace({
+      [`GET /v1/trainers/${idOf(TRAINERS.ready)}`]: {
+        ...TRAINERS.ready,
+        sample_queue: { queued: 0, running: 0 },
+      },
+    }),
+  },
 };
 
 export const Queued: Story = {

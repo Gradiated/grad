@@ -2,10 +2,11 @@
 
 use grad_sdk::{
     CreateOptions, EvalBaselineRef, EvalFilter, EvalGateInput, EvalGateResult, EvalGateRule,
-    EvalRubricItem, EvalRubricItemKind, EvalRun, EvalStatus, PlanEvalRequest, PlanEvalResponse,
-    WaitOptions,
+    EvalOutput, EvalRubricItem, EvalRubricItemKind, EvalRun, EvalStatus, ListParams, Page,
+    PlanEvalRequest, PlanEvalResponse, WaitOptions,
 };
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -542,6 +543,192 @@ async fn create_eval(ctx: &Ctx, a: EvalRunArgs) -> CliResult {
     check_gate(out, &ev)
 }
 
+/// Per-model mean score for each scorer name found in `outputs`.
+fn compute_by_scorer(
+    outputs: &[EvalOutput],
+    models: &[String],
+) -> (Vec<String>, BTreeMap<String, BTreeMap<String, f64>>) {
+    let mut scorers = BTreeSet::new();
+    let mut sums: BTreeMap<String, BTreeMap<String, (f64, usize)>> = BTreeMap::new();
+    for m in models {
+        sums.entry(m.clone()).or_default();
+    }
+    for o in outputs {
+        let model_entry = sums.entry(o.model.clone()).or_default();
+        for (name, val) in &o.scores {
+            if val.is_finite() {
+                scorers.insert(name.clone());
+                let acc = model_entry.entry(name.clone()).or_insert((0.0, 0));
+                acc.0 += *val;
+                acc.1 += 1;
+            }
+        }
+    }
+    let means = sums
+        .into_iter()
+        .map(|(m, map)| {
+            let m_means = map
+                .into_iter()
+                .filter_map(|(k, (sum, n))| (n > 0).then(|| (k, sum / n as f64)))
+                .collect();
+            (m, m_means)
+        })
+        .collect();
+    (scorers.into_iter().collect(), means)
+}
+
+fn print_by_scorer(
+    out: &Out,
+    models: &[String],
+    scorers: &[String],
+    means: &BTreeMap<String, BTreeMap<String, f64>>,
+) {
+    if scorers.is_empty() {
+        out.note("No per-scorer breakdown available on outputs yet.");
+        return;
+    }
+    out.line("");
+    out.line("Scores by scorer:");
+    let mut headers: Vec<&str> = Vec::with_capacity(scorers.len() + 1);
+    headers.push("model");
+    for s in scorers {
+        headers.push(s.as_str());
+    }
+    let mut ordered_models: Vec<String> = models.to_vec();
+    for m in means.keys() {
+        if !ordered_models.contains(m) {
+            ordered_models.push(m.clone());
+        }
+    }
+    let rows: Vec<Vec<String>> = ordered_models
+        .iter()
+        .map(|m| {
+            let mut row = Vec::with_capacity(scorers.len() + 1);
+            row.push(m.clone());
+            let map = means.get(m);
+            for s in scorers {
+                let cell = map
+                    .and_then(|mm| mm.get(s))
+                    .map(|v| pct(*v))
+                    .unwrap_or_else(|| "-".into());
+                row.push(cell);
+            }
+            row
+        })
+        .collect();
+    out.table(&headers, rows);
+}
+
+fn resolved_output_score(o: &EvalOutput) -> Option<f64> {
+    if let Some(s) = o.score {
+        return Some(s);
+    }
+    let vals: Vec<f64> = o
+        .scores
+        .values()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    if vals.is_empty() {
+        None
+    } else {
+        Some(vals.iter().sum::<f64>() / vals.len() as f64)
+    }
+}
+
+fn is_failed_output(o: &EvalOutput, threshold: f64) -> bool {
+    if o.error.is_some() {
+        return true;
+    }
+    resolved_output_score(o).is_some_and(|s| s < threshold)
+}
+
+fn format_scores_inline(scores: &BTreeMap<String, f64>) -> String {
+    if scores.is_empty() {
+        return "-".into();
+    }
+    scores
+        .iter()
+        .map(|(k, v)| format!("{k}={}", num(*v)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn truncate_single_line(s: &str, max_chars: usize) -> String {
+    let cleaned = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.chars().count() <= max_chars {
+        cleaned
+    } else {
+        let cut: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
+}
+
+fn format_output_preview(o: &EvalOutput) -> String {
+    if let Some(err) = &o.error {
+        return format!("ERR: {}", truncate_single_line(err, 72));
+    }
+    if let Some(text) = o.output.as_deref().filter(|s| !s.trim().is_empty()) {
+        return truncate_single_line(text, 80);
+    }
+    if let Some(tr) = &o.trajectory {
+        if let Some(err) = &tr.error {
+            return format!("ERR: {}", truncate_single_line(err, 72));
+        }
+        for msg in tr.messages.iter().rev() {
+            if msg.get("role").and_then(Value::as_str) == Some("assistant") {
+                if let Some(c) = msg.get("content").and_then(Value::as_str) {
+                    if !c.trim().is_empty() {
+                        return truncate_single_line(c, 80);
+                    }
+                }
+            }
+        }
+    }
+    "-".into()
+}
+
+fn format_trajectory_col(o: &EvalOutput) -> String {
+    let Some(tr) = &o.trajectory else {
+        return "-".into();
+    };
+    if tr.finish_reason.is_empty() {
+        format!("{}t", tr.turns)
+    } else {
+        format!("{}t ({})", tr.turns, tr.finish_reason)
+    }
+}
+
+fn print_outputs_table(out: &Out, outputs: &[EvalOutput]) {
+    out.table(
+        &[
+            "task",
+            "model",
+            "sample",
+            "score",
+            "scores",
+            "turns",
+            "output / error",
+        ],
+        outputs
+            .iter()
+            .map(|o| {
+                vec![
+                    o.task_id.clone(),
+                    o.model.clone(),
+                    o.sample_index.to_string(),
+                    resolved_output_score(o)
+                        .map(num)
+                        .unwrap_or_else(|| "-".into()),
+                    format_scores_inline(&o.scores),
+                    format_trajectory_col(o),
+                    format_output_preview(o),
+                ]
+            })
+            .collect(),
+    );
+}
+
 pub async fn eval(ctx: &Ctx, top: EvalTop) -> CliResult {
     match top.action {
         None => create_eval(ctx, top.run).await,
@@ -564,11 +751,17 @@ pub async fn evals(ctx: &Ctx, cmd: EvalsCmd) -> CliResult {
             print_plan(out, &plan);
             out.done(&plan)
         }
-        EvalsCmd::Get { id } => {
+        EvalsCmd::Get { id, by_scorer } => {
             let c = ctx.client().await?;
             let id = resolve_eval(&c, out, &id).await?;
             let ev = c.evals().get(&id).await?;
             print_summary(out, &ev);
+            if by_scorer {
+                let outputs = c.evals().outputs_all(&id, None).await?;
+                let (scorers, means) = compute_by_scorer(&outputs, &ev.models);
+                print_by_scorer(out, &ev.models, &scorers, &means);
+                return out.done(&json!({ "eval": ev, "by_scorer": means }));
+            }
             out.done(&ev)
         }
         EvalsCmd::List {
@@ -625,6 +818,59 @@ pub async fn evals(ctx: &Ctx, cmd: EvalsCmd) -> CliResult {
                     })
                     .collect(),
             );
+            out.done(&res)
+        }
+        EvalsCmd::Outputs {
+            id,
+            model,
+            failed_only,
+            page: p,
+        } => {
+            let c = ctx.client().await?;
+            let id = resolve_eval(&c, out, &id).await?;
+            let res = if !failed_only {
+                c.evals()
+                    .outputs(&id, model.as_deref(), None, &page(&p))
+                    .await?
+            } else {
+                let ev = c.evals().get(&id).await?;
+                let target = p.limit.unwrap_or(50) as usize;
+                let mut collected = Vec::new();
+                let mut cursor = p.cursor.clone();
+                let mut next_cursor = None;
+                for _ in 0..100 {
+                    let batch = c
+                        .evals()
+                        .outputs(
+                            &id,
+                            model.as_deref(),
+                            None,
+                            &ListParams {
+                                limit: Some(100),
+                                cursor: cursor.clone(),
+                            },
+                        )
+                        .await?;
+                    for item in batch.data {
+                        if is_failed_output(&item, ev.pass_threshold) {
+                            collected.push(item);
+                            if collected.len() >= target {
+                                break;
+                            }
+                        }
+                    }
+                    next_cursor = batch.next_cursor;
+                    if collected.len() >= target || next_cursor.is_none() {
+                        break;
+                    }
+                    cursor = next_cursor.clone();
+                }
+                Page {
+                    data: collected,
+                    next_cursor,
+                }
+            };
+            print_outputs_table(out, &res.data);
             out.done(&res)
         }
         EvalsCmd::Failures {
@@ -721,5 +967,62 @@ mod tests {
         );
         assert!(!md.contains("a|b"), "{md}");
         assert!(md.contains(r"| a\|b c'd |"), "{md}");
+    }
+
+    #[test]
+    fn by_scorer_and_failed_outputs_aggregate_and_filter_cleanly() {
+        let outputs: Vec<EvalOutput> = serde_json::from_value(json!([
+            {
+                "id": "out_1",
+                "eval_id": "eval_1",
+                "task_index": 0,
+                "task_id": "t1",
+                "model": "m1",
+                "sample_index": 0,
+                "output": "answer one",
+                "score": 1.0,
+                "scores": {"correct": 1.0, "format": 1.0}
+            },
+            {
+                "id": "out_2",
+                "eval_id": "eval_1",
+                "task_index": 1,
+                "task_id": "t2",
+                "model": "m1",
+                "sample_index": 0,
+                "output": null,
+                "score": 0.0,
+                "scores": {"correct": 0.0, "format": 0.5},
+                "trajectory": {
+                    "turns": 3,
+                    "finish_reason": "stop",
+                    "messages": [{"role": "assistant", "content": "final env reply"}]
+                }
+            },
+            {
+                "id": "out_3",
+                "eval_id": "eval_1",
+                "task_index": 0,
+                "task_id": "t1",
+                "model": "m2",
+                "sample_index": 0,
+                "error": "timeout",
+                "scores": {}
+            }
+        ]))
+        .unwrap();
+
+        let (scorers, means) = compute_by_scorer(&outputs, &["m1".into(), "m2".into()]);
+        assert_eq!(scorers, vec!["correct", "format"]);
+        assert!((means["m1"]["correct"] - 0.5).abs() < 1e-9);
+        assert!((means["m1"]["format"] - 0.75).abs() < 1e-9);
+        assert!(means["m2"].is_empty());
+
+        assert!(!is_failed_output(&outputs[0], 0.5));
+        assert!(is_failed_output(&outputs[1], 0.5));
+        assert!(is_failed_output(&outputs[2], 0.5));
+        assert_eq!(format_output_preview(&outputs[1]), "final env reply");
+        assert_eq!(format_output_preview(&outputs[2]), "ERR: timeout");
+        assert_eq!(format_trajectory_col(&outputs[1]), "3t (stop)");
     }
 }

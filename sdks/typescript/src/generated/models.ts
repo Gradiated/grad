@@ -335,6 +335,8 @@ export interface CreateTrainerRequest {
   snapshotTtlS?: number | undefined;
   /** TTL in seconds (300 to 7776000) for automatic `autosave` and `park` checkpoints. Explicit `save_state` (without `ttl_s`) and final `close` checkpoints stay permanent. */
   checkpointTtlS?: number | undefined;
+  /** Optional target optimizer step count used for progress indicators in the web console and `grad trainers watch` TUI. */
+  totalSteps?: number | undefined;
 }
 
 export interface CreateUploadRequest {
@@ -536,6 +538,8 @@ export interface EvalOutput {
   output: string | null;
   expectedOutput?: unknown | undefined;
   record: DatasetRecord;
+  /** Combined rubric score for this output (null until scored/finalized). */
+  score?: number | null | undefined;
   scores: Record<string, number>;
   error: string | null;
   usage: {
@@ -842,6 +846,10 @@ export type ImportSource = {
   config?: string | undefined;
   revision?: string | undefined;
   columns?: HfColumnMapping | undefined;
+  /** Map of metadata key to Hugging Face column name to preserve in each record's `metadata` object. */
+  metadataColumns?: Record<string, string> | undefined;
+  /** Preserve all unmapped Hugging Face columns in each record's `metadata` object. */
+  keepExtraMetadata?: boolean | undefined;
   limit?: number | undefined;
   /** Name of a workspace secret holding a Hugging Face token, for gated or private datasets. The worker receives the token at claim time. */
   secret?: string | undefined;
@@ -889,6 +897,12 @@ export interface LogEvent {
   timestamp: string;
   step: number | null;
   message: string;
+}
+
+export interface LogTrainerMetricsRequest {
+  step: number;
+  metrics: Record<string, number>;
+  timestamp?: string | undefined;
 }
 
 export type LoggerSpec = {
@@ -1867,6 +1881,8 @@ export interface Trainer {
   status: TrainerStatus;
   /** Optimizer steps taken. */
   step: number;
+  /** Optional target optimizer step count configured at creation (null if unset). */
+  totalSteps?: number | null | undefined;
   /** The `seq` the next op must carry. */
   nextSeq: number;
   /** Train-lane ops (the seq-ordered ones) submitted and not finished yet. */
@@ -1915,6 +1931,8 @@ export interface Trainer {
   error: string | null;
   createdAt: string;
   closedAt: string | null;
+  /** Recent client-logged scalar metrics series, ordered oldest to newest (included on GET /v1/trainers/{id}). */
+  loggedMetrics?: Array<TrainerMetricPoint> | undefined;
   /** Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise. */
   consoleUrl?: string | null | undefined;
 }
@@ -1957,6 +1975,13 @@ export interface TrainerLossMetrics {
   ratioMax?: number | undefined;
   /** ppo, cispo, and stable_reinforce: the share of trained tokens whose ratio was clipped. */
   clipFraction?: number | undefined;
+}
+
+/** A client-logged scalar metrics snapshot (e.g. `mean_reward`, `mean_turns`, custom RL metrics) at a training step. */
+export interface TrainerMetricPoint {
+  step: number;
+  metrics: Record<string, number>;
+  timestamp: string;
 }
 
 /** `train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM). */

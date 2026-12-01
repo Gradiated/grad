@@ -44,6 +44,7 @@ interface Trainer {
   id: string;
   status: string;
   step: number;
+  total_steps?: number | null;
   next_seq: number;
   pending_ops: number;
   usage: { tokens: number; cost_usd: number };
@@ -51,6 +52,11 @@ interface Trainer {
   last_checkpoint: string | null;
   error: string | null;
   stop_token_ids: number[] | null;
+  logged_metrics?: Array<{
+    step: number;
+    metrics: Record<string, number>;
+    timestamp: string;
+  }>;
 }
 
 type TrainerJob = ClaimedJob & {
@@ -647,5 +653,75 @@ describe("trainers", () => {
       expect(res.body.code).toBe("trainer_unsupported_model");
       expect(res.body.detail).toContain("EmbeddingRecipe");
     }
+  });
+
+  it("logs client-side trainer metrics and exposes total_steps + logged_metrics on GET", async () => {
+    const created = await t.json<Trainer>("/v1/trainers", {
+      method: "POST",
+      body: { model: "test/tiny-qwen3", max_cost_usd: 2, total_steps: 100 },
+    });
+    expect(created.status).toBe(202);
+    expect(created.body.total_steps).toBe(100);
+
+    const m1 = await t.json<{
+      step: number;
+      metrics: Record<string, number>;
+      timestamp: string;
+    }>(`/v1/trainers/${created.body.id}/metrics`, {
+      method: "POST",
+      body: { step: 1, metrics: { mean_reward: 0.42, mean_turns: 2.5 } },
+    });
+    expect(m1.status).toBe(201);
+    expect(m1.body.step).toBe(1);
+    expect(m1.body.metrics).toEqual({ mean_reward: 0.42, mean_turns: 2.5 });
+
+    const m2 = await t.json<{ step: number; metrics: Record<string, number> }>(
+      `/v1/trainers/${created.body.id}/metrics`,
+      {
+        method: "POST",
+        body: {
+          step: 2,
+          metrics: { mean_reward: 0.78, mean_turns: 1.8 },
+          timestamp: "2026-04-01T12:00:00.000Z",
+        },
+      },
+    );
+    expect(m2.status).toBe(201);
+
+    const fetched = await getTrainer(created.body.id);
+    expect(fetched.total_steps).toBe(100);
+    expect(fetched.logged_metrics).toHaveLength(2);
+    expect(fetched.logged_metrics?.[0]?.step).toBe(1);
+    expect(fetched.logged_metrics?.[1]?.metrics).toEqual({
+      mean_reward: 0.78,
+      mean_turns: 1.8,
+    });
+
+    // Validation: empty metrics and >64 keys fail with 422.
+    const empty = await t.json(`/v1/trainers/${created.body.id}/metrics`, {
+      method: "POST",
+      body: { step: 3, metrics: {} },
+    });
+    expect(empty.status).toBe(422);
+
+    const tooMany = await t.json(`/v1/trainers/${created.body.id}/metrics`, {
+      method: "POST",
+      body: {
+        step: 3,
+        metrics: Object.fromEntries(
+          Array.from({ length: 65 }, (_, i) => [`k${i}`, i]),
+        ),
+      },
+    });
+    expect(tooMany.status).toBe(422);
+
+    // Workspace isolation: another workspace gets 404.
+    const otherKey = await t.mintKey("ws_other", ["runs:write"]);
+    const denied = await t.json(`/v1/trainers/${created.body.id}/metrics`, {
+      method: "POST",
+      token: otherKey,
+      body: { step: 3, metrics: { mean_reward: 1 } },
+    });
+    expect(denied.status).toBe(404);
   });
 });

@@ -1,6 +1,6 @@
 """Direct Preference Optimization (DPO) on the interactive Trainer API.
 
-Computes exact per-token DPO gradients using ``trainer.forward(..., weights="base")`` and
+Computes exact per-token DPO gradients using ``trainer.forward(..., weights="initial")`` and
 ``losses.Linear()`` — zero PyTorch required on the client machine (and works identically with
 ``losses.CustomLoss`` when ``grad-sdk[torch]`` is installed).
 
@@ -60,7 +60,7 @@ def dpo_step(
     pairs: list[PreferencePair],
     *,
     beta: float = 0.1,
-    ref_weights: str = "base",
+    ref_weights: str = "initial",
     optimizer: Any = None,
 ) -> dict[str, float]:
     """Run one exact DPO update step on ``trainer`` via ``forward`` + ``losses.Linear()``."""

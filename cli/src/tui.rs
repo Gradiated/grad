@@ -40,6 +40,8 @@ use crate::output::{compact, num, pct, thousands, usd, CliError};
 
 use wire::{AttemptKind, Gpu, Phase, RunEvent};
 
+pub mod trainer;
+
 // ---------------------------------------------------------------- palette
 
 const ACCENT: Color = Color::Cyan;
@@ -71,7 +73,7 @@ fn bold() -> Style {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Tone {
+pub(crate) enum Tone {
     Plain,
     Quiet,
     Good,
@@ -1961,11 +1963,15 @@ impl Term {
 
     /// One frame inside a synchronized update, so terminals (and tmux) paint
     /// it at once; ratatui only writes the cells that changed.
-    fn draw(&mut self, m: &Model) -> std::io::Result<()> {
+    fn draw_with(&mut self, render: impl FnOnce(&mut Frame)) -> std::io::Result<()> {
         execute!(self.t.backend_mut(), terminal::BeginSynchronizedUpdate)?;
-        let r = self.t.draw(|f| draw(f, m)).map(|_| ());
+        let r = self.t.draw(render).map(|_| ());
         execute!(self.t.backend_mut(), terminal::EndSynchronizedUpdate)?;
         r
+    }
+
+    fn draw(&mut self, m: &Model) -> std::io::Result<()> {
+        self.draw_with(|f| draw(f, m))
     }
 }
 

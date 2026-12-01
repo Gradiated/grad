@@ -3,6 +3,7 @@
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -2130,6 +2131,54 @@ impl Trainers<'_> {
         get(
             self.c,
             Req::post(format!("/v1/trainers/{}/close", seg(id))).json(json!({ "abort": abort })),
+        )
+        .await
+    }
+
+    /// Pending and live snapshots of a trainer, oldest first.
+    pub async fn snapshots(&self, id: &str) -> Result<Vec<Snapshot>> {
+        check_path_param("trainer id", id)?;
+        #[derive(serde::Deserialize)]
+        struct Wrap {
+            data: Vec<Snapshot>,
+        }
+        let w: Wrap = get(
+            self.c,
+            Req::get(format!("/v1/trainers/{}/snapshots", seg(id))),
+        )
+        .await?;
+        Ok(w.data)
+    }
+
+    /// Release one snapshot by sequence number (idempotent).
+    pub async fn release_snapshot(&self, id: &str, seq: i64) -> Result<Snapshot> {
+        check_path_param("trainer id", id)?;
+        get(
+            self.c,
+            Req::new(
+                reqwest::Method::DELETE,
+                format!("/v1/trainers/{}/snapshots/{}", seg(id), seq),
+            ),
+        )
+        .await
+    }
+
+    /// Log client-side scalar metrics (e.g. `mean_reward`, `mean_turns`) for `step`.
+    pub async fn log_metrics(
+        &self,
+        id: &str,
+        step: i64,
+        metrics: &BTreeMap<String, f64>,
+        timestamp: Option<&str>,
+    ) -> Result<TrainerMetricPoint> {
+        check_path_param("trainer id", id)?;
+        let mut body = json!({ "step": step, "metrics": metrics });
+        if let Some(ts) = timestamp {
+            body["timestamp"] = json!(ts);
+        }
+        get(
+            self.c,
+            Req::post(format!("/v1/trainers/{}/metrics", seg(id))).json(body),
         )
         .await
     }

@@ -760,53 +760,108 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
     expect(okProjTrainer.status).toBe(202);
     expect(okProjTrainer.body.adapter.train_multimodal_projector).toBe(true);
 
-    // Dataset records reject grad://media/med_... and input_audio.media_id consistently
-    await seedDataset(t, "mm-media-ref-img", [
+    // Dataset push rejects grad://media/med_..., input_audio.media_id, and video_url early with 422
+    const badPushImg = await t.json<{ code: string }>(
+      "/v1/datasets/mm-media-ref-img/records",
       {
-        messages: [
-          {
-            role: "user",
-            content: [imagePart("grad://media/med_0123456789abcdef01234567")],
-          },
-          { role: "assistant", content: "ok" },
-        ],
-      },
-    ]);
-    await seedDataset(t, "mm-media-ref-aud", [
-      {
-        messages: [
-          {
-            role: "user",
-            content: [
-              {
-                type: "input_audio",
-                input_audio: {
-                  format: "wav",
-                  media_id: "med_0123456789abcdef01234567",
-                },
-              },
-            ],
-          },
-          { role: "assistant", content: "ok" },
-        ],
-      },
-    ]);
-    for (const [ds, kind] of [
-      ["mm-media-ref-img", "sft"],
-      ["mm-media-ref-img", "dpo"],
-      ["mm-media-ref-aud", "reward"],
-    ] as const) {
-      const refRes = await t.json<{ code: string }>("/v1/runs/plan", {
         method: "POST",
         body: {
-          name: `ref-${kind}`,
-          dataset: ds,
-          recipe: { kind, model: "google/gemma-4-e2b-it" },
+          records: [
+            {
+              messages: [
+                {
+                  role: "user",
+                  content: [
+                    imagePart("grad://media/med_0123456789abcdef01234567"),
+                  ],
+                },
+                { role: "assistant", content: "ok" },
+              ],
+            },
+          ],
         },
-      });
-      expect(refRes.status).toBe(422);
-      expect(refRes.body.code).toBe("invalid_media_uri");
-    }
+      },
+    );
+    expect(badPushImg.status).toBe(422);
+    expect(badPushImg.body.code).toBe("invalid_media_uri");
+
+    const badPushAud = await t.json<{ code: string }>(
+      "/v1/datasets/mm-media-ref-aud/records",
+      {
+        method: "POST",
+        body: {
+          records: [
+            {
+              messages: [
+                {
+                  role: "user",
+                  content: [
+                    {
+                      type: "input_audio",
+                      input_audio: {
+                        format: "wav",
+                        media_id: "med_0123456789abcdef01234567",
+                      },
+                    },
+                  ],
+                },
+                { role: "assistant", content: "ok" },
+              ],
+            },
+          ],
+        },
+      },
+    );
+    expect(badPushAud.status).toBe(422);
+    expect(badPushAud.body.code).toBe("invalid_media_uri");
+
+    const badPushVideo = await t.json<{ code: string }>(
+      "/v1/datasets/mm-video-unsupported/records",
+      {
+        method: "POST",
+        body: {
+          records: [
+            {
+              messages: [
+                {
+                  role: "user",
+                  content: [
+                    {
+                      type: "video_url",
+                      video_url: { url: "data:video/mp4;base64,AAAA" },
+                    },
+                  ],
+                },
+                { role: "assistant", content: "ok" },
+              ],
+            },
+          ],
+        },
+      },
+    );
+    expect(badPushVideo.status).toBe(422);
+    expect(badPushVideo.body.code).toBe("unsupported_modality");
+
+    // Dataset render rejects unsupported modalities early with 422 before any training job queues
+    const badRenderTextModel = await t.json<{ code: string }>(
+      "/v1/datasets/mm-vision/render",
+      {
+        method: "POST",
+        body: { model: "qwen/qwen3-8b" },
+      },
+    );
+    expect(badRenderTextModel.status).toBe(422);
+    expect(badRenderTextModel.body.code).toBe("unsupported_modality");
+
+    const okRenderVisionModel = await t.json<{ examples: unknown[] }>(
+      "/v1/datasets/mm-vision/render",
+      {
+        method: "POST",
+        body: { model: "qwen/qwen3.5-2b" },
+      },
+    );
+    expect(okRenderVisionModel.status).toBe(200);
+    expect(okRenderVisionModel.body.examples.length).toBeGreaterThan(0);
 
     // 5-image implicit-prompt DPO pair does NOT double-count shared prompt images across chosen+rejected
     const fiveImgs = Array.from({ length: 5 }, () => imagePart());

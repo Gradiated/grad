@@ -33,6 +33,8 @@ type (
 	Tensor = generated.Tensor
 	// TrainerLossMetrics are a loss result's token counts and accuracy (and the RL diagnostics).
 	TrainerLossMetrics = generated.TrainerLossMetrics
+	// TrainerMetricPoint is a client-logged scalar metrics snapshot at a training step.
+	TrainerMetricPoint = generated.TrainerMetricPoint
 	// SnapshotInfo is a snapshot as the server has it (seq, step, status, timestamps).
 	SnapshotInfo = generated.Snapshot
 	// SampledMessage is a sample parsed as an assistant message (content, reasoning, tool calls).
@@ -721,6 +723,18 @@ func (t *Trainer) Refresh(ctx context.Context) error {
 	t.Trainer = *fresh
 	t.mu.Unlock()
 	return nil
+}
+
+// LogMetrics logs client-side scalar metrics (e.g. mean_reward, mean_turns) for step.
+func (t *Trainer) LogMetrics(ctx context.Context, step int, metrics map[string]float64) (*TrainerMetricPoint, error) {
+	api, err := t.c.api()
+	if err != nil {
+		return nil, err
+	}
+	return api.LogTrainerMetrics(ctx, t.ID, &generated.LogTrainerMetricsRequest{
+		Step:    step,
+		Metrics: metrics,
+	})
 }
 
 // ForwardBackward adds the gradient of loss over data to the pending gradients (loss nil:
@@ -1599,7 +1613,9 @@ type TrainerParams struct {
 	SnapshotTTLS int
 	// CheckpointTTLS sets the TTL in seconds (300 to 7776000) for automatic autosave and park checkpoints.
 	CheckpointTTLS int
-	Name           string
+	// TotalSteps optionally sets a target optimizer step count for console/TUI progress indicators.
+	TotalSteps int
+	Name       string
 	// IdempotencyKey makes a retried Create (even from another process) return the same trainer.
 	IdempotencyKey string
 }
@@ -1610,7 +1626,7 @@ func (p TrainerParams) wire(withAdapter bool) (*generated.CreateTrainerRequest, 
 	}
 	req := &generated.CreateTrainerRequest{MaxCostUSD: p.MaxCostUSD, IdleTimeoutS: optInt(p.IdleTimeoutS),
 		AutosaveEvery: optInt(p.AutosaveEvery), MaxSnapshots: optInt(p.MaxSnapshots),
-		SnapshotTTLS: optInt(p.SnapshotTTLS), CheckpointTTLS: optInt(p.CheckpointTTLS), Name: optString(p.Name)}
+		SnapshotTTLS: optInt(p.SnapshotTTLS), CheckpointTTLS: optInt(p.CheckpointTTLS), TotalSteps: optInt(p.TotalSteps), Name: optString(p.Name)}
 	if p.Mode != "" {
 		if p.Mode != TrainerModeTrain && p.Mode != TrainerModeSample {
 			return nil, newError("invalid_request", "TrainerParams.Mode must be %q or %q, got %q", TrainerModeTrain, TrainerModeSample, p.Mode)

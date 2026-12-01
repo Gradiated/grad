@@ -49,6 +49,10 @@ export interface FromHfOptions extends WaitOptions {
   answer?: string;
   query?: string;
   positive?: string;
+  /** Map of metadata key to HF column name to preserve in each record's `metadata`. */
+  metadataColumns?: Record<string, string>;
+  /** Preserve all unmapped HF columns in each record's `metadata`. */
+  keepExtraMetadata?: boolean;
   /** Workspace secret with a Hugging Face token, for gated or private datasets. */
   secret?: SecretLike;
 }
@@ -347,6 +351,8 @@ const importHf = async (core: Core, name: string, repo: string, options: Omit<Fr
       ...(options.revision !== undefined ? { revision: options.revision } : {}),
       ...(options.limit !== undefined ? { limit: options.limit } : {}),
       ...(Object.keys(columns).length > 0 ? { columns } : {}),
+      ...(options.metadataColumns && Object.keys(options.metadataColumns).length > 0 ? { metadataColumns: options.metadataColumns } : {}),
+      ...(options.keepExtraMetadata ? { keepExtraMetadata: true } : {}),
       ...(options.secret !== undefined ? { secret: secretName(options.secret) } : {}),
     },
     ...(options.connector !== undefined ? { connector: options.connector } : {}),

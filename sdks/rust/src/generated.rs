@@ -712,6 +712,9 @@ pub struct EvalOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_output: Option<Value>,
     pub record: DatasetRecord,
+    /// Combined rubric score for this output (null until scored/finalized).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
     pub scores: BTreeMap<String, f64>,
     pub error: Option<String>,
     pub usage: EvalOutputUsage,
@@ -1228,6 +1231,12 @@ pub struct ImportSource {
     pub revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub columns: Option<HfColumnMapping>,
+    /// Map of metadata key to Hugging Face column name to preserve in each record's `metadata` object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_columns: Option<BTreeMap<String, String>>,
+    /// Preserve all unmapped Hugging Face columns in each record's `metadata` object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_extra_metadata: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<i64>,
     /// Name of a workspace secret holding a Hugging Face token, for gated or private datasets. The worker receives the token at claim time.
@@ -2611,6 +2620,9 @@ pub struct Trainer {
     pub status: TrainerStatus,
     /// Optimizer steps taken.
     pub step: i64,
+    /// Optional target optimizer step count configured at creation (null if unset).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<i64>,
     /// The `seq` the next op must carry.
     pub next_seq: i64,
     /// Train-lane ops (the seq-ordered ones) submitted and not finished yet.
@@ -2650,6 +2662,9 @@ pub struct Trainer {
     pub error: Option<String>,
     pub created_at: String,
     pub closed_at: Option<String>,
+    /// Recent client-logged scalar metrics series, ordered oldest to newest (included on GET /v1/trainers/{id}).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logged_metrics: Option<Vec<TrainerMetricPoint>>,
     /// Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console_url: Option<String>,
@@ -2702,6 +2717,15 @@ pub struct TrainerLossMetrics {
     /// ppo, cispo, and stable_reinforce: the share of trained tokens whose ratio was clipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip_fraction: Option<f64>,
+}
+
+/// A client-logged scalar metrics snapshot (e.g. `mean_reward`, `mean_turns`, custom RL metrics) at a training step.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerMetricPoint {
+    pub step: i64,
+    pub metrics: BTreeMap<String, f64>,
+    pub timestamp: String,
 }
 
 string_enum! {

@@ -841,6 +841,8 @@ pub struct TrainerOptions {
     pub snapshot_ttl_s: Option<u32>,
     /// TTL in seconds (300 to 7776000) for automatic `autosave` and `park` checkpoints.
     pub checkpoint_ttl_s: Option<u32>,
+    /// Optional target optimizer step count for console/TUI progress indicators.
+    pub total_steps: Option<i64>,
     pub name: Option<String>,
     /// Your own `Idempotency-Key`, to retry the create across processes.
     pub idempotency_key: Option<String>,
@@ -895,6 +897,9 @@ impl TrainerOptions {
         }
         if let Some(v) = self.checkpoint_ttl_s {
             body.insert("checkpoint_ttl_s".into(), json!(v));
+        }
+        if let Some(v) = self.total_steps {
+            body.insert("total_steps".into(), json!(v));
         }
         if let Some(v) = &self.name {
             body.insert("name".into(), json!(v));

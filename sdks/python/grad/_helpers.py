@@ -248,6 +248,8 @@ def hf_source(
     revision: str | None,
     columns: Mapping[str, str] | None,
     column_kwargs: Mapping[str, str | None],
+    metadata_columns: Mapping[str, str] | Sequence[str] | None = None,
+    keep_extra_metadata: bool = False,
     limit: int | None,
 ) -> dict[str, Any]:
     """The ``ImportSource`` for a Hugging Face dataset."""
@@ -268,6 +270,19 @@ def hf_source(
         raise ValueError(f"Unknown column mapping(s) {unknown}; use {sorted(allowed)}.")
     if mapping:
         source["columns"] = mapping
+    if metadata_columns is not None:
+        if isinstance(metadata_columns, Mapping):
+            meta_map = {str(k).strip(): str(v).strip() for k, v in metadata_columns.items()}
+        elif isinstance(metadata_columns, (str, bytes)):
+            raise ValueError("metadata_columns must be a mapping or sequence of column names, not a string.")
+        else:
+            meta_map = {str(col).strip(): str(col).strip() for col in metadata_columns}
+        if any(not k or not v for k, v in meta_map.items()):
+            raise ValueError("metadata_columns keys and column names must be non-empty strings.")
+        if meta_map:
+            source["metadata_columns"] = meta_map
+    if keep_extra_metadata:
+        source["keep_extra_metadata"] = True
     if limit is not None:
         source["limit"] = limit
     return source

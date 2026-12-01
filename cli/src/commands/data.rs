@@ -33,6 +33,29 @@ fn score_condition(spec: &str) -> CliResult<(String, Value)> {
     ))
 }
 
+/// `KEY=COLUMN` pairs for `grad datasets import hf --metadata-column`.
+fn parse_metadata_columns(specs: &[String]) -> CliResult<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for spec in specs {
+        let (k, v) = spec.split_once('=').ok_or_else(|| {
+            CliError::usage(format!(
+                "--metadata-column expects KEY=COLUMN, got '{}'",
+                spec
+            ))
+        })?;
+        let key = k.trim();
+        let col = v.trim();
+        if key.is_empty() || col.is_empty() {
+            return Err(CliError::usage(format!(
+                "--metadata-column expects non-empty KEY=COLUMN, got '{}'",
+                spec
+            )));
+        }
+        map.insert(key.to_string(), col.to_string());
+    }
+    Ok(map)
+}
+
 /// `KEY=VALUE`; true/false and numbers match as such.
 fn metadata_match(spec: &str) -> CliResult<(String, Value)> {
     let (k, v) = spec
@@ -359,6 +382,8 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 revision,
                 limit,
                 columns,
+                metadata_columns,
+                keep_extra_metadata,
                 secret,
                 wait,
             } => {
@@ -371,6 +396,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                     cols.set(k.trim(), v.trim().to_string())
                         .map_err(CliError::usage)?;
                 }
+                let meta_cols = parse_metadata_columns(&metadata_columns)?;
                 let name = name.unwrap_or_else(|| {
                     repo.rsplit('/')
                         .next()
@@ -384,6 +410,8 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                     config,
                     revision,
                     columns: if cols.is_empty() { None } else { Some(cols) },
+                    metadata_columns: (!meta_cols.is_empty()).then_some(meta_cols),
+                    keep_extra_metadata: keep_extra_metadata.then_some(true),
                     limit,
                     secret,
                     ..Default::default()
@@ -610,5 +638,16 @@ mod tests {
             split_format(Some("openai-chat".into()), None).unwrap(),
             (None, Some("openai_chat".into()))
         );
+    }
+
+    #[test]
+    fn metadata_columns_parses_key_column_pairs() {
+        let m = parse_metadata_columns(&["source=dataset_src".into(), " lang = locale ".into()])
+            .unwrap();
+        assert_eq!(m.get("source").map(String::as_str), Some("dataset_src"));
+        assert_eq!(m.get("lang").map(String::as_str), Some("locale"));
+        assert!(parse_metadata_columns(&["missing_equals".into()]).is_err());
+        assert!(parse_metadata_columns(&["=col".into()]).is_err());
+        assert!(parse_metadata_columns(&["key=".into()]).is_err());
     }
 }

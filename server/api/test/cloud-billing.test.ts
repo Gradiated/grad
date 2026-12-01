@@ -1,5 +1,5 @@
 import pg from "pg";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createCloudBilling } from "../src/cloud/billing.js";
 import { createCloudPrices, pricedCatalog } from "../src/cloud/prices.js";
@@ -140,6 +140,38 @@ describe("Cloud price list", () => {
     expect(catalog.priceVersion).toBe("pv_1");
     expect(catalog.defaultModelFor("sft")).toBeUndefined();
     expect(catalog.charsPerToken("test/tiny-qwen3")).toBe(4);
+  });
+
+  it("emits a structured warning log when pricedCatalog drops catalog models missing a train SKU", async () => {
+    const p = prices();
+    await p.refresh(true);
+    const catalog = pricedCatalog(
+      createModelCatalog(TINY_MODELS_JSON, TEST_JUDGES_JSON),
+      p,
+    );
+    const spy = vi.spyOn(console, "log").mockImplementation(() => {});
+    let calls: unknown[][] = [];
+    try {
+      const listed = catalog.list();
+      expect(listed.length).toBeGreaterThan(0);
+      // Repeated calls at the same price version should not spam duplicate warnings.
+      catalog.list();
+      catalog.find("qwen/qwen3-8b");
+      calls = [...spy.mock.calls];
+    } finally {
+      spy.mockRestore();
+    }
+    const warnings = calls
+      .map((c) => JSON.parse(String(c[0])) as Record<string, unknown>)
+      .filter(
+        (e) =>
+          e.level === "warn" &&
+          e.msg === "Cloud price list missing train SKUs for catalog models",
+      );
+    expect(warnings).toHaveLength(1);
+    expect(Array.isArray(warnings[0]?.dropped_models)).toBe(true);
+    expect((warnings[0]?.dropped_models as string[]).length).toBeGreaterThan(0);
+    expect(warnings[0]?.price_version).toBe("pv_1");
   });
 });
 

@@ -251,6 +251,7 @@ export const toEvalOutput = (r: Row): EvalOutputRow => ({
   output: sn(r.output),
   expected_output: j<unknown>(r.expected_output, null),
   scores: j(r.scores, {}),
+  score: nn(r.score),
   error: sn(r.error),
   prompt_tokens: n(r.prompt_tokens),
   completion_tokens: n(r.completion_tokens),
