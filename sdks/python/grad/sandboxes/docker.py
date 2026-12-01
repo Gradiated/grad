@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import posixpath
 import re
@@ -19,7 +20,7 @@ import urllib.parse
 import uuid
 import warnings
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .base import (
@@ -34,7 +35,7 @@ from .base import (
     validate_remote_path,
 )
 
-__all__ = ["DockerProvider", "DockerSandbox"]
+__all__ = ["DockerProvider", "DockerSandbox", "validate_compose_yaml"]
 
 _BRIDGE_FRAME_HEADER = struct.Struct("!IBI")  # conn_id (u32), kind (u8), length (u32)
 _FRAME_OPEN = 1
@@ -159,6 +160,430 @@ finally:
 """
 
 _HAS_TOP_LEVEL_NETWORKS_RE = re.compile(r"""^(['"]?)networks\1\s*:""", re.MULTILINE)
+_DISALLOWED_COMPOSE_SCALAR_DIRECTIVES: tuple[str, ...] = (
+    "network_mode",
+    "pid",
+    "ipc",
+    "uts",
+    "userns_mode",
+    "cgroup_parent",
+)
+_DISALLOWED_COMPOSE_COLLECTION_DIRECTIVES: tuple[str, ...] = (
+    "cap_add",
+    "devices",
+    "device_cgroup_rules",
+    "security_opt",
+    "sysctls",
+)
+_NAMED_VOLUME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == "\\":
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def _split_yaml_key_value(text: str) -> tuple[str, str] | None:
+    in_single = False
+    in_double = False
+    depth = 0
+    for idx, ch in enumerate(text):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+            elif ch == ":" and depth == 0:
+                nxt = text[idx + 1 : idx + 2]
+                if nxt == "" or nxt.isspace():
+                    key = _unquote_yaml_scalar(text[:idx].strip())
+                    return key, text[idx + 1 :].strip()
+    return None
+
+
+def _split_flow_items(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    depth = 0
+    for ch in inner:
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+        elif not in_single and not in_double:
+            if ch in "[{":
+                depth += 1
+                buf.append(ch)
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                part = "".join(buf).strip()
+                if part:
+                    items.append(part)
+                buf = []
+            else:
+                buf.append(ch)
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        return raw[1:-1]
+    return raw
+
+
+def _parse_yaml_value(raw: str) -> Any:
+    s = raw.strip()
+    if not s or s in ("null", "Null", "NULL", "~"):
+        return None
+    if s in ("true", "True", "TRUE"):
+        return True
+    if s in ("false", "False", "FALSE"):
+        return False
+    if s.startswith("[") and s.endswith("]"):
+        return [_parse_yaml_value(item) for item in _split_flow_items(s[1:-1])]
+    if s.startswith("{") and s.endswith("}"):
+        mapping: dict[str, Any] = {}
+        for item in _split_flow_items(s[1:-1]):
+            kv = _split_yaml_key_value(item)
+            if kv is not None:
+                mapping[kv[0]] = _parse_yaml_value(kv[1])
+        return mapping
+    return _unquote_yaml_scalar(s)
+
+
+def _parse_yaml_block(lines: list[tuple[int, str]], idx: int, base_indent: int) -> tuple[Any, int]:
+    if idx >= len(lines):
+        return None, idx
+    cur_indent, cur_text = lines[idx]
+    if cur_text == "-" or cur_text.startswith("- "):
+        seq: list[Any] = []
+        seq_indent = cur_indent
+        while idx < len(lines):
+            ind, txt = lines[idx]
+            if ind < seq_indent or (ind == seq_indent and not (txt == "-" or txt.startswith("- "))):
+                break
+            rest = txt[1:].strip()
+            idx += 1
+            if not rest:
+                if idx < len(lines) and lines[idx][0] > seq_indent:
+                    val, idx = _parse_yaml_block(lines, idx, lines[idx][0])
+                    seq.append(val)
+                else:
+                    seq.append(None)
+                continue
+            kv = _split_yaml_key_value(rest)
+            if kv is not None and not rest.startswith(("{", "[", "'", '"')):
+                item_map: dict[str, Any] = {}
+                key, val_str = kv
+                if val_str:
+                    item_map[key] = _parse_yaml_value(val_str)
+                elif idx < len(lines) and lines[idx][0] > seq_indent + 1:
+                    item_map[key], idx = _parse_yaml_block(lines, idx, lines[idx][0])
+                else:
+                    item_map[key] = None
+                while idx < len(lines) and lines[idx][0] > seq_indent:
+                    sub_ind, sub_txt = lines[idx]
+                    sub_kv = _split_yaml_key_value(sub_txt)
+                    if sub_kv is None:
+                        idx += 1
+                        continue
+                    idx += 1
+                    sk, sv = sub_kv
+                    if sv:
+                        item_map[sk] = _parse_yaml_value(sv)
+                    elif idx < len(lines) and lines[idx][0] > sub_ind:
+                        item_map[sk], idx = _parse_yaml_block(lines, idx, lines[idx][0])
+                    else:
+                        item_map[sk] = None
+                seq.append(item_map)
+            else:
+                seq.append(_parse_yaml_value(rest))
+        return seq, idx
+
+    mapping: dict[str, Any] = {}
+    map_indent = base_indent
+    while idx < len(lines):
+        ind, txt = lines[idx]
+        if ind < map_indent:
+            break
+        if ind > map_indent:
+            idx += 1
+            continue
+        kv = _split_yaml_key_value(txt)
+        if kv is None:
+            idx += 1
+            continue
+        key, val_str = kv
+        idx += 1
+        if val_str in ("|", ">", "|-", ">-", "|+", ">+"):
+            block_lines: list[str] = []
+            while idx < len(lines) and lines[idx][0] > map_indent:
+                block_lines.append(lines[idx][1])
+                idx += 1
+            mapping[key] = "\n".join(block_lines)
+        elif val_str:
+            mapping[key] = _parse_yaml_value(val_str)
+        elif idx < len(lines) and (
+            lines[idx][0] > map_indent
+            or (lines[idx][0] == map_indent and (lines[idx][1] == "-" or lines[idx][1].startswith("- ")))
+        ):
+            val, idx = _parse_yaml_block(lines, idx, lines[idx][0])
+            mapping[key] = val
+        else:
+            mapping[key] = None
+    return mapping, idx
+
+
+def _parse_compose_document(compose_yaml: str) -> dict[str, Any]:
+    stripped = compose_yaml.strip()
+    if stripped.startswith("{"):
+        try:
+            doc = json.loads(stripped)
+        except ValueError as exc:
+            raise SandboxError(f"Invalid compose_yaml: {exc}", status=400, code="invalid_spec") from exc
+        if not isinstance(doc, dict):
+            raise SandboxError("compose_yaml must define a mapping.", status=400, code="invalid_spec")
+        return doc
+
+    lines: list[tuple[int, str]] = []
+    for raw_line in compose_yaml.splitlines():
+        cleaned = _strip_yaml_comment(raw_line)
+        if not cleaned.strip():
+            continue
+        expanded = cleaned.replace("\t", "  ")
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        lines.append((indent, expanded.strip()))
+    if not lines:
+        raise SandboxError("compose_yaml must define a 'services' mapping.", status=400, code="invalid_spec")
+    parsed, _ = _parse_yaml_block(lines, 0, lines[0][0])
+    if not isinstance(parsed, dict):
+        raise SandboxError("compose_yaml must define a 'services' mapping.", status=400, code="invalid_spec")
+    return parsed
+
+
+def _is_named_volume(source: str) -> bool:
+    return bool(
+        _NAMED_VOLUME_RE.match(source)
+        and ".." not in source
+        and "/" not in source
+        and "\\" not in source
+    )
+
+
+def _validate_relative_bind_source(svc_name: str, source: str, project_dir: Path | None) -> None:
+    if (
+        not source
+        or "\x00" in source
+        or source.startswith("/")
+        or source.startswith("~")
+        or source.startswith("\\")
+        or "\\" in source
+        or "$" in source
+        or _WINDOWS_DRIVE_RE.match(source)
+    ):
+        raise SandboxError(
+            f"Compose service {svc_name!r} uses disallowed host bind mount {source!r} in 'volumes'.",
+            status=422,
+            code="unsafe_compose_spec",
+        )
+    parts = PurePosixPath(source).parts
+    if not parts or any(part == ".." for part in parts):
+        raise SandboxError(
+            f"Compose service {svc_name!r} uses path-escaping bind mount {source!r} in 'volumes'.",
+            status=422,
+            code="unsafe_compose_spec",
+        )
+    if project_dir is not None:
+        root = project_dir.resolve()
+        candidate = (root / source).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError as exc:
+            raise SandboxError(
+                f"Compose service {svc_name!r} bind mount {source!r} in 'volumes' escapes project directory.",
+                status=422,
+                code="unsafe_compose_spec",
+            ) from exc
+
+
+def _validate_compose_volumes(svc_name: str, volumes: Any, project_dir: Path | None) -> None:
+    if not isinstance(volumes, list):
+        raise SandboxError(
+            f"Compose service {svc_name!r} has invalid 'volumes' specification.",
+            status=422,
+            code="unsafe_compose_spec",
+        )
+    for entry in volumes:
+        if isinstance(entry, str):
+            raw = entry.strip()
+            if _WINDOWS_DRIVE_RE.match(raw):
+                raise SandboxError(
+                    f"Compose service {svc_name!r} uses disallowed host bind mount {raw!r} in 'volumes'.",
+                    status=422,
+                    code="unsafe_compose_spec",
+                )
+            if ":" not in raw:
+                continue
+            source = raw.split(":", 1)[0].strip()
+            if not source:
+                raise SandboxError(
+                    f"Compose service {svc_name!r} has empty source in 'volumes' entry {raw!r}.",
+                    status=422,
+                    code="unsafe_compose_spec",
+                )
+            if _is_named_volume(source):
+                if project_dir is not None and (project_dir / source).is_symlink():
+                    _validate_relative_bind_source(svc_name, source, project_dir)
+                continue
+            _validate_relative_bind_source(svc_name, source, project_dir)
+        elif isinstance(entry, Mapping):
+            vol_type = str(entry.get("type") or "volume").strip().lower()
+            source_val = entry.get("source")
+            if vol_type == "tmpfs":
+                continue
+            if vol_type == "volume":
+                if source_val is not None:
+                    src_str = str(source_val).strip()
+                    if not _is_named_volume(src_str):
+                        raise SandboxError(
+                            f"Compose service {svc_name!r} uses invalid named volume {src_str!r} in 'volumes'.",
+                            status=422,
+                            code="unsafe_compose_spec",
+                        )
+                continue
+            if vol_type == "bind":
+                if not isinstance(source_val, str) or not source_val.strip():
+                    raise SandboxError(
+                        f"Compose service {svc_name!r} uses 'type: bind' in 'volumes' without a safe relative source.",
+                        status=422,
+                        code="unsafe_compose_spec",
+                    )
+                _validate_relative_bind_source(svc_name, source_val.strip(), project_dir)
+                continue
+            raise SandboxError(
+                f"Compose service {svc_name!r} uses disallowed volume type {vol_type!r} in 'volumes'.",
+                status=422,
+                code="unsafe_compose_spec",
+            )
+        else:
+            raise SandboxError(
+                f"Compose service {svc_name!r} has unsupported entry in 'volumes'.",
+                status=422,
+                code="unsafe_compose_spec",
+            )
+
+
+def validate_compose_yaml(
+    compose_yaml: str,
+    *,
+    project_dir: Path | None = None,
+    allow_ports: bool = True,
+) -> list[str]:
+    """Sanitize a Compose YAML document before invoking ``docker compose``.
+
+    Rejects host-escape directives and host-path bind mounts outside ``project_dir``
+    with ``SandboxError(..., status=422, code="unsafe_compose_spec")``.
+    """
+    parsed = _parse_compose_document(compose_yaml)
+    raw_services = parsed.get("services")
+    if not isinstance(raw_services, Mapping) or not raw_services:
+        raise SandboxError("compose_yaml must define a non-empty 'services' mapping.", status=400, code="invalid_spec")
+
+    top_volumes = parsed.get("volumes")
+    if isinstance(top_volumes, Mapping):
+        for vol_name, vol_cfg in top_volumes.items():
+            if not isinstance(vol_cfg, Mapping):
+                continue
+            driver_opts = vol_cfg.get("driver_opts")
+            if isinstance(driver_opts, Mapping):
+                opt_o = str(driver_opts.get("o") or "").lower()
+                if "device" in driver_opts or "bind" in opt_o:
+                    raise SandboxError(
+                        f"Top-level volume {vol_name!r} uses disallowed bind 'driver_opts' in 'volumes'.",
+                        status=422,
+                        code="unsafe_compose_spec",
+                    )
+
+    services: list[str] = []
+    for raw_name, svc_cfg in raw_services.items():
+        svc_name = str(raw_name)
+        services.append(svc_name)
+        if svc_cfg is None:
+            continue
+        if not isinstance(svc_cfg, Mapping):
+            raise SandboxError(f"Compose service {svc_name!r} must be a mapping.", status=400, code="invalid_spec")
+
+        if "privileged" in svc_cfg:
+            priv_val = svc_cfg["privileged"]
+            is_safe_false = priv_val is False or priv_val is None or (
+                isinstance(priv_val, str) and priv_val.strip().lower() in ("false", "no", "0")
+            )
+            if not is_safe_false:
+                raise SandboxError(
+                    f"Compose service {svc_name!r} uses disallowed directive 'privileged'.",
+                    status=422,
+                    code="unsafe_compose_spec",
+                )
+
+        for directive in _DISALLOWED_COMPOSE_SCALAR_DIRECTIVES:
+            if directive in svc_cfg and svc_cfg[directive] is not None:
+                raise SandboxError(
+                    f"Compose service {svc_name!r} uses disallowed directive '{directive}'.",
+                    status=422,
+                    code="unsafe_compose_spec",
+                )
+
+        for directive in _DISALLOWED_COMPOSE_COLLECTION_DIRECTIVES:
+            if directive in svc_cfg and svc_cfg[directive]:
+                raise SandboxError(
+                    f"Compose service {svc_name!r} uses disallowed directive '{directive}'.",
+                    status=422,
+                    code="unsafe_compose_spec",
+                )
+
+        if not allow_ports and "ports" in svc_cfg and svc_cfg["ports"]:
+            raise SandboxError(
+                f"Compose service {svc_name!r} uses disallowed directive 'ports'.",
+                status=422,
+                code="unsafe_compose_spec",
+            )
+
+        if "volumes" in svc_cfg and svc_cfg["volumes"] is not None:
+            _validate_compose_volumes(svc_name, svc_cfg["volumes"], project_dir)
+
+    return services
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -808,6 +1233,7 @@ class DockerProvider(SandboxProvider):
             compose_path = temp_dir / "docker-compose.yaml"
             compose_path.write_text(spec.compose_yaml, encoding="utf-8")
             compose_text = spec.compose_yaml
+            project_dir = temp_dir
             compose_files.append(str(compose_path))
         else:
             assert spec.compose_file is not None
@@ -815,7 +1241,15 @@ class DockerProvider(SandboxProvider):
             if not compose_path.is_file():
                 raise SandboxError(f"Compose file does not exist: {compose_path}", code="invalid_spec")
             compose_text = compose_path.read_text(encoding="utf-8")
+            project_dir = compose_path.parent
             compose_files.append(str(compose_path))
+
+        try:
+            validate_compose_yaml(compose_text, project_dir=project_dir, allow_ports=True)
+        except Exception:
+            if temp_dir is not None:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
 
         primary = spec.primary_service or spec.resolved_primary_service()
         if not primary:

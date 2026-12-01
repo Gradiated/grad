@@ -22,8 +22,8 @@ spec:
         {{- include "grad.labels" . | nindent 8 }}
         app.kubernetes.io/component: sandboxd
     spec:
-      {{- if .Values.sandboxd.serviceAccountName }}
-      serviceAccountName: {{ .Values.sandboxd.serviceAccountName }}
+      {{- if or .Values.sandboxd.serviceAccountName (eq .Values.sandboxd.driver "kubernetes") }}
+      serviceAccountName: {{ include "grad.sandboxdServiceAccount" . }}
       {{- end }}
       automountServiceAccountToken: {{ eq .Values.sandboxd.driver "kubernetes" }}
       securityContext:
@@ -47,9 +47,13 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.sandboxd.service.port }}
+            - name: proxy
+              containerPort: {{ .Values.sandboxd.service.proxyPort }}
           env:
             - {name: GRAD_SANDBOX_HOST, value: "0.0.0.0"}
             - {name: GRAD_SANDBOX_PORT, value: {{ .Values.sandboxd.service.port | quote }}}
+            - {name: GRAD_SANDBOX_PROXY_BIND_HOST, value: "0.0.0.0"}
+            - {name: GRAD_SANDBOX_PROXY_BIND_PORT, value: {{ .Values.sandboxd.service.proxyPort | quote }}}
             - {name: GRAD_SANDBOX_DRIVER, value: {{ .Values.sandboxd.driver | quote }}}
             - {name: GRAD_SANDBOX_MAX_SANDBOXES, value: {{ .Values.sandboxd.maxSandboxes | quote }}}
             - {name: GRAD_K8S_NAMESPACE, value: {{ default .Release.Namespace .Values.sandboxd.sandboxNamespace | quote }}}

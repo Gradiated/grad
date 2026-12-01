@@ -1,6 +1,6 @@
 # Environments, RL Loops, and Agent Evals
 
-An **environment** runs your multi-turn task, tools, and local scorers **on your own machine or in your CI** — never on `grad`'s servers. Only model turns and finished eval outputs cross the wire.
+An **environment** runs your multi-turn task, tools, and verifiers — either **locally on your own machine or in your CI** (`Environment` classes / `mode="env"`, where only model turns and finished eval outputs cross the wire) or **remotely in isolated sandboxes** via `grad-sandboxd` ([Remote environments & Harbor server-side evals](#remote-environments--harbor-server-side-evals)).
 
 - **RL training loops:** roll out against a live [`Trainer`](TRAINER_API.md) or frozen `trainer.snapshot()`, compute group advantages, and update with `losses.PPO` (recommended default for async/stale rollouts), `losses.StableReinforce`, `losses.ImportanceSampling`, `losses.CISPO`, or `losses.DRO`.
 - **Agent evals (`mode="env"`):** roll out one or more policies against the same environment, post trajectories to `grad-server`, score any server-side `Judge` items, and gate pull requests in CI with 95% confidence intervals and exit codes.

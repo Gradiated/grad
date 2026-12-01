@@ -770,6 +770,11 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 65535
+            },
+            "proxyPort": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
             }
           }
         },

@@ -28,6 +28,7 @@ services:
       GRAD_SANDBOX_MAX_SANDBOXES: "${GRAD_SANDBOX_MAX_SANDBOXES:-64}"
       GRAD_SANDBOX_REAP_INTERVAL_S: "${GRAD_SANDBOX_REAP_INTERVAL_S:-5.0}"
       GRAD_SANDBOX_PROXY_BIND_HOST: "${GRAD_SANDBOX_PROXY_BIND_HOST:-0.0.0.0}"
+      GRAD_SANDBOX_PROXY_BIND_PORT: "${GRAD_SANDBOX_PROXY_BIND_PORT:-8791}"
       GRAD_SANDBOX_PROXY_ADVERTISE_HOST: "${GRAD_SANDBOX_PROXY_ADVERTISE_HOST:-host.docker.internal}"
       GRAD_SANDBOX_PROXY_ALLOW_PRIVATE: "${GRAD_SANDBOX_PROXY_ALLOW_PRIVATE:-false}"
       GRAD_SANDBOX_PROXY_ALLOW_CIDRS: "${GRAD_SANDBOX_PROXY_ALLOW_CIDRS:-}"
@@ -40,6 +41,7 @@ services:
       - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:${GRAD_SANDBOXD_PORT:-8790}:8790"
+      - "127.0.0.1:${GRAD_SANDBOXD_PROXY_PORT:-8791}:8791"
     mem_limit: ${GRAD_SANDBOXD_MEMORY:-1g}
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/health', timeout=2)"]

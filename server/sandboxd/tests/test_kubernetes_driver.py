@@ -124,7 +124,20 @@ def test_build_pod_manifest_kata_runtimeclass_and_gpu() -> None:
     assert c["resources"]["limits"]["nvidia.com/gpu"] == "1"
     assert c["resources"]["limits"]["cpu"] == "4000m"
     assert c["resources"]["limits"]["memory"] == "4096Mi"
-    assert c["securityContext"]["allowPrivilegeEscalation"] is False
+    assert c["resources"]["limits"]["ephemeral-storage"] == "20480Mi"
+    assert c["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
+    assert c["command"] == [
+        "sh",
+        "-c",
+        'mkdir -p "$1" && trap "exit 0" TERM INT; while :; do sleep 3600 & wait $!; done',
+        "--",
+        "/workspace",
+    ]
+    assert "args" not in c
 
 
 def test_build_pod_manifest_compose_sidecars() -> None:
@@ -140,12 +153,54 @@ services:
     image: python:3.13-slim
     working_dir: /app
 """
-    spec = SandboxSpec(compose_yaml=compose, primary_service="app", cpu=6.0, memory_mb=3072)
+    spec = SandboxSpec(
+        compose_yaml=compose,
+        primary_service="app",
+        cpu=6.0,
+        memory_mb=3072,
+        disk_mb=3072,
+        workdir='/workspace"; id; echo "',
+    )
     pod, primary = build_pod_manifest("sbx_sidecar", spec, namespace="default", runtime_class_name="gvisor")
     assert primary == "svc-app"
     assert pod["spec"]["runtimeClassName"] == "gvisor"
     names = [c["name"] for c in pod["spec"]["containers"]]
     assert names == ["svc-postgres", "svc-redis", "svc-app"]
+    for c in pod["spec"]["containers"]:
+        assert c["securityContext"] == {
+            "allowPrivilegeEscalation": False,
+            "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": {"type": "RuntimeDefault"},
+        }
+        assert c["resources"]["limits"]["ephemeral-storage"] == "1024Mi"
+    app_container = pod["spec"]["containers"][2]
+    assert app_container["command"] == [
+        "sh",
+        "-c",
+        'mkdir -p "$1" && trap "exit 0" TERM INT; while :; do sleep 3600 & wait $!; done',
+        "--",
+        '/workspace"; id; echo "',
+    ]
+    assert "args" not in app_container
+
+    # Min ephemeral-storage floor of 256Mi when disk_mb / num_services < 256
+    small_spec = SandboxSpec(compose_yaml=compose, primary_service="app", disk_mb=512)
+    small_pod, _ = build_pod_manifest("sbx_small", small_spec, namespace="default")
+    for c in small_pod["spec"]["containers"]:
+        assert c["resources"]["limits"]["ephemeral-storage"] == "256Mi"
+
+
+def test_build_pod_manifest_workdir_shell_injection_safe() -> None:
+    evil_workdir = '/workspace"; touch /tmp/pwned; #'
+    pod, _ = build_pod_manifest(
+        "sbx_inject",
+        SandboxSpec(image="alpine:3", workdir=evil_workdir),
+        namespace="default",
+    )
+    c = pod["spec"]["containers"][0]
+    assert c["command"][:2] == ["sh", "-c"]
+    assert evil_workdir not in c["command"][2]
+    assert c["command"][3:] == ["--", evil_workdir]
 
 
 def test_build_network_policy_default_deny_and_allowlist() -> None:
@@ -179,7 +234,15 @@ def test_build_network_policy_default_deny_and_allowlist() -> None:
         namespace="sandboxes",
     )
     assert len(np_full["spec"]["egress"]) == 1
-    assert np_full["spec"]["egress"][0]["to"][0]["ipBlock"]["cidr"] == "0.0.0.0/0"
+    ip_block = np_full["spec"]["egress"][0]["to"][0]["ipBlock"]
+    assert ip_block["cidr"] == "0.0.0.0/0"
+    assert set(ip_block["except"]) == {
+        "169.254.0.0/16",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+    }
 
     np_bridge = build_network_policy_manifest(
         "sbx_5",

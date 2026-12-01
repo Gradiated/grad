@@ -64,15 +64,24 @@ interface SandboxClient {
     filePath: string,
     data: Uint8Array,
   ): Promise<void>;
+  createProxy(
+    sandboxId: string,
+    body: { target_url: string; token?: string | undefined },
+  ): Promise<{ sandbox_url: string }>;
   delete(sandboxId: string): Promise<void>;
 }
 
-const createSandboxClient = (config: SandboxdConfig): SandboxClient => {
+const createSandboxClient = (
+  config: SandboxdConfig,
+  workspaceId?: string | undefined,
+): SandboxClient => {
   const baseUrl = config.baseUrl.trim().replace(/\/+$/, "");
   const fetchImpl = config.fetchImpl ?? globalThis.fetch;
 
-  const authHeaders = (): Record<string, string> =>
-    config.token ? { Authorization: `Bearer ${config.token}` } : {};
+  const baseHeaders = (): Record<string, string> => ({
+    ...(config.token ? { Authorization: `Bearer ${config.token}` } : {}),
+    ...(workspaceId ? { "X-Grad-Workspace": workspaceId } : {}),
+  });
 
   const request = async (
     method: string,
@@ -86,7 +95,7 @@ const createSandboxClient = (config: SandboxdConfig): SandboxClient => {
   ): Promise<Response> => {
     const res = await fetchImpl(`${baseUrl}${urlPath}`, {
       method,
-      headers: { ...authHeaders(), ...init.headers },
+      headers: { ...baseHeaders(), ...init.headers },
       ...(init.body !== undefined ? { body: init.body } : {}),
       signal: AbortSignal.timeout(init.timeoutMs ?? 300_000),
     });
@@ -160,6 +169,25 @@ const createSandboxClient = (config: SandboxdConfig): SandboxClient => {
           body: Buffer.from(data),
         },
       );
+    },
+
+    createProxy: async (sandboxId, body) => {
+      const res = await request(
+        "POST",
+        `/v1/sandboxes/${encodeURIComponent(sandboxId)}/proxy`,
+        {
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      );
+      const json = (await res.json()) as { sandbox_url?: unknown };
+      if (typeof json.sandbox_url !== "string" || !json.sandbox_url) {
+        throw new Error(
+          `grad-sandboxd POST /v1/sandboxes/${sandboxId}/proxy returned no sandbox_url.`,
+        );
+      }
+
+      return { sandbox_url: json.sandbox_url };
     },
 
     delete: async (sandboxId) => {
@@ -348,13 +376,20 @@ const executeToolCall = async (
       const target = resolveSandboxPath(workdir, String(args.path ?? ""));
       const oldStr = String(args.old_string ?? "");
       const newStr = String(args.new_string ?? "");
+      if (!oldStr) {
+        return "Error: old_string must be non-empty.";
+      }
       const bytes = await sandbox.readFile(sandboxId, target);
       if (bytes === null) return `Error: file not found: ${target}`;
       const existing = Buffer.from(bytes).toString("utf8");
-      if (!existing.includes(oldStr)) {
+      const occurrences = existing.split(oldStr).length - 1;
+      if (occurrences === 0) {
         return `Error: old_string not found in ${target}.`;
       }
-      const next = existing.replace(oldStr, newStr);
+      if (occurrences > 1) {
+        return `Error: old_string matched ${occurrences} times in ${target}; include more surrounding context.`;
+      }
+      const next = existing.replace(oldStr, () => newStr);
       await sandbox.writeFile(sandboxId, target, Buffer.from(next, "utf8"));
 
       return `Updated ${target}.`;
@@ -632,7 +667,7 @@ export const runRemoteEnvRollout = async (
     };
   }
 
-  const sandbox = createSandboxClient(sandboxd);
+  const sandbox = createSandboxClient(sandboxd, ev.workspace_id);
   let sandboxId: string | null = null;
 
   try {
@@ -663,14 +698,33 @@ export const runRemoteEnvRollout = async (
         "/tmp/grad_instruction.md",
         Buffer.from(task.instruction, "utf8"),
       );
+
+      const harnessEnv: Record<string, string> = {
+        GRAD_TASK_NAME: task.name,
+        GRAD_TASK_INSTRUCTION_FILE: "/tmp/grad_instruction.md",
+        GRAD_MODEL: target.inference_model,
+      };
+      const clientBaseUrl = modelClient.baseUrl?.trim() ?? "";
+      const envBaseUrl = process.env.GRAD_INFERENCE_BASE_URL?.trim() ?? "";
+      const inferenceBaseUrl = clientBaseUrl || envBaseUrl;
+      const inferenceApiKey = clientBaseUrl
+        ? modelClient.apiKey?.trim() || undefined
+        : process.env.GRAD_INFERENCE_API_KEY?.trim() || undefined;
+      if (inferenceBaseUrl) {
+        const proxy = await sandbox.createProxy(sandboxId, {
+          target_url: inferenceBaseUrl,
+          ...(inferenceApiKey ? { token: inferenceApiKey } : {}),
+        });
+        harnessEnv.OPENAI_BASE_URL = proxy.sandbox_url;
+        harnessEnv.ANTHROPIC_BASE_URL = proxy.sandbox_url;
+        harnessEnv.OPENAI_API_KEY = "grad-proxy";
+        harnessEnv.ANTHROPIC_API_KEY = "grad-proxy";
+      }
+
       const harnessRes = await sandbox.exec(sandboxId, {
         command: envOptions.harness_cmd,
         cwd: task.workdir,
-        env: {
-          GRAD_TASK_NAME: task.name,
-          GRAD_TASK_INSTRUCTION_FILE: "/tmp/grad_instruction.md",
-          GRAD_MODEL: target.inference_model,
-        },
+        env: harnessEnv,
         timeout_s: envOptions.timeout_s ?? task.agentTimeoutS,
       });
       finalOutput = [harnessRes.stdout, harnessRes.stderr]

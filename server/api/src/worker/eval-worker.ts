@@ -157,6 +157,8 @@ const patient = (
   limits: { retryMs: number; maxMs: number; capacityMaxMs: number },
   onWait: (wait: EvalWait | null) => void,
 ): ChatCompletionClient => ({
+  ...(client.baseUrl ? { baseUrl: client.baseUrl } : {}),
+  ...(client.apiKey ? { apiKey: client.apiKey } : {}),
   complete: async (input) => {
     // A halt aborts the call in flight and any wait at once: a stopping
     // worker must hand its eval back within the pod's grace period, not
@@ -262,6 +264,8 @@ const counted = (
   counts: () => CallCounts,
   prefix: "model" | "judge",
 ): ChatCompletionClient => ({
+  ...(client.baseUrl ? { baseUrl: client.baseUrl } : {}),
+  ...(client.apiKey ? { apiKey: client.apiKey } : {}),
   complete: async (input) => {
     try {
       const reply = await client.complete(input);

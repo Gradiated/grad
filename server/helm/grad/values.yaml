@@ -505,6 +505,7 @@ sandboxd:
   service:
     type: ClusterIP
     port: 8790
+    proxyPort: 8791
   driver: kubernetes
   # Optional RuntimeClass for Pod isolation (e.g. kata-fc, kata-qemu, gvisor).
   runtimeClassName: ""

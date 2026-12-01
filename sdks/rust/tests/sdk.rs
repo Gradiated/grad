@@ -2049,18 +2049,61 @@ async fn environments_crud_and_pack_dir() {
         _ => Reply::problem(404, "not_found", "nope"),
     });
 
-    // Pack a temporary directory and verify ignored dirs + symlink escape rejection
+    // Pack a temporary directory and verify ignored dirs + sensitive file exclusions
     let tmp = std::env::temp_dir().join(format!("grad-sdk-env-pack-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let env_dir = tmp.join("env");
     std::fs::create_dir_all(env_dir.join("environment")).unwrap();
     std::fs::create_dir_all(env_dir.join(".git")).unwrap();
+    std::fs::create_dir_all(env_dir.join(".aws")).unwrap();
+    std::fs::create_dir_all(env_dir.join(".ssh")).unwrap();
+    std::fs::create_dir_all(env_dir.join("node_modules")).unwrap();
     std::fs::write(env_dir.join("task.toml"), "[environment]\ncpus = 2\n").unwrap();
     std::fs::write(env_dir.join("environment/Dockerfile"), "FROM python:3.12\n").unwrap();
     std::fs::write(env_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(env_dir.join(".env"), "API_KEY=secret\n").unwrap();
+    std::fs::write(env_dir.join(".env.production"), "API_KEY=prod\n").unwrap();
+    std::fs::write(env_dir.join(".env.example"), "API_KEY=\n").unwrap();
+    std::fs::write(env_dir.join("tls.key"), "PRIVATE KEY\n").unwrap();
+    std::fs::write(env_dir.join("cert.pem"), "CERT\n").unwrap();
+    std::fs::write(env_dir.join("id_rsa"), "SSH RSA\n").unwrap();
+    std::fs::write(env_dir.join("id_ed25519.pub"), "SSH ED25519\n").unwrap();
+    std::fs::write(env_dir.join(".aws/credentials"), "[default]\n").unwrap();
+    std::fs::write(env_dir.join(".ssh/config"), "Host *\n").unwrap();
+    std::fs::write(env_dir.join("node_modules/pkg.js"), "module.exports={}\n").unwrap();
 
     let packed = pack_environment_dir(&env_dir).unwrap();
     assert!(!packed.is_empty());
+
+    let gz = flate2::read::GzDecoder::new(&packed[..]);
+    let mut archive = tar::Archive::new(gz);
+    let names: Vec<String> = archive
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.contains(&"task.toml".to_string()));
+    assert!(names.contains(&"environment/Dockerfile".to_string()));
+    assert!(names.contains(&".env.example".to_string()));
+    for forbidden in [
+        ".env",
+        ".env.production",
+        "tls.key",
+        "cert.pem",
+        "id_rsa",
+        "id_ed25519.pub",
+        ".git/HEAD",
+        ".aws/credentials",
+        ".ssh/config",
+        "node_modules/pkg.js",
+    ] {
+        assert!(
+            !names.contains(&forbidden.to_string()),
+            "expected {} to be excluded, got {:?}",
+            forbidden,
+            names
+        );
+    }
 
     let c = client(&srv.url);
     let created = c

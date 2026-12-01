@@ -285,6 +285,8 @@ export const createOpenAICompatibleClient = (
   };
 
   return {
+    baseUrl,
+    ...(options.apiKey ? { apiKey: options.apiKey } : {}),
     complete: async (request) => {
       let lastError: unknown;
       for (let i = 0; i < maxAttempts; i += 1) {

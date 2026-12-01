@@ -33,6 +33,8 @@ export interface ChatCompletionResult {
 
 /** OpenAI-compatible `/chat/completions` client (vLLM, SGLang, Gradiated gateway). */
 export interface ChatCompletionClient {
+  readonly baseUrl?: string | undefined;
+  readonly apiKey?: string | undefined;
   complete(request: ChatCompletionRequest): Promise<ChatCompletionResult>;
 }
 

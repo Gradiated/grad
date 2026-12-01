@@ -362,8 +362,20 @@ def parse_hf_uri(uri: str, revision: str | None = None) -> tuple[str, str | None
     return repo, pinned or revision
 
 
-_ENV_BUNDLE_SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", ".pytest_cache", "node_modules", ".mypy_cache"})
+_ENV_BUNDLE_SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", ".pytest_cache", "node_modules", ".mypy_cache", ".aws", ".ssh"})
 MAX_ENVIRONMENT_BUNDLE_BYTES = 64 * 1024 * 1024
+
+
+def _is_sensitive_env_file(filename: str) -> bool:
+    """True for local secrets/key files excluded by default when packing an environment bundle."""
+    lower = filename.lower()
+    if lower == ".env" or (lower.startswith(".env.") and lower != ".env.example"):
+        return True
+    if lower.endswith((".pem", ".key")):
+        return True
+    if lower.startswith(("id_rsa", "id_ed25519")):
+        return True
+    return False
 
 
 def pack_environment_bundle(path: str | os.PathLike[str]) -> bytes:
@@ -402,6 +414,8 @@ def pack_environment_bundle(path: str | os.PathLike[str]) -> bytes:
                         except ValueError:
                             raise ValueError(f"Symlink {entry.relative_to(root)} escapes environment root {root}.") from None
                 for name in filenames:
+                    if _is_sensitive_env_file(name):
+                        continue
                     entry = cur / name
                     rel_path = (rel_dir / name).as_posix()
                     if entry.is_symlink():
