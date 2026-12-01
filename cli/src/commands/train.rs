@@ -1415,7 +1415,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
                         "--yaml is only supported for managed runs (`run_...`), not interactive trainers",
                     ));
                 }
-                super::trainers::show_trainer(out, &c, *t, ops.unwrap_or(20), "runs").await
+                super::trainers::show_trainer(out, &c, *t, ops.unwrap_or(20)).await
             }
         },
         RunsCmd::Metrics {
@@ -1508,14 +1508,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
                     out.done(&json!({ "run": finished, "artifact": art }))
                 }
                 ResolvedTarget::Trainer(t) => {
-                    super::trainers::watch_trainer(
-                        ctx,
-                        &c,
-                        *t,
-                        Duration::from_secs(timeout),
-                        "runs",
-                    )
-                    .await
+                    super::trainers::watch_trainer(ctx, &c, *t, Duration::from_secs(timeout)).await
                 }
             }
         }
@@ -1596,6 +1589,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             );
             out.done(&res)
         }
+        RunsCmd::Snapshots { action } => super::trainers::snapshots(out, &c, action).await,
         RunsCmd::Promote { checkpoint, name } => {
             let a = c
                 .checkpoints()

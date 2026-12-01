@@ -1,4 +1,4 @@
-//! Full-screen live watcher for an interactive trainer (`grad trainers watch <ID>`).
+//! Full-screen live watcher for an interactive trainer (`grad runs watch <ID>`).
 //!
 //! Reuses the palette, layout primitives, and terminal lifecycle from [`super`].
 
@@ -680,7 +680,7 @@ fn help_modal(f: &mut Frame, area: Rect, m: &TrainerModel) {
         Line::raw(""),
         Line::styled("Reattach any time with", dim()),
         Line::from(Span::styled(
-            format!("  grad trainers watch {}", m.trainer.id),
+            format!("  grad runs watch {}", m.trainer.id),
             fg(ACCENT),
         )),
     ];

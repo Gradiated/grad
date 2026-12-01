@@ -1,4 +1,4 @@
-//! `grad trainers`: list, get, watch, snapshots and close trainers (LoRAs a client drives op by op).
+//! Interactive trainer helpers backing `grad runs` (get, watch, snapshots, stop/cancel).
 
 use grad_sdk::{
     models::Snapshot, Client, Error as SdkError, ListParams, SnapshotStatus, Trainer, TrainerOp,
@@ -8,11 +8,11 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 
 use super::train::parse_ts;
-use super::{more_hint, on_interrupt, page, Ctx};
-use crate::cli::{TrainerSnapshotsCmd, TrainersCmd};
+use super::{on_interrupt, Ctx};
+use crate::cli::RunSnapshotsCmd;
 use crate::output::{
-    compact, num, opt, thousands, trainer_status_detail, trainer_status_label, usd, when, CliError,
-    CliResult, Out, EXIT_CONFLICT, EXIT_NOT_FOUND,
+    compact, num, opt, thousands, trainer_status_detail, usd, when, CliError, CliResult, Out,
+    EXIT_NOT_FOUND,
 };
 use crate::tui;
 
@@ -21,9 +21,13 @@ pub(crate) fn is_open(t: &Trainer) -> bool {
     !matches!(t.status, TrainerStatus::Closed | TrainerStatus::Failed)
 }
 
-/// A trainer id, or the trainer with this exact name. Names aren't unique: `show`
-/// takes the newest (and says so); `close` needs exactly one open trainer.
-async fn resolve(c: &Client, out: &Out, arg: &str, to_close: bool) -> CliResult<Trainer> {
+/// Resolve a trainer id (`trn_...`) or name for trainer-specific subcommands like `snapshots`.
+async fn resolve_trainer(c: &Client, out: &Out, arg: &str) -> CliResult<Trainer> {
+    if arg.starts_with("run_") {
+        return Err(CliError::usage(
+            "sampling snapshots are only supported for interactive trainers (`trn_...`), not managed runs",
+        ));
+    }
     if arg.starts_with("trn_") {
         return Ok(c.trainers().get(arg).await?);
     }
@@ -38,66 +42,19 @@ async fn resolve(c: &Client, out: &Out, arg: &str, to_close: bool) -> CliResult<
         return Err(CliError::new(
             EXIT_NOT_FOUND,
             "trainer_not_found",
-            format!("no trainer with id or name '{}'", arg),
+            format!("no interactive trainer with id or name '{}'", arg),
         )
-        .hint("List trainers with `grad trainers list`."));
+        .hint("List interactive trainers with `grad runs list --kind interactive`."));
     };
-    if !to_close {
-        if named.len() > 1 {
-            out.warn(format!(
-                "{} trainers match '{}'; showing the newest ({}). Pass a trainer id to choose.",
-                named.len(),
-                arg,
-                newest.id
-            ));
-        }
-        return Ok(newest.clone());
+    if named.len() > 1 {
+        out.warn(format!(
+            "{} interactive trainers match '{}'; showing the newest ({}). Pass a trainer id to choose.",
+            named.len(),
+            arg,
+            newest.id
+        ));
     }
-    let open: Vec<&Trainer> = named.iter().filter(|t| is_open(t)).collect();
-    match open.as_slice() {
-        [] => Ok(newest.clone()),
-        [one] => Ok((*one).clone()),
-        many => Err(CliError::new(
-            EXIT_CONFLICT,
-            "ambiguous_trainer_name",
-            format!(
-                "{} open trainers are named '{}': {}",
-                many.len(),
-                arg,
-                many.iter()
-                    .map(|t| {
-                        format!(
-                            "{} ({}, created {})",
-                            t.id,
-                            trainer_status_label(&t.status),
-                            t.created_at
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        )
-        .hint(format!(
-            "Pass a trainer id: `grad trainers close {}`.",
-            many[0].id
-        ))),
-    }
-}
-
-fn trainer_rows(ts: &[Trainer]) -> Vec<Vec<String>> {
-    ts.iter()
-        .map(|t| {
-            vec![
-                t.id.clone(),
-                t.name.clone(),
-                t.model.clone(),
-                trainer_status_label(&t.status),
-                t.step.to_string(),
-                usd(t.usage.cost_usd),
-                when(&t.created_at),
-            ]
-        })
-        .collect()
+    Ok(newest.clone())
 }
 
 fn trainer_kv_rows(t: &Trainer) -> Vec<(&'static str, String)> {
@@ -380,12 +337,11 @@ async fn watch_plain(
     c: &Client,
     initial: Trainer,
     timeout: Duration,
-    cmd_group: &str,
 ) -> CliResult<Trainer> {
     let out = &ctx.out;
     on_interrupt(format!(
-        "stopped watching; trainer {} keeps running on the server (`grad {} watch {}`)",
-        initial.id, cmd_group, initial.id
+        "stopped watching; trainer {} keeps running on the server (`grad runs watch {}`)",
+        initial.id, initial.id
     ));
     let started = Instant::now();
     let mut current = initial;
@@ -449,14 +405,8 @@ fn validate_release_args(seq: Option<i64>, all: bool) -> CliResult<Option<i64>> 
     }
 }
 
-/// Print a trainer summary and its latest ops (shared by `grad trainers get` and `grad runs get`).
-pub(crate) async fn show_trainer(
-    out: &Out,
-    c: &Client,
-    t: Trainer,
-    ops: u32,
-    cmd_group: &str,
-) -> CliResult {
+/// Print a trainer summary and its latest ops (`grad runs get <trn_...>`).
+pub(crate) async fn show_trainer(out: &Out, c: &Client, t: Trainer, ops: u32) -> CliResult {
     let page = if ops == 0 {
         None
     } else {
@@ -482,8 +432,7 @@ pub(crate) async fn show_trainer(
         );
         if p.next_cursor.is_some() {
             out.note(format!(
-                "more: grad {} get {} --ops {}",
-                cmd_group,
+                "more: grad runs get {} --ops {}",
                 t.id,
                 (ops * 2).min(grad_sdk::LIST_TRAINER_OPS_LIMIT_MAX)
             ));
@@ -493,20 +442,14 @@ pub(crate) async fn show_trainer(
     out.done(&json!({ "trainer": t, "ops": ops }))
 }
 
-/// Watch a trainer live in TUI or plain mode (shared by `grad trainers watch` and `grad runs watch`).
+/// Watch a trainer live in TUI or plain mode (`grad runs watch <trn_...>`).
 pub(crate) async fn watch_trainer(
     ctx: &Ctx,
     c: &Client,
     t: Trainer,
     timeout: Duration,
-    cmd_group: &str,
 ) -> CliResult {
     let out = &ctx.out;
-    let close_verb = if cmd_group == "runs" {
-        "cancel"
-    } else {
-        "close"
-    };
     let final_t = if tui::enabled(ctx.out.json, ctx.global.plain) {
         let initial_ops = c
             .trainers()
@@ -528,8 +471,8 @@ pub(crate) async fn watch_trainer(
                     cur.id
                 ))
                 .hint(format!(
-                    "Reattach with `grad {} watch {}`; close with `grad {} {} {}`",
-                    cmd_group, cur.id, cmd_group, close_verb, cur.id
+                    "Reattach with `grad runs watch {}`; close with `grad runs stop {}`",
+                    cur.id, cur.id
                 )));
             }
             tui::trainer::WatchOutcome::TimedOut(cur) => {
@@ -543,13 +486,13 @@ pub(crate) async fn watch_trainer(
             }
         }
     } else {
-        watch_plain(ctx, c, t, timeout, cmd_group).await?
+        watch_plain(ctx, c, t, timeout).await?
     };
     print_trainer(out, &final_t);
     out.done(&final_t)
 }
 
-/// Close an interactive trainer (shared by `grad trainers close` and `grad runs cancel`/`stop`).
+/// Close an interactive trainer (`grad runs cancel` / `grad runs stop`).
 pub(crate) async fn close_trainer(out: &Out, c: &Client, t: Trainer, abort: bool) -> CliResult {
     let pending = t.pending_ops;
     let t = c.trainers().close(&t.id, abort).await?;
@@ -592,93 +535,63 @@ pub(crate) async fn close_trainer(out: &Out, c: &Client, t: Trainer, abort: bool
     out.done(&t)
 }
 
-pub async fn trainers(ctx: &Ctx, action: TrainersCmd) -> CliResult {
-    let c = ctx.client().await?;
-    let out = &ctx.out;
+/// List or release an interactive trainer's sampling snapshots (`grad runs snapshots`).
+pub(crate) async fn snapshots(out: &Out, c: &Client, action: RunSnapshotsCmd) -> CliResult {
     match action {
-        TrainersCmd::List { search, page: p } => {
-            let res = c.trainers().list(search.as_deref(), &page(&p)).await?;
+        RunSnapshotsCmd::List { trainer } => {
+            let t = resolve_trainer(c, out, &trainer).await?;
+            let snaps = c.trainers().snapshots(&t.id).await?;
             out.table(
-                &["id", "name", "model", "status", "step", "cost", "created"],
-                trainer_rows(&res.data),
+                &[
+                    "seq",
+                    "step",
+                    "status",
+                    "created",
+                    "last sample",
+                    "released",
+                ],
+                snapshot_rows(&snaps),
             );
-            more_hint(
-                out,
-                "/v1/trainers",
-                &p,
-                res.data.len(),
-                res.next_cursor.as_deref(),
-            )?;
-            out.done(&res)
+            out.done(&json!({ "trainer_id": t.id, "data": snaps }))
         }
-        TrainersCmd::Get { trainer, ops } => {
-            let t = resolve(&c, out, &trainer, false).await?;
-            show_trainer(out, &c, t, ops, "trainers").await
-        }
-        TrainersCmd::Watch { trainer, timeout } => {
-            let t = resolve(&c, out, &trainer, false).await?;
-            watch_trainer(ctx, &c, t, Duration::from_secs(timeout), "trainers").await
-        }
-        TrainersCmd::Snapshots { action } => match action {
-            TrainerSnapshotsCmd::List { trainer } => {
-                let t = resolve(&c, out, &trainer, false).await?;
-                let snaps = c.trainers().snapshots(&t.id).await?;
-                out.table(
-                    &[
-                        "seq",
-                        "step",
-                        "status",
-                        "created",
-                        "last sample",
-                        "released",
-                    ],
-                    snapshot_rows(&snaps),
-                );
-                out.done(&json!({ "trainer_id": t.id, "data": snaps }))
-            }
-            TrainerSnapshotsCmd::Release { trainer, seq, all } => {
-                let target_seq = validate_release_args(seq, all)?;
-                let t = resolve(&c, out, &trainer, false).await?;
-                match target_seq {
-                    Some(s) => {
-                        let snap = c.trainers().release_snapshot(&t.id, s).await?;
-                        out.line(format!(
-                            "✓ Released snapshot #{} (step {}) on {}",
-                            snap.seq,
-                            snap.step.map_or_else(|| "-".into(), |v| v.to_string()),
-                            t.id
-                        ));
-                        out.done(&snap)
+        RunSnapshotsCmd::Release { trainer, seq, all } => {
+            let target_seq = validate_release_args(seq, all)?;
+            let t = resolve_trainer(c, out, &trainer).await?;
+            match target_seq {
+                Some(s) => {
+                    let snap = c.trainers().release_snapshot(&t.id, s).await?;
+                    out.line(format!(
+                        "✓ Released snapshot #{} (step {}) on {}",
+                        snap.seq,
+                        snap.step.map_or_else(|| "-".into(), |v| v.to_string()),
+                        t.id
+                    ));
+                    out.done(&snap)
+                }
+                None => {
+                    let snaps = c.trainers().snapshots(&t.id).await?;
+                    let active: Vec<Snapshot> = snaps
+                        .into_iter()
+                        .filter(|s| s.status != SnapshotStatus::Released)
+                        .collect();
+                    if active.is_empty() {
+                        out.line(format!("No active snapshots to release on {}", t.id));
+                        return out.done(&json!({ "trainer_id": t.id, "released": [] }));
                     }
-                    None => {
-                        let snaps = c.trainers().snapshots(&t.id).await?;
-                        let active: Vec<Snapshot> = snaps
-                            .into_iter()
-                            .filter(|s| s.status != SnapshotStatus::Released)
-                            .collect();
-                        if active.is_empty() {
-                            out.line(format!("No active snapshots to release on {}", t.id));
-                            return out.done(&json!({ "trainer_id": t.id, "released": [] }));
-                        }
-                        let mut released = Vec::with_capacity(active.len());
-                        for s in active {
-                            let r = c.trainers().release_snapshot(&t.id, s.seq).await?;
-                            released.push(r);
-                        }
-                        out.line(format!(
-                            "✓ Released {} snapshot{} on {}",
-                            released.len(),
-                            if released.len() == 1 { "" } else { "s" },
-                            t.id
-                        ));
-                        out.done(&json!({ "trainer_id": t.id, "released": released }))
+                    let mut released = Vec::with_capacity(active.len());
+                    for s in active {
+                        let r = c.trainers().release_snapshot(&t.id, s.seq).await?;
+                        released.push(r);
                     }
+                    out.line(format!(
+                        "✓ Released {} snapshot{} on {}",
+                        released.len(),
+                        if released.len() == 1 { "" } else { "s" },
+                        t.id
+                    ));
+                    out.done(&json!({ "trainer_id": t.id, "released": released }))
                 }
             }
-        },
-        TrainersCmd::Close { trainer, abort } => {
-            let t = resolve(&c, out, &trainer, true).await?;
-            close_trainer(out, &c, t, abort).await
         }
     }
 }
@@ -838,9 +751,6 @@ mod tests {
             "created_at": "2026-11-30T10:00:00Z"
         }))
         .unwrap();
-
-        let table = trainer_rows(std::slice::from_ref(&t));
-        assert_eq!(table[0][3], "Paused ($0/hr)");
 
         let kv = trainer_kv_rows(&t);
         let status = kv
