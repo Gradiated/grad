@@ -147,6 +147,13 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         action: DatasetsCmd,
     },
 
+    /// Scaffold, push, manage, verify and import remote environments (Harbor & sandbox bundles)
+    #[command(alias = "environments")]
+    Envs {
+        #[command(subcommand)]
+        action: EnvsCmd,
+    },
+
     /// Upload a trace export (JSONL, JSON or Parquet) and import it into a dataset (shortcut for `grad datasets import file`)
     #[command(after_help = "\
 Examples:
@@ -1109,12 +1116,38 @@ pub struct EvalPlanArgs {
     /// Models to compare, comma-separated (catalog ids or NAME@VERSION artifacts)
     #[arg(long, value_delimiter = ',', required = true)]
     pub models: Vec<String>,
-    /// Dataset of held-out tasks
-    #[arg(long)]
-    pub dataset: String,
+    /// Dataset of held-out tasks (mutually exclusive with --environment)
+    #[arg(
+        long,
+        required_unless_present = "environment",
+        conflicts_with = "environment"
+    )]
+    pub dataset: Option<String>,
     /// Pin a dataset version
     #[arg(long)]
     pub dataset_version: Option<i64>,
+    /// Registered remote environment (`env_...`, `name@version`, or `name@latest`)
+    #[arg(long, value_name = "REF", conflicts_with = "dataset")]
+    pub environment: Option<String>,
+    /// Remote sandbox driver (`auto`, `docker`, `kubernetes`, `firecracker`)
+    #[arg(
+        long,
+        value_parser = ["auto", "docker", "kubernetes", "firecracker"],
+        requires = "environment"
+    )]
+    pub env_driver: Option<String>,
+    /// Maximum agent turns per remote environment task
+    #[arg(long, requires = "environment")]
+    pub env_max_turns: Option<i64>,
+    /// Built-in agent tool profile for remote environment tasks (`coding` or `bash`)
+    #[arg(long, value_parser = ["coding", "bash"], requires = "environment")]
+    pub env_tools: Option<String>,
+    /// External agent harness command for remote environment tasks
+    #[arg(long, requires = "environment")]
+    pub env_harness_cmd: Option<String>,
+    /// Per-task rollout timeout override in seconds for remote environment tasks
+    #[arg(long, requires = "environment")]
+    pub env_timeout_s: Option<i64>,
     /// Rubric file: YAML/JSON list of items (regex, validator, judge)
     #[arg(long, value_name = "FILE")]
     pub rubric: Option<PathBuf>,
@@ -1152,8 +1185,14 @@ impl From<EvalPlanArgs> for EvalRunArgs {
         EvalRunArgs {
             name: p.name,
             models: p.models,
-            dataset: Some(p.dataset),
+            dataset: p.dataset,
             dataset_version: p.dataset_version,
+            environment: p.environment,
+            env_driver: p.env_driver,
+            env_max_turns: p.env_max_turns,
+            env_tools: p.env_tools,
+            env_harness_cmd: p.env_harness_cmd,
+            env_timeout_s: p.env_timeout_s,
             rubric: p.rubric,
             baseline: p.baseline,
             samples: p.samples,
@@ -1177,12 +1216,61 @@ pub struct EvalRunArgs {
     /// Models to compare, comma-separated (catalog ids or NAME@VERSION artifacts)
     #[arg(long, value_delimiter = ',', required = true)]
     pub models: Vec<String>,
-    /// Dataset of held-out tasks (optional with --env when the environment carries tasks)
-    #[arg(long, required_unless_present = "env")]
+    /// Dataset of held-out tasks (optional with --env or --environment)
+    #[arg(
+        long,
+        required_unless_present_any = ["env", "environment"],
+        conflicts_with = "environment"
+    )]
     pub dataset: Option<String>,
     /// Pin a dataset version
     #[arg(long)]
     pub dataset_version: Option<i64>,
+    /// Registered remote environment (`env_...`, `name@version`, or `name@latest`)
+    #[arg(
+        long,
+        value_name = "REF",
+        conflicts_with_all = ["dataset", "env"],
+        help_heading = "Remote environments (--environment)"
+    )]
+    pub environment: Option<String>,
+    /// Remote sandbox driver (`auto`, `docker`, `kubernetes`, `firecracker`)
+    #[arg(
+        long,
+        value_parser = ["auto", "docker", "kubernetes", "firecracker"],
+        requires = "environment",
+        help_heading = "Remote environments (--environment)"
+    )]
+    pub env_driver: Option<String>,
+    /// Maximum agent turns per remote environment task
+    #[arg(
+        long,
+        requires = "environment",
+        help_heading = "Remote environments (--environment)"
+    )]
+    pub env_max_turns: Option<i64>,
+    /// Built-in agent tool profile for remote environment tasks (`coding` or `bash`)
+    #[arg(
+        long,
+        value_parser = ["coding", "bash"],
+        requires = "environment",
+        help_heading = "Remote environments (--environment)"
+    )]
+    pub env_tools: Option<String>,
+    /// External agent harness command for remote environment tasks
+    #[arg(
+        long,
+        requires = "environment",
+        help_heading = "Remote environments (--environment)"
+    )]
+    pub env_harness_cmd: Option<String>,
+    /// Per-task rollout timeout override in seconds for remote environment tasks
+    #[arg(
+        long,
+        requires = "environment",
+        help_heading = "Remote environments (--environment)"
+    )]
+    pub env_timeout_s: Option<i64>,
     /// Rubric file: YAML/JSON list of items (regex, validator, judge)
     #[arg(long, value_name = "FILE")]
     pub rubric: Option<PathBuf>,
@@ -1889,6 +1977,134 @@ pub struct PageArgs {
     /// Cursor from a previous page (`next_cursor`)
     #[arg(long)]
     pub cursor: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EnvsCmd {
+    /// Scaffold a Harbor task directory (`task.toml`, `instruction.md`, `environment/`, `solution/`, `tests/`)
+    Init(EnvInitArgs),
+    /// Pack and register an environment directory or `.tar.gz` bundle on the server
+    Push(EnvPushArgs),
+    /// List registered environments
+    #[command(alias = "ls")]
+    List(EnvListArgs),
+    /// Inspect a registered environment by id, `name@version`, or `name@latest`
+    #[command(aliases = ["show", "inspect"])]
+    Get(EnvGetArgs),
+    /// Soft-delete a registered environment
+    #[command(alias = "rm")]
+    Delete(EnvDeleteArgs),
+    /// Validate Harbor tasks and optionally run oracle verification (`solution/solve.sh` + `tests/test.sh`)
+    Verify(EnvVerifyArgs),
+    /// Import external benchmark environments
+    Import {
+        #[command(subcommand)]
+        action: EnvImportCmd,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct EnvInitArgs {
+    /// Environment / task name slug
+    pub name: String,
+    /// Include a multi-service `environment/docker-compose.yaml` stack
+    #[arg(long)]
+    pub compose: bool,
+    /// Parent directory to scaffold the task in
+    #[arg(long, default_value = ".", value_name = "DIR")]
+    pub dir: PathBuf,
+}
+
+#[derive(Args, Debug)]
+pub struct EnvPushArgs {
+    /// Path to a Harbor/sandbox directory or `.tar.gz` bundle
+    pub path: PathBuf,
+    /// Registered environment name slug
+    #[arg(long)]
+    pub name: String,
+    /// Explicit version tag (auto-increments `v1`, `v2`, ... when omitted)
+    #[arg(long)]
+    pub version: Option<String>,
+    /// Optional bundle format hint (`harbor` or `sandbox`)
+    #[arg(long, value_parser = ["harbor", "sandbox"])]
+    pub format: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct EnvListArgs {
+    /// Filter to versions of this exact environment name
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Case-insensitive name substring or exact id filter
+    #[arg(long, short = 'q')]
+    pub q: Option<String>,
+    #[command(flatten)]
+    pub page: PageArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct EnvGetArgs {
+    /// Environment id (`env_...`), `name@version`, or `name@latest`
+    #[arg(value_name = "REF")]
+    pub reference: String,
+    /// Include a short-lived presigned bundle download URL
+    #[arg(long)]
+    pub include_bundle_url: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct EnvDeleteArgs {
+    /// Environment id (`env_...`) or `name@version`
+    #[arg(value_name = "ID")]
+    pub reference: String,
+}
+
+#[derive(Args, Debug)]
+pub struct EnvVerifyArgs {
+    /// Path to a Harbor task directory or multi-task directory
+    pub path: PathBuf,
+    /// Execute `solution/solve.sh` and verify `tests/test.sh` passes
+    #[arg(long)]
+    pub oracle: bool,
+    /// Verify only one named task from a multi-task directory
+    #[arg(long)]
+    pub task: Option<String>,
+    /// Sandbox provider (`auto`, `docker`, or `remote`)
+    #[arg(long, value_parser = ["auto", "docker", "remote"])]
+    pub provider: Option<String>,
+    /// Remote `grad-sandboxd` base URL
+    #[arg(long, value_name = "URL")]
+    pub sandbox_url: Option<String>,
+    /// Bearer token for remote `grad-sandboxd`
+    #[arg(long, value_name = "TOKEN")]
+    pub sandbox_token: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EnvImportCmd {
+    /// Import Harbor tasks from a local path, Git URL, or `github:owner/repo[@ref][:subdir]`
+    Harbor(EnvImportHarborArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct EnvImportHarborArgs {
+    /// Local path, Git URL, or `github:owner/repo[@ref][:subdir]`
+    pub source: String,
+    /// Environment name when pushing to `/v1/environments`
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Push imported environment (local path) or task dataset to the server
+    #[arg(long)]
+    pub push: bool,
+    /// Dataset name (when importing as task records)
+    #[arg(long)]
+    pub dataset: Option<String>,
+    /// Git branch, tag, or commit when importing from a Git repository
+    #[arg(long = "ref")]
+    pub ref_name: Option<String>,
+    /// Subdirectory inside the source containing Harbor tasks
+    #[arg(long)]
+    pub subdir: Option<String>,
 }
 
 #[cfg(test)]

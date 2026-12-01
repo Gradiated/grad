@@ -42,6 +42,11 @@ import {
   type WorkerClient,
 } from "./client.js";
 import { openDownloadedVersion } from "./dataset-file.js";
+import {
+  loadRemoteEnvironmentTasks,
+  runRemoteEnvRollout,
+  type SandboxdConfig,
+} from "./remote-env-runner.js";
 
 /**
  * The eval worker (`grad-server worker --kinds eval`): claims eval jobs
@@ -90,6 +95,10 @@ interface EvalWorkerOptions {
    * filling the disk. No limit by default.
    */
   tmpMaxBytes?: number | undefined;
+  /** Remote sandbox daemon config (GRAD_SANDBOX_URL / GRAD_SANDBOX_TOKEN) for remote_env evals. */
+  sandboxd?: SandboxdConfig | undefined;
+  /** Custom fetch for downloading environment bundles (defaults to global fetch). */
+  bundleFetch?: typeof fetch | undefined;
 }
 
 export interface EvalWorker {
@@ -495,11 +504,18 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
   const runAttempt = async (job: TrainerJob): Promise<string> => {
     const ev = job.eval;
     const ref: AttemptRef = { id: job.id, attempt: job.attempt };
-    if (!ev || !job.dataset) {
+    const isRemoteEnv = ev?.mode === "remote_env";
+    if (
+      !ev ||
+      (!isRemoteEnv && !job.dataset) ||
+      (isRemoteEnv && !ev.environment_bundle_url)
+    ) {
       await client
         .complete(ref, {
           status: "failed",
-          error: "The claimed eval job carries no eval or dataset.",
+          error: isRemoteEnv
+            ? "The claimed remote environment eval job carries no environment_bundle_url."
+            : "The claimed eval job carries no eval or dataset.",
         })
         .catch(() => undefined);
       return "failed";
@@ -583,7 +599,68 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
     let version: Awaited<ReturnType<typeof openDownloadedVersion>> | null =
       null;
     try {
-      if (ev.mode === "env") {
+      if (ev.mode === "remote_env") {
+        if (!options.sandboxd) {
+          throw new Error(
+            "This eval worker has no GRAD_SANDBOX_URL configured for remote environment evals.",
+          );
+        }
+        const sandboxd = options.sandboxd;
+        const envTasks = await loadRemoteEnvironmentTasks(
+          ev.environment_bundle_url as string,
+          {
+            name: ev.environment_ref ?? ev.name,
+            defaultSpec: ev.environment_default_spec,
+            limit: ev.limit,
+            fetchImpl: options.bundleFetch,
+          },
+        );
+        const done = new Map(
+          Object.entries(ev.done).map(([model, indices]) => [
+            model,
+            new Set(indices),
+          ]),
+        );
+        const work: Array<{
+          taskIndex: number;
+          model: string;
+          sample: number;
+        }> = [];
+        for (let taskIndex = 0; taskIndex < envTasks.length; taskIndex += 1) {
+          for (const model of ev.models) {
+            for (let sample = 0; sample < ev.samples; sample += 1) {
+              const idx = taskIndex * ev.samples + sample;
+              if (!done.get(model)?.has(idx)) {
+                work.push({ taskIndex, model, sample });
+              }
+            }
+          }
+        }
+        await runPool(work, options.concurrency, async (item) => {
+          if (halted()) return;
+          const task = envTasks[item.taskIndex];
+          if (!task) return;
+          try {
+            await add(
+              await runRemoteEnvRollout({
+                ev,
+                task,
+                taskIndex: item.taskIndex,
+                model: item.model,
+                sampleIndex: item.sample,
+                sandboxd,
+                modelClient: inference.models,
+                scoringCtx: ctx,
+                halted: () => halted(),
+              }),
+            );
+          } catch (error) {
+            if (!(error instanceof InferenceOutage)) throw error;
+            outage ??= error;
+          }
+        });
+        await send();
+      } else if (ev.mode === "env") {
         // Env eval with judges: judge stored trajectories and write judge scores back.
         const judgeRubric = ev.rubric.filter((r) => r.kind === "judge");
         let scoreBuf: ScoreInput[] = [];
@@ -670,7 +747,7 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
         // made as they come: memory is bounded by the page, not the dataset.
         // A halt ends the download (minutes for a large version) at once:
         // a stopping worker hands its eval back within the pod's grace period.
-        const url = job.dataset.download_url;
+        const url = job.dataset!.download_url;
         const lines = async function* () {
           for await (const line of client.datasetLines(url)) {
             if (halted()) throw new Halted();

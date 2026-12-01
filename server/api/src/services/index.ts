@@ -15,6 +15,10 @@ import {
   type TelemetrySampler,
 } from "../telemetry/sampler.js";
 import { createDatasetService, type DatasetService } from "./datasets.js";
+import {
+  createEnvironmentService,
+  type EnvironmentService,
+} from "./environments.js";
 import { createEvalService, type EvalService } from "./evals/service.js";
 import { createEventHub, type EventHub } from "./event-hub.js";
 import { createImportService, type ImportService } from "./imports.js";
@@ -39,6 +43,7 @@ import {
 
 export interface Services {
   datasets: DatasetService;
+  environments: EnvironmentService;
   uploads: UploadService;
   imports: ImportService;
   artifacts: ArtifactService;
@@ -66,6 +71,7 @@ export interface Services {
 
 export const createServices = (deps: AppDependencies): Services => {
   const datasets = createDatasetService(deps);
+  const environments = createEnvironmentService(deps);
   const uploads = createUploadService(deps);
   const usage = createUsageService(deps);
   const secrets = createSecretService(deps);
@@ -83,7 +89,7 @@ export const createServices = (deps: AppDependencies): Services => {
     datasets,
     artifactImports,
   });
-  const evals = createEvalService(deps, { datasets, usage });
+  const evals = createEvalService(deps, { datasets, usage, environments });
   const runs = createRunLifecycle(deps, {
     datasets,
     uploads,
@@ -172,6 +178,7 @@ export const createServices = (deps: AppDependencies): Services => {
 
   return {
     datasets,
+    environments,
     uploads,
     imports,
     artifacts,

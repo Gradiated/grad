@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
-import { IconArtifacts, IconDatasets, IconEvals, IconHealth, IconLogout, IconMoon, IconPlayground, IconRuns, IconSun, IconTrainers, IconUsage, Wordmark } from "./components/icons.js";
+import { IconArtifacts, IconDatasets, IconEnvironments, IconEvals, IconHealth, IconLogout, IconMoon, IconPlayground, IconRuns, IconSun, IconTrainers, IconUsage, Wordmark } from "./components/icons.js";
 import { Empty, ToastProvider } from "./components/ui.js";
 import { ApiContext, APIError, createApi, errorMessage, isUnauthorized, type Api } from "./lib/api.js";
 import { maskKey, sessionKeyStore, takeFragmentKey, type KeyStore } from "./lib/auth.js";
@@ -9,6 +9,7 @@ import { setTheme, useTheme } from "./lib/theme.js";
 import { ArtifactDetailPage, ArtifactsPage } from "./pages/artifacts.js";
 import { ComparePage } from "./pages/compare.js";
 import { DatasetDetailPage, DatasetsPage } from "./pages/datasets.js";
+import { EnvironmentDetailPage, EnvironmentsPage } from "./pages/environments.js";
 import { EvalDetailPage, EvalsPage } from "./pages/evals.js";
 import { HealthPage } from "./pages/health.js";
 import { LoginPage } from "./pages/login.js";
@@ -97,6 +98,7 @@ const NAV: { href: string; label: string; icon: ReactNode; prefix: string[] }[] 
   { href: "/trainers", label: "Trainers", icon: <IconTrainers />, prefix: ["/trainers"] },
   { href: "/playground", label: "Playground", icon: <IconPlayground />, prefix: ["/playground"] },
   { href: "/datasets", label: "Datasets", icon: <IconDatasets />, prefix: ["/datasets"] },
+  { href: "/environments", label: "Environments", icon: <IconEnvironments />, prefix: ["/environments"] },
   { href: "/artifacts", label: "Artifacts", icon: <IconArtifacts />, prefix: ["/artifacts"] },
   { href: "/evals", label: "Evals", icon: <IconEvals />, prefix: ["/evals"] },
   { href: "/usage", label: "Usage", icon: <IconUsage />, prefix: ["/usage"] },
@@ -194,6 +196,8 @@ export const route = (path: string): { node: ReactNode; title: string } => {
   if (path === "/playground") return { node: <PlaygroundPage />, title: "Playground" };
   if (path === "/datasets") return { node: <DatasetsPage />, title: "Datasets" };
   if ((m = match("/datasets/:name", path))) return { node: <DatasetDetailPage key={m.name} name={m.name as string} />, title: m.name as string };
+  if (path === "/environments") return { node: <EnvironmentsPage />, title: "Environments" };
+  if ((m = match("/environments/:id", path))) return { node: <EnvironmentDetailPage key={m.id} id={m.id as string} />, title: m.id as string };
   if (path === "/artifacts") return { node: <ArtifactsPage />, title: "Artifacts" };
   if ((m = match("/artifacts/:id", path))) return { node: <ArtifactDetailPage key={m.id} id={m.id as string} />, title: m.id as string };
   if (path === "/evals") return { node: <EvalsPage />, title: "Evals" };

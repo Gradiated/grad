@@ -152,10 +152,35 @@ const parseCompletion = (body: unknown): ChatCompletionResult => {
   const message = payload.choices?.[0]?.message;
   if (!message) throw new Error("response has no choices[0].message");
 
+  const rawToolCalls = Array.isArray(message.tool_calls)
+    ? message.tool_calls
+    : [];
+  const toolCalls = rawToolCalls
+    .map((entry, idx) => {
+      if (!entry || typeof entry !== "object") return null;
+      const obj = entry as {
+        id?: unknown;
+        type?: unknown;
+        function?: { name?: unknown; arguments?: unknown };
+      };
+      const fnName = obj.function?.name;
+      if (typeof fnName !== "string" || !fnName) return null;
+      const rawArgs = obj.function?.arguments;
+      const args =
+        typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs ?? {});
+
+      return {
+        id: typeof obj.id === "string" && obj.id ? obj.id : `call_${idx + 1}`,
+        type: "function" as const,
+        function: { name: fnName, arguments: args },
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
   const text =
     typeof message.content === "string"
       ? message.content
-      : Array.isArray(message.tool_calls)
+      : rawToolCalls.length > 0
         ? JSON.stringify(message.tool_calls)
         : "";
   const tokens = (value: unknown): number =>
@@ -165,6 +190,7 @@ const parseCompletion = (body: unknown): ChatCompletionResult => {
 
   return {
     text,
+    ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
     usage: {
       prompt_tokens: tokens(payload.usage?.prompt_tokens),
       completion_tokens: tokens(payload.usage?.completion_tokens),

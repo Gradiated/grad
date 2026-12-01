@@ -1069,6 +1069,63 @@ class CreatedApiKey(APIObject):
         return f"CreatedApiKey(key={self.key!r}, secret='{self.secret[:8]}…')"
 
 
+# ------------------------------------------------------------------------ environments
+
+
+@dataclass(kw_only=True, repr=False, eq=False)
+class EnvironmentTaskMeta(APIObject):
+    """Summary metadata for a single task inside a registered environment bundle."""
+
+    name: str
+    instruction_summary: str = ""
+    timeout_s: float = 600.0
+    cpus: float = 2.0
+    memory_mb: int = 2048
+    requires_compose: bool = False
+
+    _repr_fields = ("name", "cpus", "memory_mb", "requires_compose")
+
+
+def _env_tasks(value: Any, client: Any) -> Any:
+    return [EnvironmentTaskMeta.from_api(v, client) for v in value] if isinstance(value, list) else value
+
+
+@dataclass(kw_only=True, repr=False, eq=False)
+class RegisteredEnvironment(APIObject):
+    """A versioned Harbor or sandbox environment bundle registered on the server."""
+
+    id: str
+    workspace_id: str | None = None
+    name: str
+    version: str
+    format: str = "harbor"
+    bundle_sha256: str = ""
+    bundle_bytes: int = 0
+    task_count: int = 0
+    tasks_meta: list[EnvironmentTaskMeta] = field(default_factory=list)
+    default_spec: dict[str, Any] = field(default_factory=dict)
+    requires_compose: bool = False
+    created_at: str | None = None
+    bundle_url: str | None = None
+
+    _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {"tasks_meta": _env_tasks}
+    _repr_fields = ("id", "name", "version", "format", "task_count")
+
+    @property
+    def ref(self) -> str:
+        """Versioned reference ``name@version``."""
+        return f"{self.name}@{self.version}"
+
+    def refresh(self, *, include_bundle_url: bool = False) -> RegisteredEnvironment:
+        """Reload from the server (in place) and return ``self``."""
+        self._update_from(self._need_client().environments.get(self.id, include_bundle_url=include_bundle_url))
+        return self
+
+    def delete(self) -> bool:
+        """Soft-delete this registered environment."""
+        return bool(self._need_client().environments.delete(self.id))
+
+
 # ------------------------------------------------------------------------------- evals
 
 
@@ -1078,6 +1135,8 @@ class EvalPlan(APIObject):
 
     task_source_kind: str | None = None
     dataset_version: int = 0
+    environment_id: str | None = None
+    environment_ref: str | None = None
     estimated_tasks: int = 0
     estimated_model_calls: int = 0
     estimated_judge_calls: int = 0
@@ -1221,6 +1280,9 @@ class Eval(APIObject):
     baseline: str | None = None
     baseline_eval: AttrDict | None = None
     env: AttrDict | None = None
+    environment_id: str | None = None
+    environment_ref: str | None = None
+    environment_options: dict[str, Any] | None = None
     task_source: dict[str, Any] = field(default_factory=dict)
     rubric: list[dict[str, Any]] = field(default_factory=list)
     samples: int = 1

@@ -165,6 +165,18 @@ spec:
             {{- end }}
             {{- include "grad.secretEnv" (list $ "GRAD_INFERENCE_API_KEY" "inference-api-key" true) | nindent 12 }}
             {{- include "grad.secretEnv" (list $ "GRAD_JUDGE_API_KEY" "judge-api-key" true) | nindent 12 }}
+            {{- $sandboxUrl := "" }}
+            {{- if $.Values.sandboxd.enabled }}
+            {{- $sandboxUrl = printf "http://%s-sandboxd:%v" (include "grad.fullname" $) $.Values.sandboxd.service.port }}
+            {{- else if $.Values.sandboxd.externalUrl }}
+            {{- $sandboxUrl = $.Values.sandboxd.externalUrl }}
+            {{- end }}
+            {{- with $sandboxUrl }}
+            - {name: GRAD_SANDBOX_URL, value: {{ . | quote }}}
+            {{- if $.Values.sandboxd.tokenSecretKey }}
+            {{- include "grad.secretEnv" (list $ "GRAD_SANDBOX_TOKEN" $.Values.sandboxd.tokenSecretKey true) | nindent 12 }}
+            {{- end }}
+            {{- end }}
             {{- with $.Values.cloud.gatewayUrl }}
             - {name: GRAD_CLOUD_GATEWAY_URL, value: {{ . | quote }}}
             {{- include "grad.secretEnv" (list $ "GRAD_CLOUD_GATEWAY_TOKEN" "cloud-gateway-token" false) | nindent 12 }}

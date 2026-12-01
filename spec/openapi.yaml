@@ -560,6 +560,18 @@ components:
           anyOf:
             - $ref: "#/components/schemas/EvalEnvConfig"
             - type: "null"
+        environment_id:
+          anyOf:
+            - type: string
+            - type: "null"
+        environment_ref:
+          anyOf:
+            - type: string
+            - type: "null"
+        environment_options:
+          anyOf:
+            - $ref: "#/components/schemas/RemoteEnvironmentOptions"
+            - type: "null"
         gate:
           anyOf:
             - $ref: "#/components/schemas/EvalGateResult"
@@ -571,14 +583,20 @@ components:
               type: string
               enum:
                 - dataset
+                - environment
             dataset:
               type: string
-              minLength: 1
-              maxLength: 64
-              pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
             version:
               type: integer
               minimum: 0
+            environment_id:
+              anyOf:
+                - type: string
+                - type: "null"
+            environment_ref:
+              anyOf:
+                - type: string
+                - type: "null"
           required:
             - kind
             - dataset
@@ -731,9 +749,11 @@ components:
         - eval
         - score
         - env
+        - remote_env
       description: "`eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model
         `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose
-        rollouts post outputs via `/outputs` and `/complete`."
+        rollouts post outputs via `/outputs` and `/complete`; `remote_env` executes registered environment bundles
+        server-side against `grad-sandboxd`."
     EvalBaselineRef:
       type: object
       properties:
@@ -773,6 +793,39 @@ components:
       required:
         - name
         - max_turns
+      additionalProperties: false
+    RemoteEnvironmentOptions:
+      type: object
+      properties:
+        driver:
+          type: string
+          enum:
+            - auto
+            - docker
+            - kubernetes
+            - firecracker
+          description: Sandbox daemon driver (`auto`, `docker`, `kubernetes`, `firecracker`).
+        max_turns:
+          type: integer
+          minimum: 1
+          maximum: 256
+          description: Maximum multi-turn tool iterations per task rollout.
+        tools:
+          type: string
+          enum:
+            - coding
+            - bash
+          description: "Built-in agent tool profile: `coding` (bash + file/search tools) or `bash` only."
+        harness_cmd:
+          type: string
+          minLength: 1
+          maxLength: 4000
+          description: Optional external agent harness command executed inside the sandbox instead of the built-in tool loop.
+        timeout_s:
+          type: integer
+          minimum: 1
+          maximum: 86400
+          description: Per-task rollout timeout override in seconds.
       additionalProperties: false
     EvalGateResult:
       type: object
@@ -1434,6 +1487,138 @@ components:
           maxLength: 128
       default: {}
       additionalProperties: false
+    Environment:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+          description: Environment id (`env_` and 24 hex characters).
+        workspace_id:
+          type: string
+          minLength: 1
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
+        version:
+          type: string
+          minLength: 1
+        format:
+          $ref: "#/components/schemas/EnvironmentFormat"
+        bundle_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+        bundle_bytes:
+          type: integer
+          minimum: 0
+        task_count:
+          type: integer
+          minimum: 0
+        tasks_meta:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnvironmentTaskMeta"
+        default_spec:
+          type: object
+          additionalProperties: {}
+        requires_compose:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        bundle_url:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: Short-lived presigned bundle download URL (returned only when `include_bundle_url=true`).
+      required:
+        - id
+        - workspace_id
+        - name
+        - version
+        - format
+        - bundle_sha256
+        - bundle_bytes
+        - task_count
+        - tasks_meta
+        - default_spec
+        - requires_compose
+        - created_at
+    EnvironmentFormat:
+      type: string
+      enum:
+        - harbor
+        - sandbox
+      description: "Environment bundle format: `harbor` (Harbor task or benchmark suite) or `sandbox` (Dockerfile/Compose
+        workspace)."
+    EnvironmentTaskMeta:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+        instruction_summary:
+          type: string
+        timeout_s:
+          type: number
+          exclusiveMinimum: 0
+        cpus:
+          type: number
+          exclusiveMinimum: 0
+        memory_mb:
+          type: integer
+          exclusiveMinimum: 0
+        requires_compose:
+          type: boolean
+      required:
+        - name
+        - instruction_summary
+        - timeout_s
+        - cpus
+        - memory_mb
+        - requires_compose
+    CreateEnvironmentRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
+          description: Environment name slug (unique per workspace with version).
+        version:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$
+          description: Optional version tag; auto-increments `v1`, `v2`, ... when omitted.
+        format:
+          $ref: "#/components/schemas/EnvironmentFormat"
+        bundle_tar_gz_b64:
+          type: string
+          minLength: 1
+          description: Base64-encoded gzipped tar archive of the environment directory (max 64 MiB decoded).
+        default_spec:
+          type: object
+          additionalProperties: {}
+          description: Optional default sandbox spec overrides (cpus, memory_mb, network, env, workdir, etc.).
+      required:
+        - name
+        - bundle_tar_gz_b64
+      additionalProperties: false
+    DeleteEnvironmentResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+        deleted:
+          type: boolean
+      required:
+        - id
+        - deleted
     PlanRunResponse:
       type: object
       properties:
@@ -4101,6 +4286,29 @@ components:
                   type: integer
                   minimum: 0
               description: "Per model, the outputs earlier attempts stored, as task_index * samples + sample_index: skip them."
+            environment_id:
+              anyOf:
+                - type: string
+                - type: "null"
+            environment_ref:
+              anyOf:
+                - type: string
+                - type: "null"
+            environment_bundle_url:
+              anyOf:
+                - type: string
+                - type: "null"
+            environment_tasks:
+              type: array
+              items:
+                $ref: "#/components/schemas/EnvironmentTaskMeta"
+            environment_options:
+              anyOf:
+                - $ref: "#/components/schemas/RemoteEnvironmentOptions"
+                - type: "null"
+            environment_default_spec:
+              type: object
+              additionalProperties: {}
           required:
             - id
             - workspace_id
@@ -4727,6 +4935,10 @@ components:
         completion_tokens:
           type: integer
           minimum: 0
+        trajectory:
+          anyOf:
+            - $ref: "#/components/schemas/EvalTrajectory"
+            - type: "null"
         judge_tokens:
           type: object
           additionalProperties:
@@ -4746,6 +4958,34 @@ components:
         - error
         - prompt_tokens
         - completion_tokens
+    EvalTrajectory:
+      type: object
+      properties:
+        messages:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+        turns:
+          type: integer
+          minimum: 0
+        finish_reason:
+          type: string
+          minLength: 1
+          maxLength: 64
+        policy:
+          type: object
+          additionalProperties: {}
+        error:
+          anyOf:
+            - type: string
+              maxLength: 2000
+            - type: "null"
+      required:
+        - messages
+        - turns
+        - finish_reason
+      additionalProperties: false
     TrainerEvalCallCounts:
       type: object
       properties:
@@ -4867,34 +5107,6 @@ components:
         - scores
         - error
         - trajectory
-    EvalTrajectory:
-      type: object
-      properties:
-        messages:
-          type: array
-          items:
-            type: object
-            additionalProperties: {}
-        turns:
-          type: integer
-          minimum: 0
-        finish_reason:
-          type: string
-          minLength: 1
-          maxLength: 64
-        policy:
-          type: object
-          additionalProperties: {}
-        error:
-          anyOf:
-            - type: string
-              maxLength: 2000
-            - type: "null"
-      required:
-        - messages
-        - turns
-        - finish_reason
-      additionalProperties: false
     TrainerListEvalOutputsRequest:
       type: object
       properties:
@@ -5844,9 +6056,18 @@ components:
           type: string
           enum:
             - dataset
+            - environment
         dataset_version:
           type: integer
           minimum: 0
+        environment_id:
+          anyOf:
+            - type: string
+            - type: "null"
+        environment_ref:
+          anyOf:
+            - type: string
+            - type: "null"
         estimated_tasks:
           type: integer
           minimum: 0
@@ -5922,11 +6143,19 @@ components:
           minLength: 1
           maxLength: 64
           pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
-          description: The dataset whose records are the tasks.
+          description: The dataset whose records are the tasks. Mutually exclusive with `environment`.
         dataset_version:
           type: integer
           minimum: 1
           description: "The version to evaluate. Default: the current one, pinned when the eval is created."
+        environment:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Registered environment (`env_...` id, `name@version`, or `name@latest`) for server-side remote sandbox
+            execution. Mutually exclusive with `dataset`.
+        environment_options:
+          $ref: "#/components/schemas/RemoteEnvironmentOptions"
         rubric:
           type: array
           items:
@@ -5967,7 +6196,6 @@ components:
           description: Defaults to 1.0 when every rubric item is binary (regex/validator) and 0.5 otherwise.
       required:
         - models
-        - dataset
       additionalProperties: false
     EvalGateInput:
       type: object
@@ -10023,11 +10251,329 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+  /v1/environments:
+    post:
+      operationId: createEnvironment
+      summary: Register a versioned Harbor or sandbox environment bundle
+      tags: &a2
+        - Environments
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateEnvironmentRequest"
+      responses:
+        "201":
+          description: Created environment.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Environment"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    get:
+      operationId: listEnvironments
+      summary: List registered environments (newest first)
+      tags: *a2
+      parameters:
+        - schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+            description: Page size (default 50). Values above 200 are clamped to 200.
+          required: false
+          description: Page size (default 50). Values above 200 are clamped to 200.
+          name: limit
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 512
+          required: false
+          name: cursor
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+            pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
+          required: false
+          name: name
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+            description: Only items whose name contains this text (any case), or whose id is exactly this.
+          required: false
+          description: Only items whose name contains this text (any case), or whose id is exactly this.
+          name: q
+          in: query
+      responses:
+        "200":
+          description: Environments.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Environment"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+                    description: Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+                required:
+                  - data
+                  - next_cursor
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/environments/{id}:
+    get:
+      operationId: getEnvironment
+      summary: Get an environment by id (`env_...`) or `name@version` / `name@latest`
+      tags: *a2
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: boolean
+            description: When true, include a short-lived presigned S3 download URL (`bundle_url`) for the `.tar.gz` bundle.
+          required: false
+          description: When true, include a short-lived presigned S3 download URL (`bundle_url`) for the `.tar.gz` bundle.
+          name: include_bundle_url
+          in: query
+      responses:
+        "200":
+          description: Environment metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Environment"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    delete:
+      operationId: deleteEnvironment
+      summary: Soft-delete a registered environment
+      tags: *a2
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      responses:
+        "200":
+          description: Deleted environment.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteEnvironmentResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
   /v1/runs/plan:
     post:
       operationId: planRun
       summary: Dry-run a training recipe at zero cost
-      tags: &a2
+      tags: &a3
         - Runs
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -10096,7 +10642,7 @@ paths:
     post:
       operationId: createRun
       summary: Create and enqueue a training run (pins the dataset version)
-      tags: *a2
+      tags: *a3
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
@@ -10163,7 +10709,7 @@ paths:
     get:
       operationId: listRuns
       summary: List training runs (newest first)
-      tags: *a2
+      tags: *a3
       parameters:
         - schema:
             type: integer
@@ -10274,7 +10820,7 @@ paths:
       operationId: countRuns
       summary: Count the workspace's runs per status
       description: One count per status (the web console's status tabs), narrowed by `q` like `GET /v1/runs`.
-      tags: *a2
+      tags: *a3
       parameters:
         - schema:
             type: string
@@ -10344,7 +10890,7 @@ paths:
     get:
       operationId: getRun
       summary: Get a training run
-      tags: *a2
+      tags: *a3
       parameters:
         - schema:
             type: string
@@ -10415,7 +10961,7 @@ paths:
       description: "`next_cursor` pages through the points written so far (null on the last page, like every list), and
         `tail_cursor` polls for points written later. To follow a run live, stream its events (`GET
         /v1/runs/{id}/events`, `metric` events)."
-      tags: *a2
+      tags: *a3
       parameters:
         - schema:
             type: string
@@ -10527,7 +11073,7 @@ paths:
         event. With `Accept: text/event-stream` the response is a Server-Sent Events stream: the SSE event name is the
         event's `type` and its id is `seq` (none on `completed`); reconnect with `Last-Event-ID` to resume. Otherwise
         returns a JSON page: `next_cursor` pages through the events written so far, `tail_cursor` polls for later ones."
-      tags: *a2
+      tags: *a3
       parameters:
         - schema:
             type: string
@@ -10615,7 +11161,7 @@ paths:
     post:
       operationId: cancelRun
       summary: Cancel a training run (a running attempt is stopped and billed)
-      tags: *a2
+      tags: *a3
       parameters:
         - schema:
             type: string
@@ -10686,7 +11232,7 @@ paths:
       summary: Resume a stopped, failed or cancelled run from its latest checkpoint
       description: A run that is already queued or running is returned as it is, so a retried resume is a no-op. A resume
         queues the run again, so it counts toward the workspace's queued cap (429 `queue_limit`) like a new run.
-      tags: *a2
+      tags: *a3
       parameters:
         - schema:
             type: string
@@ -10761,7 +11307,7 @@ paths:
     get:
       operationId: listRunCheckpoints
       summary: List unexpired checkpoints of a run (best and final never expire)
-      tags: &a3
+      tags: &a4
         - Checkpoints
       parameters:
         - schema:
@@ -10860,7 +11406,7 @@ paths:
     get:
       operationId: getCheckpoint
       summary: Get an active checkpoint by id
-      tags: *a3
+      tags: *a4
       parameters:
         - schema:
             type: string
@@ -10927,7 +11473,7 @@ paths:
     patch:
       operationId: updateCheckpoint
       summary: Update an active checkpoint's TTL and/or user metadata
-      tags: *a3
+      tags: *a4
       parameters:
         - schema:
             type: string
@@ -11002,7 +11548,7 @@ paths:
       operationId: promoteCheckpoint
       summary: Release an exportable checkpoint as a named, versioned artifact (promoting it again under the same name returns
         that release)
-      tags: *a3
+      tags: *a4
       parameters:
         - schema:
             type: string
@@ -11077,7 +11623,7 @@ paths:
     post:
       operationId: claimTrainerJob
       summary: Claim the next queued train, import or eval job (trainer:worker)
-      tags: &a4
+      tags: &a5
         - TrainerJobs
       x-internal: true
       requestBody:
@@ -11145,7 +11691,7 @@ paths:
     post:
       operationId: heartbeatTrainerJob
       summary: Renew the job lease; reports whether the worker should stop
-      tags: *a4
+      tags: *a5
       x-internal: true
       parameters:
         - schema:
@@ -11220,7 +11766,7 @@ paths:
     post:
       operationId: reportTrainerEvent
       summary: Report a train job's phase, or a log or warning line
-      tags: *a4
+      tags: *a5
       x-internal: true
       parameters:
         - schema:
@@ -11291,7 +11837,7 @@ paths:
     post:
       operationId: reportTrainerProgress
       summary: Report one training step's metrics
-      tags: *a4
+      tags: *a5
       x-internal: true
       parameters:
         - schema:
@@ -11366,7 +11912,7 @@ paths:
     post:
       operationId: createTrainerUpload
       summary: Get an upload URL for a checkpoint or artifact bundle, or an import's dataset part
-      tags: *a4
+      tags: *a5
       x-internal: true
       parameters:
         - schema:
@@ -11441,7 +11987,7 @@ paths:
     post:
       operationId: registerTrainerCheckpoint
       summary: Register an uploaded checkpoint bundle
-      tags: *a4
+      tags: *a5
       x-internal: true
       parameters:
         - schema:
@@ -11522,7 +12068,7 @@ paths:
     post:
       operationId: registerImportPart
       summary: Stage an uploaded dataset part of an import job (the worker uploads it directly to storage)
-      tags: *a4
+      tags: *a5
       x-internal: true
       parameters:
         - schema:
@@ -11597,7 +12143,7 @@ paths:
     post:
       operationId: postTrainerEvalOutputs
       summary: Store a batch of an eval job's generated and scored outputs (priced and billed by the server)
-      tags: *a4
+      tags: *a5
       x-internal: true
       parameters:
         - schema:
@@ -11672,7 +12218,7 @@ paths:
     post:
       operationId: listTrainerEvalOutputs
       summary: Page through stored env-eval outputs and trajectories awaiting worker judge scoring
-      tags: *a4
+      tags: *a5
       x-internal: true
       parameters:
         - schema:
@@ -11747,7 +12293,7 @@ paths:
     post:
       operationId: postTrainerEvalScores
       summary: Store worker-computed judge scores for env-eval outputs and bill judge tokens
-      tags: *a4
+      tags: *a5
       x-internal: true
       parameters:
         - schema:
@@ -11822,7 +12368,7 @@ paths:
     post:
       operationId: completeTrainerJob
       summary: "Finish a job attempt: publish its artifact, bill it, release the lease"
-      tags: *a4
+      tags: *a5
       x-internal: true
       parameters:
         - schema:
@@ -11897,7 +12443,7 @@ paths:
     get:
       operationId: downloadTrainerDataset
       summary: Stream the pinned dataset version of a claimed train or eval job as gzip-compressed JSONL
-      tags: *a4
+      tags: *a5
       x-internal: true
       parameters:
         - schema:
@@ -11973,7 +12519,7 @@ paths:
     get:
       operationId: listArtifacts
       summary: List immutable artifacts (newest first)
-      tags: &a5
+      tags: &a6
         - Artifacts
       parameters:
         - schema:
@@ -12082,7 +12628,7 @@ paths:
     get:
       operationId: getArtifact
       summary: Get an artifact by id or name@latest
-      tags: *a5
+      tags: *a6
       parameters:
         - schema:
             type: string
@@ -12150,7 +12696,7 @@ paths:
     get:
       operationId: getArtifactDownloadUrl
       summary: A short-lived presigned URL of an artifact bundle (browsers download straight from storage)
-      tags: *a5
+      tags: *a6
       parameters:
         - schema:
             type: string
@@ -12218,7 +12764,7 @@ paths:
     get:
       operationId: downloadArtifact
       summary: Download an artifact bundle (.grad.tar.gz); verify X-Artifact-Sha256
-      tags: *a5
+      tags: *a6
       parameters:
         - schema:
             type: string
@@ -12290,7 +12836,7 @@ paths:
       description: An import worker validates the files against docs/ARTIFACT_FORMATS.md and the base model's config.json,
         bundles them as grad.artifact/1 and releases them as name@YYYY-MM-DD-n. A validation failure fails the import
         with error_code invalid_artifact and an error that names the file.
-      tags: *a5
+      tags: *a6
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
@@ -12357,7 +12903,7 @@ paths:
     get:
       operationId: listArtifactImports
       summary: List artifact imports (newest first)
-      tags: *a5
+      tags: *a6
       parameters:
         - schema:
             type: integer
@@ -12456,7 +13002,7 @@ paths:
     get:
       operationId: getArtifactImport
       summary: Get an artifact import
-      tags: *a5
+      tags: *a6
       parameters:
         - schema:
             type: string
@@ -13725,7 +14271,7 @@ paths:
     post:
       operationId: setSecret
       summary: Create or replace a workspace secret (the value is write-only)
-      tags: &a6
+      tags: &a7
         - Secrets
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -13799,7 +14345,7 @@ paths:
     get:
       operationId: listSecrets
       summary: List workspace secrets (names and metadata only)
-      tags: *a6
+      tags: *a7
       parameters:
         - schema:
             type: integer
@@ -13890,7 +14436,7 @@ paths:
     get:
       operationId: getSecret
       summary: Get a secret's metadata (never the value)
-      tags: *a6
+      tags: *a7
       parameters:
         - schema:
             type: string
@@ -13960,7 +14506,7 @@ paths:
     delete:
       operationId: deleteSecret
       summary: Delete a secret (409 while a source uses it)
-      tags: *a6
+      tags: *a7
       parameters:
         - schema:
             type: string
@@ -14027,7 +14573,7 @@ paths:
     post:
       operationId: createDatasetSource
       summary: Connect an observability provider to a dataset
-      tags: &a7
+      tags: &a8
         - Sources
       parameters:
         - schema:
@@ -14110,7 +14656,7 @@ paths:
     get:
       operationId: listSources
       summary: List sources (newest first), optionally for one dataset
-      tags: *a7
+      tags: *a8
       parameters:
         - schema:
             type: integer
@@ -14209,7 +14755,7 @@ paths:
     get:
       operationId: getSource
       summary: Get a source and its latest sync
-      tags: *a7
+      tags: *a8
       parameters:
         - schema:
             type: string
@@ -14276,7 +14822,7 @@ paths:
     patch:
       operationId: updateSource
       summary: Change a source's filters, sampling, record caps or schedule (from its next sync)
-      tags: *a7
+      tags: *a8
       parameters:
         - schema:
             type: string
@@ -14349,7 +14895,7 @@ paths:
     delete:
       operationId: deleteSource
       summary: Remove a source (its dataset and versions stay)
-      tags: *a7
+      tags: *a8
       parameters:
         - schema:
             type: string
@@ -14417,7 +14963,7 @@ paths:
         sync with a `Retry-After` header (seconds until a new one may start), so a retried or repeated call is safe. A
         full sync asked for while an incremental one is queued or running returns the running one and starts right after
         it (`pending_full` on the source). Syncing a paused source resumes it.
-      tags: *a7
+      tags: *a8
       parameters:
         - schema:
             type: string
@@ -14590,7 +15136,7 @@ paths:
       description: "Idempotent per workspace by SHA-256. Accepts JSON (`{ kind, mime, data }`) or raw binary bytes with
         `Content-Type: image/png`, `image/jpeg`, `image/webp`, or `audio/wav`. Reference the returned `id` as
         `grad://media/<id>` in `image_url.url` or `media_id` in `input_audio` / `MediaItem`."
-      tags: &a8
+      tags: &a9
         - Media
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -14675,7 +15221,7 @@ paths:
     get:
       operationId: getMedia
       summary: Get metadata for an uploaded media blob
-      tags: *a8
+      tags: *a9
       parameters:
         - schema:
             type: string
@@ -14743,7 +15289,7 @@ paths:
     post:
       operationId: createTrainer
       summary: "Start a trainer: a LoRA on one GPU that you drive op by op"
-      tags: &a9
+      tags: &a10
         - Trainers
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -14811,7 +15357,7 @@ paths:
     get:
       operationId: listTrainers
       summary: List trainers (newest first)
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: integer
@@ -14911,7 +15457,7 @@ paths:
     get:
       operationId: getTrainer
       summary: Get a trainer
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -14979,7 +15525,7 @@ paths:
     post:
       operationId: logTrainerMetrics
       summary: Log client-side scalar metrics (e.g. mean_reward, mean_turns) for a trainer step
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -15054,7 +15600,7 @@ paths:
     post:
       operationId: closeTrainer
       summary: "Close a trainer: run the ops already submitted (or fail them with abort), save the final state, release the GPU"
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -15129,7 +15675,7 @@ paths:
     post:
       operationId: trainerForwardBackward
       summary: Add the gradient of a loss over a batch (gradients accumulate until optim_step)
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -15210,7 +15756,7 @@ paths:
     post:
       operationId: trainerForward
       summary: Per-token log-probs of a batch (current, base or initial weights); no gradient
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -15291,7 +15837,7 @@ paths:
     post:
       operationId: trainerOptimStep
       summary: One AdamW step from the accumulated gradients
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -15372,7 +15918,7 @@ paths:
     post:
       operationId: trainerSample
       summary: Sample from the current weights, in op order
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -15453,7 +15999,7 @@ paths:
     post:
       operationId: trainerSaveState
       summary: Save the weights, optimizer, pending gradients and step as a checkpoint
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -15534,7 +16080,7 @@ paths:
     post:
       operationId: trainerExport
       summary: Release the current adapter as a peft_lora artifact
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -15615,7 +16161,7 @@ paths:
     post:
       operationId: trainerRender
       summary: "Render chats with the base's chat template: the exact tokens and weights a messages datum trains"
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -15696,7 +16242,7 @@ paths:
     post:
       operationId: trainerSnapshot
       summary: Freeze the adapter as a snapshot to sample from while training goes on
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -15778,7 +16324,7 @@ paths:
       operationId: listTrainerOps
       summary: List a trainer's ops (newest first), or with after_seq the finished ones after it, in order, waiting for the
         first
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -15901,7 +16447,7 @@ paths:
     get:
       operationId: getTrainerOp
       summary: Get an op; with wait, long-poll until it finishes
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -15990,7 +16536,7 @@ paths:
       summary: Stream incremental token deltas of a sample op as Server-Sent Events
       description: "Emits `event: delta` JSON frames in `seq` order (`id` = chunk seq; pass `Last-Event-ID` to resume) and
         terminates with `event: done` carrying the final `TrainerOp`, or `event: error` on failure."
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -16065,7 +16611,7 @@ paths:
     post:
       operationId: waitTrainerOps
       summary: "Long-poll many ops (either lane): the finished ones among ids, as soon as there is one"
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -16147,7 +16693,7 @@ paths:
     get:
       operationId: listTrainerSnapshots
       summary: List a trainer's pending and live snapshots
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -16222,7 +16768,7 @@ paths:
     delete:
       operationId: releaseTrainerSnapshot
       summary: "Release a snapshot (idempotent): its queued samples fail snapshot_released"
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string
@@ -16297,7 +16843,7 @@ paths:
     post:
       operationId: sampleTrainerSnapshot
       summary: Sample from a snapshot on the sample lane (no seq; runs between train ops)
-      tags: *a9
+      tags: *a10
       parameters:
         - schema:
             type: string

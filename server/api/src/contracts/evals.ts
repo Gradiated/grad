@@ -8,6 +8,7 @@ import {
   SlugSchema,
 } from "./common.js";
 import { DatasetRecordSchema } from "./datasets.js";
+import { RemoteEnvironmentOptionsSchema } from "./environments.js";
 
 export const VALIDATOR_NAMES = [
   "json",
@@ -174,13 +175,19 @@ export const PlanEvalRequestSchema = z
     baseline_eval: EvalBaselineRefSchema.optional(),
     gate: EvalGateInputSchema.optional(),
     env: EvalEnvConfigSchema.optional(),
-    dataset: SlugSchema.openapi({
-      description: "The dataset whose records are the tasks.",
+    dataset: SlugSchema.optional().openapi({
+      description:
+        "The dataset whose records are the tasks. Mutually exclusive with `environment`.",
     }),
     dataset_version: z.number().int().min(1).optional().openapi({
       description:
         "The version to evaluate. Default: the current one, pinned when the eval is created.",
     }),
+    environment: z.string().min(1).max(200).optional().openapi({
+      description:
+        "Registered environment (`env_...` id, `name@version`, or `name@latest`) for server-side remote sandbox execution. Mutually exclusive with `dataset`.",
+    }),
+    environment_options: RemoteEnvironmentOptionsSchema.optional(),
     rubric: z.array(EvalRubricItemSchema).min(1).max(32).optional().openapi({
       description:
         "Default: the dataset's own rubric (a benchmark's answer check), else a non_empty validator.",
@@ -215,14 +222,49 @@ export const PlanEvalRequestSchema = z
     }),
   })
   .strict()
+  .superRefine((req, ctx) => {
+    const hasDataset = req.dataset !== undefined;
+    const hasEnv = req.environment !== undefined;
+    if (!hasDataset && !hasEnv) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["dataset"],
+        message: "Specify either 'dataset' or 'environment'.",
+      });
+    }
+    if (hasDataset && hasEnv) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["environment"],
+        message: "Specify either 'dataset' or 'environment', not both.",
+      });
+    }
+    if (hasEnv && req.env !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["env"],
+        message:
+          "Specify either 'environment' (server-side remote environment) or 'env' (client-driven environment), not both.",
+      });
+    }
+    if (!hasEnv && req.environment_options !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["environment_options"],
+        message: "'environment_options' requires 'environment'.",
+      });
+    }
+  })
   .openapi("PlanEvalRequest");
 
 export type PlanEvalRequest = z.infer<typeof PlanEvalRequestSchema>;
 
 export const PlanEvalResponseSchema = z
   .object({
-    task_source_kind: z.literal("dataset"),
+    task_source_kind: z.enum(["dataset", "environment"]),
     dataset_version: z.number().int().min(0),
+    environment_id: nullable(z.string()).optional(),
+    environment_ref: nullable(z.string()).optional(),
     estimated_tasks: z.number().int().min(0),
     estimated_model_calls: z.number().int().min(0),
     estimated_judge_calls: z.number().int().min(0),
@@ -317,10 +359,10 @@ export const EvalStatusSchema = z.enum(EVAL_STATUSES).openapi("EvalStatus");
 export type EvalStatus = z.infer<typeof EvalStatusSchema>;
 
 export const EvalModeSchema = z
-  .enum(["eval", "score", "env"])
+  .enum(["eval", "score", "env", "remote_env"])
   .openapi("EvalMode", {
     description:
-      "`eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`.",
+      "`eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`; `remote_env` executes registered environment bundles server-side against `grad-sandboxd`.",
   });
 export type EvalMode = z.infer<typeof EvalModeSchema>;
 
@@ -347,11 +389,16 @@ export const EvalRunSchema = z
     }),
     baseline_eval: nullable(EvalBaselineRefSchema),
     env: nullable(EvalEnvConfigSchema),
+    environment_id: nullable(z.string()).optional(),
+    environment_ref: nullable(z.string()).optional(),
+    environment_options: nullable(RemoteEnvironmentOptionsSchema).optional(),
     gate: nullable(EvalGateResultSchema),
     task_source: z.object({
-      kind: z.literal("dataset"),
-      dataset: SlugSchema,
+      kind: z.enum(["dataset", "environment"]),
+      dataset: z.string(),
       version: z.number().int().min(0),
+      environment_id: nullable(z.string()).optional(),
+      environment_ref: nullable(z.string()).optional(),
     }),
     rubric: z.array(EvalRubricItemSchema),
     samples: z

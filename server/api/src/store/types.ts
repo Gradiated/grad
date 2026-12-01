@@ -9,6 +9,8 @@ import type {
   Checkpoint,
   Dataset,
   DatasetRecord,
+  EnvironmentFormat,
+  EnvironmentTaskMeta,
   EvalBaselineRef,
   EvalEnvConfig,
   EvalGateResult,
@@ -23,6 +25,7 @@ import type {
   MetricPoint,
   Modality,
   RecipeKind,
+  RemoteEnvironmentOptions,
   ResolvedRunConfig,
   RunStatus,
   Secret,
@@ -852,11 +855,14 @@ export interface EvalDomain {
   baseline: string | null;
   baseline_eval: EvalBaselineRef | null;
   env: EvalEnvConfig | null;
+  environment_id: string | null;
+  environment_ref: string | null;
+  environment_options: RemoteEnvironmentOptions | null;
   gate: EvalGateResult | null;
   last_output_at: string | null;
-  dataset_id: string;
-  dataset_name: string;
-  dataset_version: number;
+  dataset_id: string | null;
+  dataset_name: string | null;
+  dataset_version: number | null;
   rubric: EvalRubricItem[];
   /** `score`: `dataset.score()` grades the records' own outputs (model `record`). */
   mode: EvalMode;
@@ -985,8 +991,14 @@ export interface EvalRepository {
         | "total_cost_usd"
         | "scored_dataset_version"
         | "last_output_at"
+        | "environment_id"
+        | "environment_ref"
+        | "environment_options"
       > & {
         totalOutputs: number;
+        environment_id?: string | null | undefined;
+        environment_ref?: string | null | undefined;
+        environment_options?: RemoteEnvironmentOptions | null | undefined;
       },
   ): Promise<EvalRecord>;
   get(workspaceId: string, id: string): Promise<EvalRecord | null>;
@@ -1421,9 +1433,55 @@ export interface MediaRepository {
   getMany(workspaceId: string, ids: readonly string[]): Promise<MediaRecord[]>;
 }
 
+export interface EnvironmentRecord {
+  id: string;
+  workspace_id: string;
+  name: string;
+  version: string;
+  format: EnvironmentFormat;
+  bundle_key: string;
+  bundle_sha256: string;
+  bundle_bytes: number;
+  task_count: number;
+  tasks_meta: EnvironmentTaskMeta[];
+  default_spec: Record<string, unknown>;
+  requires_compose: boolean;
+  created_at: string;
+  deleted_at: string | null;
+}
+
+export interface EnvironmentRepository {
+  create(input: {
+    id: string;
+    workspaceId: string;
+    name: string;
+    version?: string | undefined;
+    format: EnvironmentFormat;
+    bundleKey: string;
+    bundleSha256: string;
+    bundleBytes: number;
+    taskCount: number;
+    tasksMeta: EnvironmentTaskMeta[];
+    defaultSpec: Record<string, unknown>;
+    requiresCompose: boolean;
+  }): Promise<EnvironmentRecord>;
+  get(workspaceId: string, ref: string): Promise<EnvironmentRecord | null>;
+  getById(id: string): Promise<EnvironmentRecord | null>;
+  list(
+    workspaceId: string,
+    filter: { name?: string | undefined; q?: string | undefined },
+    page: PageRequest,
+  ): Promise<Page<EnvironmentRecord>>;
+  softDelete(
+    workspaceId: string,
+    ref: string,
+  ): Promise<EnvironmentRecord | null>;
+}
+
 export interface Repositories {
   apiKeys: ApiKeyRepository;
   datasets: DatasetRepository;
+  environments: EnvironmentRepository;
   jobs: JobRepository;
   imports: ImportJobRepository;
   runs: RunRepository;

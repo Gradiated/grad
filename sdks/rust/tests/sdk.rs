@@ -1810,7 +1810,7 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
     let c = client(&srv.url);
     let req = PlanEvalRequest {
         models: vec!["cand@1".into()],
-        dataset: "calc-holdout".into(),
+        dataset: Some("calc-holdout".into()),
         env: Some(EvalEnvConfig {
             name: "calc_env:env".into(),
             max_turns: 4,
@@ -1997,4 +1997,121 @@ async fn models_get_and_datasets_count_and_from_benchmark() {
         srv.last("GET", "/v1/artifact-imports").unwrap().query(),
         "status=completed"
     );
+}
+
+#[tokio::test]
+async fn environments_crud_and_pack_dir() {
+    let env_json = json!({
+        "id": "env_0123456789abcdef01234567",
+        "workspace_id": "ws_test",
+        "name": "coding-bench",
+        "version": "v1",
+        "format": "harbor",
+        "bundle_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bundle_bytes": 512,
+        "task_count": 1,
+        "tasks_meta": [
+            {
+                "name": "task-1",
+                "instruction_summary": "Fix the bug",
+                "timeout_s": 600,
+                "cpus": 2,
+                "memory_mb": 2048,
+                "requires_compose": false
+            }
+        ],
+        "default_spec": {"network": "none"},
+        "requires_compose": false,
+        "created_at": "2026-11-30T00:00:00Z"
+    });
+    let env_with_url = {
+        let mut v = env_json.clone();
+        v["bundle_url"] = json!("https://s3.example/bundle.tar.gz");
+        v
+    };
+    let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("POST", "/v1/environments") => Reply::json(201, env_json.clone()),
+        ("GET", "/v1/environments") => Reply::json(
+            200,
+            json!({"data": [env_json.clone()], "next_cursor": null}),
+        ),
+        ("GET", "/v1/environments/coding-bench%40v1") => {
+            if r.query().contains("include_bundle_url=true") {
+                Reply::json(200, env_with_url.clone())
+            } else {
+                Reply::json(200, env_json.clone())
+            }
+        }
+        ("DELETE", "/v1/environments/env_0123456789abcdef01234567") => Reply::json(
+            200,
+            json!({"id": "env_0123456789abcdef01234567", "deleted": true}),
+        ),
+        _ => Reply::problem(404, "not_found", "nope"),
+    });
+
+    // Pack a temporary directory and verify ignored dirs + symlink escape rejection
+    let tmp = std::env::temp_dir().join(format!("grad-sdk-env-pack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let env_dir = tmp.join("env");
+    std::fs::create_dir_all(env_dir.join("environment")).unwrap();
+    std::fs::create_dir_all(env_dir.join(".git")).unwrap();
+    std::fs::write(env_dir.join("task.toml"), "[environment]\ncpus = 2\n").unwrap();
+    std::fs::write(env_dir.join("environment/Dockerfile"), "FROM python:3.12\n").unwrap();
+    std::fs::write(env_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    let packed = pack_environment_dir(&env_dir).unwrap();
+    assert!(!packed.is_empty());
+
+    let c = client(&srv.url);
+    let created = c
+        .environments()
+        .create(&CreateEnvironmentRequest {
+            name: "coding-bench".into(),
+            version: Some("v1".into()),
+            format: Some(EnvironmentFormat::Harbor),
+            bundle_tar_gz_b64: "H4sIAAAAAAAA/w==".into(),
+            default_spec: Some(std::collections::BTreeMap::from([(
+                "network".into(),
+                json!("none"),
+            )])),
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.id, "env_0123456789abcdef01234567");
+    assert_eq!(created.task_count, 1);
+
+    let page = c
+        .environments()
+        .list(
+            &EnvironmentFilter {
+                name: Some("coding-bench".into()),
+                q: Some("coding".into()),
+            },
+            &ListParams {
+                limit: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.data.len(), 1);
+    assert_eq!(
+        srv.last("GET", "/v1/environments").unwrap().query(),
+        "name=coding-bench&q=coding&limit=10"
+    );
+
+    let got = c.environments().get("coding-bench@v1", true).await.unwrap();
+    assert_eq!(
+        got.bundle_url.as_deref(),
+        Some("https://s3.example/bundle.tar.gz")
+    );
+
+    let del = c
+        .environments()
+        .delete("env_0123456789abcdef01234567")
+        .await
+        .unwrap();
+    assert!(del.deleted);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

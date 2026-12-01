@@ -217,14 +217,17 @@ type EvalParams struct {
 	BaselineEval *EvalBaselineRef
 	Gate         *EvalGateInput
 	Env          *EvalEnvConfig
-	// Dataset supplies the tasks (required): a *Dataset or DatasetName("name").
+	// Dataset supplies the tasks (required unless Environment is set): a *Dataset or DatasetName("name").
 	Dataset        DatasetRef
 	DatasetVersion int
-	Rubric         Rubric
-	Samples        int
-	Temperature    *float64
-	MaxTokens      int
-	Limit          int
+	// Environment runs a server-side remote environment eval (`env_...`, `name@version`, or `name@latest`).
+	Environment        string
+	EnvironmentOptions *generated.RemoteEnvironmentOptions
+	Rubric             Rubric
+	Samples            int
+	Temperature        *float64
+	MaxTokens          int
+	Limit              int
 	// PassThreshold defaults to 1.0 for binary checks, 0.5 otherwise (server-resolved).
 	PassThreshold *float64
 	// IdempotencyKey makes a retried Create return the eval the first call created.
@@ -232,14 +235,22 @@ type EvalParams struct {
 }
 
 func (p EvalParams) wire() (*generated.PlanEvalRequest, map[string]ScorerFunc, error) {
-	if p.Dataset == nil || p.Dataset.datasetName() == "" {
-		return nil, nil, errors.New(`grad: EvalParams.Dataset is required (a *Dataset or grad.DatasetName("name"))`)
+	dataset := ""
+	if p.Dataset != nil {
+		dataset = p.Dataset.datasetName()
+	}
+	if dataset != "" && p.Environment != "" {
+		return nil, nil, errors.New("grad: pass either EvalParams.Dataset or EvalParams.Environment, not both")
+	}
+	if dataset == "" && p.Environment == "" {
+		return nil, nil, errors.New(`grad: EvalParams.Dataset is required (a *Dataset or grad.DatasetName("name")) unless EvalParams.Environment is set`)
 	}
 	items, local, err := p.Rubric.wire()
 	if err != nil {
 		return nil, nil, err
 	}
-	req := &generated.PlanEvalRequest{Dataset: p.Dataset.datasetName(), Name: optString(p.Name), Models: p.Models, Baseline: optString(p.Baseline),
+	req := &generated.PlanEvalRequest{Dataset: optString(dataset), Environment: optString(p.Environment), EnvironmentOptions: p.EnvironmentOptions,
+		Name: optString(p.Name), Models: p.Models, Baseline: optString(p.Baseline),
 		BaselineEval: p.BaselineEval, Gate: p.Gate, Env: p.Env, DatasetVersion: optInt(p.DatasetVersion),
 		Rubric: items, Samples: optInt(p.Samples), Temperature: p.Temperature, MaxTokens: optInt(p.MaxTokens), Limit: optInt(p.Limit),
 		PassThreshold: p.PassThreshold}

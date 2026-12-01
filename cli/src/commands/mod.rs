@@ -4,6 +4,7 @@ pub mod artifacts;
 pub mod auth;
 pub mod data;
 pub mod doctor;
+pub mod envs;
 pub mod eval;
 pub mod sources;
 pub mod train;

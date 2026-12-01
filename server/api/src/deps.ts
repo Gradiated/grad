@@ -149,6 +149,11 @@ export interface AppDependencies {
    * (false: evals → inference_unavailable). The API makes no model calls.
    */
   inferenceConfigured: boolean;
+  /**
+   * GRAD_SANDBOX_URL is set, so eval workers can run remote environments
+   * against grad-sandboxd (false: remote env evals → 501 sandbox_unavailable).
+   */
+  sandboxConfigured?: boolean | undefined;
   settings: AppSettings;
   /** Null or absent when GRAD_SECRETS_KEY is unset (secret writes → 501). */
   secrets?: SecretsCipher | null | undefined;

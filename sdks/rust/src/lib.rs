@@ -308,6 +308,10 @@ impl Client {
     pub fn datasets(&self) -> Datasets<'_> {
         Datasets { c: self }
     }
+    /// Versioned Harbor and sandbox environment registry (`/v1/environments`).
+    pub fn environments(&self) -> Environments<'_> {
+        Environments { c: self }
+    }
     pub fn imports(&self) -> Imports<'_> {
         Imports { c: self }
     }

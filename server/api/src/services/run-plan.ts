@@ -158,8 +158,8 @@ export const createRunPlanner = (
       assertNonEmptyPlan(evalPlan);
       pinned.push({
         name: names[i] as string,
-        dataset: evalPlan.dataset.dataset.name,
-        dataset_version: evalPlan.dataset.version.version,
+        dataset: evalPlan.dataset!.dataset.name,
+        dataset_version: evalPlan.dataset!.version.version,
         rubric: evalPlan.rubric,
         limit: spec.limit ?? null,
       });
