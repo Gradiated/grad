@@ -473,12 +473,20 @@ class ActionableHintsAndReprTests(unittest.TestCase):
         def fake_push(name: str, body: dict, **kwargs: object) -> dict:
             pushed_bodies.append(body)
             if "upload_id" in body:
-                raise ValidationError(422, "unknown_field", "Validation error", "body: unknown fields 'upload_id', 'format'")
+                raise ValidationError(
+                    status=422,
+                    code="unknown_field",
+                    title="Validation error",
+                    detail="body: unknown fields 'upload_id', 'format'",
+                    request_id=None,
+                    method="POST",
+                    url="https://api.gradiated.com/v1/datasets/legacy-ds/records",
+                )
             return {"id": "ds_1", "name": name, "version": len(pushed_bodies) - 1, "record_count": 3}
 
         wire.push_dataset_records.side_effect = fake_push
         transport = mock.Mock(timeout=30.0)
-        client = mock.Mock(_transport=transport, _wire=wire)
+        client = mock.Mock(_transport=transport, wire=wire)
         from grad._resources import Datasets
 
         ds_res = Datasets(client)
