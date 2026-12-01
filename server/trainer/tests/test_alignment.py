@@ -169,7 +169,7 @@ class AlignmentTests(unittest.TestCase):
     # Per turn: does the next prompt extend the trajectory? (Otherwise it resets.)
     MERGES = {
         ("qwen3@3", True): [True, True],  # reasoning after the last user query is kept
-        ("qwen3@3", False): [False, False],  # the generation prompt's empty <think> block is dropped from history
+        ("qwen3@3", False): [True, True],  # empty <think> prefix from generation prompt is reused (reset=False)
         # The first generation prompt's empty thought channel is dropped from history; later turns
         # continue the model's turn after the tool response, with no channel to drop.
         ("gemma4@1", False): [False, True],
@@ -178,7 +178,7 @@ class AlignmentTests(unittest.TestCase):
     def test_a_canonical_tool_conversation_extends_token_for_token(self) -> None:
         """§5.3 test 1: the trajectory decodes to the full conversation's render, each delta is
         the rest of the render tokenized, the parsed messages are the conversation's, and only
-        the templates that rewrite a tool loop's history reset (thinking off: Qwen3, Gemma 4)."""
+        the templates that rewrite a tool loop's history reset (thinking off: Gemma 4 turn 1)."""
         for revision in FAMILIES:
             for thinking in (True, False):
                 with self.subTest(revision=revision, thinking=thinking):
@@ -187,7 +187,22 @@ class AlignmentTests(unittest.TestCase):
                     tokens, resets, parsed, _ = rollout(revision, thinking=thinking)
                     merges = self.MERGES.get((revision, thinking), [True, True])
                     self.assertEqual(resets, [not m for m in merges])
-                    final = render(revision, ref[:5], thinking=thinking) + canonical_turn(revision, ref, 5, thinking=thinking)
+                    if revision == "qwen3@3" and not thinking:
+                        # Prefix reuse preserves the generation prompt's empty <think> block on prior tool turns.
+                        final = (
+                            render_chat(
+                                [{**m, "train": False} for m in ref[:5]],
+                                tools=TOOLS,
+                                thinking="off",
+                                preserve_thinking=True,
+                                add_generation_prompt=True,
+                                enable_thinking=False,
+                                template_revision=revision,
+                            ).text
+                            + canonical_turn(revision, ref, 5, thinking=thinking)
+                        )
+                    else:
+                        final = render(revision, ref[:5], thinking=thinking) + canonical_turn(revision, ref, 5, thinking=thinking)
                     self.assertEqual(decode_raw(tok, tokens), final)
                     if all(merges):
                         # Turn boundaries all sit at special tokens, so the whole trajectory is the

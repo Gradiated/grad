@@ -3,7 +3,7 @@
 //! [`OpFuture::result`] long-polls the trainer's finished ops (docs/TRAINER_API.md).
 
 use reqwest::Method;
-use serde::de::DeserializeOwned;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
@@ -978,6 +978,141 @@ pub struct TrainerOptions {
     pub idempotency_key: Option<String>,
 }
 
+/// Options for [`TrainerSession::endpoint`] and [`Snapshot::endpoint`].
+#[derive(Debug, Clone, Default)]
+pub struct EndpointOptions {
+    /// Optional snapshot seq to bind the token to (`None` samples the trainer's live lane).
+    pub snapshot_seq: Option<i64>,
+    /// Scoped token lifetime in seconds (`60..=86400`, default `3600`).
+    pub ttl_s: Option<i64>,
+    /// Default thinking mode (`"auto"`, `"on"`, or `"off"`).
+    pub thinking: Option<String>,
+    /// Default `preserve_thinking` flag on multi-turn continuations.
+    pub preserve_thinking: Option<bool>,
+}
+
+/// Scoped server-side OpenAI + Anthropic sampling endpoint bound to a trainer or snapshot.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TrainerEndpoint {
+    pub trainer_id: String,
+    pub snapshot_seq: Option<i64>,
+    pub openai_base_url: String,
+    pub anthropic_base_url: String,
+    #[serde(rename = "token")]
+    pub api_key: String,
+    pub expires_at: String,
+}
+
+/// One decoded contiguous token segment captured on the trainer's OpenAI/Anthropic endpoint.
+#[derive(Debug, Clone)]
+pub struct DecodedSessionSegment {
+    pub tokens: Vec<i32>,
+    pub weights: Vec<f32>,
+    pub sampling_logprobs: Vec<f32>,
+    pub turn_ids: Vec<i32>,
+    pub media: Vec<MediaItem>,
+}
+
+/// Token and cost totals for one captured session trajectory.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionTrajectoryUsage {
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cost_usd: f64,
+}
+
+/// Token-aligned trajectory captured automatically from OpenAI/Anthropic endpoint turns.
+#[derive(Debug, Clone)]
+pub struct DecodedSessionTrajectory {
+    pub rollout_id: String,
+    pub session_id: String,
+    pub messages: Vec<Value>,
+    pub tools: Option<Vec<Value>>,
+    pub segments: Vec<DecodedSessionSegment>,
+    pub turns: i64,
+    pub finish_reason: String,
+    pub policy: Map<String, Value>,
+    pub sampling: Map<String, Value>,
+    pub usage: SessionTrajectoryUsage,
+    pub metrics: HashMap<String, f64>,
+}
+
+#[derive(Deserialize)]
+struct WireSessionSegment {
+    tokens: Tensor,
+    weights: Tensor,
+    sampling_logprobs: Tensor,
+    turn_ids: Tensor,
+    #[serde(default)]
+    media: Vec<MediaItem>,
+}
+
+#[derive(Deserialize)]
+struct WireSessionTrajectory {
+    rollout_id: String,
+    session_id: String,
+    #[serde(default)]
+    messages: Vec<Value>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    segments: Vec<WireSessionSegment>,
+    turns: i64,
+    finish_reason: String,
+    #[serde(default)]
+    policy: Map<String, Value>,
+    #[serde(default)]
+    sampling: Map<String, Value>,
+    #[serde(default)]
+    usage: SessionTrajectoryUsage,
+    #[serde(default)]
+    metrics: HashMap<String, f64>,
+}
+
+#[derive(Deserialize)]
+struct WireSessionsResponse {
+    data: Vec<WireSessionTrajectory>,
+}
+
+#[derive(Deserialize)]
+struct WireClearSessionsResponse {
+    cleared: i64,
+}
+
+fn resolve_endpoint_url(base_url: &str, raw: String) -> String {
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        raw
+    } else {
+        format!("{}{}", base_url.trim_end_matches('/'), raw)
+    }
+}
+
+fn decode_session_trajectory(w: WireSessionTrajectory) -> Result<DecodedSessionTrajectory> {
+    let mut segments = Vec::with_capacity(w.segments.len());
+    for s in w.segments {
+        segments.push(DecodedSessionSegment {
+            tokens: decode_int32(&s.tokens)?,
+            weights: decode_float32(&s.weights)?,
+            sampling_logprobs: decode_float32(&s.sampling_logprobs)?,
+            turn_ids: decode_int32(&s.turn_ids)?,
+            media: s.media,
+        });
+    }
+    Ok(DecodedSessionTrajectory {
+        rollout_id: w.rollout_id,
+        session_id: w.session_id,
+        messages: w.messages,
+        tools: w.tools,
+        segments,
+        turns: w.turns,
+        finish_reason: w.finish_reason,
+        policy: w.policy,
+        sampling: w.sampling,
+        usage: w.usage,
+        metrics: w.metrics,
+    })
+}
+
 /// Optional settings for [`TrainerSession::save_state_with`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SaveStateOptions {
@@ -1414,6 +1549,55 @@ impl<'c> TrainerSession<'c> {
     pub async fn snapshots(&self) -> Result<Vec<SnapshotInfo>> {
         let page: Page<SnapshotInfo> = self.c.t().json(Req::get(self.path("snapshots"))).await?;
         Ok(page.data)
+    }
+
+    /// Mints a scoped server-side OpenAI + Anthropic sampling endpoint bound to this trainer (or snapshot).
+    pub async fn endpoint(&self, o: &EndpointOptions) -> Result<TrainerEndpoint> {
+        let mut body = Map::new();
+        if let Some(seq) = o.snapshot_seq {
+            body.insert("snapshot_seq".into(), json!(seq));
+        }
+        if let Some(ttl_s) = o.ttl_s {
+            body.insert("ttl_s".into(), json!(ttl_s));
+        }
+        if let Some(thinking) = &o.thinking {
+            body.insert("thinking".into(), json!(thinking));
+        }
+        if let Some(preserve) = o.preserve_thinking {
+            body.insert("preserve_thinking".into(), json!(preserve));
+        }
+        let mut ep: TrainerEndpoint = self
+            .c
+            .t()
+            .json(Req::post(self.path("endpoint-tokens")).json(Value::Object(body)))
+            .await?;
+        ep.openai_base_url = resolve_endpoint_url(self.c.base_url(), ep.openai_base_url);
+        ep.anthropic_base_url = resolve_endpoint_url(self.c.base_url(), ep.anthropic_base_url);
+        Ok(ep)
+    }
+
+    /// Fetches recorded token-aligned trajectories captured on this trainer's server-side endpoint.
+    pub async fn trajectories(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<DecodedSessionTrajectory>> {
+        let path = match session_id {
+            Some(sid) => self.path(&format!("sessions/{}/trajectories", seg(sid))),
+            None => self.path("sessions"),
+        };
+        let resp: WireSessionsResponse = self.c.t().json(Req::get(path)).await?;
+        resp.data.into_iter().map(decode_session_trajectory).collect()
+    }
+
+    /// Clears recorded endpoint session trajectories (all sessions, or one `session_id`).
+    pub async fn clear_sessions(&self, session_id: Option<&str>) -> Result<i64> {
+        let path = match session_id {
+            Some(sid) => self.path(&format!("sessions/{}", seg(sid))),
+            None => self.path("sessions"),
+        };
+        let resp: WireClearSessionsResponse =
+            self.c.t().json(Req::new(Method::DELETE, path)).await?;
+        Ok(resp.cleared)
     }
 
     /// One AdamW step on the pending gradients.
@@ -2208,6 +2392,26 @@ impl<'s> Snapshot<'s> {
         Ok(SampleStream::from_lane(self.session, op_id, fut))
     }
 
+    /// Mints a scoped server-side OpenAI + Anthropic sampling endpoint bound to this snapshot.
+    pub async fn endpoint(&self, o: &EndpointOptions) -> Result<TrainerEndpoint> {
+        let mut opts = o.clone();
+        opts.snapshot_seq = Some(self.seq);
+        self.session.endpoint(&opts).await
+    }
+
+    /// Fetches recorded token-aligned trajectories for this snapshot's trainer.
+    pub async fn trajectories(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<DecodedSessionTrajectory>> {
+        self.session.trajectories(session_id).await
+    }
+
+    /// Clears recorded endpoint session trajectories on this snapshot's trainer.
+    pub async fn clear_sessions(&self, session_id: Option<&str>) -> Result<i64> {
+        self.session.clear_sessions(session_id).await
+    }
+
     /// Releases it (idempotent): its queued samples fail `snapshot_released`.
     pub async fn release(&self) -> Result<Option<SnapshotInfo>> {
         if self.released.load(Ordering::Relaxed) {
@@ -2333,6 +2537,24 @@ impl<'c> SamplingClient<'c> {
     /// Lists pending and live snapshots.
     pub async fn snapshots(&self) -> Result<Vec<SnapshotInfo>> {
         self.session.snapshots().await
+    }
+
+    /// Mints a scoped server-side OpenAI + Anthropic sampling endpoint for this sampler.
+    pub async fn endpoint(&self, o: &EndpointOptions) -> Result<TrainerEndpoint> {
+        self.session.endpoint(o).await
+    }
+
+    /// Fetches recorded token-aligned trajectories captured on this sampler's endpoint.
+    pub async fn trajectories(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<DecodedSessionTrajectory>> {
+        self.session.trajectories(session_id).await
+    }
+
+    /// Clears recorded endpoint session trajectories on this sampler.
+    pub async fn clear_sessions(&self, session_id: Option<&str>) -> Result<i64> {
+        self.session.clear_sessions(session_id).await
     }
 
     /// Closes the sample-only trainer and releases its GPU.

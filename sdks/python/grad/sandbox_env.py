@@ -3,9 +3,9 @@
 * :class:`SandboxEnvironment`: standard multi-turn tool-calling environment executing tools
   inside an isolated :class:`~grad.sandboxes.Sandbox` per rollout.
 * :class:`HarnessEnvironment`: runs external agent CLIs (Claude Code, Codex, OpenCode,
-  Terminus, or any custom shell command) inside the sandbox, transparently tunneling
-  :class:`grad.SnapshotProxy` (for exact token-aligned RL trajectories) or any
-  :class:`grad.policies.Policy` into the sandbox.
+  Terminus, or any custom shell command) inside the sandbox, transparently wiring
+  :class:`grad.TrainerEndpoint` (for exact token-aligned RL trajectories) or a forwarding
+  proxy for any :class:`grad.policies.Policy` into the sandbox.
 """
 
 from __future__ import annotations
@@ -35,7 +35,6 @@ from .compaction import ContextCompactor
 from .environments import Action, Environment, Observation, tool_schema
 from .mcp import MCPTool
 from .policies import TurnRequest, TurnResult, info_of
-from .proxy import SnapshotProxy
 from .records import Task, Trajectory
 from .rubrics import Rubric, Scorer, combine
 from .sandboxes.base import ExecResult, Sandbox, SandboxError, SandboxProvider, SandboxSpec
@@ -693,8 +692,8 @@ class _PolicyProxy:
 class HarnessEnvironment(SandboxEnvironment):
     """Run an external agent CLI (Claude Code, Codex, OpenCode, Terminus, ...) inside a :class:`Sandbox`.
 
-    Starts a local :class:`grad.SnapshotProxy` (for :class:`grad.Trainer` / :class:`grad.Snapshot`,
-    capturing exact token-aligned :class:`grad.TokenSegment` trajectories) or a forwarding proxy
+    Starts a server-side :class:`grad.TrainerEndpoint` (for :class:`grad.Trainer` / :class:`grad.Snapshot`,
+    capturing exact token-aligned :class:`grad.TokenSegment` trajectories) or a local forwarding proxy
     (for :class:`grad.policies.OpenAI` and other policies), exposes it inside the sandbox via
     :meth:`Sandbox.expose_proxy`, injects ``OPENAI_BASE_URL`` / ``ANTHROPIC_BASE_URL`` /
     ``OPENAI_API_KEY`` / ``ANTHROPIC_API_KEY`` / ``GRAD_PROMPT``, executes ``agent_cmd``,
@@ -800,14 +799,14 @@ class HarnessEnvironment(SandboxEnvironment):
         token = f"grad_sbx_{secrets.token_hex(16)}"
 
         with _policy_scope(policy) as scoped_policy:
-            if _is_snapshot_like(scoped_policy):
-                proxy: Any = SnapshotProxy(
-                    scoped_policy,
-                    auth_token=token,
+            endpoint: Any = None
+            proxy: Any = None
+            if _is_snapshot_like(scoped_policy) and callable(getattr(scoped_policy, "endpoint", None)):
+                endpoint = scoped_policy.endpoint(
                     thinking=thinking,
                     preserve_thinking=preserve_thinking,
-                    default_max_tokens=max_tokens,
                 )
+                api_key = str(endpoint.api_key)
                 model_id = str(getattr(scoped_policy.trainer, "model", "") or f"snapshot:{scoped_policy.seq}")
             else:
                 proxy = _PolicyProxy(
@@ -818,20 +817,36 @@ class HarnessEnvironment(SandboxEnvironment):
                     top_p=top_p,
                     metadata=metadata,
                 )
+                api_key = token
                 model_id = str(getattr(scoped_policy, "model", None) or getattr(scoped_policy, "label", "grad-model"))
 
             sandbox: Sandbox | None = None
             try:
-                with proxy:
+                ctx = endpoint if endpoint is not None else proxy
+                with ctx:
                     sandbox = self.setup(task, rid)
-                    sandbox_base = sandbox.expose_proxy(proxy.base_url, token=token).rstrip("/")
+                    if endpoint is not None:
+                        oai_raw = str(endpoint.openai_base_url).rstrip("/")
+                        ant_raw = str(endpoint.anthropic_base_url).rstrip("/")
+                        if oai_raw.endswith("/openai/v1") and ant_raw.endswith("/anthropic") and oai_raw[:-10] == ant_raw[:-10]:
+                            sandbox_root = sandbox.expose_proxy(oai_raw[:-10], token=api_key).rstrip("/")
+                            openai_base = f"{sandbox_root}/openai/v1"
+                            anthropic_base = f"{sandbox_root}/anthropic"
+                        else:
+                            openai_base = sandbox.expose_proxy(oai_raw, token=api_key).rstrip("/")
+                            anthropic_base = sandbox.expose_proxy(ant_raw, token=api_key).rstrip("/")
+                    else:
+                        sandbox_base = sandbox.expose_proxy(proxy.base_url, token=api_key).rstrip("/")
+                        openai_base = f"{sandbox_base}/v1"
+                        anthropic_base = sandbox_base
+
                     prompt_text = self._prompt_text(task)
                     env_vars: dict[str, str] = {
                         **self.agent_env,
-                        "OPENAI_BASE_URL": f"{sandbox_base}/v1",
-                        "OPENAI_API_KEY": token,
-                        "ANTHROPIC_BASE_URL": sandbox_base,
-                        "ANTHROPIC_API_KEY": token,
+                        "OPENAI_BASE_URL": openai_base,
+                        "OPENAI_API_KEY": api_key,
+                        "ANTHROPIC_BASE_URL": anthropic_base,
+                        "ANTHROPIC_API_KEY": api_key,
                         "GRAD_MODEL": model_id,
                         "GRAD_API_FORMAT": self.api_format,
                         "GRAD_PROMPT": prompt_text,
@@ -842,7 +857,15 @@ class HarnessEnvironment(SandboxEnvironment):
 
                     cmd = self._resolve_agent_cmd(task)
                     exec_res = sandbox.exec(cmd, env=env_vars, timeout_s=effective_timeout)
-                    captured: list[Trajectory] = list(proxy.trajectories())
+                    if endpoint is not None:
+                        captured = list(endpoint.trajectories(rid))
+                        if captured:
+                            with contextlib.suppress(Exception):
+                                endpoint.clear_sessions(rid)
+                        else:
+                            captured = list(endpoint.trajectories())
+                    else:
+                        captured = list(proxy.trajectories())
 
                     if captured:
                         traj: Trajectory = max(captured, key=lambda t: (len(t.segments), t.turns, len(t.messages)))

@@ -18,7 +18,7 @@ import httpx
 import _fakes  # noqa: F401
 from _fakes import json_reply, make_client
 from test_env_evals import FakeEnvEvalServer
-from test_proxy import FakeProxySnapshot
+from test_trainer_endpoint import FakeEndpointSnapshot
 from test_rollouts import CalcPolicy
 from test_trainers import FakeTrainerServer, f32, i32
 
@@ -401,7 +401,7 @@ class InspectAIIntegrationTests(unittest.TestCase):
                 grad_model("plain-model-without-url")
 
             # Dict-shaped messages/tools, unparsed sample, and unknown finish_reason
-            snap = FakeProxySnapshot()
+            snap = FakeEndpointSnapshot()
             snap.replies = [
                 SampleResult(
                     results=[

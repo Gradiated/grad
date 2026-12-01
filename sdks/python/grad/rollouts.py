@@ -30,27 +30,251 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import ipaddress
+
 import httpx
 
-from .proxy import (
-    MAX_BODY_BYTES,
-    SnapshotProxy,
-    _anthropic_to_openai_messages,
-    _anthropic_to_openai_tools,
-    _extract_text,
-    _is_ipv6_host,
-    _is_loopback_host,
-    _is_valid_loopback_host_header,
-    _normalize_openai_message,
-    _normalize_openai_tools,
-    _normalize_tool_call,
-    _ProxyHTTPError,
-)
 from .records import PreferencePair, Trajectory
 
 if TYPE_CHECKING:
     from .client import Grad
-    from .trainers import Snapshot
+    from .trainers import Snapshot, TrainerEndpoint
+
+MAX_BODY_BYTES = 16 * 1024 * 1024
+
+
+class _ProxyHTTPError(Exception):
+    def __init__(self, status: int, message: str, *, error_type: str = "invalid_request_error", code: str | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.error_type = error_type
+        self.code = code or error_type
+
+
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().strip("[]").lower()
+    if cleaned == "localhost" or cleaned.endswith(".localhost"):
+        return True
+    if not cleaned:
+        return False
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_ipv6_host(host: str) -> bool:
+    cleaned = host.strip().strip("[]")
+    try:
+        return ipaddress.ip_address(cleaned).version == 6
+    except ValueError:
+        return False
+
+
+def _is_valid_loopback_host_header(raw_host: str | None) -> bool:
+    if not raw_host:
+        return False
+    value = raw_host.strip()
+    if not value or any(ch.isspace() or ch in "/\\@?#" for ch in value):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{value}")
+        parsed.port
+    except ValueError:
+        return False
+    if not parsed.hostname or parsed.path or parsed.query or parsed.fragment:
+        return False
+    return _is_loopback_host(parsed.hostname)
+
+
+def _extract_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping):
+                if item.get("type") in (None, "text", "output_text", "input_text") and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif isinstance(item.get("content"), str) and "text" not in item:
+                    parts.append(item["content"])
+        return "".join(parts)
+    return str(content)
+
+
+def _has_media_parts(content: Any) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(item, Mapping) and item.get("type") in ("image_url", "input_audio")
+        for item in content
+    )
+
+
+def _normalize_tool_call(raw: Mapping[str, Any]) -> dict[str, Any]:
+    fn_raw = raw.get("function")
+    fn = dict(fn_raw) if isinstance(fn_raw, Mapping) else {}
+    args = fn.get("arguments", "{}")
+    if not isinstance(args, str):
+        args = json.dumps(args, sort_keys=True)
+    call_id = raw.get("id")
+    return {
+        "id": str(call_id) if call_id else f"call_{uuid.uuid4().hex[:12]}",
+        "type": str(raw.get("type") or "function"),
+        "function": {"name": str(fn.get("name") or ""), "arguments": args},
+    }
+
+
+def _normalize_openai_message(raw: Mapping[str, Any]) -> dict[str, Any]:
+    role = raw.get("role")
+    if not isinstance(role, str) or not role:
+        raise _ProxyHTTPError(400, "Each message must include a non-empty string 'role'.")
+    if role == "developer":
+        role = "system"
+    raw_content = raw.get("content")
+    content: Any = copy.deepcopy(raw_content) if _has_media_parts(raw_content) else _extract_text(raw_content)
+    msg: dict[str, Any] = {"role": role, "content": content}
+    if raw.get("name") is not None:
+        msg["name"] = str(raw["name"])
+    if raw.get("tool_call_id") is not None:
+        msg["tool_call_id"] = str(raw["tool_call_id"])
+    if raw.get("is_error") is True:
+        msg["is_error"] = True
+    if raw.get("reasoning_content") is not None:
+        msg["reasoning_content"] = str(raw["reasoning_content"])
+    raw_calls = raw.get("tool_calls")
+    if isinstance(raw_calls, list) and raw_calls:
+        msg["tool_calls"] = [_normalize_tool_call(tc) for tc in raw_calls if isinstance(tc, Mapping)]
+    return msg
+
+
+def _normalize_openai_tools(raw_tools: Any) -> list[dict[str, Any]] | None:
+    if raw_tools is None:
+        return None
+    if not isinstance(raw_tools, list):
+        raise _ProxyHTTPError(400, "'tools' must be a list of tool definitions.")
+    if not raw_tools:
+        return None
+    out: list[dict[str, Any]] = []
+    for item in raw_tools:
+        if not isinstance(item, Mapping):
+            raise _ProxyHTTPError(400, "Each entry in 'tools' must be an object.")
+        out.append(copy.deepcopy(dict(item)))
+    return out
+
+
+def _anthropic_to_openai_messages(body: Mapping[str, Any]) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    system = body.get("system")
+    if isinstance(system, str) and system:
+        messages.append({"role": "system", "content": system})
+    elif isinstance(system, list):
+        sys_parts = [
+            b if isinstance(b, str) else str(b.get("text") or "")
+            for b in system
+            if isinstance(b, str) or (isinstance(b, Mapping) and b.get("type") in (None, "text") and isinstance(b.get("text"), str))
+        ]
+        if sys_parts:
+            messages.append({"role": "system", "content": "\n".join(sys_parts)})
+    raw_messages = body.get("messages")
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise _ProxyHTTPError(400, "'messages' must be a non-empty list.")
+    for item in raw_messages:
+        if not isinstance(item, Mapping):
+            raise _ProxyHTTPError(400, "Each entry in 'messages' must be an object.")
+        role = item.get("role")
+        content = item.get("content")
+        if role not in ("user", "assistant"):
+            raise _ProxyHTTPError(400, f"Unsupported Anthropic message role {role!r}; expected 'user' or 'assistant'.")
+        if isinstance(content, str):
+            messages.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            raise _ProxyHTTPError(400, "Message 'content' must be a string or a list of content blocks.")
+        if role == "user":
+            text_parts: list[str] = []
+            for block in content:
+                if isinstance(block, str):
+                    text_parts.append(block)
+                elif isinstance(block, Mapping):
+                    btype = block.get("type")
+                    if btype == "tool_result":
+                        if text_parts:
+                            messages.append({"role": "user", "content": "".join(text_parts)})
+                            text_parts.clear()
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": str(block.get("tool_use_id") or ""),
+                                "content": _extract_text(block.get("content")),
+                            }
+                        )
+                    elif btype == "text" or isinstance(block.get("text"), str):
+                        text_parts.append(str(block.get("text") or ""))
+            if text_parts or not messages or messages[-1]["role"] != "tool":
+                messages.append({"role": "user", "content": "".join(text_parts)})
+        else:
+            thinking_parts: list[str] = []
+            text_parts = []
+            tool_calls: list[dict[str, Any]] = []
+            for block in content:
+                if isinstance(block, str):
+                    text_parts.append(block)
+                elif isinstance(block, Mapping):
+                    btype = block.get("type")
+                    if btype == "thinking":
+                        thinking_parts.append(str(block.get("thinking") or ""))
+                    elif btype == "text":
+                        text_parts.append(str(block.get("text") or ""))
+                    elif btype == "tool_use":
+                        name = str(block.get("name") or "")
+                        raw_input = block.get("input")
+                        args_obj = dict(raw_input) if isinstance(raw_input, Mapping) else {}
+                        tool_calls.append(
+                            {
+                                "id": str(block.get("id") or f"toolu_{uuid.uuid4().hex[:16]}"),
+                                "type": "function",
+                                "function": {"name": name, "arguments": json.dumps(args_obj, sort_keys=True)},
+                            }
+                        )
+            msg: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts)}
+            if thinking_parts:
+                msg["reasoning_content"] = "\n".join(thinking_parts)
+            if tool_calls:
+                msg["tool_calls"] = tool_calls
+            messages.append(msg)
+    return messages
+
+
+def _anthropic_to_openai_tools(raw_tools: Any) -> list[dict[str, Any]] | None:
+    if raw_tools is None:
+        return None
+    if not isinstance(raw_tools, list):
+        raise _ProxyHTTPError(400, "'tools' must be a list of tool definitions.")
+    if not raw_tools:
+        return None
+    out: list[dict[str, Any]] = []
+    for item in raw_tools:
+        if not isinstance(item, Mapping):
+            raise _ProxyHTTPError(400, "Each entry in 'tools' must be an object.")
+        if item.get("type") == "function" and isinstance(item.get("function"), Mapping):
+            out.append(copy.deepcopy(dict(item)))
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            raise _ProxyHTTPError(400, "Each Anthropic tool definition requires a non-empty 'name'.")
+        schema = item.get("input_schema")
+        params = copy.deepcopy(dict(schema)) if isinstance(schema, Mapping) else {"type": "object", "properties": {}}
+        out.append(
+            {
+                "type": "function",
+                "function": {"name": name, "description": str(item.get("description") or ""), "parameters": params},
+            }
+        )
+    return out
 
 __all__ = [
     "ByoEvalReport",
@@ -646,12 +870,11 @@ class _RolloutRequestHandler(http.server.BaseHTTPRequestHandler):
         items: list[dict[str, Any]] = []
         seen: set[str] = set()
         now = int(time.time())
-        if proxy._snapshot_proxy is not None:
-            for item in proxy._snapshot_proxy._models_payload().get("data", []):
-                mid = str(item.get("id") or "")
+        if proxy._snapshot_endpoint is not None:
+            for mid in proxy._snapshot_model_ids():
                 if mid and mid not in seen:
                     seen.add(mid)
-                    items.append(item)
+                    items.append({"id": mid, "object": "model", "created": now, "owned_by": "grad"})
         for mid in proxy._gradiated_models:
             if mid not in seen:
                 seen.add(mid)
@@ -678,10 +901,13 @@ class _RolloutRequestHandler(http.server.BaseHTTPRequestHandler):
             out[key] = value
         if route_kind == "snapshot":
             out["X-Grad-Session"] = session_id
-            # Never forward user frontier keys to local SnapshotProxy
+            # Never forward user frontier keys to the trainer endpoint; inject its scoped token.
             for k in list(out):
                 if k.lower() in _AUTH_HEADER_NAMES:
                     out.pop(k, None)
+            if proxy._snapshot_endpoint is not None and proxy._snapshot_endpoint.api_key:
+                out["Authorization"] = f"Bearer {proxy._snapshot_endpoint.api_key}"
+                out["x-api-key"] = proxy._snapshot_endpoint.api_key
         elif route_kind == "gradiated" and proxy._gradiated_api_key:
             has_auth = any(k.lower() == "authorization" and out[k].strip() for k in out)
             if not has_auth or any(
@@ -798,7 +1024,7 @@ class RolloutProxy:
     """Multi-backend local OpenAI + Anthropic proxy for BYO evals, RL, and prompt optimization.
 
     Supports concurrent routing across:
-    - A live :class:`grad.Snapshot` (delegating to :class:`SnapshotProxy` for exact RL tokens & logprobs)
+    - A live :class:`grad.Snapshot` (delegating to the server-side trainer endpoint for exact RL tokens & logprobs)
     - Gradiated inference endpoints (``gradiated_base_url`` + ``gradiated_api_key``)
     - BYOK frontier pass-through (OpenAI / Anthropic / custom ``routes`` with 0% markup and key redaction)
     - Per-session or global ``system_prompt`` overrides for GEPA / prompt optimization
@@ -840,8 +1066,9 @@ class RolloutProxy:
         self._sessions: dict[str, _RecordedSession] = {}
         self._closed = False
         self._close_lock = threading.Lock()
-        self._snapshot_proxy: SnapshotProxy | None = (
-            SnapshotProxy(snapshot, host="127.0.0.1", port=0) if snapshot is not None else None
+        self._snapshot = snapshot
+        self._snapshot_endpoint: TrainerEndpoint | None = (
+            snapshot.endpoint() if snapshot is not None else None
         )
         self._http = httpx.Client(timeout=httpx.Timeout(request_timeout_s, connect=15.0))
         self._server = _RolloutHTTPServer((host, port), self)
@@ -918,15 +1145,33 @@ class RolloutProxy:
             metadata=metadata,
         )
 
+    def _snapshot_model_ids(self) -> list[str]:
+        if self._snapshot is None:
+            return []
+        ids: list[str] = []
+        trainer_model = getattr(getattr(self._snapshot, "trainer", None), "model", "") or ""
+        if trainer_model:
+            ids.append(str(trainer_model))
+        seq = getattr(self._snapshot, "seq", None)
+        if seq is not None:
+            snap_id = f"snapshot:{seq}"
+            if snap_id not in ids:
+                ids.append(snap_id)
+        return ids
+
     def _resolve_upstream(self, api_kind: str, model: str) -> tuple[str, str]:
-        if self._snapshot_proxy is not None:
-            snap_default = self._snapshot_proxy._default_model_id()
-            snap_seq = f"snapshot:{self._snapshot_proxy.snapshot.seq}"
+        if self._snapshot_endpoint is not None:
+            ids = self._snapshot_model_ids()
+            target_base = (
+                self._snapshot_endpoint.anthropic_base_url
+                if api_kind == "anthropic_messages"
+                else self._snapshot_endpoint.openai_base_url
+            )
             if self._snapshot_models:
                 if model in self._snapshot_models:
-                    return "snapshot", self._snapshot_proxy.base_url
-            elif not model or model in (snap_default, snap_seq) or model.startswith("snapshot:"):
-                return "snapshot", self._snapshot_proxy.base_url
+                    return "snapshot", target_base
+            elif not model or model in ids or model.startswith("snapshot:"):
+                return "snapshot", target_base
 
         if self._routes and model:
             best_prefix = ""
@@ -1027,8 +1272,8 @@ class RolloutProxy:
             )
             used_snapshot = state.used_snapshot
 
-        if used_snapshot and self._snapshot_proxy is not None:
-            snap_trajs = self._snapshot_proxy.trajectories(session_id=session_id)
+        if used_snapshot and self._snapshot_endpoint is not None:
+            snap_trajs = self._snapshot_endpoint.trajectories(session_id=session_id)
             if snap_trajs:
                 latest = snap_trajs[-1]
                 traj.segments = copy.deepcopy(latest.segments)
@@ -1057,8 +1302,8 @@ class RolloutProxy:
                 self._sessions.clear()
             else:
                 self._sessions.pop(session_id, None)
-        if self._snapshot_proxy is not None:
-            self._snapshot_proxy.reset_trajectories(session_id=session_id)
+        if self._snapshot_endpoint is not None:
+            self._snapshot_endpoint.clear_sessions(session_id=session_id)
 
     def close(self) -> None:
         """Stop the local proxy server and close upstream HTTP connections (idempotent)."""
@@ -1070,8 +1315,8 @@ class RolloutProxy:
         self._server.server_close()
         self._thread.join(timeout=5.0)
         self._http.close()
-        if self._snapshot_proxy is not None:
-            self._snapshot_proxy.close()
+        if self._snapshot_endpoint is not None:
+            self._snapshot_endpoint.close()
 
     def __enter__(self) -> RolloutProxy:
         return self

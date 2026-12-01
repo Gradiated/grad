@@ -92,6 +92,9 @@ class FakeTrainerServer:
         self.lane_faults: list[Any] = []
         self.released: list[int] = []
         self.waits: list[list[str]] = []
+        self.endpoint_tokens: list[dict[str, Any]] = []
+        self.session_trajectories: dict[str, list[dict[str, Any]]] = {}
+        self.endpoint_base_url: str | None = None
         self._lock = threading.Lock()
 
     def finish(self, seq: int, *, result: Any = None, error: dict[str, Any] | None = None, result_url: str | None = None) -> None:
@@ -200,6 +203,38 @@ class FakeTrainerServer:
             if (self.auto or self.finish_on_get) and op["status"] == "queued":
                 self.finish(op["seq"])
             return json_reply(op)
+        if sent.method == "POST" and path == f"/v1/trainers/{TID}/endpoint-tokens":
+            body = sent.json or {}
+            snap_seq = body.get("snapshot_seq")
+            token = f"grad_ep_fake_{len(self.endpoint_tokens) + 1}"
+            self.endpoint_tokens.append({"token": token, "body": body})
+            origin = (self.endpoint_base_url or "https://api.test").rstrip("/")
+            prefix = f"{origin}/v1/trainers/{TID}/snapshots/{snap_seq}" if snap_seq is not None else f"{origin}/v1/trainers/{TID}"
+            return json_reply(
+                {
+                    "token": token,
+                    "expires_at": "2026-12-02T00:00:00.000Z",
+                    "trainer_id": TID,
+                    "snapshot_seq": snap_seq,
+                    "openai_base_url": f"{prefix}/openai/v1",
+                    "anthropic_base_url": f"{prefix}/anthropic",
+                },
+                201,
+            )
+        if sent.method == "GET" and path == f"/v1/trainers/{TID}/sessions":
+            items = [t for ts in self.session_trajectories.values() for t in ts]
+            return json_reply({"data": items})
+        if sent.method == "GET" and path.startswith(f"/v1/trainers/{TID}/sessions/") and path.endswith("/trajectories"):
+            sid = path[len(f"/v1/trainers/{TID}/sessions/") : -len("/trajectories")]
+            return json_reply({"data": list(self.session_trajectories.get(sid, []))})
+        if sent.method == "DELETE" and path == f"/v1/trainers/{TID}/sessions":
+            count = sum(len(ts) for ts in self.session_trajectories.values())
+            self.session_trajectories.clear()
+            return json_reply({"cleared": count})
+        if sent.method == "DELETE" and path.startswith(f"/v1/trainers/{TID}/sessions/"):
+            sid = path[len(f"/v1/trainers/{TID}/sessions/") :]
+            removed = len(self.session_trajectories.pop(sid, []))
+            return json_reply({"cleared": removed})
         if sent.method == "POST" and path.startswith(f"/v1/trainers/{TID}/"):
             op_type = path.rsplit("/", 1)[1]
             body = sent.json

@@ -478,7 +478,36 @@ func (s *SampleStream) Deltas(ctx context.Context) iter.Seq2[SampleDelta, error]
 			if eventName == "" {
 				eventName = "delta"
 			}
-			if eventName == "done" || eventName == "error" {
+			if eventName == "done" {
+				return
+			}
+			if eventName == "error" {
+				var errPayload map[string]any
+				_ = json.Unmarshal([]byte(ev.Data), &errPayload)
+				code, _ := errPayload["code"].(string)
+				msg, _ := errPayload["message"].(string)
+				if code == "" {
+					code = "op_failed"
+				}
+				if msg == "" {
+					msg = ev.Data
+				}
+				details := map[string]any{}
+				for k, v := range errPayload {
+					if k != "code" && k != "message" {
+						details[k] = v
+					}
+				}
+				opCopy := *op
+				opCopy.Status = generated.TrainerOpStatusFailed
+				opCopy.Error = &generated.TrainerOpError{
+					Code:                 code,
+					Message:              msg,
+					AdditionalProperties: details,
+				}
+				opErr := newTrainerOpError(&opCopy)
+				s.Future.fail(opErr)
+				yield(SampleDelta{}, opErr)
 				return
 			}
 			if eventName != "delta" {
@@ -1064,6 +1093,216 @@ func (s *Snapshot) Sample(ctx context.Context, prompts []Prompt, o SnapshotSampl
 func (s *Snapshot) SampleStream(ctx context.Context, prompts []Prompt, o SnapshotSampleOptions) *SampleStream {
 	o.Stream = true
 	return &SampleStream{Future: s.Sample(ctx, prompts, o), trainer: s.trainer}
+}
+
+// EndpointOptions configure Trainer.Endpoint / Snapshot.Endpoint.
+type EndpointOptions struct {
+	// SnapshotSeq binds the token to a specific snapshot (nil samples the trainer's live lane).
+	SnapshotSeq *int
+	// TTLS sets the scoped token lifetime in seconds (60..86400; nil uses server default 3600).
+	TTLS *int
+	// Thinking sets the default thinking mode ("auto", "on", or "off").
+	Thinking string
+	// PreserveThinking enables preserving prior-turn thinking on multi-turn continuations.
+	PreserveThinking *bool
+}
+
+// DecodedSessionSegment is one contiguous token segment captured on the trainer endpoint.
+type DecodedSessionSegment struct {
+	Tokens           []int32
+	Weights          []float32
+	SamplingLogprobs []float32
+	TurnIDs          []int32
+	Media            []MediaItem
+}
+
+// DecodedSessionTrajectory is a token-aligned trajectory captured on the trainer endpoint.
+type DecodedSessionTrajectory struct {
+	RolloutID    string
+	SessionID    string
+	Messages     []map[string]any
+	Tools        []map[string]any
+	Segments     []DecodedSessionSegment
+	Turns        int
+	FinishReason string
+	Policy       map[string]any
+	Sampling     map[string]any
+	Usage        generated.TrainerSessionTrajectoryUsage
+	Metrics      map[string]float64
+}
+
+// TrainerEndpoint is a scoped server-side OpenAI + Anthropic sampling endpoint bound to a trainer or snapshot.
+type TrainerEndpoint struct {
+	TrainerID        string
+	SnapshotSeq      *int
+	OpenAIBaseURL    string
+	AnthropicBaseURL string
+	APIKey           string
+	ExpiresAt        string
+	trainer          *Trainer
+}
+
+// Trajectories fetches recorded token-aligned trajectories for this endpoint's trainer (all sessions if sessionID == "").
+func (e *TrainerEndpoint) Trajectories(ctx context.Context, sessionID string) ([]DecodedSessionTrajectory, error) {
+	return e.trainer.Trajectories(ctx, sessionID)
+}
+
+// ClearSessions clears recorded endpoint session trajectories (all sessions if sessionID == "").
+func (e *TrainerEndpoint) ClearSessions(ctx context.Context, sessionID string) (int, error) {
+	return e.trainer.ClearSessions(ctx, sessionID)
+}
+
+func resolveEndpointURL(baseURL, raw string) string {
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		return raw
+	}
+	return strings.TrimRight(baseURL, "/") + raw
+}
+
+func decodeSessionTrajectory(raw generated.TrainerSessionTrajectory) (DecodedSessionTrajectory, error) {
+	segs := make([]DecodedSessionSegment, len(raw.Segments))
+	for i, s := range raw.Segments {
+		toks, err := DecodeInt32(s.Tokens)
+		if err != nil {
+			return DecodedSessionTrajectory{}, err
+		}
+		wts, err := DecodeFloat32(s.Weights)
+		if err != nil {
+			return DecodedSessionTrajectory{}, err
+		}
+		lps, err := DecodeFloat32(s.SamplingLogprobs)
+		if err != nil {
+			return DecodedSessionTrajectory{}, err
+		}
+		tids, err := DecodeInt32(s.TurnIDs)
+		if err != nil {
+			return DecodedSessionTrajectory{}, err
+		}
+		segs[i] = DecodedSessionSegment{
+			Tokens:           toks,
+			Weights:          wts,
+			SamplingLogprobs: lps,
+			TurnIDs:          tids,
+			Media:            append([]MediaItem(nil), s.Media...),
+		}
+	}
+	return DecodedSessionTrajectory{
+		RolloutID:    raw.RolloutID,
+		SessionID:    raw.SessionID,
+		Messages:     raw.Messages,
+		Tools:        raw.Tools,
+		Segments:     segs,
+		Turns:        raw.Turns,
+		FinishReason: raw.FinishReason,
+		Policy:       raw.Policy,
+		Sampling:     raw.Sampling,
+		Usage:        raw.Usage,
+		Metrics:      raw.Metrics,
+	}, nil
+}
+
+// Endpoint mints a scoped server-side OpenAI + Anthropic sampling endpoint bound to this trainer (or snapshot).
+func (t *Trainer) Endpoint(ctx context.Context, opts ...EndpointOptions) (*TrainerEndpoint, error) {
+	api, err := t.c.api()
+	if err != nil {
+		return nil, err
+	}
+	req := &generated.CreateTrainerEndpointTokenRequest{}
+	for _, o := range opts {
+		if o.SnapshotSeq != nil {
+			req.SnapshotSeq = o.SnapshotSeq
+		}
+		if o.TTLS != nil {
+			req.TTLS = o.TTLS
+		}
+		if o.Thinking != "" {
+			v := generated.CreateTrainerEndpointTokenRequestThinking(o.Thinking)
+			req.Thinking = &v
+		}
+		if o.PreserveThinking != nil {
+			req.PreserveThinking = o.PreserveThinking
+		}
+	}
+	resp, err := api.CreateTrainerEndpointToken(ctx, t.ID, req)
+	if err != nil {
+		return nil, err
+	}
+	return &TrainerEndpoint{
+		TrainerID:        resp.TrainerID,
+		SnapshotSeq:      resp.SnapshotSeq,
+		OpenAIBaseURL:    resolveEndpointURL(t.c.BaseURL(), resp.OpenaiBaseURL),
+		AnthropicBaseURL: resolveEndpointURL(t.c.BaseURL(), resp.AnthropicBaseURL),
+		APIKey:           resp.Token,
+		ExpiresAt:        resp.ExpiresAt,
+		trainer:          t,
+	}, nil
+}
+
+// Trajectories fetches recorded token-aligned trajectories captured on this trainer's server-side endpoint.
+// Pass sessionID == "" to fetch all sessions.
+func (t *Trainer) Trajectories(ctx context.Context, sessionID string) ([]DecodedSessionTrajectory, error) {
+	api, err := t.c.api()
+	if err != nil {
+		return nil, err
+	}
+	var resp *generated.TrainerSessionsResponse
+	if sessionID != "" {
+		resp, err = api.GetTrainerSessionTrajectories(ctx, t.ID, sessionID)
+	} else {
+		resp, err = api.ListTrainerSessionTrajectories(ctx, t.ID, nil)
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DecodedSessionTrajectory, len(resp.Data))
+	for i, item := range resp.Data {
+		decoded, err := decodeSessionTrajectory(item)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = decoded
+	}
+	return out, nil
+}
+
+// ClearSessions clears recorded endpoint session trajectories (all sessions if sessionID == "").
+func (t *Trainer) ClearSessions(ctx context.Context, sessionID string) (int, error) {
+	api, err := t.c.api()
+	if err != nil {
+		return 0, err
+	}
+	var resp *generated.ClearTrainerSessionsResponse
+	if sessionID != "" {
+		resp, err = api.DeleteTrainerSession(ctx, t.ID, sessionID)
+	} else {
+		resp, err = api.ClearTrainerSessions(ctx, t.ID, nil)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return resp.Cleared, nil
+}
+
+// Endpoint mints a scoped server-side OpenAI + Anthropic sampling endpoint bound to this snapshot.
+func (s *Snapshot) Endpoint(ctx context.Context, opts ...EndpointOptions) (*TrainerEndpoint, error) {
+	seq, err := s.Ready(ctx)
+	if err != nil {
+		return nil, err
+	}
+	merged := make([]EndpointOptions, 0, len(opts)+1)
+	merged = append(merged, opts...)
+	merged = append(merged, EndpointOptions{SnapshotSeq: &seq})
+	return s.trainer.Endpoint(ctx, merged...)
+}
+
+// Trajectories fetches recorded token-aligned trajectories for this snapshot's trainer.
+func (s *Snapshot) Trajectories(ctx context.Context, sessionID string) ([]DecodedSessionTrajectory, error) {
+	return s.trainer.Trajectories(ctx, sessionID)
+}
+
+// ClearSessions clears recorded endpoint session trajectories on this snapshot's trainer.
+func (s *Snapshot) ClearSessions(ctx context.Context, sessionID string) (int, error) {
+	return s.trainer.ClearSessions(ctx, sessionID)
 }
 
 // Release releases the snapshot (idempotent): its queued samples fail snapshot_released.
@@ -1763,6 +2002,21 @@ func (s *SamplingClient) Snapshot(ctx context.Context) *Snapshot {
 // Snapshots lists pending and live snapshots.
 func (s *SamplingClient) Snapshots(ctx context.Context) ([]SnapshotInfo, error) {
 	return s.Trainer.Snapshots(ctx)
+}
+
+// Endpoint mints a scoped server-side OpenAI + Anthropic sampling endpoint for this sampler.
+func (s *SamplingClient) Endpoint(ctx context.Context, opts ...EndpointOptions) (*TrainerEndpoint, error) {
+	return s.Trainer.Endpoint(ctx, opts...)
+}
+
+// Trajectories fetches recorded token-aligned trajectories captured on this sampler's endpoint.
+func (s *SamplingClient) Trajectories(ctx context.Context, sessionID string) ([]DecodedSessionTrajectory, error) {
+	return s.Trainer.Trajectories(ctx, sessionID)
+}
+
+// ClearSessions clears recorded endpoint session trajectories on this sampler.
+func (s *SamplingClient) ClearSessions(ctx context.Context, sessionID string) (int, error) {
+	return s.Trainer.ClearSessions(ctx, sessionID)
 }
 
 // Close closes the sample-only trainer and releases its GPU.

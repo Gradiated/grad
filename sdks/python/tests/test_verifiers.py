@@ -27,7 +27,7 @@ from unittest import mock
 import _fakes  # noqa: F401
 from _fakes import make_client
 from test_env_evals import FakeEnvEvalServer
-from test_proxy import FakeProxySnapshot
+from test_trainer_endpoint import FakeEndpointSnapshot
 from test_rollouts import CalcPolicy
 from test_trainers import FakeTrainerServer, f32, i32
 
@@ -363,7 +363,7 @@ class VerifiersGroupRubricTests(unittest.TestCase):
 
 class VerifiersProxyRunnerTests(unittest.TestCase):
     def test_sync_custom_rollout_multiturn_continue_and_with_advantages(self) -> None:
-        snap = FakeProxySnapshot(model="qwen/qwen3-8b", seq=9)
+        snap = FakeEndpointSnapshot(model="qwen/qwen3-8b", seq=9)
         # Script 2 rollouts (group_size=2), each doing 2 turns (tool call -> final answer):
         # Rollout 0 gets wrong final answer ("80"), Rollout 1 gets right final answer ("84").
         def _tool_reply(call_id: str, expr: str) -> SampleResult:
@@ -488,10 +488,8 @@ class VerifiersProxyRunnerTests(unittest.TestCase):
 
         self.assertEqual(len(groups), 1)
         self.assertEqual(len(groups[0]), 2)
-        # Verify SnapshotProxy used exact `continue` on turn 2 for both rollouts!
+        # Verify both 2-turn rollouts recorded 4 endpoint calls and merged into 1 aligned segment!
         self.assertEqual(len(snap.calls), 4)
-        self.assertIn("continue", snap.calls[1]["prompts"])
-        self.assertIn("continue", snap.calls[3]["prompts"])
         for traj in groups[0]:
             self.assertEqual(traj.turns, 2)
             self.assertEqual(len(traj.segments), 1)
@@ -505,39 +503,39 @@ class VerifiersProxyRunnerTests(unittest.TestCase):
         self.assertAlmostEqual(batch.metrics["mean_reward"], 0.5, places=4)
 
     def test_async_custom_rollout_with_group_scorer_concurrency_and_trainer_ppo(self) -> None:
-        # Backed by a real Trainer + Snapshot via FakeTrainerServer so trainer.proxy() and
-        # trainer.forward_backward(batch, loss=losses.PPO()) run end-to-end!
+        # Backed by a real Trainer via FakeTrainerServer + loopback FakeEndpointSnapshot so
+        # trainer.endpoint() and trainer.forward_backward(batch, loss=losses.PPO()) run end-to-end!
         client, sender, clock = make_client()
         srv = FakeTrainerServer(clock)
+        sender.handler = srv
+        trainer = client.trainers.create("qwen/qwen3-8b", max_cost_usd=10)
         counter = {"n": 0}
 
-        def _sample_reply(_op: dict[str, Any]) -> dict[str, Any]:
+        def _ep_reply(_msgs: list[dict[str, Any]], _body: dict[str, Any]) -> SampleResult:
             idx = counter["n"]
             counter["n"] += 1
             text = f"candidate-{idx}"
-            return {
-                "type": "sample",
-                "results": [
-                    {
-                        "prompt_tokens": i32([10, 11, 12]),
-                        "reset": False,
-                        "samples": [
-                            {
-                                "tokens": i32([30 + idx, 31 + idx]),
-                                "logprobs": f32([-0.2, -0.3]),
-                                "text": text,
-                                "finish_reason": "stop",
-                                "message": {"role": "assistant", "content": text},
-                                "parsed": True,
-                            }
+            return SampleResult(
+                results=[
+                    SampledPrompt(
+                        prompt_tokens=[10, 11, 12],
+                        reset=False,
+                        samples=[
+                            Sample(
+                                tokens=[30 + idx, 31 + idx],
+                                logprobs=[-0.2, -0.3],
+                                text=text,
+                                finish_reason="stop",
+                                message={"role": "assistant", "content": text},
+                                parsed=True,
+                            )
                         ],
-                    }
-                ],
-            }
+                    )
+                ]
+            )
 
-        srv.lane_result = _sample_reply  # type: ignore[method-assign]
-        sender.handler = srv
-        trainer = client.trainers.create("qwen/qwen3-8b", max_cost_usd=10)
+        ep_snap = FakeEndpointSnapshot(model="qwen/qwen3-8b", seq=1, trainer_id=trainer.id, reply_fn=_ep_reply)
+        trainer.endpoint = ep_snap.endpoint  # type: ignore[method-assign]
 
         class _AsyncGroupRubric:
             async def score_group(self, completions: list[list[dict[str, Any]]], states: list[dict[str, Any]]) -> list[float]:
@@ -590,7 +588,7 @@ class VerifiersProxyRunnerTests(unittest.TestCase):
         self.assertIn("staleness_mean", fb.metrics)
 
     def test_openai_sdk_branch_client_factory_errors_and_validation(self) -> None:
-        snap = FakeProxySnapshot(model="qwen/qwen3-8b", seq=2)
+        snap = FakeEndpointSnapshot(model="qwen/qwen3-8b", seq=2)
         created_clients: list[dict[str, Any]] = []
 
         class StubAsyncOpenAI:
@@ -669,7 +667,7 @@ class VerifiersProxyRunnerTests(unittest.TestCase):
         self.assertEqual(groups_flaky[0][0].finish_reason, "error")
         self.assertIn("sandbox crashed", groups_flaky[0][0].error or "")
         self.assertEqual(groups_flaky[0][1].finish_reason, "error")
-        self.assertIn("no proxy requests", groups_flaky[0][1].error or "")
+        self.assertIn("no endpoint requests", groups_flaky[0][1].error or "")
         self.assertFalse(groups_flaky[0][2].failed)
         self.assertEqual(groups_flaky[0][2].reward, 1.0)
 
@@ -747,7 +745,7 @@ class VerifiersProxyRunnerTests(unittest.TestCase):
                     state={"done": True},
                 )
 
-        snap = FakeProxySnapshot(model="qwen/qwen3-8b", seq=3)
+        snap = FakeEndpointSnapshot(model="qwen/qwen3-8b", seq=3)
         with stub_verifiers_pkg(version="0.4.2"), mock.patch.dict(sys.modules, {"openai": None}):
             env = from_verifiers(ObjResultEnv())
             assert env.rubric is not None
@@ -762,8 +760,8 @@ class VerifiersProxyRunnerTests(unittest.TestCase):
             self.assertEqual(sorted(t.reward or 0.0 for t in groups[0]), [0.5, 1.0])
 
     def test_p11_r1_regressions_streaming_shim_group_only_rubric_cache_and_interrupt(self) -> None:
-        # 1. Zero-dep sync & async OpenAI proxy shim supports stream=True (with SnapshotProxy SSE)
-        snap = FakeProxySnapshot(model="qwen/qwen3-8b", seq=4)
+        # 1. Zero-dep sync & async OpenAI proxy shim supports stream=True (with trainer endpoint SSE)
+        snap = FakeEndpointSnapshot(model="qwen/qwen3-8b", seq=4)
 
         class SyncStreamEnv:
             dataset = [{"id": "st0", "prompt": "Say hello"}]

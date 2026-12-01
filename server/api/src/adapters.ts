@@ -11,6 +11,13 @@ import {
 
 export type AuthKind = "api_key" | "session" | "dev" | "worker";
 
+export interface TrainerEndpointTokenClaim {
+  trainerId: string;
+  snapshotSeq: number | null;
+  thinking: "auto" | "on" | "off";
+  preserveThinking: boolean;
+}
+
 export interface AuthPrincipal {
   kind: "workspace" | "worker" | "dev";
   workspaceId: string;
@@ -25,6 +32,8 @@ export interface AuthPrincipal {
   workerKinds?: readonly JobKind[];
   /** Trainer workers only: what the worker token proved (host binding, GPU bound, expiry). */
   worker?: WorkerPrincipal | undefined;
+  /** Scoped sample-only endpoint token (`grad_ep_...`): strictly bound to one trainer / optional snapshot. */
+  endpointToken?: TrainerEndpointTokenClaim | undefined;
 }
 
 /** One trainer key: `TRAINER_API_KEY(_HASH)` (every kind) or a `TRAINER_KEYS_JSON` entry. */

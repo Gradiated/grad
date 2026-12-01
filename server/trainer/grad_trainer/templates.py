@@ -1038,12 +1038,13 @@ def _parse_qwen3(text: str) -> tuple[dict[str, Any], bool]:
     calls = []
     pos = first
     while pos < len(rest):
-        if not rest.startswith("<tool_call>\n", pos):
+        if not rest.startswith("<tool_call>", pos):
             return _message(text), False
-        end = rest.find("\n</tool_call>", pos)
+        body_start = pos + len("<tool_call>")
+        end = rest.find("</tool_call>", body_start)
         if end < 0:
             return _message(text), False
-        body = rest[pos + len("<tool_call>\n") : end]
+        body = rest[body_start:end].strip()
         try:
             call = _loads_strict(body)
         except (ValueError, json.JSONDecodeError):
@@ -1061,11 +1062,16 @@ def _parse_qwen3(text: str) -> tuple[dict[str, Any], bool]:
         raw = body[len(head) : -1] if body.startswith(head) and body.endswith("}") else None
         args = raw if raw is not None and _is_json(raw) else _dumps_strict(call["arguments"])
         calls.append(_call(len(calls), call["name"], args))
-        pos = end + len("\n</tool_call>")
-        if rest.startswith("\n<tool_call>", pos):
-            pos += 1
-        elif pos != len(rest):
-            return _message(text), False
+        pos = end + len("</tool_call>")
+        next_open = rest.find("<tool_call>", pos)
+        if next_open >= 0:
+            if rest[pos:next_open].strip():
+                return _message(text), False
+            pos = next_open
+        else:
+            if rest[pos:].strip():
+                return _message(text), False
+            break
     return _message(content, reasoning, calls), True
 
 
@@ -1259,6 +1265,131 @@ class InvalidContinuation(RecipeDataError):
     """A ``continue`` prompt that can't extend its trajectory (op error ``invalid_continuation``)."""
 
 
+def _split_chatml_turns(text: str, *, allow_trailing: bool = False) -> list[tuple[str, str, int]] | None:
+    """Split ChatML ``<|im_start|>role\\nbody<|im_end|>`` turns, returning ``(role, body, end_offset)``."""
+    turns: list[tuple[str, str, int]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        if not text.startswith("<|im_start|>", pos):
+            return None
+        nl = text.find("\n", pos + len("<|im_start|>"))
+        if nl < 0:
+            return None
+        role = text[pos + len("<|im_start|>") : nl]
+        end = text.find("<|im_end|>", nl + 1)
+        if end < 0:
+            return turns if allow_trailing else None
+        end_after = end + len("<|im_end|>")
+        turns.append((role, text[nl + 1 : end], end_after))
+        if end_after == n:
+            return turns
+        if text[end_after] != "\n":
+            return None
+        pos = end_after + 1
+    return turns
+
+
+def _qwen3_tool_calls_equal(
+    h_calls: Sequence[dict[str, Any]],
+    r_calls: Sequence[dict[str, Any]],
+) -> bool:
+    if len(h_calls) != len(r_calls):
+        return False
+    for hc, rc in zip(h_calls, r_calls):
+        hfn = hc.get("function") or {}
+        rfn = rc.get("function") or {}
+        if hfn.get("name") != rfn.get("name"):
+            return False
+        try:
+            h_args = _loads_strict(hfn.get("arguments", "{}"))
+            r_args = _loads_strict(rfn.get("arguments", "{}"))
+        except (ValueError, json.JSONDecodeError, TypeError):
+            if hfn.get("arguments") != rfn.get("arguments"):
+                return False
+        else:
+            if h_args != r_args:
+                return False
+    return True
+
+
+def _qwen3_assistant_equivalent(
+    h_body: str,
+    r_body: str,
+    *,
+    msg_index: int,
+    last_query: int,
+    preserve_thinking: bool,
+) -> bool:
+    """True when an assistant turn in decoded token history matches the canonical render up to
+    harmless formatting differences (empty ``<think>`` block, newline count around tags, JSON
+    argument spacing/key order, or client-omitted reasoning within the same tool loop)."""
+    if h_body == r_body:
+        return True
+    h_msg, h_ok = _parse_qwen3(h_body)
+    r_msg, r_ok = _parse_qwen3(r_body)
+    h_reasoning = str(h_msg.get("reasoning_content") or "").strip()
+    r_reasoning = str(r_msg.get("reasoning_content") or "").strip()
+    if h_reasoning and not r_reasoning and msg_index <= last_query and not preserve_thinking:
+        return False
+    if r_reasoning and h_reasoning != r_reasoning:
+        return False
+    if h_ok and r_ok:
+        if str(h_msg.get("content") or "").strip("\n") != str(r_msg.get("content") or "").strip("\n"):
+            return False
+        return _qwen3_tool_calls_equal(h_msg.get("tool_calls") or [], r_msg.get("tool_calls") or [])
+    if not h_ok and not r_ok:
+        # Malformed tool call echoed verbatim as content, possibly preceded by an empty <think> block.
+        h_stripped = h_body
+        if "</think>" in h_stripped:
+            head, rest = h_stripped.split("</think>", 1)
+            if not head.split("<think>", 1)[-1].strip():
+                h_stripped = rest.lstrip("\n")
+        return h_stripped == r_body
+    return False
+
+
+def _chatml_continuation_suffix(
+    history: str,
+    rendered: str,
+    messages: Sequence[dict[str, Any]],
+    *,
+    preserve_thinking: bool,
+) -> str | None:
+    """Return the rendered suffix after ``history`` when every turn in ``history`` canonically
+    matches the corresponding rendered prefix of ``messages``, or ``None`` if a reset is needed."""
+    hist_turns = _split_chatml_turns(history, allow_trailing=False)
+    rend_turns = _split_chatml_turns(rendered, allow_trailing=True)
+    if not hist_turns or not rend_turns or len(rend_turns) <= len(hist_turns):
+        return None
+    k = len(hist_turns)
+    if hist_turns[-1][0] != "assistant" or rend_turns[k - 1][0] != "assistant":
+        return None
+    asst_indices = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
+    if sum(1 for role, _, _ in hist_turns if role == "assistant") != len(asst_indices):
+        return None
+    last_query = _last_query_index(messages)
+    asst_cursor = 0
+    for (h_role, h_body, _), (r_role, r_body, _) in zip(hist_turns, rend_turns[:k]):
+        if h_role != r_role:
+            return None
+        if h_role != "assistant":
+            if h_body != r_body:
+                return None
+            continue
+        msg_index = asst_indices[asst_cursor]
+        asst_cursor += 1
+        if not _qwen3_assistant_equivalent(
+            h_body,
+            r_body,
+            msg_index=msg_index,
+            last_query=last_query,
+            preserve_thinking=preserve_thinking,
+        ):
+            return None
+    return rendered[rend_turns[k - 1][2] :]
+
+
 def render_continuation_with_media(
     tokenizer: Any,
     prefix: Sequence[int],
@@ -1308,6 +1439,16 @@ def render_continuation_with_media(
     if rendered.startswith(history):
         delta = tokenizer(rendered[len(history) :], add_special_tokens=False)["input_ids"]
         return [*map(int, prefix), *map(int, delta)], False, chat.media
+    if template_revision in CHATML_REVISIONS:
+        suffix = _chatml_continuation_suffix(
+            history,
+            rendered,
+            messages,
+            preserve_thinking=preserve_thinking,
+        )
+        if suffix is not None:
+            delta = tokenizer(suffix, add_special_tokens=False)["input_ids"]
+            return [*map(int, prefix), *map(int, delta)], False, chat.media
     return list(map(int, tokenizer(rendered, add_special_tokens=False)["input_ids"])), True, chat.media
 
 

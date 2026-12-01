@@ -234,6 +234,10 @@ export interface CispoLoss {
   clipHigh?: number | undefined;
 }
 
+export interface ClearTrainerSessionsResponse {
+  cleared: number;
+}
+
 export interface ClientEvalOutputInput {
   model: string;
   taskIndex: number;
@@ -325,6 +329,17 @@ export interface CreateSourceRequest {
   maxRecordsPerDay?: number | null | undefined;
   /** Seconds between the dataset versions scheduled syncs commit (default 900). A scheduled sync may fetch every minute; its parts wait, staged, until the interval has passed or enough records are waiting, so a busy source doesn't add a version a minute. 0: every sync commits. Manual and full syncs always commit, and so does removing the schedule or the source, or the source pausing. */
   versionInterval?: number | undefined;
+}
+
+export interface CreateTrainerEndpointTokenRequest {
+  /** Optional snapshot seq to bind this token to. When set, the token can only sample from that snapshot. */
+  snapshotSeq?: number | undefined;
+  /** Token lifetime in seconds (60..86400, default 3600). Automatically invalid once the trainer closes. */
+  ttlS?: number | undefined;
+  /** Default thinking mode applied to OpenAI/Anthropic requests authenticated with this token. */
+  thinking?: "auto" | "on" | "off" | undefined;
+  /** Default preserve_thinking flag applied to multi-turn continuations authenticated with this token. */
+  preserveThinking?: boolean | undefined;
 }
 
 export interface CreateTrainerRequest {
@@ -2117,6 +2132,18 @@ export interface TrainerAdapter {
   trainMultimodalProjector?: boolean | undefined;
 }
 
+export interface TrainerEndpointTokenResponse {
+  /** Short-lived bearer / x-api-key token scoped strictly to OpenAI/Anthropic sampling on this trainer (and optional snapshot). */
+  token: string;
+  expiresAt: string;
+  trainerId: string;
+  snapshotSeq: number | null;
+  /** OpenAI-compatible base URL (pass as OPENAI_BASE_URL; SDK appends /chat/completions). */
+  openaiBaseUrl: string;
+  /** Anthropic-compatible base URL (pass as ANTHROPIC_BASE_URL; SDK appends /v1/messages). */
+  anthropicBaseUrl: string;
+}
+
 export interface TrainerExportRequest {
   /** This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`. */
   seq: number;
@@ -2249,6 +2276,38 @@ export interface TrainerSample {
   message: SampledAssistantMessage;
   /** The reply parsed cleanly (no malformed tool call). False: `message.content` holds the raw text, which an environment gets as text. */
   parsed: boolean;
+}
+
+/** One contiguous token segment captured on the trainer's OpenAI/Anthropic sampling endpoint. */
+export interface TrainerSessionSegment {
+  tokens: Tensor;
+  weights: Tensor;
+  samplingLogprobs: Tensor;
+  turnIds: Tensor;
+  media?: Array<MediaItem> | undefined;
+}
+
+/** Token-aligned trajectory captured automatically from OpenAI/Anthropic endpoint turns for a trainer session. */
+export interface TrainerSessionTrajectory {
+  rolloutId: string;
+  sessionId: string;
+  messages: Array<Record<string, unknown>>;
+  tools?: Array<Record<string, unknown>> | null | undefined;
+  segments: Array<TrainerSessionSegment>;
+  turns: number;
+  finishReason: string;
+  policy: Record<string, unknown>;
+  sampling: Record<string, unknown>;
+  usage: {
+    promptTokens: number;
+    completionTokens: number;
+    costUsd: number;
+  };
+  metrics: Record<string, number>;
+}
+
+export interface TrainerSessionsResponse {
+  data: Array<TrainerSessionTrajectory>;
 }
 
 /** queued (waiting for a GPU), loading (a worker is loading the base and adapter), ready (running ops), parked (idle: its state is saved and no GPU is held; the next op resumes it), closed, failed (see `error`). */

@@ -15,7 +15,7 @@ from unittest import mock
 import httpx
 
 import _fakes  # noqa: F401
-from test_proxy import FakeProxySnapshot
+from test_trainer_endpoint import FakeEndpointSnapshot
 
 import grad
 from grad import (
@@ -487,7 +487,7 @@ class RolloutProxyTests(unittest.TestCase):
             self.assertEqual(proxy.trajectories(), [])
 
     def test_snapshot_delegation_preserves_rl_token_segments(self) -> None:
-        snap = FakeProxySnapshot(model="qwen/qwen3-8b", seq=42)
+        snap = FakeEndpointSnapshot(model="qwen/qwen3-8b", seq=42)
         with RolloutProxy(snapshot=snap, openai_upstream=self.openai_up.url) as proxy:
             m = httpx.get(f"{proxy.openai_url}/models")
             self.assertEqual(m.status_code, 200)
@@ -509,8 +509,8 @@ class RolloutProxyTests(unittest.TestCase):
             self.assertTrue(len(traj.segments) >= 1)
             self.assertTrue(len(traj.segments[0].tokens) > 0)
             self.assertTrue(len(traj.segments[0].sampling_logprobs) == len(traj.segments[0].tokens))
-            # Verify prompt override was injected before hitting snapshot
-            sent_msgs = snap.calls[0]["prompts"]["messages"]
+            # Verify prompt override was injected before hitting endpoint
+            sent_msgs = snap.calls[0]["messages"]
             self.assertEqual(sent_msgs[0], {"role": "system", "content": "Be concise."})
 
     def test_error_handling_and_secret_redaction(self) -> None:
@@ -833,7 +833,7 @@ class GepaTests(unittest.TestCase):
         self.assertEqual(groups["solo"][0].metrics["advantage"], 0.0)
 
         # RolloutProxy explicit snapshot_models + global system_prompt + /v1 upstream URL join
-        snap = FakeProxySnapshot(model="qwen/qwen3-8b", seq=9)
+        snap = FakeEndpointSnapshot(model="qwen/qwen3-8b", seq=9)
         with RolloutProxy(
             snapshot=snap,
             snapshot_models=["my-snap"],

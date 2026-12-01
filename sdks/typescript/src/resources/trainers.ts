@@ -15,6 +15,7 @@ import type {
   TrainerMetricPoint,
   TrainerOp,
   TrainerOpType,
+  TrainerSessionTrajectory,
 } from "../generated/models.js";
 import { CODEC } from "../generated/client.js";
 import { APIConnectionError, APIError, convertKeys, GradError, type RequestOptions } from "../transport.js";
@@ -812,6 +813,64 @@ export class Trainer {
     return (await this.#core.api.listTrainerSnapshots(this.id, options)).data;
   }
 
+  /** Mints a scoped server-side OpenAI + Anthropic sampling endpoint bound to this trainer (or snapshot). */
+  async endpoint(options: TrainerEndpointOptions = {}): Promise<TrainerEndpoint> {
+    const { snapshot, ttlS, thinking, preserveThinking, ...request } = options;
+    let snapshotSeq: number | undefined;
+    if (snapshot instanceof Snapshot) {
+      snapshotSeq = await snapshot.posted;
+    } else if (typeof snapshot === "number") {
+      snapshotSeq = snapshot;
+    } else if (snapshot !== undefined) {
+      snapshotSeq = snapshot.seq;
+    }
+    const resp = await this.#core.api.createTrainerEndpointToken(
+      this.id,
+      {
+        ...(snapshotSeq !== undefined ? { snapshotSeq } : {}),
+        ...(ttlS !== undefined ? { ttlS } : {}),
+        ...(thinking !== undefined ? { thinking } : {}),
+        ...(preserveThinking !== undefined ? { preserveThinking } : {}),
+      },
+      request,
+    );
+    const resolveUrl = async (raw: string): Promise<string> => {
+      if (raw.startsWith("http://") || raw.startsWith("https://")) return raw;
+      const base = (await this.#core.baseURL()).replace(/\/+$/, "");
+      return `${base}${raw}`;
+    };
+    const openaiBaseUrl = await resolveUrl(resp.openaiBaseUrl);
+    const anthropicBaseUrl = await resolveUrl(resp.anthropicBaseUrl);
+    return {
+      trainerId: resp.trainerId,
+      snapshotSeq: resp.snapshotSeq,
+      openaiBaseUrl,
+      anthropicBaseUrl,
+      apiKey: resp.token,
+      expiresAt: resp.expiresAt,
+      trajectories: (sessionId, req) => this.trajectories(sessionId, req),
+      clearSessions: (sessionId, req) => this.clearSessions(sessionId, req),
+    };
+  }
+
+  /** Fetches recorded token-aligned trajectories captured on this trainer's server-side endpoint. */
+  async trajectories(sessionId?: string, options?: RequestOptions): Promise<DecodedSessionTrajectory[]> {
+    const resp =
+      sessionId !== undefined
+        ? await this.#core.api.getTrainerSessionTrajectories(this.id, sessionId, options)
+        : await this.#core.api.listTrainerSessionTrajectories(this.id, undefined, options);
+    return resp.data.map(decodeSessionTrajectory);
+  }
+
+  /** Clears recorded endpoint session trajectories (all sessions, or one `sessionId`). */
+  async clearSessions(sessionId?: string, options?: RequestOptions): Promise<number> {
+    const resp =
+      sessionId !== undefined
+        ? await this.#core.api.deleteTrainerSession(this.id, sessionId, options)
+        : await this.#core.api.clearTrainerSessions(this.id, undefined, options);
+    return resp.cleared;
+  }
+
   /** @internal A snapshot sample: no seq, its requestKey makes a resend return the same op. Resolved through ops/wait. */
   _submitLane(snapshotSeq: Promise<number>, body: Record<string, unknown>, media: MediaItem[][] = []): OpFuture<SampleOutput> {
     const future = new OpFuture<SampleOutput>("sample");
@@ -1347,6 +1406,21 @@ export class Snapshot {
     return this.trainer._streamSample(future, signal);
   }
 
+  /** Mints a scoped server-side OpenAI + Anthropic sampling endpoint bound to this snapshot. */
+  endpoint(options: Omit<TrainerEndpointOptions, "snapshot"> = {}): Promise<TrainerEndpoint> {
+    return this.trainer.endpoint({ ...options, snapshot: this });
+  }
+
+  /** Fetches recorded token-aligned trajectories for this snapshot's trainer. */
+  trajectories(sessionId?: string, options?: RequestOptions): Promise<DecodedSessionTrajectory[]> {
+    return this.trainer.trajectories(sessionId, options);
+  }
+
+  /** Clears recorded endpoint session trajectories on this snapshot's trainer. */
+  clearSessions(sessionId?: string, options?: RequestOptions): Promise<number> {
+    return this.trainer.clearSessions(sessionId, options);
+  }
+
   /** Releases it (idempotent): its queued samples fail `snapshot_released`. */
   async release(options?: RequestOptions): Promise<SnapshotData | undefined> {
     if (this.#released) return undefined;
@@ -1374,6 +1448,66 @@ const named = (options: { name?: string }) => (options.name !== undefined ? { na
 /** `sample([5, 6], ...)`: one prompt's token ids, not a list of prompts. */
 const onePrompt = (prompts: readonly PromptInput[] | TokenArray): prompts is TokenArray =>
   ArrayBuffer.isView(prompts) || (prompts.length > 0 && typeof prompts[0] === "number");
+
+export interface TrainerEndpointOptions extends RequestOptions {
+  snapshot?: number | Snapshot | SnapshotData | undefined;
+  ttlS?: number | undefined;
+  thinking?: "auto" | "on" | "off" | undefined;
+  preserveThinking?: boolean | undefined;
+}
+
+export interface DecodedSessionSegment {
+  tokens: Int32Array;
+  weights: Float32Array;
+  samplingLogprobs: Float32Array;
+  turnIds: Int32Array;
+  media?: MediaItem[] | undefined;
+}
+
+export interface DecodedSessionTrajectory {
+  rolloutId: string;
+  sessionId: string;
+  messages: Record<string, unknown>[];
+  tools?: TrainerSessionTrajectory["tools"];
+  segments: DecodedSessionSegment[];
+  turns: number;
+  finishReason: string;
+  policy: Record<string, unknown>;
+  sampling: Record<string, unknown>;
+  usage: TrainerSessionTrajectory["usage"];
+  metrics: Record<string, number>;
+}
+
+export interface TrainerEndpoint {
+  readonly trainerId: string;
+  readonly snapshotSeq: number | null;
+  readonly openaiBaseUrl: string;
+  readonly anthropicBaseUrl: string;
+  readonly apiKey: string;
+  readonly expiresAt: string;
+  trajectories(sessionId?: string, options?: RequestOptions): Promise<DecodedSessionTrajectory[]>;
+  clearSessions(sessionId?: string, options?: RequestOptions): Promise<number>;
+}
+
+const decodeSessionTrajectory = (raw: TrainerSessionTrajectory): DecodedSessionTrajectory => ({
+  rolloutId: raw.rolloutId,
+  sessionId: raw.sessionId,
+  messages: raw.messages,
+  ...(raw.tools !== undefined ? { tools: raw.tools } : {}),
+  segments: raw.segments.map((seg) => ({
+    tokens: decodeTensor(seg.tokens) as Int32Array,
+    weights: decodeTensor(seg.weights) as Float32Array,
+    samplingLogprobs: decodeTensor(seg.samplingLogprobs) as Float32Array,
+    turnIds: decodeTensor(seg.turnIds) as Int32Array,
+    ...(seg.media !== undefined ? { media: seg.media } : {}),
+  })),
+  turns: raw.turns,
+  finishReason: raw.finishReason,
+  policy: raw.policy,
+  sampling: raw.sampling,
+  usage: raw.usage,
+  metrics: raw.metrics,
+});
 
 // ---------------------------------------------------------------- resource
 
@@ -1507,6 +1641,18 @@ export class SamplingClient {
 
   snapshots(options?: RequestOptions): Promise<SnapshotData[]> {
     return this.trainer.snapshots(options);
+  }
+
+  endpoint(options: TrainerEndpointOptions = {}): Promise<TrainerEndpoint> {
+    return this.trainer.endpoint(options);
+  }
+
+  trajectories(sessionId?: string, options?: RequestOptions): Promise<DecodedSessionTrajectory[]> {
+    return this.trainer.trajectories(sessionId, options);
+  }
+
+  clearSessions(sessionId?: string, options?: RequestOptions): Promise<number> {
+    return this.trainer.clearSessions(sessionId, options);
   }
 
   async close(options?: { abort?: boolean; timeoutMs?: number } & RequestOptions): Promise<this> {

@@ -161,21 +161,30 @@ export const registerTrainerRoutes = (
     stream.onAbort(stop);
     let cursor = resume.cursor;
     let skipCount = resume.skipCount;
+    let sawEof = false;
+    let terminalDrainDeadline: number | null = null;
     let lastWriteAt = Date.now();
     try {
       while (!abort.signal.aborted) {
+        const pollTimeoutMs =
+          terminalDrainDeadline !== null
+            ? Math.max(0, terminalDrainDeadline - Date.now())
+            : OP_STREAM_BLOCK_MS;
         const step = await services.trainers.pollOpStream(
           workspaceId,
           trainerId,
           opId,
           cursor,
-          OP_STREAM_BLOCK_MS,
+          pollTimeoutMs,
           abort.signal,
         );
         for (const entry of step.entries) {
           if (abort.signal.aborted) return;
           cursor = entry.id;
-          if (entry.chunk.eof) continue;
+          if (entry.chunk.eof) {
+            sawEof = true;
+            continue;
+          }
           if (skipCount > 0) {
             skipCount -= 1;
             continue;
@@ -191,6 +200,15 @@ export const registerTrainerRoutes = (
           if (step.entries.length >= DEFAULT_OP_STREAM_READ_COUNT) {
             // Drain any remaining entries before emitting the terminal frame.
             continue;
+          }
+          if (!sawEof && !step.busError) {
+            if (terminalDrainDeadline === null) {
+              terminalDrainDeadline = Date.now() + 300;
+            }
+            if (step.entries.length > 0) {
+              // More chunks or the eof marker may still be buffered/in-flight.
+              continue;
+            }
           }
           if (step.op.status === "failed" || step.op.error) {
             await stream.writeSSE({
