@@ -1009,14 +1009,23 @@ def _sample_body(
     prompt_logprobs: bool = False,
     weights: Any = None,
     stream: bool = False,
+    thinking: Any = None,
 ) -> dict[str, Any]:
     if isinstance(prompts, (str, bytes)):
         raise TypeError("sample takes token arrays or chats, not text: pass [{'role': 'user', 'content': ...}].")
     items = [prompts] if _one_prompt(prompts) else list(prompts)
     if not items:
         raise ValueError("Pass at least one prompt.")
+    encoded_prompts = [_prompt(p) for p in items]
+    if thinking is not None:
+        from .recipes import _thinking
+
+        thinking_mode = "off" if thinking is False else ("on" if thinking is True else str(_thinking(thinking)))
+        for p in encoded_prompts:
+            if isinstance(p, dict) and "messages" in p and "thinking" not in p:
+                p["thinking"] = thinking_mode
     body: dict[str, Any] = {
-        "prompts": [_prompt(p) for p in items],
+        "prompts": encoded_prompts,
         "num_samples": num_samples,
         "max_tokens": max_tokens,
         "temperature": temperature,
@@ -1788,6 +1797,7 @@ class Trainer(APIObject):
         stop: Sequence[str | int] | None = None,
         seed: int | None = None,
         weights: Any = None,
+        thinking: Any = None,
     ) -> Future[SampleResult]:
         """Sample from the current weights, in op order. ``prompts`` is one prompt or a list of
         them; a prompt is a token array (list, numpy or torch), a ``Datum`` or a chat (a list of
@@ -1797,6 +1807,8 @@ class Trainer(APIObject):
         ``stop`` (strings and token ids) replaces the base's stop tokens. ``weights`` selects
         ``"current"``, ``"base"``, ``"initial"``, or (on ``mode="sample"`` sessions) a hot-swapped
         ``"checkpoint:<id>"`` / ``"artifact:<id>"`` (or a :class:`Checkpoint` / :class:`Artifact`).
+        ``thinking`` (``"auto"`` / ``"on"`` / ``"off"`` or ``True`` / ``False``) sets the default
+        thinking mode for chat prompts that don't specify one.
         Each result's ``prompt_tokens`` are what to train on (``Datum.from_sample``)."""
         body = _sample_body(
             prompts,
@@ -1810,6 +1822,7 @@ class Trainer(APIObject):
             top_logprobs=top_logprobs,
             prompt_logprobs=prompt_logprobs,
             weights=weights,
+            thinking=thinking,
         )
         return self._submit("sample", body, self._sample_decoder(body))
 

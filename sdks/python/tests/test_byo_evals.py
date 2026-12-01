@@ -911,6 +911,50 @@ class GepaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             RolloutSession().finish(1.0, metrics={"cost_usd": True})  # type: ignore[dict-item]
 
+    def test_run_byo_eval_router_bridge_preserves_session_scores_pricing_and_errors(self) -> None:
+        tasks = [
+            {"id": "p1", "session_id": "conv-A", "prompt": "hi"},
+            {"id": "p2", "session_id": "conv-B", "prompt": "boom"},
+        ]
+
+        def fn(task: dict[str, str], rollout: RolloutSession) -> float:
+            if task["prompt"] == "boom":
+                raise RuntimeError("simulated upstream failure")
+            rollout.add_message("user", task["prompt"])
+            rollout.add_message("assistant", "ok")
+            rollout.trajectory = rollout.finish(
+                1.0,
+                metrics={"input_tokens": 1000.0, "output_tokens": 500.0},
+            )
+            return 1.0
+
+        report = run_byo_eval(
+            tasks,
+            fn,
+            models=["tier-cheap", "tier-strong"],
+            score_name="task_pass",
+            pricing={
+                "tier-cheap": {"prompt": 0.10, "completion": 0.50},
+                "tier-strong": {"prompt": 2.00, "completion": 10.00},
+            },
+            max_concurrency=2,
+        )
+        # Session IDs preserved from task for BySession splitting
+        by_id = {(t.task_id, t.metadata["model"]): t for t in report.trajectories}
+        self.assertEqual(by_id[("p1", "tier-cheap")].session_id, "conv-A")
+        self.assertEqual(by_id[("p1", "tier-strong")].session_id, "conv-A")
+        self.assertEqual(by_id[("p2", "tier-cheap")].session_id, "conv-B")
+        # score_name mirrored onto scores
+        self.assertEqual(by_id[("p1", "tier-cheap")].scores["task_pass"], 1.0)
+        # pricing computed metrics.cost_usd
+        self.assertAlmostEqual(by_id[("p1", "tier-cheap")].metrics["cost_usd"], 0.00035)
+        self.assertAlmostEqual(by_id[("p1", "tier-strong")].metrics["cost_usd"], 0.007)
+        self.assertAlmostEqual(report.models["tier-cheap"].total_cost_usd or 0.0, 0.00035)
+        # errors surfaced in ModelEvalSummary.error_samples and format_table()
+        self.assertEqual(report.models["tier-cheap"].errors, 1)
+        self.assertTrue(any("simulated upstream failure" in e for e in report.models["tier-cheap"].error_samples))
+        self.assertIn("simulated upstream failure", report.format_table())
+
 
 if __name__ == "__main__":
     unittest.main()
