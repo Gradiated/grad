@@ -451,6 +451,10 @@ export const EvalOutputSchema = z
     output: z.string().nullable(),
     expected_output: z.unknown().nullable(),
     record: DatasetRecordSchema,
+    score: nullable(z.number()).optional().openapi({
+      description:
+        "Combined rubric score for this output (null until scored/finalized).",
+    }),
     scores: z.record(z.string(), z.number()),
     error: z.string().nullable(),
     usage: z.object({

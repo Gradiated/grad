@@ -89,6 +89,7 @@ import { settleLabelledRuns } from "../router-labels.js";
 import type { UsageService } from "../usage.js";
 import { createEvalAggregator } from "./aggregate.js";
 import { assertNonEmptyPlan, planEvalRequest } from "./planner.js";
+import { combineScores } from "./scoring.js";
 
 /** Outputs' score fields read at a time while an eval completes. */
 const SCORE_ROWS_PAGE = 5_000;
@@ -250,9 +251,32 @@ const ACTIVE: readonly EvalStatus[] = [
   "awaiting_scores",
 ];
 
+const resolvedOutputScore = (
+  row: EvalOutputRow,
+  evalRecord: Pick<EvalRecord, "mode" | "rubric" | "judge_models">,
+): number | null => {
+  if (row.score !== undefined && row.score !== null) return row.score;
+  if (row.output === null && row.error !== null) return 0;
+  if (evalRecord.mode === "env") {
+    const hasScores = Object.keys(row.scores).length > 0;
+    const allJudgesScored = evalRecord.rubric.every(
+      (item) => item.kind !== "judge" || Object.hasOwn(row.scores, item.name),
+    );
+    if (
+      hasScores &&
+      (evalRecord.judge_models.length === 0 || allJudgesScored)
+    ) {
+      return combineScores(evalRecord.rubric, row.scores);
+    }
+  }
+
+  return null;
+};
+
 const toPublicOutput = async (
   row: EvalOutputRow,
   storage: ObjectStore,
+  evalRecord?: Pick<EvalRecord, "mode" | "rubric" | "judge_models">,
 ): Promise<EvalOutput> => ({
   id: row.id,
   eval_id: row.eval_id,
@@ -264,6 +288,9 @@ const toPublicOutput = async (
   output: row.output,
   expected_output: row.expected_output ?? null,
   record: row.record,
+  score: evalRecord
+    ? resolvedOutputScore(row, evalRecord)
+    : (row.score ?? null),
   scores: row.scores,
   error: row.error,
   usage: {
@@ -1229,7 +1256,7 @@ export const createEvalService = (
 
       return {
         data: await Promise.all(
-          page.data.map((row) => toPublicOutput(row, deps.storage)),
+          page.data.map((row) => toPublicOutput(row, deps.storage, record)),
         ),
         next_cursor: page.next_cursor,
       };

@@ -36,6 +36,7 @@ import type {
   ForwardBackwardRequest,
   ForwardRequest,
   ImportJob,
+  LogTrainerMetricsRequest,
   MediaObject,
   MetricsPage,
   OptimStepRequest,
@@ -68,6 +69,7 @@ import type {
   TrainableModel,
   Trainer,
   TrainerExportRequest,
+  TrainerMetricPoint,
   TrainerOp,
   TrainerRenderRequest,
   UpdateCheckpointRequest,
@@ -100,7 +102,7 @@ export const CODEC: CodecTable = {
   "CreateArtifactImportRequest": { o: [["source", "source", "ArtifactImportSource"], ["baseModel", "base_model", 0]] },
   "CreateImportRequest": { o: [["source", "source", "ImportSource"]] },
   "CreateSourceRequest": { o: [["sampleRate", "sample_rate", 0], ["maxRecordsPerSync", "max_records_per_sync", 0], ["maxRecordsPerDay", "max_records_per_day", 0], ["versionInterval", "version_interval", 0]] },
-  "CreateTrainerRequest": { o: [["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["adapter", "adapter", "TrainerAdapter"], ["maxCostUsd", "max_cost_usd", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["autosaveEvery", "autosave_every", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0]] },
+  "CreateTrainerRequest": { o: [["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["adapter", "adapter", "TrainerAdapter"], ["maxCostUsd", "max_cost_usd", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["autosaveEvery", "autosave_every", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0], ["totalSteps", "total_steps", 0]] },
   "CreateUploadRequest": { o: [["sizeBytes", "size_bytes", 0]] },
   "CreatedApiKey": { o: [["key", "key", "ApiKey"]] },
   "Dataset": { o: [["workspaceId", "workspace_id", 0], ["recordCount", "record_count", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
@@ -125,7 +127,7 @@ export const CODEC: CodecTable = {
   "ForwardResult": { o: [["lossSum", "loss_sum", 0], ["weightSum", "weight_sum", 0], ["metrics", "metrics", "TrainerLossMetrics"]] },
   "GpuInfo": { o: [["memoryGb", "memory_gb", 0]] },
   "ImportJob": { o: [["workspaceId", "workspace_id", 0], ["importedCount", "imported_count", 0], ["droppedCount", "dropped_count", 0], ["detectedScores", "detected_scores", 0], ["dropReasons", "drop_reasons", 0], ["datasetVersion", "dataset_version", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
-  "ImportSource": { u: { o: { o: [["uploadId", "upload_id", 0]] } } },
+  "ImportSource": { u: { o: { o: [["uploadId", "upload_id", 0], ["metadataColumns", "metadata_columns", 0], ["keepExtraMetadata", "keep_extra_metadata", 0]] } } },
   "LogEvent": { o: [["runId", "run_id", 0]] },
   "LoggerSpec": { u: { o: { o: [["runName", "run_name", 0], ["trackingUri", "tracking_uri", 0]] } } },
   "LossSpec": { u: { o: { o: [["topK", "top_k", 0]] } } },
@@ -180,7 +182,7 @@ export const CODEC: CodecTable = {
   "StableReinforceLoss": { o: [["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0], ["klCoef", "kl_coef", 0]] },
   "TopLogprob": { o: [["tokenId", "token_id", 0]] },
   "TrainableModel": { o: [["hfRepo", "hf_repo", 0], ["defaultFor", "default_for", 0], ["pricePerMillionTokensUsd", "price_per_million_tokens_usd", 0], ["maxContextTokens", "max_context_tokens", 0], ["templateRevision", "template_revision", 0], ["calibratedLrs", "calibrated_lrs", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["defaultPooling", "default_pooling", 0]] },
-  "Trainer": { o: [["adapter", "adapter", { o: [["trainMultimodalProjector", "train_multimodal_projector", 0]] }], ["nextSeq", "next_seq", 0], ["pendingOps", "pending_ops", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0], ["sampleQueue", "sample_queue", 0], ["utilization", "utilization", { o: [["trainS", "train_s", 0], ["sampleS", "sample_s", 0], ["readyS", "ready_s", 0]] }], ["usage", "usage", "TrainerUsage"], ["maxCostUsd", "max_cost_usd", 0], ["reservedCostUsd", "reserved_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["calibratedLrs", "calibrated_lrs", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["maxSeqLen", "max_seq_len", 0], ["templateRevision", "template_revision", 0], ["stopTokenIds", "stop_token_ids", 0], ["queueMessage", "queue_message", 0], ["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["lastCheckpoint", "last_checkpoint", 0], ["createdAt", "created_at", 0], ["closedAt", "closed_at", 0], ["consoleUrl", "console_url", 0]] },
+  "Trainer": { o: [["adapter", "adapter", { o: [["trainMultimodalProjector", "train_multimodal_projector", 0]] }], ["totalSteps", "total_steps", 0], ["nextSeq", "next_seq", 0], ["pendingOps", "pending_ops", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0], ["sampleQueue", "sample_queue", 0], ["utilization", "utilization", { o: [["trainS", "train_s", 0], ["sampleS", "sample_s", 0], ["readyS", "ready_s", 0]] }], ["usage", "usage", "TrainerUsage"], ["maxCostUsd", "max_cost_usd", 0], ["reservedCostUsd", "reserved_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["calibratedLrs", "calibrated_lrs", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["maxSeqLen", "max_seq_len", 0], ["templateRevision", "template_revision", 0], ["stopTokenIds", "stop_token_ids", 0], ["queueMessage", "queue_message", 0], ["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["lastCheckpoint", "last_checkpoint", 0], ["createdAt", "created_at", 0], ["closedAt", "closed_at", 0], ["loggedMetrics", "logged_metrics", 0], ["consoleUrl", "console_url", 0]] },
   "TrainerAdapter": { o: [["trainMultimodalProjector", "train_multimodal_projector", 0]] },
   "TrainerLoss": { d: ["type", { "cross_entropy": 0, "linear": 0, "importance_sampling": 0, "ppo": "PpoLoss", "cispo": "CispoLoss", "dro": 0, "stable_reinforce": "StableReinforceLoss" }] },
   "TrainerLossMetrics": { o: [["trainedTokens", "trained_tokens", 0], ["tokenAccuracy", "token_accuracy", 0], ["klSampleTrain", "kl_sample_train", 0], ["klSampleTrainV2", "kl_sample_train_v2", 0], ["sampleTrainMaxDiff", "sample_train_max_diff", 0], ["ratioMean", "ratio_mean", 0], ["ratioMax", "ratio_max", 0], ["clipFraction", "clip_fraction", 0]] },
@@ -1081,6 +1083,16 @@ export class ApiClient {
   async listUsage(params?: ListUsageParams, options?: RequestOptions): Promise<ListUsageResponse> {
     const data = await this.transport.json({ method: "GET", path: `/v1/usage`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["from", params?.from], ["to", params?.to], ["run_id", params?.runId], ["eval_id", params?.evalId], ["kind", params?.kind]] }, options);
     return convertKeys(CODEC, { o: [["data", "data", { a: "UsageRecord" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListUsageResponse;
+  }
+
+  /**
+   * Log client-side scalar metrics (e.g. mean_reward, mean_turns) for a trainer step
+   *
+   * `POST /v1/trainers/{id}/metrics`
+   */
+  async logTrainerMetrics(id: string, body: LogTrainerMetricsRequest, options?: RequestOptions): Promise<TrainerMetricPoint> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/metrics`, json: body, idempotent: true }, options);
+    return data as TrainerMetricPoint;
   }
 
   /**

@@ -294,6 +294,17 @@ class DatasetTests(unittest.TestCase):
         )
         client.datasets.from_hf("HuggingFaceH4/ultrachat_200k", split="train_sft", columns={"messages": "messages"}, revision="abc", name="ultrachat", wait=False)
         self.assertEqual(sender.sent[-2].json["source"]["revision"], "abc")
+        client.datasets.from_hf(
+            "HuggingFaceH4/ultrachat_200k",
+            split="train_sft",
+            columns={"messages": "messages"},
+            metadata_columns={"source": "dataset_src"},
+            keep_extra_metadata=True,
+            name="ultrachat",
+            wait=False,
+        )
+        self.assertEqual(sender.sent[-2].json["source"]["metadata_columns"], {"source": "dataset_src"})
+        self.assertIs(sender.sent[-2].json["source"]["keep_extra_metadata"], True)
         with self.assertRaises(ValueError):
             client.datasets.from_hf("a/b", config="x", subset="y")
         with self.assertRaises(ValueError):

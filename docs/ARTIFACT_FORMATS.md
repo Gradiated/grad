@@ -253,26 +253,30 @@ class Cartridge:
 
 ## `encoder_safetensors`
 
-Standalone fine-tuned embedding encoder (no base download needed).
+Standalone fine-tuned embedding encoder (no base download needed). Evaluation reports retrieval metrics `mrr`, `ndcg_at_10`, `recall_at_1`, `recall_at_5`, and `recall_at_10` (plus baseline deltas).
 
 | File | Contents |
 | --- | --- |
 | `config.json`, `model.safetensors`, `tokenizer*.json` | Standard Hugging Face encoder weights (F32) and tokenizer. |
-| `grad_embedding.json` | Runtime config ([`encoder_safetensors.schema.json`](../spec/artifacts/encoder_safetensors.schema.json)): `pooling` (`mean` \| `cls`), `normalize` (`true`), `dimensions`, `max_seq_length`. |
+| `grad_embedding.json` | Runtime config ([`encoder_safetensors.schema.json`](../spec/artifacts/encoder_safetensors.schema.json)): `pooling` (`mean` \| `cls` \| `last_token`), `normalize` (`true`), `dimensions`, `max_seq_length`. |
 | `modules.json`, `sentence_bert_config.json`, `1_Pooling/config.json`, `2_Normalize/.keep` | Sentence-Transformers compatibility metadata. |
 
 ```python
 # loader: encoder_safetensors
+import json
+from pathlib import Path
+
 import torch
 import torch.nn.functional as F
 from transformers import AutoModel, AutoTokenizer
 
 
 class Encoder:
-    def __init__(self, bundle_dir, dtype=torch.float32):
-        self.config = json.loads((Path(bundle_dir) / "grad_embedding.json").read_text())
+    def __init__(self, bundle_dir, torch_dtype=torch.float32):
+        bundle_dir = Path(bundle_dir)
+        self.config = json.loads((bundle_dir / "grad_embedding.json").read_text())
         self.tokenizer = AutoTokenizer.from_pretrained(bundle_dir)
-        self.model = AutoModel.from_pretrained(bundle_dir, dtype=dtype).eval()
+        self.model = AutoModel.from_pretrained(bundle_dir, torch_dtype=torch_dtype).eval()
 
     @torch.no_grad()
     def embed(self, texts):
@@ -281,8 +285,12 @@ class Encoder:
             texts, padding=True, truncation=True, max_length=self.config["max_seq_length"], return_tensors="pt"
         ).to(self.model.device)
         hidden = self.model(**batch).last_hidden_state.float()
-        if self.config["pooling"] == "cls":
+        pooling = self.config["pooling"]
+        if pooling == "cls":
             pooled = hidden[:, 0]
+        elif pooling == "last_token":
+            last_idx = batch["attention_mask"].sum(dim=1).clamp(min=1) - 1
+            pooled = hidden[torch.arange(hidden.size(0), device=hidden.device), last_idx]
         else:
             mask = batch["attention_mask"][..., None].float()
             pooled = (hidden * mask).sum(1) / mask.sum(1).clamp(min=1.0)

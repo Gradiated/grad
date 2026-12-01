@@ -367,7 +367,7 @@ class ActionableHintsAndReprTests(unittest.TestCase):
         cases = [
             (410, "checkpoint_expired", "ttl_s=None"),
             (422, "uncalibrated_model", "AdamW(lr=3e-5)"),
-            (422, "unsupported_modality", "qwen/qwen3.5-2b"),
+            (422, "unsupported_modality", "grad models list"),
             (422, "sample_only_trainer", "trainers.create"),
         ]
         for status, code, want in cases:
@@ -378,6 +378,36 @@ class ActionableHintsAndReprTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.status, status)
                 self.assertEqual(ctx.exception.code, code)
                 self.assertIn(want, str(ctx.exception))
+                if code == "unsupported_modality":
+                    # Never hardcode specific model IDs when the server did not list them.
+                    self.assertNotIn("qwen/qwen3.5-2b", str(ctx.exception))
+
+        # Dynamic multimodal hint uses server-provided available_models when present.
+        dyn_body = {"code": "unsupported_modality", "title": "Unprocessable", "detail": "text-only model", "available_models": ["custom/vl-1", "custom/omni-2"]}
+        dyn_client, _, _ = make_client({"GET /v1/base-models": json_reply(dyn_body, status=422)})
+        with self.assertRaises(grad.ValidationError) as dctx:
+            dyn_client.models.list()
+        self.assertIn("custom/vl-1", str(dctx.exception))
+        self.assertIn("custom/omni-2", str(dctx.exception))
+
+        # Cloud errors omit self-hosted GRAD_EXTRA_MODELS_JSON guidance; self-hosted keeps it.
+        extra_detail = "Model 'foo/bar' is not in the trainable catalog. Run `grad models list` (GET /v1/base-models) to see it; self-hosted servers can add models with GRAD_EXTRA_MODELS_JSON."
+        cloud_client, _, _ = make_client(
+            {"GET /v1/base-models": problem(422, "unknown_model", detail=extra_detail)},
+            base_url="https://api.gradiated.com",
+        )
+        with self.assertRaises(grad.ValidationError) as cctx:
+            cloud_client.models.list()
+        self.assertNotIn("GRAD_EXTRA_MODELS_JSON", str(cctx.exception))
+        self.assertIn("grad models list", str(cctx.exception))
+
+        self_hosted_client, _, _ = make_client(
+            {"GET /v1/base-models": problem(422, "unknown_model", detail=extra_detail)},
+            base_url="http://127.0.0.1:8080",
+        )
+        with self.assertRaises(grad.ValidationError) as sctx:
+            self_hosted_client.models.list()
+        self.assertIn("GRAD_EXTRA_MODELS_JSON", str(sctx.exception))
 
         # Localhost connection error includes actionable grad local up hint
         local_client, _, _ = make_client({"GET /v1/base-models": refused()}, base_url="http://127.0.0.1:18787")

@@ -3,6 +3,7 @@ import type { Clock } from "../../clock.js";
 import { newId } from "../../ids.js";
 import { decodeCursor, toPage } from "../cursor.js";
 import type {
+  TrainerMetricRecord,
   TrainerOpFinish,
   TrainerOpRecord,
   TrainerRecord,
@@ -44,6 +45,7 @@ const toTrainer = (r: Row): TrainerRecord => ({
   mode: r.mode === "sample" ? "sample" : "train",
   adapter: r.adapter as TrainerRecord["adapter"],
   step: n(r.step),
+  total_steps: nn(r.total_steps),
   tokens: n(r.tokens),
   prompt_tokens: n(r.prompt_tokens),
   sampled_tokens: n(r.sampled_tokens),
@@ -236,6 +238,7 @@ export const createTrainerRepository = (
           mode: input.mode,
           adapter: input.adapter,
           step: input.step,
+          total_steps: input.totalSteps,
           max_cost_usd: input.maxCostUsd,
           idle_timeout_s: input.idleTimeoutS,
           autosave_every: input.autosaveEvery,
@@ -729,5 +732,54 @@ export const createTrainerRepository = (
           [cutoff.toISOString(), limit],
         )
       ).map((r) => sn(r.result_key)),
+
+    insertMetric: async (input) => {
+      const row = first(
+        await db.query(
+          `INSERT INTO grad_trainer_metrics (trainer_id, step, metrics, timestamp, created_at)
+           VALUES ($1, $2, $3::jsonb, $4::timestamptz, $5::timestamptz)
+           RETURNING step, metrics, timestamp`,
+          [
+            input.trainerId,
+            input.step,
+            JSON.stringify(input.metrics),
+            input.timestamp,
+            nowIso(clock),
+          ],
+        ),
+      );
+      if (!row) {
+        throw new Error(
+          `Failed to insert metric for trainer '${input.trainerId}'.`,
+        );
+      }
+
+      return {
+        step: n(row.step),
+        metrics: (row.metrics ?? {}) as TrainerMetricRecord["metrics"],
+        timestamp: iso(row.timestamp),
+      };
+    },
+
+    listMetrics: async (trainerId, limit) => {
+      const rows = await db.query(
+        `SELECT step, metrics, timestamp
+         FROM (
+           SELECT seq, step, metrics, timestamp
+           FROM grad_trainer_metrics
+           WHERE trainer_id = $1
+           ORDER BY seq DESC
+           LIMIT $2
+         ) recent
+         ORDER BY seq ASC`,
+        [trainerId, limit],
+      );
+
+      return rows.map((r) => ({
+        step: n(r.step),
+        metrics: (r.metrics ?? {}) as TrainerMetricRecord["metrics"],
+        timestamp: iso(r.timestamp),
+      }));
+    },
   };
 };

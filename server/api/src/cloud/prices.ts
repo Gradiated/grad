@@ -168,7 +168,37 @@ export const pricedCatalog = (
   catalog: ModelCatalog,
   prices: CloudPrices,
 ): ModelCatalog => {
+  let warnedVersion: string | null = null;
+  let warnedMissingKey = "";
+
+  const checkMissingSkus = (): void => {
+    const current = prices.current();
+    if (!current) return;
+    const missing = catalog
+      .list()
+      .filter((m) => current.skus.get(trainSku(m.id)) === undefined)
+      .map((m) => m.id);
+    if (missing.length === 0) {
+      warnedVersion = current.version;
+      warnedMissingKey = "";
+      return;
+    }
+    const missingKey = missing.join(",");
+    if (warnedVersion === current.version && warnedMissingKey === missingKey) {
+      return;
+    }
+    warnedVersion = current.version;
+    warnedMissingKey = missingKey;
+    log("warn", "Cloud price list missing train SKUs for catalog models", {
+      price_version: current.version,
+      dropped_models: missing,
+      dropped_skus: missing.map(trainSku),
+      count: missing.length,
+    });
+  };
+
   const priced = (model: TrainableModel | undefined) => {
+    checkMissingSkus();
     const nano = model && prices.current()?.skus.get(trainSku(model.id));
     if (!model || nano === undefined) return undefined;
 
@@ -177,6 +207,7 @@ export const pricedCatalog = (
 
   const listed = () => {
     if (!prices.current()) throw pricesUnavailable();
+    checkMissingSkus();
   };
 
   return {

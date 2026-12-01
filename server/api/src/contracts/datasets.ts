@@ -283,6 +283,17 @@ export const ImportSourceSchema = z
       config: z.string().min(1).max(128).optional(),
       revision: HfRevisionSchema.optional(),
       columns: HfColumnMappingSchema.default({}),
+      metadata_columns: z
+        .record(z.string().min(1).max(128), z.string().min(1).max(128))
+        .optional()
+        .openapi({
+          description:
+            "Map of metadata key to Hugging Face column name to preserve in each record's `metadata` object.",
+        }),
+      keep_extra_metadata: z.boolean().optional().openapi({
+        description:
+          "Preserve all unmapped Hugging Face columns in each record's `metadata` object.",
+      }),
       limit: z.number().int().min(1).max(10_000_000).optional(),
       secret: SlugSchema.optional().openapi({
         description:

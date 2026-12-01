@@ -79,6 +79,8 @@ pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
         in_range(a.max_quality_drop, "--max-quality-drop", 0.0, 1.0)?.map(|x| json!(x)),
     );
     set("num_tokens", a.num_tokens.map(|x| json!(x)));
+    set("pool", a.pool.as_ref().map(|k| json!({ "kind": k })));
+    set("temp", positive(a.temp, "--temp")?.map(|x| json!(x)));
     set("teacher", a.teacher.clone().map(Value::String));
     set(
         "rollout",
@@ -211,6 +213,9 @@ fn print_plan(out: &Out, req: &PlanRunRequest, plan: &PlanRunResponse, from_flag
     if let Ok(adapter) = serde_json::to_value(&rc.adapter) {
         rows.push(("adapter", compact_json(&adapter)));
     }
+    if !rc.recipe_params.is_empty() {
+        rows.push(("params", format_recipe_params(&rc.recipe_params)));
+    }
     if let Some(t) = &plan.teacher {
         rows.push((
             "teacher",
@@ -268,6 +273,42 @@ fn compact_json(v: &Value) -> String {
             .join(", "),
         other => other.to_string(),
     }
+}
+
+fn format_recipe_param_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => {
+            let trimmed: String = s.chars().take(60).collect();
+            if s.chars().count() > 60 {
+                format!("{trimmed}…")
+            } else {
+                s.clone()
+            }
+        }
+        Value::Object(m) if m.len() == 1 && m.contains_key("kind") => m
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| compact_json(v)),
+        Value::Object(_) => format!("{{{}}}", compact_json(v)),
+        Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(format_recipe_param_value)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        other => other.to_string(),
+    }
+}
+
+fn format_recipe_params(params: &std::collections::BTreeMap<String, Value>) -> String {
+    params
+        .iter()
+        .map(|(k, v)| format!("{k}={}", format_recipe_param_value(v)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
@@ -1652,5 +1693,39 @@ mod tests {
             .unwrap_err()
             .message
             .contains("--max-cost-usd"));
+    }
+
+    #[test]
+    fn embedding_pool_and_temp_flags_wire_into_recipe_and_plan_params() {
+        let a = RunSpecArgs {
+            dataset: Some("pairs".into()),
+            name: Some("docs-embed".into()),
+            recipe: Some("embedding".into()),
+            pool: Some("last_token".into()),
+            temp: Some(0.05),
+            ..Default::default()
+        };
+        let req = build_request(&a).unwrap();
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["recipe"]["pool"], json!({"kind": "last_token"}));
+        assert_eq!(v["recipe"]["temp"], json!(0.05));
+
+        let bad_temp = RunSpecArgs {
+            temp: Some(0.0),
+            ..a
+        };
+        assert!(build_request(&bad_temp)
+            .unwrap_err()
+            .message
+            .contains("--temp"));
+
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("pool".into(), json!({"kind": "last_token"}));
+        params.insert("temp".into(), json!(0.05));
+        params.insert("matryoshka_dims".into(), json!([128, 256]));
+        assert_eq!(
+            format_recipe_params(&params),
+            "matryoshka_dims=[128, 256], pool=last_token, temp=0.05"
+        );
     }
 }

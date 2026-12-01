@@ -11,6 +11,11 @@ import type { AppDependencies } from "../deps.js";
 import { conflict, invalid, notFound } from "../errors.js";
 import { createOnce, type Created } from "../idempotency.js";
 import { newId } from "../ids.js";
+import {
+  assertModalitiesSupported,
+  validateMessagesMedia,
+  validateRecordsMedia,
+} from "../media.js";
 import { renderMessages } from "../render.js";
 import { recordConversation } from "../records.js";
 import { decodeIntCursor, encodeCursor } from "../store/cursor.js";
@@ -307,9 +312,14 @@ export const createDatasetService = (deps: AppDependencies): DatasetService => {
       position += 1;
       const messages = recordConversation(record);
       if (messages.length === 0) continue;
+      const recordId = record.id ?? `rec_${position}`;
+      const media = validateMessagesMedia(messages, `records[${recordId}]`, {
+        allowMediaRefs: false,
+      });
+      assertModalitiesSupported(model.id, model.modalities, media.modalities);
       examples.push(
         renderMessages(
-          record.id ?? `rec_${position}`,
+          recordId,
           messages,
           {
             templateRevision: model.template_revision,
@@ -364,6 +374,8 @@ export const createDatasetService = (deps: AppDependencies): DatasetService => {
     list: (workspaceId, { limit, cursor, ...filter }) =>
       store.datasets.list(workspaceId, { limit, cursor }, filter),
     push: async (workspaceId, name, records, metadata, idempotency) => {
+      validateRecordsMedia(records);
+
       const dataset = await store.datasets.getOrCreate({
         workspaceId,
         name,

@@ -14,12 +14,23 @@ type Story = StoryObj<typeof meta>;
 
 export const Wide: Story = {};
 
+export const WithSampleSessions: Story = {
+  name: "Unified With Sample Sessions",
+  args: { path: "/runs?samples=1" },
+};
+
 export const Filtered: Story = {
   args: { path: "/runs?status=active&q=support" },
 };
 
 export const Empty: Story = {
-  args: { routes: workspace({ "GET /v1/runs": { data: [], next_cursor: null }, "GET /v1/runs/counts": { total: 0, by_status: { queued: 0, running: 0, completed: 0, failed: 0, cancelled: 0, stopped_budget: 0, stopped_balance: 0 } } }) },
+  args: {
+    routes: workspace({
+      "GET /v1/runs": { data: [], next_cursor: null },
+      "GET /v1/trainers": { data: [], next_cursor: null },
+      "GET /v1/runs/counts": { total: 0, by_status: { queued: 0, running: 0, completed: 0, failed: 0, cancelled: 0, stopped_budget: 0, stopped_balance: 0 } },
+    }),
+  },
 };
 
 export const Loading: Story = {

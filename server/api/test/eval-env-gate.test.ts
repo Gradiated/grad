@@ -316,10 +316,15 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
     // Zero server usage rows billed for client-driven outputs (even though client sent cost_usd: 99).
     expect(await ledgerOf(ev.id)).toEqual([]);
 
-    // Full outputs expose inline trajectory for small and presigned trajectory_url for >16 KiB.
+    // Full outputs expose inline trajectory for small and presigned trajectory_url for >16 KiB,
+    // plus populated combined score and per-scorer breakdown.
     const fullOutputs = await t.json<{ data: EvalOutput[] }>(
       `/v1/evals/${ev.id}/outputs?model=base-policy`,
     );
+    expect(fullOutputs.body.data[0]?.score).toBe(1);
+    expect(fullOutputs.body.data[0]?.scores).toEqual({ correct: 1 });
+    expect(fullOutputs.body.data[1]?.score).toBe(0);
+    expect(fullOutputs.body.data[1]?.scores).toEqual({ correct: 0 });
     expect(fullOutputs.body.data[0]?.trajectory).toEqual(smallTraj);
     expect(fullOutputs.body.data[0]?.trajectory_url).toBeUndefined();
     expect(fullOutputs.body.data[1]?.trajectory).toBeUndefined();

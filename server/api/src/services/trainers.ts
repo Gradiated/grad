@@ -12,13 +12,16 @@ import { addDays, addSeconds } from "../clock.js";
 import type {
   CreateTrainerRequest,
   Datum,
+  LogTrainerMetricsRequest,
   Snapshot,
   Trainer,
   TrainerJob,
+  TrainerMetricPoint,
   TrainerOp,
   TrainerStatus,
 } from "../contracts.js";
 import {
+  MAX_LOGGED_METRICS_RETURNED,
   MAX_TRAINER_SEQ,
   tensorLength,
   type PER_TOKEN_FIELDS,
@@ -287,6 +290,11 @@ export interface TrainerService {
     },
   ): Promise<Page<Trainer>>;
   close(workspaceId: string, id: string, abort: boolean): Promise<Trainer>;
+  logMetrics(
+    workspaceId: string,
+    id: string,
+    body: LogTrainerMetricsRequest,
+  ): Promise<TrainerMetricPoint>;
   /** Enqueues op `body.seq`; `raw` is the request body as sent (its hash makes a resend idempotent). */
   submit(
     workspaceId: string,
@@ -608,6 +616,7 @@ export const createTrainerService = (
     adapter: t.adapter,
     status: statusOf(t),
     step: t.step,
+    total_steps: t.total_steps,
     next_seq: t.next_seq + 1,
     pending_ops: t.pending_ops,
     closing: t.close_seq !== null && isOpen(t),
@@ -1440,6 +1449,7 @@ export const createTrainerService = (
             fromCheckpointId: body.from_checkpoint ?? null,
             stateCheckpointId: state,
             step,
+            totalSteps: body.total_steps ?? null,
             minGpuMemoryGb: entry.min_gpu_memory_gb,
             maxSnapshots: body.max_snapshots,
             snapshotTtlS: body.snapshot_ttl_s,
@@ -1450,7 +1460,26 @@ export const createTrainerService = (
         },
       ),
 
-    get: async (workspaceId, id) => publicOne(await load(workspaceId, id)),
+    get: async (workspaceId, id) => {
+      const record = await load(workspaceId, id);
+      const [trainer, loggedMetrics] = await Promise.all([
+        publicOne(record),
+        store.trainers.listMetrics(record.id, MAX_LOGGED_METRICS_RETURNED),
+      ]);
+
+      return { ...trainer, logged_metrics: loggedMetrics };
+    },
+
+    logMetrics: async (workspaceId, id, body) => {
+      const record = await load(workspaceId, id);
+
+      return store.trainers.insertMetric({
+        trainerId: record.id,
+        step: body.step,
+        metrics: body.metrics,
+        timestamp: body.timestamp ?? clock.now().toISOString(),
+      });
+    },
 
     list: async (workspaceId, { limit, cursor, q }) => {
       const page = await store.trainers.list(

@@ -363,6 +363,7 @@ CreateTrainerRequest = TypedDict(
         "max_snapshots": "NotRequired[int]",
         "snapshot_ttl_s": "NotRequired[int]",
         "checkpoint_ttl_s": "NotRequired[int]",
+        "total_steps": "NotRequired[int]",
     },
 )
 
@@ -555,6 +556,7 @@ EvalOutput = TypedDict(
         "output": "str | None",
         "expected_output": "NotRequired[Any]",
         "record": "DatasetRecord",
+        "score": "NotRequired[float | None]",
         "scores": "dict[str, float]",
         "error": "str | None",
         "usage": "dict[str, Any]",
@@ -824,6 +826,15 @@ LogEvent = TypedDict(
         "timestamp": "str",
         "step": "int | None",
         "message": "str",
+    },
+)
+
+LogTrainerMetricsRequest = TypedDict(
+    "LogTrainerMetricsRequest",
+    {
+        "step": "int",
+        "metrics": "dict[str, float]",
+        "timestamp": "NotRequired[str]",
     },
 )
 
@@ -1764,6 +1775,7 @@ Trainer = TypedDict(
         "adapter": "dict[str, Any]",
         "status": "TrainerStatus",
         "step": "int",
+        "total_steps": "NotRequired[int | None]",
         "next_seq": "int",
         "pending_ops": "int",
         "closing": "bool",
@@ -1789,6 +1801,7 @@ Trainer = TypedDict(
         "error": "str | None",
         "created_at": "str",
         "closed_at": "str | None",
+        "logged_metrics": "NotRequired[list[TrainerMetricPoint]]",
         "console_url": "NotRequired[str | None]",
     },
 )
@@ -1985,6 +1998,15 @@ TrainerLossMetrics = TypedDict(
         "ratio_mean": "NotRequired[float]",
         "ratio_max": "NotRequired[float]",
         "clip_fraction": "NotRequired[float]",
+    },
+)
+
+TrainerMetricPoint = TypedDict(
+    "TrainerMetricPoint",
+    {
+        "step": "int",
+        "metrics": "dict[str, float]",
+        "timestamp": "str",
     },
 )
 
@@ -2562,7 +2584,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateDatasetRequest": frozenset({"metadata", "name"}),
     "CreateImportRequest": frozenset({"connector", "source"}),
     "CreateSourceRequest": frozenset({"max_records_per_day", "max_records_per_sync", "provider", "sample_rate", "schedule", "version_interval"}),
-    "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "checkpoint_ttl_s", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "mode", "model", "name", "snapshot_ttl_s"}),
+    "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "checkpoint_ttl_s", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "mode", "model", "name", "snapshot_ttl_s", "total_steps"}),
     "CreateUploadRequest": frozenset({"filename", "purpose", "sha256", "size_bytes"}),
     "CreatedApiKey": frozenset({"key", "secret"}),
     "CrossEntropyLoss": frozenset({"scale", "type"}),
@@ -2577,7 +2599,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "EvalGateInput": frozenset({"max_drop", "rule"}),
     "EvalGateResult": frozenset({"max_drop", "min_detectable_drop", "paired_tasks", "passed", "regressed", "rule"}),
     "EvalModelSummary": frozenset({"ci_high", "ci_low", "cost_per_1k_tasks_usd", "errors", "model", "overall", "pass_at_k", "tasks", "tokens_per_task", "vs_baseline"}),
-    "EvalOutput": frozenset({"error", "eval_id", "expected_output", "id", "input", "model", "output", "record", "sample_index", "scores", "task_id", "task_index", "trajectory", "trajectory_url", "usage"}),
+    "EvalOutput": frozenset({"error", "eval_id", "expected_output", "id", "input", "model", "output", "record", "sample_index", "score", "scores", "task_id", "task_index", "trajectory", "trajectory_url", "usage"}),
     "EvalReport": frozenset({"base_kl", "baseline", "best_step", "beta", "candidates", "corpus_size", "dropped_records", "ece", "eval_examples", "eval_kl", "eval_loss", "eval_pairs", "eval_points", "eval_records", "eval_token_accuracy", "fallback_model", "fallback_quality", "final_step", "heads", "kl_reduction", "metric_mode", "metric_name", "mrr", "ndcg_at_10", "no_context_kl", "num_tokens", "pareto_summary", "pointwise_brier", "preference_accuracy", "recall_at_1", "recall_at_10", "recall_at_5", "reward_margin", "rollout", "routes_any_traffic", "selected_step", "selection_examples", "teacher", "train_examples", "train_pairs", "train_points", "train_records", "trained_token_fraction", "truncated", "warnings"}),
     "EvalRubricItem": frozenset({"flags", "kind", "model", "name", "pattern", "prompt", "runtime", "validator", "weight"}),
     "EvalRun": frozenset({"baseline", "baseline_eval", "completed_at", "console_url", "created_at", "env", "error", "gate", "id", "judge_models", "last_output_at", "local_scorers", "max_tokens", "mode", "models", "name", "pass_threshold", "progress", "rubric", "samples", "scored_dataset_version", "status", "summary", "task_source", "temperature", "total_cost_usd", "updated_at", "waiting_reason", "workspace_id"}),
@@ -2594,6 +2616,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ImportanceSamplingLoss": frozenset({"scale", "type"}),
     "LinearLoss": frozenset({"scale", "type"}),
     "LogEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
+    "LogTrainerMetricsRequest": frozenset({"metrics", "step", "timestamp"}),
     "MediaItem": frozenset({"data", "kind", "media_id", "mime"}),
     "MediaObject": frozenset({"created_at", "id", "kind", "mime", "sha256", "size_bytes"}),
     "MetricEvent": frozenset({"attempt", "metric", "run_id", "seq", "step", "timestamp", "type"}),
@@ -2666,7 +2689,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "Tensor": frozenset({"b64", "dtype"}),
     "TopLogprob": frozenset({"logprob", "token_id"}),
     "TrainableModel": frozenset({"adapters", "calibrated_lrs", "default_for", "default_pooling", "family", "hf_repo", "id", "max_context_tokens", "min_gpu_memory_gb", "modalities", "price_per_million_tokens_usd", "recipes", "template_revision"}),
-    "Trainer": frozenset({"adapter", "calibrated_lrs", "checkpoint_ttl_s", "closed_at", "closing", "console_url", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "max_cost_usd", "max_seq_len", "max_snapshots", "modalities", "mode", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "usage", "utilization"}),
+    "Trainer": frozenset({"adapter", "calibrated_lrs", "checkpoint_ttl_s", "closed_at", "closing", "console_url", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "logged_metrics", "max_cost_usd", "max_seq_len", "max_snapshots", "modalities", "mode", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "total_steps", "usage", "utilization"}),
     "TrainerAdapter": frozenset({"alpha", "kind", "rank", "train_multimodal_projector"}),
     "TrainerCheckpointRequest": frozenset({"attempt", "metadata", "name", "reason", "seq", "step", "ttl_s", "upload_id", "worker_id"}),
     "TrainerCheckpointResponse": frozenset({"checkpoint_id", "expires_at", "metadata", "step"}),
@@ -2682,6 +2705,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrainerListEvalOutputsRequest": frozenset({"attempt", "cursor", "limit", "worker_id"}),
     "TrainerListEvalOutputsResponse": frozenset({"data", "next_cursor"}),
     "TrainerLossMetrics": frozenset({"clip_fraction", "entropy", "kl_sample_train", "kl_sample_train_v2", "ratio_max", "ratio_mean", "sample_train_max_diff", "token_accuracy", "tokens", "trained_tokens", "truncated"}),
+    "TrainerMetricPoint": frozenset({"metrics", "step", "timestamp"}),
     "TrainerNextOpRequest": frozenset({"after_seq", "attempt", "wait_s", "worker_id"}),
     "TrainerNextOpResponse": frozenset({"close", "op", "samples", "snapshots"}),
     "TrainerOp": frozenset({"compute_ms", "created_at", "error", "finished_at", "id", "lane", "request_key", "result", "result_url", "seq", "snapshot_seq", "started_at", "status", "trainer_id", "type", "usage"}),
@@ -2803,6 +2827,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "list_trainer_snapshots": ("GET", "/v1/trainers/{id}/snapshots"),
     "list_trainers": ("GET", "/v1/trainers"),
     "list_usage": ("GET", "/v1/usage"),
+    "log_trainer_metrics": ("POST", "/v1/trainers/{id}/metrics"),
     "plan_eval": ("POST", "/v1/evals/plan"),
     "plan_run": ("POST", "/v1/runs/plan"),
     "post_eval_outputs": ("POST", "/v1/evals/{id}/outputs"),
@@ -3082,6 +3107,10 @@ class GeneratedApiClient:
     def list_usage(self, *, limit: int | None = None, cursor: str | None = None, from_: str | None = None, to: str | None = None, run_id: str | None = None, eval_id: str | None = None, kind: Literal['training', 'trainer', 'eval', 'scoring', 'labeling', 'teacher'] | None = None, timeout: float | None = None) -> ListUsageResponse:
         """List billed usage, newest first (filter by period, run, eval or kind): one record per billed increment of a run or eval attempt."""
         return cast("ListUsageResponse", self._t.request("GET", "/v1/usage", query={"limit": limit, "cursor": cursor, "from": from_, "to": to, "run_id": run_id, "eval_id": eval_id, "kind": kind}, timeout=timeout))
+
+    def log_trainer_metrics(self, id: str, body: LogTrainerMetricsRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerMetricPoint:
+        """Log client-side scalar metrics (e.g. mean_reward, mean_turns) for a trainer step."""
+        return cast("TrainerMetricPoint", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/metrics", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def plan_eval(self, body: PlanEvalRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> PlanEvalResponse:
         """Estimate tasks, model/judge calls, and cost before running an eval."""

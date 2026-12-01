@@ -562,6 +562,8 @@ type CreateTrainerRequest struct {
 	SnapshotTTLS *int `json:"snapshot_ttl_s,omitempty"`
 	// CheckpointTTLS TTL in seconds (300 to 7776000) for automatic `autosave` and `park` checkpoints. Explicit `save_state` (without `ttl_s`) and final `close` checkpoints stay permanent.
 	CheckpointTTLS *int `json:"checkpoint_ttl_s,omitempty"`
+	// TotalSteps Optional target optimizer step count used for progress indicators in the web console and `grad trainers watch` TUI.
+	TotalSteps *int `json:"total_steps,omitempty"`
 }
 
 // CreateUploadRequest is generated from the OpenAPI schema.
@@ -895,21 +897,23 @@ type EvalModelSummaryVsBaseline struct {
 
 // EvalOutput is generated from the OpenAPI schema.
 type EvalOutput struct {
-	ID             string             `json:"id"`
-	EvalID         string             `json:"eval_id"`
-	TaskIndex      int                `json:"task_index"`
-	TaskID         string             `json:"task_id"`
-	Model          string             `json:"model"`
-	SampleIndex    int                `json:"sample_index"`
-	Input          []ChatMessage      `json:"input"`
-	Output         *string            `json:"output"`
-	ExpectedOutput any                `json:"expected_output,omitempty"`
-	Record         DatasetRecord      `json:"record"`
-	Scores         map[string]float64 `json:"scores"`
-	Error          *string            `json:"error"`
-	Usage          EvalOutputUsage    `json:"usage"`
-	Trajectory     *EvalTrajectory    `json:"trajectory,omitempty"`
-	TrajectoryURL  *string            `json:"trajectory_url,omitempty"`
+	ID             string        `json:"id"`
+	EvalID         string        `json:"eval_id"`
+	TaskIndex      int           `json:"task_index"`
+	TaskID         string        `json:"task_id"`
+	Model          string        `json:"model"`
+	SampleIndex    int           `json:"sample_index"`
+	Input          []ChatMessage `json:"input"`
+	Output         *string       `json:"output"`
+	ExpectedOutput any           `json:"expected_output,omitempty"`
+	Record         DatasetRecord `json:"record"`
+	// Score Combined rubric score for this output (null until scored/finalized).
+	Score         *float64           `json:"score,omitempty"`
+	Scores        map[string]float64 `json:"scores"`
+	Error         *string            `json:"error"`
+	Usage         EvalOutputUsage    `json:"usage"`
+	Trajectory    *EvalTrajectory    `json:"trajectory,omitempty"`
+	TrajectoryURL *string            `json:"trajectory_url,omitempty"`
 }
 
 // EvalOutputUsage is generated from the OpenAPI schema.
@@ -1450,7 +1454,11 @@ type ImportSource struct {
 	Config   *string             `json:"config,omitempty"`
 	Revision *string             `json:"revision,omitempty"`
 	Columns  *HFColumnMapping    `json:"columns,omitempty"`
-	Limit    *int                `json:"limit,omitempty"`
+	// MetadataColumns Map of metadata key to Hugging Face column name to preserve in each record's `metadata` object.
+	MetadataColumns map[string]string `json:"metadata_columns,omitempty"`
+	// KeepExtraMetadata Preserve all unmapped Hugging Face columns in each record's `metadata` object.
+	KeepExtraMetadata *bool `json:"keep_extra_metadata,omitempty"`
+	Limit             *int  `json:"limit,omitempty"`
 	// Secret Name of a workspace secret holding a Hugging Face token, for gated or private datasets. The worker receives the token at claim time.
 	Secret    *string                `json:"secret,omitempty"`
 	Benchmark *ImportSourceBenchmark `json:"benchmark,omitempty"`
@@ -1903,6 +1911,13 @@ type LogEventType string
 const (
 	LogEventTypeLog LogEventType = "log"
 )
+
+// LogTrainerMetricsRequest is generated from the OpenAPI schema.
+type LogTrainerMetricsRequest struct {
+	Step      int                `json:"step"`
+	Metrics   map[string]float64 `json:"metrics"`
+	Timestamp *string            `json:"timestamp,omitempty"`
+}
 
 // LoggerSpec is a union of object shapes; set the fields of exactly one variant.
 type LoggerSpec struct {
@@ -3597,6 +3612,8 @@ type Trainer struct {
 	Status     TrainerStatus      `json:"status"`
 	// Step Optimizer steps taken.
 	Step int `json:"step"`
+	// TotalSteps Optional target optimizer step count configured at creation (null if unset).
+	TotalSteps *int `json:"total_steps,omitempty"`
 	// NextSeq The `seq` the next op must carry.
 	NextSeq int `json:"next_seq"`
 	// PendingOps Train-lane ops (the seq-ordered ones) submitted and not finished yet.
@@ -3635,6 +3652,8 @@ type Trainer struct {
 	Error          *string `json:"error"`
 	CreatedAt      string  `json:"created_at"`
 	ClosedAt       *string `json:"closed_at"`
+	// LoggedMetrics Recent client-logged scalar metrics series, ordered oldest to newest (included on GET /v1/trainers/{id}).
+	LoggedMetrics []TrainerMetricPoint `json:"logged_metrics,omitzero"`
 	// ConsoleURL Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
 	ConsoleURL *string `json:"console_url,omitempty"`
 }
@@ -3725,6 +3744,13 @@ const (
 	TrainerLossTypeDro                TrainerLossType = "dro"
 	TrainerLossTypeStableReinforce    TrainerLossType = "stable_reinforce"
 )
+
+// TrainerMetricPoint A client-logged scalar metrics snapshot (e.g. `mean_reward`, `mean_turns`, custom RL metrics) at a training step.
+type TrainerMetricPoint struct {
+	Step      int                `json:"step"`
+	Metrics   map[string]float64 `json:"metrics"`
+	Timestamp string             `json:"timestamp"`
+}
 
 // TrainerMode `train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).
 type TrainerMode string

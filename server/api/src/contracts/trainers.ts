@@ -146,6 +146,10 @@ export const CreateTrainerRequestSchema = z
       description:
         "TTL in seconds (300 to 7776000) for automatic `autosave` and `park` checkpoints. Explicit `save_state` (without `ttl_s`) and final `close` checkpoints stay permanent.",
     }),
+    total_steps: z.number().int().min(1).max(10_000_000).optional().openapi({
+      description:
+        "Optional target optimizer step count used for progress indicators in the web console and `grad trainers watch` TUI.",
+    }),
   })
   .superRefine((body, ctx) => {
     const starts = [body.model, body.from_artifact, body.from_checkpoint];
@@ -180,6 +184,51 @@ const UsageShape = {
 
 export const TrainerUsageSchema = z.object(UsageShape).openapi("TrainerUsage");
 
+/** Seqs are Postgres integers: a bigger one is a 422, never a 500. */
+export const MAX_TRAINER_SEQ = 2_147_483_647;
+
+export const MAX_TRAINER_METRICS_KEYS = 64;
+export const MAX_TRAINER_METRIC_KEY_LEN = 128;
+export const MAX_LOGGED_METRICS_RETURNED = 500;
+
+export const TrainerMetricPointSchema = z
+  .object({
+    step: z.number().int().min(0),
+    metrics: z.record(z.string(), z.number()),
+    timestamp: IsoTimestampSchema,
+  })
+  .openapi("TrainerMetricPoint", {
+    description:
+      "A client-logged scalar metrics snapshot (e.g. `mean_reward`, `mean_turns`, custom RL metrics) at a training step.",
+  });
+export type TrainerMetricPoint = z.infer<typeof TrainerMetricPointSchema>;
+
+export const LogTrainerMetricsRequestSchema = z
+  .strictObject({
+    step: z.number().int().min(0).max(MAX_TRAINER_SEQ),
+    metrics: z
+      .record(
+        z
+          .string()
+          .min(1)
+          .max(MAX_TRAINER_METRIC_KEY_LEN)
+          .refine(
+            (k) => k.trim().length > 0 && !/[\r\n\0]/.test(k),
+            "Metric keys must be non-empty single-line strings.",
+          ),
+        z.number().finite("Metric values must be finite numbers."),
+      )
+      .refine((m) => {
+        const count = Object.keys(m).length;
+        return count >= 1 && count <= MAX_TRAINER_METRICS_KEYS;
+      }, `Provide between 1 and ${MAX_TRAINER_METRICS_KEYS} finite numeric metrics.`),
+    timestamp: IsoTimestampSchema.optional(),
+  })
+  .openapi("LogTrainerMetricsRequest");
+export type LogTrainerMetricsRequest = z.infer<
+  typeof LogTrainerMetricsRequestSchema
+>;
+
 export const TrainerSchema = z
   .object({
     id: z.string().min(1).openapi({ description: "`trn_` and 24 hex." }),
@@ -199,6 +248,10 @@ export const TrainerSchema = z
     status: TrainerStatusSchema,
     step: z.number().int().min(0).openapi({
       description: "Optimizer steps taken.",
+    }),
+    total_steps: nullable(z.number().int().min(1)).optional().openapi({
+      description:
+        "Optional target optimizer step count configured at creation (null if unset).",
     }),
     next_seq: z.number().int().min(1).openapi({
       description: "The `seq` the next op must carry.",
@@ -276,6 +329,10 @@ export const TrainerSchema = z
     error: nullable(z.string()),
     created_at: IsoTimestampSchema,
     closed_at: nullable(IsoTimestampSchema),
+    logged_metrics: z.array(TrainerMetricPointSchema).optional().openapi({
+      description:
+        "Recent client-logged scalar metrics series, ordered oldest to newest (included on GET /v1/trainers/{id}).",
+    }),
     console_url: nullable(z.string()).optional().openapi({
       description:
         "Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.",
@@ -547,9 +604,6 @@ export const LossSchema = z
       "A weighted sum over tokens, additive over datums: `scale * sum(w * term)`.",
   });
 export type Loss = z.infer<typeof LossSchema>;
-
-/** Seqs are Postgres integers: a bigger one is a 422, never a 500. */
-export const MAX_TRAINER_SEQ = 2_147_483_647;
 
 const SeqShape = {
   seq: z.number().int().min(1).max(MAX_TRAINER_SEQ).openapi({

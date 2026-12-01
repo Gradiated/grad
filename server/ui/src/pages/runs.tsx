@@ -1,15 +1,16 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
-import type { Run, RunCounts } from "@sdk/generated/models.js";
+import type { Run, RunCounts, Trainer } from "@sdk/generated/models.js";
 
 import { IconRuns, IconSearch } from "../components/icons.js";
-import { Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, Segmented, SkeletonRows, StatusBadge } from "../components/ui.js";
+import { Badge, Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, Segmented, SkeletonRows, StatusBadge } from "../components/ui.js";
 import { isTerminalRun, useApi } from "../lib/api.js";
 import { PHASE_LABEL } from "../lib/events.js";
-import { ago, duration, usd } from "../lib/format.js";
+import { ago, duration, int, usd } from "../lib/format.js";
 import { compareHref, MAX_COMPARE } from "../lib/compare.js";
 import { useDebounced, useNow, usePagedList, useResource } from "../lib/hooks.js";
 import { Link, setQuery, useLocation } from "../lib/router.js";
+import { isEndedTrainer, trainerActivitySummary } from "./trainers.js";
 
 export type StatusFilter = "all" | "active" | "completed" | "failed" | "stopped";
 
@@ -20,6 +21,15 @@ export const STATUS_QUERY: Record<StatusFilter, string | undefined> = {
   completed: "completed",
   failed: "failed",
   stopped: "cancelled,stopped_budget,stopped_balance",
+};
+
+/** Maps a Trainer's lifecycle status onto the Runs page status tabs. */
+export const trainerMatchesStatus = (t: Pick<Trainer, "status">, filter: StatusFilter): boolean => {
+  if (filter === "all") return true;
+  if (filter === "active") return !isEndedTrainer(t);
+  if (filter === "completed") return t.status === "closed";
+  if (filter === "failed") return t.status === "failed";
+  return false;
 };
 
 /** A tab's count: the sum of its statuses (GET /v1/runs/counts). */
@@ -43,6 +53,8 @@ const isFilter = (v: string | null): v is StatusFilter => v !== null && v in STA
 
 const PAGE = 50;
 
+type UnifiedItem = { kind: "run"; createdAt: string; run: Run } | { kind: "trainer"; createdAt: string; trainer: Trainer };
+
 export const RunsPage = () => {
   const { client } = useApi();
   const { query } = useLocation();
@@ -50,14 +62,47 @@ export const RunsPage = () => {
   const status: StatusFilter = isFilter(raw) ? raw : "all";
   const q = query.get("q") ?? "";
   const search = useDebounced(q.trim());
+  const showSampleSessions = query.get("samples") === "1";
   const now = useNow();
 
   const list = usePagedList((cursor, signal) => client.listRuns({ limit: PAGE, cursor, status: STATUS_QUERY[status], q: search || undefined }, { signal }), [status, search], {
     pollMs: (page) => (page?.data.some((r) => !isTerminalRun(r)) ? 3000 : 10_000),
   });
+  const trainers = useResource(
+    (signal) =>
+      client
+        .listTrainers({ limit: PAGE, q: search || undefined }, { signal })
+        .catch(() => ({ data: [] as Trainer[], nextCursor: null })),
+    [search],
+    {
+      pollMs: (page) => (page?.data.some((t) => !isEndedTrainer(t)) ? 3000 : 15_000),
+    },
+  );
   const counts = useResource((signal) => client.countRuns({ q: search || undefined }, { signal }), [search], {
     pollMs: (c) => (c && c.byStatus.queued + c.byStatus.running > 0 ? 5000 : 15_000),
   });
+
+  const allTrainers = trainers.data?.data ?? [];
+  const hiddenSampleCount = allTrainers.filter((t) => (t.mode ?? "train") === "sample" && trainerMatchesStatus(t, status)).length;
+  const visibleTrainers = useMemo(
+    () =>
+      allTrainers.filter((t) => {
+        const mode = t.mode ?? "train";
+        if (mode === "sample" && !showSampleSessions) return false;
+        return trainerMatchesStatus(t, status);
+      }),
+    [allTrainers, showSampleSessions, status],
+  );
+
+  const merged = useMemo<UnifiedItem[]>(() => {
+    const items: UnifiedItem[] = [
+      ...list.items.map((run) => ({ kind: "run" as const, createdAt: run.createdAt, run })),
+      ...visibleTrainers.map((trainer) => ({ kind: "trainer" as const, createdAt: trainer.createdAt, trainer })),
+    ];
+    items.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    return items;
+  }, [list.items, visibleTrainers]);
+
   const filtered = status !== "all" || search !== "";
   // Runs ticked for comparison, in the order ticked; kept across tabs and searches.
   const [picked, setPicked] = useState<string[]>([]);
@@ -68,13 +113,23 @@ export const RunsPage = () => {
       <div className="page-header">
         <div>
           <h1 className="page-title">Runs</h1>
-          <div className="page-sub">Training runs in this workspace, newest first.</div>
+          <div className="page-sub">Managed training runs and interactive trainers in this workspace, newest first.</div>
         </div>
       </div>
 
       <div className="toolbar">
         <Segmented label="Status" value={status} onChange={(v) => setQuery({ status: v === "all" ? undefined : v })} options={TABS.map((t) => ({ ...t, count: countOf(counts.data, t.value) }))} />
         <div className="grow" />
+        {(hiddenSampleCount > 0 || showSampleSessions) && (
+          <label className="field-inline small muted" title="Include ephemeral Playground and mode=sample sessions">
+            <input
+              type="checkbox"
+              checked={showSampleSessions}
+              onChange={(e) => setQuery({ samples: e.target.checked ? "1" : undefined }, { replace: true })}
+            />
+            Sample sessions{!showSampleSessions && hiddenSampleCount > 0 ? ` (${int(hiddenSampleCount)})` : ""}
+          </label>
+        )}
         <SearchBox value={q} onChange={(v) => setQuery({ q: v }, { replace: true })} placeholder="Filter by name or id" label="Filter runs" />
         <div className="actions">
           {picked.length > 0 && (
@@ -94,7 +149,7 @@ export const RunsPage = () => {
         </div>
       </div>
 
-      <ErrorBanner error={list.error} onRetry={list.reload} stale={list.items.length > 0} />
+      <ErrorBanner error={list.error} onRetry={list.reload} stale={merged.length > 0} />
 
       <div className="card">
         <div className="table-wrap" tabIndex={0}>
@@ -113,13 +168,17 @@ export const RunsPage = () => {
             </thead>
             <tbody aria-busy={list.loading}>
               {list.loading && <SkeletonRows cols={6} />}
-              {list.items.map((r) => (
-                <RunRow key={r.id} run={r} now={now} picked={picked.includes(r.id)} full={picked.length >= MAX_COMPARE} onPick={() => toggle(r.id)} />
-              ))}
+              {merged.map((item) =>
+                item.kind === "run" ? (
+                  <RunRow key={item.run.id} run={item.run} now={now} picked={picked.includes(item.run.id)} full={picked.length >= MAX_COMPARE} onPick={() => toggle(item.run.id)} />
+                ) : (
+                  <TrainerUnifiedRow key={item.trainer.id} trainer={item.trainer} now={now} />
+                ),
+              )}
             </tbody>
           </table>
         </div>
-        {!list.loading && !list.error && list.items.length === 0 && (
+        {!list.loading && !list.error && merged.length === 0 && (
           <Empty title={filtered ? "No runs match" : "No runs yet"} icon={filtered ? <IconSearch /> : <IconRuns />}>
             {filtered ? (
               "Try another status or filter."
@@ -133,6 +192,64 @@ export const RunsPage = () => {
         <LoadMore list={list} label="Load older runs" />
       </div>
     </div>
+  );
+};
+
+const TrainerUnifiedRow = ({ trainer, now }: { trainer: Trainer; now: number }) => {
+  const href = `/trainers/${encodeURIComponent(trainer.id)}`;
+  const mode = trainer.mode ?? "train";
+  const phase = trainerActivitySummary(trainer);
+  const totalSteps = trainer.totalSteps ?? null;
+  const progress = totalSteps && totalSteps > 0 ? Math.min(1, trainer.step / totalSteps) : null;
+  return (
+    <tr {...rowLink(href)} className="clickable">
+      <td className="cell-check">
+        <span className="faint" title="Interactive trainers cannot be compared in the managed-run compare view">
+          —
+        </span>
+      </td>
+      <td>
+        <div className="cell-main">
+          <span className="actions">
+            <RowTitle href={href}>{trainer.name}</RowTitle>
+            <Badge tone={mode === "sample" ? "" : "accent"}>{mode === "sample" ? "Sample" : "Interactive"}</Badge>
+          </span>
+          <span className="sub">{trainer.id}</span>
+        </div>
+      </td>
+      <td className="cell-status">
+        <div className="cell-stack">
+          <StatusBadge status={trainer.status} />
+          {progress !== null && !isEndedTrainer(trainer) ? (
+            <span className="bar-line small muted" title={`${int(trainer.step)} / ${int(totalSteps!)} steps`}>
+              <span className="progress slim">
+                <span style={{ width: `${(progress * 100).toFixed(1)}%` }} />
+              </span>
+              {phase.short}
+            </span>
+          ) : (
+            <span className={`small ${!isEndedTrainer(trainer) ? "muted" : "faint"}`}>{phase.short}</span>
+          )}
+        </div>
+      </td>
+      <td className="clip" title={`${trainer.model} (LoRA r${trainer.adapter.rank} α${trainer.adapter.alpha})`}>
+        <div className="cell-main">
+          <span className="title mono">{trainer.model}</span>
+          <span className="sub">
+            {mode === "sample" ? "sample session" : `interactive · LoRA r${trainer.adapter.rank} α${trainer.adapter.alpha}`}
+          </span>
+        </div>
+      </td>
+      <td className="right num">
+        <div className="cell-main">
+          <span>{usd(trainer.usage.costUsd)}</span>
+          <span className="faint small">of {usd(trainer.maxCostUsd)}</span>
+        </div>
+      </td>
+      <td className="right muted" title={trainer.createdAt}>
+        {ago(trainer.createdAt, now)}
+      </td>
+    </tr>
   );
 };
 

@@ -928,6 +928,7 @@ export interface EvalOutputRow {
   completion_tokens: number;
   cost_usd: number;
   created_at: string;
+  score?: number | null | undefined;
   trajectory?: EvalTrajectory | null | undefined;
   trajectory_key?: string | null | undefined;
   judge_attempt?: number | null | undefined;
@@ -1458,6 +1459,7 @@ export interface TrainerRecord extends JobFields {
     train_multimodal_projector?: boolean;
   };
   step: number;
+  total_steps: number | null;
   tokens: number;
   prompt_tokens: number;
   sampled_tokens: number;
@@ -1494,6 +1496,12 @@ export interface TrainerRecord extends JobFields {
   sample_queued: number;
   sample_running: number;
   reserved_tokens: number;
+}
+
+export interface TrainerMetricRecord {
+  step: number;
+  metrics: Record<string, number>;
+  timestamp: string;
 }
 
 export interface TrainerSnapshotRecord {
@@ -1611,6 +1619,7 @@ export interface TrainerRepository {
       fromCheckpointId: string | null;
       stateCheckpointId: string | null;
       step: number;
+      totalSteps: number | null;
       minGpuMemoryGb: number | null;
       maxSnapshots: number;
       snapshotTtlS: number;
@@ -1774,6 +1783,15 @@ export interface TrainerRepository {
    * per op cleared, its result object's key or null.
    */
   expireResults(cutoff: Date, limit: number): Promise<Array<string | null>>;
+  /** Appends a client-logged scalar metric point for a trainer. */
+  insertMetric(input: {
+    trainerId: string;
+    step: number;
+    metrics: Record<string, number>;
+    timestamp: string;
+  }): Promise<TrainerMetricRecord>;
+  /** Returns the most recent `limit` client-logged metric points, ordered oldest to newest. */
+  listMetrics(trainerId: string, limit: number): Promise<TrainerMetricRecord[]>;
 }
 
 // --- Workspace lifecycle (Cloud) ---------------------------------------------------

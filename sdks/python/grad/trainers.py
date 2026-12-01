@@ -1298,6 +1298,7 @@ class Trainer(APIObject):
     status: str = "queued"
     """``queued``, ``loading``, ``ready``, ``parked``, ``closed`` or ``failed``."""
     step: int = 0
+    total_steps: int | None = None
     next_seq: int = 1
     pending_ops: int = 0
     closing: bool = False
@@ -1323,6 +1324,7 @@ class Trainer(APIObject):
     error: str | None = None
     created_at: str | None = None
     closed_at: str | None = None
+    logged_metrics: list[AttrDict] = field(default_factory=list)
     console_url: str | None = None
 
     _repr_fields = ("id", "name", "status", "step")
@@ -1331,6 +1333,7 @@ class Trainer(APIObject):
         "tokenizer": _attrdict,
         "sample_queue": _attrdict,
         "utilization": _attrdict,
+        "logged_metrics": lambda value, _: [AttrDict(x) for x in value] if isinstance(value, list) else [],
     }
 
     def __post_init__(self) -> None:
@@ -1366,6 +1369,48 @@ class Trainer(APIObject):
         """Running totals for the trainer (``tokens``, ``cost_usd``), fresh from the server."""
         self.refresh()
         return AttrDict(self.raw.get("usage") or {})
+
+    def log_metrics(
+        self,
+        step: int,
+        metrics: Mapping[str, float],
+        *,
+        timestamp: str | None = None,
+    ) -> AttrDict:
+        """Log client-side scalar metrics (e.g. ``mean_reward``, ``mean_turns``) for ``step``."""
+        if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+            raise ValueError(f"step must be a non-negative integer, got {step!r}.")
+        clean: dict[str, float] = {}
+        for key, value in metrics.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(f"Metric key must be a non-empty string, got {key!r}.")
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ValueError(f"Metric {key!r} must be a finite number, got {value!r}.")
+            clean[key] = float(value)
+        if not clean:
+            raise ValueError("metrics must contain at least one finite scalar metric.")
+        body: dict[str, Any] = {"step": step, "metrics": clean}
+        if timestamp is not None:
+            body["timestamp"] = timestamp
+        return AttrDict(self._need_client().wire.log_trainer_metrics(self.id, body))
+
+    def _forward_batch_metrics(self, raw_metrics: Mapping[str, Any]) -> None:
+        """Best-effort auto-forwarding of finite scalar ``Batch.metrics`` to ``/metrics``."""
+        if self._client is None or not raw_metrics:
+            return
+        clean = {
+            str(k): float(v)
+            for k, v in raw_metrics.items()
+            if isinstance(k, str)
+            and k.strip()
+            and not isinstance(v, bool)
+            and isinstance(v, (int, float))
+            and math.isfinite(float(v))
+        }
+        if not clean:
+            return
+        with contextlib.suppress(Exception):
+            self.log_metrics(self.step, clean)
 
     def close(self, *, abort: bool = False, timeout: float | None = None) -> Trainer:
         """Close the trainer (idempotent). It runs the ops already submitted, saves the final
@@ -1412,6 +1457,7 @@ class Trainer(APIObject):
 
         loss = losses.CrossEntropy() if loss is None else loss
         staleness: builtins.list[int] = []
+        batch_metrics: Mapping[str, Any] | None = None
         if isinstance(data, Batch):
             if temperature is not None and temperature != data.temperature:
                 raise ValueError(f"This batch was sampled at temperature {data.temperature}; forward_backward(temperature={temperature}) would mis-score it.")
@@ -1421,8 +1467,13 @@ class Trainer(APIObject):
                 fut._resolve(ForwardBackwardResult(metrics=AttrDict({"tokens": 0, "trained_tokens": 0})))
                 return fut
             staleness = self._staleness(data)
+            if data.metrics:
+                batch_metrics = data.metrics
         if isinstance(loss, losses.CustomLoss):
-            return _custom_forward_backward(self, data, loss, temperature=temperature, staleness=staleness)
+            fut_custom = _custom_forward_backward(self, data, loss, temperature=temperature, staleness=staleness)
+            if batch_metrics is not None:
+                self._forward_batch_metrics(batch_metrics)
+            return fut_custom
         wire_loss = _loss(loss)
         if not isinstance(data, Batch) and wire_loss["type"] in RL_LOSSES and temperature is None:
             temperature = 1.0
@@ -1438,8 +1489,12 @@ class Trainer(APIObject):
                 out.metrics["staleness_max"] = max(staleness)
                 return out
 
-            return self._submit("forward_backward", body, with_staleness)
-        return self._submit("forward_backward", body, decode)
+            fut_res = self._submit("forward_backward", body, with_staleness)
+        else:
+            fut_res = self._submit("forward_backward", body, decode)
+        if batch_metrics is not None:
+            self._forward_batch_metrics(batch_metrics)
+        return fut_res
 
     def forward(self, data: Any, weights: str | Snapshot = "current", *, temperature: float | None = None) -> Future[ForwardResult]:
         """Per-token log-probs of ``data`` under the ``current`` adapter, the ``base`` model, the
@@ -2357,6 +2412,7 @@ class Trainers(_Resource):
         max_snapshots: int | None = None,
         snapshot_ttl_s: int | None = None,
         checkpoint_ttl_s: int | None = None,
+        total_steps: int | None = None,
         name: str | None = None,
         idempotency_key: str | None = None,
     ) -> Trainer:
@@ -2368,7 +2424,8 @@ class Trainers(_Resource):
         an idle trainer; ``autosave_every`` saves the state every N optimizer steps;
         ``max_snapshots`` (1–8, default 4) caps concurrent snapshots; ``snapshot_ttl_s``
         (30–86400, default 600) releases an unused one; ``checkpoint_ttl_s`` (300–7776000) sets
-        TTL for automatic ``autosave`` and ``park`` checkpoints.
+        TTL for automatic ``autosave`` and ``park`` checkpoints; ``total_steps`` optionally sets
+        a target step count for console/TUI progress bars.
         """
         body: dict[str, Any] = {**_start(model), "max_cost_usd": _check_max_cost_usd(max_cost_usd)}
         if mode is not None:
@@ -2377,7 +2434,7 @@ class Trainers(_Resource):
             body["mode"] = mode
         if adapter is not None:
             body["adapter"] = _adapter(adapter)
-        return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, checkpoint_ttl_s, name, idempotency_key)
+        return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, checkpoint_ttl_s, total_steps, name, idempotency_key)
 
     def resume(
         self,
@@ -2390,6 +2447,7 @@ class Trainers(_Resource):
         max_snapshots: int | None = None,
         snapshot_ttl_s: int | None = None,
         checkpoint_ttl_s: int | None = None,
+        total_steps: int | None = None,
         name: str | None = None,
         idempotency_key: str | None = None,
     ) -> Trainer:
@@ -2401,7 +2459,7 @@ class Trainers(_Resource):
             if mode not in ("train", "sample"):
                 raise ValueError(f"mode must be 'train' or 'sample', got {mode!r}.")
             body["mode"] = mode
-        return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, checkpoint_ttl_s, name, idempotency_key)
+        return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, checkpoint_ttl_s, total_steps, name, idempotency_key)
 
     def open_sampler(
         self,
@@ -2451,6 +2509,7 @@ class Trainers(_Resource):
         max_snapshots: int | None,
         snapshot_ttl_s: int | None,
         checkpoint_ttl_s: int | None,
+        total_steps: int | None,
         name: str | None,
         key: str | None,
     ) -> Trainer:
@@ -2460,6 +2519,7 @@ class Trainers(_Resource):
             ("max_snapshots", max_snapshots),
             ("snapshot_ttl_s", snapshot_ttl_s),
             ("checkpoint_ttl_s", checkpoint_ttl_s),
+            ("total_steps", total_steps),
             ("name", name),
         ):
             if value is not None:

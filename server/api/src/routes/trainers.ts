@@ -8,6 +8,7 @@ import {
   ExportRequestSchema,
   ForwardBackwardRequestSchema,
   ForwardRequestSchema,
+  LogTrainerMetricsRequestSchema,
   NextOpRequestSchema,
   NextOpResponseSchema,
   OpResultRequestSchema,
@@ -33,6 +34,7 @@ import {
   WaitOpsRequestSchema,
   TrainerCheckpointRequestSchema,
   TrainerCheckpointResponseSchema,
+  TrainerMetricPointSchema,
   TrainerOpSchema,
   TrainerReadyRequestSchema,
   TrainerSchema,
@@ -300,6 +302,34 @@ export const registerTrainerRoutes = (
           c.req.valid("param").id,
         ),
         200,
+      ),
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/v1/trainers/{id}/metrics",
+      operationId: "logTrainerMetrics",
+      summary:
+        "Log client-side scalar metrics (e.g. mean_reward, mean_turns) for a trainer step",
+      tags,
+      request: {
+        params: IdParamSchema,
+        ...jsonBody(LogTrainerMetricsRequestSchema),
+      },
+      responses: {
+        201: jsonResponse(TrainerMetricPointSchema, "Logged metrics point."),
+        ...defaultErrors,
+      },
+    }),
+    async (c) =>
+      c.json(
+        await services.trainers.logMetrics(
+          workspaceOf(c, "runs:write"),
+          c.req.valid("param").id,
+          c.req.valid("json"),
+        ),
+        201,
       ),
   );
 

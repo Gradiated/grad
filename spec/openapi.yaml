@@ -1339,6 +1339,16 @@ components:
               pattern: ^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._/-]*$
             columns:
               $ref: "#/components/schemas/HfColumnMapping"
+            metadata_columns:
+              type: object
+              additionalProperties:
+                type: string
+                minLength: 1
+                maxLength: 128
+              description: Map of metadata key to Hugging Face column name to preserve in each record's `metadata` object.
+            keep_extra_metadata:
+              type: boolean
+              description: Preserve all unmapped Hugging Face columns in each record's `metadata` object.
             limit:
               type: integer
               minimum: 1
@@ -5147,6 +5157,12 @@ components:
           type: integer
           minimum: 0
           description: Optimizer steps taken.
+        total_steps:
+          anyOf:
+            - type: integer
+              minimum: 1
+            - type: "null"
+          description: Optional target optimizer step count configured at creation (null if unset).
         next_seq:
           type: integer
           minimum: 1
@@ -5291,6 +5307,11 @@ components:
             - type: string
               format: date-time
             - type: "null"
+        logged_metrics:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrainerMetricPoint"
+          description: Recent client-logged scalar metrics series, ordered oldest to newest (included on GET /v1/trainers/{id}).
         console_url:
           anyOf:
             - type: string
@@ -5358,6 +5379,24 @@ components:
       required:
         - tokens
         - cost_usd
+    TrainerMetricPoint:
+      type: object
+      properties:
+        step:
+          type: integer
+          minimum: 0
+        metrics:
+          type: object
+          additionalProperties:
+            type: number
+        timestamp:
+          type: string
+          format: date-time
+      required:
+        - step
+        - metrics
+        - timestamp
+      description: A client-logged scalar metrics snapshot (e.g. `mean_reward`, `mean_turns`, custom RL metrics) at a training step.
     CompleteTrainerJobRequest:
       type: object
       properties:
@@ -5973,6 +6012,11 @@ components:
         expected_output: {}
         record:
           $ref: "#/components/schemas/DatasetRecord"
+        score:
+          anyOf:
+            - type: number
+            - type: "null"
+          description: Combined rubric score for this output (null until scored/finalized).
         scores:
           type: object
           additionalProperties:
@@ -6771,6 +6815,12 @@ components:
           maximum: 7776000
           description: TTL in seconds (300 to 7776000) for automatic `autosave` and `park` checkpoints. Explicit `save_state`
             (without `ttl_s`) and final `close` checkpoints stay permanent.
+        total_steps:
+          type: integer
+          minimum: 1
+          maximum: 10000000
+          description: Optional target optimizer step count used for progress indicators in the web console and `grad trainers
+            watch` TUI.
       required:
         - max_cost_usd
       additionalProperties: false
@@ -6801,6 +6851,24 @@ components:
       description: The LoRA a trainer trains (on every linear layer of the language model, plus multimodal projector/merger
         layers when `train_multimodal_projector` is true). A trainer from an artifact or checkpoint keeps that adapter's
         settings.
+    LogTrainerMetricsRequest:
+      type: object
+      properties:
+        step:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+        metrics:
+          type: object
+          additionalProperties:
+            type: number
+        timestamp:
+          type: string
+          format: date-time
+      required:
+        - step
+        - metrics
+      additionalProperties: false
     CloseTrainerRequest:
       type: object
       properties:
@@ -14859,6 +14927,81 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Trainer"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/metrics:
+    post:
+      operationId: logTrainerMetrics
+      summary: Log client-side scalar metrics (e.g. mean_reward, mean_turns) for a trainer step
+      tags: *a9
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LogTrainerMetricsRequest"
+      responses:
+        "201":
+          description: Logged metrics point.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerMetricPoint"
         "400":
           description: Malformed request.
           content:
