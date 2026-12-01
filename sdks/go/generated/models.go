@@ -914,15 +914,14 @@ const (
 	EvalGateRuleDelta       EvalGateRule = "delta"
 )
 
-// EvalMode `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`; `remote_env` executes registered environment bundles server-side against `grad-sandboxd`.
+// EvalMode `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`.
 type EvalMode string
 
 // Values of EvalMode.
 const (
-	EvalModeEval      EvalMode = "eval"
-	EvalModeScore     EvalMode = "score"
-	EvalModeEnv       EvalMode = "env"
-	EvalModeRemoteEnv EvalMode = "remote_env"
+	EvalModeEval  EvalMode = "eval"
+	EvalModeScore EvalMode = "score"
+	EvalModeEnv   EvalMode = "env"
 )
 
 // EvalModelSummary is generated from the OpenAPI schema.
@@ -1218,15 +1217,12 @@ type EvalRun struct {
 	// Models The models evaluated: catalog ids, artifacts (`name@version`), models the inference endpoint serves, or policy labels in `env` mode.
 	Models []string `json:"models"`
 	// Baseline The model the summary compares the others with (`vs_baseline`); null for none.
-	Baseline           *string                   `json:"baseline"`
-	BaselineEval       *EvalBaselineRef          `json:"baseline_eval"`
-	Env                *EvalEnvConfig            `json:"env"`
-	EnvironmentID      *string                   `json:"environment_id,omitempty"`
-	EnvironmentRef     *string                   `json:"environment_ref,omitempty"`
-	EnvironmentOptions *RemoteEnvironmentOptions `json:"environment_options,omitempty"`
-	Gate               *EvalGateResult           `json:"gate"`
-	TaskSource         EvalRunTaskSource         `json:"task_source"`
-	Rubric             []EvalRubricItem          `json:"rubric"`
+	Baseline     *string           `json:"baseline"`
+	BaselineEval *EvalBaselineRef  `json:"baseline_eval"`
+	Env          *EvalEnvConfig    `json:"env"`
+	Gate         *EvalGateResult   `json:"gate"`
+	TaskSource   EvalRunTaskSource `json:"task_source"`
+	Rubric       []EvalRubricItem  `json:"rubric"`
 	// Samples Answers generated per task and model.
 	Samples int `json:"samples"`
 	// Temperature Sampling temperature of the model calls.
@@ -1268,11 +1264,9 @@ type EvalRunProgress struct {
 
 // EvalRunTaskSource is generated from the OpenAPI schema.
 type EvalRunTaskSource struct {
-	Kind           EvalRunTaskSourceKind `json:"kind"`
-	Dataset        string                `json:"dataset"`
-	Version        int                   `json:"version"`
-	EnvironmentID  *string               `json:"environment_id,omitempty"`
-	EnvironmentRef *string               `json:"environment_ref,omitempty"`
+	Kind    EvalRunTaskSourceKind `json:"kind"`
+	Dataset string                `json:"dataset"`
+	Version int                   `json:"version"`
 }
 
 // EvalRunTaskSourceKind is an enumeration of allowed values.
@@ -1280,8 +1274,7 @@ type EvalRunTaskSourceKind string
 
 // Values of EvalRunTaskSourceKind.
 const (
-	EvalRunTaskSourceKindDataset     EvalRunTaskSourceKind = "dataset"
-	EvalRunTaskSourceKindEnvironment EvalRunTaskSourceKind = "environment"
+	EvalRunTaskSourceKindDataset EvalRunTaskSourceKind = "dataset"
 )
 
 // EvalRunWaitingReason is an enumeration of allowed values.
@@ -2331,13 +2324,10 @@ type PlanEvalRequest struct {
 	BaselineEval *EvalBaselineRef `json:"baseline_eval,omitempty"`
 	Gate         *EvalGateInput   `json:"gate,omitempty"`
 	Env          *EvalEnvConfig   `json:"env,omitempty"`
-	// Dataset The dataset whose records are the tasks. Mutually exclusive with `environment`.
-	Dataset *string `json:"dataset,omitempty"`
+	// Dataset The dataset whose records are the tasks.
+	Dataset string `json:"dataset"`
 	// DatasetVersion The version to evaluate. Default: the current one, pinned when the eval is created.
 	DatasetVersion *int `json:"dataset_version,omitempty"`
-	// Environment Registered environment (`env_...` id, `name@version`, or `name@latest`) for server-side remote sandbox execution. Mutually exclusive with `dataset`.
-	Environment        *string                   `json:"environment,omitempty"`
-	EnvironmentOptions *RemoteEnvironmentOptions `json:"environment_options,omitempty"`
 	// Rubric Default: the dataset's own rubric (a benchmark's answer check), else a non_empty validator.
 	Rubric []EvalRubricItem `json:"rubric,omitzero"`
 	// Samples Answers per task and model; 3 or more for decisions you will act on.
@@ -2356,8 +2346,6 @@ type PlanEvalRequest struct {
 type PlanEvalResponse struct {
 	TaskSourceKind      PlanEvalResponseTaskSourceKind `json:"task_source_kind"`
 	DatasetVersion      int                            `json:"dataset_version"`
-	EnvironmentID       *string                        `json:"environment_id,omitempty"`
-	EnvironmentRef      *string                        `json:"environment_ref,omitempty"`
 	EstimatedTasks      int                            `json:"estimated_tasks"`
 	EstimatedModelCalls int                            `json:"estimated_model_calls"`
 	EstimatedJudgeCalls int                            `json:"estimated_judge_calls"`
@@ -2373,8 +2361,7 @@ type PlanEvalResponseTaskSourceKind string
 
 // Values of PlanEvalResponseTaskSourceKind.
 const (
-	PlanEvalResponseTaskSourceKindDataset     PlanEvalResponseTaskSourceKind = "dataset"
-	PlanEvalResponseTaskSourceKindEnvironment PlanEvalResponseTaskSourceKind = "environment"
+	PlanEvalResponseTaskSourceKindDataset PlanEvalResponseTaskSourceKind = "dataset"
 )
 
 // PlanRunRequest is generated from the OpenAPI schema.
@@ -2643,40 +2630,6 @@ type RecipeSpecTrainOn string
 const (
 	RecipeSpecTrainOnLast         RecipeSpecTrainOn = "last"
 	RecipeSpecTrainOnAllAssistant RecipeSpecTrainOn = "all_assistant"
-)
-
-// RemoteEnvironmentOptions is generated from the OpenAPI schema.
-type RemoteEnvironmentOptions struct {
-	// Driver Sandbox daemon driver (`auto`, `docker`, `kubernetes`, `firecracker`).
-	Driver *RemoteEnvironmentOptionsDriver `json:"driver,omitempty"`
-	// MaxTurns Maximum multi-turn tool iterations per task rollout.
-	MaxTurns *int `json:"max_turns,omitempty"`
-	// Tools Built-in agent tool profile: `coding` (bash + file/search tools) or `bash` only.
-	Tools *RemoteEnvironmentOptionsTools `json:"tools,omitempty"`
-	// HarnessCmd Optional external agent harness command executed inside the sandbox instead of the built-in tool loop.
-	HarnessCmd *string `json:"harness_cmd,omitempty"`
-	// TimeoutS Per-task rollout timeout override in seconds.
-	TimeoutS *int `json:"timeout_s,omitempty"`
-}
-
-// RemoteEnvironmentOptionsDriver Sandbox daemon driver (`auto`, `docker`, `kubernetes`, `firecracker`).
-type RemoteEnvironmentOptionsDriver string
-
-// Values of RemoteEnvironmentOptionsDriver.
-const (
-	RemoteEnvironmentOptionsDriverAuto        RemoteEnvironmentOptionsDriver = "auto"
-	RemoteEnvironmentOptionsDriverDocker      RemoteEnvironmentOptionsDriver = "docker"
-	RemoteEnvironmentOptionsDriverKubernetes  RemoteEnvironmentOptionsDriver = "kubernetes"
-	RemoteEnvironmentOptionsDriverFirecracker RemoteEnvironmentOptionsDriver = "firecracker"
-)
-
-// RemoteEnvironmentOptionsTools Built-in agent tool profile: `coding` (bash + file/search tools) or `bash` only.
-type RemoteEnvironmentOptionsTools string
-
-// Values of RemoteEnvironmentOptionsTools.
-const (
-	RemoteEnvironmentOptionsToolsCoding RemoteEnvironmentOptionsTools = "coding"
-	RemoteEnvironmentOptionsToolsBash   RemoteEnvironmentOptionsTools = "bash"
 )
 
 // RenderDatasetRequest is generated from the OpenAPI schema.

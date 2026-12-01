@@ -13,7 +13,6 @@ import type {
   PostEvalOutputsResponse,
   PostEvalScoresRequest,
   PostEvalScoresResponse,
-  RemoteEnvironmentOptions,
 } from "../generated/models.js";
 import { LIST_EVAL_OUTPUTS_LIMIT_MAX } from "../generated/client.js";
 
@@ -30,7 +29,6 @@ import { pollUntil, type WaitOptions } from "../polling.js";
 import { toRubric, type RubricInput, type ScoreFn } from "../rubrics.js";
 import { artifactRef, type ArtifactRef } from "./artifacts.js";
 import { Dataset, datasetName, pushRecords, type DatasetRef } from "./datasets.js";
-import { environmentRef, type EnvironmentRef } from "./environments.js";
 
 export const TERMINAL_EVAL_STATUSES: readonly EvalStatus[] = ["completed", "failed", "cancelled"];
 
@@ -41,10 +39,8 @@ export interface EvalParams {
   baselineEval?: EvalBaselineRef;
   gate?: EvalGateInput;
   env?: EvalEnvConfig;
-  dataset?: DatasetRef;
+  dataset: DatasetRef;
   datasetVersion?: number;
-  environment?: EnvironmentRef;
-  environmentOptions?: RemoteEnvironmentOptions;
   /** Server-side checks, judges, and local functions (scored by `wait()` in this process). */
   rubric?: RubricInput;
   samples?: number;
@@ -63,24 +59,16 @@ export interface EvalWaitOptions extends WaitOptions {
 const buildEvalBody = (params: EvalParams): { body: PlanEvalRequest; local: Map<string, ScoreFn> } => {
   const rubric = params.rubric !== undefined ? toRubric(params.rubric) : undefined;
   if (params.models.length === 0) throw new GradUsageError("evals need at least one model.", "invalid_eval");
-  if (params.dataset === undefined && params.environment === undefined) {
-    throw new GradUsageError("evals require either 'dataset' or 'environment'.", "invalid_eval");
-  }
-  if (params.dataset !== undefined && params.environment !== undefined) {
-    throw new GradUsageError("evals accept either 'dataset' or 'environment', not both.", "invalid_eval");
-  }
   return {
     body: {
       models: params.models.map(artifactRef),
+      dataset: datasetName(params.dataset),
       ...(params.name !== undefined ? { name: params.name } : {}),
       ...(params.baseline !== undefined ? { baseline: artifactRef(params.baseline) } : {}),
       ...(params.baselineEval !== undefined ? { baselineEval: params.baselineEval } : {}),
       ...(params.gate !== undefined ? { gate: params.gate } : {}),
       ...(params.env !== undefined ? { env: params.env } : {}),
-      ...(params.dataset !== undefined ? { dataset: datasetName(params.dataset) } : {}),
       ...(params.datasetVersion !== undefined ? { datasetVersion: params.datasetVersion } : {}),
-      ...(params.environment !== undefined ? { environment: environmentRef(params.environment) } : {}),
-      ...(params.environmentOptions !== undefined ? { environmentOptions: params.environmentOptions } : {}),
       ...(rubric ? { rubric: rubric.wire } : {}),
       ...(params.samples !== undefined ? { samples: params.samples } : {}),
       ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),

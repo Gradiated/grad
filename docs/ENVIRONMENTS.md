@@ -1,6 +1,6 @@
 # Environments, RL Loops, and Agent Evals
 
-An **environment** runs your multi-turn task, tools, and verifiers — either **locally on your own machine or in your CI** (`Environment` classes / `mode="env"`, where only model turns and finished eval outputs cross the wire) or **remotely in isolated sandboxes** via `grad-sandboxd` ([Remote environments & Harbor server-side evals](#remote-environments--harbor-server-side-evals)).
+An **environment** runs your multi-turn task, tools, and verifiers **locally on your own machine or in your CI** (`Environment` classes / `mode="env"`, where only model turns and finished eval outputs cross the wire) — including containerized Harbor and sandbox benchmarks backed by local Docker (`DockerProvider`) and shared via the versioned environments registry ([Harbor environments & registry](#harbor-environments--registry)).
 
 - **RL training loops:** roll out against a live [`Trainer`](TRAINER_API.md) or frozen `trainer.snapshot()`, compute group advantages, and update with `losses.PPO` (recommended default for async/stale rollouts), `losses.StableReinforce`, `losses.ImportanceSampling`, `losses.CISPO`, or `losses.DRO`.
 - **Agent evals (`mode="env"`):** roll out one or more policies against the same environment, post trajectories to `grad-server`, score any server-side `Judge` items, and gate pull requests in CI with 95% confidence intervals and exit codes.
@@ -298,19 +298,11 @@ proxy_groups = run_verifiers_via_proxy(vf_env, trainer, group_size=8)
 trainer.forward_backward(grad.with_advantages(proxy_groups), loss=losses.PPO())
 ```
 
-## Remote environments & Harbor server-side evals
+## Harbor environments & registry
 
-When you want **server-side isolated execution** instead of running containers on your laptop or CI runner, register a versioned Harbor or sandbox bundle on `grad-server` (`/v1/environments`) and evaluate models against it on `grad-sandboxd`.
+Package reproducible containerized coding and research benchmarks as versioned Harbor or sandbox bundles on `grad-server` (`/v1/environments`), and run them locally with Docker via `grad envs` or `DockerProvider` (`HarborEnvironment` / `SandboxEnvironment`).
 
-### 1. Start `grad-sandboxd`
-
-- **One-command local stack (recommended):** `grad local up --sandboxes` starts PostgreSQL, SeaweedFS, Valkey, `grad-server`, `grad-eval-worker`, and `grad-sandboxd` together, generates a shared `GRAD_SANDBOX_TOKEN`, wires `GRAD_SANDBOX_URL=http://grad-sandboxd:8790` into the API and eval worker, and saves `sandbox_url` / `sandbox_token` in your `local` profile.
-- **Docker Compose overlay:** `docker compose -f server/docker-compose.yml -f deploy/compose/docker-compose.sandboxd.yml up -d` (auto-wires `GRAD_SANDBOX_URL=http://grad-sandboxd:8790` into `grad-server` and `grad-eval-worker`).
-- **Standalone daemon:** `docker compose -f deploy/compose/docker-compose.sandboxd.yml up -d` or `cd server/sandboxd && uv run grad-sandboxd`.
-- **Kubernetes (Helm):** enable `sandboxd.enabled=true` (or set `sandboxd.externalUrl` to an existing daemon) in `server/helm/grad/values.yaml`.
-- When `GRAD_SANDBOX_URL` is unset, `grad-server` stays 100% self-hostable with only PostgreSQL + S3; `/v1/environments` works normally, and remote-env evals cleanly return `501 sandbox_unavailable`.
-
-### 2. Scaffold, convert, verify, debug, and push an environment
+### 1. Scaffold, convert, verify, debug, and share an environment
 
 ```bash
 # Greenfield Harbor templates (`minimal`, `python-uv`, or `node-ts`; add --compose for multi-container)
@@ -328,19 +320,17 @@ grad envs from-git https://github.com/org/repo --base main --head fix-branch --t
 # Structural validation (pure Rust, zero Docker/Python required)
 grad envs verify ./fix-bug
 
-# Verify baseline (reward == 0 before solve.sh) + oracle (reward == 1 after solve.sh)
+# Verify baseline (reward == 0 before solve.sh) + oracle (reward == 1 after solve.sh) locally in Docker
 grad envs verify ./fix-bug --oracle --check-baseline
-# Or run remotely on grad-sandboxd without local Docker or Python SDK:
-grad envs verify ./fix-bug --oracle --check-baseline --remote
-grad envs verify fix-bug@v1 --oracle --check-baseline --remote
 
-# Open an interactive shell inside a local Docker or remote sandbox (cleaned up on exit)
+# Open an interactive shell inside a local Docker sandbox (cleaned up on exit)
 grad envs shell ./fix-bug
-grad envs shell fix-bug@v1 --remote
+grad envs shell fix-bug@v1
 
-# Push an immutable versioned bundle (honors `.dockerignore`, preserves `+x` bits, 64 MiB compressed cap)
+# Push and pull immutable versioned bundles (honors `.dockerignore`, preserves `+x` bits, 64 MiB compressed cap)
 grad envs push ./fix-bug --name fix-bug
 grad envs import harbor ./benchmarks/terminal-bench --name terminal-bench
+grad envs pull fix-bug@v1 --out ./fix-bug-local
 
 # Inspect registered environments
 grad envs list
@@ -350,24 +340,23 @@ grad envs get fix-bug@v1
 In Python:
 
 ```python
-from grad import Grad
+from grad import DockerProvider, Grad, policies
 
 client = Grad()
-env = client.environments.push("./fix-bug", name="fix-bug")
+registered = client.environments.push("./fix-bug", name="fix-bug")
 
-# Server-side remote eval:
+# Pull to a local directory, or load directly (cached by SHA-256) with local DockerProvider:
+client.environments.pull("fix-bug@v1", "./fix-bug-local")
+loaded = client.environments.load("fix-bug@latest")  # uses local DockerProvider by default
+
+# Run RL rollouts or local agent evals against the loaded HarborEnvironment:
 ev = client.evals.create(
-    models=["qwen/qwen3-8b", "my-sft@v1"],
-    environment=env,
-    environment_options={"driver": "docker", "max_turns": 12, "tools": "coding"},
+    env=loaded,
+    models=[policies.OpenAI("qwen/qwen3-8b", base_url=INFERENCE_URL, api_key=INFERENCE_KEY)],
 ).wait()
-
-# Or load a registered environment directly for RL rollouts / local evals:
-loaded = client.environments.load("fix-bug@latest")        # uses RemoteSandboxProvider by default
-local_env = client.environments.load("fix-bug@v1", local=True)  # uses local DockerProvider
 ```
 
-### 3. `task.toml` schema reference
+### 2. `task.toml` schema reference
 
 Each Harbor task directory contains `task.toml`, `instruction.md`, `environment/` (`Dockerfile` and/or `docker-compose.yaml`), `tests/test.sh`, and optionally `solution/solve.sh`:
 
@@ -397,9 +386,9 @@ workdir = "/workspace"
 ```
 
 - **Context packing:** `grad envs push` and `DockerProvider` honor `.dockerignore` (root and `environment/.dockerignore`), strip `.git/`, `node_modules/`, `.venv/`, `__pycache__/`, and secrets (`.env`, `*.pem`, `*.key`), preserve executable `+x` mode bits on all files, and cap compressed bundles at **64 MiB**.
-- **Non-root `USER` images:** `grad-sandboxd` and `DockerProvider` create target directories (`/solution`, `/tests`, `/logs/verifier`) as root with world-readable/writable permissions so non-root container users execute verifiers reliably.
+- **Non-root `USER` images:** `DockerProvider` creates target directories (`/solution`, `/tests`, `/logs/verifier`) as root with world-readable/writable permissions so non-root container users execute verifiers reliably.
 
-### 4. Strict `reward.json` verifier contract
+### 3. Strict `reward.json` verifier contract
 
 `tests/test.sh` writes either `/logs/verifier/reward.txt` (a single float in `[0, 1]`) or `/logs/verifier/reward.json`:
 
@@ -422,21 +411,11 @@ workdir = "/workspace"
 - `scores` (optional object) holds named sub-scores in `[0, 1]` that are surfaced in eval tables and rubrics.
 - `metrics` and `metadata` (and any arbitrary sibling counters) are **never** flattened or clamped into `scores`.
 
-### 5. Python sandbox & harness environments
+### 4. Python sandbox & harness environments
 
-- **`HarborEnvironment.from_dir(path, provider=...)`**: loads a Harbor task or suite directory for RL rollouts (`rollout_groups`) or local evals (`client.evals.create(env=...)`).
+- **`DockerProvider`**: local single-container and multi-container Docker Compose `SandboxProvider` (default provider for `HarborEnvironment`, `SandboxEnvironment`, and `client.environments.load(...)`).
+- **`HarborEnvironment.from_source(path, provider=...)`**: loads a Harbor task or suite directory (with automatic anti-cheating holdback: `tests/` and `solution/` are never mounted during agent rollouts and are uploaded only during `evaluate()`) for RL rollouts (`rollout_groups`) or local evals (`client.evals.create(env=...)`).
 - **`SandboxEnvironment(spec=..., provider=...)`**: wraps any `SandboxSpec` (image, Dockerfile, or Compose) with built-in coding tools (`bash`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep` — with relative paths resolved against `workdir` and `node_modules`/`.git` excluded by default).
-- **`HarnessEnvironment`**: runs external CLI coding harnesses inside an isolated sandbox with `expose_proxy()` pointing at a live `SnapshotProxy` (works across `python3`, `node`, and `perl` base images and with `network="none"` via an exec bridge).
-- **`RemoteSandboxProvider(base_url, token=..., build_timeout_s=360.0)`**: executes sandboxes remotely on `grad-sandboxd` while keeping your RL loop or custom harness in Python.
+- **`HarnessEnvironment`**: runs external CLI coding harnesses inside an isolated local Docker sandbox with `expose_proxy()` pointing at a live `SnapshotProxy` (works across `python3`, `node`, and `perl` base images and with `network="none"` via an exec bridge).
 
-### 6. Anti-cheating holdback & evaluation loop
-
-During a `mode="remote_env"` evaluation, `grad-eval-worker`:
-
-1. Downloads the immutable `.tar.gz` bundle from S3 and extracts each task's `environment/` and `tests/` separately.
-2. Starts a fresh isolated sandbox per `(task, model, sample)` on `grad-sandboxd` using **only `environment/`** — `tests/` and `solution/` are never mounted during the agent rollout.
-3. Runs either the built-in tool-calling agent loop (`tools: "coding" | "bash"`) or a custom `harness_cmd` against the configured inference endpoint.
-4. Only after the agent finishes does the worker upload `tests/` to `/tests` and execute `bash /tests/test.sh`, reading `/logs/verifier/reward.json` or `/logs/verifier/reward.txt`.
-5. Always deletes the sandbox in a `finally` block so containers/Pods never leak.
-
-See [`examples/harbor_remote_eval.py`](../examples/harbor_remote_eval.py) for a complete runnable script.
+See [`examples/harbor_local_eval.py`](../examples/harbor_local_eval.py) for a complete runnable script.

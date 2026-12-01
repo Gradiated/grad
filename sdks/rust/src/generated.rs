@@ -726,12 +726,11 @@ string_enum! {
 }
 
 string_enum! {
-    /// `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`; `remote_env` executes registered environment bundles server-side against `grad-sandboxd`.
+    /// `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`.
     EvalMode {
         Eval => "eval",
         Score => "score",
         Env => "env",
-        RemoteEnv => "remote_env",
     }
 }
 
@@ -1025,12 +1024,6 @@ pub struct EvalRun {
     pub baseline: Option<String>,
     pub baseline_eval: Option<EvalBaselineRef>,
     pub env: Option<EvalEnvConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment_ref: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment_options: Option<RemoteEnvironmentOptions>,
     pub gate: Option<EvalGateResult>,
     pub task_source: EvalRunTaskSource,
     pub rubric: Vec<EvalRubricItem>,
@@ -1083,17 +1076,12 @@ pub struct EvalRunTaskSource {
     pub kind: EvalRunTaskSourceKind,
     pub dataset: String,
     pub version: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment_ref: Option<String>,
 }
 
 string_enum! {
     /// Allowed values of `EvalRunTaskSourceKind`.
     EvalRunTaskSourceKind {
         Dataset => "dataset",
-        Environment => "environment",
     }
 }
 
@@ -1633,17 +1621,11 @@ pub struct PlanEvalRequest {
     pub gate: Option<EvalGateInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<EvalEnvConfig>,
-    /// The dataset whose records are the tasks. Mutually exclusive with `environment`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dataset: Option<String>,
+    /// The dataset whose records are the tasks.
+    pub dataset: String,
     /// The version to evaluate. Default: the current one, pinned when the eval is created.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dataset_version: Option<i64>,
-    /// Registered environment (`env_...` id, `name@version`, or `name@latest`) for server-side remote sandbox execution. Mutually exclusive with `dataset`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment_options: Option<RemoteEnvironmentOptions>,
     /// Default: the dataset's own rubric (a benchmark's answer check), else a non_empty validator.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rubric: Option<Vec<EvalRubricItem>>,
@@ -1670,10 +1652,6 @@ pub struct PlanEvalRequest {
 pub struct PlanEvalResponse {
     pub task_source_kind: PlanEvalResponseTaskSourceKind,
     pub dataset_version: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment_ref: Option<String>,
     pub estimated_tasks: i64,
     pub estimated_model_calls: i64,
     pub estimated_judge_calls: i64,
@@ -1688,7 +1666,6 @@ string_enum! {
     /// Allowed values of `PlanEvalResponseTaskSourceKind`.
     PlanEvalResponseTaskSourceKind {
         Dataset => "dataset",
-        Environment => "environment",
     }
 }
 
@@ -1987,45 +1964,6 @@ string_enum! {
     RecipeSpecTrainOn {
         Last => "last",
         AllAssistant => "all_assistant",
-    }
-}
-
-/// Generated from the OpenAPI schema `RemoteEnvironmentOptions`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RemoteEnvironmentOptions {
-    /// Sandbox daemon driver (`auto`, `docker`, `kubernetes`, `firecracker`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub driver: Option<RemoteEnvironmentOptionsDriver>,
-    /// Maximum multi-turn tool iterations per task rollout.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_turns: Option<i64>,
-    /// Built-in agent tool profile: `coding` (bash + file/search tools) or `bash` only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<RemoteEnvironmentOptionsTools>,
-    /// Optional external agent harness command executed inside the sandbox instead of the built-in tool loop.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub harness_cmd: Option<String>,
-    /// Per-task rollout timeout override in seconds.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout_s: Option<i64>,
-}
-
-string_enum! {
-    /// Sandbox daemon driver (`auto`, `docker`, `kubernetes`, `firecracker`).
-    RemoteEnvironmentOptionsDriver {
-        Auto => "auto",
-        Docker => "docker",
-        Kubernetes => "kubernetes",
-        Firecracker => "firecracker",
-    }
-}
-
-string_enum! {
-    /// Built-in agent tool profile: `coding` (bash + file/search tools) or `bash` only.
-    RemoteEnvironmentOptionsTools {
-        Coding => "coding",
-        Bash => "bash",
     }
 }
 

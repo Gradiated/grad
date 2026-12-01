@@ -110,13 +110,12 @@ memory_mb = "4G"
     "#!/bin/bash\n# SECRET_SOLUTION_DO_NOT_LEAK\necho solved\n",
 };
 
-describe("environments registry and remote-env eval gating", () => {
+describe("environments registry", () => {
   let t: TestApp;
 
   beforeEach(async () => {
     t = await makeTestApp({
       inferenceConfigured: true,
-      sandboxConfigured: false,
     });
   });
 
@@ -310,64 +309,6 @@ describe("environments registry and remote-env eval gating", () => {
       expect(res.status, label).toBe(422);
       expect(res.body.code, label).toBe("invalid_environment_bundle");
     }
-  });
-
-  it("plans remote env evals cleanly, returns 501 sandbox_unavailable when GRAD_SANDBOX_URL is unset, and validates dataset vs environment", async () => {
-    const createdEnv = await t.json<Json>("/v1/environments", {
-      body: {
-        name: "swe-mini",
-        bundle_tar_gz_b64: await makeBundleB64(HARBOR_SINGLE_FILES),
-      },
-    });
-    expect(createdEnv.status).toBe(201);
-
-    // Neither dataset nor environment -> 422
-    const neither = await t.json<Json>("/v1/evals/plan", {
-      body: { models: ["qwen/qwen3-8b"] },
-    });
-    expect(neither.status).toBe(422);
-
-    // Both dataset and environment -> 422
-    const both = await t.json<Json>("/v1/evals/plan", {
-      body: {
-        models: ["qwen/qwen3-8b"],
-        dataset: "qa",
-        environment: "swe-mini@latest",
-      },
-    });
-    expect(both.status).toBe(422);
-
-    // Plan succeeds even when GRAD_SANDBOX_URL is unset (with warning)
-    const plan = await t.json<Json>("/v1/evals/plan", {
-      body: {
-        models: ["qwen/qwen3-8b"],
-        environment: "swe-mini@latest",
-        samples: 2,
-      },
-    });
-    expect(plan.status).toBe(200);
-    expect(plan.body.task_source_kind).toBe("environment");
-    expect(plan.body.environment_id).toBe(createdEnv.body.id);
-    expect(plan.body.environment_ref).toBe("swe-mini@v1");
-    expect(plan.body.estimated_tasks).toBe(1);
-    expect(plan.body.estimated_model_calls).toBe(2);
-    expect(
-      (plan.body.warnings as string[]).some((w) =>
-        w.includes("GRAD_SANDBOX_URL"),
-      ),
-    ).toBe(true);
-
-    // Create returns 501 sandbox_unavailable when GRAD_SANDBOX_URL is unset
-    const createRes = await t.json<Json>("/v1/evals", {
-      body: {
-        models: ["qwen/qwen3-8b"],
-        environment: "swe-mini@latest",
-      },
-    });
-    expect(createRes.status).toBe(501);
-    expect(createRes.body.code).toBe("sandbox_unavailable");
-    expect(createRes.body.detail).toContain("GRAD_SANDBOX_URL");
-    expect(createRes.body.detail).toContain("grad-sandboxd");
   });
 
   it("supports presigned S3 upload flow (POST /v1/uploads purpose=environment_bundle -> PUT -> upload_id) and enforces inline/exclusivity limits", async () => {

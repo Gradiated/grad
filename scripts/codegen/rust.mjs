@@ -34,7 +34,6 @@ export const RUST_MODELS = [
   "PlanRunResponse",
   "PostEvalScoresRequest",
   "PostEvalScoresResponse",
-  "RemoteEnvironmentOptions",
   "RenderDatasetRequest",
   "RenderDatasetResponse",
   "Run",

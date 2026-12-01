@@ -67,26 +67,18 @@ export const runWorker = async (args: readonly string[]): Promise<void> => {
     inference,
     regex,
     concurrency: env.EVAL_CONCURRENCY,
-    sandboxConcurrency: env.GRAD_EVAL_SANDBOX_CONCURRENCY,
     leaseSeconds: env.GRAD_LEASE_SECONDS,
     capacityMaxMs: env.GRAD_EVAL_CAPACITY_WAIT_SECONDS * 1000,
     tmpMaxBytes:
       env.GRAD_EVAL_TMP_MAX_GB !== undefined
         ? env.GRAD_EVAL_TMP_MAX_GB * 1e9
         : undefined,
-    sandboxd: env.GRAD_SANDBOX_URL
-      ? {
-          baseUrl: env.GRAD_SANDBOX_URL,
-          token: env.GRAD_SANDBOX_TOKEN,
-        }
-      : undefined,
   });
 
   log("info", "grad-server eval worker started", {
     worker_id: workerId,
     server: env.GRAD_SERVER_URL,
     concurrency: env.EVAL_CONCURRENCY,
-    sandbox_concurrency: env.GRAD_EVAL_SANDBOX_CONCURRENCY,
   });
   const running = withLogContext({ worker_id: workerId }, () =>
     worker.run(env.GRAD_POLL_INTERVAL_S * 1000),

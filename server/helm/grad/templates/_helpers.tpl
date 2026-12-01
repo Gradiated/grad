@@ -30,10 +30,6 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | quote }}
 {{- end -}}
 {{- end -}}
 
-{{- define "grad.sandboxdServiceAccount" -}}
-{{- default (printf "%s-sandboxd" (include "grad.fullname" .)) .Values.sandboxd.serviceAccountName -}}
-{{- end -}}
-
 {{/* GRAD_WORKER_AUTH: workers.auth, one mode or a list tried in order. */}}
 {{- define "grad.workerAuthModes" -}}
 {{- $auth := .Values.workers.auth | default "kubernetes" -}}

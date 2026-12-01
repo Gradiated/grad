@@ -34,7 +34,6 @@ export const createEvalRepository = (
         "model_targets",
         "baseline_eval",
         "env",
-        "environment_options",
         "gate",
         "rubric",
         "judge_models",
@@ -74,9 +73,6 @@ export const createEvalRepository = (
         },
         {
           ...domain,
-          environment_id: domain.environment_id ?? null,
-          environment_ref: domain.environment_ref ?? null,
-          environment_options: domain.environment_options ?? null,
           total_outputs: totalOutputs,
         },
       ),

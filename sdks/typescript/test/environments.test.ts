@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { Grad, GradUsageError } from "../src/index.js";
+import { Grad } from "../src/index.js";
 
 const envFixture = (overrides: Record<string, unknown> = {}) => ({
   id: "env_0123456789abcdef01234567",
@@ -30,8 +30,8 @@ const envFixture = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
-describe("environments resource and remote-env evals", () => {
-  it("creates, lists, fetches, refreshes, deletes environments and plans/creates remote env evals", async () => {
+describe("environments resource", () => {
+  it("creates, lists, fetches, refreshes, and deletes environments", async () => {
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const fetchMock: typeof fetch = async (input, init) => {
       const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
@@ -55,69 +55,6 @@ describe("environments resource and remote-env evals", () => {
       if (method === "DELETE" && url.pathname.startsWith("/v1/environments/")) {
         return new Response(JSON.stringify({ id: "env_0123456789abcdef01234567", deleted: true }), { status: 200 });
       }
-      if (method === "POST" && url.pathname === "/v1/evals/plan") {
-        return new Response(
-          JSON.stringify({
-            task_source_kind: "environment",
-            dataset_version: 0,
-            environment_id: "env_0123456789abcdef01234567",
-            environment_ref: "coding-bench@v1",
-            estimated_tasks: 2,
-            estimated_model_calls: 2,
-            estimated_judge_calls: 0,
-            estimated_cost_usd: 0.01,
-            judge_models: [],
-            local_scorers: [],
-            pass_threshold: 0.5,
-            warnings: [],
-          }),
-          { status: 200 },
-        );
-      }
-      if (method === "POST" && url.pathname === "/v1/evals") {
-        return new Response(
-          JSON.stringify({
-            id: "eval_0123456789abcdef01234567",
-            workspace_id: "ws_1",
-            name: "env-eval",
-            status: "queued",
-            mode: "remote_env",
-            models: ["qwen/qwen3-8b"],
-            baseline: null,
-            baseline_eval: null,
-            env: null,
-            environment_id: "env_0123456789abcdef01234567",
-            environment_ref: "coding-bench@v1",
-            environment_options: body?.environment_options ?? null,
-            gate: null,
-            task_source: {
-              kind: "environment",
-              dataset: "coding-bench@v1",
-              version: 0,
-              environment_id: "env_0123456789abcdef01234567",
-              environment_ref: "coding-bench@v1",
-            },
-            rubric: [{ name: "reward", kind: "code", weight: 1 }],
-            samples: 1,
-            temperature: 0.7,
-            max_tokens: 1024,
-            pass_threshold: 0.5,
-            judge_models: [],
-            local_scorers: [],
-            progress: { total_outputs: 2, generated: 0, pending_local_scores: 0 },
-            summary: [],
-            total_cost_usd: 0,
-            scored_dataset_version: null,
-            error: null,
-            waiting_reason: null,
-            last_output_at: null,
-            created_at: "2026-01-01T00:00:00Z",
-            updated_at: "2026-01-01T00:00:00Z",
-            completed_at: null,
-          }),
-          { status: 202 },
-        );
-      }
 
       return new Response("not found", { status: 404 });
     };
@@ -138,25 +75,6 @@ describe("environments resource and remote-env evals", () => {
     expect(got.bundleUrl).toBe("https://s3.example/bundle.tar.gz");
     await got.refresh({ includeBundleUrl: true });
     await client.environments.get({ id: created.id });
-
-    const plan = await client.evals.plan({
-      models: ["qwen/qwen3-8b"],
-      environment: created,
-      environmentOptions: { driver: "docker", maxTurns: 10, tools: "coding" },
-    });
-    expect(plan.taskSourceKind).toBe("environment");
-
-    const ev = await client.evals.create({
-      models: ["qwen/qwen3-8b"],
-      environment: "coding-bench@v1",
-      environmentOptions: { driver: "docker", tools: "bash" },
-    });
-    expect(ev.mode).toBe("remote_env");
-
-    await expect(client.evals.plan({ models: ["qwen/qwen3-8b"] })).rejects.toThrow(GradUsageError);
-    await expect(
-      client.evals.plan({ models: ["qwen/qwen3-8b"], dataset: "ds", environment: "coding-bench@v1" }),
-    ).rejects.toThrow(GradUsageError);
 
     const del1 = await got.delete();
     expect(del1.deleted).toBe(true);

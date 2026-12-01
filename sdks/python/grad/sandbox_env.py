@@ -40,7 +40,6 @@ from .records import Task, Trajectory
 from .rubrics import Rubric, Scorer, combine
 from .sandboxes.base import ExecResult, Sandbox, SandboxError, SandboxProvider, SandboxSpec
 from .sandboxes.docker import DockerProvider
-from .sandboxes.remote import RemoteSandboxProvider
 
 __all__ = [
     "HarnessEnvironment",
@@ -63,9 +62,7 @@ _NON_SCORE_REWARD_KEYS: frozenset[str] = frozenset({"metadata", "metrics"})
 
 
 def default_sandbox_provider() -> SandboxProvider:
-    """Return :class:`RemoteSandboxProvider` when ``GRAD_SANDBOX_URL`` is set, else :class:`DockerProvider`."""
-    if os.environ.get("GRAD_SANDBOX_URL", "").strip():
-        return RemoteSandboxProvider()
+    """Return a local :class:`DockerProvider`."""
     return DockerProvider()
 
 
@@ -368,7 +365,7 @@ class SandboxEnvironment(Environment[Sandbox]):
 
     @property
     def provider(self) -> SandboxProvider:
-        """The sandbox provider (lazily resolved from ``GRAD_SANDBOX_URL`` or local Docker)."""
+        """The sandbox provider (defaults to local :class:`DockerProvider`)."""
         if self._provider is None:
             self._provider = default_sandbox_provider()
         return self._provider

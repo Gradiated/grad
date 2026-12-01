@@ -546,10 +546,10 @@ export type EvalGateRule = "significant" | "delta";
 
 export const EvalGateRuleValues = ["significant", "delta"] as const;
 
-/** `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`; `remote_env` executes registered environment bundles server-side against `grad-sandboxd`. */
-export type EvalMode = "eval" | "score" | "env" | "remote_env";
+/** `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`. */
+export type EvalMode = "eval" | "score" | "env";
 
-export const EvalModeValues = ["eval", "score", "env", "remote_env"] as const;
+export const EvalModeValues = ["eval", "score", "env"] as const;
 
 export interface EvalModelSummary {
   /** The model this summary is for. */
@@ -714,16 +714,11 @@ export interface EvalRun {
   baseline: string | null;
   baselineEval: EvalBaselineRef | null;
   env: EvalEnvConfig | null;
-  environmentId?: string | null | undefined;
-  environmentRef?: string | null | undefined;
-  environmentOptions?: RemoteEnvironmentOptions | null | undefined;
   gate: EvalGateResult | null;
   taskSource: {
-    kind: "dataset" | "environment";
+    kind: "dataset";
     dataset: string;
     version: number;
-    environmentId?: string | null | undefined;
-    environmentRef?: string | null | undefined;
   };
   rubric: Array<EvalRubricItem>;
   /** Answers generated per task and model. */
@@ -1145,13 +1140,10 @@ export interface PlanEvalRequest {
   baselineEval?: EvalBaselineRef | undefined;
   gate?: EvalGateInput | undefined;
   env?: EvalEnvConfig | undefined;
-  /** The dataset whose records are the tasks. Mutually exclusive with `environment`. */
-  dataset?: string | undefined;
+  /** The dataset whose records are the tasks. */
+  dataset: string;
   /** The version to evaluate. Default: the current one, pinned when the eval is created. */
   datasetVersion?: number | undefined;
-  /** Registered environment (`env_...` id, `name@version`, or `name@latest`) for server-side remote sandbox execution. Mutually exclusive with `dataset`. */
-  environment?: string | undefined;
-  environmentOptions?: RemoteEnvironmentOptions | undefined;
   /** Default: the dataset's own rubric (a benchmark's answer check), else a non_empty validator. */
   rubric?: Array<EvalRubricItem> | undefined;
   /** Answers per task and model; 3 or more for decisions you will act on. */
@@ -1167,10 +1159,8 @@ export interface PlanEvalRequest {
 }
 
 export interface PlanEvalResponse {
-  taskSourceKind: "dataset" | "environment";
+  taskSourceKind: "dataset";
   datasetVersion: number;
-  environmentId?: string | null | undefined;
-  environmentRef?: string | null | undefined;
   estimatedTasks: number;
   estimatedModelCalls: number;
   estimatedJudgeCalls: number;
@@ -1350,19 +1340,6 @@ export interface RecipeSpec {
   evals?: Array<RecipeEval> | undefined;
   /** Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run. */
   loggers?: Array<LoggerSpec> | undefined;
-}
-
-export interface RemoteEnvironmentOptions {
-  /** Sandbox daemon driver (`auto`, `docker`, `kubernetes`, `firecracker`). */
-  driver?: "auto" | "docker" | "kubernetes" | "firecracker" | undefined;
-  /** Maximum multi-turn tool iterations per task rollout. */
-  maxTurns?: number | undefined;
-  /** Built-in agent tool profile: `coding` (bash + file/search tools) or `bash` only. */
-  tools?: "coding" | "bash" | undefined;
-  /** Optional external agent harness command executed inside the sandbox instead of the built-in tool loop. */
-  harnessCmd?: string | undefined;
-  /** Per-task rollout timeout override in seconds. */
-  timeoutS?: number | undefined;
 }
 
 export interface RenderDatasetRequest {

@@ -105,7 +105,10 @@ describe("Environments UI", () => {
     await click(byText(mounted.container, "a", "terminal-bench@v2"));
     await waitFor(() => expect(mounted?.container.textContent).toContain("fix-sqlite-lock"));
     expect(mounted.container.textContent).toContain("patch-nginx-proxy");
-    expect(mounted.container.textContent).toContain("grad evals create --environment terminal-bench@v2 --models qwen/qwen3-8b");
+    expect(mounted.container.textContent).toContain(
+      "grad envs pull terminal-bench@v2 && grad envs verify ./terminal-bench --oracle",
+    );
+    expect(mounted.container.textContent).toContain('env = client.environments.load("terminal-bench@v2")');
     expect(mounted.container.textContent).toContain("2 CPU · 2 GiB");
     expect(mounted.container.textContent).toContain("4 CPU · 4 GiB");
     expect(mounted.container.textContent).toContain("Default sandbox spec");

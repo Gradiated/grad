@@ -1,20 +1,19 @@
-//! `grad envs shell`: launch an interactive shell inside a local Docker or remote
-//! `grad-sandboxd` environment sandbox, with guaranteed cleanup on exit.
+//! `grad envs shell`: launch an interactive shell inside a local Docker
+//! environment sandbox, with guaranteed cleanup on exit.
 
 use serde_json::json;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::envs_verify::{
-    download_registered_env, resolve_sandboxd_config, validate_directory_native, ParsedTask,
-    SandboxdHttpClient, TempEnvDir,
+    download_registered_env, validate_directory_native, ParsedTask, TempEnvDir,
 };
 use super::Ctx;
 use crate::cli::EnvShellArgs;
 use crate::output::{CliError, CliResult, EXIT_ERROR};
 
-/// Launch an interactive shell into a local or remote environment sandbox.
+/// Launch an interactive shell into a local Docker environment sandbox.
 pub async fn shell(ctx: &Ctx, a: EnvShellArgs) -> CliResult {
     let target_path = Path::new(&a.target);
     let (_tmp_download, root): (Option<TempEnvDir>, PathBuf) = if target_path.exists() {
@@ -33,12 +32,7 @@ pub async fn shell(ctx: &Ctx, a: EnvShellArgs) -> CliResult {
     }
 
     let task = select_task(tasks, a.task.as_deref())?;
-
-    if a.remote || a.sandbox_url.is_some() {
-        run_remote_shell(ctx, &task, &a).await
-    } else {
-        run_local_docker_shell(ctx, &task, &a)
-    }
+    run_local_docker_shell(ctx, &task, &a)
 }
 
 fn select_task(tasks: Vec<ParsedTask>, requested: Option<&str>) -> CliResult<ParsedTask> {
@@ -61,103 +55,6 @@ fn select_task(tasks: Vec<ParsedTask>, requested: Option<&str>) -> CliResult<Par
         "multiple tasks found ({}); pass `--task <name>` to select one",
         avail.join(", ")
     )))
-}
-
-async fn run_remote_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> CliResult {
-    let (base_url, token) =
-        resolve_sandboxd_config(ctx, a.sandbox_url.as_deref(), a.sandbox_token.as_deref())?;
-    let client = SandboxdHttpClient::new(base_url.clone(), token)?;
-    let rollout_id = format!("shell_{}_{}", task.name, random_hex(4));
-
-    if !ctx.out.json {
-        eprintln!(
-            "Starting remote sandbox for '{}' via {} ...",
-            task.name, base_url
-        );
-    }
-    let sbx_id = client.create_sandbox(task, &rollout_id).await?;
-    if !ctx.out.json {
-        eprintln!(
-            "Connected to remote sandbox {} (workdir: {}). Type commands or 'exit' / Ctrl-D to quit.",
-            sbx_id, task.workdir
-        );
-    }
-
-    let is_tty = std::io::stdin().is_terminal();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
-            match line {
-                Ok(l) => {
-                    if tx.send(l).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    let mut commands_run: u64 = 0;
-
-    loop {
-        if is_tty && !ctx.out.json {
-            eprint!("grad-shell:{}$ ", task.workdir);
-            let _ = std::io::stderr().flush();
-        }
-        let next_line = tokio::select! {
-            res = rx.recv() => res,
-            _ = tokio::signal::ctrl_c() => {
-                if !ctx.out.json {
-                    eprintln!();
-                }
-                None
-            }
-        };
-        let Some(line) = next_line else {
-            break;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if matches!(trimmed, "exit" | "quit") {
-            break;
-        }
-        commands_run += 1;
-        match client
-            .exec(&sbx_id, trimmed, Some(&task.workdir), task.agent_timeout_s)
-            .await
-        {
-            Ok(res) => {
-                if !res.stdout.is_empty() {
-                    print!("{}", res.stdout);
-                    let _ = std::io::stdout().flush();
-                }
-                if !res.stderr.is_empty() {
-                    eprint!("{}", res.stderr);
-                    let _ = std::io::stderr().flush();
-                }
-                if res.exit_code != 0 && !ctx.out.json {
-                    eprintln!("[exit {}]", res.exit_code);
-                }
-            }
-            Err(e) => {
-                eprintln!("error: {}", e.message);
-            }
-        }
-    }
-
-    client.delete_sandbox(&sbx_id).await;
-    if !ctx.out.json {
-        eprintln!("Destroyed remote sandbox {}.", sbx_id);
-    }
-    ctx.out.done(&json!({
-        "task": task.name,
-        "mode": "remote",
-        "sandbox_id": sbx_id,
-        "commands_run": commands_run,
-    }))
 }
 
 fn docker_bin() -> String {

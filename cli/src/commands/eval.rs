@@ -3,8 +3,7 @@
 use grad_sdk::{
     CreateOptions, EvalBaselineRef, EvalFilter, EvalGateInput, EvalGateResult, EvalGateRule,
     EvalOutput, EvalRubricItem, EvalRubricItemKind, EvalRun, EvalStatus, ListParams, Page,
-    PlanEvalRequest, PlanEvalResponse, PlanEvalResponseTaskSourceKind, RemoteEnvironmentOptions,
-    RemoteEnvironmentOptionsDriver, RemoteEnvironmentOptionsTools, WaitOptions,
+    PlanEvalRequest, PlanEvalResponse, WaitOptions,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -111,45 +110,18 @@ pub fn build_request(
         Some(p) => Some(load_rubric(p)?),
         None => None,
     };
-    if a.dataset.is_none() && a.environment.is_none() {
-        return Err(CliError::usage("specify either --dataset or --environment"));
-    }
-    let environment_options = if a.env_driver.is_some()
-        || a.env_max_turns.is_some()
-        || a.env_tools.is_some()
-        || a.env_harness_cmd.is_some()
-        || a.env_timeout_s.is_some()
-    {
-        let driver = a.env_driver.as_deref().map(|d| match d {
-            "docker" => RemoteEnvironmentOptionsDriver::Docker,
-            "kubernetes" => RemoteEnvironmentOptionsDriver::Kubernetes,
-            "firecracker" => RemoteEnvironmentOptionsDriver::Firecracker,
-            _ => RemoteEnvironmentOptionsDriver::Auto,
-        });
-        let tools = a.env_tools.as_deref().map(|t| match t {
-            "bash" => RemoteEnvironmentOptionsTools::Bash,
-            _ => RemoteEnvironmentOptionsTools::Coding,
-        });
-        Some(RemoteEnvironmentOptions {
-            driver,
-            max_turns: a.env_max_turns,
-            tools,
-            harness_cmd: a.env_harness_cmd.clone(),
-            timeout_s: a.env_timeout_s,
-        })
-    } else {
-        None
-    };
+    let dataset = a
+        .dataset
+        .clone()
+        .ok_or_else(|| CliError::usage("--dataset is required"))?;
     Ok(PlanEvalRequest {
         name: a.name.clone(),
         models,
         baseline: a.baseline.clone(),
         baseline_eval,
         gate,
-        dataset: a.dataset.clone(),
+        dataset,
         dataset_version: a.dataset_version,
-        environment: a.environment.clone(),
-        environment_options,
         rubric,
         samples: a.samples,
         temperature: in_range(a.temperature, "--temperature", 0.0, 2.0)?,
@@ -205,16 +177,7 @@ async fn resolve_baseline_eval(c: &grad_sdk::Client, raw: &str) -> CliResult<Eva
 }
 
 fn print_plan(out: &Out, p: &PlanEvalResponse) {
-    if p.task_source_kind == PlanEvalResponseTaskSourceKind::Environment {
-        let label = p
-            .environment_ref
-            .as_deref()
-            .or(p.environment_id.as_deref())
-            .unwrap_or("environment");
-        out.line(format!("Eval plan (environment {})", label));
-    } else {
-        out.line(format!("Eval plan (dataset version {})", p.dataset_version));
-    }
+    out.line(format!("Eval plan (dataset version {})", p.dataset_version));
     out.kv(&[
         ("tasks", thousands(p.estimated_tasks)),
         ("model calls", thousands(p.estimated_model_calls)),
@@ -494,8 +457,8 @@ pub fn env_eval_args(ctx: &Ctx, a: &EvalRunArgs) -> CliResult<Vec<String>> {
     Ok(args)
 }
 
-/// Validate `--env` before invoking the Python runner so users who meant `--environment`
-/// (registered remote environment or local Harbor directory) get a clear actionable hint.
+/// Validate `--env` before invoking the Python runner so users who passed a Harbor directory
+/// or registry ref get a clear actionable hint.
 pub fn validate_env_spec(raw: &str) -> CliResult<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -505,29 +468,13 @@ pub fn validate_env_spec(raw: &str) -> CliResult<()> {
     }
     let path = Path::new(trimmed);
     if path.is_dir() {
-        let slug = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("my-env")
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect::<String>();
-        let slug = slug.trim_matches(|c| matches!(c, '-' | '.' | '_'));
-        let slug = if slug.is_empty() { "my-env" } else { slug };
         return Err(CliError::usage(format!(
             "--env expects a Python environment spec 'module:attr' or 'path/to/env.py:attr', not directory '{}'",
             trimmed
         ))
         .hint(format!(
-            "To evaluate a local Harbor/sandbox directory remotely, push it first:\n  grad envs push {} --name {}\n  grad evals create --environment {}@v1 --models <MODEL>",
-            trimmed, slug, slug
+            "To verify a local Harbor/sandbox directory with Docker, run:\n  grad envs verify {} --oracle\nOr load it in Python with `HarborEnvironment.from_source({:?})` and pass `--env path/to/eval_env.py:env`.",
+            trimmed, trimmed
         )));
     }
     if !trimmed.contains(':') {
@@ -536,8 +483,8 @@ pub fn validate_env_spec(raw: &str) -> CliResult<()> {
             trimmed
         ))
         .hint(format!(
-            "For a registered remote environment, use `--environment {}` instead of `--env` (or push a local directory first with `grad envs push <DIR> --name <NAME>`).",
-            trimmed
+            "To pull a registered environment bundle locally, run `grad envs pull {}` (or load it in Python with `client.environments.load({:?})`).",
+            trimmed, trimmed
         )));
     }
     Ok(())
@@ -1123,7 +1070,10 @@ mod tests {
         let err = validate_env_spec(&tmp.to_string_lossy()).unwrap_err();
         assert!(err.message.contains("directory"), "{}", err.message);
         assert!(
-            err.hint.as_deref().unwrap_or("").contains("--environment"),
+            err.hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("grad envs verify"),
             "{:?}",
             err.hint
         );
@@ -1132,7 +1082,10 @@ mod tests {
         let err2 = validate_env_spec("my-env@v1").unwrap_err();
         assert!(err2.message.contains("module:attr"), "{}", err2.message);
         assert!(
-            err2.hint.as_deref().unwrap_or("").contains("--environment"),
+            err2.hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("grad envs pull"),
             "{:?}",
             err2.hint
         );
