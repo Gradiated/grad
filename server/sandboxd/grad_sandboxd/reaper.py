@@ -82,7 +82,7 @@ class LeaseManager:
         self,
         handle: SandboxHandle,
         *,
-        ttl_s: int,
+        ttl_s: float,
         rollout_id: str | None = None,
         consume_reservation: bool = True,
     ) -> SandboxLease:
@@ -112,7 +112,7 @@ class LeaseManager:
         async with self._lock:
             return list(self._leases.values())
 
-    async def heartbeat(self, sandbox_id: str, ttl_s: int) -> SandboxLease:
+    async def heartbeat(self, sandbox_id: str, ttl_s: float) -> SandboxLease:
         async with self._lock:
             lease = self._leases.get(sandbox_id)
             if lease is None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -104,7 +105,11 @@ class ErrorResponse(BaseModel):
     error: ErrorDetail
 
 
-NetworkMode = Literal["none", "bridge", "allowlist"]
+NetworkMode = Literal["none", "egress_allowlist", "full"]
+_NETWORK_ALIASES: dict[str, str] = {
+    "allowlist": "egress_allowlist",
+    "bridge": "full",
+}
 SandboxStatus = Literal["creating", "running", "paused", "stopped", "failed"]
 
 
@@ -113,6 +118,7 @@ class SandboxSpec(BaseModel):
 
     image: str | None = None
     dockerfile_tar_b64: str | None = None
+    dockerfile_path: str | None = None
     compose_yaml: str | None = None
     compose_files_tar_b64: str | None = None
     primary_service: str | None = None
@@ -125,8 +131,31 @@ class SandboxSpec(BaseModel):
     egress_allowlist: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
     workdir: str = "/workspace"
-    timeout_s: int = Field(default=1800, ge=1, le=86400)
+    timeout_s: float = Field(default=1800.0, gt=0.0, le=86400.0)
     labels: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("network", mode="before")
+    @classmethod
+    def _normalize_network(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return _NETWORK_ALIASES.get(value, value)
+        return value
+
+    @field_validator("dockerfile_path")
+    @classmethod
+    def _check_dockerfile_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned or "\x00" in cleaned:
+            raise ValueError("dockerfile_path must be a non-empty relative path")
+        if cleaned.startswith("/") or cleaned.startswith("\\"):
+            raise ValueError("dockerfile_path must be a relative path")
+        normalized = cleaned.replace("\\", "/")
+        parts = PurePosixPath(normalized).parts
+        if not parts or any(part in ("..", "") for part in parts):
+            raise ValueError("dockerfile_path must not contain path traversal segments")
+        return PurePosixPath(*parts).as_posix()
 
     @field_validator("workdir")
     @classmethod
@@ -156,7 +185,7 @@ class CreateSandboxRequest(BaseModel):
 
     spec: SandboxSpec
     driver: str = "auto"
-    ttl_s: int = Field(default=1800, ge=1, le=86400)
+    ttl_s: float = Field(default=1800.0, gt=0.0, le=86400.0)
     rollout_id: str | None = None
 
 
@@ -175,7 +204,7 @@ class ListSandboxesResponse(BaseModel):
 class HeartbeatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    ttl_s: int = Field(default=1800, ge=1, le=86400)
+    ttl_s: float = Field(default=1800.0, gt=0.0, le=86400.0)
 
 
 class HeartbeatResponse(BaseModel):

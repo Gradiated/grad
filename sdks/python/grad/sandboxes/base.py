@@ -449,9 +449,9 @@ class SandboxSpec:
         if self.dockerfile is not None:
             context_dir, dockerfile_rel = resolve_dockerfile_context(self.dockerfile)
             tar_gz = pack_directory_tar_gz(context_dir, max_bytes=max_context_bytes)
-            payload["dockerfile_path"] = dockerfile_rel
-            payload["dockerfile"] = (context_dir / dockerfile_rel).read_text(encoding="utf-8", errors="replace")
-            payload["context_tar_gz_b64"] = base64.b64encode(tar_gz).decode("ascii")
+            payload["dockerfile_tar_b64"] = base64.b64encode(tar_gz).decode("ascii")
+            if dockerfile_rel != "Dockerfile":
+                payload["dockerfile_path"] = dockerfile_rel
 
         if self.compose_file is not None:
             compose_path = Path(self.compose_file).expanduser()
@@ -460,9 +460,8 @@ class SandboxSpec:
             resolved = compose_path.resolve()
             compose_text = resolved.read_text(encoding="utf-8")
             tar_gz = pack_directory_tar_gz(resolved.parent, max_bytes=max_context_bytes)
-            payload["compose_file"] = resolved.name
             payload["compose_yaml"] = compose_text
-            payload["context_tar_gz_b64"] = base64.b64encode(tar_gz).decode("ascii")
+            payload["compose_files_tar_b64"] = base64.b64encode(tar_gz).decode("ascii")
             primary = self.primary_service or detect_compose_primary_service(compose_text)
             if primary:
                 payload["primary_service"] = primary

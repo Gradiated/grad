@@ -14,6 +14,7 @@ import gzip
 import io
 import json
 import logging
+import math
 import os
 import posixpath
 import shutil
@@ -203,7 +204,7 @@ def build_pod_manifest(
         "restartPolicy": "Never",
         "automountServiceAccountToken": False,
         "enableServiceLinks": False,
-        "activeDeadlineSeconds": spec.timeout_s,
+        "activeDeadlineSeconds": max(1, int(math.ceil(spec.timeout_s))),
         "containers": containers,
     }
     if runtime_class_name:
@@ -232,7 +233,7 @@ def build_network_policy_manifest(
     """Build a default-deny egress NetworkPolicy matching the sandbox Pod."""
     egress_rules: list[dict[str, Any]] = []
 
-    if spec.network == "allowlist":
+    if spec.network in ("egress_allowlist", "allowlist"):
         # Allow DNS and explicit allowlist CIDRs when allowlist mode is requested
         egress_rules.append(
             {
@@ -245,7 +246,7 @@ def build_network_policy_manifest(
         for cidr in spec.egress_allowlist:
             if "/" in cidr:
                 egress_rules.append({"to": [{"ipBlock": {"cidr": cidr}}]})
-    elif spec.network == "bridge":
+    elif spec.network in ("full", "bridge"):
         egress_rules.append(
             {
                 "to": [
@@ -333,25 +334,41 @@ class KubectlKubernetesClient:
                 if IN_CLUSTER_CA_PATH.is_file():
                     self.ca_cert = str(IN_CLUSTER_CA_PATH)
 
-    def _http_client(self) -> httpx.AsyncClient:
+    def _http_client(self, *, timeout: float = 30.0) -> httpx.AsyncClient:
         assert self.api_server is not None
         headers = {"Accept": "application/json"}
         if self.bearer_token:
             headers["Authorization"] = f"Bearer {self.bearer_token}"
         verify: str | bool = self.ca_cert if self.ca_cert else True
-        return httpx.AsyncClient(base_url=self.api_server, headers=headers, verify=verify, timeout=30.0)
+        return httpx.AsyncClient(
+            base_url=self.api_server, headers=headers, verify=verify, timeout=timeout
+        )
+
+    @staticmethod
+    def _has_kubeconfig() -> bool:
+        raw_env = os.environ.get("KUBECONFIG", "").strip()
+        if raw_env:
+            return any(
+                Path(entry).expanduser().is_file()
+                for entry in raw_env.split(os.pathsep)
+                if entry.strip()
+            )
+        return (Path.home() / ".kube" / "config").is_file()
 
     async def is_available(self) -> bool:
         if self.api_server:
             try:
-                async with self._http_client() as client:
+                async with self._http_client(timeout=1.5) as client:
                     resp = await client.get("/healthz")
                     return resp.status_code == 200
             except Exception:
                 return False
-        if self.runner is default_command_runner and shutil.which(self.kubectl_bin) is None:
-            return False
-        res = await self.runner([self.kubectl_bin, "cluster-info"], None, 5.0, None)
+        if self.runner is default_command_runner:
+            if shutil.which(self.kubectl_bin) is None:
+                return False
+            if not self._has_kubeconfig():
+                return False
+        res = await self.runner([self.kubectl_bin, "cluster-info"], None, 1.5, None)
         return res.returncode == 0
 
     async def create_pod(self, namespace: str, manifest: dict[str, Any]) -> dict[str, Any]:

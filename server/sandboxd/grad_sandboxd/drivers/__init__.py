@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import asyncio
+import time
 from typing import TYPE_CHECKING
 
 from ..models import (
@@ -92,9 +94,14 @@ class AutoDriverRouter:
         drivers: list[SandboxDriver],
         *,
         default_driver: str = "auto",
+        availability_cache_ttl_s: float = 30.0,
     ) -> None:
         self._drivers: dict[str, SandboxDriver] = {d.name: d for d in drivers}
         self._configured_default = default_driver
+        self._availability_cache_ttl_s = availability_cache_ttl_s
+        self._avail_cache: dict[str, bool] | None = None
+        self._avail_cache_expires_at: float = 0.0
+        self._avail_lock = asyncio.Lock()
 
     def get(self, name: str) -> SandboxDriver:
         driver = self._drivers.get(name)
@@ -102,29 +109,68 @@ class AutoDriverRouter:
             raise DriverUnavailableError(f"Unknown sandbox driver: {name!r}")
         return driver
 
-    async def available_drivers(self) -> list[SandboxDriver]:
-        available: list[SandboxDriver] = []
-        for driver in self._drivers.values():
-            if await driver.is_available():
-                available.append(driver)
-        return available
+    async def _probe_all(self) -> dict[str, bool]:
+        drivers = list(self._drivers.values())
+        if not drivers:
+            return {}
 
-    async def default_driver_name(self) -> str:
-        if self._configured_default != "auto":
-            driver = self._drivers.get(self._configured_default)
-            if driver is not None and await driver.is_available():
-                return driver.name
+        async def _check(driver: SandboxDriver) -> bool:
+            try:
+                return bool(await driver.is_available())
+            except Exception:
+                return False
+
+        results = await asyncio.gather(*(_check(driver) for driver in drivers))
+        return {driver.name: ok for driver, ok in zip(drivers, results, strict=True)}
+
+    async def available_drivers(self, *, refresh: bool = False) -> list[SandboxDriver]:
+        now = time.monotonic()
+        if (
+            not refresh
+            and self._avail_cache is not None
+            and now < self._avail_cache_expires_at
+        ):
+            return [
+                driver
+                for name, driver in self._drivers.items()
+                if self._avail_cache.get(name, False)
+            ]
+
+        async with self._avail_lock:
+            now = time.monotonic()
+            if (
+                not refresh
+                and self._avail_cache is not None
+                and now < self._avail_cache_expires_at
+            ):
+                return [
+                    driver
+                    for name, driver in self._drivers.items()
+                    if self._avail_cache.get(name, False)
+                ]
+            probed = await self._probe_all()
+            self._avail_cache = probed
+            self._avail_cache_expires_at = time.monotonic() + self._availability_cache_ttl_s
+            return [
+                driver
+                for name, driver in self._drivers.items()
+                if probed.get(name, False)
+            ]
+
+    async def default_driver_name(self, *, refresh: bool = False) -> str:
+        avail_names = {d.name for d in await self.available_drivers(refresh=refresh)}
+        if self._configured_default != "auto" and self._configured_default in avail_names:
+            return self._configured_default
         for name in self.DEFAULT_PRIORITY:
-            driver = self._drivers.get(name)
-            if driver is not None and await driver.is_available():
-                return driver.name
-        for driver in self._drivers.values():
-            if await driver.is_available():
-                return driver.name
+            if name in avail_names:
+                return name
+        for name in self._drivers:
+            if name in avail_names:
+                return name
         return self._configured_default
 
-    async def snapshots_supported(self) -> bool:
-        for driver in await self.available_drivers():
+    async def snapshots_supported(self, *, refresh: bool = False) -> bool:
+        for driver in await self.available_drivers(refresh=refresh):
             if driver.supports_snapshots:
                 return True
         return False

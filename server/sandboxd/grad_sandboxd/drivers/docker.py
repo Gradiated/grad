@@ -26,6 +26,7 @@ from ..models import (
     ExecResponse,
     FileNotFoundSandboxError,
     InvalidArchiveError,
+    InvalidPathError,
     SandboxError,
     SandboxHandle,
     SandboxSpec,
@@ -172,7 +173,12 @@ class DockerSandboxDriver(SandboxDriver):
             image = str(snap_meta["image"])
         elif spec.dockerfile_tar_b64:
             built_image = f"grad-sbx-build-{_sanitize_name(sandbox_id)}:latest"
-            await self._build_dockerfile_image(sandbox_id, spec.dockerfile_tar_b64, built_image)
+            await self._build_dockerfile_image(
+                sandbox_id,
+                spec.dockerfile_tar_b64,
+                built_image,
+                dockerfile_path=spec.dockerfile_path,
+            )
             image = built_image
         elif spec.image:
             image = spec.image
@@ -206,10 +212,10 @@ class DockerSandboxDriver(SandboxDriver):
 
         if spec.network == "none":
             cmd.extend(["--network", "none"])
-        elif spec.network == "bridge":
+        elif spec.network in ("full", "bridge"):
             cmd.extend(["--network", "bridge"])
         else:
-            # Allowlist mode uses isolated bridge (or custom network) with egress metadata
+            # egress_allowlist mode uses isolated bridge network with egress metadata
             cmd.extend(["--network", "bridge"])
 
         if spec.gpu > 0:
@@ -253,7 +259,12 @@ class DockerSandboxDriver(SandboxDriver):
         )
 
     async def _build_dockerfile_image(
-        self, sandbox_id: str, dockerfile_tar_b64: str, image_tag: str
+        self,
+        sandbox_id: str,
+        dockerfile_tar_b64: str,
+        image_tag: str,
+        *,
+        dockerfile_path: str | None = None,
     ) -> None:
         try:
             raw = base64.b64decode(dockerfile_tar_b64)
@@ -263,12 +274,19 @@ class DockerSandboxDriver(SandboxDriver):
         build_dir = self.work_dir / "builds" / _sanitize_name(sandbox_id)
         try:
             safe_extract_tar_gz(raw, build_dir)
-            res = await self.runner(
-                [self.docker_bin, "build", "-t", image_tag, str(build_dir)],
-                None,
-                300.0,
-                None,
-            )
+            cmd = [self.docker_bin, "build"]
+            if dockerfile_path:
+                build_root = build_dir.resolve()
+                df_target = (build_root / dockerfile_path).resolve()
+                try:
+                    df_target.relative_to(build_root)
+                except ValueError as exc:
+                    raise InvalidPathError(
+                        f"dockerfile_path {dockerfile_path!r} escapes build context"
+                    ) from exc
+                cmd.extend(["-f", str(df_target)])
+            cmd.extend(["-t", image_tag, str(build_dir)])
+            res = await self.runner(cmd, None, 300.0, None)
             if res.returncode != 0:
                 err = res.stderr.decode("utf-8", errors="replace").strip()
                 raise SandboxError("docker_build_failed", f"docker build failed: {err}", 400)
@@ -357,7 +375,17 @@ class DockerSandboxDriver(SandboxDriver):
             )
         except Exception:
             await self.runner(
-                [self.docker_bin, "compose", "-p", project_name, "down", "-v", "--remove-orphans"],
+                [
+                    self.docker_bin,
+                    "compose",
+                    "-p",
+                    project_name,
+                    "down",
+                    "-v",
+                    "--remove-orphans",
+                    "--rmi",
+                    "local",
+                ],
                 None,
                 30.0,
                 str(project_dir),
@@ -594,6 +622,8 @@ class DockerSandboxDriver(SandboxDriver):
                         "down",
                         "-v",
                         "--remove-orphans",
+                        "--rmi",
+                        "local",
                     ],
                     None,
                     60.0,

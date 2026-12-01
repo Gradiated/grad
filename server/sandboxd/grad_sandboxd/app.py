@@ -7,6 +7,7 @@ import hmac
 import logging
 import os
 import secrets
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import AsyncIterator
@@ -50,12 +51,52 @@ from .reaper import LeaseManager
 logger = logging.getLogger(__name__)
 
 
+_BUILTIN_DRIVER_FACTORIES: dict[str, Callable[[], SandboxDriver]] = {
+    "firecracker": FirecrackerSandboxDriver,
+    "kubernetes": KubernetesSandboxDriver,
+    "docker": DockerSandboxDriver,
+}
+
+
+def _parse_listen_addr(raw: str) -> tuple[str | None, int | None]:
+    addr = raw.strip()
+    if not addr:
+        return None, None
+    if addr.startswith("["):
+        end = addr.find("]")
+        if end == -1:
+            raise ValueError(f"Invalid GRAD_SANDBOX_LISTEN address: {raw!r}")
+        host = addr[1:end].strip() or None
+        rest = addr[end + 1 :].strip()
+        if not rest:
+            return host, None
+        if not rest.startswith(":"):
+            raise ValueError(f"Invalid GRAD_SANDBOX_LISTEN address: {raw!r}")
+        return host, int(rest[1:])
+    if addr.count(":") == 1:
+        host_part, port_part = addr.split(":", 1)
+        host = host_part.strip() or None
+        port = int(port_part.strip()) if port_part.strip() else None
+        return host, port
+    return addr, None
+
+
+def _parse_enabled_drivers(raw: str | None) -> tuple[str, ...] | None:
+    if not raw or not raw.strip():
+        return None
+    parsed = tuple(
+        dict.fromkeys(name.strip().lower() for name in raw.split(",") if name.strip())
+    )
+    return parsed or None
+
+
 @dataclass
 class DaemonConfig:
     host: str = "0.0.0.0"
     port: int = 8790
     token: str | None = None
     default_driver: str = "auto"
+    enabled_drivers: tuple[str, ...] | None = None
     max_sandboxes: int = 64
     reap_interval_s: float = 5.0
     proxy_bind_host: str = "127.0.0.1"
@@ -65,17 +106,53 @@ class DaemonConfig:
     @classmethod
     def from_env(cls) -> DaemonConfig:
         raw_token = os.environ.get("GRAD_SANDBOX_TOKEN", "")
+        host = "0.0.0.0"
+        port = 8790
+
+        raw_listen = os.environ.get("GRAD_SANDBOX_LISTEN", "")
+        listen_host, listen_port = _parse_listen_addr(raw_listen)
+        if listen_host is not None:
+            host = listen_host
+        if listen_port is not None:
+            port = listen_port
+
+        explicit_host = os.environ.get("GRAD_SANDBOX_HOST")
+        if explicit_host:
+            host = explicit_host
+        explicit_port = os.environ.get("GRAD_SANDBOX_PORT")
+        if explicit_port:
+            port = int(explicit_port)
+
         return cls(
-            host=os.environ.get("GRAD_SANDBOX_HOST", "0.0.0.0"),
-            port=int(os.environ.get("GRAD_SANDBOX_PORT", "8790")),
+            host=host,
+            port=port,
             token=raw_token if raw_token else None,
             default_driver=os.environ.get("GRAD_SANDBOX_DRIVER", "auto"),
+            enabled_drivers=_parse_enabled_drivers(os.environ.get("GRAD_SANDBOX_DRIVERS")),
             max_sandboxes=int(os.environ.get("GRAD_SANDBOX_MAX_SANDBOXES", "64")),
             reap_interval_s=float(os.environ.get("GRAD_SANDBOX_REAP_INTERVAL_S", "5.0")),
             proxy_bind_host=os.environ.get("GRAD_SANDBOX_PROXY_BIND_HOST", "127.0.0.1"),
             proxy_bind_port=int(os.environ.get("GRAD_SANDBOX_PROXY_BIND_PORT", "0")),
             proxy_advertise_host=os.environ.get("GRAD_SANDBOX_PROXY_ADVERTISE_HOST") or None,
         )
+
+
+def _instantiate_drivers(enabled_drivers: tuple[str, ...] | None) -> list[SandboxDriver]:
+    names = (
+        enabled_drivers
+        if enabled_drivers is not None
+        else tuple(_BUILTIN_DRIVER_FACTORIES.keys())
+    )
+    instantiated: list[SandboxDriver] = []
+    for name in names:
+        factory = _BUILTIN_DRIVER_FACTORIES.get(name)
+        if factory is None:
+            known = ", ".join(sorted(_BUILTIN_DRIVER_FACTORIES))
+            raise ValueError(
+                f"Unknown driver {name!r} in GRAD_SANDBOX_DRIVERS (expected one of: {known})"
+            )
+        instantiated.append(factory())
+    return instantiated
 
 
 def _error_json(status_code: int, code: str, message: str) -> JSONResponse:
@@ -96,11 +173,7 @@ def create_app(
     driver_list = (
         drivers
         if drivers is not None
-        else [
-            FirecrackerSandboxDriver(),
-            KubernetesSandboxDriver(),
-            DockerSandboxDriver(),
-        ]
+        else _instantiate_drivers(cfg.enabled_drivers)
     )
     router = AutoDriverRouter(driver_list, default_driver=cfg.default_driver)
     proxies = proxy_manager or ProxyManager(
@@ -411,6 +484,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default=cfg.host)
     parser.add_argument("--port", type=int, default=cfg.port)
     parser.add_argument("--driver", default=cfg.default_driver)
+    parser.add_argument("--drivers", default=None)
     parser.add_argument("--max-sandboxes", type=int, default=cfg.max_sandboxes)
     parser.add_argument("--log-level", default=os.environ.get("GRAD_SANDBOX_LOG_LEVEL", "info"))
     args = parser.parse_args(argv)
@@ -418,6 +492,8 @@ def main(argv: list[str] | None = None) -> None:
     cfg.host = args.host
     cfg.port = args.port
     cfg.default_driver = args.driver
+    if args.drivers is not None:
+        cfg.enabled_drivers = _parse_enabled_drivers(args.drivers)
     cfg.max_sandboxes = args.max_sandboxes
 
     logging.basicConfig(

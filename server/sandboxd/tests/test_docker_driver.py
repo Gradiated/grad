@@ -168,6 +168,52 @@ services:
     assert not project_dir.exists()
 
 
+async def test_docker_driver_custom_dockerfile_path_and_network_modes(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    async def fake_runner(
+        cmd: list[str],
+        stdin_bytes: bytes | None,
+        timeout_s: float | None,
+        cwd: str | None,
+    ) -> CommandResult:
+        calls.append(cmd)
+        if cmd[:2] == ["docker", "run"]:
+            return CommandResult(0, b"cid_df_1\n", b"")
+        return CommandResult(0, b"", b"")
+
+    tar_b64 = base64.b64encode(
+        make_tar_gz({"Dockerfile.custom": b"FROM alpine:3.20\n"})
+    ).decode("ascii")
+    driver = DockerSandboxDriver(work_dir=tmp_path, runner=fake_runner)
+
+    spec = SandboxSpec(
+        dockerfile_tar_b64=tar_b64,
+        dockerfile_path="Dockerfile.custom",
+        network="full",
+    )
+    handle = await driver.create("sbx_df1", spec)
+    assert handle.metadata["container_id"] == "cid_df_1"
+
+    build_cmd = calls[0]
+    assert build_cmd[:2] == ["docker", "build"]
+    assert "-f" in build_cmd
+    assert build_cmd[build_cmd.index("-f") + 1].endswith("Dockerfile.custom")
+
+    run_cmd = calls[1]
+    assert run_cmd[run_cmd.index("--network") + 1] == "bridge"
+
+    # egress_allowlist also runs with bridge network
+    spec_allow = SandboxSpec(
+        image="alpine:3.20",
+        network="egress_allowlist",
+        egress_allowlist=["10.0.0.0/8"],
+    )
+    await driver.create("sbx_df2", spec_allow)
+    run_cmd_allow = calls[2]
+    assert run_cmd_allow[run_cmd_allow.index("--network") + 1] == "bridge"
+
+
 @pytest.mark.docker_live
 @pytest.mark.skipif(not _docker_available(), reason="Docker daemon not available")
 async def test_docker_live_single_container_and_snapshot_e2e(tmp_path: Path) -> None:
