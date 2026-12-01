@@ -67,6 +67,7 @@ export const runWorker = async (args: readonly string[]): Promise<void> => {
     inference,
     regex,
     concurrency: env.EVAL_CONCURRENCY,
+    sandboxConcurrency: env.GRAD_EVAL_SANDBOX_CONCURRENCY,
     leaseSeconds: env.GRAD_LEASE_SECONDS,
     capacityMaxMs: env.GRAD_EVAL_CAPACITY_WAIT_SECONDS * 1000,
     tmpMaxBytes:
@@ -85,6 +86,7 @@ export const runWorker = async (args: readonly string[]): Promise<void> => {
     worker_id: workerId,
     server: env.GRAD_SERVER_URL,
     concurrency: env.EVAL_CONCURRENCY,
+    sandbox_concurrency: env.GRAD_EVAL_SANDBOX_CONCURRENCY,
   });
   const running = withLogContext({ worker_id: workerId }, () =>
     worker.run(env.GRAD_POLL_INTERVAL_S * 1000),

@@ -68,6 +68,8 @@ interface EvalWorkerOptions {
   regex: RegexEvaluator;
   /** Concurrent generations per eval (EVAL_CONCURRENCY). */
   concurrency: number;
+  /** Concurrent sandboxed rollouts per remote_env eval (GRAD_EVAL_SANDBOX_CONCURRENCY). */
+  sandboxConcurrency?: number | undefined;
   leaseSeconds?: number;
   /** Outputs per batch (at most 200). */
   batchSize?: number;
@@ -112,6 +114,7 @@ export interface EvalWorker {
 
 const TASK_PAGE = 200;
 const DEFAULT_LEASE_SECONDS = 180;
+export const DEFAULT_SANDBOX_CONCURRENCY = 4;
 const OUTAGE_RETRY_MAX_MS = 30_000;
 /** The longest wait between two failed rounds of the worker loop. */
 const FAILURE_BACKOFF_MAX_MS = 60_000;
@@ -334,6 +337,10 @@ export const unconfiguredInference = (): InferenceClients => {
 export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
   const { client } = options;
   const leaseSeconds = options.leaseSeconds ?? DEFAULT_LEASE_SECONDS;
+  const sandboxConcurrency = Math.max(
+    1,
+    options.sandboxConcurrency ?? DEFAULT_SANDBOX_CONCURRENCY,
+  );
   const batchSize = Math.min(200, options.batchSize ?? 25);
   const batchMaxAgeMs = options.batchMaxAgeMs ?? 5_000;
   let counts = emptyCounts();
@@ -640,7 +647,7 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
             }
           }
         }
-        await runPool(work, options.concurrency, async (item) => {
+        await runPool(work, sandboxConcurrency, async (item) => {
           if (halted()) return;
           const task = envTasks[item.taskIndex];
           if (!task) return;

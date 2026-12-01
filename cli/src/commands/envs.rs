@@ -1,10 +1,6 @@
 //! `grad envs`: scaffold, push, manage, verify and import Harbor & sandbox environments.
 
-use base64::Engine as _;
-use grad_sdk::{
-    pack_environment_dir, CreateEnvironmentRequest, Environment, EnvironmentFilter,
-    EnvironmentFormat,
-};
+use grad_sdk::{Environment, EnvironmentFilter, EnvironmentFormat};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -166,8 +162,6 @@ fn init(ctx: &Ctx, a: EnvInitArgs) -> CliResult {
 async fn push(ctx: &Ctx, a: EnvPushArgs) -> CliResult {
     validate_slug(&a.name)?;
     let path: PathBuf = a.path;
-    let raw = pack_environment_dir(&path)?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
     let format = match a.format.as_deref() {
         Some("harbor") => Some(EnvironmentFormat::Harbor),
         Some("sandbox") => Some(EnvironmentFormat::Sandbox),
@@ -183,13 +177,7 @@ async fn push(ctx: &Ctx, a: EnvPushArgs) -> CliResult {
     let c = ctx.client().await?;
     let created = c
         .environments()
-        .create(&CreateEnvironmentRequest {
-            name: a.name,
-            version: a.version,
-            format,
-            bundle_tar_gz_b64: b64,
-            default_spec: None,
-        })
+        .push(&path, &a.name, a.version, format, None)
         .await?;
 
     print_environment(&ctx.out, &created);

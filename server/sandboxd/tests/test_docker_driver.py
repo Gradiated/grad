@@ -183,6 +183,8 @@ async def test_docker_driver_custom_dockerfile_path_and_network_modes(tmp_path: 
         cwd: str | None,
     ) -> CommandResult:
         calls.append(cmd)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return CommandResult(1, b"", b"No such image")
         if cmd[:2] == ["docker", "run"]:
             return CommandResult(0, b"cid_df_1\n", b"")
         return CommandResult(0, b"", b"")
@@ -199,13 +201,15 @@ async def test_docker_driver_custom_dockerfile_path_and_network_modes(tmp_path: 
     )
     handle = await driver.create("sbx_df1", spec)
     assert handle.metadata["container_id"] == "cid_df_1"
+    assert str(handle.metadata["image"]).startswith("grad-sandbox-cache:")
 
-    build_cmd = calls[0]
+    assert calls[0][:3] == ["docker", "image", "inspect"]
+    build_cmd = calls[1]
     assert build_cmd[:2] == ["docker", "build"]
     assert "-f" in build_cmd
     assert build_cmd[build_cmd.index("-f") + 1].endswith("Dockerfile.custom")
 
-    run_cmd = calls[1]
+    run_cmd = calls[2]
     assert run_cmd[run_cmd.index("--network") + 1] == "bridge"
 
     # egress_allowlist must fail closed with 422 unsupported_network_mode
@@ -321,6 +325,111 @@ services:
     assert exc_info.value.code == "unsafe_compose_spec"
     assert exc_info.value.status_code == 422
     assert "volumes" in exc_info.value.message
+
+
+async def test_docker_driver_content_addressed_build_cache_and_concurrency(tmp_path: Path) -> None:
+    import asyncio
+    import hashlib
+
+    built_images: set[str] = set()
+    build_count = 0
+    rmi_calls: list[list[str]] = []
+    build_started = asyncio.Event()
+    allow_build_finish = asyncio.Event()
+
+    async def fake_runner(
+        cmd: list[str],
+        stdin_bytes: bytes | None,
+        timeout_s: float | None,
+        cwd: str | None,
+    ) -> CommandResult:
+        nonlocal build_count
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            tag = cmd[3]
+            return CommandResult(0, b"[]", b"") if tag in built_images else CommandResult(1, b"", b"missing")
+        if cmd[:2] == ["docker", "build"]:
+            build_count += 1
+            tag = cmd[cmd.index("-t") + 1]
+            build_started.set()
+            await allow_build_finish.wait()
+            built_images.add(tag)
+            return CommandResult(0, b"", b"")
+        if cmd[:2] == ["docker", "run"]:
+            name = cmd[cmd.index("--name") + 1]
+            return CommandResult(0, f"cid_{name}\n".encode(), b"")
+        if cmd[:2] == ["docker", "rmi"]:
+            rmi_calls.append(cmd)
+            return CommandResult(0, b"", b"")
+        return CommandResult(0, b"", b"")
+
+    raw_tar = make_tar_gz({"Dockerfile": b"FROM alpine:3.20\n"})
+    expected_tag = f"grad-sandbox-cache:{hashlib.sha256(raw_tar).hexdigest()[:16]}"
+    tar_b64 = base64.b64encode(raw_tar).decode("ascii")
+
+    driver = DockerSandboxDriver(work_dir=tmp_path, runner=fake_runner)
+    spec = SandboxSpec(dockerfile_tar_b64=tar_b64)
+
+    # Two concurrent creates with identical Dockerfile context serialize and build ONCE
+    t1 = asyncio.create_task(driver.create("sbx_c1", spec))
+    await asyncio.wait_for(build_started.wait(), timeout=2.0)
+    t2 = asyncio.create_task(driver.create("sbx_c2", spec))
+    await asyncio.sleep(0.02)
+    allow_build_finish.set()
+
+    h1, h2 = await asyncio.gather(t1, t2)
+    assert build_count == 1
+    assert h1.metadata["image"] == expected_tag
+    assert h2.metadata["image"] == expected_tag
+
+    # Destroying a container does NOT remove the shared cached image
+    await driver.destroy(h1)
+    assert rmi_calls == []
+
+    # Subsequent rollout hits cache immediately
+    h3 = await driver.create("sbx_c3", spec)
+    assert build_count == 1
+    assert h3.metadata["image"] == expected_tag
+
+
+async def test_docker_driver_reap_orphans_cleans_containers_and_networks(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    async def fake_runner(
+        cmd: list[str],
+        stdin_bytes: bytes | None,
+        timeout_s: float | None,
+        cwd: str | None,
+    ) -> CommandResult:
+        calls.append(cmd)
+        if cmd[:2] == ["docker", "info"]:
+            return CommandResult(0, b"27.0.0\n", b"")
+        if cmd[:2] == ["docker", "ps"]:
+            stdout = (
+                "cid_orphan1\tgrad-sandbox-sbx_old1\tgrad-sandboxd\tsbx_old1\n"
+                "cid_active\tgrad-sandbox-sbx_live\tgrad-sandboxd\tsbx_live\n"
+                "cid_unrelated\tnginx-prod\t\t\n"
+                "cid_legacy\tgrad-sbx-sbx_old2\t\tsbx_old2\n"
+            ).encode()
+            return CommandResult(0, stdout, b"")
+        if cmd[:3] == ["docker", "network", "ls"]:
+            stdout = (
+                "net_orphan\tgrad-sandbox-net1\n"
+                "net_compose\tgrad_sbx_old3_default\n"
+                "net_bridge\tbridge\n"
+            ).encode()
+            return CommandResult(0, stdout, b"")
+        return CommandResult(0, b"", b"")
+
+    driver = DockerSandboxDriver(work_dir=tmp_path, runner=fake_runner)
+    reaped = await driver.reap_orphans(active_ids={"sbx_live"})
+    assert reaped == ["cid_orphan1", "cid_legacy", "net_orphan", "net_compose"]
+    assert ["docker", "rm", "-f", "cid_orphan1"] in calls
+    assert ["docker", "rm", "-f", "cid_legacy"] in calls
+    assert ["docker", "rm", "-f", "cid_active"] not in calls
+    assert ["docker", "rm", "-f", "cid_unrelated"] not in calls
+    assert ["docker", "network", "rm", "net_orphan"] in calls
+    assert ["docker", "network", "rm", "net_compose"] in calls
+    assert ["docker", "network", "rm", "net_bridge"] not in calls
 
 
 @pytest.mark.docker_live

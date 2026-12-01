@@ -300,8 +300,10 @@ export interface CreateEnvironmentRequest {
   /** Optional version tag; auto-increments `v1`, `v2`, ... when omitted. */
   version?: string | undefined;
   format?: EnvironmentFormat | undefined;
-  /** Base64-encoded gzipped tar archive of the environment directory (max 64 MiB decoded). */
-  bundleTarGzB64: string;
+  /** Staged `.tar.gz` bundle uploaded via `POST /v1/uploads` (`purpose: "environment_bundle"`, max 64 MiB). Mutually exclusive with `bundle_tar_gz_b64`. */
+  uploadId?: string | undefined;
+  /** Base64-encoded gzipped tar archive for small inline uploads (max 2 MiB decoded). Prefer `upload_id` for larger bundles; mutually exclusive with `upload_id`. */
+  bundleTarGzB64?: string | undefined;
   /** Optional default sandbox spec overrides (cpus, memory_mb, network, env, workdir, etc.). */
   defaultSpec?: Record<string, unknown> | undefined;
 }
@@ -352,8 +354,8 @@ export interface CreateTrainerRequest {
 }
 
 export interface CreateUploadRequest {
-  /** dataset_import (needs datasets:write) or artifact_import (artifacts:write). */
-  purpose: "dataset_import" | "artifact_import";
+  /** dataset_import (needs datasets:write), artifact_import (artifacts:write), or environment_bundle (runs:write). */
+  purpose: "dataset_import" | "artifact_import" | "environment_bundle";
   filename: string;
   sizeBytes: number;
   sha256: string;

@@ -183,6 +183,7 @@ node dist/main.js worker --kinds eval
 | `GRAD_JUDGE_BASE_URL`, `GRAD_JUDGE_API_KEY` | inference endpoint | OpenAI-compatible endpoint for `Judge` rubric items. |
 | `GRAD_SANDBOX_URL`, `GRAD_SANDBOX_TOKEN` | none | Optional `grad-sandboxd` daemon URL and bearer token for server-side remote environment evals (`mode="remote_env"`). |
 | `EVAL_CONCURRENCY` | `8` | Max concurrent model/judge calls per worker. |
+| `GRAD_EVAL_SANDBOX_CONCURRENCY` | `4` | Max concurrent sandboxed rollouts per `remote_env` eval (isolated from lightweight inference eval concurrency). |
 | `GRAD_EVAL_CAPACITY_WAIT_SECONDS` | `720` | Max seconds a call waits in place on `503 capacity_unavailable` or `429` before failing the eval. |
 | `GRAD_EVAL_TMP_MAX_GB` | none | Max temp disk (GB) for staging a dataset version (Helm sets `evals.tmpSizeGb`, default `20`). |
 | `GRAD_WORKER_ID` | hostname | Worker identifier shown in leases and logs. |

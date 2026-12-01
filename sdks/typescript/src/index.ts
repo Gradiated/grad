@@ -53,6 +53,7 @@ export {
   EnvironmentsResource,
   type EnvironmentGetOptions,
   type EnvironmentListOptions,
+  type EnvironmentPushOptions,
   type EnvironmentRef,
 } from "./resources/environments.js";
 export { DatasetScoring, Eval, EvalFailures, EvalsResource, type PendingScoring, TERMINAL_EVAL_STATUSES, type EvalParams, type EvalWaitOptions, type PendingEval } from "./resources/evals.js";

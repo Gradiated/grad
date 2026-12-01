@@ -334,7 +334,8 @@ CreateEnvironmentRequest = TypedDict(
         "name": "str",
         "version": "NotRequired[str]",
         "format": "NotRequired[EnvironmentFormat]",
-        "bundle_tar_gz_b64": "str",
+        "upload_id": "NotRequired[str]",
+        "bundle_tar_gz_b64": "NotRequired[str]",
         "default_spec": "NotRequired[dict[str, Any]]",
     },
 )
@@ -381,7 +382,7 @@ CreateTrainerRequest = TypedDict(
 CreateUploadRequest = TypedDict(
     "CreateUploadRequest",
     {
-        "purpose": "Literal['dataset_import', 'artifact_import']",
+        "purpose": "Literal['dataset_import', 'artifact_import', 'environment_bundle']",
         "filename": "str",
         "size_bytes": "int",
         "sha256": "str",
@@ -2661,7 +2662,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateApiKeyRequest": frozenset({"name", "scopes"}),
     "CreateArtifactImportRequest": frozenset({"base_model", "format", "name", "source"}),
     "CreateDatasetRequest": frozenset({"metadata", "name"}),
-    "CreateEnvironmentRequest": frozenset({"bundle_tar_gz_b64", "default_spec", "format", "name", "version"}),
+    "CreateEnvironmentRequest": frozenset({"bundle_tar_gz_b64", "default_spec", "format", "name", "upload_id", "version"}),
     "CreateImportRequest": frozenset({"connector", "source"}),
     "CreateSourceRequest": frozenset({"max_records_per_day", "max_records_per_sync", "provider", "sample_rate", "schedule", "version_interval"}),
     "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "checkpoint_ttl_s", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "mode", "model", "name", "snapshot_ttl_s", "total_steps"}),
@@ -3034,7 +3035,7 @@ class GeneratedApiClient:
         return cast("Trainer", self._t.request("POST", "/v1/trainers", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def create_upload(self, body: CreateUploadRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> UploadTicket:
-        """Get an upload URL for a file to import (PUT the bytes, then create a dataset or artifact import)."""
+        """Get an upload URL for a file to import (PUT the bytes, then create a dataset import, artifact import, or environment)."""
         return cast("UploadTicket", self._t.request("POST", "/v1/uploads", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def delete_environment(self, id: str, *, timeout: float | None = None) -> DeleteEnvironmentResponse:

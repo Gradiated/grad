@@ -312,7 +312,7 @@ func (c *Client) CreateTrainer(ctx context.Context, body *CreateTrainerRequest, 
 
 // CreateUpload calls POST /v1/uploads.
 //
-// Get an upload URL for a file to import (PUT the bytes, then create a dataset or artifact import).
+// Get an upload URL for a file to import (PUT the bytes, then create a dataset import, artifact import, or environment).
 func (c *Client) CreateUpload(ctx context.Context, body *CreateUploadRequest, opts ...RequestOption) (*UploadTicket, error) {
 	if body == nil {
 		return nil, &GradError{Code: "invalid_request", Message: "CreateUpload: body is required"}

@@ -84,14 +84,21 @@ export const CreateEnvironmentRequestSchema = z
         "Optional version tag; auto-increments `v1`, `v2`, ... when omitted.",
     }),
     format: EnvironmentFormatSchema.optional(),
-    bundle_tar_gz_b64: z.string().min(1).openapi({
+    upload_id: Sha256HexSchema.optional().openapi({
       description:
-        "Base64-encoded gzipped tar archive of the environment directory (max 64 MiB decoded).",
+        'Staged `.tar.gz` bundle uploaded via `POST /v1/uploads` (`purpose: "environment_bundle"`, max 64 MiB). Mutually exclusive with `bundle_tar_gz_b64`.',
+    }),
+    bundle_tar_gz_b64: z.string().min(1).optional().openapi({
+      description:
+        "Base64-encoded gzipped tar archive for small inline uploads (max 2 MiB decoded). Prefer `upload_id` for larger bundles; mutually exclusive with `upload_id`.",
     }),
     default_spec: z.record(z.string(), z.unknown()).optional().openapi({
       description:
         "Optional default sandbox spec overrides (cpus, memory_mb, network, env, workdir, etc.).",
     }),
+  })
+  .refine((v) => Boolean(v.upload_id) !== Boolean(v.bundle_tar_gz_b64), {
+    message: "Provide exactly one of 'upload_id' or 'bundle_tar_gz_b64'.",
   })
   .openapi("CreateEnvironmentRequest");
 

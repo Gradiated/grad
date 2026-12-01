@@ -7,9 +7,11 @@ import hmac
 import logging
 import os
 import secrets
+import tempfile
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import AsyncIterator
 
 import uvicorn
@@ -90,6 +92,14 @@ def _parse_enabled_drivers(raw: str | None) -> tuple[str, ...] | None:
     return parsed or None
 
 
+def _default_state_dir() -> Path:
+    explicit = os.environ.get("GRAD_SANDBOX_STATE_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    base = os.environ.get("TMPDIR", "").strip() or tempfile.gettempdir()
+    return Path(base) / "grad-sandboxd-state"
+
+
 @dataclass
 class DaemonConfig:
     host: str = "0.0.0.0"
@@ -102,6 +112,7 @@ class DaemonConfig:
     proxy_bind_host: str = "127.0.0.1"
     proxy_bind_port: int = 0
     proxy_advertise_host: str | None = None
+    state_dir: Path | None = None
 
     @classmethod
     def from_env(cls) -> DaemonConfig:
@@ -134,6 +145,7 @@ class DaemonConfig:
             proxy_bind_host=os.environ.get("GRAD_SANDBOX_PROXY_BIND_HOST", "127.0.0.1"),
             proxy_bind_port=int(os.environ.get("GRAD_SANDBOX_PROXY_BIND_PORT", "0")),
             proxy_advertise_host=os.environ.get("GRAD_SANDBOX_PROXY_ADVERTISE_HOST") or None,
+            state_dir=_default_state_dir(),
         )
 
 
@@ -185,6 +197,7 @@ def create_app(
     leases = lease_manager or LeaseManager(
         max_sandboxes=cfg.max_sandboxes,
         reap_interval_s=cfg.reap_interval_s,
+        state_dir=cfg.state_dir,
     )
 
     async def _destroy_handle(handle: SandboxHandle) -> None:
@@ -196,6 +209,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await leases.reap_persisted_leases()
+        await router.reap_orphans(active_ids=set())
         leases.start()
         try:
             yield

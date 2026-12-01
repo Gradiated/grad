@@ -225,11 +225,20 @@ const CODING_TOOLS: ReadonlyArray<Record<string, unknown>> = [
     type: "function",
     function: {
       name: "read_file",
-      description: "Read a file inside the sandbox.",
+      description:
+        "Read up to limit lines starting at 1-indexed line offset from a file in the sandbox.",
       parameters: {
         type: "object",
         properties: {
           path: { type: "string", description: "Path to the file to read." },
+          offset: {
+            type: "integer",
+            description: "1-indexed starting line number (default 1).",
+          },
+          limit: {
+            type: "integer",
+            description: "Maximum number of lines to return (default 200).",
+          },
         },
         required: ["path"],
       },
@@ -255,7 +264,7 @@ const CODING_TOOLS: ReadonlyArray<Record<string, unknown>> = [
     function: {
       name: "edit_file",
       description:
-        "Replace the first occurrence of old_string with new_string.",
+        "Replace one exact occurrence of old_string with new_string in a file.",
       parameters: {
         type: "object",
         properties: {
@@ -312,8 +321,18 @@ const resolveSandboxPath = (workdir: string, rawPath: string): string => {
     : path.posix.normalize(`${workdir}/${trimmed}`);
 };
 
-const truncate = (text: string, max = MAX_TOOL_OUTPUT_CHARS): string =>
-  text.length <= max ? text : `${text.slice(0, max)}\n...[truncated]`;
+export const truncateToolOutput = (
+  text: string,
+  max = MAX_TOOL_OUTPUT_CHARS,
+): string => {
+  if (text.length <= max) return text;
+  const half = Math.max(64, Math.floor(max / 2) - 40);
+  const omitted = text.length - 2 * half;
+
+  return `${text.slice(0, half)}\n... [${omitted} characters omitted] ...\n${text.slice(-half)}`;
+};
+
+const truncate = truncateToolOutput;
 
 const shellQuote = (value: string): string =>
   `'${value.replace(/'/g, "'\\''")}'`;
@@ -360,8 +379,28 @@ const executeToolCall = async (
       const target = resolveSandboxPath(workdir, String(args.path ?? ""));
       const bytes = await sandbox.readFile(sandboxId, target);
       if (bytes === null) return `Error: file not found: ${target}`;
+      const text = Buffer.from(bytes).toString("utf8");
+      const lines =
+        text === "" ? [] : text.replace(/\r?\n$/, "").split(/\r?\n/);
+      const total = lines.length;
+      const rawOffset =
+        typeof args.offset === "number" && Number.isFinite(args.offset)
+          ? Math.trunc(args.offset)
+          : 1;
+      const rawLimit =
+        typeof args.limit === "number" && Number.isFinite(args.limit)
+          ? Math.trunc(args.limit)
+          : 200;
+      const start = Math.max(1, rawOffset);
+      const count = Math.max(1, rawLimit);
+      const end = start + count - 1;
+      const slice = lines.slice(start - 1, end);
+      let body = slice.map((line, i) => `${start + i}: ${line}`).join("\n");
+      if (end < total) {
+        body += `\n... (${total - end} more lines; total ${total} lines)`;
+      }
 
-      return truncate(Buffer.from(bytes).toString("utf8"));
+      return truncate(body || "(empty file)");
     }
 
     if (name === "write_file") {
@@ -392,7 +431,7 @@ const executeToolCall = async (
       const next = existing.replace(oldStr, () => newStr);
       await sandbox.writeFile(sandboxId, target, Buffer.from(next, "utf8"));
 
-      return `Updated ${target}.`;
+      return `Updated ${target} (1 replacement).`;
     }
 
     if (name === "list_files") {
@@ -501,14 +540,14 @@ const parseVerifierReward = async (
   return { reward, scores: { reward } };
 };
 
-const buildCreateSandboxPayload = (
+const buildCreateSandboxPayload = async (
   ev: EvalJob,
   task: RuntimeEnvironmentTask,
   model: string,
   taskIndex: number,
   sampleIndex: number,
   envOptions: RemoteEnvironmentOptions | null | undefined,
-): Record<string, unknown> => {
+): Promise<Record<string, unknown>> => {
   const effectiveTimeout =
     envOptions?.timeout_s ??
     Math.max(task.agentTimeoutS + task.verifierTimeoutS, 60);
@@ -534,15 +573,15 @@ const buildCreateSandboxPayload = (
   } else if (task.requiresCompose && task.composeYaml !== null) {
     spec.compose_yaml = task.composeYaml;
     if (task.environmentFiles.size > 0) {
-      spec.compose_files_tar_b64 = packTarGz(task.environmentFiles).toString(
-        "base64",
-      );
+      spec.compose_files_tar_b64 = (
+        await packTarGz(task.environmentFiles)
+      ).toString("base64");
     }
     if (task.primaryService) {
       spec.primary_service = task.primaryService;
     }
   } else if (task.environmentFiles.size > 0) {
-    spec.dockerfile_tar_b64 = packTarGz(task.environmentFiles).toString(
+    spec.dockerfile_tar_b64 = (await packTarGz(task.environmentFiles)).toString(
       "base64",
     );
     if (task.dockerfilePath && task.dockerfilePath !== "Dockerfile") {
@@ -594,7 +633,7 @@ export const loadRemoteEnvironmentTasks = async (
     );
   }
   const bytes = new Uint8Array(await res.arrayBuffer());
-  const tasks = extractRuntimeTasks(bytes, {
+  const tasks = await extractRuntimeTasks(bytes, {
     name: options.name,
     defaultSpec: options.defaultSpec,
   });
@@ -672,7 +711,7 @@ export const runRemoteEnvRollout = async (
 
   try {
     const created = await sandbox.create(
-      buildCreateSandboxPayload(
+      await buildCreateSandboxPayload(
         ev,
         task,
         model,
@@ -799,7 +838,7 @@ export const runRemoteEnvRollout = async (
 
     // Anti-cheating holdback: upload `tests/` ONLY AFTER the model rollout ends.
     if (task.testsFiles.size > 0) {
-      const testsArchive = packTarGz(task.testsFiles);
+      const testsArchive = await packTarGz(task.testsFiles);
       await sandbox.uploadArchive(sandboxId, "/tests", testsArchive);
     }
 

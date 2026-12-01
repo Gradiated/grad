@@ -7,6 +7,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { packTarGz, parseTarGz } from "../src/services/environment-archive.js";
+import { truncateToolOutput } from "../src/worker/remote-env-runner.js";
 import { createOpenAICompatibleClient } from "../src/services/evals/inference.js";
 import { createRegexEvaluator } from "../src/services/evals/regex.js";
 import { createWorkerClient } from "../src/worker/client.js";
@@ -129,7 +130,7 @@ describe("remote-env eval worker end-to-end", () => {
         url.pathname === "/v1/sandboxes/sbx_test0001/archive/upload"
       ) {
         const dest = url.searchParams.get("dest") ?? "";
-        const parsed = parseTarGz(raw);
+        const parsed = await parseTarGz(raw);
         uploadedTestsFiles = [...parsed.keys()];
         events.push(`sandbox:upload:${dest}`);
         res.statusCode = 204;
@@ -292,7 +293,7 @@ describe("remote-env eval worker end-to-end", () => {
     const envRes = await t.json<{ id: string }>("/v1/environments", {
       body: {
         name: "fix-suite",
-        bundle_tar_gz_b64: packTarGz(bundleMap).toString("base64"),
+        bundle_tar_gz_b64: (await packTarGz(bundleMap)).toString("base64"),
       },
     });
     expect(envRes.status).toBe(201);
@@ -362,7 +363,7 @@ describe("remote-env eval worker end-to-end", () => {
     expect(createPayload?.driver).toBe("docker");
     const spec = createPayload?.spec as Record<string, unknown>;
     const ctxBytes = Buffer.from(String(spec.dockerfile_tar_b64), "base64");
-    const ctxEntries = [...parseTarGz(ctxBytes).keys()];
+    const ctxEntries = [...(await parseTarGz(ctxBytes)).keys()];
     expect(ctxEntries).toEqual(["Dockerfile"]);
     expect(
       ctxEntries.some((p) => p.includes("test") || p.includes("solve")),
@@ -462,7 +463,7 @@ describe("remote-env eval worker end-to-end", () => {
     });
     closers.push(t.close);
 
-    const bundle = packTarGz(
+    const bundle = await packTarGz(
       new Map<string, Uint8Array>([
         ["Dockerfile", Buffer.from("FROM alpine:3.20\n")],
       ]),
@@ -697,7 +698,7 @@ describe("remote-env eval worker end-to-end", () => {
     });
     closers.push(t.close);
 
-    const bundle = packTarGz(
+    const bundle = await packTarGz(
       new Map<string, Uint8Array>([
         ["Dockerfile", Buffer.from("FROM alpine:3.20\n")],
       ]),
@@ -783,5 +784,185 @@ describe("remote-env eval worker end-to-end", () => {
       OPENAI_API_KEY: "grad-proxy",
       ANTHROPIC_API_KEY: "grad-proxy",
     });
+  });
+
+  it("supports read_file offset/limit with numbered lines, unified head+tail truncation, and dedicated sandboxConcurrency", async () => {
+    const truncated = truncateToolOutput("a".repeat(500), 200);
+    expect(truncated).toContain("characters omitted");
+    expect(truncated.startsWith("a".repeat(64))).toBe(true);
+    expect(truncated.endsWith("a".repeat(64))).toBe(true);
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let nextSbx = 0;
+    const readToolOutputs: string[] = [];
+
+    const sandboxd = await startHttpServer(async (req, res) => {
+      await readBody(req);
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "POST" && url.pathname === "/v1/sandboxes") {
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        nextSbx += 1;
+        await new Promise((r) => setTimeout(r, 40));
+        res.statusCode = 201;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            id: `sbx_conc_${nextSbx}`,
+            driver: "docker",
+            status: "running",
+          }),
+        );
+        return;
+      }
+      if (
+        req.method === "DELETE" &&
+        url.pathname.startsWith("/v1/sandboxes/")
+      ) {
+        inFlight = Math.max(0, inFlight - 1);
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+      if (req.method === "GET" && url.pathname.endsWith("/files")) {
+        const p = url.searchParams.get("path") ?? "";
+        if (p === "/workspace/lines.txt") {
+          res.statusCode = 200;
+          res.end("alpha\nbeta\ngamma\ndelta\nepsilon\n");
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+        return;
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/exec")) {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            exit_code: 0,
+            stdout: "ok",
+            stderr: "",
+            duration_s: 0.01,
+            timed_out: false,
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    closers.push(sandboxd.close);
+
+    const inferenceServer = await startHttpServer(async (req, res) => {
+      const raw = await readBody(req);
+      const body = JSON.parse(raw.toString("utf8")) as {
+        messages: Array<{ role: string; content?: string }>;
+      };
+      const toolMsgs = body.messages.filter((m) => m.role === "tool");
+      res.setHeader("Content-Type", "application/json");
+      if (toolMsgs.length === 0) {
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: "",
+                  tool_calls: [
+                    {
+                      id: "r1",
+                      type: "function",
+                      function: {
+                        name: "read_file",
+                        arguments: JSON.stringify({
+                          path: "lines.txt",
+                          offset: 2,
+                          limit: 2,
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 5, completion_tokens: 5 },
+          }),
+        );
+        return;
+      }
+      for (const m of toolMsgs) {
+        if (m.content) readToolOutputs.push(m.content);
+      }
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { role: "assistant", content: "done" } }],
+          usage: { prompt_tokens: 5, completion_tokens: 5 },
+        }),
+      );
+    });
+    closers.push(inferenceServer.close);
+
+    const t = await makeTestApp({
+      inferenceConfigured: true,
+      sandboxConfigured: true,
+    });
+    closers.push(t.close);
+
+    const bundle = await packTarGz(
+      new Map<string, Uint8Array>([
+        ["Dockerfile", Buffer.from("FROM alpine:3.20\n")],
+      ]),
+    );
+    await t.json("/v1/environments", {
+      body: { name: "conc-env", bundle_tar_gz_b64: bundle.toString("base64") },
+    });
+    const ev = await t.json<{ id: string }>("/v1/evals", {
+      body: {
+        models: ["qwen/qwen3-8b"],
+        environment: "conc-env@v1",
+        samples: 6,
+      },
+    });
+    expect(ev.status).toBe(202);
+
+    const regex = createRegexEvaluator();
+    closers.push(() => regex.close());
+    const modelClient = createOpenAICompatibleClient({
+      baseUrl: `${inferenceServer.url}/v1`,
+    });
+    const worker = createEvalWorker({
+      client: createWorkerClient({
+        serverUrl: "http://local.test",
+        apiKey: TRAINER_KEY,
+        workerId: "conc-worker",
+        fetch: (input, init) => {
+          const u = new URL(
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url,
+          );
+          return Promise.resolve(
+            t.app.request(`${u.pathname}${u.search}`, init),
+          );
+        },
+      }),
+      inference: { models: modelClient, judge: modelClient },
+      regex,
+      concurrency: 8,
+      sandboxConcurrency: 2,
+      sandboxd: { baseUrl: sandboxd.url },
+    });
+    closers.push(() => worker.stop());
+
+    expect(await worker.drain()).toBe(1);
+    expect(peakInFlight).toBeLessThanOrEqual(2);
+    expect(peakInFlight).toBeGreaterThanOrEqual(1);
+    expect(readToolOutputs.length).toBeGreaterThan(0);
+    expect(readToolOutputs[0]).toBe(
+      "2: beta\n3: gamma\n... (2 more lines; total 5 lines)",
+    );
   });
 });

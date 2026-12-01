@@ -509,8 +509,10 @@ type CreateEnvironmentRequest struct {
 	// Version Optional version tag; auto-increments `v1`, `v2`, ... when omitted.
 	Version *string            `json:"version,omitempty"`
 	Format  *EnvironmentFormat `json:"format,omitempty"`
-	// BundleTarGzB64 Base64-encoded gzipped tar archive of the environment directory (max 64 MiB decoded).
-	BundleTarGzB64 string `json:"bundle_tar_gz_b64"`
+	// UploadID Staged `.tar.gz` bundle uploaded via `POST /v1/uploads` (`purpose: "environment_bundle"`, max 64 MiB). Mutually exclusive with `bundle_tar_gz_b64`.
+	UploadID *string `json:"upload_id,omitempty"`
+	// BundleTarGzB64 Base64-encoded gzipped tar archive for small inline uploads (max 2 MiB decoded). Prefer `upload_id` for larger bundles; mutually exclusive with `upload_id`.
+	BundleTarGzB64 *string `json:"bundle_tar_gz_b64,omitempty"`
 	// DefaultSpec Optional default sandbox spec overrides (cpus, memory_mb, network, env, workdir, etc.).
 	DefaultSpec map[string]any `json:"default_spec,omitempty"`
 }
@@ -581,20 +583,21 @@ type CreateTrainerRequest struct {
 
 // CreateUploadRequest is generated from the OpenAPI schema.
 type CreateUploadRequest struct {
-	// Purpose dataset_import (needs datasets:write) or artifact_import (artifacts:write).
+	// Purpose dataset_import (needs datasets:write), artifact_import (artifacts:write), or environment_bundle (runs:write).
 	Purpose   CreateUploadRequestPurpose `json:"purpose"`
 	Filename  string                     `json:"filename"`
 	SizeBytes int                        `json:"size_bytes"`
 	SHA256    string                     `json:"sha256"`
 }
 
-// CreateUploadRequestPurpose dataset_import (needs datasets:write) or artifact_import (artifacts:write).
+// CreateUploadRequestPurpose dataset_import (needs datasets:write), artifact_import (artifacts:write), or environment_bundle (runs:write).
 type CreateUploadRequestPurpose string
 
 // Values of CreateUploadRequestPurpose.
 const (
-	CreateUploadRequestPurposeDatasetImport  CreateUploadRequestPurpose = "dataset_import"
-	CreateUploadRequestPurposeArtifactImport CreateUploadRequestPurpose = "artifact_import"
+	CreateUploadRequestPurposeDatasetImport     CreateUploadRequestPurpose = "dataset_import"
+	CreateUploadRequestPurposeArtifactImport    CreateUploadRequestPurpose = "artifact_import"
+	CreateUploadRequestPurposeEnvironmentBundle CreateUploadRequestPurpose = "environment_bundle"
 )
 
 // CreatedAPIKey is generated from the OpenAPI schema.

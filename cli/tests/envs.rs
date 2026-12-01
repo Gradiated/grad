@@ -126,13 +126,38 @@ fn envs_init_push_list_get_delete_and_import_harbor() {
         .exists());
 
     let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("POST", "/v1/uploads") => {
+            let body = r.json();
+            assert_eq!(body["purpose"], "environment_bundle");
+            let sha = body["sha256"].as_str().unwrap_or("");
+            assert_eq!(sha.len(), 64);
+            Reply::json(
+                201,
+                json!({
+                    "upload_id": sha,
+                    "method": "PUT",
+                    "url": format!("/upload-blob/{sha}"),
+                    "headers": {"x-amz-checksum-sha256": sha},
+                    "expires_at": "2026-12-01T00:00:00Z"
+                }),
+            )
+        }
+        ("PUT", p) if p.starts_with("/upload-blob/") => {
+            assert!(!r.body.is_empty(), "uploaded bundle should be non-empty");
+            Reply::json(200, json!({"ok": true}))
+        }
         ("POST", "/v1/environments") => {
             let body = r.json();
             let name = body["name"].as_str().unwrap_or("my-task");
             let version = body["version"].as_str().unwrap_or("v1");
+            assert_eq!(
+                body["upload_id"].as_str().unwrap_or("").len(),
+                64,
+                "upload_id should be a 64-char sha256"
+            );
             assert!(
-                !body["bundle_tar_gz_b64"].as_str().unwrap_or("").is_empty(),
-                "bundle_tar_gz_b64 should be non-empty"
+                body.get("bundle_tar_gz_b64").is_none(),
+                "push should use upload_id instead of bundle_tar_gz_b64"
             );
             Reply::json(201, sample_env(name, version))
         }

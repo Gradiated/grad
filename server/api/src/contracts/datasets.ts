@@ -212,10 +212,12 @@ export type UploadTicket = z.infer<typeof UploadTicketSchema>;
 
 export const CreateUploadRequestSchema = z
   .strictObject({
-    purpose: z.enum(["dataset_import", "artifact_import"]).openapi({
-      description:
-        "dataset_import (needs datasets:write) or artifact_import (artifacts:write).",
-    }),
+    purpose: z
+      .enum(["dataset_import", "artifact_import", "environment_bundle"])
+      .openapi({
+        description:
+          "dataset_import (needs datasets:write), artifact_import (artifacts:write), or environment_bundle (runs:write).",
+      }),
     filename: z.string().min(1).max(255),
     size_bytes: z.number().int().min(1).max(MAX_UPLOAD_BYTES),
     sha256: Sha256HexSchema,

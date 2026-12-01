@@ -83,6 +83,10 @@ class SandboxDriver(ABC):
         """Return True if this driver holds the named snapshot."""
         return False
 
+    async def reap_orphans(self, *, active_ids: set[str] | None = None) -> list[str]:
+        """Reap any orphaned driver resources left behind by a prior daemon process."""
+        return []
+
 
 class AutoDriverRouter:
     """Routes sandbox creation requests to the best available driver."""
@@ -215,3 +219,13 @@ class AutoDriverRouter:
         raise DriverUnavailableError(
             "No sandbox driver is available on this host (checked firecracker, kubernetes, docker)"
         )
+
+    async def reap_orphans(self, *, active_ids: set[str] | None = None) -> list[str]:
+        """Reap orphaned containers/networks/VMs across all registered drivers."""
+        reaped: list[str] = []
+        for driver in self._drivers.values():
+            try:
+                reaped.extend(await driver.reap_orphans(active_ids=active_ids))
+            except Exception:
+                pass
+        return reaped
