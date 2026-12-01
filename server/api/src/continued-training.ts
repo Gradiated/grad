@@ -12,6 +12,15 @@ import { invalid } from "./errors.js";
 /** Recipes that can keep training a LoRA adapter from an earlier artifact. */
 const LORA_CONTINUABLE_RECIPES: readonly RecipeKind[] = ["sft", "dpo", "grpo"];
 
+/** Artifact recipe kinds whose PEFT LoRA adapters can be continued. */
+const LORA_CONTINUABLE_ARTIFACT_RECIPES: readonly RecipeKind[] = [
+  "sft",
+  "dpo",
+  "grpo",
+  "rl",
+  "trainer",
+];
+
 export const isArtifactRef = (model: string | undefined): model is string =>
   model?.includes("@") ?? false;
 
@@ -133,10 +142,10 @@ export const resolveContinuation = (
       `Artifact '${artifact.id}' has format '${artifact.format}'; continued training loads PEFT LoRA adapters (a merged export can't be continued, train it with merge_on_export=false).`,
     );
   }
-  if (!LORA_CONTINUABLE_RECIPES.includes(artifact.recipe_kind)) {
+  if (!LORA_CONTINUABLE_ARTIFACT_RECIPES.includes(artifact.recipe_kind)) {
     throw invalid(
       "continued_training_unsupported",
-      `Artifact '${artifact.id}' comes from recipe '${artifact.recipe_kind}'; only ${LORA_CONTINUABLE_RECIPES.join(" and ")} adapters can be continued.`,
+      `Artifact '${artifact.id}' comes from recipe '${artifact.recipe_kind}'; only ${LORA_CONTINUABLE_ARTIFACT_RECIPES.join(", ")} adapters can be continued.`,
     );
   }
 

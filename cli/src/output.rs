@@ -148,6 +148,20 @@ impl From<SdkError> for CliError {
                 "List models that support a recipe with `grad models list --recipe RECIPE`."
                     .to_string(),
             ),
+            SdkError::ImportFailed(job)
+                if job.error.as_deref().is_some_and(|err| {
+                    let lower = err.to_ascii_lowercase();
+                    lower.contains("config name is missing")
+                        || lower.contains("available configs")
+                        || lower.contains("builderconfig")
+                        || lower.contains("pick one among")
+                }) =>
+            {
+                Some(
+                    "This Hugging Face dataset has multiple configs. Re-run with `--config <name>` (for example, `grad datasets import hf REPO --config main --dataset NAME`)."
+                        .to_string(),
+                )
+            }
             _ => None,
         };
         let data = match &e {

@@ -96,6 +96,8 @@ export const toPublicCheckpoint = (
 
   return {
     ...checkpoint,
+    format:
+      checkpoint.trainer_id !== null ? "trainer_state" : checkpoint.format,
     metadata: userMetadata,
     ...consoleUrlField(
       consoleUrl,
@@ -248,17 +250,16 @@ export const createCheckpointService = (
         throw notFound("checkpoint", checkpointId);
       }
       const { format } = checkpoint;
+      if (checkpoint.run_id === null || format === "trainer_state") {
+        throw conflict(
+          "checkpoint_not_exportable",
+          `Checkpoint '${checkpointId}' is a trainer's saved state; release its weights with the trainer's export (or create a trainer from_checkpoint and export it).`,
+        );
+      }
       if (format === null) {
         throw conflict(
           "checkpoint_not_exportable",
           `Checkpoint '${checkpointId}' holds training state only (the recipe did not export it as an artifact); promote the run's final artifact or a checkpoint with a format.`,
-        );
-      }
-
-      if (checkpoint.run_id === null) {
-        throw conflict(
-          "checkpoint_not_exportable",
-          `Checkpoint '${checkpointId}' is a trainer's saved state; release its weights with the trainer's export (or create a trainer from_checkpoint and export it).`,
         );
       }
       const run = await loadRun(workspaceId, checkpoint.run_id);

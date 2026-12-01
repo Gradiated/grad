@@ -2,7 +2,7 @@
 
 use grad_sdk::{
     recipes, Client, CreateOptions, FilterDatasetRequest, HfColumnMapping, ImportFileOptions,
-    ImportFilter, ImportJob, ImportSource, ImportSourceKind, ImportStatus, PushOptions,
+    ImportFilter, ImportJob, ImportSource, ImportSourceKind, ImportStatus, PushOptions, RecipeKind,
     RenderDatasetRequest, ScoreDatasetRequest, WaitOptions,
 };
 use serde_json::Value;
@@ -68,6 +68,45 @@ fn metadata_match(spec: &str) -> CliResult<(String, Value)> {
     Ok((k.trim().to_string(), value))
 }
 
+fn display_recipe(kind: &RecipeKind) -> &str {
+    match kind {
+        RecipeKind::Decision => "decision-model",
+        RecipeKind::Reward => "reward-model",
+        other => other.as_str(),
+    }
+}
+
+fn format_recipes(recipes: &[RecipeKind]) -> String {
+    recipes
+        .iter()
+        .map(display_recipe)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_lr(v: f64) -> String {
+    if v != 0.0 && (v.abs() < 1e-3 || v.abs() >= 1e4) {
+        let s = format!("{:.2e}", v);
+        if let Some((mantissa, exp)) = s.split_once('e') {
+            let trimmed = mantissa.trim_end_matches('0').trim_end_matches('.');
+            return format!("{}e{}", trimmed, exp);
+        }
+        s
+    } else {
+        format!("{}", v)
+    }
+}
+
+fn format_calibrated_lrs(lrs: &BTreeMap<String, f64>) -> String {
+    if lrs.is_empty() {
+        return "-".into();
+    }
+    lrs.iter()
+        .map(|(k, v)| format!("{}={}", k, format_lr(*v)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
     let c = ctx.client().await?;
     match action {
@@ -106,7 +145,7 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
                             m.family.to_string(),
                             mods,
                             join(&m.adapters),
-                            join(&m.recipes),
+                            format_recipes(&m.recipes),
                             thousands(m.max_context_tokens),
                             format!("{:.2}", m.price_per_million_tokens_usd),
                         ]
@@ -122,13 +161,25 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
             } else {
                 join(&m.modalities)
             };
+            let min_gpu = m
+                .min_gpu_memory_gb
+                .map(|gb| format!("{:.0} GB", gb))
+                .unwrap_or_else(|| "-".into());
+            let template_rev = if m.template_revision.is_empty() {
+                "-".to_string()
+            } else {
+                m.template_revision.clone()
+            };
             ctx.out.kv(&[
                 ("id", m.id.clone()),
                 ("family", m.family.to_string()),
                 ("modalities", mods),
                 ("adapters", join(&m.adapters)),
-                ("recipes", join(&m.recipes)),
+                ("recipes", format_recipes(&m.recipes)),
                 ("context", thousands(m.max_context_tokens)),
+                ("template revision", template_rev),
+                ("min GPU memory", min_gpu),
+                ("calibrated LRs", format_calibrated_lrs(&m.calibrated_lrs)),
                 (
                     "$/1M tokens",
                     format!("{:.2}", m.price_per_million_tokens_usd),
@@ -152,7 +203,7 @@ pub async fn render(ctx: &Ctx, a: RenderArgs) -> CliResult {
                 model: a.model.clone(),
                 train_on: a.train_on.as_deref().map(Into::into),
                 thinking: a.thinking.as_deref().map(Into::into),
-                preserve_thinking: None,
+                preserve_thinking: a.preserve_thinking.then_some(true),
                 limit: Some(a.limit),
             },
         )
@@ -173,12 +224,8 @@ pub async fn render(ctx: &Ctx, a: RenderArgs) -> CliResult {
         ));
         for span in &ex.spans {
             let marker = if span.trained { "TRAIN" } else { "     " };
-            for (i, line) in span.text.lines().enumerate() {
-                out.line(format!(
-                    "{} │ {}",
-                    if i == 0 { marker } else { "     " },
-                    line
-                ));
+            for line in span.text.lines() {
+                out.line(format!("{} │ {}", marker, line));
             }
         }
     }

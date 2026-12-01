@@ -5939,3 +5939,192 @@ fn datasets_delete_and_s3_403_has_no_bogus_scope_hint() {
         r.stderr
     );
 }
+
+#[test]
+fn cli_polish_render_usage_help_models_secrets_and_hf_config_hint() {
+    let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("POST", "/v1/datasets/demo/render") => Reply::json(
+            200,
+            json!({
+                "dataset": "demo",
+                "model": "qwen/qwen3-8b",
+                "template_revision": "qwen3@3",
+                "token_counts": "exact",
+                "examples": [{
+                    "record_id": "rec_1",
+                    "total_tokens": 12,
+                    "trained_tokens": 6,
+                    "trained_fraction": 0.5,
+                    "spans": [
+                        {"trained": false, "text": "user prompt"},
+                        {"trained": true, "text": "line one\nline two\nline three"}
+                    ]
+                }]
+            }),
+        ),
+        ("GET", "/v1/usage") => Reply::json(
+            200,
+            json!({
+                "data": [{
+                    "id": "use_1",
+                    "kind": "trainer",
+                    "ref_id": "trn_abc123",
+                    "ref_name": "rl-run",
+                    "run_id": null,
+                    "attempt": 1,
+                    "tokens_from": 0,
+                    "tokens_through": 500,
+                    "tokens": 500,
+                    "cost_usd": 0.0005,
+                    "price_version": "p1",
+                    "billed_by": "grad",
+                    "idempotency_key": "k1",
+                    "created_at": "2026-12-01T10:00:00Z"
+                }],
+                "next_cursor": null
+            }),
+        ),
+        ("GET", "/v1/base-models") => Reply::json(
+            200,
+            json!({
+                "data": [{
+                    "id": "qwen/qwen3-8b",
+                    "hf_repo": "Qwen/Qwen3-8B",
+                    "family": "llm",
+                    "modalities": ["text"],
+                    "adapters": ["lora"],
+                    "recipes": ["sft", "decision", "reward"],
+                    "default_for": ["sft"],
+                    "price_per_million_tokens_usd": 1.0,
+                    "max_context_tokens": 32768,
+                    "template_revision": "qwen3@3",
+                    "calibrated_lrs": {"sft": 0.0001, "rl": 0.00002},
+                    "min_gpu_memory_gb": 48.0
+                }]
+            }),
+        ),
+        ("GET", "/v1/secrets") => Reply::json(
+            200,
+            json!({
+                "data": [{
+                    "name": "provider-key",
+                    "allowed_hosts": [
+                        "api.openai.com",
+                        "api.anthropic.com",
+                        "cloud.langfuse.com",
+                        "api.braintrust.dev",
+                        "api.smith.langchain.com",
+                        "huggingface.co",
+                        "us.posthog.com",
+                        "eu.posthog.com"
+                    ],
+                    "created_at": "2026-12-01T10:00:00Z",
+                    "updated_at": "2026-12-01T10:00:00Z"
+                }],
+                "next_cursor": null
+            }),
+        ),
+        ("POST", "/v1/datasets/gsm/imports") => Reply::json(
+            202,
+            json!({
+                "id": "imp_hf1",
+                "workspace_id": "ws_1",
+                "dataset": "gsm",
+                "status": "failed",
+                "source": {"kind": "hf", "repo": "openai/gsm8k"},
+                "connector": "auto",
+                "attempt": 1,
+                "imported_count": 0,
+                "dropped_count": 0,
+                "detected_scores": [],
+                "drop_reasons": [],
+                "dataset_version": null,
+                "error": "ValueError: Config name is missing. Please pick one among the available configs: ['main', 'socratic']",
+                "created_at": "2026-12-01T10:00:00Z",
+                "updated_at": "2026-12-01T10:00:00Z"
+            }),
+        ),
+        ("GET", "/v1/imports/imp_hf1") => Reply::json(
+            200,
+            json!({
+                "id": "imp_hf1",
+                "workspace_id": "ws_1",
+                "dataset": "gsm",
+                "status": "failed",
+                "source": {"kind": "hf", "repo": "openai/gsm8k"},
+                "connector": "auto",
+                "attempt": 1,
+                "imported_count": 0,
+                "dropped_count": 0,
+                "detected_scores": [],
+                "drop_reasons": [],
+                "dataset_version": null,
+                "error": "ValueError: Config name is missing. Please pick one among the available configs: ['main', 'socratic']",
+                "created_at": "2026-12-01T10:00:00Z",
+                "updated_at": "2026-12-01T10:00:00Z"
+            }),
+        ),
+        other => panic!("unexpected {:?}", other),
+    });
+    let sb = Sandbox::new("cli-polish");
+    let u = Some(srv.url.as_str());
+
+    // 1. `grad --help` has no stale Cloud-coming-soon copy.
+    let help = run(sb.grad(None), &["--help"]);
+    expect(&help, 0);
+    assert!(
+        !help.stdout.contains("Gradiated Cloud is coming soon"),
+        "{}",
+        help.stdout
+    );
+
+    // 2. `grad render --preserve-thinking` sends preserve_thinking=true and prefixes TRAIN on EVERY line.
+    let r = run(sb.grad(u), &["render", "demo", "--preserve-thinking"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("TRAIN │ line one"), "{}", r.stdout);
+    assert!(r.stdout.contains("TRAIN │ line two"), "{}", r.stdout);
+    assert!(r.stdout.contains("TRAIN │ line three"), "{}", r.stdout);
+    let render_req = srv.last("POST", "/v1/datasets/demo/render").unwrap();
+    assert_eq!(render_req.json()["preserve_thinking"], json!(true));
+
+    // 3. `grad usage list --run trn_abc123` passes run_id=trn_abc123 directly.
+    let r = run(sb.grad(u), &["usage", "list", "--run", "trn_abc123"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("trn_abc123"), "{}", r.stdout);
+    let usage_req = srv.last("GET", "/v1/usage").unwrap();
+    assert_eq!(
+        usage_req.query_map().get("run_id").map(String::as_str),
+        Some("trn_abc123")
+    );
+
+    // 4. `grad models list` uses decision-model/reward-model; `grad models get` shows template, min GPU, calibrated LRs.
+    let r = run(sb.grad(u), &["models", "list"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("decision-model"), "{}", r.stdout);
+    assert!(r.stdout.contains("reward-model"), "{}", r.stdout);
+    let r = run(sb.grad(u), &["models", "get", "qwen/qwen3-8b"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("qwen3@3"), "{}", r.stdout);
+    assert!(r.stdout.contains("48 GB"), "{}", r.stdout);
+    assert!(r.stdout.contains("sft=1e-4"), "{}", r.stdout);
+    assert!(r.stdout.contains("rl=2e-5"), "{}", r.stdout);
+
+    // 5. `grad secrets list` wraps allowed_hosts cleanly across lines (no 220-char line).
+    let r = run(sb.grad(u), &["secrets", "list"]);
+    expect(&r, 0);
+    assert!(
+        r.stdout.lines().all(|line| line.chars().count() < 120),
+        "expected wrapped lines:\n{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("api.openai.com"), "{}", r.stdout);
+    assert!(r.stdout.contains("eu.posthog.com"), "{}", r.stdout);
+
+    // 6. `grad datasets import hf` missing config surfaces `--config <name>` hint.
+    let r = run(
+        sb.grad(u),
+        &["datasets", "import", "hf", "openai/gsm8k", "--name", "gsm"],
+    );
+    expect(&r, 7);
+    assert!(r.stderr.contains("--config <name>"), "{}", r.stderr);
+}

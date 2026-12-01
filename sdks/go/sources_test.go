@@ -216,6 +216,14 @@ func TestUsageFiltersAndTimeBounds(t *testing.T) {
 	if q := f.last("GET", "/v1/usage").Query; q != "eval_id=eval_1&from=2026-11-02T12%3A30%3A00Z&kind=eval" {
 		t.Fatalf("query %q", q)
 	}
+	for _, err := range c.Usage.List(ctx, grad.WithUsageRun("trn_123"), grad.WithUsageKind(grad.UsageTrainer)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if q := f.last("GET", "/v1/usage").Query; q != "kind=trainer&run_id=trn_123" {
+		t.Fatalf("trainer usage query %q", q)
+	}
 }
 
 func TestUsageSummary(t *testing.T) {

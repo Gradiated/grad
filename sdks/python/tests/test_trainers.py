@@ -1250,7 +1250,7 @@ class ResultAndPollResilience(unittest.TestCase):
         with self.assertRaises(ValueError):
             tr.log_metrics(1, {})
 
-        # Batch.metrics finite scalars auto-forward on forward_backward.
+        # Batch.metrics finite scalars auto-forward on forward_backward at the upcoming step (1, not 0).
         batch = grad.Batch(
             [Datum(tokens=[1, 2, 3], weights=[0, 1, 1], sampling_logprobs=[0, -0.5, -0.5], advantages=[0, 1.0, 1.0])],
             temperature=1.0,
@@ -1258,7 +1258,78 @@ class ResultAndPollResilience(unittest.TestCase):
         )
         tr.forward_backward(batch, loss=losses.PPO()).result()
         self.assertEqual(len(logged), 2)
+        self.assertEqual(logged[-1]["step"], 1)
         self.assertEqual(logged[-1]["metrics"], {"mean_reward": 0.85, "mean_turns": 1.5})
+
+        # Next optim_step lands on step 1, so the following forward_backward logs at step 2.
+        tr.optim_step(optim.AdamW(lr=1e-4)).result()
+        tr.forward_backward(batch, loss=losses.PPO()).result()
+        self.assertEqual(logged[-1]["step"], 2)
+
+        # Failed /metrics auto-logging warns instead of silently suppressing.
+        def failing_metrics(sent: Any) -> Any:
+            if sent.method == "POST" and sent.path.endswith("/metrics"):
+                return json_reply({"detail": "unavailable", "code": "unavailable"}, status=503)
+            return orig_handler(sent)
+
+        sender.handler = failing_metrics
+        with self.assertWarns(RuntimeWarning):
+            tr.forward_backward(batch, loss=losses.PPO()).result()
+
+    def test_wait_ready_export_result_props_and_sampler_policy_defaults(self) -> None:
+        from grad._errors import GradError, WaitTimeoutError
+        from grad._models import Artifact
+        from grad.trainers import ExportResult
+
+        trainer, server, sender = setup()
+        client = trainer._need_client()
+
+        # ExportResult.id and .ref delegate to self.artifact.
+        exp = ExportResult(artifact=Artifact(id="my-rl@2026-12-01-1", name="my-rl", version="2026-12-01-1"))
+        self.assertEqual(exp.id, "my-rl@2026-12-01-1")
+        self.assertEqual(exp.ref, "my-rl@2026-12-01-1")
+        with self.assertRaises(ValueError):
+            _ = ExportResult(artifact=None).id
+
+        # wait_ready() polls until ready.
+        statuses = iter(["queued", "loading", "ready"])
+        orig_handler = sender.handler
+
+        def status_handler(sent: Any) -> Any:
+            if sent.method == "GET" and sent.path == f"/v1/trainers/{trainer.id}":
+                reply = orig_handler(sent)
+                body = dict(reply.body) if isinstance(reply.body, dict) else json.loads(reply.body)
+                body["status"] = next(statuses, "ready")
+                return json_reply(body)
+            return orig_handler(sent)
+
+        sender.handler = status_handler
+        trainer.status = "queued"
+        self.assertIs(trainer.wait_ready(timeout_s=5.0, poll_interval=0.001), trainer)
+        self.assertEqual(trainer.status, "ready")
+
+        # wait_ready() raises on terminal failure and on timeout.
+        trainer.status = "failed"
+        trainer.error = "gpu crashed"
+        with self.assertRaises(GradError) as ctx:
+            trainer.wait_ready(timeout_s=1.0, poll_interval=0.001)
+        self.assertEqual(ctx.exception.code, "trainer_failed")
+
+        trainer.status = "loading"
+        statuses = iter(["loading"] * 100)
+        with self.assertRaises(WaitTimeoutError):
+            trainer.wait_ready(timeout_s=0.002, poll_interval=0.005)
+
+        # sampler.policy("base") defaults label to "base" and auto-prefixes "artifact:" on name@version.
+        sender.handler = orig_handler
+        sampler = client.open_sampler(model="test/tiny-qwen3", max_cost_usd=5.0)
+        base_pol = sampler.policy("base")
+        self.assertEqual(base_pol.label, "base")
+        self.assertEqual(base_pol.weights, "base")
+        art_pol = sampler.policy("my-rl@2026-12-01-1")
+        self.assertEqual(art_pol.weights, "artifact:my-rl@2026-12-01-1")
+        prefixed_pol = sampler.policy("artifact:my-rl@2026-12-01-1")
+        self.assertEqual(prefixed_pol.weights, "artifact:my-rl@2026-12-01-1")
 
 
 if __name__ == "__main__":

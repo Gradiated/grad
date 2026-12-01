@@ -121,7 +121,7 @@ export const EvalGateRuleSchema = z
   .enum(["significant", "delta"])
   .openapi("EvalGateRule", {
     description:
-      "`significant` fails when the paired 95% CI upper bound is below `-max_drop`; `delta` fails when the point estimate is below `-max_drop`.",
+      "`significant` fails when the paired 95% CI upper bound is below `-max_drop` (requires at least 30 paired tasks); `delta` fails when the point estimate is below `-max_drop` (works on any non-empty paired set).",
   });
 
 export type EvalGateRule = z.infer<typeof EvalGateRuleSchema>;
@@ -283,6 +283,14 @@ export const EvalModelSummarySchema = z
     cost_per_1k_tasks_usd: z.number().nullable().openapi({
       description:
         "Cost per 1,000 tasks in USD; null when the model has no price.",
+    }),
+    by_scorer: z.record(z.string(), z.number()).optional().openapi({
+      description:
+        "Mean score per rubric scorer over outputs carrying that scorer.",
+    }),
+    mean_turns: z.number().nullable().optional().openapi({
+      description:
+        "Mean agent turns per rollout (present when outputs include trajectories with turns).",
     }),
   })
   .openapi("EvalModelSummary");

@@ -138,6 +138,7 @@ ChatMessage = TypedDict(
     {
         "role": "Literal['system', 'user', 'assistant', 'tool']",
         "content": "NotRequired[str | list[dict[str, Any]] | None]",
+        "reasoning_content": "NotRequired[str]",
         "tool_calls": "NotRequired[list[dict[str, Any]]]",
         "tool_call_id": "NotRequired[str]",
         "name": "NotRequired[str]",
@@ -152,10 +153,11 @@ Checkpoint = TypedDict(
         "workspace_id": "str",
         "run_id": "str | None",
         "trainer_id": "str | None",
+        "name": "NotRequired[str | None]",
         "attempt": "int",
         "step": "int",
         "eval_score": "float | None",
-        "format": "ArtifactFormat | None",
+        "format": "CheckpointFormat | None",
         "sha256": "str",
         "size_bytes": "int",
         "metadata": "dict[str, Any]",
@@ -194,9 +196,11 @@ CheckpointEvent = TypedDict(
         "step": "int",
         "checkpoint_id": "str",
         "eval_score": "float | None",
-        "format": "ArtifactFormat | None",
+        "format": "CheckpointFormat | None",
     },
 )
+
+CheckpointFormat: TypeAlias = "Literal['peft_lora', 'merged_safetensors', 'prefix_kv', 'cartridge', 'encoder_safetensors', 'router_bundle', 'decision_bundle', 'reward_bundle', 'reference', 'trainer_state']"
 
 CispoLoss = TypedDict(
     "CispoLoss",
@@ -595,6 +599,8 @@ EvalModelSummary = TypedDict(
         "errors": "int",
         "tokens_per_task": "float",
         "cost_per_1k_tasks_usd": "float | None",
+        "by_scorer": "NotRequired[dict[str, float]]",
+        "mean_turns": "NotRequired[float | None]",
     },
 )
 
@@ -1308,7 +1314,7 @@ RecipeEval = TypedDict(
     },
 )
 
-RecipeKind: TypeAlias = "Literal['sft', 'dpo', 'router', 'decision', 'cartridge', 'embedding', 'distill', 'reward', 'grpo']"
+RecipeKind: TypeAlias = "Literal['sft', 'dpo', 'router', 'decision', 'cartridge', 'embedding', 'distill', 'reward', 'grpo', 'rl', 'trainer']"
 
 RecipeSpec = TypedDict(
     "RecipeSpec",
@@ -2808,8 +2814,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ArtifactProvenance": frozenset({"run_id", "source", "trainer_id", "uploader", "uri"}),
     "AttemptEvent": frozenset({"attempt", "event", "max_attempts", "message", "reason", "resume_step", "run_id", "seq", "step", "timestamp", "type"}),
     "BaseArtifact": frozenset({"format", "id", "recipe_kind", "sha256"}),
-    "ChatMessage": frozenset({"content", "name", "role", "tool_call_id", "tool_calls", "train"}),
-    "Checkpoint": frozenset({"attempt", "best", "console_url", "created_at", "eval_score", "expires_at", "final", "format", "id", "metadata", "run_id", "sha256", "size_bytes", "step", "trainer_id", "workspace_id"}),
+    "ChatMessage": frozenset({"content", "name", "reasoning_content", "role", "tool_call_id", "tool_calls", "train"}),
+    "Checkpoint": frozenset({"attempt", "best", "console_url", "created_at", "eval_score", "expires_at", "final", "format", "id", "metadata", "name", "run_id", "sha256", "size_bytes", "step", "trainer_id", "workspace_id"}),
     "CheckpointEvalResult": frozenset({"checkpoint_id", "cost_usd", "dataset", "dataset_version", "error", "eval_id", "name", "score", "status", "step"}),
     "CheckpointEvent": frozenset({"attempt", "checkpoint_id", "eval_score", "format", "run_id", "seq", "step", "timestamp", "type"}),
     "CispoLoss": frozenset({"clip_high", "clip_low", "scale", "type"}),
@@ -2843,7 +2849,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "EvalEnvConfig": frozenset({"fingerprint", "max_turns", "name"}),
     "EvalGateInput": frozenset({"max_drop", "rule"}),
     "EvalGateResult": frozenset({"max_drop", "min_detectable_drop", "paired_tasks", "passed", "regressed", "rule"}),
-    "EvalModelSummary": frozenset({"ci_high", "ci_low", "cost_per_1k_tasks_usd", "errors", "model", "overall", "pass_at_k", "tasks", "tokens_per_task", "vs_baseline"}),
+    "EvalModelSummary": frozenset({"by_scorer", "ci_high", "ci_low", "cost_per_1k_tasks_usd", "errors", "mean_turns", "model", "overall", "pass_at_k", "tasks", "tokens_per_task", "vs_baseline"}),
     "EvalOutput": frozenset({"error", "eval_id", "expected_output", "id", "input", "model", "output", "record", "sample_index", "score", "scores", "task_id", "task_index", "trajectory", "trajectory_url", "usage"}),
     "EvalReport": frozenset({"advantage", "base_kl", "baseline", "baseline_pass_at_1", "baseline_reward", "best_step", "beta", "candidates", "clip_high", "clip_low", "corpus_size", "dropped_records", "ece", "eval_examples", "eval_kl", "eval_loss", "eval_pairs", "eval_pass_at_1", "eval_points", "eval_records", "eval_reward", "eval_token_accuracy", "fallback_model", "fallback_quality", "final_step", "final_train_reward", "group_size", "heads", "kl_coef", "kl_reduction", "mean_completion_tokens", "mean_kl_ref", "mean_train_reward", "metric_mode", "metric_name", "mrr", "ndcg_at_10", "no_context_kl", "num_tokens", "pareto_summary", "pointwise_brier", "preference_accuracy", "recall_at_1", "recall_at_10", "recall_at_5", "reward_margin", "rollout", "routes_any_traffic", "selected_step", "selection_examples", "teacher", "train_examples", "train_pairs", "train_points", "train_records", "trained_token_fraction", "truncated", "validator", "warnings", "zero_var_skip_rate"}),
     "EvalRubricItem": frozenset({"flags", "kind", "model", "name", "pattern", "prompt", "runtime", "validator", "weight"}),
@@ -3004,6 +3010,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "ApiKeyScope": ("admin", "datasets:read", "datasets:write", "runs:read", "runs:write", "artifacts:read", "artifacts:write", "artifacts:pin", "secrets:read", "secrets:write", "sources:read", "sources:write", "deployments:write", "feedback:write", "env:serve",),
     "ArtifactFormat": ("peft_lora", "merged_safetensors", "prefix_kv", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle", "reference",),
     "ArtifactImportStatus": ("queued", "running", "completed", "failed",),
+    "CheckpointFormat": ("peft_lora", "merged_safetensors", "prefix_kv", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle", "reference", "trainer_state",),
     "DeploymentMode": ("cloud", "self-hosted",),
     "EnvironmentFormat": ("harbor", "sandbox",),
     "EvalGateRule": ("significant", "delta",),
@@ -3018,7 +3025,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "Modality": ("text", "image", "audio",),
     "OptimStepObjective": ("sft", "rl", "dpo",),
     "PushDatasetFormat": ("jsonl", "jsonl.gz",),
-    "RecipeKind": ("sft", "dpo", "router", "decision", "cartridge", "embedding", "distill", "reward", "grpo",),
+    "RecipeKind": ("sft", "dpo", "router", "decision", "cartridge", "embedding", "distill", "reward", "grpo", "rl", "trainer",),
     "RunPhase": ("queued", "waiting_for_compute", "starting", "loading_model", "training", "evaluating", "checkpointing", "uploading", "completing", "stopping",),
     "RunStatus": ("queued", "running", "completed", "failed", "cancelled", "stopped_budget", "stopped_balance",),
     "SnapshotStatus": ("pending", "live", "released",),

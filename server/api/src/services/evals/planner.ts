@@ -617,10 +617,14 @@ export const planEvalRequest = async (
       baselineTaskCount !== null
         ? Math.min(taskCount, baselineTaskCount)
         : taskCount;
-    if (pairable < MIN_GATE_PAIRED_TASKS) {
+    const minRequired =
+      request.gate.rule === "significant" ? MIN_GATE_PAIRED_TASKS : 1;
+    if (pairable < minRequired) {
       throw invalid(
         "insufficient_paired_tasks",
-        `Gating requires at least ${MIN_GATE_PAIRED_TASKS} paired tasks; this eval has ${pairable}.`,
+        request.gate.rule === "significant"
+          ? `Gating with rule 'significant' requires at least ${MIN_GATE_PAIRED_TASKS} paired tasks; this eval has ${pairable} (or use rule 'delta').`
+          : `Gating requires at least 1 paired task; this eval has ${pairable}.`,
       );
     }
   }

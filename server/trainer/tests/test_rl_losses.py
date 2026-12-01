@@ -551,11 +551,11 @@ class WireTests(TorchCase):
             kl_g = 0.1 * (1.0 - math.exp(d))
             self.assertAlmostEqual(float(lp.grad[i]), surr_g + kl_g, places=6, msg=i)
 
-        # Engine-level parity against Linear reference (kl_coef=0) + entropy verification
+        # Engine-level parity against Linear reference (kl_coef=0) + true Shannon entropy verification
         a, b = engine(), engine()
         base = rl_datums(a, advantages=(1.0, -1.0, 1.0, -1.0))
         ratios = (0.5, 0.9, 1.1, 1.5)
-        datums, coefficients, expected_slp_sum, trained = [], [], 0.0, 0
+        datums, coefficients = [], []
         for d, r in zip(base, ratios):
             mask = d.weights != 0
             slp_arr = np.where(mask, d.sampling_logprobs - math.log(r), 0).astype(np.float32)
@@ -564,21 +564,38 @@ class WireTests(TorchCase):
             clip = min(max(r, 0.8), 1.28)
             is_clipped = mask & (clip * adv_arr < r * adv_arr)
             coefficients.append(np.where(is_clipped, 0.0, -d.weights * adv_arr * r).astype(np.float32))
-            expected_slp_sum += float(slp_arr[mask].sum())
-            trained += int(mask.sum())
         out = a.forward_backward(datums, StableReinforce(clip_low=0.2, clip_high=0.28, kl_coef=0.0))
         total = sum(float(d.weights.sum()) for d in datums)
         b.forward_backward([Datum(tokens=d.tokens, coefficients=c) for d, c in zip(datums, coefficients)], Linear(scale=1 / total))
         assert_same_grads(self, a, b, rtol=1e-4, atol=1e-6)
-        self.assertAlmostEqual(out["entropy"], -expected_slp_sum / trained, places=4)
+        # Reference Shannon entropy from full forward logits on the trained tokens
+        ent_sum, trained = 0.0, 0
+        with torch.no_grad():
+            for d in datums:
+                ids = torch.tensor(d.tokens, dtype=torch.long)[None]
+                logits = a.lm(input_ids=ids).logits[0, :-1].float()
+                log_p = torch.nn.functional.log_softmax(logits, dim=-1)
+                ent = -(log_p.exp() * log_p).sum(dim=-1)
+                mask_t = torch.tensor(d.weights[1:] != 0, dtype=torch.bool)
+                ent_sum += float(ent[mask_t].sum())
+                trained += int(mask_t.sum())
+        self.assertAlmostEqual(out["entropy"], ent_sum / trained, places=4)
         self.assertIn("clip_fraction", out)
 
-        # Extreme ±150 log-ratios with kl_coef > 0 stay finite
-        for delta in (-150.0, 150.0):
+        # Off-policy ratio spikes with kl_coef > 0 stay bounded (no k3 loss/grad_norm explosion)
+        for delta, advs in ((8.0, (1.0, -1.0)), (15.0, (1.0, -1.0)), (150.0, (1.0, -1.0)), (-150.0, (1.0,))):
             eng_ext = engine()
-            out_ext = eng_ext.forward_backward(rl_datums(eng_ext, advantages=(1.0, -1.0), delta=delta), StableReinforce(kl_coef=0.1))
+            out_ext = eng_ext.forward_backward(rl_datums(eng_ext, advantages=advs, delta=delta), StableReinforce(kl_coef=0.1))
             json.dumps(out_ext, allow_nan=False)
             self.assertTrue(all(torch.isfinite(p.grad).all() for p in eng_ext.params.values()))
+            grad_norm = math.sqrt(sum(float(p.grad.float().pow(2).sum()) for p in eng_ext.params.values() if p.grad is not None))
+            self.assertLess(abs(out_ext["loss"]), 5.0, msg=f"delta={delta}")
+            self.assertLess(grad_norm, 50.0, msg=f"delta={delta}")
+        # Negative-advantage large positive log-ratio stays finite (no NaN/Inf)
+        eng_neg = engine()
+        out_neg = eng_neg.forward_backward(rl_datums(eng_neg, advantages=(1.0, -1.0), delta=-150.0), StableReinforce(kl_coef=0.1))
+        json.dumps(out_neg, allow_nan=False)
+        self.assertTrue(all(torch.isfinite(p.grad).all() for p in eng_neg.params.values()))
 
         # Validation errors
         with self.assertRaisesRegex(RecipeDataError, "stable_reinforce"):
@@ -588,4 +605,57 @@ class WireTests(TorchCase):
         for bad_kl in (-0.1, 10.5, float("nan")):
             with self.assertRaisesRegex(RecipeDataError, "stable_reinforce"):
                 StableReinforce(kl_coef=bad_kl)
+
+    def test_rl_shannon_entropy_updates_when_policy_logits_change_off_policy(self) -> None:
+        import tempfile
+        from pathlib import Path
+        import torch
+
+        from grad_trainer.engine import AdamW
+        from grad_trainer.losses import CrossEntropy, PPO, SimPO
+        from grad_trainer.session import Session
+
+        eng = engine()
+        datums = rl_datums(eng, advantages=(1.0, -1.0, 1.0, -1.0), delta=0.2)
+
+        def ref_entropy(temperature: float = 1.0) -> float:
+            ent_sum, count = 0.0, 0
+            with torch.no_grad():
+                for d in datums:
+                    ids = torch.tensor(d.tokens, dtype=torch.long)[None]
+                    logits = eng.lm(input_ids=ids).logits[0, :-1].float() / temperature
+                    log_p = torch.nn.functional.log_softmax(logits, dim=-1)
+                    ent = -(log_p.exp() * log_p).sum(dim=-1)
+                    mask = torch.tensor(d.weights[1:] != 0, dtype=torch.bool)
+                    ent_sum += float(ent[mask].sum())
+                    count += int(mask.sum())
+            return ent_sum / count
+
+        before = eng.forward_backward(datums, PPO(), temperature=0.8)
+        self.assertAlmostEqual(before["entropy"], ref_entropy(0.8), places=4)
+        # Apply a large optimizer step so policy logits move off-policy while datums (and sampling_logprobs) stay fixed.
+        eng.optim_step(AdamW(lr=5e-2))
+        after = eng.forward_backward(datums, PPO(), temperature=0.8)
+        self.assertAlmostEqual(after["entropy"], ref_entropy(0.8), places=4)
+        self.assertNotAlmostEqual(before["entropy"], after["entropy"], places=3)
+
+        # Inferred recipe_kind tracks RL losses and persists across save_state / load_state.
+        sess = Session(eng)
+        self.assertEqual(sess.inferred_recipe_kind(), "rl")
+        self.assertEqual(sess.bundle_manifest("final")["recipe_kind"], "rl")
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_dir = Path(tmp) / "ckpt"
+            sess.save(ckpt_dir)
+            eng2 = engine()
+            eng2.load_state(ckpt_dir)
+            self.assertEqual(Session(eng2).inferred_recipe_kind(), "rl")
+
+        # Non-RL sessions stamp sft / dpo / trainer accurately.
+        fresh = engine()
+        self.assertEqual(Session(fresh).inferred_recipe_kind(), "trainer")
+        fresh.forward_backward(datums[:1], CrossEntropy())
+        self.assertEqual(Session(fresh).inferred_recipe_kind(), "sft")
+        pref = engine()
+        pref.forward_backward(datums[:2], SimPO())
+        self.assertEqual(Session(pref).inferred_recipe_kind(), "dpo")
 

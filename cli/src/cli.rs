@@ -28,7 +28,7 @@ Configuration (highest precedence first):
 Pass --json to any command for one machine-readable envelope on stdout
 ({\"ok\": true, \"data\": ...}); errors are {\"ok\": false, \"error\": {...}} on stderr.
 
-Quickstart (Gradiated Cloud is coming soon; run your own server for now):
+Quickstart:
   grad local up && export GRADIATED_PROFILE=local
   grad import ./support_traces.jsonl --dataset support-prod
   grad train --dataset support-prod --name support-router --recipe router --plan
@@ -699,6 +699,9 @@ pub struct RenderArgs {
     /// Thinking mode
     #[arg(long, value_parser = ["auto", "on", "off"])]
     pub thinking: Option<String>,
+    /// Keep reasoning/thinking blocks in rendered assistant turns
+    #[arg(long)]
+    pub preserve_thinking: bool,
     /// Records to render (1-20)
     #[arg(long, default_value_t = 3)]
     pub limit: i64,
@@ -1137,8 +1140,8 @@ share resolves to the newest, with a warning saying how many matched."
 pub struct UsageListArgs {
     #[command(flatten)]
     pub period: UsagePeriodArgs,
-    /// Only this run's usage: a run id or name
-    #[arg(long)]
+    /// Only this run or trainer's usage: a run id (`run_...`), trainer id (`trn_...`), or name
+    #[arg(long, alias = "trainer")]
     pub run: Option<String>,
     /// Only this eval's usage: an eval id or name
     #[arg(long)]

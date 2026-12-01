@@ -982,7 +982,7 @@ const LossMetricsSchema = z
     }),
     entropy: z.number().optional().openapi({
       description:
-        "RL losses: `-mean(sampling_logprob)` over the trained tokens (policy entropy estimator).",
+        "RL losses: mean token-level Shannon entropy (`-sum(p * log p)`) of the current policy over the trained tokens.",
     }),
     ratio_mean: z.number().min(0).optional(),
     ratio_max: z.number().min(0).optional(),
@@ -1028,7 +1028,7 @@ const LossMetricsSchema = z
   });
 
 export const AssistantMessageSchema = z
-  .object({
+  .looseObject({
     role: z.literal("assistant"),
     content: z.string(),
     reasoning_content: z.string().optional(),
@@ -1148,6 +1148,7 @@ export const TrainerOpResultSchema = z
         checkpoint: z.object({
           id: z.string().min(1),
           step: z.number().int().min(0),
+          name: nullable(z.string().min(1)).optional(),
           expires_at: nullable(IsoTimestampSchema).optional(),
           metadata: z.record(z.string(), z.unknown()).optional(),
         }),

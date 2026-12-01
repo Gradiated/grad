@@ -442,7 +442,7 @@ class Datasets(_Resource):
         dataset: Any,
         fn: Callable[[Trajectory], bool] | None = None,
         *,
-        scores: Mapping[str, Any] | None = None,
+        scores: Mapping[str, str | int | float] | None = None,
         metadata: Mapping[str, Any] | None = None,
         created_after: Any = None,
         created_before: Any = None,
@@ -452,9 +452,11 @@ class Datasets(_Resource):
     ) -> Dataset:
         """Save a filtered view and return it as a dataset.
 
-        Field filters run on the server and cost nothing (``scores={"resolved": ">=0.8"}``,
-        ``metadata={"env": "prod"}``, ``created_after=``/``created_before=`` on the record
-        timestamp). A function ``fn(trajectory) -> bool`` runs here: the records stream to this
+        Field filters run on the server and cost nothing. ``scores`` maps score names to an exact
+        number (``{"resolved": 1}``) or a comparison string using ``>=``, ``>``, ``<=``, ``<``,
+        ``==``, or ``!=`` (e.g. ``scores={"resolved": ">=0.8"}``). ``metadata`` matches exact
+        values (``{"env": "prod"}``) and ``created_after=``/``created_before=`` bound the record
+        timestamp. A function ``fn(trajectory) -> bool`` runs here: the records stream to this
         machine once and the matching ids are saved as the view. The same filter on the same
         version returns the same view.
         """

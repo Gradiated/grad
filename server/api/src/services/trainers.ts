@@ -9,16 +9,18 @@ import {
 } from "../cache/index.js";
 import { costForTokens, nanoUsd, trainSku } from "../catalog.js";
 import { addDays, addSeconds } from "../clock.js";
-import type {
-  CreateTrainerRequest,
-  Datum,
-  LogTrainerMetricsRequest,
-  Snapshot,
-  Trainer,
-  TrainerJob,
-  TrainerMetricPoint,
-  TrainerOp,
-  TrainerStatus,
+import {
+  RecipeKindSchema,
+  type CreateTrainerRequest,
+  type Datum,
+  type LogTrainerMetricsRequest,
+  type RecipeKind,
+  type Snapshot,
+  type Trainer,
+  type TrainerJob,
+  type TrainerMetricPoint,
+  type TrainerOp,
+  type TrainerStatus,
 } from "../contracts.js";
 import {
   MAX_LOGGED_METRICS_RETURNED,
@@ -501,6 +503,7 @@ export interface TrainerService {
   ): Promise<{
     checkpoint_id: string;
     step: number;
+    name: string | null;
     expires_at: string | null;
     metadata: Record<string, unknown>;
   }>;
@@ -1307,14 +1310,18 @@ export const createTrainerService = (
   ) => {
     if (!(await holdBlob(deps, blob.key))) throw uploadIncomplete(blob.sha256);
 
+    const parsedKind = RecipeKindSchema.safeParse(manifest.recipe_kind);
+    const recipeKind: RecipeKind = parsedKind.success
+      ? parsedKind.data
+      : "trainer";
+
     return store.artifacts.createRelease({
       workspaceId: t.workspace_id,
       name,
       runId: null,
       sourceId: null,
       baseModel: t.model,
-      // A LoRA continues like an SFT adapter (as uploads and imports record).
-      recipeKind: "sft",
+      recipeKind,
       format: "peft_lora",
       storageKey: blob.key,
       sha256: blob.sha256,
@@ -1323,6 +1330,7 @@ export const createTrainerService = (
         ...manifest,
         schema: "grad.artifact/1",
         format: "peft_lora",
+        recipe_kind: recipeKind,
         provenance: { source: "trainer", trainer_id: t.id },
         trainer_id: t.id,
         trainer_seq: seq,
@@ -2429,6 +2437,7 @@ export const createTrainerService = (
           checkpoint: {
             id: ckpt.id,
             step: ckpt.step,
+            name: ckpt.name ?? null,
             expires_at: ckpt.expires_at,
             metadata: userMetadataOf(ckpt),
           },
@@ -2582,14 +2591,18 @@ export const createTrainerService = (
       const blob = await uploads.commit(body.upload_id, (sha) =>
         jobBlobKey(job, body.attempt, sha),
       );
+      let reqName = body.name;
       let reqTtl = body.ttl_s;
       let reqMeta = body.metadata;
       if (
         body.reason === "save_state" &&
-        (reqTtl === undefined || reqMeta === undefined)
+        (reqName === undefined || reqTtl === undefined || reqMeta === undefined)
       ) {
         const op = await store.trainers.getOpBySeq(id, body.seq);
         if (op?.type === "save_state" && op.request) {
+          if (reqName === undefined && typeof op.request.name === "string") {
+            reqName = op.request.name;
+          }
           if (
             reqTtl === undefined &&
             (typeof op.request.ttl_s === "number" || op.request.ttl_s === null)
@@ -2634,14 +2647,14 @@ export const createTrainerService = (
         sizeBytes: blob.sizeBytes,
         metadata: {
           reason: body.reason,
-          ...(body.name ? { name: body.name } : {}),
+          ...(reqName ? { name: reqName } : {}),
           ...(t.from_artifact_id
             ? { from_artifact_id: t.from_artifact_id }
             : {}),
           model: t.model,
           adapter: t.adapter,
           seq: body.seq,
-          format: "peft_lora",
+          format: "trainer_state",
           user_metadata: userMetadata,
         },
         expiresAt,
@@ -2655,6 +2668,7 @@ export const createTrainerService = (
       return {
         checkpoint_id: checkpoint.id,
         step: checkpoint.step,
+        name: checkpoint.name ?? null,
         expires_at: checkpoint.expires_at,
         metadata: userMetadataOf(checkpoint),
       };

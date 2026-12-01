@@ -158,6 +158,7 @@ export interface BaseArtifact {
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
   content?: (string | Array<Record<string, unknown>>) | null | undefined;
+  reasoningContent?: string | undefined;
   toolCalls?: Array<Record<string, unknown>> | undefined;
   toolCallId?: string | undefined;
   name?: string | undefined;
@@ -173,14 +174,16 @@ export interface Checkpoint {
   runId: string | null;
   /** The trainer that saved it (a save_state, autosave, park or close); null for a run's. */
   trainerId: string | null;
+  /** Optional human-readable label passed to `trainer.save_state(name=...)`. */
+  name?: string | null | undefined;
   /** The attempt that saved it. */
   attempt: number;
   /** Optimizer step it was saved at. */
   step: number;
   /** Held-out score at this step; null when it wasn't evaluated. */
   evalScore: number | null;
-  /** Artifact format when this checkpoint is exportable (promotable); null for training state only. */
-  format: ArtifactFormat | null;
+  /** Artifact format when this checkpoint is exportable (promotable); `trainer_state` for an interactive trainer's optimizer-bearing saved state (export weights via `trainer.export()`), or null for training state only. */
+  format: CheckpointFormat | null;
   /** SHA-256 of the checkpoint bundle. */
   sha256: string;
   /** Bundle size in bytes. */
@@ -221,9 +224,13 @@ export interface CheckpointEvent {
   step: number;
   checkpointId: string;
   evalScore: number | null;
-  /** Artifact format when this checkpoint is exportable (promotable); null for training state only. */
-  format: ArtifactFormat | null;
+  /** Artifact format when this checkpoint is exportable (promotable); `trainer_state` for an interactive trainer's optimizer-bearing saved state (export weights via `trainer.export()`), or null for training state only. */
+  format: CheckpointFormat | null;
 }
+
+export type CheckpointFormat = "peft_lora" | "merged_safetensors" | "prefix_kv" | "cartridge" | "encoder_safetensors" | "router_bundle" | "decision_bundle" | "reward_bundle" | "reference" | "trainer_state";
+
+export const CheckpointFormatValues = ["peft_lora", "merged_safetensors", "prefix_kv", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle", "reference", "trainer_state"] as const;
 
 /** `scale * sum(w * -(stop_grad(clip(r, 1 - clip_low, 1 + clip_high)) * A * logprob))` with `r = exp(logprob - sampling_logprob)`: clipped importance-sampling policy optimization. Reads `weights`, `sampling_logprobs` and `advantages`. Prefer `ppo` for async/stale rollouts. */
 export interface CispoLoss {
@@ -547,7 +554,7 @@ export interface EvalGateResult {
   minDetectableDrop: number | null;
 }
 
-/** `significant` fails when the paired 95% CI upper bound is below `-max_drop`; `delta` fails when the point estimate is below `-max_drop`. */
+/** `significant` fails when the paired 95% CI upper bound is below `-max_drop` (requires at least 30 paired tasks); `delta` fails when the point estimate is below `-max_drop` (works on any non-empty paired set). */
 export type EvalGateRule = "significant" | "delta";
 
 export const EvalGateRuleValues = ["significant", "delta"] as const;
@@ -582,6 +589,10 @@ export interface EvalModelSummary {
   tokensPerTask: number;
   /** Cost per 1,000 tasks in USD; null when the model has no price. */
   costPer1kTasksUsd: number | null;
+  /** Mean score per rubric scorer over outputs carrying that scorer. */
+  byScorer?: Record<string, number> | undefined;
+  /** Mean agent turns per rollout (present when outputs include trajectories with turns). */
+  meanTurns?: number | null | undefined;
 }
 
 export interface EvalOutput {
@@ -1380,9 +1391,9 @@ export interface RecipeEval {
   name?: string | undefined;
 }
 
-export type RecipeKind = "sft" | "dpo" | "router" | "decision" | "cartridge" | "embedding" | "distill" | "reward" | "grpo";
+export type RecipeKind = "sft" | "dpo" | "router" | "decision" | "cartridge" | "embedding" | "distill" | "reward" | "grpo" | "rl" | "trainer";
 
-export const RecipeKindValues = ["sft", "dpo", "router", "decision", "cartridge", "embedding", "distill", "reward", "grpo"] as const;
+export const RecipeKindValues = ["sft", "dpo", "router", "decision", "cartridge", "embedding", "distill", "reward", "grpo", "rl", "trainer"] as const;
 
 export interface RecipeSpec {
   kind: RecipeKind;
@@ -1852,6 +1863,7 @@ export interface SampledAssistantMessage {
       arguments: string;
     };
   }> | undefined;
+  [key: string]: unknown;
 }
 
 export interface SaveStateRequest {
@@ -1869,6 +1881,7 @@ export interface SaveStateResult {
   checkpoint: {
     id: string;
     step: number;
+    name?: string | null | undefined;
     expiresAt?: string | null | undefined;
     metadata?: Record<string, unknown> | undefined;
   };
@@ -2198,7 +2211,7 @@ export interface TrainerLossMetrics {
   klSampleTrainV2?: number | undefined;
   /** RL losses: max |sampling_logprob - logprob|. */
   sampleTrainMaxDiff?: number | undefined;
-  /** RL losses: `-mean(sampling_logprob)` over the trained tokens (policy entropy estimator). */
+  /** RL losses: mean token-level Shannon entropy (`-sum(p * log p)`) of the current policy over the trained tokens. */
   entropy?: number | undefined;
   ratioMean?: number | undefined;
   ratioMax?: number | undefined;

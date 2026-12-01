@@ -268,23 +268,25 @@ const (
 
 // ChatMessage is generated from the OpenAPI schema.
 type ChatMessage struct {
-	Role       ChatMessageRole  `json:"role"`
-	Content    any              `json:"content,omitempty"`
-	ToolCalls  []map[string]any `json:"tool_calls,omitzero"`
-	ToolCallID *string          `json:"tool_call_id,omitempty"`
-	Name       *string          `json:"name,omitempty"`
-	Train      *bool            `json:"train,omitempty"`
+	Role             ChatMessageRole  `json:"role"`
+	Content          any              `json:"content,omitempty"`
+	ReasoningContent *string          `json:"reasoning_content,omitempty"`
+	ToolCalls        []map[string]any `json:"tool_calls,omitzero"`
+	ToolCallID       *string          `json:"tool_call_id,omitempty"`
+	Name             *string          `json:"name,omitempty"`
+	Train            *bool            `json:"train,omitempty"`
 	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
 	AdditionalProperties map[string]any `json:"-"`
 }
 
 var knownChatMessageFields = map[string]bool{
-	"role":         true,
-	"content":      true,
-	"tool_calls":   true,
-	"tool_call_id": true,
-	"name":         true,
-	"train":        true,
+	"role":              true,
+	"content":           true,
+	"reasoning_content": true,
+	"tool_calls":        true,
+	"tool_call_id":      true,
+	"name":              true,
+	"train":             true,
 }
 
 // MarshalJSON encodes declared fields plus AdditionalProperties.
@@ -329,14 +331,16 @@ type Checkpoint struct {
 	RunID *string `json:"run_id"`
 	// TrainerID The trainer that saved it (a save_state, autosave, park or close); null for a run's.
 	TrainerID *string `json:"trainer_id"`
+	// Name Optional human-readable label passed to `trainer.save_state(name=...)`.
+	Name *string `json:"name,omitempty"`
 	// Attempt The attempt that saved it.
 	Attempt int `json:"attempt"`
 	// Step Optimizer step it was saved at.
 	Step int `json:"step"`
 	// EvalScore Held-out score at this step; null when it wasn't evaluated.
 	EvalScore *float64 `json:"eval_score"`
-	// Format Artifact format when this checkpoint is exportable (promotable); null for training state only.
-	Format *ArtifactFormat `json:"format"`
+	// Format Artifact format when this checkpoint is exportable (promotable); `trainer_state` for an interactive trainer's optimizer-bearing saved state (export weights via `trainer.export()`), or null for training state only.
+	Format *CheckpointFormat `json:"format"`
 	// SHA256 SHA-256 of the checkpoint bundle.
 	SHA256 string `json:"sha256"`
 	// SizeBytes Bundle size in bytes.
@@ -389,8 +393,8 @@ type CheckpointEvent struct {
 	Step         int      `json:"step"`
 	CheckpointID string   `json:"checkpoint_id"`
 	EvalScore    *float64 `json:"eval_score"`
-	// Format Artifact format when this checkpoint is exportable (promotable); null for training state only.
-	Format *ArtifactFormat `json:"format"`
+	// Format Artifact format when this checkpoint is exportable (promotable); `trainer_state` for an interactive trainer's optimizer-bearing saved state (export weights via `trainer.export()`), or null for training state only.
+	Format *CheckpointFormat `json:"format"`
 }
 
 // CheckpointEventType is an enumeration of allowed values.
@@ -399,6 +403,23 @@ type CheckpointEventType string
 // Values of CheckpointEventType.
 const (
 	CheckpointEventTypeCheckpoint CheckpointEventType = "checkpoint"
+)
+
+// CheckpointFormat is an enumeration of allowed values.
+type CheckpointFormat string
+
+// Values of CheckpointFormat.
+const (
+	CheckpointFormatPeftLora           CheckpointFormat = "peft_lora"
+	CheckpointFormatMergedSafetensors  CheckpointFormat = "merged_safetensors"
+	CheckpointFormatPrefixKv           CheckpointFormat = "prefix_kv"
+	CheckpointFormatCartridge          CheckpointFormat = "cartridge"
+	CheckpointFormatEncoderSafetensors CheckpointFormat = "encoder_safetensors"
+	CheckpointFormatRouterBundle       CheckpointFormat = "router_bundle"
+	CheckpointFormatDecisionBundle     CheckpointFormat = "decision_bundle"
+	CheckpointFormatRewardBundle       CheckpointFormat = "reward_bundle"
+	CheckpointFormatReference          CheckpointFormat = "reference"
+	CheckpointFormatTrainerState       CheckpointFormat = "trainer_state"
 )
 
 // CispoLoss `scale * sum(w * -(stop_grad(clip(r, 1 - clip_low, 1 + clip_high)) * A * logprob))` with `r = exp(logprob - sampling_logprob)`: clipped importance-sampling policy optimization. Reads `weights`, `sampling_logprobs` and `advantages`. Prefer `ppo` for async/stale rollouts.
@@ -915,7 +936,7 @@ type EvalGateResult struct {
 	MinDetectableDrop *float64     `json:"min_detectable_drop"`
 }
 
-// EvalGateRule `significant` fails when the paired 95% CI upper bound is below `-max_drop`; `delta` fails when the point estimate is below `-max_drop`.
+// EvalGateRule `significant` fails when the paired 95% CI upper bound is below `-max_drop` (requires at least 30 paired tasks); `delta` fails when the point estimate is below `-max_drop` (works on any non-empty paired set).
 type EvalGateRule string
 
 // Values of EvalGateRule.
@@ -956,6 +977,10 @@ type EvalModelSummary struct {
 	TokensPerTask float64 `json:"tokens_per_task"`
 	// CostPer1kTasksUSD Cost per 1,000 tasks in USD; null when the model has no price.
 	CostPer1kTasksUSD *float64 `json:"cost_per_1k_tasks_usd"`
+	// ByScorer Mean score per rubric scorer over outputs carrying that scorer.
+	ByScorer map[string]float64 `json:"by_scorer,omitempty"`
+	// MeanTurns Mean agent turns per rollout (present when outputs include trajectories with turns).
+	MeanTurns *float64 `json:"mean_turns,omitempty"`
 }
 
 // EvalModelSummaryVsBaseline The mean paired difference from the baseline over the tasks both answered, with a bootstrap 95% interval; null for the baseline itself or without one.
@@ -2063,7 +2088,7 @@ type ListUsageParams struct {
 	From *string
 	// To End of the period: a date YYYY-MM-DD covers that whole UTC day; a timestamp is exclusive.
 	To *string
-	// RunID Only usage billed for this run: its training and the evals it started (labeling, teacher answers, checkpoint evals).
+	// RunID Only usage billed for this run (its training and the evals it started: labeling, teacher answers, checkpoint evals) or trainer (`trn_...`).
 	RunID  *string
 	EvalID *string
 	Kind   *ListUsageParamsKind
@@ -2687,6 +2712,8 @@ const (
 	RecipeKindDistill   RecipeKind = "distill"
 	RecipeKindReward    RecipeKind = "reward"
 	RecipeKindGrpo      RecipeKind = "grpo"
+	RecipeKindRl        RecipeKind = "rl"
+	RecipeKindTrainer   RecipeKind = "trainer"
 )
 
 // RecipeSpec is generated from the OpenAPI schema.
@@ -3370,8 +3397,8 @@ type RunEvent struct {
 	Metric       *MetricPoint `json:"metric,omitempty"`
 	CheckpointID *string      `json:"checkpoint_id,omitempty"`
 	EvalScore    *float64     `json:"eval_score,omitempty"`
-	// Format Artifact format when this checkpoint is exportable (promotable); null for training state only.
-	Format *ArtifactFormat     `json:"format,omitempty"`
+	// Format Artifact format when this checkpoint is exportable (promotable); `trainer_state` for an interactive trainer's optimizer-bearing saved state (export weights via `trainer.export()`), or null for training state only.
+	Format *CheckpointFormat   `json:"format,omitempty"`
 	Event  *RunEventEvent      `json:"event,omitempty"`
 	Reason *InterruptionReason `json:"reason,omitempty"`
 	// ResumeStep Checkpoint step to resume from; null starts from scratch.
@@ -3568,6 +3595,37 @@ type SampledAssistantMessage struct {
 	Content          string                                 `json:"content"`
 	ReasoningContent *string                                `json:"reasoning_content,omitempty"`
 	ToolCalls        []SampledAssistantMessageToolCallsItem `json:"tool_calls,omitzero"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownSampledAssistantMessageFields = map[string]bool{
+	"role":              true,
+	"content":           true,
+	"reasoning_content": true,
+	"tool_calls":        true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m SampledAssistantMessage) MarshalJSON() ([]byte, error) {
+	type plain SampledAssistantMessage
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *SampledAssistantMessage) UnmarshalJSON(data []byte) error {
+	type plain SampledAssistantMessage
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownSampledAssistantMessageFields)
+	if err != nil {
+		return err
+	}
+	*m = SampledAssistantMessage(p)
+	m.AdditionalProperties = extra
+	return nil
 }
 
 // SampledAssistantMessageRole is an enumeration of allowed values.
@@ -3620,6 +3678,7 @@ type SaveStateResult struct {
 type SaveStateResultCheckpoint struct {
 	ID        string         `json:"id"`
 	Step      int            `json:"step"`
+	Name      *string        `json:"name,omitempty"`
 	ExpiresAt *string        `json:"expires_at,omitempty"`
 	Metadata  map[string]any `json:"metadata,omitempty"`
 }
@@ -4107,7 +4166,7 @@ type TrainerLossMetrics struct {
 	KLSampleTrainV2 *float64 `json:"kl_sample_train_v2,omitempty"`
 	// SampleTrainMaxDiff RL losses: max |sampling_logprob - logprob|.
 	SampleTrainMaxDiff *float64 `json:"sample_train_max_diff,omitempty"`
-	// Entropy RL losses: `-mean(sampling_logprob)` over the trained tokens (policy entropy estimator).
+	// Entropy RL losses: mean token-level Shannon entropy (`-sum(p * log p)`) of the current policy over the trained tokens.
 	Entropy   *float64 `json:"entropy,omitempty"`
 	RatioMean *float64 `json:"ratio_mean,omitempty"`
 	RatioMax  *float64 `json:"ratio_max,omitempty"`
@@ -4274,6 +4333,7 @@ type TrainerOpResult struct {
 type TrainerOpResultCheckpoint struct {
 	ID        string         `json:"id"`
 	Step      int            `json:"step"`
+	Name      *string        `json:"name,omitempty"`
 	ExpiresAt *string        `json:"expires_at,omitempty"`
 	Metadata  map[string]any `json:"metadata,omitempty"`
 }

@@ -23,6 +23,7 @@ type UsageKind = generated.UsageKind
 // Usage kinds.
 const (
 	UsageTraining = generated.UsageKindTraining
+	UsageTrainer  = generated.UsageKindTrainer
 	UsageEval     = generated.UsageKindEval
 	UsageScoring  = generated.UsageKindScoring
 	UsageLabeling = generated.UsageKindLabeling

@@ -125,9 +125,9 @@ async fn list(ctx: &Ctx, a: UsageListArgs) -> CliResult {
     let out = &ctx.out;
     let (from, to) = period(&a.period)?;
     let c = ctx.client().await?;
-    // An id is a filter as is; a name resolves to the newest run with it.
+    // A run or trainer id is a filter as is; a name resolves to the newest run with it.
     let run_id = match &a.run {
-        Some(r) if r.starts_with("run_") => Some(r.clone()),
+        Some(r) if r.starts_with("run_") || r.starts_with("trn_") => Some(r.clone()),
         Some(r) => Some(resolve_run(&c, out, r).await?.id),
         None => None,
     };

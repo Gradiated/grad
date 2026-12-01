@@ -1245,12 +1245,13 @@ describe("trainer phase 2", () => {
     });
     await c.result(job, 1, { step: 1, checkpoint_id: st1.body.checkpoint_id });
 
-    // SaveStateResult exposes expires_at and user metadata
+    // SaveStateResult exposes name, expires_at and user metadata
     const got1 = await t.json<{
       result: {
         checkpoint: {
           id: string;
           step: number;
+          name: string | null;
           expires_at: string | null;
           metadata: Record<string, unknown>;
         };
@@ -1259,6 +1260,7 @@ describe("trainer phase 2", () => {
     expect(got1.body.result.checkpoint).toEqual({
       id: st1.body.checkpoint_id,
       step: 1,
+      name: "ephemeral",
       expires_at: st1.body.expires_at,
       metadata: { eval_score: 0.91, model: "user_override_ignored" },
     });
@@ -1786,5 +1788,186 @@ describe("trainer phase 2", () => {
     expect(resumed.status).toBe(202);
     expect(resumed.body.from_checkpoint).toBe(ckptStage2);
     expect(resumed.body.from_artifact).toBe(artId);
+  });
+
+  it("preserves save_state name and ttl_s across trainer.close(), labels format trainer_state, stamps export recipe_kind, and filters usage by trn_ id", async () => {
+    const tr = await c.create({ max_cost_usd: 5 });
+    const tid = tr.id;
+    const job = await c.claim();
+
+    // 1. Run a billed forward_backward op so trainer usage is recorded.
+    const fbOp = await c.submit(tid, "forward_backward", {
+      seq: 1,
+      data: [
+        {
+          tokens: tensor([1, 2, 3], "int32"),
+          weights: tensor([0, 1, 1], "float32"),
+        },
+      ],
+      loss: { type: "cross_entropy" },
+    });
+    expect(fbOp.status).toBe(202);
+    await c.next(job, 0);
+    await c.result(job, 1, {
+      step: 0,
+      tokens: 1000,
+      result: {
+        type: "forward_backward",
+        loss: 1.0,
+        loss_sum: 2.0,
+        weight_sum: 2.0,
+        metrics: { tokens: 3, trained_tokens: 2, token_accuracy: 0.5 },
+      },
+    });
+
+    // Usage list supports filtering by trainer id (`run_id=trn_...`).
+    const usage = await t.json<{
+      data: Array<{ kind: string; ref_id: string; tokens: number }>;
+    }>(`/v1/usage?run_id=${tid}`);
+    expect(usage.status).toBe(200);
+    expect(usage.body.data).toHaveLength(1);
+    expect(usage.body.data[0]).toMatchObject({
+      kind: "trainer",
+      ref_id: tid,
+      tokens: 3,
+    });
+
+    // 2. Export with RL manifest stamps "rl" in top-level and manifest; omitted defaults to "trainer".
+    const expRl = await c.submit(tid, "export", { seq: 2, name: "rl-export" });
+    expect(expRl.status).toBe(202);
+    await c.next(job, 1);
+    const upRl = await c.worker.upload(job, "artifact", "rl-bundle");
+    await c.result(job, 2, {
+      step: 1,
+      upload_id: upRl,
+      manifest: {
+        kind: "final",
+        format: "peft_lora",
+        recipe_kind: "rl",
+        base_model: "test/tiny-qwen3",
+      },
+    });
+    const expRlOp = await t.json<{
+      result: {
+        artifact: {
+          recipe_kind: string;
+          manifest: { recipe_kind?: string };
+        };
+      };
+    }>(`/v1/trainers/${tid}/ops/${expRl.body.id}`);
+    expect(expRlOp.body.result.artifact.recipe_kind).toBe("rl");
+    expect(expRlOp.body.result.artifact.manifest.recipe_kind).toBe("rl");
+
+    const expDefault = await c.submit(tid, "export", {
+      seq: 3,
+      name: "default-export",
+    });
+    expect(expDefault.status).toBe(202);
+    await c.next(job, 2);
+    const upDef = await c.worker.upload(job, "artifact", "def-bundle");
+    await c.result(job, 3, {
+      step: 1,
+      upload_id: upDef,
+      manifest: {
+        kind: "final",
+        format: "peft_lora",
+        base_model: "test/tiny-qwen3",
+      },
+    });
+    const expDefOp = await t.json<{
+      result: {
+        artifact: {
+          recipe_kind: string;
+          manifest: { recipe_kind?: string };
+        };
+      };
+    }>(`/v1/trainers/${tid}/ops/${expDefault.body.id}`);
+    expect(expDefOp.body.result.artifact.recipe_kind).toBe("trainer");
+    expect(expDefOp.body.result.artifact.manifest.recipe_kind).toBe("trainer");
+
+    // 3. save_state(name=..., ttl_s=...) followed immediately by close at the same seq.
+    const saveOp = await c.submit(tid, "save_state", {
+      seq: 4,
+      name: "rl-step-1",
+      ttl_s: 3600,
+    });
+    expect(saveOp.status).toBe(202);
+    await c.next(job, 3);
+    const expectedExpiry = new Date(
+      t.clock.now().getTime() + 3600_000,
+    ).toISOString();
+    const upSave = await c.worker.upload(job, "checkpoint", "state-seq4");
+    const saved = await c.worker.call<{
+      checkpoint_id: string;
+      name: string | null;
+      expires_at: string | null;
+    }>(`/v1/trainer-jobs/${job.id}/states`, {
+      ...c.worker.ref(job),
+      seq: 4,
+      step: 1,
+      upload_id: upSave,
+      reason: "save_state",
+      name: "rl-step-1",
+      ttl_s: 3600,
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.body.name).toBe("rl-step-1");
+    expect(saved.body.expires_at).toBe(expectedExpiry);
+    await c.result(job, 4, {
+      step: 1,
+      checkpoint_id: saved.body.checkpoint_id,
+    });
+
+    // Worker closes at the SAME applied seq (4) with reason="close" (expiresAt=null).
+    const upClose = await c.worker.upload(
+      job,
+      "checkpoint",
+      "state-close-seq4",
+    );
+    const closeSaved = await c.worker.call<{
+      checkpoint_id: string;
+      name: string | null;
+      expires_at: string | null;
+    }>(`/v1/trainer-jobs/${job.id}/states`, {
+      ...c.worker.ref(job),
+      seq: 4,
+      step: 1,
+      upload_id: upClose,
+      reason: "close",
+    });
+    expect(closeSaved.status).toBe(200);
+    expect(closeSaved.body.checkpoint_id).toBe(saved.body.checkpoint_id);
+    // Explicit save_state TTL and name must survive trainer.close()!
+    expect(closeSaved.body.expires_at).toBe(expectedExpiry);
+    expect(closeSaved.body.name).toBe("rl-step-1");
+
+    await t.json(`/v1/trainers/${tid}/close`, { body: { abort: false } });
+    await c.worker.complete(job, {
+      status: "completed",
+      tokens_processed: 0,
+    });
+
+    const ckpt = await t.json<{
+      id: string;
+      name: string | null;
+      format: string | null;
+      expires_at: string | null;
+    }>(`/v1/checkpoints/${saved.body.checkpoint_id}`);
+    expect(ckpt.status).toBe(200);
+    expect(ckpt.body.name).toBe("rl-step-1");
+    expect(ckpt.body.format).toBe("trainer_state");
+    expect(ckpt.body.expires_at).toBe(expectedExpiry);
+
+    const promoted = await t.json(
+      `/v1/checkpoints/${saved.body.checkpoint_id}/promote`,
+      {
+        method: "POST",
+        body: {},
+      },
+    );
+    expect(promoted.status).toBe(409);
+    expect((promoted.body as { code?: string }).code).toBe(
+      "checkpoint_not_exportable",
+    );
   });
 });

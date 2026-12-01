@@ -690,6 +690,25 @@ def logit_softcap(lm: Any) -> float | None:
     return getattr(lm.config.get_text_config(), "final_logit_softcapping", None) or None
 
 
+ENTROPY_SUB_CHUNK_POSITIONS = 256
+
+
+def _logits_entropy(logits: torch.Tensor, sub_chunk: int = ENTROPY_SUB_CHUNK_POSITIONS) -> torch.Tensor:
+    """Exact per-token Shannon entropy ``-sum(p * log p)`` in nats, sub-chunked to bound peak memory."""
+    with torch.no_grad():
+        detached = logits.detach()
+        parts: list[torch.Tensor] = []
+        for start in range(0, detached.shape[0], sub_chunk):
+            z = detached[start : start + sub_chunk]
+            log_p = F.log_softmax(z, dim=-1)
+            p = log_p.exp()
+            p.mul_(log_p)
+            parts.append((-p.sum(dim=-1)).clamp_min(0.0))
+        if not parts:
+            return detached.new_zeros(0, dtype=torch.float32)
+        return torch.cat(parts)
+
+
 def _chunk_cross_entropy(
     lm_head: Any, h: torch.Tensor, targets: torch.Tensor, softcap: float | None, temperature: float = 1.0
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -699,6 +718,17 @@ def _chunk_cross_entropy(
     if temperature != 1.0:  # after the cap, as the sampler's warpers see the model's logits
         logits = logits / temperature
     return F.cross_entropy(logits, targets, reduction="none"), logits.argmax(-1) == targets
+
+
+def _chunk_cross_entropy_with_entropy(
+    lm_head: Any, h: torch.Tensor, targets: torch.Tensor, softcap: float | None, temperature: float = 1.0
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    logits = lm_head(h).float()
+    if softcap:
+        logits = torch.tanh(logits / softcap) * softcap
+    if temperature != 1.0:  # after the cap, as the sampler's warpers see the model's logits
+        logits = logits / temperature
+    return F.cross_entropy(logits, targets, reduction="none"), logits.argmax(-1) == targets, _logits_entropy(logits)
 
 
 def chunked_cross_entropy(
@@ -733,6 +763,36 @@ def chunked_cross_entropy(
     return torch.cat(losses), torch.cat(correct)
 
 
+def chunked_cross_entropy_with_entropy(
+    lm_head: Any,
+    h: torch.Tensor,
+    targets: torch.Tensor,
+    chunk: int = CE_CHUNK_POSITIONS,
+    softcap: float | None = None,
+    temperature: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Like :func:`chunked_cross_entropy`, also returning exact per-token Shannon entropy
+    ``-sum(p * log p)`` over the chunked logits without holding full-sequence logits in memory."""
+    losses: list[torch.Tensor] = []
+    correct: list[torch.Tensor] = []
+    entropies: list[torch.Tensor] = []
+    for start in range(0, h.shape[0], chunk):
+        part, want = h[start : start + chunk], targets[start : start + chunk]
+        if torch.is_grad_enabled() and part.requires_grad:
+            loss, right, ent = torch.utils.checkpoint.checkpoint(
+                _chunk_cross_entropy_with_entropy, lm_head, part, want, softcap, temperature, use_reentrant=False
+            )
+        else:
+            loss, right, ent = _chunk_cross_entropy_with_entropy(lm_head, part, want, softcap, temperature)
+        losses.append(loss)
+        correct.append(right)
+        entropies.append(ent)
+    if not losses:
+        empty_f = h.new_zeros(0, dtype=torch.float32)
+        return empty_f, torch.zeros(0, dtype=torch.bool, device=h.device), empty_f.clone()
+    return torch.cat(losses), torch.cat(correct), torch.cat(entropies)
+
+
 @dataclass(frozen=True)
 class TokenLogprobs:
     """Next-token log-probs at a batch's trained positions, in one flat order.
@@ -746,9 +806,16 @@ class TokenLogprobs:
     position: torch.Tensor  # [N] index in the example, >= 1
     correct: torch.Tensor  # [N] float: the argmax is the token
     values: dict[str, torch.Tensor]
+    entropy: torch.Tensor | None = None  # [N] float32 Shannon entropy when requested
 
 
-def packed_token_logprobs(lm: Any, batch: PackedBatch, temperature: float = 1.0) -> TokenLogprobs:
+def packed_token_logprobs(
+    lm: Any,
+    batch: PackedBatch,
+    temperature: float = 1.0,
+    *,
+    compute_entropy: bool = False,
+) -> TokenLogprobs:
     """Log-probs of every trained token given the ones before it (the CE the loss uses, negated),
     at ``temperature`` (the logits divided by it after the soft cap).
 
@@ -783,13 +850,22 @@ def packed_token_logprobs(lm: Any, batch: PackedBatch, temperature: float = 1.0)
     target_mask = batch.trained[:, 1:] & (seg[:, 1:] == seg[:, :-1])
     h = hidden[:, :-1][target_mask]
     targets = batch.input_ids[:, 1:][target_mask]
-    losses, correct = chunked_cross_entropy(lm.lm_head, h, targets, softcap=logit_softcap(lm), temperature=temperature)
+    entropy: torch.Tensor | None = None
+    if compute_entropy:
+        losses, correct, entropy = chunked_cross_entropy_with_entropy(
+            lm.lm_head, h, targets, softcap=logit_softcap(lm), temperature=temperature
+        )
+    else:
+        losses, correct = chunked_cross_entropy(
+            lm.lm_head, h, targets, softcap=logit_softcap(lm), temperature=temperature
+        )
     return TokenLogprobs(
         logprobs=-losses,
         segment=seg[:, 1:][target_mask],
         position=batch.position_ids[:, 1:][target_mask],
         correct=correct.float(),
         values={name: v[:, 1:][target_mask] for name, v in batch.values.items()},
+        entropy=entropy,
     )
 
 

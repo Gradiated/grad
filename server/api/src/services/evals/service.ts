@@ -1145,6 +1145,7 @@ export const createEvalService = (
       });
       if (
         checkpoint.format === null ||
+        checkpoint.format === "trainer_state" ||
         NON_DEPLOYABLE_FORMATS.includes(checkpoint.format)
       ) {
         await recordCheckpointEval(

@@ -176,7 +176,10 @@ export const createEvalRepository = (
       (
         await db.query(
           `SELECT id, task_index, task_id, model, sample_index, scores, error,
-                  prompt_tokens, completion_tokens, cost_usd, output IS NOT NULL AS answered
+                  prompt_tokens, completion_tokens, cost_usd, output IS NOT NULL AS answered,
+                  CASE WHEN jsonb_typeof(trajectory->'turns') = 'number'
+                       THEN (trajectory->>'turns')::double precision
+                       ELSE NULL END AS turns
            FROM grad_eval_outputs
            WHERE eval_id = $1${
              after
@@ -201,6 +204,8 @@ export const createEvalRepository = (
         completion_tokens: Number(r.completion_tokens),
         cost_usd: Number(r.cost_usd),
         answered: r.answered === true,
+        turns:
+          r.turns === null || r.turns === undefined ? null : Number(r.turns),
       })),
     // One row per model: 1M outputs take 0.4 s and 17 MB of heap (row objects and string
     // keys took 2.3 s and 357 MB). Unordered, so the aggregate never sorts (or spills).

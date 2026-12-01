@@ -72,7 +72,7 @@ export const createArtifactRepository = (
           `INSERT INTO grad_artifacts
              (id, workspace_id, kind, trainer_id, trainer_seq, attempt, step, format, base_model,
               recipe_kind, storage_key, sha256, size_bytes, manifest, expires_at, created_at)
-           VALUES ($1, $2, 'checkpoint', $3, $4, $5, $6, 'peft_lora', $7, 'sft', $8, $9, $10,
+           VALUES ($1, $2, 'checkpoint', $3, $4, $5, $6, 'trainer_state', $7, 'trainer', $8, $9, $10,
                    $11::jsonb, $12::timestamptz, $13::timestamptz)
            ON CONFLICT (trainer_id, trainer_seq) WHERE kind = 'checkpoint' AND trainer_id IS NOT NULL
            DO UPDATE SET
@@ -83,6 +83,7 @@ export const createArtifactRepository = (
              manifest = CASE WHEN grad_artifacts.expired_at IS NOT NULL OR (grad_artifacts.expires_at IS NOT NULL AND grad_artifacts.expires_at <= $13::timestamptz) THEN EXCLUDED.manifest ELSE grad_artifacts.manifest END,
              expires_at = CASE
                WHEN grad_artifacts.expired_at IS NOT NULL OR (grad_artifacts.expires_at IS NOT NULL AND grad_artifacts.expires_at <= $13::timestamptz) THEN EXCLUDED.expires_at
+               WHEN grad_artifacts.manifest->>'reason' = 'save_state' THEN grad_artifacts.expires_at
                WHEN grad_artifacts.expires_at IS NULL OR EXCLUDED.expires_at IS NULL THEN NULL
                ELSE GREATEST(grad_artifacts.expires_at, EXCLUDED.expires_at)
              END,

@@ -29,6 +29,9 @@ from .multimodal import MediaItem
 # Clamp log-ratio before exp() so extreme off-policy divergence never overflows fp32 to inf/NaN
 # (exp(20) ~= 4.85e8 is far beyond any PPO clip bound and stays finite under multiplication and JSON).
 MAX_LOG_RATIO = 20.0
+# Upper cap on per-token Schulman k3 KL penalty ``exp(delta) - delta - 1`` so off-policy outliers
+# cannot blow up loss or gradients (exact for delta <= 2.61, i.e. ratio >= 0.073).
+MAX_K3 = 10.0
 
 
 @dataclass(frozen=True)
@@ -147,6 +150,8 @@ class _PolicyGradient(CrossEntropy):
     like cross_entropy (default ``1 / sum(weights)`` of the call). They report how far the
     trainer's log-probs are from the sampler's over the tokens they read (``stats``)."""
 
+    needs_entropy = True
+
     def prepare(self, datums: Sequence[Datum]) -> Prepared:
         w = _field(datums, "weights", self.name)
         slp = _field(datums, "sampling_logprobs", self.name)
@@ -160,26 +165,29 @@ class _PolicyGradient(CrossEntropy):
 
         return torch.exp(torch.clamp(logprobs - values["slp"], -MAX_LOG_RATIO, MAX_LOG_RATIO))
 
-    def _base_stats(self, lp: Any, values: dict[str, Any], r: Any) -> Stats:
+    def _base_stats(self, lp: Any, values: dict[str, Any], r: Any, *, entropy: Any = None) -> Stats:
         """``kl_sample_train`` (k1: mean of sampling - train log-prob, which can cancel),
         ``kl_sample_train_v2`` (half the mean square), ``sample_train_max_diff``, ``entropy``
-        (``-mean(sampling_logprob)`` over trained tokens), and the ratio's mean and max."""
+        (mean token-level Shannon entropy ``-sum(p * log p)`` of the current policy over trained
+        tokens), and the ratio's mean and max."""
         slp = values["slp"].double()
-        d = slp - lp.double()
+        lp64 = lp.double()
+        d = slp - lp64
         r64 = r.double()
         empty = d.numel() == 0
+        ent_sum = entropy.double().sum() if entropy is not None else (-lp64).sum()
         return {
             "kl_sample_train": ("mean", d.sum()),
             "kl_sample_train_v2": ("mean", 0.5 * (d * d).sum()),
             "sample_train_max_diff": ("max", d.new_zeros(()) if empty else d.abs().max()),
-            "entropy": ("mean", (-slp).sum()),
+            "entropy": ("mean", ent_sum),
             "ratio_mean": ("mean", r64.sum()),
             "ratio_max": ("max", r64.new_zeros(()) if empty else r64.max()),
         }
 
-    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
+    def stats(self, logprobs: Any, values: dict[str, Any], *, entropy: Any = None) -> Stats:
         lp = logprobs.detach()
-        return self._base_stats(lp, values, self.ratio(lp, values))
+        return self._base_stats(lp, values, self.ratio(lp, values), entropy=entropy)
 
 
 class ImportanceSampling(_PolicyGradient):
@@ -219,11 +227,11 @@ class PPO(_PolicyGradient):
         surrogate = torch.where(clipped, bound, r * adv)
         return (values["w"] * -surrogate).sum()
 
-    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
+    def stats(self, logprobs: Any, values: dict[str, Any], *, entropy: Any = None) -> Stats:
         lp = logprobs.detach()
         r = self.ratio(lp, values)
         clipped = self._is_clipped(r, values["adv"]).double()
-        return {**self._base_stats(lp, values, r), "clip_fraction": ("mean", clipped.sum())}
+        return {**self._base_stats(lp, values, r, entropy=entropy), "clip_fraction": ("mean", clipped.sum())}
 
 
 class GRPOKL(PPO):
@@ -294,11 +302,11 @@ class CISPO(_PolicyGradient):
         sg_r = torch.clamp(r, 1.0 - self.clip_low, 1.0 + self.clip_high).detach()
         return (values["w"] * -(sg_r * values["adv"] * logprobs)).sum()
 
-    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
+    def stats(self, logprobs: Any, values: dict[str, Any], *, entropy: Any = None) -> Stats:
         lp = logprobs.detach()
         r = self.ratio(lp, values)
         clipped = self._is_clipped(r).double()
-        return {**self._base_stats(lp, values, r), "clip_fraction": ("mean", clipped.sum())}
+        return {**self._base_stats(lp, values, r, entropy=entropy), "clip_fraction": ("mean", clipped.sum())}
 
 
 class DRO(_PolicyGradient):
@@ -359,15 +367,15 @@ class StableReinforce(_PolicyGradient):
         term = -surrogate
         if self.kl_coef > 0.0:
             delta = torch.clamp(values["slp"] - logprobs, -MAX_LOG_RATIO, MAX_LOG_RATIO)
-            k3 = torch.exp(delta) - delta - 1.0
+            k3 = torch.clamp(torch.exp(delta) - delta - 1.0, min=0.0, max=MAX_K3)
             term = term + self.kl_coef * k3
         return (values["w"] * term).sum()
 
-    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
+    def stats(self, logprobs: Any, values: dict[str, Any], *, entropy: Any = None) -> Stats:
         lp = logprobs.detach()
         r = self.ratio(lp, values)
         clipped = self._is_clipped(r, values["adv"]).double()
-        return {**self._base_stats(lp, values, r), "clip_fraction": ("mean", clipped.sum())}
+        return {**self._base_stats(lp, values, r, entropy=entropy), "clip_fraction": ("mean", clipped.sum())}
 
 
 def _segment_sums(x: Any, segment: Any) -> tuple[Any, Any]:

@@ -319,6 +319,8 @@ pub struct ChatMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<BTreeMap<String, Value>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
@@ -352,14 +354,17 @@ pub struct Checkpoint {
     pub run_id: Option<String>,
     /// The trainer that saved it (a save_state, autosave, park or close); null for a run's.
     pub trainer_id: Option<String>,
+    /// Optional human-readable label passed to `trainer.save_state(name=...)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The attempt that saved it.
     pub attempt: i64,
     /// Optimizer step it was saved at.
     pub step: i64,
     /// Held-out score at this step; null when it wasn't evaluated.
     pub eval_score: Option<f64>,
-    /// Artifact format when this checkpoint is exportable (promotable); null for training state only.
-    pub format: Option<ArtifactFormat>,
+    /// Artifact format when this checkpoint is exportable (promotable); `trainer_state` for an interactive trainer's optimizer-bearing saved state (export weights via `trainer.export()`), or null for training state only.
+    pub format: Option<CheckpointFormat>,
     /// SHA-256 of the checkpoint bundle.
     pub sha256: String,
     /// Bundle size in bytes.
@@ -400,6 +405,22 @@ string_enum! {
         Completed => "completed",
         Failed => "failed",
         Cancelled => "cancelled",
+    }
+}
+
+string_enum! {
+    /// Allowed values of `CheckpointFormat`.
+    CheckpointFormat {
+        PeftLora => "peft_lora",
+        MergedSafetensors => "merged_safetensors",
+        PrefixKv => "prefix_kv",
+        Cartridge => "cartridge",
+        EncoderSafetensors => "encoder_safetensors",
+        RouterBundle => "router_bundle",
+        DecisionBundle => "decision_bundle",
+        RewardBundle => "reward_bundle",
+        Reference => "reference",
+        TrainerState => "trainer_state",
     }
 }
 
@@ -726,7 +747,7 @@ pub struct EvalGateResult {
 }
 
 string_enum! {
-    /// `significant` fails when the paired 95% CI upper bound is below `-max_drop`; `delta` fails when the point estimate is below `-max_drop`.
+    /// `significant` fails when the paired 95% CI upper bound is below `-max_drop` (requires at least 30 paired tasks); `delta` fails when the point estimate is below `-max_drop` (works on any non-empty paired set).
     EvalGateRule {
         Significant => "significant",
         Delta => "delta",
@@ -766,6 +787,12 @@ pub struct EvalModelSummary {
     pub tokens_per_task: f64,
     /// Cost per 1,000 tasks in USD; null when the model has no price.
     pub cost_per_1k_tasks_usd: Option<f64>,
+    /// Mean score per rubric scorer over outputs carrying that scorer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_scorer: Option<BTreeMap<String, f64>>,
+    /// Mean agent turns per rollout (present when outputs include trajectories with turns).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_turns: Option<f64>,
 }
 
 /// The mean paired difference from the baseline over the tasks both answered, with a bootstrap 95% interval; null for the baseline itself or without one.
@@ -1906,6 +1933,8 @@ string_enum! {
         Distill => "distill",
         Reward => "reward",
         Grpo => "grpo",
+        Rl => "rl",
+        Trainer => "trainer",
     }
 }
 
@@ -2676,6 +2705,9 @@ pub struct SampledAssistantMessage {
     pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<SampledAssistantMessageToolCallsItem>>,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
 }
 
 string_enum! {
@@ -2723,6 +2755,8 @@ pub struct SaveStateResult {
 pub struct SaveStateResultCheckpoint {
     pub id: String,
     pub step: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3001,7 +3035,7 @@ pub struct TrainerLossMetrics {
     /// RL losses: max |sampling_logprob - logprob|.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_train_max_diff: Option<f64>,
-    /// RL losses: `-mean(sampling_logprob)` over the trained tokens (policy entropy estimator).
+    /// RL losses: mean token-level Shannon entropy (`-sum(p * log p)`) of the current policy over the trained tokens.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entropy: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3149,6 +3183,8 @@ pub struct TrainerOpResult {
 pub struct TrainerOpResultCheckpoint {
     pub id: String,
     pub step: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -175,26 +175,35 @@ export const toEvalDomain = (r: Row): EvalDomain => ({
   total_cost_usd: n(r.total_cost_usd),
 });
 
-export const toCheckpoint = (r: Row): CheckpointRecord => ({
-  id: s(r.id),
-  workspace_id: s(r.workspace_id),
-  run_id: sn(r.run_id),
-  trainer_id: sn(r.trainer_id),
-  attempt: n(r.attempt),
-  step: n(r.step),
-  eval_score: nn(r.eval_score),
-  format: sn(r.format) as CheckpointRecord["format"],
-  base_model: sn(r.base_model),
-  storage_key: s(r.storage_key),
-  sha256: s(r.sha256),
-  size_bytes: n(r.size_bytes),
-  metadata: j(r.manifest, {}),
-  best: r.best === true,
-  final: r.final === true,
-  expires_at: isoN(r.expires_at),
-  expired_at: isoN(r.expired_at),
-  created_at: iso(r.created_at),
-});
+export const toCheckpoint = (r: Row): CheckpointRecord => {
+  const metadata = j<Record<string, unknown>>(r.manifest, {});
+  const name =
+    typeof metadata.name === "string" && metadata.name.length > 0
+      ? metadata.name
+      : null;
+
+  return {
+    id: s(r.id),
+    workspace_id: s(r.workspace_id),
+    run_id: sn(r.run_id),
+    trainer_id: sn(r.trainer_id),
+    name,
+    attempt: n(r.attempt),
+    step: n(r.step),
+    eval_score: nn(r.eval_score),
+    format: sn(r.format) as CheckpointRecord["format"],
+    base_model: sn(r.base_model),
+    storage_key: s(r.storage_key),
+    sha256: s(r.sha256),
+    size_bytes: n(r.size_bytes),
+    metadata,
+    best: r.best === true,
+    final: r.final === true,
+    expires_at: isoN(r.expires_at),
+    expired_at: isoN(r.expired_at),
+    created_at: iso(r.created_at),
+  };
+};
 
 /**
  * The manifest's provenance (format_version 2 bundles write it); older
