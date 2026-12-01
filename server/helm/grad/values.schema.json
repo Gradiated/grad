@@ -727,6 +727,9 @@
         "enabled": {
           "type": "boolean"
         },
+        "externalUrl": {
+          "type": "string"
+        },
         "replicaCount": {
           "type": "integer",
           "minimum": 0

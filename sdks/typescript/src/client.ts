@@ -32,6 +32,7 @@ import type { Core } from "./core.js";
 import { defaultPollContext, type PollContext } from "./polling.js";
 import { ArtifactsResource } from "./resources/artifacts.js";
 import { DatasetsResource, ImportsResource } from "./resources/datasets.js";
+import { EnvironmentsResource } from "./resources/environments.js";
 import { EvalsResource } from "./resources/evals.js";
 import { KeysResource, MediaResource, ModelsResource, UsageResource } from "./resources/misc.js";
 import { CheckpointsResource, RunsResource } from "./resources/runs.js";
@@ -468,6 +469,7 @@ export class Grad {
   readonly checkpoints: CheckpointsResource;
   readonly artifacts: ArtifactsResource;
   readonly evals: EvalsResource;
+  readonly environments: EnvironmentsResource;
   readonly keys: KeysResource;
   readonly media: MediaResource;
   readonly secrets: SecretsResource;
@@ -497,6 +499,7 @@ export class Grad {
     };
     this.models = new ModelsResource(this.#core);
     this.datasets = new DatasetsResource(this.#core);
+    this.environments = new EnvironmentsResource(this.#core);
     this.imports = new ImportsResource(this.#core);
     this.runs = new RunsResource(this.#core);
     this.checkpoints = new CheckpointsResource(this.#core);

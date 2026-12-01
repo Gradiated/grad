@@ -16,6 +16,7 @@ import type { Repositories, Store } from "../types.js";
 import { createArtifactRepository } from "./artifacts.js";
 import { createApiKeyRepository, createDatasetRepository } from "./core.js";
 import { createDb } from "./db.js";
+import { createEnvironmentRepository } from "./environments.js";
 import { createEvalRepository } from "./evals.js";
 import { createJobRepository } from "./jobs.js";
 import { createMediaRepository } from "./media.js";
@@ -107,6 +108,7 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
   const repos: Repositories = {
     apiKeys: createApiKeyRepository(db, clock, cache),
     datasets: createDatasetRepository(db, clock),
+    environments: createEnvironmentRepository(db, clock),
     jobs: createJobRepository(db, clock, workers, notify),
     imports: createImportJobRepository(db, clock, workers, notify),
     runs: createRunRepository(db, clock, workers, notify),
@@ -163,7 +165,8 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
                  AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o WHERE o.request_key = k.key)
                  AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o WHERE o.result_key = k.key)
                  AND NOT EXISTS (SELECT 1 FROM grad_eval_outputs eo WHERE eo.trajectory_key = k.key)
-                 AND NOT EXISTS (SELECT 1 FROM grad_media m WHERE m.storage_key = k.key)`,
+                 AND NOT EXISTS (SELECT 1 FROM grad_media m WHERE m.storage_key = k.key)
+                 AND NOT EXISTS (SELECT 1 FROM grad_environments e WHERE e.bundle_key = k.key AND e.deleted_at IS NULL)`,
               [[...keys]],
             )
           ).map((r) => r.key),

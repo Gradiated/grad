@@ -876,6 +876,71 @@ const LIVE_LOGGED_METRICS = (() => {
 })();
 const tokensOf = (ops: Wire[]) => ops.reduce((n, o) => n + Number((o.usage as { tokens: number }).tokens), 0);
 
+export const ENVIRONMENTS: Wire[] = [
+  {
+    id: "env_0123456789abcdef01234567",
+    workspace_id: "ws_demo",
+    name: "terminal-bench-lite",
+    version: "v2",
+    format: "harbor",
+    bundle_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    bundle_bytes: 184_320,
+    task_count: 3,
+    tasks_meta: [
+      {
+        name: "fix-sqlite-lock",
+        instruction_summary: "Fix the race condition causing SQLITE_BUSY under concurrent worker writes.",
+        timeout_s: 600,
+        cpus: 2,
+        memory_mb: 2048,
+        requires_compose: false,
+      },
+      {
+        name: "patch-nginx-proxy",
+        instruction_summary: "Update the reverse proxy config so WebSocket upgrades pass cleanly to upstream.",
+        timeout_s: 900,
+        cpus: 4,
+        memory_mb: 4096,
+        requires_compose: true,
+      },
+      {
+        name: "rust-parser-escape",
+        instruction_summary: "Handle escaped quotes inside multiline strings in the TOML parser.",
+        timeout_s: 600,
+        cpus: 2,
+        memory_mb: 2048,
+        requires_compose: false,
+      },
+    ],
+    default_spec: { network: "none", cpus: 2, memory_mb: 2048 },
+    requires_compose: true,
+    created_at: iso(NOW - 35 * 60_000),
+  },
+  {
+    id: "env_abcdef0123456789abcdef01",
+    workspace_id: "ws_demo",
+    name: "python-sandbox",
+    version: "v1",
+    format: "sandbox",
+    bundle_sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    bundle_bytes: 4_096,
+    task_count: 1,
+    tasks_meta: [
+      {
+        name: "default",
+        instruction_summary: "Interactive Python 3.12 container with pytest and uv preinstalled.",
+        timeout_s: 300,
+        cpus: 1,
+        memory_mb: 1024,
+        requires_compose: false,
+      },
+    ],
+    default_spec: {},
+    requires_compose: false,
+    created_at: iso(NOW - 3 * 3_600_000),
+  },
+];
+
 export const TRAINERS = {
   ready: trainer({
     id: LIVE_TRAINER_ID,
@@ -933,6 +998,13 @@ export const workspace = (over: Routes = {}): Routes => {
     "GET /v1/artifacts": listed(ARTIFACTS as Wire[]),
     "GET /v1/artifacts/:id": (url) => json(ARTIFACTS.find((a) => url.pathname.endsWith(`/${encodeURIComponent(String(a.id))}`)) ?? TRAINED_ARTIFACT),
     "GET /v1/artifacts/:id/download-url": (url) => json({ url: `${location.origin}/story-download${url.pathname}`, expires_at: iso(NOW + 15 * 60_000), sha256: TRAINED_ARTIFACT.sha256, size_bytes: 84_000_000, filename: "artifact.grad.tar.gz" }),
+    "GET /v1/environments": listed(ENVIRONMENTS),
+    "GET /v1/environments/:id": (url) => {
+      const seg = decodeURIComponent(url.pathname.split("/").pop() ?? "");
+      const found = ENVIRONMENTS.find((e) => e.id === seg || `${e.name}@${e.version}` === seg) ?? ENVIRONMENTS[0];
+      const include = url.searchParams.get("include_bundle_url") === "true";
+      return json(include ? { ...found, bundle_url: `${location.origin}/story-download/environments/${found?.id}/bundle.tar.gz` } : found);
+    },
     "GET /v1/trainers": listed(Object.values(TRAINERS)),
     ...Object.fromEntries(Object.values(TRAINERS).map((t) => [`GET /v1/trainers/${t.id}`, t])),
     [`GET /v1/trainers/${LIVE_TRAINER_ID}/ops`]: (url) => {

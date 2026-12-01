@@ -1,6 +1,10 @@
 import { z } from "@hono/zod-openapi";
 
 import { ArtifactImportSchema } from "./artifacts.js";
+import {
+  EnvironmentTaskMetaSchema,
+  RemoteEnvironmentOptionsSchema,
+} from "./environments.js";
 import { TrainerJobSpecSchema, TrainerSchema } from "./trainers.js";
 import {
   IsoTimestampSchema,
@@ -172,6 +176,14 @@ export const TrainerJobSchema = z
           description:
             "Per model, the outputs earlier attempts stored, as task_index * samples + sample_index: skip them.",
         }),
+        environment_id: nullable(z.string()).optional(),
+        environment_ref: nullable(z.string()).optional(),
+        environment_bundle_url: nullable(z.string()).optional(),
+        environment_tasks: z.array(EnvironmentTaskMetaSchema).optional(),
+        environment_options: nullable(
+          RemoteEnvironmentOptionsSchema,
+        ).optional(),
+        environment_default_spec: z.record(z.string(), z.unknown()).optional(),
       })
       .nullable()
       .openapi({
@@ -391,6 +403,7 @@ export const EvalOutputInputSchema = z
     error: z.string().max(2000).nullable(),
     prompt_tokens: z.number().int().min(0),
     completion_tokens: z.number().int().min(0),
+    trajectory: nullable(EvalTrajectorySchema).optional(),
     judge_tokens: z
       .record(z.string(), z.number().int().min(0))
       .default({})

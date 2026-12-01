@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime
+import gzip
 import hashlib
+import io
 import json
 import math
 import os
@@ -97,12 +99,31 @@ def time_bound(value: Any) -> str:
     return str(value)
 
 
+def environment_ref(env: Any) -> str:
+    """Resolve an environment reference (`RegisteredEnvironment`, `env_...`, or `name@version`)."""
+    if isinstance(env, str):
+        ref = env.strip()
+        if not ref:
+            raise ValueError("Environment reference must be non-empty.")
+        return ref
+    name = getattr(env, "name", None)
+    version = getattr(env, "version", None)
+    if isinstance(name, str) and isinstance(version, str) and name and version:
+        return f"{name}@{version}"
+    env_id = getattr(env, "id", None)
+    if isinstance(env_id, str) and env_id:
+        return env_id
+    raise TypeError(f"Expected environment ref string or RegisteredEnvironment; got {type(env).__name__}.")
+
+
 def eval_body(
     *,
     models: Sequence[Any],
     name: str | None,
     dataset: Any,
     dataset_version: int | None,
+    environment: Any = None,
+    environment_options: Mapping[str, Any] | None = None,
     rubric: Any,
     baseline: Any,
     samples: int | None,
@@ -119,8 +140,16 @@ def eval_body(
     body: dict[str, Any] = {"models": [model_ref(m) for m in models]}
     if name is not None:
         body["name"] = check_slug(name, "eval name")
+    if dataset is not None and environment is not None:
+        raise ValueError("Pass either dataset=... or environment=..., not both.")
+    if dataset is None and environment is None:
+        raise ValueError("evals require either dataset=... or environment=....")
     if dataset is not None:
         body["dataset"] = dataset_name(dataset)
+    if environment is not None:
+        body["environment"] = environment_ref(environment)
+    if environment_options is not None:
+        body["environment_options"] = dict(environment_options)
     for key, value in (
         ("dataset_version", dataset_version),
         ("samples", samples),
@@ -331,6 +360,81 @@ def parse_hf_uri(uri: str, revision: str | None = None) -> tuple[str, str | None
     if pinned and revision and pinned != revision:
         raise ValueError(f"{uri!r} pins revision {pinned!r}, but revision={revision!r} was passed too.")
     return repo, pinned or revision
+
+
+_ENV_BUNDLE_SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", ".pytest_cache", "node_modules", ".mypy_cache"})
+MAX_ENVIRONMENT_BUNDLE_BYTES = 64 * 1024 * 1024
+
+
+def pack_environment_bundle(path: str | os.PathLike[str]) -> bytes:
+    """Safely pack a directory (or read an existing `.tar.gz`) into a gzip tar bundle.
+
+    Skips VCS/cache directories (``.git``, ``__pycache__``, ``.venv``, etc.) and rejects
+    symlinks escaping the bundle root or bundles exceeding 64 MiB.
+    """
+    source = Path(path).expanduser()
+    if not source.exists():
+        raise FileNotFoundError(f"Environment path does not exist: {source}")
+    if source.is_file():
+        if not source.name.endswith((".tar.gz", ".tgz")):
+            raise ValueError(f"Expected a directory or .tar.gz bundle, got file: {source}")
+        raw = source.read_bytes()
+        if len(raw) > MAX_ENVIRONMENT_BUNDLE_BYTES:
+            raise ValueError(f"Environment bundle exceeds {MAX_ENVIRONMENT_BUNDLE_BYTES} bytes.")
+        return raw
+
+    root = source.resolve()
+    buf = io.BytesIO()
+    count = 0
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                dirnames[:] = sorted(d for d in dirnames if d not in _ENV_BUNDLE_SKIP_DIRS)
+                filenames.sort()
+                cur = Path(dirpath)
+                rel_dir = cur.relative_to(root)
+                for name in list(dirnames):
+                    entry = cur / name
+                    if entry.is_symlink():
+                        resolved = entry.resolve()
+                        try:
+                            resolved.relative_to(root)
+                        except ValueError:
+                            raise ValueError(f"Symlink {entry.relative_to(root)} escapes environment root {root}.") from None
+                for name in filenames:
+                    entry = cur / name
+                    rel_path = (rel_dir / name).as_posix()
+                    if entry.is_symlink():
+                        target = os.readlink(entry)
+                        resolved = Path(target).resolve() if os.path.isabs(target) else (entry.parent / target).resolve()
+                        try:
+                            resolved.relative_to(root)
+                        except ValueError:
+                            raise ValueError(f"Symlink {rel_path!r} -> {target!r} escapes environment root {root}.") from None
+                        info = tarfile.TarInfo(name=rel_path)
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = target
+                        info.uid = info.gid = 0
+                        info.uname = info.gname = ""
+                        info.mtime = 0
+                        tar.addfile(info)
+                        count += 1
+                        continue
+                    if not entry.is_file():
+                        continue
+                    info = tar.gettarinfo(str(entry), arcname=rel_path)
+                    info.uid = info.gid = 0
+                    info.uname = info.gname = ""
+                    info.mtime = 0
+                    with entry.open("rb") as fh:
+                        tar.addfile(info, fh)
+                    count += 1
+    if count == 0:
+        raise ValueError(f"Environment directory {source} contains no files.")
+    data = buf.getvalue()
+    if len(data) > MAX_ENVIRONMENT_BUNDLE_BYTES:
+        raise ValueError(f"Packed environment bundle ({len(data)} bytes) exceeds {MAX_ENVIRONMENT_BUNDLE_BYTES} bytes.")
+    return data
 
 
 def pack_artifact(path: Path, workdir: Path) -> Path:

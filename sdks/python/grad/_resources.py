@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import builtins
 import json
 import math
@@ -56,6 +57,7 @@ from ._models import (
     Page,
     PhaseEvent,
     Plan,
+    RegisteredEnvironment,
     RenderPreview,
     Run,
     RunEvent,
@@ -1271,6 +1273,8 @@ class Evals(_Resource):
         *,
         models: Sequence[Any],
         dataset: Any = None,
+        environment: Any = None,
+        environment_options: Mapping[str, Any] | None = None,
         rubric: Any = None,
         name: str | None = None,
         baseline: Any = None,
@@ -1300,6 +1304,8 @@ class Evals(_Resource):
         *,
         models: Sequence[Any],
         dataset: Any = None,
+        environment: Any = None,
+        environment_options: Mapping[str, Any] | None = None,
         rubric: Any = None,
         name: str | None = None,
         baseline: Any = None,
@@ -1522,6 +1528,8 @@ def _eval_kwargs(values: Mapping[str, Any]) -> dict[str, Any]:
         "name",
         "dataset",
         "dataset_version",
+        "environment",
+        "environment_options",
         "rubric",
         "baseline",
         "samples",
@@ -1531,6 +1539,60 @@ def _eval_kwargs(values: Mapping[str, Any]) -> dict[str, Any]:
         "pass_threshold",
     )
     return {k: values[k] for k in keys}
+
+
+class Environments(_Resource):
+    """``client.environments``: versioned Harbor & sandbox environment registry."""
+
+    def push(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        name: str | None = None,
+        version: str | None = None,
+        format: str | None = None,
+        default_spec: Mapping[str, Any] | None = None,
+    ) -> RegisteredEnvironment:
+        """Pack a local environment directory (or `.tar.gz`) and register it on the server."""
+        source = Path(path).expanduser()
+        env_name = h.check_slug(name if name is not None else h.artifact_name(source), "environment name")
+        bundle = h.pack_environment_bundle(source)
+        body: dict[str, Any] = {
+            "name": env_name,
+            "bundle_tar_gz_b64": base64.b64encode(bundle).decode("ascii"),
+        }
+        if version is not None:
+            body["version"] = version
+        if format is not None:
+            body["format"] = format
+        if default_spec is not None:
+            body["default_spec"] = dict(default_spec)
+        return RegisteredEnvironment.from_api(self._wire.create_environment(body), self._client)
+
+    def list(
+        self,
+        *,
+        name: str | None = None,
+        q: str | None = None,
+        limit: int | None = None,
+    ) -> Page[RegisteredEnvironment]:
+        """List registered environments, newest first."""
+        return self._page(
+            RegisteredEnvironment,
+            lambda cursor: self._wire.list_environments(name=name, q=q, limit=limit, cursor=cursor),
+        )
+
+    def get(self, ref: Any, *, include_bundle_url: bool = False) -> RegisteredEnvironment:
+        """Fetch an environment by ``env_...`` id, ``name@version``, or ``name@latest``."""
+        raw_ref = h.environment_ref(ref)
+        return RegisteredEnvironment.from_api(
+            self._wire.get_environment(raw_ref, include_bundle_url=True if include_bundle_url else None),
+            self._client,
+        )
+
+    def delete(self, ref: Any) -> dict[str, Any]:
+        """Soft-delete a registered environment by id or ``name@version``."""
+        return dict(self._wire.delete_environment(h.environment_ref(ref)))
 
 
 class Media(_Resource):

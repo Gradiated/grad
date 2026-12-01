@@ -297,3 +297,57 @@ ev = client.evals.create(env=env, models=[trainer], samples=3).wait()
 proxy_groups = run_verifiers_via_proxy(vf_env, trainer, group_size=8)
 trainer.forward_backward(grad.with_advantages(proxy_groups), loss=losses.PPO())
 ```
+
+## Remote environments & Harbor server-side evals
+
+When you want **server-side isolated execution** instead of running containers on your laptop or CI runner, register a versioned Harbor or sandbox bundle on `grad-server` (`/v1/environments`) and evaluate models against it on `grad-sandboxd`.
+
+### 1. Start `grad-sandboxd`
+
+- **Docker Compose:** `docker compose -f server/docker-compose.yml -f deploy/compose/docker-compose.sandboxd.yml up -d` (auto-wires `GRAD_SANDBOX_URL=http://grad-sandboxd:8790` into `grad-server` and `grad-eval-worker`).
+- **Kubernetes (Helm):** enable `sandboxd.enabled=true` (or set `sandboxd.externalUrl` to an existing daemon) in `server/helm/grad/values.yaml`.
+- When `GRAD_SANDBOX_URL` is unset, `grad-server` stays 100% self-hostable with only PostgreSQL + S3; `/v1/environments` works normally, and remote-env evals cleanly return `501 sandbox_unavailable`.
+
+### 2. Scaffold, verify, and push an environment
+
+```bash
+# Scaffold a Harbor task (add --compose for multi-container tasks)
+grad envs init fix-bug
+
+# Optionally verify locally with Docker before uploading
+grad envs verify ./fix-bug
+
+# Push an immutable versioned bundle (or import a Harbor benchmark directory)
+grad envs push ./fix-bug --name fix-bug
+grad envs import harbor ./benchmarks/terminal-bench --name terminal-bench
+
+# Inspect registered environments
+grad envs list
+grad envs get fix-bug@v1
+```
+
+In Python:
+
+```python
+from grad import Grad
+
+client = Grad()
+env = client.environments.push("./fix-bug", name="fix-bug")
+ev = client.evals.create(
+    models=["qwen/qwen3-8b", "my-sft@v1"],
+    environment=env,
+    environment_options={"driver": "docker", "max_turns": 12, "tools": "coding"},
+).wait()
+```
+
+### 3. Anti-cheating holdback & evaluation loop
+
+During a `mode="remote_env"` evaluation, `grad-eval-worker`:
+
+1. Downloads the immutable `.tar.gz` bundle from S3 and extracts each task's `environment/` and `tests/` separately.
+2. Starts a fresh isolated sandbox per `(task, model, sample)` on `grad-sandboxd` using **only `environment/`** — `tests/` and `solution/` are never mounted during the agent rollout.
+3. Runs either the built-in tool-calling agent loop (`tools: "coding" | "bash"`) or a custom `harness_cmd` against the configured inference endpoint.
+4. Only after the agent finishes does the worker upload `tests/` to `/tests` and execute `bash /tests/test.sh`, reading `/logs/verifier/reward.txt` or `/logs/verifier/reward.json`.
+5. Always deletes the sandbox in a `finally` block so containers/Pods never leak.
+
+See [`examples/harbor_remote_eval.py`](../examples/harbor_remote_eval.py) for a complete runnable script.

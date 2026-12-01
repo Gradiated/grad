@@ -495,6 +495,8 @@ ingress:
 # or Firecracker sandbox execution.
 sandboxd:
   enabled: false
+  # Optional external grad-sandboxd base URL when sandboxd.enabled is false.
+  externalUrl: ""
   replicaCount: 1
   image:
     repository: docker.io/gradiated/grad-sandboxd

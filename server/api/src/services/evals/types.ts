@@ -19,8 +19,15 @@ export interface ChatCompletionRequest {
   signal?: AbortSignal | undefined;
 }
 
+export interface ChatToolCall {
+  id: string;
+  type: "function";
+  function: { name: string; arguments: string };
+}
+
 export interface ChatCompletionResult {
   text: string;
+  tool_calls?: ChatToolCall[] | undefined;
   usage: { prompt_tokens: number; completion_tokens: number };
 }
 

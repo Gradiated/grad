@@ -12,6 +12,7 @@ import { registerArtifactRoutes } from "./routes/artifacts.js";
 import { registerBaseModelRoutes } from "./routes/base-models.js";
 import { registerCheckpointRoutes } from "./routes/checkpoints.js";
 import { registerDatasetRoutes } from "./routes/datasets.js";
+import { registerEnvironmentRoutes } from "./routes/environments.js";
 import { registerEvalRoutes } from "./routes/evals.js";
 import {
   errorResponse,
@@ -47,6 +48,8 @@ export const MAX_JSON_BODY_BYTES = 32 * 1024 * 1024;
 export const MAX_TRAINER_BODY_BYTES = 32 * 1024 * 1024;
 /** An env-eval outputs batch body. */
 export const MAX_EVAL_OUTPUTS_BODY_BYTES = 16 * 1024 * 1024;
+/** Environment bundle push body (base64 of up to 64 MiB tar.gz + JSON metadata). */
+export const MAX_ENVIRONMENT_BODY_BYTES = 96 * 1024 * 1024;
 /** Large trainer op bodies handled at once per replica. */
 const TRAINER_BODY_SLOTS = 4;
 
@@ -212,19 +215,39 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
   );
 
   app.use(
-    "/v1/*",
+    "/v1/environments",
     bodyLimit({
-      maxSize: MAX_JSON_BODY_BYTES,
+      maxSize: MAX_ENVIRONMENT_BODY_BYTES,
       onError: (c) =>
         problemResponse(
           c,
           413,
           "payload_too_large",
           "Request payload too large",
-          `Request bodies are limited to ${MAX_JSON_BODY_BYTES / (1024 * 1024)} MiB; upload large files with an upload ticket.`,
+          `Environment bundle bodies are limited to ${MAX_ENVIRONMENT_BODY_BYTES / (1024 * 1024)} MiB (64 MiB decoded tar.gz).`,
         ),
     }),
   );
+
+  const generalBodyLimit = bodyLimit({
+    maxSize: MAX_JSON_BODY_BYTES,
+    onError: (c) =>
+      problemResponse(
+        c,
+        413,
+        "payload_too_large",
+        "Request payload too large",
+        `Request bodies are limited to ${MAX_JSON_BODY_BYTES / (1024 * 1024)} MiB; upload large files with an upload ticket.`,
+      ),
+  });
+  app.use("/v1/*", async (c, next) => {
+    if (c.req.path === "/v1/environments" && c.req.method === "POST") {
+      await next();
+      return;
+    }
+
+    return generalBodyLimit(c, next);
+  });
 
   app.get("/health/live", (c) => c.json({ status: "ok" }, 200));
 
@@ -323,6 +346,7 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
   registerBaseModelRoutes(app, deps);
   registerKeyRoutes(app, deps);
   registerDatasetRoutes(app, services);
+  registerEnvironmentRoutes(app, services);
   registerRunRoutes(app, deps, services);
   registerCheckpointRoutes(app, services);
   registerTrainerJobRoutes(app, services);

@@ -502,6 +502,19 @@ type CreateDatasetRequest struct {
 	Metadata map[string]any `json:"metadata,omitempty"`
 }
 
+// CreateEnvironmentRequest is generated from the OpenAPI schema.
+type CreateEnvironmentRequest struct {
+	// Name Environment name slug (unique per workspace with version).
+	Name string `json:"name"`
+	// Version Optional version tag; auto-increments `v1`, `v2`, ... when omitted.
+	Version *string            `json:"version,omitempty"`
+	Format  *EnvironmentFormat `json:"format,omitempty"`
+	// BundleTarGzB64 Base64-encoded gzipped tar archive of the environment directory (max 64 MiB decoded).
+	BundleTarGzB64 string `json:"bundle_tar_gz_b64"`
+	// DefaultSpec Optional default sandbox spec overrides (cpus, memory_mb, network, env, workdir, etc.).
+	DefaultSpec map[string]any `json:"default_spec,omitempty"`
+}
+
 // CreateImportRequest is generated from the OpenAPI schema.
 type CreateImportRequest struct {
 	Source    ImportSource                  `json:"source"`
@@ -795,6 +808,12 @@ const (
 	DecisionHeadReportTypeScore  DecisionHeadReportType = "score"
 )
 
+// DeleteEnvironmentResponse is generated from the OpenAPI schema.
+type DeleteEnvironmentResponse struct {
+	ID      string `json:"id"`
+	Deleted bool   `json:"deleted"`
+}
+
 // DroLoss `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`.
 type DroLoss struct {
 	Type DroLossType `json:"type"`
@@ -810,6 +829,44 @@ type DroLossType string
 const (
 	DroLossTypeDro DroLossType = "dro"
 )
+
+// Environment is generated from the OpenAPI schema.
+type Environment struct {
+	// ID Environment id (`env_` and 24 hex characters).
+	ID              string                `json:"id"`
+	WorkspaceID     string                `json:"workspace_id"`
+	Name            string                `json:"name"`
+	Version         string                `json:"version"`
+	Format          EnvironmentFormat     `json:"format"`
+	BundleSHA256    string                `json:"bundle_sha256"`
+	BundleBytes     int                   `json:"bundle_bytes"`
+	TaskCount       int                   `json:"task_count"`
+	TasksMeta       []EnvironmentTaskMeta `json:"tasks_meta"`
+	DefaultSpec     map[string]any        `json:"default_spec"`
+	RequiresCompose bool                  `json:"requires_compose"`
+	CreatedAt       string                `json:"created_at"`
+	// BundleURL Short-lived presigned bundle download URL (returned only when `include_bundle_url=true`).
+	BundleURL *string `json:"bundle_url,omitempty"`
+}
+
+// EnvironmentFormat Environment bundle format: `harbor` (Harbor task or benchmark suite) or `sandbox` (Dockerfile/Compose workspace).
+type EnvironmentFormat string
+
+// Values of EnvironmentFormat.
+const (
+	EnvironmentFormatHarbor  EnvironmentFormat = "harbor"
+	EnvironmentFormatSandbox EnvironmentFormat = "sandbox"
+)
+
+// EnvironmentTaskMeta is generated from the OpenAPI schema.
+type EnvironmentTaskMeta struct {
+	Name               string  `json:"name"`
+	InstructionSummary string  `json:"instruction_summary"`
+	TimeoutS           float64 `json:"timeout_s"`
+	Cpus               float64 `json:"cpus"`
+	MemoryMb           int     `json:"memory_mb"`
+	RequiresCompose    bool    `json:"requires_compose"`
+}
 
 // EvalBaselineRef is generated from the OpenAPI schema.
 type EvalBaselineRef struct {
@@ -854,14 +911,15 @@ const (
 	EvalGateRuleDelta       EvalGateRule = "delta"
 )
 
-// EvalMode `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`.
+// EvalMode `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`; `remote_env` executes registered environment bundles server-side against `grad-sandboxd`.
 type EvalMode string
 
 // Values of EvalMode.
 const (
-	EvalModeEval  EvalMode = "eval"
-	EvalModeScore EvalMode = "score"
-	EvalModeEnv   EvalMode = "env"
+	EvalModeEval      EvalMode = "eval"
+	EvalModeScore     EvalMode = "score"
+	EvalModeEnv       EvalMode = "env"
+	EvalModeRemoteEnv EvalMode = "remote_env"
 )
 
 // EvalModelSummary is generated from the OpenAPI schema.
@@ -1157,12 +1215,15 @@ type EvalRun struct {
 	// Models The models evaluated: catalog ids, artifacts (`name@version`), models the inference endpoint serves, or policy labels in `env` mode.
 	Models []string `json:"models"`
 	// Baseline The model the summary compares the others with (`vs_baseline`); null for none.
-	Baseline     *string           `json:"baseline"`
-	BaselineEval *EvalBaselineRef  `json:"baseline_eval"`
-	Env          *EvalEnvConfig    `json:"env"`
-	Gate         *EvalGateResult   `json:"gate"`
-	TaskSource   EvalRunTaskSource `json:"task_source"`
-	Rubric       []EvalRubricItem  `json:"rubric"`
+	Baseline           *string                   `json:"baseline"`
+	BaselineEval       *EvalBaselineRef          `json:"baseline_eval"`
+	Env                *EvalEnvConfig            `json:"env"`
+	EnvironmentID      *string                   `json:"environment_id,omitempty"`
+	EnvironmentRef     *string                   `json:"environment_ref,omitempty"`
+	EnvironmentOptions *RemoteEnvironmentOptions `json:"environment_options,omitempty"`
+	Gate               *EvalGateResult           `json:"gate"`
+	TaskSource         EvalRunTaskSource         `json:"task_source"`
+	Rubric             []EvalRubricItem          `json:"rubric"`
 	// Samples Answers generated per task and model.
 	Samples int `json:"samples"`
 	// Temperature Sampling temperature of the model calls.
@@ -1204,9 +1265,11 @@ type EvalRunProgress struct {
 
 // EvalRunTaskSource is generated from the OpenAPI schema.
 type EvalRunTaskSource struct {
-	Kind    EvalRunTaskSourceKind `json:"kind"`
-	Dataset string                `json:"dataset"`
-	Version int                   `json:"version"`
+	Kind           EvalRunTaskSourceKind `json:"kind"`
+	Dataset        string                `json:"dataset"`
+	Version        int                   `json:"version"`
+	EnvironmentID  *string               `json:"environment_id,omitempty"`
+	EnvironmentRef *string               `json:"environment_ref,omitempty"`
 }
 
 // EvalRunTaskSourceKind is an enumeration of allowed values.
@@ -1214,7 +1277,8 @@ type EvalRunTaskSourceKind string
 
 // Values of EvalRunTaskSourceKind.
 const (
-	EvalRunTaskSourceKindDataset EvalRunTaskSourceKind = "dataset"
+	EvalRunTaskSourceKindDataset     EvalRunTaskSourceKind = "dataset"
+	EvalRunTaskSourceKindEnvironment EvalRunTaskSourceKind = "environment"
 )
 
 // EvalRunWaitingReason is an enumeration of allowed values.
@@ -1356,6 +1420,12 @@ const (
 type GPUInfo struct {
 	Name     string  `json:"name"`
 	MemoryGb float64 `json:"memory_gb"`
+}
+
+// GetEnvironmentParams holds the query and header parameters of GetEnvironment.
+type GetEnvironmentParams struct {
+	// IncludeBundleURL When true, include a short-lived presigned S3 download URL (`bundle_url`) for the `.tar.gz` bundle.
+	IncludeBundleURL *bool
 }
 
 // GetTrainerOpParams holds the query and header parameters of GetTrainerOp.
@@ -1643,6 +1713,23 @@ type ListDatasetsParams struct {
 // ListDatasetsResponse is generated from the OpenAPI schema.
 type ListDatasetsResponse struct {
 	Data []Dataset `json:"data"`
+	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+	NextCursor *string `json:"next_cursor"`
+}
+
+// ListEnvironmentsParams holds the query and header parameters of ListEnvironments.
+type ListEnvironmentsParams struct {
+	// Limit Page size (default 50). Values above 200 are clamped to 200.
+	Limit  *int
+	Cursor *string
+	Name   *string
+	// Q Only items whose name contains this text (any case), or whose id is exactly this.
+	Q *string
+}
+
+// ListEnvironmentsResponse is generated from the OpenAPI schema.
+type ListEnvironmentsResponse struct {
+	Data []Environment `json:"data"`
 	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
 	NextCursor *string `json:"next_cursor"`
 }
@@ -2241,10 +2328,13 @@ type PlanEvalRequest struct {
 	BaselineEval *EvalBaselineRef `json:"baseline_eval,omitempty"`
 	Gate         *EvalGateInput   `json:"gate,omitempty"`
 	Env          *EvalEnvConfig   `json:"env,omitempty"`
-	// Dataset The dataset whose records are the tasks.
-	Dataset string `json:"dataset"`
+	// Dataset The dataset whose records are the tasks. Mutually exclusive with `environment`.
+	Dataset *string `json:"dataset,omitempty"`
 	// DatasetVersion The version to evaluate. Default: the current one, pinned when the eval is created.
 	DatasetVersion *int `json:"dataset_version,omitempty"`
+	// Environment Registered environment (`env_...` id, `name@version`, or `name@latest`) for server-side remote sandbox execution. Mutually exclusive with `dataset`.
+	Environment        *string                   `json:"environment,omitempty"`
+	EnvironmentOptions *RemoteEnvironmentOptions `json:"environment_options,omitempty"`
 	// Rubric Default: the dataset's own rubric (a benchmark's answer check), else a non_empty validator.
 	Rubric []EvalRubricItem `json:"rubric,omitzero"`
 	// Samples Answers per task and model; 3 or more for decisions you will act on.
@@ -2263,6 +2353,8 @@ type PlanEvalRequest struct {
 type PlanEvalResponse struct {
 	TaskSourceKind      PlanEvalResponseTaskSourceKind `json:"task_source_kind"`
 	DatasetVersion      int                            `json:"dataset_version"`
+	EnvironmentID       *string                        `json:"environment_id,omitempty"`
+	EnvironmentRef      *string                        `json:"environment_ref,omitempty"`
 	EstimatedTasks      int                            `json:"estimated_tasks"`
 	EstimatedModelCalls int                            `json:"estimated_model_calls"`
 	EstimatedJudgeCalls int                            `json:"estimated_judge_calls"`
@@ -2278,7 +2370,8 @@ type PlanEvalResponseTaskSourceKind string
 
 // Values of PlanEvalResponseTaskSourceKind.
 const (
-	PlanEvalResponseTaskSourceKindDataset PlanEvalResponseTaskSourceKind = "dataset"
+	PlanEvalResponseTaskSourceKindDataset     PlanEvalResponseTaskSourceKind = "dataset"
+	PlanEvalResponseTaskSourceKindEnvironment PlanEvalResponseTaskSourceKind = "environment"
 )
 
 // PlanRunRequest is generated from the OpenAPI schema.
@@ -2547,6 +2640,40 @@ type RecipeSpecTrainOn string
 const (
 	RecipeSpecTrainOnLast         RecipeSpecTrainOn = "last"
 	RecipeSpecTrainOnAllAssistant RecipeSpecTrainOn = "all_assistant"
+)
+
+// RemoteEnvironmentOptions is generated from the OpenAPI schema.
+type RemoteEnvironmentOptions struct {
+	// Driver Sandbox daemon driver (`auto`, `docker`, `kubernetes`, `firecracker`).
+	Driver *RemoteEnvironmentOptionsDriver `json:"driver,omitempty"`
+	// MaxTurns Maximum multi-turn tool iterations per task rollout.
+	MaxTurns *int `json:"max_turns,omitempty"`
+	// Tools Built-in agent tool profile: `coding` (bash + file/search tools) or `bash` only.
+	Tools *RemoteEnvironmentOptionsTools `json:"tools,omitempty"`
+	// HarnessCmd Optional external agent harness command executed inside the sandbox instead of the built-in tool loop.
+	HarnessCmd *string `json:"harness_cmd,omitempty"`
+	// TimeoutS Per-task rollout timeout override in seconds.
+	TimeoutS *int `json:"timeout_s,omitempty"`
+}
+
+// RemoteEnvironmentOptionsDriver Sandbox daemon driver (`auto`, `docker`, `kubernetes`, `firecracker`).
+type RemoteEnvironmentOptionsDriver string
+
+// Values of RemoteEnvironmentOptionsDriver.
+const (
+	RemoteEnvironmentOptionsDriverAuto        RemoteEnvironmentOptionsDriver = "auto"
+	RemoteEnvironmentOptionsDriverDocker      RemoteEnvironmentOptionsDriver = "docker"
+	RemoteEnvironmentOptionsDriverKubernetes  RemoteEnvironmentOptionsDriver = "kubernetes"
+	RemoteEnvironmentOptionsDriverFirecracker RemoteEnvironmentOptionsDriver = "firecracker"
+)
+
+// RemoteEnvironmentOptionsTools Built-in agent tool profile: `coding` (bash + file/search tools) or `bash` only.
+type RemoteEnvironmentOptionsTools string
+
+// Values of RemoteEnvironmentOptionsTools.
+const (
+	RemoteEnvironmentOptionsToolsCoding RemoteEnvironmentOptionsTools = "coding"
+	RemoteEnvironmentOptionsToolsBash   RemoteEnvironmentOptionsTools = "bash"
 )
 
 // RenderDatasetRequest is generated from the OpenAPI schema.

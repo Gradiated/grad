@@ -23,6 +23,9 @@ const ListDatasetRecordsLimitMax = 1000
 // ListDatasetsLimitMax is the largest limit accepted by ListDatasets (the server clamps larger values).
 const ListDatasetsLimitMax = 200
 
+// ListEnvironmentsLimitMax is the largest limit accepted by ListEnvironments (the server clamps larger values).
+const ListEnvironmentsLimitMax = 200
+
 // ListEvalFailuresLimitMax is the largest limit accepted by ListEvalFailures (the server clamps larger values).
 const ListEvalFailuresLimitMax = 200
 
@@ -247,6 +250,21 @@ func (c *Client) CreateDatasetSource(ctx context.Context, name string, body *Cre
 	return &out, nil
 }
 
+// CreateEnvironment calls POST /v1/environments.
+//
+// Register a versioned Harbor or sandbox environment bundle.
+func (c *Client) CreateEnvironment(ctx context.Context, body *CreateEnvironmentRequest, opts ...RequestOption) (*Environment, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "CreateEnvironment: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/environments", Body: body, Idempotent: true}
+	var out Environment
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // CreateEval calls POST /v1/evals.
 //
 // Queue an evaluation across models on a pinned dataset version (executed by the server).
@@ -301,6 +319,22 @@ func (c *Client) CreateUpload(ctx context.Context, body *CreateUploadRequest, op
 	}
 	spec := RequestSpec{Method: "POST", Path: "/v1/uploads", Body: body, Idempotent: true}
 	var out UploadTicket
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// DeleteEnvironment calls DELETE /v1/environments/{id}.
+//
+// Soft-delete a registered environment.
+func (c *Client) DeleteEnvironment(ctx context.Context, id string, opts ...RequestOption) (*DeleteEnvironmentResponse, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "DELETE", Path: "/v1/environments/" + p0}
+	var out DeleteEnvironmentResponse
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}
@@ -452,6 +486,28 @@ func (c *Client) GetDataset(ctx context.Context, name string, opts ...RequestOpt
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/datasets/" + p0}
 	var out Dataset
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetEnvironment calls GET /v1/environments/{id}.
+//
+// Get an environment by id (`env_...`) or `name@version` / `name@latest`.
+func (c *Client) GetEnvironment(ctx context.Context, id string, params *GetEnvironmentParams, opts ...RequestOption) (*Environment, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if params != nil {
+		if params.IncludeBundleURL != nil {
+			q.Add("include_bundle_url", FormatScalar(*params.IncludeBundleURL))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/environments/" + p0, Query: q}
+	var out Environment
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}
@@ -750,6 +806,33 @@ func (c *Client) ListDatasets(ctx context.Context, params *ListDatasetsParams, o
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/datasets", Query: q}
 	var out ListDatasetsResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListEnvironments calls GET /v1/environments.
+//
+// List registered environments (newest first).
+func (c *Client) ListEnvironments(ctx context.Context, params *ListEnvironmentsParams, opts ...RequestOption) (*ListEnvironmentsResponse, error) {
+	q := url.Values{}
+	if params != nil {
+		if params.Limit != nil {
+			q.Add("limit", FormatScalar(*params.Limit))
+		}
+		if params.Cursor != nil {
+			q.Add("cursor", FormatScalar(*params.Cursor))
+		}
+		if params.Name != nil {
+			q.Add("name", FormatScalar(*params.Name))
+		}
+		if params.Q != nil {
+			q.Add("q", FormatScalar(*params.Q))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/environments", Query: q}
+	var out ListEnvironmentsResponse
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

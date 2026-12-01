@@ -67,6 +67,7 @@ class Grad:
         """Low-level generated client: one method per API operation (an escape hatch)."""
         self.models = r.Models(self)
         self.datasets = r.Datasets(self)
+        self.environments = r.Environments(self)
         self.imports = r.Imports(self)
         self.runs = r.Runs(self)
         self.checkpoints = r.Checkpoints(self)

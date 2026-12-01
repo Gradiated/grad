@@ -73,6 +73,12 @@ export const runWorker = async (args: readonly string[]): Promise<void> => {
       env.GRAD_EVAL_TMP_MAX_GB !== undefined
         ? env.GRAD_EVAL_TMP_MAX_GB * 1e9
         : undefined,
+    sandboxd: env.GRAD_SANDBOX_URL
+      ? {
+          baseUrl: env.GRAD_SANDBOX_URL,
+          token: env.GRAD_SANDBOX_TOKEN,
+        }
+      : undefined,
   });
 
   log("info", "grad-server eval worker started", {

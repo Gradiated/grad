@@ -3,7 +3,8 @@
 use grad_sdk::{
     CreateOptions, EvalBaselineRef, EvalFilter, EvalGateInput, EvalGateResult, EvalGateRule,
     EvalOutput, EvalRubricItem, EvalRubricItemKind, EvalRun, EvalStatus, ListParams, Page,
-    PlanEvalRequest, PlanEvalResponse, WaitOptions,
+    PlanEvalRequest, PlanEvalResponse, PlanEvalResponseTaskSourceKind, RemoteEnvironmentOptions,
+    RemoteEnvironmentOptionsDriver, RemoteEnvironmentOptionsTools, WaitOptions,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -110,17 +111,45 @@ pub fn build_request(
         Some(p) => Some(load_rubric(p)?),
         None => None,
     };
+    if a.dataset.is_none() && a.environment.is_none() {
+        return Err(CliError::usage("specify either --dataset or --environment"));
+    }
+    let environment_options = if a.env_driver.is_some()
+        || a.env_max_turns.is_some()
+        || a.env_tools.is_some()
+        || a.env_harness_cmd.is_some()
+        || a.env_timeout_s.is_some()
+    {
+        let driver = a.env_driver.as_deref().map(|d| match d {
+            "docker" => RemoteEnvironmentOptionsDriver::Docker,
+            "kubernetes" => RemoteEnvironmentOptionsDriver::Kubernetes,
+            "firecracker" => RemoteEnvironmentOptionsDriver::Firecracker,
+            _ => RemoteEnvironmentOptionsDriver::Auto,
+        });
+        let tools = a.env_tools.as_deref().map(|t| match t {
+            "bash" => RemoteEnvironmentOptionsTools::Bash,
+            _ => RemoteEnvironmentOptionsTools::Coding,
+        });
+        Some(RemoteEnvironmentOptions {
+            driver,
+            max_turns: a.env_max_turns,
+            tools,
+            harness_cmd: a.env_harness_cmd.clone(),
+            timeout_s: a.env_timeout_s,
+        })
+    } else {
+        None
+    };
     Ok(PlanEvalRequest {
         name: a.name.clone(),
         models,
         baseline: a.baseline.clone(),
         baseline_eval,
         gate,
-        dataset: a
-            .dataset
-            .clone()
-            .ok_or_else(|| CliError::usage("--dataset is required"))?,
+        dataset: a.dataset.clone(),
         dataset_version: a.dataset_version,
+        environment: a.environment.clone(),
+        environment_options,
         rubric,
         samples: a.samples,
         temperature: in_range(a.temperature, "--temperature", 0.0, 2.0)?,
@@ -176,7 +205,16 @@ async fn resolve_baseline_eval(c: &grad_sdk::Client, raw: &str) -> CliResult<Eva
 }
 
 fn print_plan(out: &Out, p: &PlanEvalResponse) {
-    out.line(format!("Eval plan (dataset version {})", p.dataset_version));
+    if p.task_source_kind == PlanEvalResponseTaskSourceKind::Environment {
+        let label = p
+            .environment_ref
+            .as_deref()
+            .or(p.environment_id.as_deref())
+            .unwrap_or("environment");
+        out.line(format!("Eval plan (environment {})", label));
+    } else {
+        out.line(format!("Eval plan (dataset version {})", p.dataset_version));
+    }
     out.kv(&[
         ("tasks", thousands(p.estimated_tasks)),
         ("model calls", thousands(p.estimated_model_calls)),

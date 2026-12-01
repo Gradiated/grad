@@ -34,6 +34,8 @@ const EndpointShape = {
   GRAD_INFERENCE_API_KEY: optionalString,
   GRAD_JUDGE_BASE_URL: optionalString,
   GRAD_JUDGE_API_KEY: optionalString,
+  GRAD_SANDBOX_URL: optionalString,
+  GRAD_SANDBOX_TOKEN: optionalString,
 };
 
 type EndpointEnv = {
@@ -241,6 +243,8 @@ export interface ServerEnvironment extends RawEnvironment {
   uiEnabled: boolean;
   /** GRAD_INFERENCE_BASE_URL is set: evals can be created (eval workers call it). */
   inferenceConfigured: boolean;
+  /** GRAD_SANDBOX_URL is set: remote environment evals can be created (eval workers call grad-sandboxd). */
+  sandboxConfigured: boolean;
   warnings: string[];
 }
 
@@ -440,6 +444,7 @@ export const parseServerEnvironment = (
     inferenceConfigured:
       endpoints.inferenceBaseUrl !== undefined ||
       env.GRAD_CLOUD_GATEWAY_URL !== undefined,
+    sandboxConfigured: env.GRAD_SANDBOX_URL !== undefined,
     warnings,
   };
 };

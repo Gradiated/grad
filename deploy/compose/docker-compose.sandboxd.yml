@@ -6,6 +6,16 @@
 #   docker compose -f deploy/compose/docker-compose.sandboxd.yml up -d
 
 services:
+  grad-server:
+    environment:
+      GRAD_SANDBOX_URL: "http://grad-sandboxd:8790"
+      GRAD_SANDBOX_TOKEN: "${GRAD_SANDBOX_TOKEN:-}"
+
+  grad-eval-worker:
+    environment:
+      GRAD_SANDBOX_URL: "http://grad-sandboxd:8790"
+      GRAD_SANDBOX_TOKEN: "${GRAD_SANDBOX_TOKEN:-}"
+
   grad-sandboxd:
     build:
       context: ../../server/sandboxd

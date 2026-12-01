@@ -2214,3 +2214,220 @@ impl Media<'_> {
         get(self.c, Req::get(format!("/v1/media/{}", seg(id)))).await
     }
 }
+
+/// Filters for [`Environments::list`].
+#[derive(Debug, Clone, Default)]
+pub struct EnvironmentFilter {
+    pub name: Option<String>,
+    pub q: Option<String>,
+}
+
+impl EnvironmentFilter {
+    fn query(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Some(n) = &self.name {
+            out.push(("name".into(), n.clone()));
+        }
+        if let Some(q) = &self.q {
+            out.push(("q".into(), q.clone()));
+        }
+        out
+    }
+}
+
+/// Versioned Harbor and sandbox environments (`POST/GET/DELETE /v1/environments`).
+#[derive(Clone, Copy)]
+pub struct Environments<'c> {
+    pub(crate) c: &'c Client,
+}
+
+impl Environments<'_> {
+    /// Register a new environment bundle (`POST /v1/environments`).
+    pub async fn create(&self, req: &CreateEnvironmentRequest) -> Result<Environment> {
+        let body = serde_json::to_value(req).map_err(crate::enc)?;
+        get(self.c, Req::post("/v1/environments").json(body)).await
+    }
+
+    /// List registered environments, newest first (one page).
+    pub async fn list(&self, f: &EnvironmentFilter, p: &ListParams) -> Result<Page<Environment>> {
+        get(
+            self.c,
+            Req::get("/v1/environments")
+                .query(f.query())
+                .query(p.query()),
+        )
+        .await
+    }
+
+    /// Every registered environment matching `f`, newest first (all pages, bounded).
+    pub async fn list_all(&self, f: &EnvironmentFilter) -> Result<Vec<Environment>> {
+        collect_all(
+            self.c,
+            "/v1/environments",
+            LIST_ENVIRONMENTS_LIMIT_MAX,
+            f.query(),
+        )
+        .await
+    }
+
+    /// Fetch an environment by `env_...` id, `name@version`, or `name@latest`.
+    pub async fn get(&self, reference: &str, include_bundle_url: bool) -> Result<Environment> {
+        check_path_param("environment reference", reference)?;
+        let mut req = Req::get(format!("/v1/environments/{}", seg(reference)));
+        if include_bundle_url {
+            req = req.param("include_bundle_url", "true");
+        }
+        get(self.c, req).await
+    }
+
+    /// Soft-delete an environment by id or `name@version`.
+    pub async fn delete(&self, reference: &str) -> Result<DeleteEnvironmentResponse> {
+        check_path_param("environment reference", reference)?;
+        get(
+            self.c,
+            Req::new(
+                Method::DELETE,
+                format!("/v1/environments/{}", seg(reference)),
+            ),
+        )
+        .await
+    }
+}
+
+const ENV_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "__pycache__",
+    ".venv",
+    ".pytest_cache",
+    "node_modules",
+    ".mypy_cache",
+];
+
+const MAX_ENV_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Safely pack a local environment directory (or read an existing `.tar.gz`) into a deterministic
+/// `.tar.gz` byte buffer, skipping VCS/cache directories and rejecting escaping symlinks.
+pub fn pack_environment_dir(path: &Path) -> Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| Error::io(path, e))?;
+    if meta.is_file() {
+        let name = path.to_string_lossy();
+        if !name.ends_with(".tar.gz") && !name.ends_with(".tgz") {
+            return Err(Error::InvalidInput(format!(
+                "{} is a file but not a .tar.gz archive",
+                path.display()
+            )));
+        }
+        let raw = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+        if raw.len() > MAX_ENV_BUNDLE_BYTES {
+            return Err(Error::InvalidInput(format!(
+                "environment bundle {} exceeds {} bytes",
+                path.display(),
+                MAX_ENV_BUNDLE_BYTES
+            )));
+        }
+        return Ok(raw);
+    }
+    if !meta.is_dir() {
+        return Err(Error::InvalidInput(format!(
+            "{} is not a file or directory",
+            path.display()
+        )));
+    }
+
+    let root = std::fs::canonicalize(path).map_err(|e| Error::io(path, e))?;
+    let mut files = Vec::new();
+    collect_env_files(&root, &root, &mut files)?;
+    if files.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "{} contains no files to pack",
+            path.display()
+        )));
+    }
+    files.sort();
+
+    let mut buf = Vec::new();
+    {
+        let gz = flate2::write::GzEncoder::new(&mut buf, flate2::Compression::default());
+        let mut tar = tar::Builder::new(gz);
+        for rel in &files {
+            let src = root.join(rel);
+            let mut f = std::fs::File::open(&src).map_err(|e| Error::io(&src, e))?;
+            let len = f.metadata().map_err(|e| Error::io(&src, e))?.len();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(len);
+            let mode = if rel.ends_with(".sh") { 0o755 } else { 0o644 };
+            header.set_mode(mode);
+            header.set_mtime(0);
+            header.set_entry_type(tar::EntryType::Regular);
+            tar.append_data(&mut header, rel, &mut f)
+                .map_err(|e| Error::io(&src, e))?;
+        }
+        tar.into_inner()
+            .and_then(|gz| gz.finish())
+            .map_err(|e| Error::io(path, e))?;
+    }
+    if buf.len() > MAX_ENV_BUNDLE_BYTES {
+        return Err(Error::InvalidInput(format!(
+            "packed environment bundle ({} bytes) exceeds {} byte limit",
+            buf.len(),
+            MAX_ENV_BUNDLE_BYTES
+        )));
+    }
+    Ok(buf)
+}
+
+fn collect_env_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| Error::io(dir, e))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| Error::io(dir, e))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| Error::io(&path, e))?;
+        if kind.is_dir() && ENV_SKIP_DIRS.contains(&name_str.as_ref()) {
+            continue;
+        }
+        if kind.is_symlink() {
+            let resolved = std::fs::canonicalize(&path).map_err(|_| {
+                Error::InvalidInput(format!(
+                    "symlink {} cannot be resolved safely inside {}",
+                    path.display(),
+                    root.display()
+                ))
+            })?;
+            if !resolved.starts_with(root) {
+                return Err(Error::InvalidInput(format!(
+                    "symlink {} escapes environment root {}",
+                    path.display(),
+                    root.display()
+                )));
+            }
+            if resolved.is_file() {
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                out.push(
+                    rel.components()
+                        .map(|c| c.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                );
+            }
+            continue;
+        }
+        if kind.is_dir() {
+            collect_env_files(root, &path, out)?;
+        } else if kind.is_file() {
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            out.push(
+                rel.components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            );
+        }
+    }
+    Ok(())
+}

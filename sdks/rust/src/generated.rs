@@ -417,6 +417,24 @@ pub struct CreateArtifactImportRequest {
     pub name: Option<String>,
 }
 
+/// Generated from the OpenAPI schema `CreateEnvironmentRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CreateEnvironmentRequest {
+    /// Environment name slug (unique per workspace with version).
+    pub name: String,
+    /// Optional version tag; auto-increments `v1`, `v2`, ... when omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<EnvironmentFormat>,
+    /// Base64-encoded gzipped tar archive of the environment directory (max 64 MiB decoded).
+    pub bundle_tar_gz_b64: String,
+    /// Optional default sandbox spec overrides (cpus, memory_mb, network, env, workdir, etc.).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_spec: Option<BTreeMap<String, Value>>,
+}
+
 /// Generated from the OpenAPI schema `CreateImportRequest`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -600,6 +618,56 @@ string_enum! {
     }
 }
 
+/// Generated from the OpenAPI schema `DeleteEnvironmentResponse`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeleteEnvironmentResponse {
+    pub id: String,
+    pub deleted: bool,
+}
+
+/// Generated from the OpenAPI schema `Environment`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Environment {
+    /// Environment id (`env_` and 24 hex characters).
+    pub id: String,
+    pub workspace_id: String,
+    pub name: String,
+    pub version: String,
+    pub format: EnvironmentFormat,
+    pub bundle_sha256: String,
+    pub bundle_bytes: i64,
+    pub task_count: i64,
+    pub tasks_meta: Vec<EnvironmentTaskMeta>,
+    pub default_spec: BTreeMap<String, Value>,
+    pub requires_compose: bool,
+    pub created_at: String,
+    /// Short-lived presigned bundle download URL (returned only when `include_bundle_url=true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_url: Option<String>,
+}
+
+string_enum! {
+    /// Environment bundle format: `harbor` (Harbor task or benchmark suite) or `sandbox` (Dockerfile/Compose workspace).
+    EnvironmentFormat {
+        Harbor => "harbor",
+        Sandbox => "sandbox",
+    }
+}
+
+/// Generated from the OpenAPI schema `EnvironmentTaskMeta`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnvironmentTaskMeta {
+    pub name: String,
+    pub instruction_summary: String,
+    pub timeout_s: f64,
+    pub cpus: f64,
+    pub memory_mb: i64,
+    pub requires_compose: bool,
+}
+
 /// Generated from the OpenAPI schema `EvalBaselineRef`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -654,11 +722,12 @@ string_enum! {
 }
 
 string_enum! {
-    /// `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`.
+    /// `eval` generates outputs from `models`; `score` (`dataset.score()`) grades each record's own output (model `record`) and writes the scores to the dataset's next version; `env` is a client-driven agent evaluation whose rollouts post outputs via `/outputs` and `/complete`; `remote_env` executes registered environment bundles server-side against `grad-sandboxd`.
     EvalMode {
         Eval => "eval",
         Score => "score",
         Env => "env",
+        RemoteEnv => "remote_env",
     }
 }
 
@@ -952,6 +1021,12 @@ pub struct EvalRun {
     pub baseline: Option<String>,
     pub baseline_eval: Option<EvalBaselineRef>,
     pub env: Option<EvalEnvConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_options: Option<RemoteEnvironmentOptions>,
     pub gate: Option<EvalGateResult>,
     pub task_source: EvalRunTaskSource,
     pub rubric: Vec<EvalRubricItem>,
@@ -1004,12 +1079,17 @@ pub struct EvalRunTaskSource {
     pub kind: EvalRunTaskSourceKind,
     pub dataset: String,
     pub version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_ref: Option<String>,
 }
 
 string_enum! {
     /// Allowed values of `EvalRunTaskSourceKind`.
     EvalRunTaskSourceKind {
         Dataset => "dataset",
+        Environment => "environment",
     }
 }
 
@@ -1549,11 +1629,17 @@ pub struct PlanEvalRequest {
     pub gate: Option<EvalGateInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<EvalEnvConfig>,
-    /// The dataset whose records are the tasks.
-    pub dataset: String,
+    /// The dataset whose records are the tasks. Mutually exclusive with `environment`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<String>,
     /// The version to evaluate. Default: the current one, pinned when the eval is created.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dataset_version: Option<i64>,
+    /// Registered environment (`env_...` id, `name@version`, or `name@latest`) for server-side remote sandbox execution. Mutually exclusive with `dataset`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_options: Option<RemoteEnvironmentOptions>,
     /// Default: the dataset's own rubric (a benchmark's answer check), else a non_empty validator.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rubric: Option<Vec<EvalRubricItem>>,
@@ -1580,6 +1666,10 @@ pub struct PlanEvalRequest {
 pub struct PlanEvalResponse {
     pub task_source_kind: PlanEvalResponseTaskSourceKind,
     pub dataset_version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_ref: Option<String>,
     pub estimated_tasks: i64,
     pub estimated_model_calls: i64,
     pub estimated_judge_calls: i64,
@@ -1594,6 +1684,7 @@ string_enum! {
     /// Allowed values of `PlanEvalResponseTaskSourceKind`.
     PlanEvalResponseTaskSourceKind {
         Dataset => "dataset",
+        Environment => "environment",
     }
 }
 
@@ -1892,6 +1983,45 @@ string_enum! {
     RecipeSpecTrainOn {
         Last => "last",
         AllAssistant => "all_assistant",
+    }
+}
+
+/// Generated from the OpenAPI schema `RemoteEnvironmentOptions`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteEnvironmentOptions {
+    /// Sandbox daemon driver (`auto`, `docker`, `kubernetes`, `firecracker`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver: Option<RemoteEnvironmentOptionsDriver>,
+    /// Maximum multi-turn tool iterations per task rollout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<i64>,
+    /// Built-in agent tool profile: `coding` (bash + file/search tools) or `bash` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<RemoteEnvironmentOptionsTools>,
+    /// Optional external agent harness command executed inside the sandbox instead of the built-in tool loop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness_cmd: Option<String>,
+    /// Per-task rollout timeout override in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<i64>,
+}
+
+string_enum! {
+    /// Sandbox daemon driver (`auto`, `docker`, `kubernetes`, `firecracker`).
+    RemoteEnvironmentOptionsDriver {
+        Auto => "auto",
+        Docker => "docker",
+        Kubernetes => "kubernetes",
+        Firecracker => "firecracker",
+    }
+}
+
+string_enum! {
+    /// Built-in agent tool profile: `coding` (bash + file/search tools) or `bash` only.
+    RemoteEnvironmentOptionsTools {
+        Coding => "coding",
+        Bash => "bash",
     }
 }
 
@@ -3159,6 +3289,8 @@ pub const LIST_ARTIFACTS_LIMIT_MAX: u32 = 200;
 pub const LIST_DATASET_RECORDS_LIMIT_MAX: u32 = 1000;
 /// Largest `limit` accepted by `list_datasets` (the server clamps larger values).
 pub const LIST_DATASETS_LIMIT_MAX: u32 = 200;
+/// Largest `limit` accepted by `list_environments` (the server clamps larger values).
+pub const LIST_ENVIRONMENTS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_eval_failures` (the server clamps larger values).
 pub const LIST_EVAL_FAILURES_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_eval_outputs` (the server clamps larger values).

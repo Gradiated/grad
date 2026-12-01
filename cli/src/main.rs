@@ -24,6 +24,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Config { action } => auth::config(ctx, action),
         Command::Models { action } => data::models(ctx, action).await,
         Command::Datasets { action } => data::datasets(ctx, action).await,
+        Command::Envs { action } => envs::envs(ctx, action).await,
         Command::Import(a) => data::import(ctx, a).await,
         Command::Imports { action } => data::imports(ctx, action).await,
         Command::Render(a) => data::render(ctx, a).await,

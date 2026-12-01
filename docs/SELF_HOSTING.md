@@ -108,6 +108,7 @@ Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror i
 | `GRAD_CONSOLE_URL` | none | Optional base URL used to populate `console_url` links on API responses. |
 | `GRAD_CORS_ORIGINS` | none (CORS off) | Comma-separated allowed browser origins for `/v1` (bearer tokens only). |
 | `GRAD_SECRETS_KMS_KEY_ID` | none | AWS KMS key ID/ARN/alias for envelope-encrypting workspace secrets ([CLOUD_MODE.md](CLOUD_MODE.md#secrets-on-kms)). |
+| `GRAD_SANDBOX_URL`, `GRAD_SANDBOX_TOKEN` | none | Optional `grad-sandboxd` daemon URL and bearer token for remote environment evals (`POST /v1/evals` with `environment` returns `501 sandbox_unavailable` when unset). |
 | `UI_DIR` | the image's `/app/ui` | Override path to built Web UI static assets. |
 
 ### Queue fairness
@@ -160,6 +161,7 @@ Every upload uses checksum-bound presigned PUTs (`Content-Length` + `x-amz-check
 | `artifacts/<workspace>/<sha256>` | Immutable released bundles (trained, promoted, uploaded, imported) | Kept for the life of the workspace |
 | `ws/<workspace>/jobs/<job>/<attempt>/<sha256>` | Checkpoints and staged import parts | Checkpoint retention / `ORPHAN_BLOB_DAYS` |
 | `ws/<workspace>/datasets/...` | Versioned `.jsonl.gz` dataset parts | Kept |
+| `ws/<workspace>/environments/<id>/bundle.tar.gz` | Immutable versioned Harbor / sandbox environment bundles | Kept while environment is active |
 | `uploads/<workspace>/<sha256>` | Staged dataset and artifact uploads | Swept after 7 days |
 
 Serving stacks only need read-only access to the `artifacts/` prefix. For artifact uploads and `hf://` imports, import workers fetch only the base model's `config.json` (respecting `GRAD_MODEL_PATHS`, `GRAD_MODELS_MIRROR`, `HF_ENDPOINT`, and `HF_HUB_OFFLINE`).
@@ -179,6 +181,7 @@ node dist/main.js worker --kinds eval
 | `TRAINER_API_KEY` | none | Fallback static worker key scoped to `eval`. |
 | `GRAD_INFERENCE_BASE_URL`, `GRAD_INFERENCE_API_KEY` | none | OpenAI-compatible endpoint for models under eval (receives `X-Grad-Workspace` header). |
 | `GRAD_JUDGE_BASE_URL`, `GRAD_JUDGE_API_KEY` | inference endpoint | OpenAI-compatible endpoint for `Judge` rubric items. |
+| `GRAD_SANDBOX_URL`, `GRAD_SANDBOX_TOKEN` | none | Optional `grad-sandboxd` daemon URL and bearer token for server-side remote environment evals (`mode="remote_env"`). |
 | `EVAL_CONCURRENCY` | `8` | Max concurrent model/judge calls per worker. |
 | `GRAD_EVAL_CAPACITY_WAIT_SECONDS` | `720` | Max seconds a call waits in place on `503 capacity_unavailable` or `429` before failing the eval. |
 | `GRAD_EVAL_TMP_MAX_GB` | none | Max temp disk (GB) for staging a dataset version (Helm sets `evals.tmpSizeGb`, default `20`). |
@@ -207,6 +210,7 @@ kubectl -n grad create secret generic grad \
 | `admin-api-key-hash` | API | SHA-256 hex of bootstrap admin key (`AUTH_MODE=api_key`) |
 | `secrets-key` | API | Base64 32-byte `GRAD_SECRETS_KEY` |
 | `inference-api-key`, `judge-api-key` | Eval workers | API keys for `evals.inferenceBaseUrl` / `evals.judgeBaseUrl` |
+| `sandboxd-token` | API, eval workers, `sandboxd` | Optional bearer token (`GRAD_SANDBOX_TOKEN`) when `sandboxd.enabled=true` or `sandboxd.externalUrl` is set |
 | `redis-url` | API | Optional Valkey/Redis URL for multi-replica trainer streaming |
 | `metrics-token` | API, Prometheus, KEDA | Bearer token when `metrics.requireToken=true` |
 | `trainer-api-key`, `trainer-keys-json` | API, workers | Static worker auth only (`workers.auth=static`) |

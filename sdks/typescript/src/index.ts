@@ -48,6 +48,13 @@ export {
   type PendingImport,
   type PushOptions,
 } from "./resources/datasets.js";
+export {
+  Environment,
+  EnvironmentsResource,
+  type EnvironmentGetOptions,
+  type EnvironmentListOptions,
+  type EnvironmentRef,
+} from "./resources/environments.js";
 export { DatasetScoring, Eval, EvalFailures, EvalsResource, type PendingScoring, TERMINAL_EVAL_STATUSES, type EvalParams, type EvalWaitOptions, type PendingEval } from "./resources/evals.js";
 export { KeysResource, MediaResource, ModelsResource, UsageResource } from "./resources/misc.js";
 export type { BaseModel, UsageBound, UsageListOptions, UsagePeriod } from "./resources/misc.js";
@@ -121,6 +128,7 @@ export {
   LIST_ARTIFACTS_LIMIT_MAX,
   LIST_DATASET_RECORDS_LIMIT_MAX,
   LIST_DATASETS_LIMIT_MAX,
+  LIST_ENVIRONMENTS_LIMIT_MAX,
   LIST_EVAL_FAILURES_LIMIT_MAX,
   LIST_EVAL_OUTPUTS_LIMIT_MAX,
   LIST_EVAL_RESULTS_LIMIT_MAX,
@@ -143,7 +151,11 @@ export type {
   ClientEvalOutputInput,
   CreatedApiKey,
   ArtifactProvenance,
+  CreateEnvironmentRequest,
   DatasetRecord,
+  DeleteEnvironmentResponse,
+  EnvironmentFormat,
+  EnvironmentTaskMeta,
   EvalBaselineRef,
   EvalEnvConfig,
   EvalGateInput,
@@ -170,6 +182,7 @@ export type {
   PhaseEvent,
   PlanEvalResponse,
   RecipeSpec,
+  RemoteEnvironmentOptions,
   ResolvedRunConfig,
   RouterParetoSummary,
   RunCounts,
