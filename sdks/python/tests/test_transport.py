@@ -478,10 +478,10 @@ class ActionableHintsAndReprTests(unittest.TestCase):
 
         wire.push_dataset_records.side_effect = fake_push
         transport = mock.Mock(timeout=30.0)
-        client = mock.Mock(_transport=transport)
+        client = mock.Mock(_transport=transport, _wire=wire)
         from grad._resources import Datasets
 
-        ds_res = Datasets(client, wire)
+        ds_res = Datasets(client)
         recs = [{"messages": [{"role": "user", "content": f"q{i}"}]} for i in range(3)]
         ds = ds_res.push("legacy-ds", recs, chunk_size=1, metadata={"env": "test"}, idempotency_key="ik1")
         self.assertEqual(ds.name, "legacy-ds")
