@@ -782,7 +782,7 @@ describe("datasets, evals, usage, health", () => {
     expect(location.search).toContain("by=model");
 
     await type(container.querySelector("#usage-from"), "2026-10-01");
-    await waitFor(() => expect(asked().some((p) => p === "/v1/usage?limit=25&from=2026-10-01&to=2026-11-30")).toBe(true));
+    await waitFor(() => expect(asked().some((p) => p === `/v1/usage?limit=25&from=2026-10-01&to=${presets().month.to}`)).toBe(true));
     expect(container.textContent).toContain("Custom");
     await click(byText(container, "button", /^Last month$/));
     const last = presets()["last-month"];
