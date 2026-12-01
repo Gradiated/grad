@@ -899,7 +899,10 @@ export const runRemoteEnvRollout = async (
 
     // Anti-cheating holdback: upload `tests/` ONLY AFTER the model rollout ends.
     if (task.testsFiles.size > 0) {
-      const testsArchive = await packTarGz(task.testsFiles, task.testsFileModes);
+      const testsArchive = await packTarGz(
+        task.testsFiles,
+        task.testsFileModes,
+      );
       await sandbox.uploadArchive(sandboxId, "/tests", testsArchive);
     }
 
