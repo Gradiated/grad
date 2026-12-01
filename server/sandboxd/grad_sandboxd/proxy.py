@@ -11,14 +11,16 @@ from __future__ import annotations
 import asyncio
 import hmac
 import ipaddress
+import json
 import logging
 import os
+import posixpath
 import secrets
 import socket
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -83,6 +85,91 @@ def _default_resolve_host(hostname: str) -> list[str]:
 
 
 @dataclass(frozen=True)
+class ValidatedTarget:
+    """SSRF-validated upstream target pinned to a single resolved IP address."""
+
+    url: str
+    scheme: str
+    hostname: str
+    port: int | None
+    pinned_ip: str
+    base_path: str
+
+    @property
+    def host_header(self) -> str:
+        host = f"[{self.hostname}]" if ":" in self.hostname else self.hostname
+        if self.port is not None:
+            return f"{host}:{self.port}"
+        return host
+
+    def build_pinned_url(self, path_and_query: str) -> str:
+        ip_host = f"[{self.pinned_ip}]" if ":" in self.pinned_ip else self.pinned_ip
+        netloc = f"{ip_host}:{self.port}" if self.port is not None else ip_host
+        return f"{self.scheme}://{netloc}{path_and_query}"
+
+
+def _resolve_forward_path(base_path: str, forward_path: str) -> str:
+    """Normalize ``forward_path`` under ``base_path``, rejecting traversal escaping ``base_path``."""
+    if "\x00" in forward_path or "\\" in forward_path:
+        raise ValueError("Proxy request path contains disallowed characters")
+    if (
+        forward_path.startswith("http://")
+        or forward_path.startswith("https://")
+        or forward_path.startswith("//")
+    ):
+        raise ValueError("Absolute proxy URIs not allowed")
+
+    raw_path, has_query, raw_query = forward_path.partition("?")
+    clean_base = base_path.rstrip("/")
+    if clean_base and not clean_base.startswith("/"):
+        clean_base = "/" + clean_base
+
+    if not raw_path:
+        joined = clean_base or "/"
+        return f"{joined}?{raw_query}" if has_query else joined
+
+    trailing_slash = raw_path.endswith("/")
+    resolved_segments: list[str] = []
+    for raw_seg in raw_path.split("/"):
+        decoded_once = unquote(raw_seg)
+        decoded_twice = unquote(decoded_once)
+        if "\x00" in decoded_once or "\\" in decoded_once or "\\" in decoded_twice:
+            raise ValueError("Proxy request path contains disallowed characters")
+        if raw_seg in ("", ".") or decoded_once == ".":
+            continue
+        if raw_seg == ".." or decoded_once == ".." or decoded_twice == "..":
+            if not resolved_segments:
+                raise ValueError("Path traversal escapes proxy target base path")
+            resolved_segments.pop()
+            continue
+        if "/" in decoded_once or "/" in decoded_twice:
+            # Guard against encoded slash + dot-dot smuggling such as %2e%2e%2f
+            sub_parts = decoded_twice.split("/")
+            if any(part == ".." for part in sub_parts):
+                raise ValueError("Path traversal escapes proxy target base path")
+        resolved_segments.append(raw_seg)
+
+    if resolved_segments:
+        rel_joined = "/".join(resolved_segments)
+        joined = f"{clean_base}/{rel_joined}" if clean_base else f"/{rel_joined}"
+        if trailing_slash:
+            joined += "/"
+    else:
+        if clean_base:
+            joined = f"{clean_base}/" if trailing_slash else clean_base
+        else:
+            joined = "/"
+
+    # Final containment check on normalized POSIX path
+    norm_base = posixpath.normpath(clean_base or "/")
+    norm_joined = posixpath.normpath(unquote(joined))
+    if norm_base != "/" and norm_joined != norm_base and not norm_joined.startswith(norm_base + "/"):
+        raise ValueError("Path traversal escapes proxy target base path")
+
+    return f"{joined}?{raw_query}" if has_query else joined
+
+
+@dataclass(frozen=True)
 class SSRFPolicy:
     """Configurable SSRF policy for proxy target URLs."""
 
@@ -118,7 +205,7 @@ class SSRFPolicy:
             return addr.ipv4_mapped
         return addr
 
-    def validate_url(self, target_url: str) -> str:
+    def validate_url(self, target_url: str) -> ValidatedTarget:
         parsed = urlsplit(target_url)
         if parsed.scheme not in ("http", "https"):
             raise SSRFBlockedError(f"Unsupported proxy target scheme: {parsed.scheme!r}")
@@ -165,7 +252,14 @@ class SSRFPolicy:
                         f"Proxy target {hostname!r} resolves to private/loopback address {ip}"
                     )
 
-        return target_url
+        return ValidatedTarget(
+            url=target_url,
+            scheme=parsed.scheme,
+            hostname=hostname,
+            port=parsed.port,
+            pinned_ip=str(resolved_ips[0]),
+            base_path=parsed.path.rstrip("/"),
+        )
 
 
 @dataclass
@@ -235,13 +329,13 @@ class ProxyManager:
         target_url: str,
         token: str | None = None,
     ) -> ProxyRoute:
-        validated_url = self.policy.validate_url(target_url)
+        validated = self.policy.validate_url(target_url)
         route_id = f"prx_{secrets.token_hex(8)}"
         route_secret = secrets.token_urlsafe(24)
         route = ProxyRoute(
             route_id=route_id,
             sandbox_id=sandbox_id,
-            target_url=validated_url.rstrip("/"),
+            target_url=validated.url.rstrip("/"),
             token=token,
             route_secret=route_secret,
         )
@@ -385,6 +479,7 @@ class ProxyManager:
         *,
         bound_route: ProxyRoute | None,
     ) -> None:
+        headers_sent = False
         try:
             req = await self._read_http_request(reader)
             if req is None:
@@ -426,67 +521,156 @@ class ProxyManager:
                     )
                     return
 
-            # Re-validate target on each request to defend against DNS rebinding.
+            # Re-validate target on each request and pin the resolved IP to prevent DNS rebinding.
             try:
-                self.policy.validate_url(route.target_url)
+                validated = self.policy.validate_url(route.target_url)
             except SSRFBlockedError as exc:
-                payload = f'{{"error":{{"code":"ssrf_blocked","message":"{exc.message}"}}}}'.encode()
+                payload = json.dumps(
+                    {"error": {"code": "ssrf_blocked", "message": exc.message}}
+                ).encode("utf-8")
                 await self._write_http_response(
                     writer, 403, "Forbidden", {"Content-Type": "application/json"}, payload
                 )
                 return
 
-            if forward_path.startswith("http://") or forward_path.startswith("https://"):
+            try:
+                path_and_query = _resolve_forward_path(validated.base_path, forward_path)
+            except ValueError as exc:
+                payload = json.dumps(
+                    {"error": {"code": "bad_request", "message": str(exc)}}
+                ).encode("utf-8")
                 await self._write_http_response(
-                    writer, 400, "Bad Request", {"Content-Type": "application/json"},
-                    b'{"error":{"code":"bad_request","message":"Absolute proxy URIs not allowed"}}',
+                    writer, 400, "Bad Request", {"Content-Type": "application/json"}, payload
                 )
                 return
 
-            if forward_path:
-                upstream_url = urljoin(route.target_url + "/", forward_path.lstrip("/"))
-            else:
-                upstream_url = route.target_url
+            upstream_url = validated.build_pinned_url(path_and_query)
 
             forward_headers = {
                 k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP_HEADERS
             }
+            forward_headers["host"] = validated.host_header
             if route.token:
                 forward_headers["authorization"] = f"Bearer {route.token}"
 
-            upstream_resp = await self._http_client.request(
+            extensions = (
+                {"sni_hostname": validated.hostname}
+                if validated.scheme == "https"
+                else None
+            )
+
+            async with self._http_client.stream(
                 method=method,
                 url=upstream_url,
                 headers=forward_headers,
                 content=body if body else None,
-            )
+                extensions=extensions,
+            ) as upstream_resp:
+                status_code = upstream_resp.status_code
+                reason = upstream_resp.reason_phrase or "OK"
+                no_body = (
+                    method == "HEAD"
+                    or status_code in (204, 304)
+                    or 100 <= status_code < 200
+                )
 
-            await self._write_http_response(
-                writer,
-                upstream_resp.status_code,
-                upstream_resp.reason_phrase or "OK",
-                dict(upstream_resp.headers),
-                upstream_resp.content,
-            )
+                raw_cl = upstream_resp.headers.get("content-length")
+                has_te = "transfer-encoding" in upstream_resp.headers
+                parsed_cl: int | None = None
+                if raw_cl is not None and not has_te:
+                    try:
+                        val = int(raw_cl.strip())
+                        if val >= 0:
+                            parsed_cl = val
+                    except ValueError:
+                        parsed_cl = None
+
+                if parsed_cl is not None and parsed_cl > self.max_body_bytes:
+                    payload = json.dumps(
+                        {
+                            "error": {
+                                "code": "proxy_error",
+                                "message": "Upstream response exceeds proxy body limit",
+                            }
+                        }
+                    ).encode("utf-8")
+                    await self._write_http_response(
+                        writer, 502, "Bad Gateway", {"Content-Type": "application/json"}, payload
+                    )
+                    return
+
+                resp_lines = [f"HTTP/1.1 {status_code} {reason}"]
+                for k, v in upstream_resp.headers.multi_items():
+                    if k.lower() in HOP_BY_HOP_HEADERS:
+                        continue
+                    resp_lines.append(f"{k}: {v}")
+
+                use_chunked = (not no_body) and (parsed_cl is None)
+                if parsed_cl is not None:
+                    resp_lines.append(f"Content-Length: {parsed_cl}")
+                elif use_chunked:
+                    resp_lines.append("Transfer-Encoding: chunked")
+                resp_lines.append("Connection: close")
+
+                writer.write(("\r\n".join(resp_lines) + "\r\n\r\n").encode("latin-1"))
+                headers_sent = True
+                await writer.drain()
+
+                if no_body:
+                    return
+
+                total_bytes = 0
+                exceeded = False
+                if upstream_resp.is_stream_consumed:
+                    raw_body = upstream_resp.content
+                    if len(raw_body) > self.max_body_bytes:
+                        exceeded = True
+                    elif raw_body:
+                        if use_chunked:
+                            writer.write(
+                                f"{len(raw_body):x}\r\n".encode("ascii") + raw_body + b"\r\n"
+                            )
+                        else:
+                            writer.write(raw_body)
+                        await writer.drain()
+                else:
+                    async for chunk in upstream_resp.aiter_raw():
+                        if not chunk:
+                            continue
+                        total_bytes += len(chunk)
+                        if total_bytes > self.max_body_bytes:
+                            exceeded = True
+                            break
+                        if use_chunked:
+                            writer.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                        else:
+                            writer.write(chunk)
+                        await writer.drain()
+
+                if use_chunked and not exceeded:
+                    writer.write(b"0\r\n\r\n")
+                    await writer.drain()
         except asyncio.IncompleteReadError:
             pass
         except asyncio.TimeoutError:
-            try:
-                await self._write_http_response(
-                    writer, 504, "Gateway Timeout", {"Content-Type": "application/json"},
-                    b'{"error":{"code":"timeout","message":"Proxy upstream timed out"}}',
-                )
-            except OSError:
-                pass
+            if not headers_sent:
+                try:
+                    await self._write_http_response(
+                        writer, 504, "Gateway Timeout", {"Content-Type": "application/json"},
+                        b'{"error":{"code":"timeout","message":"Proxy upstream timed out"}}',
+                    )
+                except OSError:
+                    pass
         except Exception as exc:
             logger.warning("Sandbox proxy error: %s", exc)
-            try:
-                await self._write_http_response(
-                    writer, 502, "Bad Gateway", {"Content-Type": "application/json"},
-                    b'{"error":{"code":"proxy_error","message":"Upstream request failed"}}',
-                )
-            except OSError:
-                pass
+            if not headers_sent:
+                try:
+                    await self._write_http_response(
+                        writer, 502, "Bad Gateway", {"Content-Type": "application/json"},
+                        b'{"error":{"code":"proxy_error","message":"Upstream request failed"}}',
+                    )
+                except OSError:
+                    pass
         finally:
             try:
                 writer.close()

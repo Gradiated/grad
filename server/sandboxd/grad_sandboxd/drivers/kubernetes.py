@@ -122,6 +122,7 @@ def build_pod_manifest(
         num_services = max(1, len(service_names))
         per_cpu_m = max(100, int((spec.cpu * 1000) / num_services))
         per_mem_mi = max(64, int(spec.memory_mb / num_services))
+        per_disk_mi = max(256, int(spec.disk_mb / num_services))
 
         for svc_name, svc_cfg in services.items():
             cfg = svc_cfg or {}
@@ -140,10 +141,16 @@ def build_pod_manifest(
                 "env": [{"name": k, "value": v} for k, v in svc_env.items()],
                 "resources": {
                     "requests": {"cpu": f"{max(50, per_cpu_m // 2)}m", "memory": f"{max(64, per_mem_mi // 2)}Mi"},
-                    "limits": {"cpu": f"{per_cpu_m}m", "memory": f"{per_mem_mi}Mi"},
+                    "limits": {
+                        "cpu": f"{per_cpu_m}m",
+                        "memory": f"{per_mem_mi}Mi",
+                        "ephemeral-storage": f"{per_disk_mi}Mi",
+                    },
                 },
                 "securityContext": {
                     "allowPrivilegeEscalation": False,
+                    "capabilities": {"drop": ["ALL"]},
+                    "seccompProfile": {"type": "RuntimeDefault"},
                 },
             }
             if cfg.get("working_dir"):
@@ -157,9 +164,12 @@ def build_pod_manifest(
             if command:
                 c["args"] = command
             elif str(svc_name) == primary_service and not entrypoint:
-                c["command"] = ["sh", "-c"]
-                c["args"] = [
-                    f'mkdir -p "{spec.workdir}" && trap "exit 0" TERM INT; while :; do sleep 3600 & wait $!; done'
+                c["command"] = [
+                    "sh",
+                    "-c",
+                    'mkdir -p "$1" && trap "exit 0" TERM INT; while :; do sleep 3600 & wait $!; done',
+                    "--",
+                    spec.workdir,
                 ]
             containers.append(c)
     else:
@@ -188,14 +198,19 @@ def build_pod_manifest(
                 "name": primary_container,
                 "image": spec.image,
                 "workingDir": spec.workdir,
-                "command": ["sh", "-c"],
-                "args": [
-                    f'mkdir -p "{spec.workdir}" && trap "exit 0" TERM INT; while :; do sleep 3600 & wait $!; done'
+                "command": [
+                    "sh",
+                    "-c",
+                    'mkdir -p "$1" && trap "exit 0" TERM INT; while :; do sleep 3600 & wait $!; done',
+                    "--",
+                    spec.workdir,
                 ],
                 "env": [{"name": k, "value": v} for k, v in spec.env.items()],
                 "resources": {"requests": requests, "limits": limits},
                 "securityContext": {
                     "allowPrivilegeEscalation": False,
+                    "capabilities": {"drop": ["ALL"]},
+                    "seccompProfile": {"type": "RuntimeDefault"},
                 },
             }
         )
@@ -253,7 +268,13 @@ def build_network_policy_manifest(
                     {
                         "ipBlock": {
                             "cidr": "0.0.0.0/0",
-                            "except": ["169.254.0.0/16"],
+                            "except": [
+                                "169.254.0.0/16",
+                                "10.0.0.0/8",
+                                "172.16.0.0/12",
+                                "192.168.0.0/16",
+                                "100.64.0.0/10",
+                            ],
                         }
                     }
                 ]

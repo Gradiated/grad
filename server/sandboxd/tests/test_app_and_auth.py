@@ -466,3 +466,92 @@ def test_python_m_grad_sandboxd_entrypoint_help() -> None:
     )
     assert proc.returncode == 0
     assert "grad-sandboxd" in proc.stdout
+
+
+async def test_multi_tenant_workspace_lease_scoping(tmp_path: Path) -> None:
+    driver = FakeSandboxDriver("docker", root_dir=tmp_path)
+    proxies = ProxyManager(policy=SSRFPolicy(allow_private_targets=True))
+    app = create_app(
+        config=DaemonConfig(token="mt-tok", max_sandboxes=8),
+        drivers=[driver],
+        proxy_manager=proxies,
+    )
+    ws_a = {"Authorization": "Bearer mt-tok", "X-Grad-Workspace": "ws_alpha"}
+    ws_b = {"Authorization": "Bearer mt-tok", "X-Grad-Workspace": "ws_beta"}
+    unscoped = {"Authorization": "Bearer mt-tok"}
+
+    try:
+        async with _make_client(app) as client:
+            ra = await client.post("/v1/sandboxes", headers=ws_a, json={"spec": {"image": "alpine:3"}})
+            rb = await client.post("/v1/sandboxes", headers=ws_b, json={"spec": {"image": "alpine:3"}})
+            ru = await client.post("/v1/sandboxes", headers=unscoped, json={"spec": {"image": "alpine:3"}})
+            assert ra.status_code == 201
+            assert rb.status_code == 201
+            assert ru.status_code == 201
+            sid_a = ra.json()["id"]
+            sid_b = rb.json()["id"]
+            sid_u = ru.json()["id"]
+
+            # List filters strictly to caller's owner_id
+            list_a = await client.get("/v1/sandboxes", headers=ws_a)
+            assert [s["id"] for s in list_a.json()["sandboxes"]] == [sid_a]
+            list_b = await client.get("/v1/sandboxes", headers=ws_b)
+            assert [s["id"] for s in list_b.json()["sandboxes"]] == [sid_b]
+            list_u = await client.get("/v1/sandboxes", headers=unscoped)
+            assert [s["id"] for s in list_u.json()["sandboxes"]] == [sid_u]
+
+            # Cross-tenant & unscoped access to ws_a's sandbox returns 404 on every endpoint
+            for bad_headers in (ws_b, unscoped):
+                assert (await client.get(f"/v1/sandboxes/{sid_a}", headers=bad_headers)).status_code == 404
+                assert (
+                    await client.post(f"/v1/sandboxes/{sid_a}/heartbeat", headers=bad_headers, json={"ttl_s": 60})
+                ).status_code == 404
+                assert (
+                    await client.post(f"/v1/sandboxes/{sid_a}/exec", headers=bad_headers, json={"command": "id"})
+                ).status_code == 404
+                assert (
+                    await client.get(f"/v1/sandboxes/{sid_a}/files", headers=bad_headers, params={"path": "/a"})
+                ).status_code == 404
+                assert (
+                    await client.put(
+                        f"/v1/sandboxes/{sid_a}/files",
+                        headers=bad_headers,
+                        params={"path": "/a"},
+                        content=b"x",
+                    )
+                ).status_code == 404
+                assert (
+                    await client.post(
+                        f"/v1/sandboxes/{sid_a}/archive/upload",
+                        headers=bad_headers,
+                        params={"dest": "/workspace"},
+                        content=make_tar_gz({"a.txt": b"a"}),
+                    )
+                ).status_code == 404
+                assert (
+                    await client.get(
+                        f"/v1/sandboxes/{sid_a}/archive/download",
+                        headers=bad_headers,
+                        params={"src": "/workspace"},
+                    )
+                ).status_code == 404
+                assert (
+                    await client.post(f"/v1/sandboxes/{sid_a}/snapshot", headers=bad_headers, json={})
+                ).status_code == 404
+                assert (
+                    await client.post(
+                        f"/v1/sandboxes/{sid_a}/proxy",
+                        headers=bad_headers,
+                        json={"target_url": "http://127.0.0.1:9999"},
+                    )
+                ).status_code == 404
+                # DELETE from another workspace returns 404 and does NOT destroy ws_a's sandbox
+                assert (await client.delete(f"/v1/sandboxes/{sid_a}", headers=bad_headers)).status_code == 404
+
+            # ws_a still owns and can use & delete its sandbox
+            assert (await client.get(f"/v1/sandboxes/{sid_a}", headers=ws_a)).status_code == 200
+            assert (await client.delete(f"/v1/sandboxes/{sid_a}", headers=ws_a)).status_code == 204
+            assert (await client.delete(f"/v1/sandboxes/{sid_b}", headers=ws_b)).status_code == 204
+            assert (await client.delete(f"/v1/sandboxes/{sid_u}", headers=unscoped)).status_code == 204
+    finally:
+        await proxies.close()

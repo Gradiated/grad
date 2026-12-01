@@ -2301,7 +2301,23 @@ const ENV_SKIP_DIRS: &[&str] = &[
     ".pytest_cache",
     "node_modules",
     ".mypy_cache",
+    ".aws",
+    ".ssh",
 ];
+
+fn is_sensitive_env_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env" || (lower.starts_with(".env.") && lower != ".env.example") {
+        return true;
+    }
+    if lower.ends_with(".pem") || lower.ends_with(".key") {
+        return true;
+    }
+    if lower.starts_with("id_rsa") || lower.starts_with("id_ed25519") {
+        return true;
+    }
+    false
+}
 
 const MAX_ENV_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -2389,6 +2405,9 @@ fn collect_env_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(
         let path = entry.path();
         let kind = entry.file_type().map_err(|e| Error::io(&path, e))?;
         if kind.is_dir() && ENV_SKIP_DIRS.contains(&name_str.as_ref()) {
+            continue;
+        }
+        if !kind.is_dir() && is_sensitive_env_file(&name_str) {
             continue;
         }
         if kind.is_symlink() {

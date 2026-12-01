@@ -56,9 +56,22 @@ class TestEnvironmentsRegistry(unittest.TestCase):
             (env_dir / ".git").mkdir()
             (env_dir / "__pycache__").mkdir()
             (env_dir / ".venv").mkdir()
+            (env_dir / ".aws").mkdir()
+            (env_dir / ".ssh").mkdir()
+            (env_dir / "node_modules").mkdir()
             (env_dir / "task.toml").write_text("[environment]\ncpus = 2\n", encoding="utf-8")
             (env_dir / "instruction.md").write_text("Solve it.", encoding="utf-8")
             (env_dir / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\n", encoding="utf-8")
+            (env_dir / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (env_dir / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
+            (env_dir / ".env.example").write_text("SECRET=\n", encoding="utf-8")
+            (env_dir / "private.key").write_text("PRIVATE KEY\n", encoding="utf-8")
+            (env_dir / "cert.pem").write_text("CERT\n", encoding="utf-8")
+            (env_dir / "id_rsa").write_text("SSH RSA\n", encoding="utf-8")
+            (env_dir / "id_ed25519.pub").write_text("SSH ED25519\n", encoding="utf-8")
+            (env_dir / ".aws" / "credentials").write_text("[default]\n", encoding="utf-8")
+            (env_dir / ".ssh" / "config").write_text("Host *\n", encoding="utf-8")
+            (env_dir / "node_modules" / "pkg.js").write_text("module.exports={}\n", encoding="utf-8")
             (env_dir / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
             (env_dir / "__pycache__" / "mod.pyc").write_bytes(b"pyc")
             (env_dir / ".venv" / "cfg").write_text("venv", encoding="utf-8")
@@ -70,7 +83,16 @@ class TestEnvironmentsRegistry(unittest.TestCase):
             self.assertIn("task.toml", names)
             self.assertIn("environment/Dockerfile", names)
             self.assertIn("link_inst.md", names)
-            self.assertFalse(any(".git" in n or "__pycache__" in n or ".venv" in n for n in names))
+            self.assertIn(".env.example", names)
+            for forbidden in (".env", ".env.local", "private.key", "cert.pem", "id_rsa", "id_ed25519.pub"):
+                self.assertNotIn(forbidden, names)
+            self.assertFalse(
+                any(
+                    part in n
+                    for n in names
+                    for part in (".git", "__pycache__", ".venv", ".aws", ".ssh", "node_modules")
+                )
+            )
 
             tgz = tmp_path / "prebuilt.tar.gz"
             tgz.write_bytes(packed)

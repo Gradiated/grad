@@ -61,6 +61,7 @@ describe("remote-env eval worker end-to-end", () => {
     const events: string[] = [];
     const files = new Map<string, Buffer>();
     const deletedSandboxes: string[] = [];
+    const workspaceHeaders: Array<string | undefined> = [];
     let createPayload = null as Record<string, unknown> | null;
     let createAuthHeader: string | undefined;
     let uploadedTestsFiles: string[] = [];
@@ -68,6 +69,11 @@ describe("remote-env eval worker end-to-end", () => {
     const sandboxd = await startHttpServer(async (req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       const raw = await readBody(req);
+      workspaceHeaders.push(
+        typeof req.headers["x-grad-workspace"] === "string"
+          ? req.headers["x-grad-workspace"]
+          : undefined,
+      );
 
       if (req.method === "POST" && url.pathname === "/v1/sandboxes") {
         createAuthHeader = req.headers.authorization;
@@ -346,8 +352,12 @@ describe("remote-env eval worker end-to-end", () => {
     const ran = await worker.drain();
     expect(ran).toBe(1);
 
-    // 1. Auth token + strict environment-only build context (NO tests/, NO solution/)
+    // 1. Auth token + X-Grad-Workspace scoping + strict environment-only build context (NO tests/, NO solution/)
     expect(createAuthHeader).toBe("Bearer sbx-secret-token");
+    expect(workspaceHeaders.length).toBeGreaterThan(0);
+    expect(
+      workspaceHeaders.every((w) => typeof w === "string" && w.length > 0),
+    ).toBe(true);
     expect(createPayload).not.toBeNull();
     expect(createPayload?.driver).toBe("docker");
     const spec = createPayload?.spec as Record<string, unknown>;
@@ -498,5 +508,280 @@ describe("remote-env eval worker end-to-end", () => {
 
     await worker.drain();
     expect(deleted).toEqual(["sbx_err0001"]);
+  });
+
+  it("handles edit_file $& literals, rejects empty/ambiguous old_string, and wires inference proxy for harness_cmd", async () => {
+    const files = new Map<string, Buffer>([
+      [
+        "/workspace/app.js",
+        Buffer.from(
+          "const a = 'dup';\nconst b = 'dup';\nconst price = 'OLD';\n",
+        ),
+      ],
+    ]);
+    let proxyReqBody = null as Record<string, unknown> | null;
+    let proxyWorkspaceHeader: string | undefined;
+    let harnessEnv = null as Record<string, string> | null;
+    const toolResults: Array<{ name?: string; content?: string }> = [];
+
+    const sandboxd = await startHttpServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const raw = await readBody(req);
+      if (req.method === "POST" && url.pathname === "/v1/sandboxes") {
+        res.statusCode = 201;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            id: "sbx_edit0001",
+            driver: "docker",
+            status: "running",
+            created_at: new Date().toISOString(),
+            expires_at: new Date(Date.now() + 600_000).toISOString(),
+          }),
+        );
+        return;
+      }
+      if (req.method === "GET" && url.pathname.endsWith("/files")) {
+        const p = url.searchParams.get("path") ?? "";
+        const data = files.get(p);
+        if (!data) {
+          res.statusCode = 404;
+          res.end();
+          return;
+        }
+        res.statusCode = 200;
+        res.end(data);
+        return;
+      }
+      if (req.method === "PUT" && url.pathname.endsWith("/files")) {
+        const p = url.searchParams.get("path") ?? "";
+        files.set(p, raw);
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/proxy")) {
+        proxyWorkspaceHeader =
+          typeof req.headers["x-grad-workspace"] === "string"
+            ? req.headers["x-grad-workspace"]
+            : undefined;
+        proxyReqBody = JSON.parse(raw.toString("utf8")) as Record<
+          string,
+          unknown
+        >;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            sandbox_url: "http://host.docker.internal:8791/p/secret123",
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/archive/upload")) {
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/exec")) {
+        const body = JSON.parse(raw.toString("utf8")) as {
+          command: string;
+          env?: Record<string, string>;
+        };
+        if (body.command === "run-harness") {
+          harnessEnv = body.env ?? {};
+        }
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            exit_code: 0,
+            stdout: "ok",
+            stderr: "",
+            duration_s: 0.01,
+            timed_out: false,
+          }),
+        );
+        return;
+      }
+      if (req.method === "DELETE") {
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    closers.push(sandboxd.close);
+
+    let turn = 0;
+    const inferenceServer = await startHttpServer(async (req, res) => {
+      const raw = await readBody(req);
+      const body = JSON.parse(raw.toString("utf8")) as {
+        messages: Array<{ role: string; name?: string; content?: string }>;
+      };
+      turn += 1;
+      res.setHeader("Content-Type", "application/json");
+      if (turn === 1) {
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: "",
+                  tool_calls: [
+                    {
+                      id: "c1",
+                      type: "function",
+                      function: {
+                        name: "edit_file",
+                        arguments: JSON.stringify({
+                          path: "app.js",
+                          old_string: "",
+                          new_string: "x",
+                        }),
+                      },
+                    },
+                    {
+                      id: "c2",
+                      type: "function",
+                      function: {
+                        name: "edit_file",
+                        arguments: JSON.stringify({
+                          path: "app.js",
+                          old_string: "dup",
+                          new_string: "unique",
+                        }),
+                      },
+                    },
+                    {
+                      id: "c3",
+                      type: "function",
+                      function: {
+                        name: "edit_file",
+                        arguments: JSON.stringify({
+                          path: "app.js",
+                          old_string: "'OLD'",
+                          new_string: "'$& $1 $$'",
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 10 },
+          }),
+        );
+        return;
+      }
+      for (const m of body.messages) {
+        if (m.role === "tool") {
+          toolResults.push({
+            ...(m.name ? { name: m.name } : {}),
+            ...(m.content ? { content: m.content } : {}),
+          });
+        }
+      }
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { role: "assistant", content: "done" } }],
+          usage: { prompt_tokens: 10, completion_tokens: 5 },
+        }),
+      );
+    });
+    closers.push(inferenceServer.close);
+
+    const t = await makeTestApp({
+      inferenceConfigured: true,
+      sandboxConfigured: true,
+    });
+    closers.push(t.close);
+
+    const bundle = packTarGz(
+      new Map<string, Uint8Array>([
+        ["Dockerfile", Buffer.from("FROM alpine:3.20\n")],
+      ]),
+    );
+    await t.json("/v1/environments", {
+      body: { name: "edit-env", bundle_tar_gz_b64: bundle.toString("base64") },
+    });
+
+    // 1. Run coding tools eval to verify edit_file edge cases
+    const ev1 = await t.json<{ id: string }>("/v1/evals", {
+      body: {
+        models: ["qwen/qwen3-8b"],
+        environment: "edit-env@v1",
+        environment_options: {
+          driver: "docker",
+          tools: "coding",
+          max_turns: 3,
+        },
+      },
+    });
+    expect(ev1.status).toBe(202);
+
+    // 2. Run harness_cmd eval to verify proxy creation and env injection
+    const ev2 = await t.json<{ id: string }>("/v1/evals", {
+      body: {
+        models: ["qwen/qwen3-8b"],
+        environment: "edit-env@v1",
+        environment_options: { driver: "docker", harness_cmd: "run-harness" },
+      },
+    });
+    expect(ev2.status).toBe(202);
+
+    const regex = createRegexEvaluator();
+    closers.push(() => regex.close());
+    const modelClient = createOpenAICompatibleClient({
+      baseUrl: `${inferenceServer.url}/v1`,
+      apiKey: "inf-api-key",
+    });
+    const worker = createEvalWorker({
+      client: createWorkerClient({
+        serverUrl: "http://local.test",
+        apiKey: TRAINER_KEY,
+        workerId: "edit-harness-worker",
+        fetch: (input, init) => {
+          const u = new URL(
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url,
+          );
+          return Promise.resolve(
+            t.app.request(`${u.pathname}${u.search}`, init),
+          );
+        },
+      }),
+      inference: { models: modelClient, judge: modelClient },
+      regex,
+      concurrency: 1,
+      sandboxd: { baseUrl: sandboxd.url },
+    });
+    closers.push(() => worker.stop());
+
+    expect(await worker.drain()).toBe(2);
+
+    expect(toolResults[0]?.content).toContain("old_string must be non-empty");
+    expect(toolResults[1]?.content).toContain("matched 2 times");
+    expect(toolResults[2]?.content).toContain("Updated /workspace/app.js");
+    // $& must NOT expand to 'OLD'
+    expect(files.get("/workspace/app.js")?.toString("utf8")).toBe(
+      "const a = 'dup';\nconst b = 'dup';\nconst price = '$& $1 $$';\n",
+    );
+
+    // Harness proxy was wired with inference baseUrl + apiKey and workspace header
+    expect(proxyWorkspaceHeader).toBeTruthy();
+    expect(proxyReqBody).toEqual({
+      target_url: `${inferenceServer.url}/v1`,
+      token: "inf-api-key",
+    });
+    expect(harnessEnv).toMatchObject({
+      OPENAI_BASE_URL: "http://host.docker.internal:8791/p/secret123",
+      ANTHROPIC_BASE_URL: "http://host.docker.internal:8791/p/secret123",
+      OPENAI_API_KEY: "grad-proxy",
+      ANTHROPIC_API_KEY: "grad-proxy",
+    });
   });
 });

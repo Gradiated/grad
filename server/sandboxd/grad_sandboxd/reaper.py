@@ -28,6 +28,7 @@ class SandboxLease:
     created_at: datetime
     expires_at: datetime
     rollout_id: str | None = None
+    owner_id: str | None = None
 
     def to_response(self) -> SandboxResponse:
         return SandboxResponse(
@@ -84,6 +85,7 @@ class LeaseManager:
         *,
         ttl_s: float,
         rollout_id: str | None = None,
+        owner_id: str | None = None,
         consume_reservation: bool = True,
     ) -> SandboxLease:
         now = self._clock()
@@ -92,6 +94,7 @@ class LeaseManager:
             created_at=now,
             expires_at=now + timedelta(seconds=ttl_s),
             rollout_id=rollout_id,
+            owner_id=owner_id,
         )
         async with self._lock:
             if consume_reservation and self._reserved > 0:
@@ -101,27 +104,38 @@ class LeaseManager:
             self._leases[handle.sandbox_id] = lease
         return lease
 
-    async def get(self, sandbox_id: str) -> SandboxLease:
+    async def get(self, sandbox_id: str, *, owner_id: str | None = None) -> SandboxLease:
         async with self._lock:
             lease = self._leases.get(sandbox_id)
-            if lease is None:
+            if lease is None or (lease.owner_id is not None and owner_id != lease.owner_id):
                 raise SandboxNotFoundError(sandbox_id)
             return lease
 
-    async def list_leases(self) -> list[SandboxLease]:
+    async def list_leases(self, *, owner_id: str | None = None) -> list[SandboxLease]:
         async with self._lock:
-            return list(self._leases.values())
+            if owner_id is not None:
+                return [l for l in self._leases.values() if l.owner_id == owner_id]
+            return [l for l in self._leases.values() if l.owner_id is None]
 
-    async def heartbeat(self, sandbox_id: str, ttl_s: float) -> SandboxLease:
+    async def heartbeat(
+        self, sandbox_id: str, ttl_s: float, *, owner_id: str | None = None
+    ) -> SandboxLease:
         async with self._lock:
             lease = self._leases.get(sandbox_id)
-            if lease is None:
+            if lease is None or (lease.owner_id is not None and owner_id != lease.owner_id):
                 raise SandboxNotFoundError(sandbox_id)
             lease.expires_at = self._clock() + timedelta(seconds=ttl_s)
             return lease
 
-    async def remove(self, sandbox_id: str) -> SandboxLease | None:
+    async def remove(
+        self, sandbox_id: str, *, owner_id: str | None = None
+    ) -> SandboxLease | None:
         async with self._lock:
+            lease = self._leases.get(sandbox_id)
+            if lease is None:
+                return None
+            if lease.owner_id is not None and owner_id != lease.owner_id:
+                raise SandboxNotFoundError(sandbox_id)
             return self._leases.pop(sandbox_id, None)
 
     async def reap_expired_once(self) -> list[str]:

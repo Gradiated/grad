@@ -12,6 +12,9 @@ spec:
     - name: http
       port: {{ .Values.sandboxd.service.port }}
       targetPort: http
+    - name: proxy
+      port: {{ .Values.sandboxd.service.proxyPort }}
+      targetPort: proxy
   selector:
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: sandboxd

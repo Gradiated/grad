@@ -261,6 +261,13 @@ def create_app(
         if not hmac.compare_digest(parts[1], cfg.token):
             raise UnauthorizedError()
 
+    def get_owner_id(request: Request) -> str | None:
+        raw = request.headers.get("x-grad-workspace")
+        if raw is None:
+            return None
+        cleaned = raw.strip()
+        return cleaned or None
+
     def _ensure_running(handle: SandboxHandle) -> None:
         if handle.status != "running":
             raise SandboxConflictError(
@@ -296,7 +303,10 @@ def create_app(
         status_code=201,
         dependencies=[Depends(require_auth)],
     )
-    async def create_sandbox(body: CreateSandboxRequest) -> SandboxResponse:
+    async def create_sandbox(
+        body: CreateSandboxRequest,
+        owner_id: str | None = Depends(get_owner_id),
+    ) -> SandboxResponse:
         driver = await router.select(body.driver, body.spec)
         await leases.reserve_slot()
         sandbox_id = f"sbx_{secrets.token_hex(8)}"
@@ -306,6 +316,7 @@ def create_app(
                 handle,
                 ttl_s=body.ttl_s,
                 rollout_id=body.rollout_id,
+                owner_id=owner_id,
                 consume_reservation=True,
             )
             return lease.to_response()
@@ -318,8 +329,10 @@ def create_app(
         response_model=ListSandboxesResponse,
         dependencies=[Depends(require_auth)],
     )
-    async def list_sandboxes() -> ListSandboxesResponse:
-        active = await leases.list_leases()
+    async def list_sandboxes(
+        owner_id: str | None = Depends(get_owner_id),
+    ) -> ListSandboxesResponse:
+        active = await leases.list_leases(owner_id=owner_id)
         return ListSandboxesResponse(sandboxes=[lease.to_response() for lease in active])
 
     @app.get(
@@ -327,8 +340,11 @@ def create_app(
         response_model=SandboxResponse,
         dependencies=[Depends(require_auth)],
     )
-    async def get_sandbox(sandbox_id: str) -> SandboxResponse:
-        lease = await leases.get(sandbox_id)
+    async def get_sandbox(
+        sandbox_id: str,
+        owner_id: str | None = Depends(get_owner_id),
+    ) -> SandboxResponse:
+        lease = await leases.get(sandbox_id, owner_id=owner_id)
         return lease.to_response()
 
     @app.post(
@@ -339,9 +355,10 @@ def create_app(
     async def heartbeat(
         sandbox_id: str,
         body: HeartbeatRequest | None = None,
+        owner_id: str | None = Depends(get_owner_id),
     ) -> HeartbeatResponse:
         req = body or HeartbeatRequest()
-        lease = await leases.heartbeat(sandbox_id, req.ttl_s)
+        lease = await leases.heartbeat(sandbox_id, req.ttl_s, owner_id=owner_id)
         return HeartbeatResponse(
             id=lease.handle.sandbox_id,
             expires_at=format_rfc3339(lease.expires_at),
@@ -352,8 +369,12 @@ def create_app(
         response_model=ExecResponse,
         dependencies=[Depends(require_auth)],
     )
-    async def exec_in_sandbox(sandbox_id: str, body: ExecRequest) -> ExecResponse:
-        lease = await leases.get(sandbox_id)
+    async def exec_in_sandbox(
+        sandbox_id: str,
+        body: ExecRequest,
+        owner_id: str | None = Depends(get_owner_id),
+    ) -> ExecResponse:
+        lease = await leases.get(sandbox_id, owner_id=owner_id)
         _ensure_running(lease.handle)
         driver = router.get(lease.handle.driver)
         return await driver.exec(lease.handle, body)
@@ -365,9 +386,10 @@ def create_app(
     async def read_file(
         sandbox_id: str,
         path: str = Query(..., description="Absolute path inside the sandbox"),
+        owner_id: str | None = Depends(get_owner_id),
     ) -> Response:
         validated = validate_abs_path(path, "path")
-        lease = await leases.get(sandbox_id)
+        lease = await leases.get(sandbox_id, owner_id=owner_id)
         _ensure_running(lease.handle)
         driver = router.get(lease.handle.driver)
         content = await driver.read_file(lease.handle, validated)
@@ -382,9 +404,10 @@ def create_app(
         sandbox_id: str,
         request: Request,
         path: str = Query(..., description="Absolute path inside the sandbox"),
+        owner_id: str | None = Depends(get_owner_id),
     ) -> Response:
         validated = validate_abs_path(path, "path")
-        lease = await leases.get(sandbox_id)
+        lease = await leases.get(sandbox_id, owner_id=owner_id)
         _ensure_running(lease.handle)
         data = await request.body()
         driver = router.get(lease.handle.driver)
@@ -400,9 +423,10 @@ def create_app(
         sandbox_id: str,
         request: Request,
         dest: str = Query(..., description="Absolute destination directory inside the sandbox"),
+        owner_id: str | None = Depends(get_owner_id),
     ) -> Response:
         validated = validate_abs_path(dest, "dest")
-        lease = await leases.get(sandbox_id)
+        lease = await leases.get(sandbox_id, owner_id=owner_id)
         _ensure_running(lease.handle)
         raw = await request.body()
         # Always validate archive safety at API boundary before handing to any driver.
@@ -418,9 +442,10 @@ def create_app(
     async def download_archive(
         sandbox_id: str,
         src: str = Query(..., description="Absolute source path inside the sandbox"),
+        owner_id: str | None = Depends(get_owner_id),
     ) -> Response:
         validated = validate_abs_path(src, "src")
-        lease = await leases.get(sandbox_id)
+        lease = await leases.get(sandbox_id, owner_id=owner_id)
         _ensure_running(lease.handle)
         driver = router.get(lease.handle.driver)
         data = await driver.download_archive(lease.handle, validated)
@@ -435,9 +460,10 @@ def create_app(
     async def snapshot_sandbox(
         sandbox_id: str,
         body: SnapshotRequest | None = None,
+        owner_id: str | None = Depends(get_owner_id),
     ) -> SnapshotResponse:
         req = body or SnapshotRequest()
-        lease = await leases.get(sandbox_id)
+        lease = await leases.get(sandbox_id, owner_id=owner_id)
         _ensure_running(lease.handle)
         driver = router.get(lease.handle.driver)
         snapshot_id = f"snap_{secrets.token_hex(8)}"
@@ -449,8 +475,12 @@ def create_app(
         response_model=ProxyResponse,
         dependencies=[Depends(require_auth)],
     )
-    async def create_proxy(sandbox_id: str, body: ProxyRequest) -> ProxyResponse:
-        lease = await leases.get(sandbox_id)
+    async def create_proxy(
+        sandbox_id: str,
+        body: ProxyRequest,
+        owner_id: str | None = Depends(get_owner_id),
+    ) -> ProxyResponse:
+        lease = await leases.get(sandbox_id, owner_id=owner_id)
         _ensure_running(lease.handle)
         route = proxies.register_route(
             sandbox_id=sandbox_id,
@@ -466,8 +496,11 @@ def create_app(
         status_code=204,
         dependencies=[Depends(require_auth)],
     )
-    async def delete_sandbox(sandbox_id: str) -> Response:
-        lease = await leases.remove(sandbox_id)
+    async def delete_sandbox(
+        sandbox_id: str,
+        owner_id: str | None = Depends(get_owner_id),
+    ) -> Response:
+        lease = await leases.remove(sandbox_id, owner_id=owner_id)
         if lease is not None:
             await _destroy_handle(lease.handle)
         return Response(status_code=204)

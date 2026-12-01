@@ -37,6 +37,7 @@ from grad.sandboxes import (
     detect_compose_primary_service,
 )
 from grad.sandboxes.base import unpack_tar_gz_safe, unpack_tar_safe
+from grad.sandboxes.docker import validate_compose_yaml
 
 
 def _docker_available() -> bool:
@@ -567,6 +568,133 @@ class DockerProviderUnitTests(unittest.TestCase):
                 sb.snapshot()
             with self.assertRaises(SandboxError):
                 sb.download_dir("/nope", Path(tempfile.gettempdir()))
+
+    def test_compose_sanitizer_blocks_all_host_escape_vectors_and_allows_safe_specs(self) -> None:
+        provider = DockerProvider()
+        blocked_cases = [
+            ("services:\n  app:\n    image: alpine\n    privileged: true\n", "privileged"),
+            ("services:\n  app:\n    image: alpine\n    network_mode: host\n", "network_mode"),
+            ("services:\n  app:\n    image: alpine\n    network_mode: container:other\n", "network_mode"),
+            ("services:\n  app:\n    image: alpine\n    pid: host\n", "pid"),
+            ("services:\n  app:\n    image: alpine\n    ipc: host\n", "ipc"),
+            ("services:\n  app:\n    image: alpine\n    uts: host\n", "uts"),
+            ("services:\n  app:\n    image: alpine\n    userns_mode: host\n", "userns_mode"),
+            ("services:\n  app:\n    image: alpine\n    cap_add: [SYS_ADMIN]\n", "cap_add"),
+            ("services:\n  app:\n    image: alpine\n    devices:\n      - /dev/kvm:/dev/kvm\n", "devices"),
+            ("services:\n  app:\n    image: alpine\n    device_cgroup_rules: ['c 1:3 rmw']\n", "device_cgroup_rules"),
+            ("services:\n  app:\n    image: alpine\n    security_opt:\n      - seccomp:unconfined\n", "security_opt"),
+            ("services:\n  app:\n    image: alpine\n    cgroup_parent: /custom.slice\n", "cgroup_parent"),
+            ("services:\n  app:\n    image: alpine\n    sysctls:\n      net.ipv4.ip_forward: 1\n", "sysctls"),
+            ("services:\n  app:\n    image: alpine\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n", "volumes"),
+            ("services:\n  app:\n    image: alpine\n    volumes:\n      - ~/.ssh:/root/.ssh\n", "volumes"),
+            ("services:\n  app:\n    image: alpine\n    volumes:\n      - ../outside:/mnt\n", "volumes"),
+            ("services:\n  app:\n    image: alpine\n    volumes:\n      - ./sub/../../etc:/mnt\n", "volumes"),
+            ("services:\n  app:\n    image: alpine\n    volumes:\n      - type: bind\n        source: /etc\n        target: /mnt\n", "volumes"),
+            ("services:\n  app:\n    image: alpine\n    volumes:\n      - type: bind\n        source: ../escape\n        target: /mnt\n", "volumes"),
+            ("services:\n  app:\n    image: alpine\n    volumes:\n      - {type: bind, source: /root, target: /mnt}\n", "volumes"),
+            ("services:\n  app:\n    image: alpine\n    volumes:\n      - '${HOST_DIR}:/mnt'\n", "volumes"),
+            (
+                "services:\n  app:\n    image: alpine\n    volumes:\n      - sneaky:/mnt\n"
+                "volumes:\n  sneaky:\n    driver_opts:\n      type: none\n      o: bind\n      device: /etc\n",
+                "volumes",
+            ),
+            ('{"services": {"app": {"image": "alpine", "privileged": true}}}', "privileged"),
+        ]
+        for compose_yaml, field in blocked_cases:
+            with self.subTest(field=field, yaml=compose_yaml[:60]):
+                with mock.patch("grad.sandboxes.docker.subprocess.run") as run_mock:
+                    with self.assertRaises(SandboxError) as cm:
+                        provider.create(SandboxSpec(compose_yaml=compose_yaml))
+                    self.assertEqual(cm.exception.code, "unsafe_compose_spec")
+                    self.assertEqual(cm.exception.status, 422)
+                    self.assertIn(field, str(cm.exception))
+                    run_mock.assert_not_called()
+
+        # allow_ports=False rejects ports
+        with self.assertRaises(SandboxError) as port_cm:
+            validate_compose_yaml("services:\n  app:\n    image: alpine\n    ports:\n      - '8080:80'\n", allow_ports=False)
+        self.assertEqual(port_cm.exception.code, "unsafe_compose_spec")
+        self.assertEqual(port_cm.exception.status, 422)
+        self.assertIn("ports", str(port_cm.exception))
+
+        # Safe Compose YAML with named volumes, relative bind inside project_dir, tmpfs, comments, and privileged: false
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "proj"
+            proj.mkdir()
+            (proj / "init.sql").write_text("SELECT 1;\n", encoding="utf-8")
+            (proj / "data").mkdir()
+            safe_yaml = """
+# Comment line
+services:
+  db:
+    image: postgres:17-alpine  # inline comment
+    privileged: false
+    command: |
+      echo hello
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - /cache
+      - type: volume
+        source: pgdata
+        target: /extra
+      - type: bind
+        source: ./data
+        target: /data
+      - type: tmpfs
+        target: /tmp
+volumes:
+  pgdata: {}
+"""
+            self.assertEqual(validate_compose_yaml(safe_yaml, project_dir=proj), ["db"])
+
+            # Symlink inside project_dir pointing outside is rejected
+            outside = Path(td) / "outside.txt"
+            outside.write_text("secret", encoding="utf-8")
+            (proj / "badlink").symlink_to(outside)
+            with self.assertRaises(SandboxError) as sym_cm:
+                validate_compose_yaml(
+                    "services:\n  app:\n    image: alpine\n    volumes:\n      - ./badlink:/mnt/secret\n",
+                    project_dir=proj,
+                )
+            self.assertEqual(sym_cm.exception.code, "unsafe_compose_spec")
+            self.assertIn("volumes", str(sym_cm.exception))
+
+        # Additional parser & sanitizer edge cases
+        for bad_doc in (
+            "",
+            "{invalid json",
+            '["not", "a", "dict"]',
+            "- a\n- b\n",
+            "version: '3'\n",
+            "services:\n  app: not-a-mapping\n",
+        ):
+            with self.assertRaises(SandboxError) as bad_cm:
+                validate_compose_yaml(bad_doc)
+            self.assertEqual(bad_cm.exception.code, "invalid_spec")
+
+        for bad_vol_yaml in (
+            "services:\n  app:\n    image: alpine\n    volumes: not-a-list\n",
+            "services:\n  app:\n    image: alpine\n    volumes:\n      - 'C:\\\\win:/mnt'\n",
+            "services:\n  app:\n    image: alpine\n    volumes:\n      - ':/mnt'\n",
+            "services:\n  app:\n    image: alpine\n    volumes:\n      - type: volume\n        source: /abs/vol\n        target: /mnt\n",
+            "services:\n  app:\n    image: alpine\n    volumes:\n      - type: bind\n        target: /mnt\n",
+            "services:\n  app:\n    image: alpine\n    volumes:\n      - type: npipe\n        source: //./pipe/docker\n        target: /mnt\n",
+            "services:\n  app:\n    image: alpine\n    volumes:\n      - null\n",
+        ):
+            with self.assertRaises(SandboxError) as v_cm:
+                validate_compose_yaml(bad_vol_yaml)
+            self.assertEqual(v_cm.exception.code, "unsafe_compose_spec")
+            self.assertEqual(v_cm.exception.status, 422)
+
+        # Empty service mapping, quoted hash in value, flow nesting, null values
+        parsed_svcs = validate_compose_yaml(
+            'services:\n  empty_svc:\n  app:\n    image: "alpine:3.20 # not a comment"\n'
+            "    environment:\n      MSG: 'hello # world'\n      EMPTY:\n"
+            "    command: [sh, -c, \"echo 'a,b'\"]\n"
+            "volumes:\n  cache:\n"
+        )
+        self.assertEqual(parsed_svcs, ["empty_svc", "app"])
 
 
 class RemoteSandboxProviderTests(unittest.TestCase):

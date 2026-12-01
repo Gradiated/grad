@@ -373,8 +373,6 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
         extra_env.push(("GRAD_SANDBOX_URL", url));
     }
     if let Some(tok) = a.sandbox_token {
-        args.push("--sandbox-token".into());
-        args.push(tok.clone());
         extra_env.push(("GRAD_SANDBOX_TOKEN", tok));
     }
     if ctx.out.json {

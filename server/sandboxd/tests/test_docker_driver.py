@@ -14,10 +14,15 @@ import pytest
 
 from grad_sandboxd.app import DaemonConfig, create_app
 from grad_sandboxd.archive import single_file_tar
-from grad_sandboxd.drivers.docker import CommandResult, DockerSandboxDriver
+from grad_sandboxd.drivers.docker import (
+    CommandResult,
+    DockerSandboxDriver,
+    validate_compose_yaml,
+)
 from grad_sandboxd.models import (
     ExecRequest,
     FileNotFoundSandboxError,
+    SandboxError,
     SandboxSpec,
 )
 
@@ -203,15 +208,119 @@ async def test_docker_driver_custom_dockerfile_path_and_network_modes(tmp_path: 
     run_cmd = calls[1]
     assert run_cmd[run_cmd.index("--network") + 1] == "bridge"
 
-    # egress_allowlist also runs with bridge network
+    # egress_allowlist must fail closed with 422 unsupported_network_mode
     spec_allow = SandboxSpec(
         image="alpine:3.20",
         network="egress_allowlist",
         egress_allowlist=["10.0.0.0/8"],
     )
-    await driver.create("sbx_df2", spec_allow)
-    run_cmd_allow = calls[2]
-    assert run_cmd_allow[run_cmd_allow.index("--network") + 1] == "bridge"
+    with pytest.raises(SandboxError) as exc_info:
+        await driver.create("sbx_df2", spec_allow)
+    assert exc_info.value.code == "unsupported_network_mode"
+    assert exc_info.value.status_code == 422
+
+    # Compose also fails closed on egress_allowlist
+    spec_compose_allow = SandboxSpec(
+        compose_yaml="services:\n  app:\n    image: alpine:3.20\n",
+        network="egress_allowlist",
+    )
+    with pytest.raises(SandboxError) as comp_exc:
+        await driver.create("sbx_df3", spec_compose_allow)
+    assert comp_exc.value.code == "unsupported_network_mode"
+    assert comp_exc.value.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("compose_yaml", "expected_field"),
+    [
+        ("services:\n  app:\n    image: alpine:3.20\n    privileged: true\n", "privileged"),
+        ("services:\n  app:\n    image: alpine:3.20\n    network_mode: host\n", "network_mode"),
+        ("services:\n  app:\n    image: alpine:3.20\n    network_mode: container:other\n", "network_mode"),
+        ("services:\n  app:\n    image: alpine:3.20\n    pid: host\n", "pid"),
+        ("services:\n  app:\n    image: alpine:3.20\n    ipc: host\n", "ipc"),
+        ("services:\n  app:\n    image: alpine:3.20\n    uts: host\n", "uts"),
+        ("services:\n  app:\n    image: alpine:3.20\n    userns_mode: host\n", "userns_mode"),
+        ("services:\n  app:\n    image: alpine:3.20\n    cap_add: [SYS_ADMIN]\n", "cap_add"),
+        ("services:\n  app:\n    image: alpine:3.20\n    devices: ['/dev/kvm:/dev/kvm']\n", "devices"),
+        ("services:\n  app:\n    image: alpine:3.20\n    device_cgroup_rules: ['c 1:3 rmw']\n", "device_cgroup_rules"),
+        ("services:\n  app:\n    image: alpine:3.20\n    security_opt: ['seccomp:unconfined']\n", "security_opt"),
+        ("services:\n  app:\n    image: alpine:3.20\n    cgroup_parent: /custom.slice\n", "cgroup_parent"),
+        ("services:\n  app:\n    image: alpine:3.20\n    sysctls:\n      net.ipv4.ip_forward: 1\n", "sysctls"),
+        ("services:\n  app:\n    image: alpine:3.20\n    ports:\n      - '8080:80'\n", "ports"),
+        ("services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - '/var/run/docker.sock:/var/run/docker.sock'\n", "volumes"),
+        ("services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - '~/.ssh:/root/.ssh'\n", "volumes"),
+        ("services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - '../outside:/mnt'\n", "volumes"),
+        ("services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - './sub/../../etc:/mnt'\n", "volumes"),
+        ("services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - type: bind\n        source: /etc\n        target: /mnt\n", "volumes"),
+        ("services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - type: bind\n        source: ../escape\n        target: /mnt\n", "volumes"),
+        ("services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - type: bind\n        source: ~/secrets\n        target: /mnt\n", "volumes"),
+        ("services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - '${HOST_DIR}:/mnt'\n", "volumes"),
+        (
+            "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - sneaky:/mnt\n"
+            "volumes:\n  sneaky:\n    driver_opts:\n      type: none\n      o: bind\n      device: /etc\n",
+            "volumes",
+        ),
+    ],
+)
+async def test_docker_compose_sanitizer_rejects_unsafe_directives(
+    tmp_path: Path, compose_yaml: str, expected_field: str
+) -> None:
+    async def fail_runner(*_args, **_kwargs) -> CommandResult:
+        raise AssertionError("docker compose should never be invoked for unsafe specs")
+
+    driver = DockerSandboxDriver(work_dir=tmp_path, runner=fail_runner)
+    with pytest.raises(SandboxError) as exc_info:
+        await driver.create("sbx_unsafe", SandboxSpec(compose_yaml=compose_yaml))
+    assert exc_info.value.code == "unsafe_compose_spec"
+    assert exc_info.value.status_code == 422
+    assert expected_field in exc_info.value.message
+
+
+def test_docker_compose_sanitizer_allows_safe_volumes_and_rejects_symlink_escape(
+    tmp_path: Path,
+) -> None:
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    (project_dir / "init.sql").write_text("SELECT 1;", encoding="utf-8")
+    (project_dir / "data").mkdir()
+
+    safe_yaml = """
+services:
+  db:
+    image: postgres:17-alpine
+    privileged: false
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - /cache
+      - type: volume
+        source: pgdata
+        target: /var/lib/extra
+      - type: bind
+        source: ./data
+        target: /data
+      - type: tmpfs
+        target: /tmp
+volumes:
+  pgdata: {}
+"""
+    assert validate_compose_yaml(safe_yaml, project_dir=project_dir, allow_ports=False) == ["db"]
+
+    outside = tmp_path / "outside_secret"
+    outside.write_text("secret", encoding="utf-8")
+    (project_dir / "escape_link").symlink_to(outside)
+    symlink_yaml = """
+services:
+  app:
+    image: alpine:3.20
+    volumes:
+      - ./escape_link:/mnt/secret
+"""
+    with pytest.raises(SandboxError) as exc_info:
+        validate_compose_yaml(symlink_yaml, project_dir=project_dir, allow_ports=False)
+    assert exc_info.value.code == "unsafe_compose_spec"
+    assert exc_info.value.status_code == 422
+    assert "volumes" in exc_info.value.message
 
 
 @pytest.mark.docker_live

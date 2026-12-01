@@ -9,13 +9,14 @@ import io
 import logging
 import os
 import posixpath
+import re
 import shutil
 import tarfile
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 import yaml
@@ -100,17 +101,233 @@ def _sanitize_name(value: str) -> str:
     return "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in value).lower()
 
 
-def _parse_compose_services(compose_yaml: str) -> list[str]:
+_DISALLOWED_COMPOSE_SCALAR_DIRECTIVES: tuple[str, ...] = (
+    "network_mode",
+    "pid",
+    "ipc",
+    "uts",
+    "userns_mode",
+    "cgroup_parent",
+)
+_DISALLOWED_COMPOSE_COLLECTION_DIRECTIVES: tuple[str, ...] = (
+    "cap_add",
+    "devices",
+    "device_cgroup_rules",
+    "security_opt",
+    "sysctls",
+)
+_NAMED_VOLUME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _is_named_volume(source: str) -> bool:
+    return bool(
+        _NAMED_VOLUME_RE.match(source)
+        and ".." not in source
+        and "/" not in source
+        and "\\" not in source
+    )
+
+
+def _validate_relative_bind_source(
+    svc_name: str, source: str, project_dir: Path | None
+) -> None:
+    if (
+        not source
+        or "\x00" in source
+        or source.startswith("/")
+        or source.startswith("~")
+        or source.startswith("\\")
+        or "\\" in source
+        or "$" in source
+        or _WINDOWS_DRIVE_RE.match(source)
+    ):
+        raise SandboxError(
+            "unsafe_compose_spec",
+            f"Compose service {svc_name!r} uses disallowed host bind mount {source!r} in 'volumes'",
+            422,
+        )
+    parts = PurePosixPath(source).parts
+    if not parts or any(part == ".." for part in parts):
+        raise SandboxError(
+            "unsafe_compose_spec",
+            f"Compose service {svc_name!r} uses path-escaping bind mount {source!r} in 'volumes'",
+            422,
+        )
+    if project_dir is not None:
+        root = project_dir.resolve()
+        candidate = (root / source).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError as exc:
+            raise SandboxError(
+                "unsafe_compose_spec",
+                f"Compose service {svc_name!r} bind mount {source!r} in 'volumes' escapes project directory",
+                422,
+            ) from exc
+
+
+def _validate_compose_volumes(
+    svc_name: str, volumes: Any, project_dir: Path | None
+) -> None:
+    if not isinstance(volumes, list):
+        raise SandboxError(
+            "unsafe_compose_spec",
+            f"Compose service {svc_name!r} has invalid 'volumes' specification",
+            422,
+        )
+    for entry in volumes:
+        if isinstance(entry, str):
+            raw = entry.strip()
+            if _WINDOWS_DRIVE_RE.match(raw):
+                raise SandboxError(
+                    "unsafe_compose_spec",
+                    f"Compose service {svc_name!r} uses disallowed host bind mount {raw!r} in 'volumes'",
+                    422,
+                )
+            if ":" not in raw:
+                continue
+            source = raw.split(":", 1)[0].strip()
+            if not source:
+                raise SandboxError(
+                    "unsafe_compose_spec",
+                    f"Compose service {svc_name!r} has empty source in 'volumes' entry {raw!r}",
+                    422,
+                )
+            if _is_named_volume(source):
+                if project_dir is not None and (project_dir / source).is_symlink():
+                    _validate_relative_bind_source(svc_name, source, project_dir)
+                continue
+            _validate_relative_bind_source(svc_name, source, project_dir)
+        elif isinstance(entry, dict):
+            vol_type = str(entry.get("type") or "volume").strip().lower()
+            source_val = entry.get("source")
+            if vol_type == "tmpfs":
+                continue
+            if vol_type == "volume":
+                if source_val is not None:
+                    src_str = str(source_val).strip()
+                    if not _is_named_volume(src_str):
+                        raise SandboxError(
+                            "unsafe_compose_spec",
+                            f"Compose service {svc_name!r} uses invalid named volume {src_str!r} in 'volumes'",
+                            422,
+                        )
+                continue
+            if vol_type == "bind":
+                if not isinstance(source_val, str) or not source_val.strip():
+                    raise SandboxError(
+                        "unsafe_compose_spec",
+                        f"Compose service {svc_name!r} uses 'type: bind' in 'volumes' without a safe relative source",
+                        422,
+                    )
+                _validate_relative_bind_source(svc_name, source_val.strip(), project_dir)
+                continue
+            raise SandboxError(
+                "unsafe_compose_spec",
+                f"Compose service {svc_name!r} uses disallowed volume type {vol_type!r} in 'volumes'",
+                422,
+            )
+        else:
+            raise SandboxError(
+                "unsafe_compose_spec",
+                f"Compose service {svc_name!r} has unsupported entry in 'volumes'",
+                422,
+            )
+
+
+def validate_compose_yaml(
+    compose_yaml: str,
+    *,
+    project_dir: Path | None = None,
+    allow_ports: bool = False,
+) -> list[str]:
+    """Parse and strictly sanitize a Docker Compose YAML document.
+
+    Rejects host-escape directives, host port publishing (when ``allow_ports=False``),
+    and host-path bind mounts outside ``project_dir`` with HTTP 422 ``unsafe_compose_spec``.
+    """
     try:
         parsed = yaml.safe_load(compose_yaml)
     except yaml.YAMLError as exc:
         raise SandboxError("invalid_spec", f"Invalid compose_yaml: {exc}", 400) from exc
     if not isinstance(parsed, dict) or not isinstance(parsed.get("services"), dict):
         raise SandboxError("invalid_spec", "compose_yaml must define a 'services' mapping", 400)
-    services = list(parsed["services"].keys())
-    if not services:
+    raw_services = parsed["services"]
+    if not raw_services:
         raise SandboxError("invalid_spec", "compose_yaml must define at least one service", 400)
-    return [str(s) for s in services]
+
+    top_volumes = parsed.get("volumes")
+    if isinstance(top_volumes, dict):
+        for vol_name, vol_cfg in top_volumes.items():
+            if not isinstance(vol_cfg, dict):
+                continue
+            driver_opts = vol_cfg.get("driver_opts")
+            if isinstance(driver_opts, dict):
+                opt_o = str(driver_opts.get("o") or "").lower()
+                if "device" in driver_opts or "bind" in opt_o:
+                    raise SandboxError(
+                        "unsafe_compose_spec",
+                        f"Top-level volume {vol_name!r} uses disallowed bind 'driver_opts' in 'volumes'",
+                        422,
+                    )
+
+    services: list[str] = []
+    for raw_name, svc_cfg in raw_services.items():
+        svc_name = str(raw_name)
+        services.append(svc_name)
+        if svc_cfg is None:
+            continue
+        if not isinstance(svc_cfg, dict):
+            raise SandboxError(
+                "invalid_spec",
+                f"Compose service {svc_name!r} must be a mapping",
+                400,
+            )
+
+        if "privileged" in svc_cfg:
+            priv_val = svc_cfg["privileged"]
+            is_safe_false = priv_val is False or priv_val is None or (
+                isinstance(priv_val, str) and priv_val.strip().lower() in ("false", "no", "0")
+            )
+            if not is_safe_false:
+                raise SandboxError(
+                    "unsafe_compose_spec",
+                    f"Compose service {svc_name!r} uses disallowed directive 'privileged'",
+                    422,
+                )
+
+        for directive in _DISALLOWED_COMPOSE_SCALAR_DIRECTIVES:
+            if directive in svc_cfg and svc_cfg[directive] is not None:
+                raise SandboxError(
+                    "unsafe_compose_spec",
+                    f"Compose service {svc_name!r} uses disallowed directive '{directive}'",
+                    422,
+                )
+
+        for directive in _DISALLOWED_COMPOSE_COLLECTION_DIRECTIVES:
+            if directive in svc_cfg and svc_cfg[directive]:
+                raise SandboxError(
+                    "unsafe_compose_spec",
+                    f"Compose service {svc_name!r} uses disallowed directive '{directive}'",
+                    422,
+                )
+
+        if not allow_ports and "ports" in svc_cfg and svc_cfg["ports"]:
+            raise SandboxError(
+                "unsafe_compose_spec",
+                f"Compose service {svc_name!r} uses disallowed directive 'ports' (host port publishing is not permitted)",
+                422,
+            )
+
+        if "volumes" in svc_cfg and svc_cfg["volumes"] is not None:
+            _validate_compose_volumes(svc_name, svc_cfg["volumes"], project_dir)
+
+    return services
+
+
+def _parse_compose_services(compose_yaml: str) -> list[str]:
+    return validate_compose_yaml(compose_yaml, allow_ports=False)
 
 
 def _build_internal_network_override(compose_yaml: str) -> str:
@@ -158,6 +375,12 @@ class DockerSandboxDriver(SandboxDriver):
         return snapshot_id in self._snapshots
 
     async def create(self, sandbox_id: str, spec: SandboxSpec) -> SandboxHandle:
+        if spec.network == "egress_allowlist":
+            raise SandboxError(
+                "unsupported_network_mode",
+                "Docker driver does not enforce egress_allowlist; use network='none' with POST /v1/sandboxes/{id}/proxy, or use the kubernetes/firecracker driver.",
+                422,
+            )
         if spec.compose_yaml:
             return await self._create_compose(sandbox_id, spec)
         return await self._create_single(sandbox_id, spec)
@@ -215,8 +438,11 @@ class DockerSandboxDriver(SandboxDriver):
         elif spec.network in ("full", "bridge"):
             cmd.extend(["--network", "bridge"])
         else:
-            # egress_allowlist mode uses isolated bridge network with egress metadata
-            cmd.extend(["--network", "bridge"])
+            raise SandboxError(
+                "unsupported_network_mode",
+                "Docker driver does not enforce egress_allowlist; use network='none' with POST /v1/sandboxes/{id}/proxy, or use the kubernetes/firecracker driver.",
+                422,
+            )
 
         if spec.gpu > 0:
             cmd.extend(["--gpus", f"count={spec.gpu}"])
@@ -317,6 +543,12 @@ class DockerSandboxDriver(SandboxDriver):
                         f"Invalid base64 in compose_files_tar_b64: {exc}"
                     ) from exc
                 safe_extract_tar_gz(raw_files, project_dir)
+
+            validate_compose_yaml(
+                spec.compose_yaml,
+                project_dir=project_dir,
+                allow_ports=False,
+            )
 
             compose_file = project_dir / "docker-compose.yml"
             compose_file.write_text(spec.compose_yaml, encoding="utf-8")
