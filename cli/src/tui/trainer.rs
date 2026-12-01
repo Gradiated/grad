@@ -60,8 +60,8 @@ pub fn trainer_phase(t: &Trainer) -> TrainerPhase {
             spinning: false,
         },
         TrainerStatus::Parked => TrainerPhase {
-            label: "Parked ($0/hr)".into(),
-            tone: Tone::Quiet,
+            label: "Paused ($0/hr)".into(),
+            tone: Tone::Warn,
             spinning: false,
         },
         TrainerStatus::Queued => TrainerPhase {
@@ -332,7 +332,7 @@ fn phase_row(f: &mut Frame, area: Rect, m: &TrainerModel) {
         match t.status {
             TrainerStatus::Failed => Span::styled("✗", fg(BAD)),
             TrainerStatus::Closed => Span::styled("■", dim()),
-            TrainerStatus::Parked => Span::styled("○", dim()),
+            TrainerStatus::Parked => Span::styled("○", fg(WARN)),
             _ => Span::styled("●", p.tone.style()),
         }
     };
@@ -344,9 +344,16 @@ fn phase_row(f: &mut Frame, area: Rect, m: &TrainerModel) {
     if let (TrainerStatus::Failed, Some(err)) = (&t.status, &t.error) {
         left.push(sep());
         left.push(Span::styled(err.clone(), fg(BAD)));
+    } else if t.status == TrainerStatus::Parked && area.width >= 80 {
+        left.push(sep());
+        left.push(Span::styled(crate::output::PARKED_DETAIL, dim()));
     }
     let sq = &t.sample_queue;
-    let right = if area.width >= 88 {
+    let parked_quiet = t.status == TrainerStatus::Parked
+        && sq.running == 0
+        && sq.queued == 0
+        && t.pending_ops == 0;
+    let right = if area.width >= 88 && (!parked_quiet || area.width >= 118) {
         Line::from(vec![
             Span::styled("samples ", dim()),
             Span::styled(
@@ -992,10 +999,28 @@ mod tests {
         assert_eq!(trainer_phase(&t).label, "Ready · idle (step 42 / 100)");
 
         t.status = TrainerStatus::Parked;
-        assert_eq!(trainer_phase(&t).label, "Parked ($0/hr)");
+        assert_eq!(trainer_phase(&t).label, "Paused ($0/hr)");
 
         t.status = TrainerStatus::Closed;
         assert_eq!(trainer_phase(&t).label, "Closed");
+    }
+
+    #[test]
+    fn renders_paused_copy_and_detail_for_parked_trainer() {
+        let now = parse_ts("2026-11-30T10:25:00Z").unwrap();
+        let mut t = sample_trainer();
+        t.status = TrainerStatus::Parked;
+        t.sample_queue.running = 0;
+        t.sample_queue.queued = 0;
+        t.pending_ops = 0;
+        let m = TrainerModel::new(t, vec![], now);
+
+        let wide = render_to_string(&m, 110, 24);
+        assert!(wide.contains("Paused ($0/hr)"), "{wide}");
+        assert!(
+            wide.contains("Idle — state saved, no GPU held; resumes on next op"),
+            "{wide}"
+        );
     }
 
     #[test]

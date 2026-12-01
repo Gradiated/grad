@@ -188,7 +188,7 @@ Examples:
 --wait streams live metrics and prints the eval report and the download command.")]
     Train(Box<TrainArgs>),
 
-    /// Plan, create, get, follow and control training runs
+    /// Plan, create, list, get, follow and control managed runs and interactive trainers
     Runs {
         #[command(subcommand)]
         action: RunsCmd,
@@ -206,8 +206,8 @@ Examples:
   grad trainers close trn_7c2e4a91b03d5f6e8a1c2b3d --abort
 
 Create trainers and send their ops from an SDK (client.trainers.create(...));
-see docs/TRAINER_API.md. A trainer idle for its idle_timeout_s parks (its state
-saved, no GPU held) and resumes on its next op; close ends it and keeps its
+see docs/TRAINER_API.md. A trainer idle for its idle_timeout_s pauses ($0/hr: its
+state saved, no GPU held) and resumes on its next op; close ends it and keeps its
 final state as a checkpoint.")]
     Trainers {
         #[command(subcommand)]
@@ -805,6 +805,18 @@ pub struct TrainArgs {
     pub timeout: u64,
 }
 
+/// Which kinds of runs to include in `grad runs list`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunListKind {
+    /// Both managed runs and interactive training sessions
+    #[default]
+    All,
+    /// Managed recipe runs (`run_...`) only
+    Managed,
+    /// Interactive trainer sessions (`trn_...`) only
+    Interactive,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum RunsCmd {
     /// Plan a training run: resolve defaults and estimate cost ($0)
@@ -820,13 +832,25 @@ Examples:
   grad runs create --dataset support-prod --name support-router --recipe router --plan
   grad runs create -f recipe.yaml --set lr_scale=0.5 --wait")]
     Create(Box<TrainArgs>),
-    /// List runs (newest first)
+    /// List managed runs and interactive training sessions (newest first)
     #[command(
         alias = "ls",
-        after_help = "Examples:\n  grad runs list --status failed,cancelled\n  grad runs list --search support --limit 5"
+        after_help = "\
+Examples:
+  grad runs list
+  grad runs list --kind interactive
+  grad runs list --samples
+  grad runs list --status failed,cancelled
+  grad runs list --search support --limit 5"
     )]
     List {
-        /// Only these statuses, comma-separated: queued, running, completed, failed, cancelled, stopped_budget, stopped_balance
+        /// Which kinds to include: all, managed, interactive
+        #[arg(long, value_enum, default_value_t = RunListKind::All)]
+        kind: RunListKind,
+        /// Include ephemeral `mode="sample"` interactive sessions (Playground / sampler)
+        #[arg(long)]
+        samples: bool,
+        /// Only these statuses, comma-separated: queued, running, paused, completed, failed, cancelled, stopped_budget, stopped_balance
         #[arg(long, value_name = "STATUS", value_delimiter = ',')]
         status: Vec<String>,
         /// Only names containing this text (any case), or this exact id
@@ -841,17 +865,24 @@ Examples:
         #[arg(long, value_name = "TEXT")]
         search: Option<String>,
     },
-    /// Get a run; --yaml prints a config you can re-run with `grad train -f`
+    /// Get a managed run (`run_...`) or interactive trainer (`trn_...`); `--yaml` prints a managed run as `grad train -f` YAML
     #[command(
         aliases = ["inspect", "show"],
-        after_help = "Example:\n  grad runs get run_01J9X --yaml > recipe.yaml\n  grad runs plan -f recipe.yaml"
+        after_help = "\
+Examples:
+  grad runs get run_01J9X --yaml > recipe.yaml
+  grad runs get trn_7c2e4a91b03d5f6e8a1c2b3d
+  grad runs plan -f recipe.yaml"
     )]
     Get {
-        /// Run id or run name
+        /// Run (`run_...`) or interactive trainer (`trn_...`) id or name
         run: String,
-        /// Print the resolved run config as `grad train -f` YAML
+        /// Print the resolved run config as `grad train -f` YAML (managed runs only)
         #[arg(long)]
         yaml: bool,
+        /// For interactive trainers (`trn_...`): how many of the latest ops to list (0 for none; at most 200)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(0..=200))]
+        ops: Option<u32>,
     },
     /// Print step metrics; --follow streams them live
     #[command(alias = "logs")]
@@ -865,12 +896,12 @@ Examples:
         #[arg(long)]
         after_step: Option<i64>,
     },
-    /// Follow a run live: full-screen on a terminal, plain lines otherwise
+    /// Follow a managed run or interactive trainer live: full-screen on a terminal, plain lines otherwise
     #[command(after_help = "\
-Keys: q detach (the run keeps going), c cancel, l event log, ? help.
+Keys: q detach (keeps going on the server), c cancel (managed runs), l event log, ? help.
 Use --plain or GRAD_NO_TUI=1 for line output.")]
     Watch {
-        /// Run id or run name
+        /// Run (`run_...`) or interactive trainer (`trn_...`) id or name
         run: String,
         /// Give up after this many seconds
         #[arg(long, value_name = "SECS", default_value_t = 86_400)]
@@ -889,21 +920,25 @@ Use --plain or GRAD_NO_TUI=1 for line output.")]
         #[arg(long)]
         limit: Option<i64>,
     },
-    /// Wait for a run to finish
+    /// Wait for a managed run or interactive trainer to finish
     Wait {
-        /// Run id or run name
+        /// Run (`run_...`) or interactive trainer (`trn_...`) id or name
         run: String,
         /// Give up after this many seconds
         #[arg(long, value_name = "SECS", default_value_t = 86_400)]
         timeout: u64,
     },
-    /// Cancel a run (a running attempt is stopped and billed)
+    /// Cancel a managed run or close an interactive trainer
+    #[command(alias = "stop")]
     Cancel {
-        /// Run id or run name (a name must match one queued or running run)
+        /// Run (`run_...`) or interactive trainer (`trn_...`) id or name (a name must match one active run or open trainer)
         run: String,
-        /// When several active runs share the name, cancel the newest
+        /// When several active runs or open trainers share the name, stop the newest
         #[arg(long)]
         latest: bool,
+        /// For interactive trainers (`trn_...`): fail pending ops (trainer_closed) instead of running them
+        #[arg(long)]
+        abort: bool,
     },
     /// Resume a stopped, failed or cancelled run from its latest checkpoint
     #[command(after_help = "Example (a run that stopped at its cap):

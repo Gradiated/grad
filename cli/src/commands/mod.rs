@@ -16,11 +16,15 @@ pub mod trainers;
 pub mod ui;
 pub mod usage;
 
-use grad_sdk::{Client, CursorTrail, Error as SdkError, EvalFilter, ListParams, Run, RunFilter};
+use grad_sdk::{
+    Client, CursorTrail, Error as SdkError, EvalFilter, ListParams, Run, RunFilter, Trainer,
+};
 use std::sync::Mutex;
 
 use crate::cli::{Global, PageArgs};
-use crate::output::{CliError, CliResult, Out, EXIT_NOT_FOUND};
+use crate::output::{
+    trainer_status_label, CliError, CliResult, Out, EXIT_CONFLICT, EXIT_NOT_FOUND,
+};
 
 static INTERRUPT: Mutex<Option<String>> = Mutex::new(None);
 
@@ -183,6 +187,203 @@ pub async fn resolve_eval(c: &Client, out: &Out, arg: &str) -> CliResult<String>
         ));
     }
     Ok(newest.clone())
+}
+
+/// A resolved `grad runs` target: either a managed run (`run_...`) or an interactive trainer (`trn_...`).
+pub enum ResolvedTarget {
+    Run(Box<Run>),
+    Trainer(Box<Trainer>),
+}
+
+impl ResolvedTarget {
+    pub fn id(&self) -> &str {
+        match self {
+            ResolvedTarget::Run(r) => &r.id,
+            ResolvedTarget::Trainer(t) => &t.id,
+        }
+    }
+
+    pub fn created_at(&self) -> &str {
+        match self {
+            ResolvedTarget::Run(r) => &r.created_at,
+            ResolvedTarget::Trainer(t) => &t.created_at,
+        }
+    }
+
+    pub fn status_label(&self) -> String {
+        match self {
+            ResolvedTarget::Run(r) => r.status.to_string(),
+            ResolvedTarget::Trainer(t) => trainer_status_label(&t.status),
+        }
+    }
+}
+
+pub(crate) fn cmp_created_newest_first(a: &str, b: &str) -> std::cmp::Ordering {
+    trainers::ts_ms(b)
+        .cmp(&trainers::ts_ms(a))
+        .then_with(|| b.cmp(a))
+}
+
+/// Interactive trainers with this exact name, newest first.
+/// Gracefully returns empty if the server does not expose `/v1/trainers` or the key lacks `trainers:read`.
+async fn trainers_named_best_effort(c: &Client, name: &str) -> CliResult<Vec<Trainer>> {
+    match c.trainers().list_all(Some(name)).await {
+        Ok(list) => Ok(list.into_iter().filter(|t| t.name == name).collect()),
+        Err(
+            SdkError::NotFound(_) | SdkError::PermissionDenied(_) | SdkError::FeatureUnavailable(_),
+        ) => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Resolve a managed run (`run_...`) or interactive trainer (`trn_...`) by id or name.
+pub async fn resolve_run_or_trainer(c: &Client, out: &Out, arg: &str) -> CliResult<ResolvedTarget> {
+    if arg.starts_with("trn_") {
+        return Ok(ResolvedTarget::Trainer(Box::new(
+            c.trainers().get(arg).await?,
+        )));
+    }
+    if arg.starts_with("run_") {
+        return Ok(ResolvedTarget::Run(Box::new(c.runs().get(arg).await?)));
+    }
+    match c.runs().get(arg).await {
+        Ok(r) => return Ok(ResolvedTarget::Run(Box::new(r))),
+        Err(SdkError::NotFound(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let named_runs = runs_named(c, arg).await?;
+    let named_trainers = trainers_named_best_effort(c, arg).await?;
+    match (named_runs.as_slice(), named_trainers.as_slice()) {
+        ([], []) => Err(CliError::new(
+            EXIT_NOT_FOUND,
+            "run_not_found",
+            format!("no run or interactive trainer with id or name '{}'", arg),
+        )
+        .hint("List runs with `grad runs list`.")),
+        ([newest, ..], []) => {
+            if named_runs.len() > 1 {
+                out.warn(ambiguous_name_note(arg, named_runs.len(), &newest.id));
+            }
+            Ok(ResolvedTarget::Run(Box::new(newest.clone())))
+        }
+        ([], [newest, ..]) => {
+            if named_trainers.len() > 1 {
+                out.warn(format!(
+                    "{} interactive trainers match '{}'; showing the newest ({}). Pass a trainer id to choose.",
+                    named_trainers.len(),
+                    arg,
+                    newest.id
+                ));
+            }
+            Ok(ResolvedTarget::Trainer(Box::new(newest.clone())))
+        }
+        ([newest_run, ..], [newest_trainer, ..]) => {
+            let total = named_runs.len() + named_trainers.len();
+            let winner =
+                if cmp_created_newest_first(&newest_trainer.created_at, &newest_run.created_at)
+                    == std::cmp::Ordering::Less
+                {
+                    ResolvedTarget::Trainer(Box::new(newest_trainer.clone()))
+                } else {
+                    ResolvedTarget::Run(Box::new(newest_run.clone()))
+                };
+            out.warn(format!(
+                "{} runs/trainers match '{}' (newest run {}, newest trainer {}); showing the newest ({}). Pass an explicit id (`run_...` or `trn_...`) to choose.",
+                total,
+                arg,
+                newest_run.id,
+                newest_trainer.id,
+                winner.id()
+            ));
+            Ok(winner)
+        }
+    }
+}
+
+/// Resolve a managed run or interactive trainer by id or name for a stop/cancel mutation.
+pub async fn resolve_run_or_trainer_to_change(
+    c: &Client,
+    arg: &str,
+    latest: bool,
+    verb: &str,
+) -> CliResult<ResolvedTarget> {
+    if arg.starts_with("trn_") {
+        return Ok(ResolvedTarget::Trainer(Box::new(
+            c.trainers().get(arg).await?,
+        )));
+    }
+    if arg.starts_with("run_") {
+        return Ok(ResolvedTarget::Run(Box::new(c.runs().get(arg).await?)));
+    }
+    let named_runs = runs_named(c, arg).await?;
+    let named_trainers = trainers_named_best_effort(c, arg).await?;
+    if named_runs.is_empty() && named_trainers.is_empty() {
+        return Err(CliError::new(
+            EXIT_NOT_FOUND,
+            "run_not_found",
+            format!("no run or interactive trainer with id or name '{}'", arg),
+        )
+        .hint("List runs with `grad runs list`."));
+    }
+    let mut active: Vec<ResolvedTarget> = named_runs
+        .iter()
+        .filter(|r| !r.status.is_terminal())
+        .map(|r| ResolvedTarget::Run(Box::new(r.clone())))
+        .chain(
+            named_trainers
+                .iter()
+                .filter(|t| trainers::is_open(t))
+                .map(|t| ResolvedTarget::Trainer(Box::new(t.clone()))),
+        )
+        .collect();
+    let mut pool = if !active.is_empty() {
+        std::mem::take(&mut active)
+    } else {
+        named_runs
+            .into_iter()
+            .map(|r| ResolvedTarget::Run(Box::new(r)))
+            .chain(
+                named_trainers
+                    .into_iter()
+                    .map(|t| ResolvedTarget::Trainer(Box::new(t))),
+            )
+            .collect()
+    };
+    pool.sort_by(|a, b| cmp_created_newest_first(a.created_at(), b.created_at()));
+    if pool.len() == 1 || latest {
+        return Ok(pool.remove(0));
+    }
+    let all_runs = pool.iter().all(|t| matches!(t, ResolvedTarget::Run(_)));
+    let all_trainers = pool.iter().all(|t| matches!(t, ResolvedTarget::Trainer(_)));
+    let kind_noun = if all_runs {
+        "runs"
+    } else if all_trainers {
+        "interactive trainers"
+    } else {
+        "runs/trainers"
+    };
+    let ids = pool
+        .iter()
+        .map(|t| {
+            format!(
+                "{} ({}, created {})",
+                t.id(),
+                t.status_label(),
+                t.created_at()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(CliError::new(
+        EXIT_CONFLICT,
+        "ambiguous_run_name",
+        format!("{} {} are named '{}': {}", pool.len(), kind_noun, arg, ids),
+    )
+    .hint(format!(
+        "Pass an id (`grad runs {} {}`), or --latest for the newest.",
+        verb,
+        pool[0].id()
+    )))
 }
 
 /// Resolve a run id or name for a command that changes the run (cancel, resume).

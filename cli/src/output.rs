@@ -1,7 +1,7 @@
 //! Output: human tables and lines by default, one JSON envelope with --json,
 //! and the error type that maps failures to documented exit codes.
 
-use grad_sdk::Error as SdkError;
+use grad_sdk::{Error as SdkError, TrainerStatus};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Write};
@@ -413,6 +413,31 @@ pub fn when(ts: &str) -> String {
     }
 }
 
+/// Detail text shown to humans when an interactive trainer is parked (`Paused ($0/hr)`).
+pub const PARKED_DETAIL: &str = "Idle — state saved, no GPU held; resumes on next op";
+
+/// Human-friendly trainer status label for tables and summaries.
+/// Raw JSON / API enum values remain `"parked"`.
+pub fn trainer_status_label(status: &TrainerStatus) -> String {
+    match status {
+        TrainerStatus::Parked => "Paused ($0/hr)".into(),
+        other => other.as_str().to_string(),
+    }
+}
+
+/// Human-friendly trainer status for detail views (`get` / `inspect`),
+/// including idle detail text when parked and any queue message.
+pub fn trainer_status_detail(status: &TrainerStatus, queue_message: Option<&str>) -> String {
+    let mut s = match status {
+        TrainerStatus::Parked => format!("Paused ($0/hr) — {}", PARKED_DETAIL),
+        other => other.as_str().to_string(),
+    };
+    if let Some(m) = queue_message {
+        s = format!("{} ({})", s, m);
+    }
+    s
+}
+
 /// Mask a secret for display: `grad_abcd…wxyz`.
 pub fn mask(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
@@ -453,6 +478,19 @@ mod tests {
         assert_eq!(mask("short"), "****");
         assert_eq!(opt(&Some(3)), "3");
         assert_eq!(opt::<u8>(&None), "-");
+        assert_eq!(
+            trainer_status_label(&TrainerStatus::Parked),
+            "Paused ($0/hr)"
+        );
+        assert_eq!(trainer_status_label(&TrainerStatus::Ready), "ready");
+        assert_eq!(
+            trainer_status_detail(&TrainerStatus::Parked, None),
+            "Paused ($0/hr) — Idle — state saved, no GPU held; resumes on next op"
+        );
+        assert_eq!(
+            trainer_status_detail(&TrainerStatus::Queued, Some("waiting for GPU")),
+            "queued (waiting for GPU)"
+        );
     }
 
     #[test]

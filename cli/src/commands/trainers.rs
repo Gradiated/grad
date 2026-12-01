@@ -11,13 +11,13 @@ use super::train::parse_ts;
 use super::{more_hint, on_interrupt, page, Ctx};
 use crate::cli::{TrainerSnapshotsCmd, TrainersCmd};
 use crate::output::{
-    compact, num, opt, thousands, usd, when, CliError, CliResult, Out, EXIT_CONFLICT,
-    EXIT_NOT_FOUND,
+    compact, num, opt, thousands, trainer_status_detail, trainer_status_label, usd, when, CliError,
+    CliResult, Out, EXIT_CONFLICT, EXIT_NOT_FOUND,
 };
 use crate::tui;
 
 /// Closed and failed trainers take no more ops.
-fn is_open(t: &Trainer) -> bool {
+pub(crate) fn is_open(t: &Trainer) -> bool {
     !matches!(t.status, TrainerStatus::Closed | TrainerStatus::Failed)
 }
 
@@ -65,7 +65,14 @@ async fn resolve(c: &Client, out: &Out, arg: &str, to_close: bool) -> CliResult<
                 many.len(),
                 arg,
                 many.iter()
-                    .map(|t| format!("{} ({}, created {})", t.id, t.status.as_str(), t.created_at))
+                    .map(|t| {
+                        format!(
+                            "{} ({}, created {})",
+                            t.id,
+                            trainer_status_label(&t.status),
+                            t.created_at
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -84,7 +91,7 @@ fn trainer_rows(ts: &[Trainer]) -> Vec<Vec<String>> {
                 t.id.clone(),
                 t.name.clone(),
                 t.model.clone(),
-                t.status.as_str().to_string(),
+                trainer_status_label(&t.status),
                 t.step.to_string(),
                 usd(t.usage.cost_usd),
                 when(&t.created_at),
@@ -94,10 +101,7 @@ fn trainer_rows(ts: &[Trainer]) -> Vec<Vec<String>> {
 }
 
 fn trainer_kv_rows(t: &Trainer) -> Vec<(&'static str, String)> {
-    let mut status = t.status.as_str().to_string();
-    if let Some(m) = &t.queue_message {
-        status = format!("{} ({})", status, m);
-    }
+    let status = trainer_status_detail(&t.status, t.queue_message.as_deref());
     let reserved = if t.reserved_cost_usd > 0.0 {
         format!(", {} reserved", usd(t.reserved_cost_usd))
     } else {
@@ -281,7 +285,7 @@ pub(crate) fn op_outcome(op: &TrainerOp) -> String {
 }
 
 /// Milliseconds since the epoch, keeping an RFC 3339 timestamp's fraction.
-fn ts_ms(ts: &str) -> Option<i64> {
+pub(crate) fn ts_ms(ts: &str) -> Option<i64> {
     let secs = parse_ts(ts)?;
     let frac = ts
         .get(19..)
@@ -376,11 +380,12 @@ async fn watch_plain(
     c: &Client,
     initial: Trainer,
     timeout: Duration,
+    cmd_group: &str,
 ) -> CliResult<Trainer> {
     let out = &ctx.out;
     on_interrupt(format!(
-        "stopped watching; trainer {} keeps running on the server (`grad trainers watch {}`)",
-        initial.id, initial.id
+        "stopped watching; trainer {} keeps running on the server (`grad {} watch {}`)",
+        initial.id, cmd_group, initial.id
     ));
     let started = Instant::now();
     let mut current = initial;
@@ -444,6 +449,149 @@ fn validate_release_args(seq: Option<i64>, all: bool) -> CliResult<Option<i64>> 
     }
 }
 
+/// Print a trainer summary and its latest ops (shared by `grad trainers get` and `grad runs get`).
+pub(crate) async fn show_trainer(
+    out: &Out,
+    c: &Client,
+    t: Trainer,
+    ops: u32,
+    cmd_group: &str,
+) -> CliResult {
+    let page = if ops == 0 {
+        None
+    } else {
+        Some(
+            c.trainers()
+                .ops(
+                    &t.id,
+                    &ListParams {
+                        limit: Some(ops),
+                        cursor: None,
+                    },
+                )
+                .await?,
+        )
+    };
+    print_trainer(out, &t);
+    if let Some(p) = &page {
+        out.line("");
+        out.line(format!("Last {} ops (newest first):", p.data.len()));
+        out.table(
+            &["seq", "type", "status", "result", "tokens", "took"],
+            op_rows(&p.data),
+        );
+        if p.next_cursor.is_some() {
+            out.note(format!(
+                "more: grad {} get {} --ops {}",
+                cmd_group,
+                t.id,
+                (ops * 2).min(grad_sdk::LIST_TRAINER_OPS_LIMIT_MAX)
+            ));
+        }
+    }
+    let ops = page.map(|p| p.data).unwrap_or_default();
+    out.done(&json!({ "trainer": t, "ops": ops }))
+}
+
+/// Watch a trainer live in TUI or plain mode (shared by `grad trainers watch` and `grad runs watch`).
+pub(crate) async fn watch_trainer(
+    ctx: &Ctx,
+    c: &Client,
+    t: Trainer,
+    timeout: Duration,
+    cmd_group: &str,
+) -> CliResult {
+    let out = &ctx.out;
+    let close_verb = if cmd_group == "runs" {
+        "cancel"
+    } else {
+        "close"
+    };
+    let final_t = if tui::enabled(ctx.out.json, ctx.global.plain) {
+        let initial_ops = c
+            .trainers()
+            .ops(
+                &t.id,
+                &ListParams {
+                    limit: Some(100),
+                    cursor: None,
+                },
+            )
+            .await
+            .map(|p| p.data)
+            .unwrap_or_default();
+        match tui::trainer::watch(c, &t, initial_ops, timeout).await? {
+            tui::trainer::WatchOutcome::Finished(done) => done,
+            tui::trainer::WatchOutcome::Detached(cur) => {
+                return Err(CliError::interrupted(format!(
+                    "detached; trainer {} keeps running on the server",
+                    cur.id
+                ))
+                .hint(format!(
+                    "Reattach with `grad {} watch {}`; close with `grad {} {} {}`",
+                    cmd_group, cur.id, cmd_group, close_verb, cur.id
+                )));
+            }
+            tui::trainer::WatchOutcome::TimedOut(cur) => {
+                return Err(SdkError::WaitTimeout {
+                    what: "trainer".into(),
+                    id: cur.id.clone(),
+                    status: cur.status.as_str().to_string(),
+                    after: timeout,
+                }
+                .into());
+            }
+        }
+    } else {
+        watch_plain(ctx, c, t, timeout, cmd_group).await?
+    };
+    print_trainer(out, &final_t);
+    out.done(&final_t)
+}
+
+/// Close an interactive trainer (shared by `grad trainers close` and `grad runs cancel`/`stop`).
+pub(crate) async fn close_trainer(out: &Out, c: &Client, t: Trainer, abort: bool) -> CliResult {
+    let pending = t.pending_ops;
+    let t = c.trainers().close(&t.id, abort).await?;
+    if !is_open(&t) {
+        out.line(format!("✓ Trainer {} is {}", t.id, t.status.as_str()));
+    } else if abort {
+        // The ops its worker already took finish (the final state includes them).
+        let taken = t.pending_ops;
+        let failed = pending.saturating_sub(taken);
+        out.line(format!(
+            "✓ Closing trainer {}: {} pending op{} failed (trainer_closed){}; it saves its final state and releases the GPU",
+            t.id,
+            failed,
+            if failed == 1 { "" } else { "s" },
+            if taken > 0 {
+                format!(
+                    ", the {} its worker took finish{} first",
+                    taken,
+                    if taken == 1 { "es" } else { "" }
+                )
+            } else {
+                String::new()
+            }
+        ));
+    } else {
+        out.line(format!(
+            "✓ Closing trainer {}: {} pending op{} run{} first, then it saves its final state and releases the GPU",
+            t.id,
+            pending,
+            if pending == 1 { "" } else { "s" },
+            if pending == 1 { "s" } else { "" }
+        ));
+    }
+    if let Some(k) = &t.last_checkpoint {
+        out.line(format!(
+            "  Its saved state: checkpoint {} (resume with from_checkpoint)",
+            k
+        ));
+    }
+    out.done(&t)
+}
+
 pub async fn trainers(ctx: &Ctx, action: TrainersCmd) -> CliResult {
     let c = ctx.client().await?;
     let out = &ctx.out;
@@ -465,83 +613,11 @@ pub async fn trainers(ctx: &Ctx, action: TrainersCmd) -> CliResult {
         }
         TrainersCmd::Get { trainer, ops } => {
             let t = resolve(&c, out, &trainer, false).await?;
-            let page = if ops == 0 {
-                None
-            } else {
-                Some(
-                    c.trainers()
-                        .ops(
-                            &t.id,
-                            &ListParams {
-                                limit: Some(ops),
-                                cursor: None,
-                            },
-                        )
-                        .await?,
-                )
-            };
-            print_trainer(out, &t);
-            if let Some(p) = &page {
-                out.line("");
-                out.line(format!("Last {} ops (newest first):", p.data.len()));
-                out.table(
-                    &["seq", "type", "status", "result", "tokens", "took"],
-                    op_rows(&p.data),
-                );
-                if p.next_cursor.is_some() {
-                    out.note(format!(
-                        "more: grad trainers get {} --ops {}",
-                        t.id,
-                        (ops * 2).min(grad_sdk::LIST_TRAINER_OPS_LIMIT_MAX)
-                    ));
-                }
-            }
-            let ops = page.map(|p| p.data).unwrap_or_default();
-            out.done(&json!({ "trainer": t, "ops": ops }))
+            show_trainer(out, &c, t, ops, "trainers").await
         }
         TrainersCmd::Watch { trainer, timeout } => {
             let t = resolve(&c, out, &trainer, false).await?;
-            let timeout = Duration::from_secs(timeout);
-            let final_t = if tui::enabled(ctx.out.json, ctx.global.plain) {
-                let initial_ops = c
-                    .trainers()
-                    .ops(
-                        &t.id,
-                        &ListParams {
-                            limit: Some(100),
-                            cursor: None,
-                        },
-                    )
-                    .await
-                    .map(|p| p.data)
-                    .unwrap_or_default();
-                match tui::trainer::watch(&c, &t, initial_ops, timeout).await? {
-                    tui::trainer::WatchOutcome::Finished(done) => done,
-                    tui::trainer::WatchOutcome::Detached(cur) => {
-                        return Err(CliError::interrupted(format!(
-                            "detached; trainer {} keeps running on the server",
-                            cur.id
-                        ))
-                        .hint(format!(
-                            "Reattach with `grad trainers watch {}`; close with `grad trainers close {}`",
-                            cur.id, cur.id
-                        )));
-                    }
-                    tui::trainer::WatchOutcome::TimedOut(cur) => {
-                        return Err(SdkError::WaitTimeout {
-                            what: "trainer".into(),
-                            id: cur.id.clone(),
-                            status: cur.status.as_str().to_string(),
-                            after: timeout,
-                        }
-                        .into());
-                    }
-                }
-            } else {
-                watch_plain(ctx, &c, t, timeout).await?
-            };
-            print_trainer(out, &final_t);
-            out.done(&final_t)
+            watch_trainer(ctx, &c, t, Duration::from_secs(timeout), "trainers").await
         }
         TrainersCmd::Snapshots { action } => match action {
             TrainerSnapshotsCmd::List { trainer } => {
@@ -602,45 +678,7 @@ pub async fn trainers(ctx: &Ctx, action: TrainersCmd) -> CliResult {
         },
         TrainersCmd::Close { trainer, abort } => {
             let t = resolve(&c, out, &trainer, true).await?;
-            let pending = t.pending_ops;
-            let t = c.trainers().close(&t.id, abort).await?;
-            if !is_open(&t) {
-                out.line(format!("✓ Trainer {} is {}", t.id, t.status.as_str()));
-            } else if abort {
-                // The ops its worker already took finish (the final state includes them).
-                let taken = t.pending_ops;
-                let failed = pending.saturating_sub(taken);
-                out.line(format!(
-                    "✓ Closing trainer {}: {} pending op{} failed (trainer_closed){}; it saves its final state and releases the GPU",
-                    t.id,
-                    failed,
-                    if failed == 1 { "" } else { "s" },
-                    if taken > 0 {
-                        format!(
-                            ", the {} its worker took finish{} first",
-                            taken,
-                            if taken == 1 { "es" } else { "" }
-                        )
-                    } else {
-                        String::new()
-                    }
-                ));
-            } else {
-                out.line(format!(
-                    "✓ Closing trainer {}: {} pending op{} run{} first, then it saves its final state and releases the GPU",
-                    t.id,
-                    pending,
-                    if pending == 1 { "" } else { "s" },
-                    if pending == 1 { "s" } else { "" }
-                ));
-            }
-            if let Some(k) = &t.last_checkpoint {
-                out.line(format!(
-                    "  Its saved state: checkpoint {} (resume with from_checkpoint)",
-                    k
-                ));
-            }
-            out.done(&t)
+            close_trainer(out, &c, t, abort).await
         }
     }
 }
@@ -779,6 +817,44 @@ mod tests {
         assert!(line.contains("Sampling · 16 running, 4 queued"), "{line}");
         assert!(line.contains("step 12/100"), "{line}");
         assert!(line.contains("mean_reward=0.65"), "{line}");
+    }
+
+    #[test]
+    fn parked_trainer_displays_paused_copy_in_table_kv_and_watch_line() {
+        let t: Trainer = serde_json::from_value(json!({
+            "id": "trn_000000000000000000000002",
+            "name": "grpo-idle",
+            "model": "qwen/qwen3-8b",
+            "mode": "train",
+            "adapter": { "kind": "lora", "rank": 32, "alpha": 64 },
+            "status": "parked",
+            "step": 7,
+            "next_seq": 21,
+            "pending_ops": 0,
+            "sample_queue": { "running": 0, "queued": 0 },
+            "usage": { "tokens": 10000, "cost_usd": 0.02 },
+            "max_cost_usd": 10.0,
+            "price_per_million_tokens": 1.2,
+            "created_at": "2026-11-30T10:00:00Z"
+        }))
+        .unwrap();
+
+        let table = trainer_rows(std::slice::from_ref(&t));
+        assert_eq!(table[0][3], "Paused ($0/hr)");
+
+        let kv = trainer_kv_rows(&t);
+        let status = kv
+            .iter()
+            .find(|(k, _)| *k == "status")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            status,
+            Some("Paused ($0/hr) — Idle — state saved, no GPU held; resumes on next op")
+        );
+
+        let line = watch_plain_line(&t);
+        assert!(line.contains("Paused ($0/hr)"), "{line}");
+        assert_eq!(serde_json::to_value(&t).unwrap()["status"], "parked");
     }
 
     #[test]
