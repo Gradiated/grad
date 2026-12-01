@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import struct
@@ -293,7 +294,7 @@ class RecipeBundleTests(TorchCase):
         from test_torch_router import CONFIG, observations
 
         from grad_trainer.metrics import sigmoid
-        from grad_trainer.recipes.router import route
+        from grad_trainer.recipes.router import route, route_utility
 
         ns = loaders("backbone", "router_bundle")
         recorder = Recorder(self.tmpdir())
@@ -301,9 +302,11 @@ class RecipeBundleTests(TorchCase):
         bundle_dir, _ = self.bundle(out, ns)
         router = ns["Router"](bundle_dir, dtype=torch.float32)
         self.assertEqual(router.config["pricing"], {"cheap/m": 1.0, "strong/m": 5.0})
+        self.assertEqual(router.config["policy"], "utility")
         self.assertTrue(router.config["calibrated"])
         records = [r for r in observations() if r["metadata"]["model"] == "cheap/m"][:12]
-        temperature, threshold = task.calibration["temperature"], task.calibration["threshold"]
+        temperatures = task.calibration["temperatures"]
+        lam = task.calibration["lambda"]
         from grad_trainer.recipes.data import prompt_messages
         from grad_trainer.recipes.router import prompt_key
 
@@ -312,11 +315,44 @@ class RecipeBundleTests(TorchCase):
             ids = task.encode_prompt(messages, prompt_key(rec), task.max_len)
             self.assertEqual(ns["prompt_ids"](router.tokenizer, router.config, messages), ids.tolist())
             logits = task._logits([{"ids": ids}])[0]
-            expected = {m: sigmoid(z / temperature) for m, z in zip(task.candidates, logits)}
+            expected = {m: sigmoid(z / temperatures[m]) for m, z in zip(task.candidates, logits)}
             probs = router.probabilities(messages)
             self.assertClose(list(probs.values()), list(expected.values()))
-            if threshold is None or all(abs(probs[m] - threshold) > 1e-4 for m in task.order):
-                self.assertEqual(router.route(messages), route(expected, task.order, task.fallback, threshold if threshold is not None else 2.0))
+            self.assertEqual(router.route(messages), route_utility(expected, task.order, task.fallback, task.costs, lam))
+
+        # Legacy threshold config (no policy/lambda/temperatures keys) still works identically in the reference loader.
+        legacy_dir = self.tmpdir() / "legacy_router"
+        shutil.copytree(bundle_dir, legacy_dir)
+        legacy_cfg = json.loads((legacy_dir / "router_config.json").read_text())
+        for k in ("policy", "lambda", "temperatures"):
+            legacy_cfg.pop(k, None)
+        legacy_cfg["threshold"] = 0.5
+        (legacy_dir / "router_config.json").write_text(json.dumps(legacy_cfg))
+        legacy_router = ns["Router"](legacy_dir, dtype=torch.float32)
+        for rec in records[:4]:
+            messages = prompt_messages(rec)
+            probs = legacy_router.probabilities(messages)
+            self.assertEqual(legacy_router.route(messages), route(probs, task.order, task.fallback, 0.5))
+
+        # Threshold bundle (unpriced): policy == "threshold" reproduces trainer route().
+        unpriced_obs = [{k: v for k, v in r.items() if k != "metrics"} for r in observations()]
+        out_th, task_th = self.run_captured(
+            "router",
+            {**CONFIG, "epochs": 1, "recipe_params": {"rubric": "ok", "pricing": None}},
+            unpriced_obs,
+        )
+        bundle_th, _ = self.bundle(out_th, ns)
+        router_th = ns["Router"](bundle_th, dtype=torch.float32)
+        self.assertEqual(router_th.config["policy"], "threshold")
+        self.assertIsNone(router_th.config["lambda"])
+        th_val = task_th.calibration["threshold"]
+        for rec in records[:4]:
+            messages = prompt_messages(rec)
+            probs = router_th.probabilities(messages)
+            self.assertEqual(
+                router_th.route(messages),
+                route(probs, task_th.order, task_th.fallback, th_val if th_val is not None else math.inf),
+            )
 
         # A checkpoint bundled as the worker does: uncalibrated, never offloads.
         step, _, directory, metadata = recorder.checkpoints[0]
@@ -327,7 +363,7 @@ class RecipeBundleTests(TorchCase):
         self.assertEqual((manifest["kind"], manifest["step"]), ("checkpoint", step))
         self.assertTrue(any(name.startswith("trainer_state/") for name in manifest["files"]))
         checkpoint = ns["Router"](dest, dtype=torch.float32)
-        self.assertEqual((checkpoint.config["threshold"], checkpoint.config["calibrated"]), (None, False))
+        self.assertEqual((checkpoint.config["threshold"], checkpoint.config["lambda"], checkpoint.config["calibrated"]), (None, None, False))
         self.assertEqual(checkpoint.route(prompt_messages(records[0])), task.fallback)
 
     def test_decision_bundle(self) -> None:

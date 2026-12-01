@@ -42,6 +42,10 @@ from .classifier import PooledLMTask
 from .data import prompt_key, prompt_messages, record_id, with_prompt_groups
 
 NEVER = math.inf
+MIN_CANDIDATE_CALIBRATION_SAMPLES = 20
+SMALL_FOLD_WARNING_THRESHOLD = 30
+TRUNCATION_WARNING_THRESHOLD = 0.05
+PARETO_CURVE_MAX_POINTS = 25
 
 
 def _rubric(params: dict[str, Any]) -> str | None:
@@ -123,6 +127,67 @@ def route(probs: dict[str, float], order: list[str], fallback: str, threshold: f
     return fallback
 
 
+def route_utility(
+    probs: dict[str, float],
+    order: list[str],
+    fallback: str,
+    costs: dict[str, float],
+    lam: float | None,
+) -> str:
+    """Select argmax_m (probs[m] - lam * costs[m]) over order + [fallback]; None = never offload."""
+    if lam is None:
+        return fallback
+    pool = [*order, fallback]
+    order_idx = {m: i for i, m in enumerate(order)}
+    return max(
+        pool,
+        key=lambda m: (
+            probs[m] - lam * costs[m],
+            -costs[m],
+            1 if m == fallback else 0,
+            -order_idx.get(m, len(order)),
+        ),
+    )
+
+
+def _evaluate_choices(
+    rows: list[tuple[dict[str, float], dict[str, float]]],
+    choices: list[str],
+    pool: list[str],
+    fallback: str,
+    costs: dict[str, float] | None,
+) -> dict[str, Any]:
+    deltas: list[float] = []
+    routed_q: list[float] = []
+    fallback_q: list[float] = []
+    offloaded = 0
+    routed_cost = 0.0
+    counts = {m: 0 for m in pool}
+    for (_, scores), chosen in zip(rows, choices):
+        routed_q.append(scores[chosen])
+        fallback_q.append(scores[fallback])
+        deltas.append(scores[fallback] - scores[chosen])
+        offloaded += int(chosen != fallback)
+        counts[chosen] = counts.get(chosen, 0) + 1
+        if costs is not None:
+            routed_cost += costs[chosen]
+    n = len(rows)
+    mean_cost = (routed_cost / n) if costs is not None else None
+    savings = None
+    if costs is not None and mean_cost is not None and costs[fallback] > 0:
+        savings = 1.0 - mean_cost / costs[fallback]
+    return {
+        "routed_quality": sum(routed_q) / n,
+        "fallback_quality": sum(fallback_q) / n,
+        "quality_drop": sum(deltas) / n,
+        "offload_rate": offloaded / n,
+        "cost_savings_pct": savings,
+        "mean_cost_usd": mean_cost,
+        "routed_shares": {m: counts[m] / n for m in pool},
+        "deltas": deltas,
+    }
+
+
 def evaluate_policy(
     rows: list[tuple[dict[str, float], dict[str, float]]],
     order: list[str],
@@ -130,28 +195,21 @@ def evaluate_policy(
     threshold: float,
     costs: dict[str, float] | None,
 ) -> dict[str, Any]:
-    """Routing metrics on complete rows of (calibrated probs, observed scores)."""
-    deltas, routed_q, fallback_q, offloaded, routed_cost = [], [], [], 0, 0.0
-    for probs, scores in rows:
-        chosen = route(probs, order, fallback, threshold)
-        routed_q.append(scores[chosen])
-        fallback_q.append(scores[fallback])
-        deltas.append(scores[fallback] - scores[chosen])
-        offloaded += int(chosen != fallback)
-        if costs:
-            routed_cost += costs[chosen]
-    n = len(rows)
-    savings = None
-    if costs and costs[fallback] > 0:
-        savings = 1.0 - (routed_cost / n) / costs[fallback]
-    return {
-        "routed_quality": sum(routed_q) / n,
-        "fallback_quality": sum(fallback_q) / n,
-        "quality_drop": sum(deltas) / n,
-        "offload_rate": offloaded / n,
-        "cost_savings_pct": savings,
-        "deltas": deltas,
-    }
+    """Routing metrics on complete rows of (calibrated probs, observed scores) under threshold routing."""
+    choices = [route(probs, order, fallback, threshold) for probs, _ in rows]
+    return _evaluate_choices(rows, choices, [*order, fallback], fallback, costs)
+
+
+def evaluate_utility_policy(
+    rows: list[tuple[dict[str, float], dict[str, float]]],
+    order: list[str],
+    fallback: str,
+    costs: dict[str, float],
+    lam: float | None,
+) -> dict[str, Any]:
+    """Routing metrics on complete rows of (calibrated probs, observed scores) under utility routing."""
+    choices = [route_utility(probs, order, fallback, costs, lam) for probs, _ in rows]
+    return _evaluate_choices(rows, choices, [*order, fallback], fallback, costs)
 
 
 def choose_threshold(
@@ -174,6 +232,356 @@ def choose_threshold(
         if value is not None and value > best_value + 1e-12:
             best, best_value = threshold, value
     return best
+
+
+def _prompt_upper_envelope(
+    probs: dict[str, float],
+    pool: list[str],
+    costs: dict[str, float],
+    fallback: str,
+    order_idx: dict[str, int],
+) -> list[tuple[str, float]]:
+    """Upper envelope of f_m(lambda) = probs[m] - lambda * costs[m] for lambda >= 0."""
+    best_at_cost: dict[float, str] = {}
+    for m in pool:
+        c = costs[m]
+        prev = best_at_cost.get(c)
+        if prev is None or (
+            probs[m],
+            1 if m == fallback else 0,
+            -order_idx.get(m, len(pool)),
+        ) > (
+            probs[prev],
+            1 if prev == fallback else 0,
+            -order_idx.get(prev, len(pool)),
+        ):
+            best_at_cost[c] = m
+    ordered = [best_at_cost[c] for c in sorted(best_at_cost, reverse=True)]
+    stack: list[tuple[str, float]] = []
+    for m in ordered:
+        while stack:
+            prev_m, prev_start = stack[-1]
+            x = (probs[prev_m] - probs[m]) / (costs[prev_m] - costs[m])
+            if x <= 0.0 or x <= prev_start:
+                stack.pop()
+            else:
+                break
+        start = 0.0 if not stack else (probs[stack[-1][0]] - probs[m]) / (costs[stack[-1][0]] - costs[m])
+        stack.append((m, start))
+    return stack
+
+
+def utility_sweep(
+    rows: list[tuple[dict[str, float], dict[str, float]]],
+    order: list[str],
+    fallback: str,
+    costs: dict[str, float],
+    *,
+    candidates: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Evaluate never-offload plus every distinct routing partition across exact utility breakpoints."""
+    if not rows:
+        return []
+    pool = [*order, fallback]
+    share_keys = list(candidates) if candidates is not None else pool
+    order_idx = {m: i for i, m in enumerate(order)}
+    n = len(rows)
+    fallback_cost = costs[fallback]
+    fallback_q_sum = sum(scores[fallback] for _, scores in rows)
+    fallback_q = fallback_q_sum / n
+
+    points: list[dict[str, Any]] = [
+        {
+            "policy": "utility",
+            "lambda": None,
+            "threshold": None,
+            "routed_quality": fallback_q,
+            "fallback_quality": fallback_q,
+            "quality_drop": 0.0,
+            "offload_rate": 0.0,
+            "cost_savings_pct": 0.0 if fallback_cost > 0 else None,
+            "mean_cost_usd": fallback_cost,
+            "routed_shares": {m: (1.0 if m == fallback else 0.0) for m in share_keys},
+        }
+    ]
+
+    current: list[str] = []
+    events: list[tuple[float, int, str]] = []
+    for idx, (probs, _) in enumerate(rows):
+        env = _prompt_upper_envelope(probs, pool, costs, fallback, order_idx)
+        current.append(env[0][0])
+        for model, bp in env[1:]:
+            if math.isfinite(bp) and bp > 0.0:
+                events.append((bp, idx, model))
+    events.sort(key=lambda e: e[0])
+
+    unique_bps = sorted({e[0] for e in events})
+    lambdas: list[float] = [0.0]
+    for i in range(len(unique_bps) - 1):
+        mid = 0.5 * (unique_bps[i] + unique_bps[i + 1])
+        if unique_bps[i] < mid < unique_bps[i + 1]:
+            lambdas.append(mid)
+    if unique_bps:
+        lambdas.append(unique_bps[-1] * 1.01 + 1e-9)
+
+    routed_q_sum = sum(rows[i][1][current[i]] for i in range(n))
+    cost_sum = sum(costs[current[i]] for i in range(n))
+    offloaded = sum(1 for m in current if m != fallback)
+    counts = {m: 0 for m in share_keys}
+    for m in current:
+        counts[m] = counts.get(m, 0) + 1
+
+    ev_idx = 0
+    for lam in lambdas:
+        while ev_idx < len(events) and events[ev_idx][0] < lam:
+            _, row_i, new_m = events[ev_idx]
+            old_m = current[row_i]
+            if old_m != new_m:
+                scores = rows[row_i][1]
+                routed_q_sum += scores[new_m] - scores[old_m]
+                cost_sum += costs[new_m] - costs[old_m]
+                offloaded += int(new_m != fallback) - int(old_m != fallback)
+                counts[old_m] -= 1
+                counts[new_m] = counts.get(new_m, 0) + 1
+                current[row_i] = new_m
+            ev_idx += 1
+        if offloaded == 0:
+            mean_q, mean_c, drop = fallback_q, fallback_cost, 0.0
+        else:
+            mean_q = routed_q_sum / n
+            mean_c = cost_sum / n
+            drop = (fallback_q_sum - routed_q_sum) / n
+        savings = (1.0 - mean_c / fallback_cost) if fallback_cost > 0 else None
+        points.append(
+            {
+                "policy": "utility",
+                "lambda": lam,
+                "threshold": None,
+                "routed_quality": mean_q,
+                "fallback_quality": fallback_q,
+                "quality_drop": drop,
+                "offload_rate": offloaded / n,
+                "cost_savings_pct": savings,
+                "mean_cost_usd": mean_c,
+                "routed_shares": {m: counts[m] / n for m in share_keys},
+            }
+        )
+    return points
+
+
+def choose_lambda(
+    rows: list[tuple[dict[str, float], dict[str, float]]],
+    order: list[str],
+    fallback: str,
+    max_quality_drop: float,
+    costs: dict[str, float],
+) -> float | None:
+    """Pick lambda maximizing cost_savings_pct subject to quality_drop <= max_quality_drop."""
+    if not rows or costs[fallback] <= 0:
+        return None
+    best_lam: float | None = None
+    best_savings = 0.0
+    best_drop = 0.0
+    for pt in utility_sweep(rows, order, fallback, costs):
+        lam = pt["lambda"]
+        if lam is None:
+            continue
+        drop = pt["quality_drop"]
+        savings = pt["cost_savings_pct"]
+        if drop > max_quality_drop + 1e-12 or savings is None or savings <= 1e-12:
+            continue
+        if best_lam is None or savings > best_savings + 1e-12:
+            best_lam, best_savings, best_drop = lam, savings, drop
+        elif abs(savings - best_savings) <= 1e-12:
+            if drop < best_drop - 1e-12 or (abs(drop - best_drop) <= 1e-12 and lam < best_lam):
+                best_lam, best_savings, best_drop = lam, savings, drop
+    return best_lam
+
+
+def threshold_sweep(
+    rows: list[tuple[dict[str, float], dict[str, float]]],
+    order: list[str],
+    fallback: str,
+    costs: dict[str, float] | None,
+    *,
+    candidates: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Evaluate never-offload plus every distinct threshold on rows."""
+    if not rows:
+        return []
+    share_keys = list(candidates) if candidates is not None else [*order, fallback]
+    thresholds = sorted({p[m] for p, _ in rows for m in order} | {NEVER}, reverse=True)
+    points: list[dict[str, Any]] = []
+    for th in thresholds:
+        res = evaluate_policy(rows, order, fallback, th, costs)
+        points.append(
+            {
+                "policy": "threshold",
+                "lambda": None,
+                "threshold": None if th == NEVER else th,
+                "routed_quality": res["routed_quality"],
+                "fallback_quality": res["fallback_quality"],
+                "quality_drop": res["quality_drop"],
+                "offload_rate": res["offload_rate"],
+                "cost_savings_pct": res["cost_savings_pct"],
+                "mean_cost_usd": res["mean_cost_usd"],
+                "routed_shares": {m: res["routed_shares"].get(m, 0.0) for m in share_keys},
+            }
+        )
+    return points
+
+
+def pareto_frontier(
+    points: list[dict[str, Any]],
+    *,
+    use_cost: bool,
+    max_points: int | None = PARETO_CURVE_MAX_POINTS,
+) -> list[dict[str, Any]]:
+    """Deduplicated non-dominated frontier ordered by quality_drop ascending, optionally capped."""
+    if not points:
+        return []
+
+    def value_of(pt: dict[str, Any]) -> float:
+        if use_cost and pt["cost_savings_pct"] is not None:
+            return float(pt["cost_savings_pct"])
+        return float(pt["offload_rate"])
+
+    ordered = sorted(
+        points,
+        key=lambda pt: (
+            round(float(pt["quality_drop"]), 12),
+            -round(value_of(pt), 12),
+            0 if (pt["lambda"] is None and pt["threshold"] is None) else 1,
+            float(pt["lambda"]) if pt["lambda"] is not None else -1.0,
+            -(float(pt["threshold"]) if pt["threshold"] is not None else math.inf),
+        ),
+    )
+    frontier: list[dict[str, Any]] = []
+    best_val = -math.inf
+    for pt in ordered:
+        val = value_of(pt)
+        if not frontier or val > best_val + 1e-12:
+            if frontier and abs(float(pt["quality_drop"]) - float(frontier[-1]["quality_drop"])) <= 1e-12:
+                frontier[-1] = pt
+            else:
+                frontier.append(pt)
+            best_val = val
+
+    if max_points is not None and len(frontier) > max_points:
+        idxs = sorted({round(i * (len(frontier) - 1) / (max_points - 1)) for i in range(max_points)})
+        frontier = [frontier[i] for i in idxs]
+    return frontier
+
+
+def evaluate_oracle(
+    rows: list[tuple[dict[str, float], dict[str, float]]],
+    order: list[str],
+    fallback: str,
+    costs: dict[str, float] | None,
+) -> dict[str, Any]:
+    """Per prompt, pick cheapest candidate with score >= scores[fallback] (else highest score, cheapest tie-break)."""
+    pool = [*order, fallback]
+    order_idx = {m: i for i, m in enumerate(order)}
+    routed_q = 0.0
+    deltas = 0.0
+    offloaded = 0
+    routed_cost = 0.0
+    for _, scores in rows:
+        fb_score = scores[fallback]
+        if costs is not None:
+            chosen = min(
+                pool,
+                key=lambda m: (
+                    0 if scores[m] >= fb_score - 1e-12 else 1,
+                    costs[m] if scores[m] >= fb_score - 1e-12 else -scores[m],
+                    -scores[m] if scores[m] >= fb_score - 1e-12 else costs[m],
+                    0 if m == fallback else 1,
+                    order_idx.get(m, len(order)),
+                ),
+            )
+            routed_cost += costs[chosen]
+        else:
+            chosen = min(
+                pool,
+                key=lambda m: (
+                    0 if scores[m] >= fb_score - 1e-12 else 1,
+                    (1 if m == fallback else 0) if scores[m] >= fb_score - 1e-12 else -scores[m],
+                    order_idx.get(m, len(order)),
+                    -scores[m],
+                ),
+            )
+        routed_q += scores[chosen]
+        deltas += fb_score - scores[chosen]
+        offloaded += int(chosen != fallback)
+    n = len(rows)
+    mean_cost = (routed_cost / n) if costs is not None else None
+    savings = (
+        1.0 - mean_cost / costs[fallback]
+        if costs is not None and mean_cost is not None and costs[fallback] > 0
+        else None
+    )
+    return {
+        "quality": routed_q / n,
+        "mean_cost_usd": mean_cost,
+        "quality_drop": deltas / n,
+        "offload_rate": offloaded / n,
+        "cost_savings_pct": savings,
+    }
+
+
+def fit_candidate_temperatures(
+    candidates: list[str],
+    logits_list: Sequence[Sequence[float]],
+    scores_list: Sequence[dict[str, float]],
+    *,
+    min_samples: int = MIN_CANDIDATE_CALIBRATION_SAMPLES,
+) -> tuple[float, dict[str, float]]:
+    """Fit global and per-candidate temperatures (falling back to global when sparse or constant)."""
+    all_zs: list[float] = []
+    all_ys: list[float] = []
+    per_cand: dict[str, tuple[list[float], list[float]]] = {m: ([], []) for m in candidates}
+    for logits, scores in zip(logits_list, scores_list):
+        for m, z in zip(candidates, logits):
+            if m in scores:
+                y = scores[m]
+                all_zs.append(z)
+                all_ys.append(y)
+                per_cand[m][0].append(z)
+                per_cand[m][1].append(y)
+    global_t = fit_temperature(lambda t: binary_nll(all_zs, all_ys, t)) if all_zs else 1.0
+    temperatures: dict[str, float] = {}
+    for m in candidates:
+        zs, ys = per_cand[m]
+        if len(zs) >= min_samples and max(ys) - min(ys) > 1e-12:
+            temperatures[m] = fit_temperature(lambda t, zs=zs, ys=ys: binary_nll(zs, ys, t))
+        else:
+            temperatures[m] = global_t
+    return global_t, temperatures
+
+
+def _percentile(sorted_vals: Sequence[int], q: float) -> float | None:
+    if not sorted_vals:
+        return None
+    pos = (q / 100.0) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    return float(sorted_vals[lo] + (pos - lo) * (sorted_vals[hi] - sorted_vals[lo]))
+
+
+def compute_truncation_stats(raw_lengths: Sequence[int], max_seq_len: int) -> dict[str, Any]:
+    total = len(raw_lengths)
+    truncated = sum(1 for length in raw_lengths if length > max_seq_len)
+    ordered = sorted(raw_lengths)
+    return {
+        "max_seq_len": int(max_seq_len),
+        "truncation_side": "left",
+        "total_prompts": total,
+        "truncated_prompts": truncated,
+        "truncated_pct": (truncated / total) if total else 0.0,
+        "token_length_p50": _percentile(ordered, 50.0),
+        "token_length_p95": _percentile(ordered, 95.0),
+        "token_length_max": ordered[-1] if ordered else None,
+    }
 
 
 class RouterTask(PooledLMTask):
@@ -210,12 +618,20 @@ class RouterTask(PooledLMTask):
         others = [m for m in candidates if m != self.fallback]
         self.order = sorted(others, key=lambda m: self.costs[m]) if self.costs else others
 
+        self._raw_token_lengths: list[int] = []
         self.train = [self._encode(g) for g in train_groups]
         keys = [g["key"] for g in eval_groups]
         select, report = two_folds([self._encode(g) for g in eval_groups], keys, spec.split.seed)
         self.select_fold, self.report_fold = select, report
         self.build_backbone(torch.nn.Linear(self.hidden_size, len(candidates)))
-        self.calibration: dict[str, Any] = {"threshold": None, "temperature": 1.0, "calibrated": False}
+        self.calibration: dict[str, Any] = {
+            "policy": "utility" if self.costs is not None else "threshold",
+            "lambda": None,
+            "threshold": None,
+            "temperature": 1.0,
+            "temperatures": {m: 1.0 for m in self.candidates},
+            "calibrated": False,
+        }
 
     def _costs(self, pricing: Any, groups: list[dict[str, Any]]) -> dict[str, float] | None:
         costs: dict[str, float] = {}
@@ -248,7 +664,11 @@ class RouterTask(PooledLMTask):
         return max(self.candidates, key=lambda m: (mean_quality(m), m))
 
     def _encode(self, group: dict[str, Any]) -> dict[str, Any]:
-        ids = self.encode_prompt(group["prompt"], group["key"], self.max_len)
+        rendered = self.render(group["prompt"], group["key"], add_generation_prompt=True, train_on="last")
+        raw_ids = self.tokenize(rendered, None).input_ids
+        raw_len = int(len(raw_ids))
+        self._raw_token_lengths.append(raw_len)
+        ids = raw_ids[-self.max_len :].copy() if raw_len > self.max_len else raw_ids
         target = torch.tensor([group["scores"].get(m, 0.0) for m in self.candidates])
         observed = torch.tensor([m in group["scores"] for m in self.candidates])
         return {"ids": ids, "target": target, "observed": observed, "scores": group["scores"]}
@@ -297,38 +717,61 @@ class RouterTask(PooledLMTask):
             return None
         return EvalResult(score=self._fold_loss(self.select_fold), metrics={})
 
-    def _calibrated_rows(self, items: list[dict[str, Any]], temperature: float) -> list[tuple[dict[str, float], dict[str, float]]]:
+    def _calibrated_rows(
+        self,
+        items: list[dict[str, Any]],
+        temperatures: dict[str, float],
+        *,
+        logits_list: list[list[float]] | None = None,
+    ) -> list[tuple[dict[str, float], dict[str, float]]]:
+        raw_logits = logits_list if logits_list is not None else self._logits(items)
         rows = []
-        for logits, item in zip(self._logits(items), items):
-            probs = {m: sigmoid(z / temperature) for m, z in zip(self.candidates, logits)}
+        for logits, item in zip(raw_logits, items):
+            probs = {m: sigmoid(z / temperatures[m]) for m, z in zip(self.candidates, logits)}
             rows.append((probs, item["scores"]))
         return rows
 
     def final_report(self) -> dict[str, Any]:
         warnings: list[str] = []
-        temperature = 1.0
-        if self.select_fold:
-            pairs = [
-                (z, item["scores"][m])
-                for logits, item in zip(self._logits(self.select_fold), self.select_fold)
-                for m, z in zip(self.candidates, logits)
-                if m in item["scores"]
-            ]
-            temperature = fit_temperature(lambda t: binary_nll([p[0] for p in pairs], [p[1] for p in pairs], t))
+        select_logits = self._logits(self.select_fold) if self.select_fold else []
+        temperature, temperatures = fit_candidate_temperatures(
+            self.candidates,
+            select_logits,
+            [item["scores"] for item in self.select_fold],
+        )
         complete = lambda rows: [r for r in rows if all(m in r[1] for m in self.candidates)]  # noqa: E731
-        select_rows = complete(self._calibrated_rows(self.select_fold, temperature))
-        threshold = choose_threshold(select_rows, self.order, self.fallback, self.max_quality_drop, self.costs)
+        select_rows = complete(self._calibrated_rows(self.select_fold, temperatures, logits_list=select_logits))
+
+        policy = "utility" if self.costs is not None else "threshold"
+        lam: float | None = None
+        threshold = NEVER
+        if policy == "utility" and self.costs is not None:
+            lam = choose_lambda(select_rows, self.order, self.fallback, self.max_quality_drop, self.costs)
+        else:
+            threshold = choose_threshold(select_rows, self.order, self.fallback, self.max_quality_drop, self.costs)
+
         if not select_rows:
             warnings.append("No held-out prompts with scores for every candidate: the router never offloads.")
+        elif len(select_rows) < SMALL_FOLD_WARNING_THRESHOLD:
+            warnings.append(
+                f"Small selection fold ({len(select_rows)} complete prompts < {SMALL_FOLD_WARNING_THRESHOLD}): "
+                "temperature and routing calibration may have high variance."
+            )
+
         self.calibration = {
-            "threshold": None if threshold == NEVER else threshold,
+            "policy": policy,
+            "lambda": lam if policy == "utility" else None,
+            "threshold": None if (policy == "utility" or threshold == NEVER) else threshold,
             "temperature": temperature,
+            "temperatures": temperatures,
             "calibrated": bool(self.select_fold),
         }
 
-        report_rows_all = self._calibrated_rows(self.report_fold, temperature)
+        report_rows_all = self._calibrated_rows(self.report_fold, temperatures) if self.report_fold else []
         report_rows = complete(report_rows_all)
         summary: dict[str, Any] = {
+            "policy": policy,
+            "lambda": self.calibration["lambda"],
             "target_max_drop": self.max_quality_drop,
             "routed_quality": None,
             "quality_drop": None,
@@ -340,35 +783,146 @@ class RouterTask(PooledLMTask):
             "temperature": temperature,
         }
         fallback_quality = None
+        baselines: dict[str, Any] | None = None
+        curve: list[dict[str, Any]] = []
+        routed_counts: dict[str, int] = {m: 0 for m in self.candidates}
+        routed_score_sums: dict[str, float] = {m: 0.0 for m in self.candidates}
+
         if report_rows:
-            result = evaluate_policy(report_rows, self.order, self.fallback, threshold, self.costs)
-            ci = bootstrap_ci(result.pop("deltas"), seed=self.spec.seed)
-            fallback_quality = result.pop("fallback_quality")
-            summary.update(result)
-            summary["quality_drop_ci95"] = list(ci) if ci else None
+            if policy == "utility" and self.costs is not None:
+                result = evaluate_utility_policy(report_rows, self.order, self.fallback, self.costs, lam)
+                raw_sweep = utility_sweep(
+                    report_rows, self.order, self.fallback, self.costs, candidates=self.candidates
+                )
+            else:
+                result = evaluate_policy(report_rows, self.order, self.fallback, threshold, self.costs)
+                raw_sweep = threshold_sweep(
+                    report_rows, self.order, self.fallback, self.costs, candidates=self.candidates
+                )
+
+            for probs, scores in report_rows:
+                chosen = (
+                    route_utility(probs, self.order, self.fallback, self.costs, lam)
+                    if policy == "utility" and self.costs is not None
+                    else route(probs, self.order, self.fallback, threshold)
+                )
+                routed_counts[chosen] += 1
+                routed_score_sums[chosen] += scores[chosen]
+
+            ci = bootstrap_ci(result["deltas"], seed=self.spec.seed)
+            fallback_quality = result["fallback_quality"]
+            summary.update(
+                {
+                    "routed_quality": result["routed_quality"],
+                    "quality_drop": result["quality_drop"],
+                    "quality_drop_ci95": list(ci) if ci else None,
+                    "offload_rate": result["offload_rate"],
+                    "cost_savings_pct": result["cost_savings_pct"],
+                }
+            )
+            baselines = {
+                "fallback": {
+                    "quality": fallback_quality,
+                    "mean_cost_usd": self.costs[self.fallback] if self.costs is not None else None,
+                },
+                "router": {
+                    "quality": result["routed_quality"],
+                    "mean_cost_usd": result["mean_cost_usd"],
+                    "quality_drop": result["quality_drop"],
+                    "offload_rate": result["offload_rate"],
+                    "cost_savings_pct": result["cost_savings_pct"],
+                },
+                "oracle": evaluate_oracle(report_rows, self.order, self.fallback, self.costs),
+            }
+            frontier = pareto_frontier(raw_sweep, use_cost=self.costs is not None, max_points=PARETO_CURVE_MAX_POINTS)
+            curve = [
+                {
+                    "policy": pt["policy"],
+                    "lambda": pt["lambda"],
+                    "threshold": pt["threshold"],
+                    "routed_quality": pt["routed_quality"],
+                    "quality_drop": pt["quality_drop"],
+                    "offload_rate": pt["offload_rate"],
+                    "cost_savings_pct": pt["cost_savings_pct"],
+                    "routed_shares": pt["routed_shares"],
+                }
+                for pt in frontier
+            ]
+            if len(report_rows) < SMALL_FOLD_WARNING_THRESHOLD:
+                warnings.append(
+                    f"Small report fold ({len(report_rows)} complete prompts < {SMALL_FOLD_WARNING_THRESHOLD}): "
+                    "held-out quality_drop and its 95% bootstrap CI have high variance and may look degenerate."
+                )
             if summary["quality_drop"] > self.max_quality_drop + 1e-9:
+                choice_label = "lambda" if policy == "utility" else "threshold"
                 warnings.append(
                     f"On the {len(report_rows)} held-out report prompts the router loses {summary['quality_drop']:.3g} quality, "
-                    f"more than max_quality_drop={self.max_quality_drop:g}: the threshold was chosen on {len(select_rows)} other "
+                    f"more than max_quality_drop={self.max_quality_drop:g}: the {choice_label} was chosen on {len(select_rows)} other "
                     "prompts and doesn't hold yet. Train on more scored prompts before relying on it."
                 )
         else:
             warnings.append("The report fold has no prompts scored for every candidate: pareto_summary is null.")
+
+        candidate_breakdown: dict[str, dict[str, Any]] = {}
+        for m in self.candidates:
+            obs_m = [(p[m], s[m]) for p, s in report_rows_all if m in s]
+            rc = routed_counts[m]
+            candidate_breakdown[m] = {
+                "routed_share": (rc / len(report_rows)) if report_rows else None,
+                "routed_count": rc,
+                "mean_quality": (sum(s[m] for _, s in report_rows) / len(report_rows)) if report_rows else None,
+                "routed_quality": (routed_score_sums[m] / rc) if rc > 0 else None,
+                "mean_cost_usd": self.costs[m] if self.costs is not None else None,
+                "mean_predicted_prob": (sum(p for p, _ in obs_m) / len(obs_m)) if obs_m else None,
+                "temperature": temperatures[m],
+                "ece": expected_calibration_error([p for p, _ in obs_m], [y for _, y in obs_m]),
+            }
+
         observed = [(p[m], s[m]) for p, s in report_rows_all for m in self.candidates if m in s]
         summary["ece"] = expected_calibration_error([o[0] for o in observed], [o[1] for o in observed])
+
+        trunc_stats = compute_truncation_stats(self._raw_token_lengths, self.max_len)
+        if trunc_stats["truncated_pct"] > TRUNCATION_WARNING_THRESHOLD:
+            warnings.append(
+                f"{trunc_stats['truncated_prompts']}/{trunc_stats['total_prompts']} prompts "
+                f"({trunc_stats['truncated_pct']:.1%}) exceeded max_seq_len={self.max_len} and were "
+                "left-truncated; consider increasing max_seq_len."
+            )
+
+        selection_eval_loss = self._fold_loss(self.select_fold) if self.select_fold else None
+        heldout_eval_loss = self._fold_loss(self.report_fold) if self.report_fold else None
+        routes_any = (lam is not None) if policy == "utility" else (threshold != NEVER)
         return {
             "eval_examples": len(report_rows),
             "selection_examples": len(self.select_fold),
             "candidates": self.candidates,
             "fallback_model": self.fallback,
             "fallback_quality": fallback_quality,
-            "routes_any_traffic": threshold != NEVER,
-            "eval_loss": self._fold_loss(self.report_fold) if self.report_fold else None,
+            "routes_any_traffic": routes_any,
+            "eval_loss": heldout_eval_loss,
+            "selection_eval_loss": selection_eval_loss,
+            "heldout_eval_loss": heldout_eval_loss,
             "pareto_summary": summary,
+            "candidate_breakdown": candidate_breakdown,
+            "baselines": baselines,
+            "pareto_curve": curve,
+            "truncation_stats": trunc_stats,
             "warnings": warnings,
         }
 
     def router_config(self) -> dict[str, Any]:
+        policy = self.calibration.get("policy", "threshold")
+        if policy == "utility":
+            rule = (
+                "route to argmax_m (sigmoid(logit_m / temperatures[m]) - lambda * pricing[m]) over "
+                "route_order + [fallback_model] (tie-break: cheaper cost, fallback_model, route_order); "
+                "lambda null = never offload"
+            )
+        else:
+            rule = (
+                "route to the first model in route_order whose calibrated success probability "
+                "sigmoid(logit_m / temperatures[m]) >= threshold, else fallback_model; threshold null = never offload"
+            )
         return {
             "format": self.artifact_format,
             "format_version": FORMAT_VERSIONS[self.artifact_format],
@@ -377,8 +931,7 @@ class RouterTask(PooledLMTask):
             "fallback_model": self.fallback,
             "pricing": self.costs,
             "max_quality_drop": self.max_quality_drop,
-            "rule": "route to the first model in route_order whose calibrated success probability "
-            "sigmoid(logit / temperature) >= threshold, else fallback_model; threshold null = never offload",
+            "rule": rule,
             **self.calibration,
             **self.backbone_manifest(),
             "head_file": self.head_file,

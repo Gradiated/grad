@@ -68,6 +68,19 @@
         "minimum": 0
       }
     },
+    "policy": {
+      "enum": [
+        "utility",
+        "threshold"
+      ]
+    },
+    "lambda": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
     "threshold": {
       "type": [
         "number",
@@ -77,6 +90,17 @@
     "temperature": {
       "type": "number",
       "exclusiveMinimum": 0
+    },
+    "temperatures": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "number",
+        "exclusiveMinimum": 0
+      }
+    },
+    "rule": {
+      "type": "string",
+      "minLength": 1
     },
     "calibrated": {
       "type": "boolean"

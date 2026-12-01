@@ -6,6 +6,17 @@ export { Pending } from "./pending.js";
 export type { WaitOptions } from "./polling.js";
 export { adapters, Context, loggers, losses, optim, pooling, Recipe, recipes, rollouts, splits, type CheckpointEvalOptions, type CommonRecipeOptions, type ModelRef } from "./recipes.js";
 export { Judge, Rubric, Scorer, validators, type BuiltinValidator, type RubricInput, type RubricItem, type ScoreFn, type ScoreInput } from "./rubrics.js";
+export {
+  RouterPolicy,
+  type RouterChooseLambdaOptions,
+  type RouterEvalRow,
+  type RouterEvalSummary,
+  type RouterParetoPoint,
+  type RouterPolicyConfig,
+  type RouterPolicyKind,
+  type RouterRouteOptions,
+  type RouterSweepOptions,
+} from "./router.js";
 export { Trajectory } from "./trajectory.js";
 export {
   createRolloutProxy,

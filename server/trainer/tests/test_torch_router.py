@@ -73,6 +73,200 @@ class RoutingMathTests(TorchCase):
         with self.assertRaisesRegex(RecipeDataError, r"\[0, 1\]"):
             collect_groups([{"prompt": "p", "scores": {"a/x": 3.0}}], None, None)
 
+    def test_utility_multi_tier_pool_beats_single_threshold(self) -> None:
+        """20x cheaper model + 1.05x cheaper model + fallback: utility routing offloads substantially."""
+        from grad_trainer.recipes.router import (
+            choose_lambda,
+            choose_threshold,
+            evaluate_policy,
+            evaluate_utility_policy,
+        )
+
+        costs = {"ultra_cheap": 0.001, "near_strong": 0.019, "strong": 0.020}
+        order = ["ultra_cheap", "near_strong"]
+        fallback = "strong"
+        max_drop = 0.02
+
+        # 60 easy prompts where ultra_cheap succeeds (prob=0.85, score=1.0), strong=0.95 (score=1.0).
+        # 40 medium prompts where ultra_cheap fails (prob=0.20, score=0.0), near_strong has a higher prob (0.86)
+        # than ultra_cheap's easy prob (0.85) yet fails (score=0.0), while strong succeeds (prob=0.99, score=1.0).
+        rows = (
+            [
+                (
+                    {"ultra_cheap": 0.85, "near_strong": 0.88, "strong": 0.95},
+                    {"ultra_cheap": 1.0, "near_strong": 1.0, "strong": 1.0},
+                )
+            ]
+            * 60
+            + [
+                (
+                    {"ultra_cheap": 0.20, "near_strong": 0.86, "strong": 0.99},
+                    {"ultra_cheap": 0.0, "near_strong": 0.0, "strong": 1.0},
+                )
+            ]
+            * 40
+        )
+
+        # Single global threshold must sit above 0.86 to keep near_strong from failing on medium prompts,
+        # which also blocks ultra_cheap (0.85) on easy prompts -> 0% savings.
+        legacy_th = choose_threshold(rows, order, fallback, max_drop, costs)
+        legacy_res = evaluate_policy(rows, order, fallback, legacy_th, costs)
+
+        lam = choose_lambda(rows, order, fallback, max_drop, costs)
+        self.assertIsNotNone(lam)
+        util_res = evaluate_utility_policy(rows, order, fallback, costs, lam)
+
+        self.assertLessEqual(util_res["quality_drop"], max_drop + 1e-12)
+        self.assertAlmostEqual(util_res["routed_shares"]["ultra_cheap"], 0.60)
+        self.assertAlmostEqual(util_res["routed_shares"]["strong"], 0.40)
+        self.assertAlmostEqual(util_res["cost_savings_pct"], 0.60 * (1.0 - 0.001 / 0.020))
+        self.assertGreater(util_res["cost_savings_pct"], legacy_res["cost_savings_pct"] + 0.50)
+
+    def test_utility_never_offload_and_tie_breakers(self) -> None:
+        from grad_trainer.recipes.router import (
+            choose_lambda,
+            evaluate_utility_policy,
+            route_utility,
+            utility_sweep,
+        )
+
+        costs = {"cheap": 0.001, "mid": 0.001, "strong": 0.010}
+        # Even at lambda = 0 (pure max predicted quality), cheap has higher predicted prob than strong
+        # but fails in reality -> must pick explicit never_offload (lambda = None).
+        bad_rows = [
+            ({"cheap": 0.95, "mid": 0.1, "strong": 0.5}, {"cheap": 0.0, "mid": 0.0, "strong": 1.0})
+        ] * 10
+        self.assertIsNone(choose_lambda(bad_rows, ["cheap", "mid"], "strong", 0.02, costs))
+        self.assertEqual(evaluate_utility_policy(bad_rows, ["cheap", "mid"], "strong", costs, None)["quality_drop"], 0.0)
+        self.assertEqual(route_utility({"cheap": 0.95, "mid": 0.9, "strong": 0.1}, ["cheap", "mid"], "strong", costs, None), "strong")
+
+        # Empty rows or zero fallback cost -> never offload.
+        self.assertIsNone(choose_lambda([], ["cheap"], "strong", 0.02, {"cheap": 0.001, "strong": 0.01}))
+        self.assertIsNone(choose_lambda(bad_rows, ["cheap", "mid"], "strong", 0.02, {"cheap": 0.0, "mid": 0.0, "strong": 0.0}))
+
+        # Deterministic tie-breaking:
+        # 1) Equal utility, different cost -> cheaper wins.
+        self.assertEqual(
+            route_utility({"a": 0.8, "b": 0.8}, ["a"], "b", {"a": 1.0, "b": 5.0}, 0.0),
+            "a",
+        )
+        # 2) Equal utility and equal cost -> fallback wins over route_order.
+        self.assertEqual(
+            route_utility({"a": 0.8, "fb": 0.8}, ["a"], "fb", {"a": 1.0, "fb": 1.0}, 2.0),
+            "fb",
+        )
+        # 3) Equal utility, equal cost, neither is fallback -> earlier in route_order wins.
+        self.assertEqual(
+            route_utility({"a": 0.8, "b": 0.8, "fb": 0.1}, ["a", "b"], "fb", {"a": 1.0, "b": 1.0, "fb": 5.0}, 0.0),
+            "a",
+        )
+        # 4) Tie in savings during choose_lambda -> smaller quality_drop, then smaller lambda.
+        tie_rows = [
+            ({"cheap": 0.8, "strong": 0.9}, {"cheap": 1.0, "strong": 1.0}),
+            ({"cheap": 0.4, "strong": 0.9}, {"cheap": 0.0, "strong": 1.0}),
+        ]
+        lam_tie = choose_lambda(tie_rows, ["cheap"], "strong", 0.0, {"cheap": 1.0, "strong": 10.0})
+        self.assertIsNotNone(lam_tie)
+        # Breakpoints are (0.9-0.8)/9 = 0.0111 and (0.9-0.4)/9 = 0.0556; midpoint is ~0.0333.
+        self.assertGreater(lam_tie, 0.011)
+        self.assertLess(lam_tie, 0.056)
+        # Utility sweep on empty rows returns [].
+        self.assertEqual(utility_sweep([], ["cheap"], "strong", {"cheap": 1.0, "strong": 10.0}), [])
+
+        # Envelope popping case: mid model strictly dominated at the intersection point.
+        dom_rows = [
+            (
+                {"a": 0.9, "b": 0.5, "c": 0.6},
+                {"a": 1.0, "b": 0.5, "c": 1.0},
+            )
+        ]
+        pts = utility_sweep(dom_rows, ["c", "b"], "a", {"a": 10.0, "b": 5.0, "c": 1.0})
+        # Verify incremental sweep matches direct route_utility at every evaluated lambda.
+        for pt in pts:
+            direct = evaluate_utility_policy(dom_rows, ["c", "b"], "a", {"a": 10.0, "b": 5.0, "c": 1.0}, pt["lambda"])
+            self.assertAlmostEqual(pt["quality_drop"], direct["quality_drop"])
+            self.assertAlmostEqual(pt["offload_rate"], direct["offload_rate"])
+
+    def test_per_candidate_temperature_calibration_and_helpers(self) -> None:
+        from grad_trainer.recipes.router import (
+            compute_truncation_stats,
+            evaluate_oracle,
+            fit_candidate_temperatures,
+            pareto_frontier,
+        )
+
+        # Large-N with distinct logit scales: model A is overconfident (large logits, needs high T),
+        # model B is underconfident (tiny logits, needs low T), model C has constant targets (falls back to global T).
+        logits = []
+        scores = []
+        for i in range(40):
+            pos = i % 2 == 0
+            # A has huge logits +/- 6 with ~0.75/0.25 true rates -> high T
+            # B has small logits +/- 0.2 with 1.0/0.0 true rates -> low T
+            # C has constant score 1.0 -> falls back to global_t
+            logits.append([6.0 if pos else -6.0, 0.2 if pos else -0.2, 1.0])
+            scores.append({"a": 0.75 if pos else 0.25, "b": 1.0 if pos else 0.0, "c": 1.0})
+        global_t, temps = fit_candidate_temperatures(["a", "b", "c"], logits, scores, min_samples=20)
+        self.assertGreater(temps["a"], 1.5)
+        self.assertLess(temps["b"], 0.5)
+        self.assertEqual(temps["c"], global_t)
+
+        # Small-N fallback: every candidate gets global_t.
+        g_small, t_small = fit_candidate_temperatures(["a", "b"], logits[:5], scores[:5], min_samples=20)
+        self.assertEqual(t_small, {"a": g_small, "b": g_small})
+        self.assertEqual(fit_candidate_temperatures(["a", "b"], [], []), (1.0, {"a": 1.0, "b": 1.0}))
+
+        # Oracle baseline (priced and unpriced).
+        rows = [
+            ({"cheap": 0.5, "mid": 0.5, "strong": 0.9}, {"cheap": 1.0, "mid": 1.0, "strong": 1.0}),
+            ({"cheap": 0.5, "mid": 0.5, "strong": 0.9}, {"cheap": 0.0, "mid": 1.0, "strong": 1.0}),
+            ({"cheap": 0.5, "mid": 0.5, "strong": 0.9}, {"cheap": 0.0, "mid": 0.5, "strong": 1.0}),
+        ]
+        oracle_p = evaluate_oracle(rows, ["cheap", "mid"], "strong", {"cheap": 1.0, "mid": 4.0, "strong": 10.0})
+        self.assertAlmostEqual(oracle_p["quality"], 1.0)
+        self.assertAlmostEqual(oracle_p["quality_drop"], 0.0)
+        self.assertAlmostEqual(oracle_p["offload_rate"], 2 / 3)
+        self.assertAlmostEqual(oracle_p["mean_cost_usd"], (1.0 + 4.0 + 10.0) / 3)
+        self.assertAlmostEqual(oracle_p["cost_savings_pct"], 0.5)
+
+        oracle_u = evaluate_oracle(rows, ["cheap", "mid"], "strong", None)
+        self.assertIsNone(oracle_u["mean_cost_usd"])
+        self.assertIsNone(oracle_u["cost_savings_pct"])
+        self.assertAlmostEqual(oracle_u["offload_rate"], 2 / 3)
+
+        # Pareto frontier capping and deduplication.
+        self.assertEqual(pareto_frontier([], use_cost=True), [])
+        synthetic = [
+            {
+                "policy": "utility",
+                "lambda": float(i),
+                "threshold": None,
+                "routed_quality": 1.0 - i * 0.01,
+                "quality_drop": i * 0.01,
+                "offload_rate": i / 40.0,
+                "cost_savings_pct": i / 40.0,
+                "routed_shares": {"cheap": i / 40.0, "strong": 1.0 - i / 40.0},
+            }
+            for i in range(40)
+        ]
+        capped = pareto_frontier(synthetic, use_cost=True, max_points=10)
+        self.assertEqual(len(capped), 10)
+        self.assertEqual(capped[0]["quality_drop"], 0.0)
+        self.assertAlmostEqual(capped[-1]["quality_drop"], 0.39)
+
+        # Truncation stats.
+        stats = compute_truncation_stats([10, 20, 30, 40, 100], max_seq_len=35)
+        self.assertEqual(stats["max_seq_len"], 35)
+        self.assertEqual(stats["truncation_side"], "left")
+        self.assertEqual(stats["total_prompts"], 5)
+        self.assertEqual(stats["truncated_prompts"], 2)
+        self.assertAlmostEqual(stats["truncated_pct"], 0.4)
+        self.assertAlmostEqual(stats["token_length_p50"], 30.0)
+        self.assertEqual(stats["token_length_max"], 100)
+        empty_stats = compute_truncation_stats([], max_seq_len=35)
+        self.assertIsNone(empty_stats["token_length_p50"])
+        self.assertIsNone(empty_stats["token_length_max"])
+
 
 class RouterTrainingTests(TorchCase):
     def test_trains_router_with_documented_report(self) -> None:
@@ -83,19 +277,61 @@ class RouterTrainingTests(TorchCase):
         self.assertEqual((out.status, out.artifact_format), ("completed", "router_bundle"))
         report = out.eval_report
         summary = report["pareto_summary"]
-        for key in ("target_max_drop", "routed_quality", "quality_drop", "quality_drop_ci95", "offload_rate", "cost_savings_pct", "ece"):
+        for key in ("policy", "lambda", "target_max_drop", "routed_quality", "quality_drop", "quality_drop_ci95", "offload_rate", "cost_savings_pct", "ece"):
             self.assertIn(key, summary)
+        self.assertEqual(summary["policy"], "utility")
         self.assertEqual(report["fallback_model"], "strong/m")
         self.assertEqual(summary["target_max_drop"], 0.05)
         self.assertGreater(report["eval_examples"], 0)
+        self.assertEqual(report["heldout_eval_loss"], report["eval_loss"])
+        self.assertIsNotNone(report["selection_eval_loss"])
         lo, hi = summary["quality_drop_ci95"]
         self.assertLessEqual(lo, summary["quality_drop"])
         self.assertGreaterEqual(hi, summary["quality_drop"])
         self.assertTrue(0.0 <= summary["ece"] <= 1.0)
         self.assertAlmostEqual(report["fallback_quality"], 1.0)
+        # Small folds (< 30) emit small-sample warnings.
+        self.assertTrue(any("Small selection fold" in w for w in report["warnings"]), report["warnings"])
+        self.assertTrue(any("Small report fold" in w for w in report["warnings"]), report["warnings"])
         # A report fold that misses the target says so.
         missed = summary["quality_drop"] > CONFIG["recipe_params"]["max_quality_drop"]
         self.assertEqual(missed, any("more than max_quality_drop" in w for w in report["warnings"]), report["warnings"])
+
+        # Rich diagnostics: candidate_breakdown, baselines, pareto_curve, truncation_stats.
+        breakdown = report["candidate_breakdown"]
+        self.assertEqual(set(breakdown), {"cheap/m", "strong/m"})
+        self.assertAlmostEqual(sum(b["routed_share"] for b in breakdown.values()), 1.0)
+        self.assertEqual(sum(b["routed_count"] for b in breakdown.values()), report["eval_examples"])
+        for m, stats in breakdown.items():
+            for field in ("routed_share", "routed_count", "mean_quality", "routed_quality", "mean_cost_usd", "mean_predicted_prob", "temperature", "ece"):
+                self.assertIn(field, stats)
+            self.assertGreater(stats["temperature"], 0)
+            if stats["routed_count"] == 0:
+                self.assertIsNone(stats["routed_quality"])
+
+        baselines = report["baselines"]
+        self.assertEqual(set(baselines), {"fallback", "router", "oracle"})
+        self.assertAlmostEqual(baselines["fallback"]["quality"], report["fallback_quality"])
+        self.assertAlmostEqual(baselines["router"]["quality"], summary["routed_quality"])
+        self.assertLessEqual(baselines["oracle"]["quality_drop"], 1e-12)
+        self.assertGreaterEqual(baselines["oracle"]["cost_savings_pct"], 0.0)
+
+        curve = report["pareto_curve"]
+        self.assertGreater(len(curve), 0)
+        self.assertLessEqual(len(curve), 25)
+        for pt in curve:
+            self.assertEqual(
+                set(pt),
+                {"policy", "lambda", "threshold", "routed_quality", "quality_drop", "offload_rate", "cost_savings_pct", "routed_shares"},
+            )
+            self.assertEqual(pt["policy"], "utility")
+
+        trunc = report["truncation_stats"]
+        self.assertEqual(trunc["truncation_side"], "left")
+        self.assertEqual(trunc["total_prompts"], 60)
+        self.assertEqual(trunc["truncated_prompts"], 0)
+        self.assertEqual(trunc["truncated_pct"], 0.0)
+        self.assertGreater(trunc["token_length_max"], 0)
 
         files = {p.name for p in out.artifact_dir.iterdir()}
         self.assertEqual(files, {"adapter_config.json", "adapter_model.safetensors", "router_config.json", "router_head.safetensors"})
@@ -105,9 +341,13 @@ class RouterTrainingTests(TorchCase):
         config = json.loads((out.artifact_dir / "router_config.json").read_text())
         self.assertEqual(config["candidates"], ["cheap/m", "strong/m"])
         self.assertEqual(config["route_order"], ["cheap/m"])
+        self.assertEqual(config["policy"], "utility")
+        self.assertEqual(config["lambda"], summary["lambda"])
         self.assertTrue(config["calibrated"])
         self.assertEqual(config["threshold"], summary["threshold"])
         self.assertGreater(config["temperature"], 0)
+        self.assertEqual(set(config["temperatures"]), {"cheap/m", "strong/m"})
+        self.assertIn("argmax_m", config["rule"])
 
     def test_missing_scores_fail_instead_of_guessing(self) -> None:
         unscored = [{"messages": [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": "a"}]} for i in range(10)]
@@ -146,3 +386,41 @@ class RouterTrainingTests(TorchCase):
         )
         self.assertEqual(json.loads((priced.artifact_dir / "router_config.json").read_text())["pricing"], {"cheap/m": 1.0, "strong/m": 5.0})
         self.assertFalse(math.isnan(priced.eval_report["pareto_summary"]["offload_rate"]))
+
+    def test_truncation_warning_and_unpriced_threshold_policy(self) -> None:
+        # Tiny max_seq_len forces >5% left-truncation; unpriced records trigger policy="threshold".
+        records = []
+        for i in range(40):
+            prompt = [{"role": "user", "content": ("alpha beta gamma delta epsilon " * 12) + str(i)}]
+            records.append({"messages": prompt + [{"role": "assistant", "content": "x"}], "metadata": {"model": "cheap/m"}, "scores": {"ok": 1.0 if i % 2 else 0.0}})
+            records.append({"messages": prompt + [{"role": "assistant", "content": "y"}], "metadata": {"model": "strong/m"}, "scores": {"ok": 1.0}})
+        out = run_recipe(
+            "router",
+            {**CONFIG, "epochs": 1, "max_seq_len": 16, "adapter": {"kind": "frozen_head"}, "recipe_params": {"rubric": "ok"}},
+            records,
+            self.tmpdir(),
+        )
+        report = out.eval_report
+        self.assertEqual(report["pareto_summary"]["policy"], "threshold")
+        self.assertIsNone(report["pareto_summary"]["lambda"])
+        self.assertGreater(report["truncation_stats"]["truncated_pct"], 0.05)
+        self.assertTrue(any("left-truncated" in w for w in report["warnings"]), report["warnings"])
+        self.assertIsNotNone(report["baselines"]["oracle"])
+        self.assertIsNone(report["baselines"]["oracle"]["mean_cost_usd"])
+        self.assertGreater(len(report["pareto_curve"]), 0)
+        self.assertEqual(report["pareto_curve"][0]["policy"], "threshold")
+        cfg = json.loads((out.artifact_dir / "router_config.json").read_text())
+        self.assertEqual(cfg["policy"], "threshold")
+        self.assertIn(">= threshold", cfg["rule"])
+
+    def test_large_folds_omit_small_sample_warnings(self) -> None:
+        # 160 prompts with eval_fraction=0.5 -> ~40 select + ~40 report (>= 30 each).
+        out = run_recipe(
+            "router",
+            {**CONFIG, "epochs": 1, "adapter": {"kind": "frozen_head"}, "split": {"eval_fraction": 0.5, "seed": 5}},
+            observations(160),
+            self.tmpdir(),
+        )
+        warnings = out.eval_report["warnings"]
+        self.assertFalse(any("Small selection fold" in w for w in warnings), warnings)
+        self.assertFalse(any("Small report fold" in w for w in warnings), warnings)
