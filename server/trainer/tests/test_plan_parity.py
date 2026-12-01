@@ -29,6 +29,21 @@ PAIRS = [
     }
     for i, r in enumerate(TRACES)
 ]
+ULTRAFEEDBACK_PAIRS = [
+    {
+        "id": f"uf{i}",
+        "prompt": r["messages"][1]["content"],
+        "chosen": [
+            {"role": "user", "content": r["messages"][1]["content"]},
+            {"role": "assistant", "content": r["messages"][2]["content"]},
+        ],
+        "rejected": [
+            {"role": "user", "content": r["messages"][1]["content"]},
+            {"role": "assistant", "content": "Please contact support about this; we can't help with it here."},
+        ],
+    }
+    for i, r in enumerate(TRACES)
+]
 
 
 TRIPLETS = [
@@ -52,6 +67,7 @@ CASES = [
     case("s-sft", {"kind": "sft"}, CHAT[:40]),
     case("sft-epochs", {"kind": "sft", "epochs": 3, "batch_size": 16}, CHAT),
     case("s-dpo", {"kind": "dpo"}, PAIRS[:40]),
+    case("dpo-ultrafeedback", {"kind": "dpo"}, ULTRAFEEDBACK_PAIRS[:40]),
     case("dpo-epochs", {"kind": "dpo", "epochs": 2, "batch_size": 16}, PAIRS),
     case("s-router", {"kind": "router", "rubric": "resolved"}, CHAT),
     case("reward", {"kind": "reward"}, PAIRS[:40]),

@@ -142,6 +142,42 @@ def common_prefix(a: Sequence[dict[str, Any]], b: Sequence[dict[str, Any]]) -> i
     return n
 
 
+def _leading_system_turns(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for turn in messages:
+        if turn.get("role") != "system":
+            break
+        out.append(turn)
+    return out
+
+
+def _strip_shared_prefix(
+    prompt: list[dict[str, Any]],
+    chosen: list[dict[str, Any]],
+    rejected: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Strip a shared conversation prefix from ``chosen``/``rejected`` when ``prompt`` or
+    ``messages`` is also present (e.g. ``HuggingFaceH4/ultrafeedback_binarized``)."""
+    shared = common_prefix(chosen, rejected)
+    if shared > 0:
+        if shared == len(chosen) or shared == len(rejected):
+            while shared > 0 and chosen[shared - 1].get("role") == "assistant":
+                shared -= 1
+        prefix = chosen[:shared]
+        rem_chosen = chosen[shared:]
+        rem_rejected = rejected[shared:]
+        starts_with_prompt = bool(prompt) and prefix[: len(prompt)] == prompt
+        has_non_assistant = any(turn.get("role") != "assistant" for turn in prefix)
+        if shared > 0 and rem_chosen and rem_rejected and (has_non_assistant or starts_with_prompt):
+            leading_system = _leading_system_turns(prompt)
+            if leading_system and not any(turn.get("role") == "system" for turn in prefix):
+                prefix = leading_system + prefix
+            return prefix, rem_chosen, rem_rejected
+    if prompt and chosen[: len(prompt)] == prompt and rejected[: len(prompt)] == prompt:
+        return prompt, chosen[len(prompt) :], rejected[len(prompt) :]
+    return prompt, chosen, rejected
+
+
 def _completion(value: Any) -> list[dict[str, Any]]:
     turns = as_messages(value, "assistant")
     for turn in turns:
@@ -187,9 +223,9 @@ def iter_pairs(records: Iterable[dict[str, Any]], dropped: list[int]) -> Iterato
         chosen = as_messages(rec["chosen"], "assistant")
         rejected = as_messages(rec["rejected"], "assistant")
         if rec.get("prompt") is not None:
-            prompt = as_messages(rec["prompt"], "user")
+            prompt, chosen, rejected = _strip_shared_prefix(as_messages(rec["prompt"], "user"), chosen, rejected)
         elif rec.get("messages"):
-            prompt = as_messages(rec["messages"], "user")
+            prompt, chosen, rejected = _strip_shared_prefix(as_messages(rec["messages"], "user"), chosen, rejected)
         else:
             shared = common_prefix(chosen, rejected)
             prompt, chosen, rejected = chosen[:shared], chosen[shared:], rejected[shared:]

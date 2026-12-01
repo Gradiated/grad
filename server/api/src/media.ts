@@ -8,7 +8,7 @@ import type {
 } from "./contracts.js";
 import { GRAD_MEDIA_URI_RE, MEDIA_ID_RE } from "./contracts.js";
 import { invalid } from "./errors.js";
-import { recordConversation } from "./records.js";
+import { recordConversation, stripSharedPairPrefix } from "./records.js";
 
 /** Maximum decoded bytes of one image (5 MiB). */
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -585,12 +585,19 @@ const extractChatField = (value: unknown): ChatMessage[] => {
 const recordChatGroups = (record: DatasetRecord): ChatMessage[][] => {
   const hasPair = record.chosen !== undefined || record.rejected !== undefined;
   if (hasPair) {
-    const prompt =
+    let prompt =
       extractChatField(record.prompt).length > 0
         ? extractChatField(record.prompt)
         : recordConversation(record);
-    const chosen = extractChatField(record.chosen);
-    const rejected = extractChatField(record.rejected);
+    let chosen = extractChatField(record.chosen);
+    let rejected = extractChatField(record.rejected);
+    if (prompt.length > 0 && chosen.length > 0 && rejected.length > 0) {
+      [prompt, chosen, rejected] = stripSharedPairPrefix(
+        prompt,
+        chosen,
+        rejected,
+      );
+    }
     const groups: ChatMessage[][] = [];
     if (prompt.length > 0 || chosen.length > 0) {
       groups.push([...prompt, ...chosen]);
