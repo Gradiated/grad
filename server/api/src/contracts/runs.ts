@@ -11,7 +11,7 @@ import {
   SlugSchema,
 } from "./common.js";
 import { EvalReportSchema } from "./eval-report.js";
-import { EvalRubricItemSchema } from "./evals.js";
+import { EvalRubricItemSchema, MAX_REGEX_PATTERN_LENGTH } from "./evals.js";
 
 export const AdapterSpecSchema = z
   .discriminatedUnion("kind", [
@@ -56,9 +56,25 @@ export const V0_RECIPE_KINDS = [
   "embedding",
   "distill",
   "reward",
+  "grpo",
 ] as const;
 
-export const ALL_RECIPE_KINDS = [...V0_RECIPE_KINDS, "grpo"] as const;
+export const ALL_RECIPE_KINDS = [...V0_RECIPE_KINDS] as const;
+
+export const GRPO_VALIDATOR_NAMES = [
+  "exact_match",
+  "contains",
+  "math",
+  "math_equivalence",
+  "final_number",
+  "choice",
+  "json",
+  "json_valid",
+  "non_empty",
+  "regex",
+] as const;
+
+export const GRPO_ADVANTAGE_KINDS = ["group_std", "dr_grpo", "rloo"] as const;
 
 export const RecipeKindSchema = z.enum(ALL_RECIPE_KINDS).openapi("RecipeKind");
 export type RecipeKind = z.infer<typeof RecipeKindSchema>;
@@ -103,6 +119,13 @@ export const LossSpecSchema = z
       .object({
         kind: z.literal("top_k_kl_distill"),
         top_k: z.number().int().min(1).max(256).optional(),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal("grpo"),
+        clip_low: z.number().min(0).max(1).optional(),
+        clip_high: z.number().min(0).max(1).optional(),
       })
       .strict(),
   ])
@@ -301,6 +324,59 @@ export const RecipeSpecSchema = z
     slot_token: z.string().min(1).max(64).optional().openapi({
       description:
         "CartridgeRecipe: a reserved token that marks where the cartridge goes (default: the first reserved token that tokenizes atomically).",
+    }),
+    validator: z.enum(GRPO_VALIDATOR_NAMES).optional().openapi({
+      description:
+        "GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json').",
+    }),
+    validator_pattern: z
+      .string()
+      .min(1)
+      .max(MAX_REGEX_PATTERN_LENGTH)
+      .optional()
+      .openapi({
+        description:
+          "GRPORecipe: regular expression pattern used when validator is 'regex'.",
+      }),
+    system_prompt: z.string().min(1).max(16_384).optional().openapi({
+      description:
+        "GRPORecipe: optional system prompt prepended to every prompt before rollout generation.",
+    }),
+    group_size: z.number().int().min(2).max(64).optional().openapi({
+      description:
+        "GRPORecipe: completions sampled per prompt in each rollout group (default 8, min 2).",
+    }),
+    max_tokens: z.number().int().min(1).max(8192).optional().openapi({
+      description:
+        "GRPORecipe: maximum generated tokens per sampled completion (default 1024).",
+    }),
+    temperature: z.number().gt(0).max(2).optional().openapi({
+      description:
+        "GRPORecipe: rollout sampling temperature in (0, 2] (default 1.0; top_p is fixed at 1.0 for exact importance sampling).",
+    }),
+    advantage: z.enum(GRPO_ADVANTAGE_KINDS).optional().openapi({
+      description:
+        "GRPORecipe: group advantage estimator: 'group_std' (GRPO, default), 'dr_grpo' (mean-centered without std division), or 'rloo' (leave-one-out).",
+    }),
+    kl_coef: z.number().min(0).max(10).optional().openapi({
+      description:
+        "GRPORecipe: Schulman k3 KL penalty coefficient against initial/base weights (default 0.04; 0 disables KL).",
+    }),
+    clip_low: z.number().min(0).max(1).optional().openapi({
+      description:
+        "GRPORecipe: lower PPO/GRPO importance-ratio clip epsilon (default 0.2).",
+    }),
+    clip_high: z.number().min(0).max(1).optional().openapi({
+      description:
+        "GRPORecipe: upper PPO/GRPO importance-ratio clip epsilon (default 0.2; e.g. 0.28 for DAPO Clip-Higher).",
+    }),
+    skip_zero_var: z.boolean().optional().openapi({
+      description:
+        "GRPORecipe: skip prompt groups whose rollout rewards have near-zero variance (default true).",
+    }),
+    max_steps: z.number().int().min(1).max(100_000).optional().openapi({
+      description:
+        "GRPORecipe: optional maximum number of optimizer steps (caps epochs * steps_per_epoch).",
     }),
     evals: z
       .array(RecipeEvalSchema)

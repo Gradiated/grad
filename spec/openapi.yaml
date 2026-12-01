@@ -2566,6 +2566,78 @@ components:
           maxLength: 64
           description: "CartridgeRecipe: a reserved token that marks where the cartridge goes (default: the first reserved token
             that tokenizes atomically)."
+        validator:
+          type: string
+          enum:
+            - exact_match
+            - contains
+            - math
+            - math_equivalence
+            - final_number
+            - choice
+            - json
+            - json_valid
+            - non_empty
+            - regex
+          description: "GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases
+            'math_equivalence', 'json_valid' aliases 'json')."
+        validator_pattern:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: "GRPORecipe: regular expression pattern used when validator is 'regex'."
+        system_prompt:
+          type: string
+          minLength: 1
+          maxLength: 16384
+          description: "GRPORecipe: optional system prompt prepended to every prompt before rollout generation."
+        group_size:
+          type: integer
+          minimum: 2
+          maximum: 64
+          description: "GRPORecipe: completions sampled per prompt in each rollout group (default 8, min 2)."
+        max_tokens:
+          type: integer
+          minimum: 1
+          maximum: 8192
+          description: "GRPORecipe: maximum generated tokens per sampled completion (default 1024)."
+        temperature:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 2
+          description: "GRPORecipe: rollout sampling temperature in (0, 2] (default 1.0; top_p is fixed at 1.0 for exact
+            importance sampling)."
+        advantage:
+          type: string
+          enum:
+            - group_std
+            - dr_grpo
+            - rloo
+          description: "GRPORecipe: group advantage estimator: 'group_std' (GRPO, default), 'dr_grpo' (mean-centered without std
+            division), or 'rloo' (leave-one-out)."
+        kl_coef:
+          type: number
+          minimum: 0
+          maximum: 10
+          description: "GRPORecipe: Schulman k3 KL penalty coefficient against initial/base weights (default 0.04; 0 disables KL)."
+        clip_low:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: "GRPORecipe: lower PPO/GRPO importance-ratio clip epsilon (default 0.2)."
+        clip_high:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: "GRPORecipe: upper PPO/GRPO importance-ratio clip epsilon (default 0.2; e.g. 0.28 for DAPO Clip-Higher)."
+        skip_zero_var:
+          type: boolean
+          description: "GRPORecipe: skip prompt groups whose rollout rewards have near-zero variance (default true)."
+        max_steps:
+          type: integer
+          minimum: 1
+          maximum: 100000
+          description: "GRPORecipe: optional maximum number of optimizer steps (caps epochs * steps_per_epoch)."
         evals:
           type: array
           items:
@@ -2724,6 +2796,23 @@ components:
               type: integer
               minimum: 1
               maximum: 256
+          required:
+            - kind
+          additionalProperties: false
+        - type: object
+          properties:
+            kind:
+              type: string
+              enum:
+                - grpo
+            clip_low:
+              type: number
+              minimum: 0
+              maximum: 1
+            clip_high:
+              type: number
+              minimum: 0
+              maximum: 1
           required:
             - kind
           additionalProperties: false
@@ -3121,14 +3210,15 @@ components:
         metric_name:
           type: string
           description: "Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward),
-            preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding)."
+            preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding), eval_reward
+            (grpo)."
         metric_mode:
           type: string
           enum:
             - min
             - max
           description: "Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better:
-            preference_accuracy, mrr). best_step and the pinned best checkpoint follow it."
+            preference_accuracy, mrr, eval_reward). best_step and the pinned best checkpoint follow it."
         selected_step:
           type: integer
           minimum: 0
@@ -3314,6 +3404,70 @@ components:
             - $ref: "#/components/schemas/RetrievalMetrics"
             - type: "null"
           description: "Retrieval metrics of the untrained base encoder. Written by: embedding."
+        eval_reward:
+          type:
+            - number
+            - "null"
+          description: "Written by: grpo."
+        eval_pass_at_1:
+          type:
+            - number
+            - "null"
+          description: "Written by: grpo."
+        baseline_reward:
+          type:
+            - number
+            - "null"
+          description: "Held-out reward of the initial policy before GRPO updates. Written by: grpo."
+        baseline_pass_at_1:
+          type:
+            - number
+            - "null"
+          description: "Held-out pass@1 of the initial policy before GRPO updates. Written by: grpo."
+        final_train_reward:
+          type:
+            - number
+            - "null"
+          description: "Written by: grpo."
+        mean_train_reward:
+          type:
+            - number
+            - "null"
+          description: "Written by: grpo."
+        zero_var_skip_rate:
+          type:
+            - number
+            - "null"
+          description: "Written by: grpo."
+        mean_completion_tokens:
+          type:
+            - number
+            - "null"
+          description: "Written by: grpo."
+        mean_kl_ref:
+          type:
+            - number
+            - "null"
+          description: "Written by: grpo."
+        validator:
+          type: string
+          description: "Written by: grpo."
+        advantage:
+          type: string
+          description: "Written by: grpo."
+        group_size:
+          type: integer
+          minimum: 0
+          description: "Written by: grpo."
+        kl_coef:
+          type: number
+          description: "Written by: grpo."
+        clip_low:
+          type: number
+          description: "Written by: grpo."
+        clip_high:
+          type: number
+          description: "Written by: grpo."
       required:
         - metric_name
         - selected_step

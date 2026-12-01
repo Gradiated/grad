@@ -994,9 +994,9 @@ type EvalOutputUsage struct {
 
 // EvalReport is generated from the OpenAPI schema.
 type EvalReport struct {
-	// MetricName Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding).
+	// MetricName Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding), eval_reward (grpo).
 	MetricName string `json:"metric_name"`
-	// MetricMode Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr). best_step and the pinned best checkpoint follow it.
+	// MetricMode Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr, eval_reward). best_step and the pinned best checkpoint follow it.
 	MetricMode   *EvalReportMetricMode `json:"metric_mode,omitempty"`
 	SelectedStep int                   `json:"selected_step"`
 	BestStep     *int                  `json:"best_step"`
@@ -1077,6 +1077,36 @@ type EvalReport struct {
 	CorpusSize *int `json:"corpus_size,omitempty"`
 	// Baseline Retrieval metrics of the untrained base encoder. Written by: embedding.
 	Baseline *RetrievalMetrics `json:"baseline,omitempty"`
+	// EvalReward Written by: grpo.
+	EvalReward *float64 `json:"eval_reward,omitempty"`
+	// EvalPassAt1 Written by: grpo.
+	EvalPassAt1 *float64 `json:"eval_pass_at_1,omitempty"`
+	// BaselineReward Held-out reward of the initial policy before GRPO updates. Written by: grpo.
+	BaselineReward *float64 `json:"baseline_reward,omitempty"`
+	// BaselinePassAt1 Held-out pass@1 of the initial policy before GRPO updates. Written by: grpo.
+	BaselinePassAt1 *float64 `json:"baseline_pass_at_1,omitempty"`
+	// FinalTrainReward Written by: grpo.
+	FinalTrainReward *float64 `json:"final_train_reward,omitempty"`
+	// MeanTrainReward Written by: grpo.
+	MeanTrainReward *float64 `json:"mean_train_reward,omitempty"`
+	// ZeroVarSkipRate Written by: grpo.
+	ZeroVarSkipRate *float64 `json:"zero_var_skip_rate,omitempty"`
+	// MeanCompletionTokens Written by: grpo.
+	MeanCompletionTokens *float64 `json:"mean_completion_tokens,omitempty"`
+	// MeanKLRef Written by: grpo.
+	MeanKLRef *float64 `json:"mean_kl_ref,omitempty"`
+	// Validator Written by: grpo.
+	Validator *string `json:"validator,omitempty"`
+	// Advantage Written by: grpo.
+	Advantage *string `json:"advantage,omitempty"`
+	// GroupSize Written by: grpo.
+	GroupSize *int `json:"group_size,omitempty"`
+	// KLCoef Written by: grpo.
+	KLCoef *float64 `json:"kl_coef,omitempty"`
+	// ClipLow Written by: grpo.
+	ClipLow *float64 `json:"clip_low,omitempty"`
+	// ClipHigh Written by: grpo.
+	ClipHigh *float64 `json:"clip_high,omitempty"`
 	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
 	AdditionalProperties map[string]any `json:"-"`
 }
@@ -1127,6 +1157,21 @@ var knownEvalReportFields = map[string]bool{
 	"mrr":                    true,
 	"corpus_size":            true,
 	"baseline":               true,
+	"eval_reward":            true,
+	"eval_pass_at_1":         true,
+	"baseline_reward":        true,
+	"baseline_pass_at_1":     true,
+	"final_train_reward":     true,
+	"mean_train_reward":      true,
+	"zero_var_skip_rate":     true,
+	"mean_completion_tokens": true,
+	"mean_kl_ref":            true,
+	"validator":              true,
+	"advantage":              true,
+	"group_size":             true,
+	"kl_coef":                true,
+	"clip_low":               true,
+	"clip_high":              true,
 }
 
 // MarshalJSON encodes declared fields plus AdditionalProperties.
@@ -1151,7 +1196,7 @@ func (m *EvalReport) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// EvalReportMetricMode Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr). best_step and the pinned best checkpoint follow it.
+// EvalReportMetricMode Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr, eval_reward). best_step and the pinned best checkpoint follow it.
 type EvalReportMetricMode string
 
 // Values of EvalReportMetricMode.
@@ -2102,6 +2147,8 @@ type LossSpec struct {
 	Beta      *float64           `json:"beta,omitempty"`
 	Temp      *float64           `json:"temp,omitempty"`
 	TopK      *int               `json:"top_k,omitempty"`
+	ClipLow   *float64           `json:"clip_low,omitempty"`
+	ClipHigh  *float64           `json:"clip_high,omitempty"`
 }
 
 // LossSpecKind is an enumeration of allowed values.
@@ -2113,6 +2160,7 @@ const (
 	LossSpecKindDpo           LossSpecKind = "dpo"
 	LossSpecKindInfonce       LossSpecKind = "infonce"
 	LossSpecKindTopKKLDistill LossSpecKind = "top_k_kl_distill"
+	LossSpecKindGrpo          LossSpecKind = "grpo"
 )
 
 // LossSpecReduction is an enumeration of allowed values.
@@ -2694,11 +2742,45 @@ type RecipeSpec struct {
 	MaxNewTokens *int `json:"max_new_tokens,omitempty"`
 	// SlotToken CartridgeRecipe: a reserved token that marks where the cartridge goes (default: the first reserved token that tokenizes atomically).
 	SlotToken *string `json:"slot_token,omitempty"`
+	// Validator GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json').
+	Validator *RecipeSpecValidator `json:"validator,omitempty"`
+	// ValidatorPattern GRPORecipe: regular expression pattern used when validator is 'regex'.
+	ValidatorPattern *string `json:"validator_pattern,omitempty"`
+	// SystemPrompt GRPORecipe: optional system prompt prepended to every prompt before rollout generation.
+	SystemPrompt *string `json:"system_prompt,omitempty"`
+	// GroupSize GRPORecipe: completions sampled per prompt in each rollout group (default 8, min 2).
+	GroupSize *int `json:"group_size,omitempty"`
+	// MaxTokens GRPORecipe: maximum generated tokens per sampled completion (default 1024).
+	MaxTokens *int `json:"max_tokens,omitempty"`
+	// Temperature GRPORecipe: rollout sampling temperature in (0, 2] (default 1.0; top_p is fixed at 1.0 for exact importance sampling).
+	Temperature *float64 `json:"temperature,omitempty"`
+	// Advantage GRPORecipe: group advantage estimator: 'group_std' (GRPO, default), 'dr_grpo' (mean-centered without std division), or 'rloo' (leave-one-out).
+	Advantage *RecipeSpecAdvantage `json:"advantage,omitempty"`
+	// KLCoef GRPORecipe: Schulman k3 KL penalty coefficient against initial/base weights (default 0.04; 0 disables KL).
+	KLCoef *float64 `json:"kl_coef,omitempty"`
+	// ClipLow GRPORecipe: lower PPO/GRPO importance-ratio clip epsilon (default 0.2).
+	ClipLow *float64 `json:"clip_low,omitempty"`
+	// ClipHigh GRPORecipe: upper PPO/GRPO importance-ratio clip epsilon (default 0.2; e.g. 0.28 for DAPO Clip-Higher).
+	ClipHigh *float64 `json:"clip_high,omitempty"`
+	// SkipZeroVar GRPORecipe: skip prompt groups whose rollout rewards have near-zero variance (default true).
+	SkipZeroVar *bool `json:"skip_zero_var,omitempty"`
+	// MaxSteps GRPORecipe: optional maximum number of optimizer steps (caps epochs * steps_per_epoch).
+	MaxSteps *int `json:"max_steps,omitempty"`
 	// Evals Extra evals on each checkpoint during training (the eval executor, billed like any eval). Results are in run.checkpoint_evals, the run's checkpoint_eval events and eval_report.checkpoint_evals.
 	Evals []RecipeEval `json:"evals,omitzero"`
 	// Loggers Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run.
 	Loggers []LoggerSpec `json:"loggers,omitzero"`
 }
+
+// RecipeSpecAdvantage GRPORecipe: group advantage estimator: 'group_std' (GRPO, default), 'dr_grpo' (mean-centered without std division), or 'rloo' (leave-one-out).
+type RecipeSpecAdvantage string
+
+// Values of RecipeSpecAdvantage.
+const (
+	RecipeSpecAdvantageGroupStd RecipeSpecAdvantage = "group_std"
+	RecipeSpecAdvantageDrGrpo   RecipeSpecAdvantage = "dr_grpo"
+	RecipeSpecAdvantageRloo     RecipeSpecAdvantage = "rloo"
+)
 
 // RecipeSpecReduction Default per_example (LLM recipes only).
 type RecipeSpecReduction string
@@ -2745,6 +2827,23 @@ type RecipeSpecTrainOn string
 const (
 	RecipeSpecTrainOnLast         RecipeSpecTrainOn = "last"
 	RecipeSpecTrainOnAllAssistant RecipeSpecTrainOn = "all_assistant"
+)
+
+// RecipeSpecValidator GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json').
+type RecipeSpecValidator string
+
+// Values of RecipeSpecValidator.
+const (
+	RecipeSpecValidatorExactMatch      RecipeSpecValidator = "exact_match"
+	RecipeSpecValidatorContains        RecipeSpecValidator = "contains"
+	RecipeSpecValidatorMath            RecipeSpecValidator = "math"
+	RecipeSpecValidatorMathEquivalence RecipeSpecValidator = "math_equivalence"
+	RecipeSpecValidatorFinalNumber     RecipeSpecValidator = "final_number"
+	RecipeSpecValidatorChoice          RecipeSpecValidator = "choice"
+	RecipeSpecValidatorJSON            RecipeSpecValidator = "json"
+	RecipeSpecValidatorJSONValid       RecipeSpecValidator = "json_valid"
+	RecipeSpecValidatorNonEmpty        RecipeSpecValidator = "non_empty"
+	RecipeSpecValidatorRegex           RecipeSpecValidator = "regex"
 )
 
 // RenderDatasetRequest is generated from the OpenAPI schema.

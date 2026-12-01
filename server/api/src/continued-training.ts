@@ -10,7 +10,7 @@ import type {
 import { invalid } from "./errors.js";
 
 /** Recipes that can keep training a LoRA adapter from an earlier artifact. */
-const LORA_CONTINUABLE_RECIPES: readonly RecipeKind[] = ["sft", "dpo"];
+const LORA_CONTINUABLE_RECIPES: readonly RecipeKind[] = ["sft", "dpo", "grpo"];
 
 export const isArtifactRef = (model: string | undefined): model is string =>
   model?.includes("@") ?? false;

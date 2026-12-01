@@ -23,6 +23,42 @@ func runFixture(t *testing.T, status string) map[string]any {
 	return r
 }
 
+func TestGRPORecipeSpec(t *testing.T) {
+	skip := false
+	spec, err := (grad.GRPORecipe{
+		Common:       grad.Common{Model: "qwen/qwen3-8b", BatchSize: 16},
+		Validator:    "math",
+		SystemPrompt: "Show your work.",
+		GroupSize:    8,
+		MaxTokens:    512,
+		Temperature:  0.9,
+		Advantage:    "rloo",
+		KLCoef:       grad.Float(0.0),
+		ClipLow:      grad.Float(0.2),
+		ClipHigh:     grad.Float(0.28),
+		SkipZeroVar:  &skip,
+		MaxSteps:     20,
+	}).RecipeSpec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Kind != generated.RecipeKindGrpo || spec.Validator == nil || *spec.Validator != generated.RecipeSpecValidatorMath {
+		t.Fatalf("unexpected kind/validator: %+v", spec)
+	}
+	if spec.GroupSize == nil || *spec.GroupSize != 8 || spec.MaxTokens == nil || *spec.MaxTokens != 512 {
+		t.Fatalf("unexpected group/max_tokens: %+v", spec)
+	}
+	if spec.Advantage == nil || *spec.Advantage != generated.RecipeSpecAdvantageRloo {
+		t.Fatalf("unexpected advantage: %+v", spec)
+	}
+	if spec.KLCoef == nil || *spec.KLCoef != 0.0 || spec.ClipHigh == nil || *spec.ClipHigh != 0.28 {
+		t.Fatalf("unexpected kl/clip: %+v", spec)
+	}
+	if spec.SkipZeroVar == nil || *spec.SkipZeroVar || spec.MaxSteps == nil || *spec.MaxSteps != 20 {
+		t.Fatalf("unexpected skip/max_steps: %+v", spec)
+	}
+}
+
 func TestRunsPlanCreateWait(t *testing.T) {
 	ctx := context.Background()
 	run := runFixture(t, "completed")

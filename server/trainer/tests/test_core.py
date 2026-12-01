@@ -166,7 +166,7 @@ class ConfigTests(unittest.TestCase):
             ("sft", {"optimizer": "adamw"}),
             ("sft", {"max_seq_len": 2}),
             ("sft", {"lr": float("nan")}),
-            ("grpo", {}),
+            ("unknown_recipe", {}),
         ]:
             with self.subTest(kind=kind, config=config), self.assertRaises(RecipeConfigError):
                 parse_train_spec(kind, config)

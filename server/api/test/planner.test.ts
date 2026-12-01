@@ -695,7 +695,13 @@ describe("planRun", () => {
         );
         continue;
       }
-      expect(model.recipes).toEqual(["distill", "dpo", "reward", "sft"]);
+      expect(model.recipes).toEqual([
+        "distill",
+        "dpo",
+        "grpo",
+        "reward",
+        "sft",
+      ]);
       expect(model.adapters).toEqual(["lora"]);
       // An "80 GB" H100 reports 79.6 GB to the claim: asking for 80 would never be claimed.
       expect(model.min_gpu_memory_gb).toBeLessThan(79.6);
@@ -712,8 +718,118 @@ describe("planRun", () => {
     ).toEqual(["google/gemma-4-31b-it"]);
   });
 
-  it("rejects Wave 2 recipes", () => {
-    expectCode(() => plan({ kind: "grpo" }, records), "recipe_deferred");
+  it("plans GRPO with rollout+update token estimates, validators, advantages and max_steps", () => {
+    const gsm8kRecords: DatasetRecord[] = Array.from(
+      { length: 20 },
+      (_, i) => ({
+        id: `g${i}`,
+        prompt: `What is ${i} + ${i + 1}?`,
+        expected_output: `Work...\n#### ${2 * i + 1}`,
+      }),
+    );
+    const defaults = plan({ kind: "grpo", validator: "math" }, gsm8kRecords);
+    expect(defaults.resolved_config.model).toBe("qwen/qwen3-8b");
+    expect(defaults.resolved_config.recipe_kind).toBe("grpo");
+    expect(defaults.resolved_config.lr_source).toMatch(/calibrated/);
+    expect(defaults.resolved_config.recipe_params).toEqual({
+      validator: "math_equivalence",
+      group_size: 8,
+      max_tokens: 1024,
+      temperature: 1.0,
+      advantage: "group_std",
+      kl_coef: 0.04,
+      skip_zero_var: true,
+      loss: { kind: "grpo", clip_low: 0.2, clip_high: 0.2 },
+    });
+    expect(defaults.usable_records).toBe(20);
+    expect(defaults.estimated_tokens).toBeGreaterThan(0);
+
+    // kl_coef=0 removes the reference forward pass (2x instead of 3x).
+    const noKl = plan(
+      {
+        kind: "grpo",
+        validator: "math",
+        kl_coef: 0,
+        advantage: "dr_grpo",
+        clip_high: 0.28,
+        system_prompt: "Show your work.",
+      },
+      gsm8kRecords,
+    );
+    expect(noKl.resolved_config.recipe_params).toMatchObject({
+      advantage: "dr_grpo",
+      kl_coef: 0,
+      system_prompt: "Show your work.",
+      loss: { kind: "grpo", clip_low: 0.2, clip_high: 0.28 },
+    });
+    expect(noKl.estimated_tokens).toBeLessThan(defaults.estimated_tokens);
+
+    // max_steps caps steps and scales estimated tokens proportionally.
+    const full = plan(
+      { kind: "grpo", validator: "math", batch_size: 4, epochs: 2 },
+      gsm8kRecords,
+    );
+    const capped = plan(
+      {
+        kind: "grpo",
+        validator: "math",
+        batch_size: 4,
+        epochs: 2,
+        max_steps: 2,
+      },
+      gsm8kRecords,
+    );
+    expect(capped.estimated_steps).toBe(2);
+    expect(capped.estimated_tokens).toBeLessThan(full.estimated_tokens);
+
+    // Prompt-only validators (json_valid, regex, non_empty) work without expected_output.
+    const promptsOnly: DatasetRecord[] = Array.from({ length: 10 }, (_, i) => ({
+      id: `p${i}`,
+      prompt: `Return JSON for item ${i}`,
+    }));
+    const jsonPlan = plan(
+      { kind: "grpo", validator: "json_valid", advantage: "rloo" },
+      promptsOnly,
+    );
+    expect(jsonPlan.resolved_config.recipe_params).toMatchObject({
+      validator: "json",
+      advantage: "rloo",
+    });
+    expect(jsonPlan.usable_records).toBe(10);
+    expectCode(
+      () => plan({ kind: "grpo", validator: "exact_match" }, promptsOnly),
+      "no_usable_records",
+    );
+
+    // Regex validator validation.
+    const regexPlan = plan(
+      { kind: "grpo", validator: "regex", validator_pattern: "^\\{.*\\}$" },
+      promptsOnly,
+    );
+    expect(regexPlan.resolved_config.recipe_params).toMatchObject({
+      validator: "regex",
+      validator_pattern: "^\\{.*\\}$",
+    });
+    expectCode(
+      () => plan({ kind: "grpo", validator: "regex" }, promptsOnly),
+      "recipe_param_invalid",
+    );
+    expectCode(
+      () =>
+        plan(
+          { kind: "grpo", validator: "regex", validator_pattern: "[unclosed" },
+          promptsOnly,
+        ),
+      "recipe_param_invalid",
+    );
+    expectCode(
+      () =>
+        plan(
+          { kind: "grpo", validator: "math", validator_pattern: "foo" },
+          gsm8kRecords,
+        ),
+      "recipe_param_unsupported",
+    );
   });
 
   it("plans distillation with the teacher's cost and validates the teacher", () => {

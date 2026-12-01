@@ -1,4 +1,4 @@
-"""Training recipes: eight managed v0 recipes plus the typed Wave 2 ``GRPORecipe``.
+"""Training recipes: nine managed recipes including verifiable single-turn RL (``GRPORecipe``).
 
 Every recipe works with only ``model=`` (often not even that) and a dataset; anything
 left unset takes the server's resolved default, which ``client.runs.plan(...)`` prints.
@@ -6,8 +6,7 @@ Only the fields you set are sent, so server-side default improvements reach old 
 
 Settings the docs describe but the v0 server contract (``RecipeSpec``) cannot carry yet
 raise :class:`grad.NotAvailableInV0Error` when the recipe is built, instead of being
-silently dropped. The Wave 2 ``GRPORecipe`` can be constructed with its documented fields,
-and raises the same error from ``runs.plan`` / ``runs.create``.
+silently dropped.
 """
 
 from __future__ import annotations
@@ -41,8 +40,8 @@ __all__ = [
     "coerce_recipe",
 ]
 
-V0_RECIPE_KINDS = ("sft", "dpo", "router", "decision", "cartridge", "embedding", "distill", "reward")
-WAVE2_RECIPE_KINDS = ("grpo",)
+V0_RECIPE_KINDS = ("sft", "dpo", "router", "decision", "cartridge", "embedding", "distill", "reward", "grpo")
+WAVE2_RECIPE_KINDS: tuple[str, ...] = ()
 RECIPE_FIELDS: frozenset[str] = SCHEMA_FIELDS["RecipeSpec"]
 
 Thinking = Literal["auto", "on", "off"] | bool
@@ -652,47 +651,172 @@ class RewardModelRecipe(Recipe):
         return {} if self.rubric is None else {"rubric": self.rubric}
 
 
-# ----------------------------------------------------------------------------- Wave 2
+_GRPO_VALIDATORS = (
+    "exact_match",
+    "contains",
+    "math",
+    "math_equivalence",
+    "final_number",
+    "choice",
+    "json",
+    "json_valid",
+    "non_empty",
+    "regex",
+)
+_GRPO_ADVANTAGES = ("group_std", "dr_grpo", "rloo")
 
 
-class _Wave2Recipe(Recipe):
-    def to_spec(self) -> dict[str, Any]:
-        """Wave 2 recipes cannot be submitted to a v0 server."""
-        raise NotAvailableInV0Error(
-            type(self).__name__,
-            "it is a Wave 2 recipe; v0 servers train SFTRecipe, DPORecipe, RouterRecipe, DecisionModelRecipe, "
-            "CartridgeRecipe, EmbeddingRecipe, DistillRecipe and RewardModelRecipe.",
-        )
+def _coerce_grpo_validator(value: Any, pattern: str | None) -> tuple[str | None, str | None]:
+    if value is None:
+        return None, pattern
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v not in _GRPO_VALIDATORS:
+            raise ValueError(f"GRPORecipe validator must be one of {_GRPO_VALIDATORS}, got {value!r}.")
+        return v, pattern
+    v_kind = getattr(value, "kind", None)
+    if v_kind == "regex" and isinstance(getattr(value, "pattern", None), str):
+        v_pat = str(value.pattern)
+        if pattern is not None and pattern != v_pat:
+            raise ValueError("GRPORecipe validator_pattern conflicts with validators.Regex(pattern=...).")
+        return "regex", v_pat
+    if v_kind == "validator" and isinstance(getattr(value, "validator", None), str):
+        v_name = str(value.validator)
+        if v_name not in _GRPO_VALIDATORS:
+            raise ValueError(f"GRPORecipe does not support validator {v_name!r}; supported: {_GRPO_VALIDATORS}.")
+        return v_name, pattern
+    raise TypeError(f"GRPORecipe validator must be a validator name or grad.validators.* instance, got {type(value).__name__}.")
+
+
+def _coerce_grpo_advantage(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v not in _GRPO_ADVANTAGES:
+            raise ValueError(f"GRPORecipe advantage must be one of {_GRPO_ADVANTAGES}, got {value!r}.")
+        return v
+    kind = getattr(value, "kind", None)
+    if kind == "group_std":
+        return "group_std"
+    if kind in ("group_mean", "dr_grpo"):
+        return "dr_grpo"
+    if kind == "rloo":
+        return "rloo"
+    raise TypeError(
+        f"GRPORecipe advantage must be one of {_GRPO_ADVANTAGES} or advantages.GroupStd()/GroupMean(), got {type(value).__name__}."
+    )
 
 
 @dataclass(kw_only=True)
-class GRPORecipe(_Wave2Recipe):
-    """Group-relative RL from a rubric (single-turn) or an environment (Wave 2; typed today).
+class GRPORecipe(Recipe):
+    """Server-managed verifiable single-turn RL (GRPO, Dr. GRPO, DAPO Clip-Higher, RLOO).
+
+    Samples ``group_size`` completions per prompt, scores them with a built-in deterministic
+    validator, computes group-relative advantages and optional initial-weight KL regularization,
+    and updates a PEFT LoRA adapter.
 
     Attributes:
-        rubric: How single-turn answers are scored.
-        env: An :class:`grad.Environment` (``environments.Tools``, ``Remote``, a subclass).
-        group_size: Attempts per prompt (``8``).
-        max_new_tokens: ``"auto"``.
-        temperature: ``1.0``.
-        loss: ``"auto"`` (``losses.GRPO(clip_low=0.2, clip_high=0.28)``).
-        advantage: ``advantages.GroupStd()``.
-        max_staleness: ``0``.
-        kl_coef: ``0.0``.
-        max_turns: The environment's own limit.
+        validator: Built-in deterministic validator (``"exact_match"`` default, ``"math"`` /
+            ``"math_equivalence"``, ``"final_number"``, ``"choice"``, ``"contains"``,
+            ``"json"`` / ``"json_valid"``, ``"non_empty"``, ``"regex"``), or a
+            ``grad.validators.*`` instance.
+        validator_pattern: Regex pattern when ``validator="regex"``.
+        system_prompt: Optional system prompt prepended to every prompt.
+        group_size: Completions per prompt (default ``8``, min ``2``).
+        max_tokens: Maximum generated tokens per completion (default ``1024``).
+        temperature: Sampling temperature in ``(0, 2]`` (default ``1.0``; ``top_p=1.0``).
+        advantage: ``"group_std"`` (GRPO, default), ``"dr_grpo"`` (mean-centered), or
+            ``"rloo"`` (leave-one-out); also accepts ``advantages.GroupStd()`` / ``GroupMean()``.
+        kl_coef: Schulman k3 KL penalty against initial/base weights (default ``0.04``, ``>= 0``).
+        clip_low: Lower PPO/GRPO clip epsilon (default ``0.2``).
+        clip_high: Upper PPO/GRPO clip epsilon (default ``0.2``; e.g. ``0.28`` for DAPO).
+        skip_zero_var: Skip zero-variance prompt groups (default ``True``).
+        max_steps: Optional cap on optimizer steps.
+        loss: Optional ``losses.GRPO(clip_low=..., clip_high=...)``.
     """
 
     kind: ClassVar[str] = "grpo"
-    rubric: Any = None
-    env: Any = None
-    group_size: int = 8
-    max_new_tokens: int | Literal["auto"] = "auto"
-    temperature: float = 1.0
-    loss: Any = "auto"
-    advantage: Any = None
-    max_staleness: int = 0
-    kl_coef: float = 0.0
-    max_turns: int | None = None
+    validator: str | Any | None = None
+    validator_pattern: str | None = None
+    system_prompt: str | None = None
+    group_size: int | None = None
+    max_tokens: int | None = None
+    temperature: float | None = None
+    advantage: str | Any | None = None
+    kl_coef: float | None = None
+    clip_low: float | None = None
+    clip_high: float | None = None
+    skip_zero_var: bool | None = None
+    max_steps: int | None = None
+    loss: LossSpec | Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self._validator_wire, self._pattern_wire = _coerce_grpo_validator(self.validator, self.validator_pattern)
+        self._advantage_wire = _coerce_grpo_advantage(self.advantage)
+        if self._validator_wire == "regex" and not self._pattern_wire:
+            raise ValueError("GRPORecipe(validator='regex') requires validator_pattern.")
+        if self._validator_wire is not None and self._validator_wire != "regex" and self._pattern_wire is not None:
+            raise ValueError(f"GRPORecipe validator_pattern only applies when validator='regex' (got {self._validator_wire!r}).")
+        if self.group_size is not None and (isinstance(self.group_size, bool) or self.group_size < 2):
+            raise ValueError(f"GRPORecipe group_size must be an integer >= 2, got {self.group_size!r}.")
+        if self.max_tokens is not None and (isinstance(self.max_tokens, bool) or self.max_tokens < 1):
+            raise ValueError(f"GRPORecipe max_tokens must be an integer >= 1, got {self.max_tokens!r}.")
+        if self.temperature is not None and (isinstance(self.temperature, bool) or not (0.0 < float(self.temperature) <= 2.0)):
+            raise ValueError(f"GRPORecipe temperature must be in (0, 2], got {self.temperature!r}.")
+        if self.kl_coef is not None and (isinstance(self.kl_coef, bool) or float(self.kl_coef) < 0.0):
+            raise ValueError(f"GRPORecipe kl_coef must be >= 0, got {self.kl_coef!r}.")
+        if self.max_steps is not None and (isinstance(self.max_steps, bool) or self.max_steps < 1):
+            raise ValueError(f"GRPORecipe max_steps must be an integer >= 1, got {self.max_steps!r}.")
+
+        self._clip_low_wire = self.clip_low
+        self._clip_high_wire = self.clip_high
+        if self.loss is not None:
+            loss_dict = _dict_of(self.loss, "loss")
+            if loss_dict.get("kind") != "grpo":
+                raise _unsupported("GRPORecipe", "loss=", f"GRPO trains with losses.GRPO, got {loss_dict.get('kind')!r}.")
+            if loss_dict.get("mask_ratio") is not None:
+                raise _unsupported("GRPORecipe", "loss.mask_ratio", "mask_ratio is not part of the managed GRPO wire contract.")
+            if loss_dict.get("clip_low") is not None:
+                if self._clip_low_wire is not None and self._clip_low_wire != loss_dict["clip_low"]:
+                    raise ValueError("GRPORecipe clip_low conflicts with loss.clip_low.")
+                self._clip_low_wire = float(loss_dict["clip_low"])
+            if loss_dict.get("clip_high") is not None:
+                if self._clip_high_wire is not None and self._clip_high_wire != loss_dict["clip_high"]:
+                    raise ValueError("GRPORecipe clip_high conflicts with loss.clip_high.")
+                self._clip_high_wire = float(loss_dict["clip_high"])
+        for name, val in (("clip_low", self._clip_low_wire), ("clip_high", self._clip_high_wire)):
+            if val is not None and (isinstance(val, bool) or not (0.0 <= float(val) <= 1.0)):
+                raise ValueError(f"GRPORecipe {name} must be in [0, 1], got {val!r}.")
+
+    def _extra_spec(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self._validator_wire is not None:
+            out["validator"] = self._validator_wire
+        if self._pattern_wire is not None:
+            out["validator_pattern"] = self._pattern_wire
+        if self.system_prompt is not None:
+            out["system_prompt"] = self.system_prompt
+        if self.group_size is not None:
+            out["group_size"] = self.group_size
+        if self.max_tokens is not None:
+            out["max_tokens"] = self.max_tokens
+        if self.temperature is not None:
+            out["temperature"] = float(self.temperature)
+        if self._advantage_wire is not None:
+            out["advantage"] = self._advantage_wire
+        if self.kl_coef is not None:
+            out["kl_coef"] = float(self.kl_coef)
+        if self._clip_low_wire is not None:
+            out["clip_low"] = float(self._clip_low_wire)
+        if self._clip_high_wire is not None:
+            out["clip_high"] = float(self._clip_high_wire)
+        if self.skip_zero_var is not None:
+            out["skip_zero_var"] = self.skip_zero_var
+        if self.max_steps is not None:
+            out["max_steps"] = self.max_steps
+        return out
 
 
 def coerce_recipe(recipe: Any) -> tuple[dict[str, Any], dict[str, Any] | None]:

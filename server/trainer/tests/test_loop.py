@@ -371,8 +371,9 @@ class ReferenceBackendTests(TempDirCase):
 
     def test_runner_registry(self) -> None:
         self.assertEqual(backend_name(), "reference")
-        with self.assertRaisesRegex(ValueError, "Unsupported recipe kind 'grpo'"):
-            get_recipe_runner("grpo")
+        self.assertEqual(get_recipe_runner("grpo").kind, "grpo")
+        with self.assertRaisesRegex(ValueError, "Unsupported recipe kind 'unknown_recipe'"):
+            get_recipe_runner("unknown_recipe")
         with mock.patch.dict(os.environ, {"GRAD_TRAINER_BACKEND": "jax"}):
             with self.assertRaises(BackendUnavailableError):
                 get_recipe_runner("sft")

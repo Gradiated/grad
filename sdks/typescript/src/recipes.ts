@@ -77,6 +77,7 @@ export const losses = {
   /** A trainer retain/SFT loss: `cross_entropy + beta * kl(lp, ref_lp)` with `mode` `"k3"` (default) or `"mse"`. */
   klAnchor: (options: { beta?: number; mode?: "k3" | "mse"; scale?: number } = {}) => ({ kind: "kl_anchor" as const, ...options }),
   dpo: (options: { beta?: number } = {}) => ({ kind: "dpo" as const, ...options }),
+  grpo: (options: { clipLow?: number; clipHigh?: number } = {}): LossSpec => ({ kind: "grpo", ...options }),
   infoNCE: (options: { temp?: number } = {}) => ({ kind: "infonce" as const, ...options }),
   topKKLDistill: (options: { topK?: number } = {}): LossSpec => ({ kind: "top_k_kl_distill", ...options }),
 };
@@ -362,6 +363,64 @@ export const recipes = {
       ...set("pool", options.pool),
     });
   },
+  /** Verifiable single-turn RL (GRPO, Dr. GRPO, DAPO Clip-Higher, RLOO). */
+  grpo: (options: GRPORecipeOptions = {}): Recipe => {
+    const fields = build("grpo", options, [
+      "validator",
+      "validatorPattern",
+      "systemPrompt",
+      "groupSize",
+      "maxTokens",
+      "temperature",
+      "advantage",
+      "klCoef",
+      "clipLow",
+      "clipHigh",
+      "skipZeroVar",
+      "maxSteps",
+      "loss",
+    ]);
+    if (options.loss !== undefined && options.loss.kind !== "grpo") {
+      throw usage(`recipes.grpo(): GRPO trains with loss kind 'grpo', not '${options.loss.kind}'.`);
+    }
+    const lossGrpo = options.loss?.kind === "grpo" ? options.loss : undefined;
+    const clipLow = fromLoss("grpo", "clipLow", options.clipLow, lossGrpo?.clipLow);
+    const clipHigh = fromLoss("grpo", "clipHigh", options.clipHigh, lossGrpo?.clipHigh);
+    return new Recipe("grpo", {
+      ...fields,
+      ...set("validator", options.validator),
+      ...set("validatorPattern", options.validatorPattern),
+      ...set("systemPrompt", options.systemPrompt),
+      ...set("groupSize", options.groupSize),
+      ...set("maxTokens", options.maxTokens),
+      ...set("temperature", options.temperature),
+      ...set("advantage", options.advantage),
+      ...set("klCoef", options.klCoef),
+      ...set("clipLow", clipLow),
+      ...set("clipHigh", clipHigh),
+      ...set("skipZeroVar", options.skipZeroVar),
+      ...set("maxSteps", options.maxSteps),
+    });
+  },
 };
+
+export interface GRPORecipeOptions extends CommonRecipeOptions {
+  validator?: RecipeSpec["validator"];
+  validatorPattern?: string;
+  systemPrompt?: string;
+  groupSize?: number;
+  maxTokens?: number;
+  temperature?: number;
+  advantage?: RecipeSpec["advantage"];
+  klCoef?: number;
+  clipLow?: number;
+  clipHigh?: number;
+  skipZeroVar?: boolean;
+  maxSteps?: number;
+  loss?: LossSpec;
+}
+
+/** Alias of `recipes.grpo` for constructing a managed GRPO recipe. */
+export const GRPORecipe = recipes.grpo;
 
 export const toRecipeSpec = async (recipe: Recipe | RecipeSpec): Promise<RecipeSpec> => (recipe instanceof Recipe ? recipe.toSpec() : recipe);

@@ -67,6 +67,15 @@ TRIPLETS = [
     for i, r in enumerate(TRACES)
 ]
 
+GRPO_RECORDS = [
+    {
+        "id": f"g{i}",
+        "prompt": r["messages"][1]["content"],
+        "expected_output": f"#### {i + 1}",
+    }
+    for i, r in enumerate(TRACES[:16])
+]
+
 
 def case(name: str, recipe: dict, records: list[dict]) -> dict:
     return {"request": {"name": name, "dataset": "fixture", "recipe": {"model": QWEN_ID, **recipe}}, "records": records}
@@ -83,6 +92,20 @@ CASES = [
     case("dpo-epochs", {"kind": "dpo", "epochs": 2, "batch_size": 16}, PAIRS),
     case("s-router", {"kind": "router", "rubric": "resolved"}, CHAT),
     case("reward", {"kind": "reward"}, PAIRS[:40]),
+    case(
+        "s-grpo",
+        {
+            "kind": "grpo",
+            "validator": "math",
+            "group_size": 2,
+            "max_tokens": 12,
+            "kl_coef": 0.04,
+            "skip_zero_var": False,
+            "batch_size": 4,
+            "max_steps": 2,
+        },
+        GRPO_RECORDS,
+    ),
 ]
 
 EMBEDDING_CASE = case("embedding", {"kind": "embedding", "model": BERT_ID, "batch_size": 16, "epochs": 2}, TRIPLETS[:40])

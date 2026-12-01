@@ -56,7 +56,8 @@
         "cartridge",
         "embedding",
         "distill",
-        "reward"
+        "reward",
+        "grpo"
       ]
     },
     "base_model": {
@@ -295,7 +296,8 @@
             "enum": [
               "sft",
               "dpo",
-              "distill"
+              "distill",
+              "grpo"
             ]
           },
           "files": {

@@ -226,6 +226,49 @@ class PPO(_PolicyGradient):
         return {**self._base_stats(lp, values, r), "clip_fraction": ("mean", clipped.sum())}
 
 
+class GRPOKL(PPO):
+    """Clipped GRPO/PPO surrogate plus Schulman k3 KL penalty against ``ref_logprobs``:
+    ``scale * sum(w * (-min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A) + kl_coef * k3))``,
+    where ``k3 = exp(clamp(ref_lp - lp)) - clamp(ref_lp - lp) - 1 >= 0``."""
+
+    name = "grpo_kl"
+
+    def __init__(
+        self,
+        *,
+        clip_low: float = 0.2,
+        clip_high: float = 0.2,
+        kl_coef: float = 0.04,
+        scale: float | None = None,
+    ) -> None:
+        super().__init__(scale=scale, clip_low=clip_low, clip_high=clip_high)
+        if not (math.isfinite(kl_coef) and 0 <= kl_coef <= 10):
+            raise RecipeDataError("grpo_kl kl_coef must be a finite number in [0, 10].")
+        self.kl_coef = float(kl_coef)
+
+    def prepare(self, datums: Sequence[Datum]) -> Prepared:
+        base = super().prepare(datums)
+        ref_lp = _field(datums, "ref_logprobs", self.name)
+        return Prepared(base.mask, {**base.arrays, "ref_lp": ref_lp}, base.scale, base.weight_sum)
+
+    def _k3(self, logprobs: Any, ref_lp: Any) -> Any:
+        import torch
+
+        delta = torch.clamp(ref_lp - logprobs, -MAX_LOG_RATIO, MAX_LOG_RATIO)
+        return torch.exp(delta) - delta - 1.0
+
+    def terms(self, logprobs: Any, values: dict[str, Any]) -> Any:
+        pg = super().terms(logprobs, values)
+        if self.kl_coef == 0.0:
+            return pg
+        return pg + (values["w"] * (self.kl_coef * self._k3(logprobs, values["ref_lp"]))).sum()
+
+    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
+        base = super().stats(logprobs, values)
+        k3 = self._k3(logprobs.detach(), values["ref_lp"]).double()
+        return {**base, "kl_ref": ("mean", k3.sum())}
+
+
 class CISPO(_PolicyGradient):
     """``scale * sum(w * -(stop_grad(clip(r, 1 - clip_low, 1 + clip_high)) * A * logprob))``:
     clipped importance-sampling policy optimization. Unlike PPO, clipped tokens still receive a

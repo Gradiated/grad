@@ -109,3 +109,20 @@ class RecipeParamsContractTests(TorchCase):
         task = RewardTask(spec_for("reward"), pairs + points, [], self.tmpdir())
         self.assertEqual((task.score_name, task.lora["rank"], task.lora["alpha"]), ("ok", 8, 16))
         self.assertEqual(sorted(it["kind"] for it in task.train), ["pair"] * 4 + ["point"] * 2)
+
+    def test_grpo_validator_advantage_clip_kl_and_max_steps(self) -> None:
+        from grad_trainer.recipes.grpo import GRPOTask
+
+        records = [{"id": f"g{i}", "prompt": f"What is {i} + 1?", "expected_output": f"#### {i + 1}"} for i in range(8)]
+        spec = spec_for("grpo")
+        task = GRPOTask(spec, records[:6], records[6:], self.tmpdir())
+        try:
+            self.assertEqual(task.settings.validator, "math_equivalence")
+            self.assertEqual(task.settings.system_prompt, "Solve step by step.")
+            self.assertEqual((task.settings.group_size, task.settings.max_tokens), (4, 16))
+            self.assertEqual((task.settings.temperature, task.settings.advantage), (0.8, "dr_grpo"))
+            self.assertEqual((task.settings.kl_coef, task.settings.clip_low, task.settings.clip_high), (0.05, 0.15, 0.28))
+            self.assertFalse(task.settings.skip_zero_var)
+            self.assertEqual(spec.max_steps, 2)
+        finally:
+            task.close()

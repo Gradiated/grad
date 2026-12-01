@@ -103,69 +103,73 @@ class RecipeRunner:
         train_records, eval_records = len(train), len(held_out)
         del train, held_out
         self._micro_batch_tokens = getattr(task, "micro_batch_tokens", spec.micro_batch_tokens)
+        close = getattr(task, "close", None)
+        try:
+            common = {
+                "recipe_kind": self.kind,
+                "backend": self.backend,
+                "lr": spec.lr,
+                "lr_source": spec.lr_source,
+                "rule_version": spec.rule_version,
+                "seed": spec.seed,
+                "select": spec.select,
+                "base_artifact": spec.base_artifact_id,
+                **task.manifest(),
+            }
+            loop = TrainingLoop(
+                task,
+                spec,
+                budget=budget,
+                callbacks=callbacks,
+                resume=resume,
+                workdir=workdir,
+                checkpoint_metadata={**common, "manifest": common},
+            ).run()
 
-        common = {
-            "recipe_kind": self.kind,
-            "backend": self.backend,
-            "lr": spec.lr,
-            "lr_source": spec.lr_source,
-            "rule_version": spec.rule_version,
-            "seed": spec.seed,
-            "select": spec.select,
-            "base_artifact": spec.base_artifact_id,
-            **task.manifest(),
-        }
-        loop = TrainingLoop(
-            task,
-            spec,
-            budget=budget,
-            callbacks=callbacks,
-            resume=resume,
-            workdir=workdir,
-            checkpoint_metadata={**common, "manifest": common},
-        ).run()
+            # Report on the selected weights before export: a merged export consumes the adapter.
+            # Never as "training" (a run resumed at its last step takes no step first): the
+            # worker's hung-step watchdog times that phase.
+            if callbacks is not None and callbacks.on_phase is not None:
+                callbacks.on_phase("evaluating", loop.step)
+            report = task.final_report()
+            artifact_dir = workdir / "artifact"
+            shutil.rmtree(artifact_dir, ignore_errors=True)
+            artifact_dir.mkdir(parents=True)
+            export_final = getattr(task, "export_final", task.export)
+            export_final(artifact_dir)
 
-        # Report on the selected weights before export: a merged export consumes the adapter.
-        # Never as "training" (a run resumed at its last step takes no step first): the
-        # worker's hung-step watchdog times that phase.
-        if callbacks is not None and callbacks.on_phase is not None:
-            callbacks.on_phase("evaluating", loop.step)
-        report = task.final_report()
-        artifact_dir = workdir / "artifact"
-        shutil.rmtree(artifact_dir, ignore_errors=True)
-        artifact_dir.mkdir(parents=True)
-        export_final = getattr(task, "export_final", task.export)
-        export_final(artifact_dir)
-
-        warnings = list(task.warnings) + loop.warnings + list(report.pop("warnings", []))
-        eval_report = {
-            **report,
-            "metric_name": task.metric_name,
-            "metric_mode": task.metric_mode,
-            "selected_step": loop.selected_step,
-            "best_step": loop.best_step,
-            "final_step": loop.step,
-            "train_records": train_records,
-            "eval_records": eval_records,
-            "warnings": warnings,
-        }
-        manifest = {
-            **common,
-            **task.manifest(),
-            "kind": "final",
-            "format": task.artifact_format,
-            "status": loop.status,
-            "select": loop.select,
-            "selected_step": loop.selected_step,
-            "steps_completed": loop.step,
-            "total_steps": loop.total_steps,
-            "tokens_total": loop.tokens_total,
-        }
-        return RunOutput(
-            status=loop.status,
-            artifact_dir=artifact_dir,
-            artifact_format=task.artifact_format,
-            manifest=manifest,
-            eval_report=eval_report,
-            tokens_processed=loop.tokens_total - loop.tokens_at_start,
-        )
+            warnings = list(task.warnings) + loop.warnings + list(report.pop("warnings", []))
+            eval_report = {
+                **report,
+                "metric_name": task.metric_name,
+                "metric_mode": task.metric_mode,
+                "selected_step": loop.selected_step,
+                "best_step": loop.best_step,
+                "final_step": loop.step,
+                "train_records": train_records,
+                "eval_records": eval_records,
+                "warnings": warnings,
+            }
+            manifest = {
+                **common,
+                **task.manifest(),
+                "kind": "final",
+                "format": task.artifact_format,
+                "status": loop.status,
+                "select": loop.select,
+                "selected_step": loop.selected_step,
+                "steps_completed": loop.step,
+                "total_steps": loop.total_steps,
+                "tokens_total": loop.tokens_total,
+            }
+            return RunOutput(
+                status=loop.status,
+                artifact_dir=artifact_dir,
+                artifact_format=task.artifact_format,
+                manifest=manifest,
+                eval_report=eval_report,
+                tokens_processed=loop.tokens_total - loop.tokens_at_start,
+            )
+        finally:
+            if close is not None:
+                close()

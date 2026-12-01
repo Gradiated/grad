@@ -419,10 +419,16 @@ describe("grad-server HTTP API", () => {
       code: "billing_denied",
       detail: "No balance",
     });
-    const wave2 = await denied.json("/v1/runs/plan", {
+    const grpoPlan = await denied.json("/v1/runs/plan", {
       body: { dataset: "d", name: "r", recipe: { kind: "grpo" } },
     });
-    expect(wave2.body).toMatchObject({ code: "recipe_deferred" });
+    expect(grpoPlan.status).toBe(200);
+    expect(grpoPlan.body).toMatchObject({
+      resolved_config: {
+        recipe_kind: "grpo",
+        recipe_params: { validator: "exact_match", group_size: 8 },
+      },
+    });
     await denied.close();
   });
 

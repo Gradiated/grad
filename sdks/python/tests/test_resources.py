@@ -539,9 +539,8 @@ class RunTests(unittest.TestCase):
             client.runs.create([{"prompt": "x"}], name="a", recipe={"kind": "sft"})
         with self.assertRaises(ValueError):
             client.runs.create("support", name="Bad Name", recipe={"kind": "sft"})
-        with self.assertRaises(grad.NotAvailableInV0Error):
-            client.runs.create("support", name="a", recipe=grad.GRPORecipe())
-        self.assertEqual(len(sender.sent), 1)
+        self.assertEqual(client.runs.create("support", name="a", recipe=grad.GRPORecipe(validator="math")).id, RUN_ID)
+        self.assertEqual(len(sender.sent), 2)
         self.assertEqual(client.runs.create({"name": "support"}, name="b", recipe={"kind": "sft"}).id, RUN_ID)
 
     def test_wait_polls_with_backoff_and_tolerates_transient_errors(self) -> None:

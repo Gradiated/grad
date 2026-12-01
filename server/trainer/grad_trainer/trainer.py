@@ -161,7 +161,8 @@ class TrainingLoop:
         self.checkpoint_metadata = checkpoint_metadata
         self.n_items = task.num_train_items()
         self.batches_per_epoch = max(1, math.ceil(self.n_items / spec.batch_size))
-        self.total_steps = self.batches_per_epoch * spec.epochs
+        raw_steps = self.batches_per_epoch * spec.epochs
+        self.total_steps = min(raw_steps, spec.max_steps) if spec.max_steps is not None else raw_steps
         self.checkpoint_every = spec.checkpoint_every or default_checkpoint_every(self.total_steps)
         self.eval_every = spec.eval_every or default_eval_every(self.total_steps)
         self.best_dir = workdir / "best"

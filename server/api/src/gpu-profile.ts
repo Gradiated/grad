@@ -168,6 +168,7 @@ const RECIPE_SPEED: Partial<Record<RecipeKind, number>> = {
   decision: 0.85,
   reward: 0.75,
   distill: 0.35, // the student generates before it trains
+  grpo: 0.25, // group rollouts + policy update (+ optional reference KL pass)
   cartridge: 0.5,
   embedding: 1,
 };

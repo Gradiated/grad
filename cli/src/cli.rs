@@ -716,7 +716,7 @@ pub struct RunSpecArgs {
     /// Run name (also the artifact name)
     #[arg(long)]
     pub name: Option<String>,
-    /// Recipe: sft, dpo, router, decision-model, cartridge, embedding, distill, reward-model
+    /// Recipe: sft, dpo, router, decision-model, cartridge, embedding, distill, reward-model, grpo
     #[arg(long)]
     pub recipe: Option<String>,
     /// Base model (default: the recipe's default)
@@ -780,6 +780,42 @@ pub struct RunSpecArgs {
     /// Embedding / cartridge: contrastive or distillation temperature (positive float)
     #[arg(long, value_name = "FLOAT")]
     pub temp: Option<f64>,
+    /// GRPO: deterministic reward validator (default: exact_match)
+    #[arg(long, value_parser = ["exact_match", "contains", "math", "math_equivalence", "final_number", "choice", "json", "json_valid", "non_empty", "regex"])]
+    pub validator: Option<String>,
+    /// GRPO: regular expression pattern when --validator regex is used
+    #[arg(long, value_name = "REGEX")]
+    pub validator_pattern: Option<String>,
+    /// GRPO: optional system prompt prepended to every prompt
+    #[arg(long, value_name = "TEXT")]
+    pub system_prompt: Option<String>,
+    /// GRPO: completions sampled per prompt in each rollout group (default: 8, min: 2)
+    #[arg(long)]
+    pub group_size: Option<u32>,
+    /// GRPO: maximum generated tokens per completion (default: 1024)
+    #[arg(long)]
+    pub max_tokens: Option<u32>,
+    /// GRPO: rollout sampling temperature in (0, 2] (default: 1.0)
+    #[arg(long, value_name = "FLOAT")]
+    pub temperature: Option<f64>,
+    /// GRPO: group advantage estimator (group_std, dr_grpo, rloo)
+    #[arg(long, value_parser = ["group_std", "dr_grpo", "rloo"])]
+    pub advantage: Option<String>,
+    /// GRPO: KL penalty coefficient against initial/base weights (default: 0.04)
+    #[arg(long, value_name = "FLOAT")]
+    pub kl_coef: Option<f64>,
+    /// GRPO: lower importance-ratio clip epsilon (default: 0.2)
+    #[arg(long, value_name = "FLOAT")]
+    pub clip_low: Option<f64>,
+    /// GRPO: upper importance-ratio clip epsilon (default: 0.2; e.g. 0.28 for DAPO)
+    #[arg(long, value_name = "FLOAT")]
+    pub clip_high: Option<f64>,
+    /// GRPO: skip zero-variance rollout groups (true or false; default: true)
+    #[arg(long, value_name = "BOOL")]
+    pub skip_zero_var: Option<bool>,
+    /// GRPO: maximum number of optimizer steps
+    #[arg(long)]
+    pub max_steps: Option<u32>,
     /// Held-out split strategy
     #[arg(long, value_parser = ["by_session", "by_group", "random"])]
     pub split: Option<String>,
