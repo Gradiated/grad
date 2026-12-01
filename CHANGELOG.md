@@ -7,6 +7,21 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.2.0-alpha.11] - 2026-12-01
+Local BYO-eval proxy, GEPA prompt optimization, local Docker environments & `/v1/environments` registry, OAuth 2.1 login, trainers observability, and portal UI polish. Migrations `0023_drop_ephemeral_pg_state.sql`, `0024_trainer_metrics_and_total_steps.sql`, and `0025_environments.sql`.
+
+- **Local BYO-Eval Rollout Proxy & GEPA Prompt Optimization:**
+  - Python SDK: `RolloutProxy`, `RolloutSession`, `start_rollout`, `run_byo_eval`, `ByoEvalReport`, `optimize_prompt` (GEPA reflective prompt optimization with Pareto frontier and unified diff), `from_braintrust_score`, `from_langsmith_feedback`, and `to_sft_records` / `to_dpo_pairs` / `to_grpo_groups`.
+  - TypeScript SDK: zero-dependency `createRolloutProxy`, `startRollout`, `runByoEval`, `fromBraintrustScorer`, `fromLangSmithFeedback`, `toSftRecords`, and `toDpoPairs`.
+  - CLI: pure-Rust `grad proxy` loopback OpenAI + Anthropic proxy with BYOK pass-through (secret-redacted), Gradiated model routing, `--system-prompt-file`, and `grad.trajectory/1` JSONL capture.
+- **Local Docker Sandboxes, Harbor & `/v1/environments` Registry:**
+  - `SandboxProvider` / `DockerProvider` / `DockerSandbox`, `SandboxEnvironment`, `HarnessEnvironment`, and `HarborEnvironment` for local Docker execution alongside `/v1/environments` registry CRUD (`grad envs push|pull|list|get|delete`, `client.environments.load(...)`) and monorepo scaffolding (`grad envs init --from --subdir --base-image`, `grad envs from-git`, `grad envs verify --oracle --check-baseline`, `grad envs shell`).
+- **Portal UI & Brand Polish:**
+  - Updated `grad` UI and docs to the simplified geometric `GRAD` wordmark, polished runs and run-detail views, added the Trainers observability tab and Environments view, and expanded Storybook.
+- **Auth, Trainers, Recipes & Reliability:**
+  - Added OAuth 2.1 PKCE and RFC 8628 device code login (`grad login --device`) with auto-refresh across SDKs and CLI, plus logout revocation.
+  - Added `grad trainers watch` live TUI, trainer metrics & step tracking, GPU batching for seeded and `mode=sample` ops, Redis-backed ephemeral state & op-stream pub/sub, `EmbeddingRecipe` overhaul, live `SnapshotProxy` streaming, local zero-dep validators, and standardized CLI/SDK verbs across all four SDKs.
+
 ## [0.2.0-alpha.10] - 2026-11-30
 
 Trainers: an interactive training loop on grad's GPUs (docs/TRAINER_API.md). Migrations `0014_trainers.sql`,
