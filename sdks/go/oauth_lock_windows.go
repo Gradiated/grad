@@ -9,9 +9,9 @@ import (
 )
 
 var (
-	kernel32DLL   = syscall.NewLazyDLL("kernel32.dll")
-	procLockEx    = kernel32DLL.NewProc("LockFileEx")
-	procUnlockEx  = kernel32DLL.NewProc("UnlockFileEx")
+	kernel32DLL  = syscall.NewLazyDLL("kernel32.dll")
+	procLockEx   = kernel32DLL.NewProc("LockFileEx")
+	procUnlockEx = kernel32DLL.NewProc("UnlockFileEx")
 )
 
 const lockfileExclusiveLock = 0x00000002
