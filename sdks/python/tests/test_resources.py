@@ -85,17 +85,12 @@ class DatasetTests(unittest.TestCase):
     def test_push_exceeding_one_chunk_stages_gzip_upload_atomically(self) -> None:
         import gzip as gzip_mod
 
-        uploaded_bytes: list[bytes] = []
-
-        def handle_put(req: Any) -> Any:
-            uploaded_bytes.append(bytes(req.content))
-            return httpx.Response(200)
-
         ticket = fixture("python-upload-ticket.json")
+        put_path = ticket["url"].split("?")[0]
         client, sender, _ = make_client(
             {
                 "POST /v1/uploads": json_reply(ticket, status=201),
-                "PUT /uploads/staged": handle_put,
+                f"PUT {put_path}": json_reply({"upload_id": ticket["upload_id"]}),
                 "POST /v1/datasets/big/records": json_reply({**DATASET, "name": "big", "version": 1, "record_count": 5}),
             }
         )
@@ -111,17 +106,19 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(ds.record_count, 5)
         self.assertEqual([f"{s.method} {s.path}" for s in sender.sent], [
             "POST /v1/uploads",
-            "PUT /uploads/staged",
+            f"PUT {put_path}",
             "POST /v1/datasets/big/records",
         ])
         self.assertEqual(sender.sent[0].json["purpose"], "dataset_import")
+        self.assertIsNone(sender.sent[1].header("Authorization"))
         self.assertEqual(sender.sent[2].json, {
             "upload_id": ticket["upload_id"],
             "format": "jsonl.gz",
             "metadata": {"source": "unit"},
         })
-        self.assertEqual(sender.sent[2].headers.get("idempotency-key"), "push-atomic-key-1")
-        decompressed = gzip_mod.decompress(uploaded_bytes[0]).decode("utf-8").strip().splitlines()
+        self.assertEqual(sender.sent[2].header("Idempotency-Key"), "push-atomic-key-1")
+        assert sender.sent[1].body is not None
+        decompressed = gzip_mod.decompress(sender.sent[1].body).decode("utf-8").strip().splitlines()
         self.assertEqual(len(decompressed), 5)
 
         # Validation error renumbering helper still works cleanly.
