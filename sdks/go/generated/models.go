@@ -707,6 +707,7 @@ type Datum struct {
 	Coefficients     *Tensor `json:"coefficients,omitempty"`
 	SamplingLogprobs *Tensor `json:"sampling_logprobs,omitempty"`
 	Advantages       *Tensor `json:"advantages,omitempty"`
+	RefLogprobs      *Tensor `json:"ref_logprobs,omitempty"`
 	// Media Multimodal payloads aligned in left-to-right appearance order with expanded media placeholder tokens in `tokens`.
 	Media    []MediaItem      `json:"media,omitzero"`
 	Messages []ChatMessage    `json:"messages,omitzero"`
@@ -1463,14 +1464,29 @@ const (
 
 // HFColumnMapping is generated from the OpenAPI schema.
 type HFColumnMapping struct {
-	Messages   *string `json:"messages,omitempty"`
+	Messages *string `json:"messages,omitempty"`
+	// System System prompt column; prepended to messages or combined with prompt/completion into messages.
+	System     *string `json:"system,omitempty"`
 	Prompt     *string `json:"prompt,omitempty"`
 	Completion *string `json:"completion,omitempty"`
-	Chosen     *string `json:"chosen,omitempty"`
-	Rejected   *string `json:"rejected,omitempty"`
-	Answer     *string `json:"answer,omitempty"`
-	Query      *string `json:"query,omitempty"`
-	Positive   *string `json:"positive,omitempty"`
+	// Input Alpaca-style secondary input (appended to prompt when both are strings, or mapped to prompt/record input).
+	Input *string `json:"input,omitempty"`
+	// Output Output column (mapped to completion unless completion is also set, or preserved as structured record output).
+	Output         *string `json:"output,omitempty"`
+	Chosen         *string `json:"chosen,omitempty"`
+	Rejected       *string `json:"rejected,omitempty"`
+	Answer         *string `json:"answer,omitempty"`
+	ExpectedOutput *string `json:"expected_output,omitempty"`
+	Tools          *string `json:"tools,omitempty"`
+	Query          *string `json:"query,omitempty"`
+	Positive       *string `json:"positive,omitempty"`
+	Negatives      *string `json:"negatives,omitempty"`
+	Scores         *string `json:"scores,omitempty"`
+	// Label Numeric or boolean label column mapped into scores.label when scores is not explicitly set.
+	Label     *string `json:"label,omitempty"`
+	ID        *string `json:"id,omitempty"`
+	GroupID   *string `json:"group_id,omitempty"`
+	SessionID *string `json:"session_id,omitempty"`
 }
 
 // ImportJob is generated from the OpenAPI schema.
@@ -1529,7 +1545,7 @@ type ImportSource struct {
 	Config   *string             `json:"config,omitempty"`
 	Revision *string             `json:"revision,omitempty"`
 	Columns  *HFColumnMapping    `json:"columns,omitempty"`
-	// MetadataColumns Map of metadata key to Hugging Face column name to preserve in each record's `metadata` object.
+	// MetadataColumns Map of metadata key to Hugging Face column name (or dotted nested path) to preserve in each record's `metadata` object.
 	MetadataColumns map[string]string `json:"metadata_columns,omitempty"`
 	// KeepExtraMetadata Preserve all unmapped Hugging Face columns in each record's `metadata` object.
 	KeepExtraMetadata *bool `json:"keep_extra_metadata,omitempty"`
@@ -1629,6 +1645,50 @@ const (
 	InterruptionReasonComputeReclaimed InterruptionReason = "compute_reclaimed"
 	InterruptionReasonWorkerError      InterruptionReason = "worker_error"
 	InterruptionReasonOom              InterruptionReason = "oom"
+)
+
+// KLAnchorLoss KL-anchored SFT/retain loss (`scale * sum(w * (-lp + beta * kl(lp, ref_lp)))`) on datums carrying `weights` and `ref_logprobs`, with `mode='k3'` (Schulman non-negative `exp(ref - lp) - (ref - lp) - 1`) or `mode='mse'` (`(lp - ref)^2`).
+type KLAnchorLoss struct {
+	Type KLAnchorLossType `json:"type"`
+	// Scale Default `1 / sum(weights)` of this call.
+	Scale *float64          `json:"scale,omitempty"`
+	Beta  *float64          `json:"beta,omitempty"`
+	Mode  *KLAnchorLossMode `json:"mode,omitempty"`
+}
+
+// KLAnchorLossMode is an enumeration of allowed values.
+type KLAnchorLossMode string
+
+// Values of KLAnchorLossMode.
+const (
+	KLAnchorLossModeK3  KLAnchorLossMode = "k3"
+	KLAnchorLossModeMse KLAnchorLossMode = "mse"
+)
+
+// KLAnchorLossType is an enumeration of allowed values.
+type KLAnchorLossType string
+
+// Values of KLAnchorLossType.
+const (
+	KLAnchorLossTypeKLAnchor KLAnchorLossType = "kl_anchor"
+)
+
+// KtoLoss Kahneman-Tversky Optimization on unpaired single datums carrying `weights`, `ref_logprobs`, and binary desirability in `advantages` (`+1` desirable / `-1` undesirable) with batch-wide KL baseline `z_ref`.
+type KtoLoss struct {
+	Type KtoLossType `json:"type"`
+	// Scale Default `1 / num_active_datums` of this call.
+	Scale             *float64 `json:"scale,omitempty"`
+	Beta              *float64 `json:"beta,omitempty"`
+	DesirableWeight   *float64 `json:"desirable_weight,omitempty"`
+	UndesirableWeight *float64 `json:"undesirable_weight,omitempty"`
+}
+
+// KtoLossType is an enumeration of allowed values.
+type KtoLossType string
+
+// Values of KtoLossType.
+const (
+	KtoLossTypeKto KtoLossType = "kto"
 )
 
 // LinearLoss `scale * sum(coefficients * logprobs)` over token datums' `coefficients`: exact for any loss of the tokens' log-probs (not of entropy or other vocabulary-wide outputs).
@@ -2221,6 +2281,22 @@ const (
 	ModalityAudio Modality = "audio"
 )
 
+// NpoLoss Negative Preference Optimization for unlearning on forget datums carrying `weights` and `ref_logprobs`: `-(2 / beta) * log_sigmoid(-beta * sum(w * (lp - ref_lp)))`.
+type NpoLoss struct {
+	Type NpoLossType `json:"type"`
+	// Scale Default `1 / num_active_datums` of this call.
+	Scale *float64 `json:"scale,omitempty"`
+	Beta  *float64 `json:"beta,omitempty"`
+}
+
+// NpoLossType is an enumeration of allowed values.
+type NpoLossType string
+
+// Values of NpoLossType.
+const (
+	NpoLossTypeNpo NpoLossType = "npo"
+)
+
 // OptimStepObjective Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`).
 type OptimStepObjective string
 
@@ -2280,6 +2356,22 @@ type OptimizerSpecKind string
 // Values of OptimizerSpecKind.
 const (
 	OptimizerSpecKindAdamw OptimizerSpecKind = "adamw"
+)
+
+// OrpoLoss Odds-Ratio Preference Optimization over paired chosen/rejected datums (`[chosen_0, rejected_0, ...]`). Combines length-normalized SFT NLL on chosen (`-avg_lp_chosen`) with `beta * -log_sigmoid(log_odds_chosen - log_odds_rejected)`. Reads `weights` (or chat datums).
+type OrpoLoss struct {
+	Type OrpoLossType `json:"type"`
+	// Scale Default `1 / num_pairs` of this call.
+	Scale *float64 `json:"scale,omitempty"`
+	Beta  *float64 `json:"beta,omitempty"`
+}
+
+// OrpoLossType is an enumeration of allowed values.
+type OrpoLossType string
+
+// Values of OrpoLossType.
+const (
+	OrpoLossTypeOrpo OrpoLossType = "orpo"
 )
 
 // PhaseEvent is generated from the OpenAPI schema.
@@ -3472,6 +3564,23 @@ type SetSecretRequest struct {
 	AllowedHosts []string `json:"allowed_hosts,omitzero"`
 }
 
+// SimpoLoss Simple Preference Optimization over paired chosen/rejected datums (`[chosen_0, rejected_0, ...]`). Uses length-normalized average log-probs `avg_lp = sum(w * lp) / sum(w)` with per-pair loss `-log_sigmoid(beta * (avg_lp_chosen - avg_lp_rejected) - gamma)`. Reads `weights` (or chat datums).
+type SimpoLoss struct {
+	Type SimpoLossType `json:"type"`
+	// Scale Default `1 / num_pairs` of this call.
+	Scale *float64 `json:"scale,omitempty"`
+	Beta  *float64 `json:"beta,omitempty"`
+	Gamma *float64 `json:"gamma,omitempty"`
+}
+
+// SimpoLossType is an enumeration of allowed values.
+type SimpoLossType string
+
+// Values of SimpoLossType.
+const (
+	SimpoLossTypeSimpo SimpoLossType = "simpo"
+)
+
 // Snapshot is generated from the OpenAPI schema.
 type Snapshot struct {
 	TrainerID string `json:"trainer_id"`
@@ -3875,14 +3984,18 @@ type TrainerExportRequest struct {
 type TrainerLoss struct {
 	Type TrainerLossType `json:"type"`
 	// Scale Multiplies `sum(weights * -logprobs)`. Default `1 / sum(weights)` of this call (the mean over trained tokens, SFTRecipe's per_token). Splitting one batch across calls: pass `1 / sum(weights)` of the whole batch.
-	Scale    *float64 `json:"scale,omitempty"`
-	ClipLow  *float64 `json:"clip_low,omitempty"`
-	ClipHigh *float64 `json:"clip_high,omitempty"`
-	Beta     *float64 `json:"beta,omitempty"`
-	KLCoef   *float64 `json:"kl_coef,omitempty"`
+	Scale             *float64         `json:"scale,omitempty"`
+	ClipLow           *float64         `json:"clip_low,omitempty"`
+	ClipHigh          *float64         `json:"clip_high,omitempty"`
+	Beta              *float64         `json:"beta,omitempty"`
+	KLCoef            *float64         `json:"kl_coef,omitempty"`
+	Gamma             *float64         `json:"gamma,omitempty"`
+	DesirableWeight   *float64         `json:"desirable_weight,omitempty"`
+	UndesirableWeight *float64         `json:"undesirable_weight,omitempty"`
+	Mode              *TrainerLossMode `json:"mode,omitempty"`
 }
 
-// TrainerLossMetrics Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.
+// TrainerLossMetrics Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`.
 type TrainerLossMetrics struct {
 	Tokens int `json:"tokens"`
 	// TrainedTokens Tokens the loss reads (nonzero weight or coefficient).
@@ -3901,7 +4014,32 @@ type TrainerLossMetrics struct {
 	RatioMax  *float64 `json:"ratio_max,omitempty"`
 	// ClipFraction ppo, cispo, and stable_reinforce: the share of trained tokens whose ratio was clipped.
 	ClipFraction *float64 `json:"clip_fraction,omitempty"`
+	// PreferenceAccuracy simpo and orpo: fraction of preference pairs where chosen has higher length-normalized log-prob than rejected.
+	PreferenceAccuracy *float64 `json:"preference_accuracy,omitempty"`
+	// MarginMean simpo and orpo: mean reward margin (`beta * (avg_lp_chosen - avg_lp_rejected)`) or log-odds ratio (`log_odds_chosen - log_odds_rejected`).
+	MarginMean *float64 `json:"margin_mean,omitempty"`
+	// ChosenRewardMean simpo and kto: mean implicit reward on chosen / desirable sequences.
+	ChosenRewardMean *float64 `json:"chosen_reward_mean,omitempty"`
+	// RejectedRewardMean simpo and kto: mean implicit reward on rejected / undesirable sequences.
+	RejectedRewardMean *float64 `json:"rejected_reward_mean,omitempty"`
+	// SftLossMean orpo and kl_anchor: mean SFT negative log-likelihood component.
+	SftLossMean *float64 `json:"sft_loss_mean,omitempty"`
+	// OrLossMean orpo: mean odds-ratio preference loss component.
+	OrLossMean *float64 `json:"or_loss_mean,omitempty"`
+	// KLRef kto, npo and kl_anchor: reference divergence diagnostic (batch `z_ref` for kto, mean log-ratio for npo, mean KL penalty for kl_anchor).
+	KLRef *float64 `json:"kl_ref,omitempty"`
+	// RefDiffMax kto, npo and kl_anchor: max |logprob - ref_logprob| over trained tokens.
+	RefDiffMax *float64 `json:"ref_diff_max,omitempty"`
 }
+
+// TrainerLossMode is an enumeration of allowed values.
+type TrainerLossMode string
+
+// Values of TrainerLossMode.
+const (
+	TrainerLossModeK3  TrainerLossMode = "k3"
+	TrainerLossModeMse TrainerLossMode = "mse"
+)
 
 // TrainerLossType is an enumeration of allowed values.
 type TrainerLossType string
@@ -3915,6 +4053,11 @@ const (
 	TrainerLossTypeCispo              TrainerLossType = "cispo"
 	TrainerLossTypeDro                TrainerLossType = "dro"
 	TrainerLossTypeStableReinforce    TrainerLossType = "stable_reinforce"
+	TrainerLossTypeSimpo              TrainerLossType = "simpo"
+	TrainerLossTypeOrpo               TrainerLossType = "orpo"
+	TrainerLossTypeKto                TrainerLossType = "kto"
+	TrainerLossTypeNpo                TrainerLossType = "npo"
+	TrainerLossTypeKLAnchor           TrainerLossType = "kl_anchor"
 )
 
 // TrainerMetricPoint A client-logged scalar metrics snapshot (e.g. `mean_reward`, `mean_turns`, custom RL metrics) at a training step.

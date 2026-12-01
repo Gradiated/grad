@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .errors import SourceUnavailableError
-from .formats import FORMATS, is_otel
+from .formats import FORMATS, is_otel, is_standard_layout
 from .providers import PROVIDERS, SyncEngine, build_provider
 from .records import is_usable
 from .runner_types import ImportSummary
@@ -40,6 +40,8 @@ def detect_source(row: dict[str, Any]) -> str:
     """Auto-detect the file format of a single row."""
     if is_otel(row):
         return "otel"
+    if is_standard_layout(row):
+        return "grad_trajectories"
     for name, provider in PROVIDERS.items():
         if provider.detect(row):
             return name

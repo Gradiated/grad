@@ -441,6 +441,7 @@ export const PER_TOKEN_FIELDS = [
   "coefficients",
   "sampling_logprobs",
   "advantages",
+  "ref_logprobs",
 ] as const;
 
 export const TokensDatumSchema = z
@@ -450,6 +451,7 @@ export const TokensDatumSchema = z
     coefficients: TensorSchema.optional(),
     sampling_logprobs: TensorSchema.optional(),
     advantages: TensorSchema.optional(),
+    ref_logprobs: TensorSchema.optional(),
     media: z
       .array(MediaItemSchema)
       .max(MAX_MEDIA_ITEMS_PER_DATUM)
@@ -483,7 +485,7 @@ export const TokensDatumSchema = z
   })
   .openapi({
     description:
-      "Token ids (`tokens`, int32, length T) and per-token float32 fields of the same length, index i meaning token i: `weights` (how much predicting `tokens[i]` from `tokens[:i]` counts: cross_entropy's weights, the RL losses' mask and weighting), `coefficients` (the linear loss's d(loss)/d(logprob), what a client-side custom loss sends), `sampling_logprobs` (the log-prob each token had when it was sampled: a sample's `logprobs`, 0 on prompt and environment tokens) and `advantages` (the RL losses' per-token advantage). Index 0 of each must be 0: nothing predicts the first token.",
+      "Token ids (`tokens`, int32, length T) and per-token float32 fields of the same length, index i meaning token i: `weights` (how much predicting `tokens[i]` from `tokens[:i]` counts: cross_entropy's weights, the RL/preference/reference losses' mask and weighting), `coefficients` (the linear loss's d(loss)/d(logprob), what a client-side custom loss sends), `sampling_logprobs` (the log-prob each token had when it was sampled: a sample's `logprobs`, 0 on prompt and environment tokens), `advantages` (the RL losses' per-token advantage, or KTO's +1/-1 desirability) and `ref_logprobs` (per-token reference model log-probs for `kto`, `npo` and `kl_anchor`). Index 0 of each must be 0: nothing predicts the first token.",
   });
 
 const ToolsSchema = z.array(z.record(z.string(), z.unknown()));
@@ -597,6 +599,70 @@ export const LossSchema = z
       .openapi("StableReinforceLoss", {
         description:
           "`scale * sum(w * (-min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A) + kl_coef * k3))` with asymmetric clipping (default `clip_low=0.2`, `clip_high=0.28`) and optional non-negative Schulman k3 KL penalty. Reads `weights`, `sampling_logprobs` and `advantages`.",
+      }),
+    z
+      .strictObject({
+        type: z.literal("simpo"),
+        scale: ScaleSchema.openapi({
+          description: "Default `1 / num_pairs` of this call.",
+        }),
+        beta: z.number().gt(0).max(100).default(2.0),
+        gamma: z.number().min(0).max(100).default(0.5),
+      })
+      .openapi("SimpoLoss", {
+        description:
+          "Simple Preference Optimization over paired chosen/rejected datums (`[chosen_0, rejected_0, ...]`). Uses length-normalized average log-probs `avg_lp = sum(w * lp) / sum(w)` with per-pair loss `-log_sigmoid(beta * (avg_lp_chosen - avg_lp_rejected) - gamma)`. Reads `weights` (or chat datums).",
+      }),
+    z
+      .strictObject({
+        type: z.literal("orpo"),
+        scale: ScaleSchema.openapi({
+          description: "Default `1 / num_pairs` of this call.",
+        }),
+        beta: z.number().gt(0).max(100).default(0.1),
+      })
+      .openapi("OrpoLoss", {
+        description:
+          "Odds-Ratio Preference Optimization over paired chosen/rejected datums (`[chosen_0, rejected_0, ...]`). Combines length-normalized SFT NLL on chosen (`-avg_lp_chosen`) with `beta * -log_sigmoid(log_odds_chosen - log_odds_rejected)`. Reads `weights` (or chat datums).",
+      }),
+    z
+      .strictObject({
+        type: z.literal("kto"),
+        scale: ScaleSchema.openapi({
+          description: "Default `1 / num_active_datums` of this call.",
+        }),
+        beta: z.number().gt(0).max(10).default(0.1),
+        desirable_weight: z.number().gt(0).max(100).default(1.0),
+        undesirable_weight: z.number().gt(0).max(100).default(1.0),
+      })
+      .openapi("KtoLoss", {
+        description:
+          "Kahneman-Tversky Optimization on unpaired single datums carrying `weights`, `ref_logprobs`, and binary desirability in `advantages` (`+1` desirable / `-1` undesirable) with batch-wide KL baseline `z_ref`.",
+      }),
+    z
+      .strictObject({
+        type: z.literal("npo"),
+        scale: ScaleSchema.openapi({
+          description: "Default `1 / num_active_datums` of this call.",
+        }),
+        beta: z.number().gt(0).max(10).default(0.1),
+      })
+      .openapi("NpoLoss", {
+        description:
+          "Negative Preference Optimization for unlearning on forget datums carrying `weights` and `ref_logprobs`: `-(2 / beta) * log_sigmoid(-beta * sum(w * (lp - ref_lp)))`.",
+      }),
+    z
+      .strictObject({
+        type: z.literal("kl_anchor"),
+        scale: ScaleSchema.openapi({
+          description: "Default `1 / sum(weights)` of this call.",
+        }),
+        beta: z.number().min(0).max(100).default(0.1),
+        mode: z.enum(["k3", "mse"]).default("k3"),
+      })
+      .openapi("KlAnchorLoss", {
+        description:
+          "KL-anchored SFT/retain loss (`scale * sum(w * (-lp + beta * kl(lp, ref_lp)))`) on datums carrying `weights` and `ref_logprobs`, with `mode='k3'` (Schulman non-negative `exp(ref - lp) - (ref - lp) - 1`) or `mode='mse'` (`(lp - ref)^2`).",
       }),
   ])
   .openapi("TrainerLoss", {
@@ -924,10 +990,41 @@ const LossMetricsSchema = z
       description:
         "ppo, cispo, and stable_reinforce: the share of trained tokens whose ratio was clipped.",
     }),
+    preference_accuracy: z.number().min(0).max(1).optional().openapi({
+      description:
+        "simpo and orpo: fraction of preference pairs where chosen has higher length-normalized log-prob than rejected.",
+    }),
+    margin_mean: z.number().optional().openapi({
+      description:
+        "simpo and orpo: mean reward margin (`beta * (avg_lp_chosen - avg_lp_rejected)`) or log-odds ratio (`log_odds_chosen - log_odds_rejected`).",
+    }),
+    chosen_reward_mean: z.number().optional().openapi({
+      description:
+        "simpo and kto: mean implicit reward on chosen / desirable sequences.",
+    }),
+    rejected_reward_mean: z.number().optional().openapi({
+      description:
+        "simpo and kto: mean implicit reward on rejected / undesirable sequences.",
+    }),
+    sft_loss_mean: z.number().optional().openapi({
+      description:
+        "orpo and kl_anchor: mean SFT negative log-likelihood component.",
+    }),
+    or_loss_mean: z.number().optional().openapi({
+      description: "orpo: mean odds-ratio preference loss component.",
+    }),
+    kl_ref: z.number().optional().openapi({
+      description:
+        "kto, npo and kl_anchor: reference divergence diagnostic (batch `z_ref` for kto, mean log-ratio for npo, mean KL penalty for kl_anchor).",
+    }),
+    ref_diff_max: z.number().min(0).optional().openapi({
+      description:
+        "kto, npo and kl_anchor: max |logprob - ref_logprob| over trained tokens.",
+    }),
   })
   .openapi("TrainerLossMetrics", {
     description:
-      "Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.",
+      "Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`.",
   });
 
 export const AssistantMessageSchema = z

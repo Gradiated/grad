@@ -34,28 +34,33 @@ MAX_LOG_RATIO = 20.0
 @dataclass(frozen=True)
 class Datum:
     """One sequence and its per-token fields, each of length T. ``weights`` are what
-    cross_entropy trains (and the RL losses' mask and weighting); ``coefficients`` are a linear
-    loss's d(loss)/d(logprob); ``sampling_logprobs`` the log-prob each token had when it was
-    sampled and ``advantages`` its advantage (the RL losses')."""
+    cross_entropy trains (and the RL/preference/reference losses' mask and weighting);
+    ``coefficients`` are a linear loss's d(loss)/d(logprob); ``sampling_logprobs`` the log-prob
+    each token had when it was sampled, ``advantages`` its advantage (or KTO's +1/-1
+    desirability), and ``ref_logprobs`` the reference model's per-token log-prob."""
 
     tokens: np.ndarray  # int [T]
     weights: np.ndarray | None = None  # float32 [T]
     coefficients: np.ndarray | None = None  # float32 [T]
     sampling_logprobs: np.ndarray | None = None  # float32 [T]
     advantages: np.ndarray | None = None  # float32 [T]
+    ref_logprobs: np.ndarray | None = None  # float32 [T]
     media: tuple[MediaItem, ...] = ()
 
 
 @dataclass
 class Prepared:
     """A loss's inputs for one call: the tokens it reads (``mask``, nonzero = read), the
-    per-datum arrays ``terms`` gets, the scale, and ``weight_sum`` (the sum of the per-token
-    weights the loss reports)."""
+    per-datum arrays ``terms`` gets, the scale, ``weight_sum`` (the sum of the weights the loss
+    reports), ``paired`` (keep even/odd ``(2k, 2k+1)`` datums in the same micro-batch), and
+    ``needs_batch_context`` (compute a detached batch-wide statistic such as KTO's ``z_ref``)."""
 
     mask: list[np.ndarray]
     arrays: dict[str, list[np.ndarray]]
     scale: float
     weight_sum: float
+    paired: bool = False
+    needs_batch_context: bool = False
 
 
 class Loss(Protocol):
@@ -322,6 +327,363 @@ class StableReinforce(_PolicyGradient):
         return {**self._base_stats(lp, values, r), "clip_fraction": ("mean", clipped.sum())}
 
 
+def _segment_sums(x: Any, segment: Any) -> tuple[Any, Any]:
+    """Sum ``x`` grouped by unique sorted ``segment`` ids -> ``(unique_segs, sums)``."""
+    import torch
+
+    if x.numel() == 0:
+        return x.new_zeros(0, dtype=torch.long), x.new_zeros(0)
+    if segment is None:
+        return x.new_zeros(1, dtype=torch.long), x.sum().unsqueeze(0)
+    segs, inv = torch.unique(segment, sorted=True, return_inverse=True)
+    out = x.new_zeros(segs.shape[0]).index_add(0, inv, x)
+    return segs, out
+
+
+def _paired_avg_logprobs(logprobs: Any, w: Any, segment: Any, loss_name: str) -> tuple[Any, Any]:
+    """Length-normalized ``avg_lp = sum(w * lp) / sum(w)`` split into ``(chosen, rejected)`` pairs."""
+    import torch
+
+    segs, w_lp = _segment_sums(w * logprobs, segment)
+    _, w_sum = _segment_sums(w, segment)
+    if segs.shape[0] == 0:
+        empty = logprobs.new_zeros(0)
+        return empty, empty
+    if segs.shape[0] % 2 != 0:
+        raise RecipeDataError(f"{loss_name} micro-batch has {segs.shape[0]} active datums; expected paired chosen/rejected datums.")
+    chosen_segs, rejected_segs = segs[0::2], segs[1::2]
+    if not (bool(torch.all(chosen_segs % 2 == 0)) and bool(torch.equal(chosen_segs + 1, rejected_segs))):
+        raise RecipeDataError(f"{loss_name} expects paired even/odd [chosen_0, rejected_0, ...] datums.")
+    avg_lp = w_lp / w_sum.clamp_min(1e-12)
+    return avg_lp[0::2], avg_lp[1::2]
+
+
+def _check_positive_weights(w: Sequence[np.ndarray], loss_name: str) -> None:
+    for i, arr in enumerate(w):
+        if len(arr) <= 1 or float(arr[1:].sum()) <= 0.0:
+            raise RecipeDataError(f"data[{i}].weights must have positive total weight on trained tokens for {loss_name}.")
+        if bool(np.any(arr < 0)):
+            raise RecipeDataError(f"data[{i}].weights must be non-negative for {loss_name}.")
+
+
+def _log_odds(avg_lp: Any) -> Any:
+    """Numerically stable ``log(p / (1 - p)) = x - log(1 - exp(x))`` for ``x = avg_lp <= 0``."""
+    import torch
+
+    safe = torch.clamp(avg_lp, max=-1e-7)
+    return safe - torch.log((-torch.expm1(safe)).clamp_min(1e-7))
+
+
+class _SequenceLoss(CrossEntropy):
+    """Base for sequence-level and paired losses that reduce tokens per datum via ``segment``."""
+
+    segment_aware = True
+
+
+class SimPO(_SequenceLoss):
+    """Simple Preference Optimization over paired ``[chosen_0, rejected_0, ...]`` datums.
+
+    Uses length-normalized average log-probs ``avg_lp = sum(w * lp) / sum(w)`` with per-pair loss
+    ``-log_sigmoid(beta * (avg_lp_chosen - avg_lp_rejected) - gamma)``. ``scale`` defaults to
+    ``1 / num_pairs`` of the call.
+    """
+
+    name = "simpo"
+
+    def __init__(self, beta: float = 2.0, gamma: float = 0.5, scale: float | None = None) -> None:
+        super().__init__(scale)
+        if not (math.isfinite(beta) and 0 < beta <= 100):
+            raise RecipeDataError("simpo beta must be a finite number in (0, 100].")
+        if not (math.isfinite(gamma) and 0 <= gamma <= 100):
+            raise RecipeDataError("simpo gamma must be a finite number in [0, 100].")
+        self.beta = float(beta)
+        self.gamma = float(gamma)
+
+    def prepare(self, datums: Sequence[Datum]) -> Prepared:
+        if len(datums) < 2 or len(datums) % 2 != 0:
+            raise RecipeDataError(f"simpo expects an even, non-empty list of paired [chosen_0, rejected_0, ...] datums; got {len(datums)}.")
+        w = _field(datums, "weights", self.name)
+        _check_positive_weights(w, self.name)
+        n_pairs = len(datums) // 2
+        scale = self.scale if self.scale is not None else 1.0 / n_pairs
+        return Prepared(w, {"w": w}, scale, float(n_pairs), paired=True)
+
+    def terms(self, logprobs: Any, values: dict[str, Any], *, segment: Any = None, context: dict[str, Any] | None = None) -> Any:
+        import torch.nn.functional as F
+
+        avg_c, avg_r = _paired_avg_logprobs(logprobs, values["w"], segment, self.name)
+        if avg_c.numel() == 0:
+            return logprobs.sum() * 0.0
+        margin = self.beta * (avg_c - avg_r) - self.gamma
+        return (-F.logsigmoid(margin)).sum()
+
+    def stats(self, logprobs: Any, values: dict[str, Any], *, segment: Any = None, context: dict[str, Any] | None = None) -> Stats:
+        lp = logprobs.detach()
+        avg_c, avg_r = _paired_avg_logprobs(lp, values["w"], segment, self.name)
+        n = int(avg_c.shape[0])
+        if n == 0:
+            return {}
+        rc = self.beta * avg_c.double()
+        rr = self.beta * avg_r.double()
+        return {
+            "chosen_reward_mean": ("count_mean", (float(rc.sum()), n)),
+            "rejected_reward_mean": ("count_mean", (float(rr.sum()), n)),
+            "margin_mean": ("count_mean", (float((rc - rr).sum()), n)),
+            "preference_accuracy": ("count_mean", (float((avg_c > avg_r).double().sum()), n)),
+        }
+
+
+class ORPO(_SequenceLoss):
+    """Odds-Ratio Preference Optimization over paired ``[chosen_0, rejected_0, ...]`` datums.
+
+    Combines length-normalized SFT NLL on chosen ``-avg_lp_chosen`` with
+    ``beta * -log_sigmoid(log_odds(avg_lp_chosen) - log_odds(avg_lp_rejected))``. ``scale``
+    defaults to ``1 / num_pairs`` of the call.
+    """
+
+    name = "orpo"
+
+    def __init__(self, beta: float = 0.1, scale: float | None = None) -> None:
+        super().__init__(scale)
+        if not (math.isfinite(beta) and 0 < beta <= 100):
+            raise RecipeDataError("orpo beta must be a finite number in (0, 100].")
+        self.beta = float(beta)
+
+    def prepare(self, datums: Sequence[Datum]) -> Prepared:
+        if len(datums) < 2 or len(datums) % 2 != 0:
+            raise RecipeDataError(f"orpo expects an even, non-empty list of paired [chosen_0, rejected_0, ...] datums; got {len(datums)}.")
+        w = _field(datums, "weights", self.name)
+        _check_positive_weights(w, self.name)
+        n_pairs = len(datums) // 2
+        scale = self.scale if self.scale is not None else 1.0 / n_pairs
+        return Prepared(w, {"w": w}, scale, float(n_pairs), paired=True)
+
+    def terms(self, logprobs: Any, values: dict[str, Any], *, segment: Any = None, context: dict[str, Any] | None = None) -> Any:
+        import torch.nn.functional as F
+
+        avg_c, avg_r = _paired_avg_logprobs(logprobs, values["w"], segment, self.name)
+        if avg_c.numel() == 0:
+            return logprobs.sum() * 0.0
+        sft = -avg_c
+        log_or = _log_odds(avg_c) - _log_odds(avg_r)
+        or_loss = -F.logsigmoid(log_or)
+        return (sft + self.beta * or_loss).sum()
+
+    def stats(self, logprobs: Any, values: dict[str, Any], *, segment: Any = None, context: dict[str, Any] | None = None) -> Stats:
+        import torch.nn.functional as F
+
+        lp = logprobs.detach()
+        avg_c, avg_r = _paired_avg_logprobs(lp, values["w"], segment, self.name)
+        n = int(avg_c.shape[0])
+        if n == 0:
+            return {}
+        sft = -avg_c.double()
+        log_or = (_log_odds(avg_c) - _log_odds(avg_r)).double()
+        or_loss = -F.logsigmoid(log_or)
+        return {
+            "sft_loss_mean": ("count_mean", (float(sft.sum()), n)),
+            "or_loss_mean": ("count_mean", (float(or_loss.sum()), n)),
+            "margin_mean": ("count_mean", (float(log_or.sum()), n)),
+            "preference_accuracy": ("count_mean", (float((avg_c > avg_r).double().sum()), n)),
+        }
+
+
+class KTO(_SequenceLoss):
+    """Kahneman-Tversky Optimization on unpaired single datums carrying ``weights``,
+    ``ref_logprobs``, and binary desirability in ``advantages`` (``+1`` desirable / ``-1``
+    undesirable).
+
+    Computes the detached batch-wide KL baseline ``z_ref = max(0, mean_j sum_t w * (lp - ref_lp))``
+    and minimizes ``desirable_weight * (1 - sigmoid(beta * (r_i - z_ref)))`` on desirable datums
+    and ``undesirable_weight * (1 - sigmoid(beta * (z_ref - r_i)))`` on undesirable datums.
+    ``scale`` defaults to ``1 / num_active_datums``.
+    """
+
+    name = "kto"
+
+    def __init__(
+        self,
+        beta: float = 0.1,
+        desirable_weight: float = 1.0,
+        undesirable_weight: float = 1.0,
+        scale: float | None = None,
+    ) -> None:
+        super().__init__(scale)
+        if not (math.isfinite(beta) and 0 < beta <= 10):
+            raise RecipeDataError("kto beta must be a finite number in (0, 10].")
+        if not (math.isfinite(desirable_weight) and 0 < desirable_weight <= 100):
+            raise RecipeDataError("kto desirable_weight must be a finite number in (0, 100].")
+        if not (math.isfinite(undesirable_weight) and 0 < undesirable_weight <= 100):
+            raise RecipeDataError("kto undesirable_weight must be a finite number in (0, 100].")
+        self.beta = float(beta)
+        self.desirable_weight = float(desirable_weight)
+        self.undesirable_weight = float(undesirable_weight)
+
+    def prepare(self, datums: Sequence[Datum]) -> Prepared:
+        w = _field(datums, "weights", self.name)
+        ref_lp = _field(datums, "ref_logprobs", self.name)
+        adv = _field(datums, "advantages", self.name)
+        active = 0
+        for i, (wi, ai) in enumerate(zip(w, adv)):
+            mask = wi[1:] != 0
+            if not np.any(mask):
+                continue
+            active += 1
+            vals = ai[1:][mask]
+            if not (bool(np.all(vals == 1.0)) or bool(np.all(vals == -1.0))):
+                raise RecipeDataError(
+                    f"data[{i}].advantages on masked tokens must be all +1 (desirable) or all -1 (undesirable) for kto."
+                )
+        scale = self.scale if self.scale is not None else (1.0 / active if active else 1.0)
+        return Prepared(
+            w,
+            {"w": w, "ref_lp": ref_lp, "adv": adv},
+            scale,
+            float(active),
+            needs_batch_context=True,
+        )
+
+    def init_context(self) -> dict[str, float]:
+        return {"log_ratio_sum": 0.0, "count": 0.0}
+
+    def accumulate_context(self, state: dict[str, float], logprobs: Any, values: dict[str, Any], segment: Any) -> None:
+        lp = logprobs.detach()
+        _, seq_lr = _segment_sums(values["w"] * (lp - values["ref_lp"]), segment)
+        state["log_ratio_sum"] += float(seq_lr.double().sum())
+        state["count"] += float(seq_lr.shape[0])
+
+    def finalize_context(self, state: dict[str, float]) -> dict[str, float]:
+        count = state["count"]
+        z_ref = max(0.0, state["log_ratio_sum"] / count) if count > 0 else 0.0
+        return {"z_ref": z_ref}
+
+    def terms(self, logprobs: Any, values: dict[str, Any], *, segment: Any = None, context: dict[str, Any] | None = None) -> Any:
+        import torch
+
+        _, seq_lr = _segment_sums(values["w"] * (logprobs - values["ref_lp"]), segment)
+        if seq_lr.numel() == 0:
+            return logprobs.sum() * 0.0
+        _, adv_sum = _segment_sums(values["adv"], segment)
+        is_desirable = adv_sum > 0
+        sign = torch.where(is_desirable, 1.0, -1.0)
+        lam = torch.where(is_desirable, self.desirable_weight, self.undesirable_weight)
+        z_ref = float(context["z_ref"]) if context is not None and "z_ref" in context else float(torch.clamp(seq_lr.detach().mean(), min=0.0))
+        kl_margin = self.beta * sign * (seq_lr - z_ref)
+        return (lam * torch.sigmoid(-kl_margin)).sum()
+
+    def stats(self, logprobs: Any, values: dict[str, Any], *, segment: Any = None, context: dict[str, Any] | None = None) -> Stats:
+        import torch
+
+        lp = logprobs.detach()
+        _, seq_lr = _segment_sums(values["w"] * (lp - values["ref_lp"]), segment)
+        if seq_lr.numel() == 0:
+            return {}
+        _, adv_sum = _segment_sums(values["adv"], segment)
+        is_desirable = adv_sum > 0
+        z_ref = float(context["z_ref"]) if context is not None and "z_ref" in context else float(torch.clamp(seq_lr.double().mean(), min=0.0))
+        diff = (lp.double() - values["ref_lp"].double()).abs()
+        out: Stats = {
+            "kl_ref": ("scalar", z_ref),
+            "ref_diff_max": ("max", diff.max()),
+        }
+        n_des = int(is_desirable.sum())
+        if n_des > 0:
+            out["chosen_reward_mean"] = ("count_mean", (float((self.beta * seq_lr[is_desirable].double()).sum()), n_des))
+        n_undes = int((~is_desirable).sum())
+        if n_undes > 0:
+            out["rejected_reward_mean"] = ("count_mean", (float((self.beta * seq_lr[~is_desirable].double()).sum()), n_undes))
+        return out
+
+
+class NPO(_SequenceLoss):
+    """Negative Preference Optimization for unlearning on forget datums carrying ``weights`` and
+    ``ref_logprobs``: ``-(2 / beta) * log_sigmoid(-beta * sum(w * (lp - ref_lp)))``. ``scale``
+    defaults to ``1 / num_active_datums``."""
+
+    name = "npo"
+
+    def __init__(self, beta: float = 0.1, scale: float | None = None) -> None:
+        super().__init__(scale)
+        if not (math.isfinite(beta) and 0 < beta <= 10):
+            raise RecipeDataError("npo beta must be a finite number in (0, 10].")
+        self.beta = float(beta)
+
+    def prepare(self, datums: Sequence[Datum]) -> Prepared:
+        w = _field(datums, "weights", self.name)
+        ref_lp = _field(datums, "ref_logprobs", self.name)
+        active = sum(1 for arr in w if np.any(arr[1:] != 0))
+        scale = self.scale if self.scale is not None else (1.0 / active if active else 1.0)
+        return Prepared(w, {"w": w, "ref_lp": ref_lp}, scale, float(active))
+
+    def terms(self, logprobs: Any, values: dict[str, Any], *, segment: Any = None, context: dict[str, Any] | None = None) -> Any:
+        import torch.nn.functional as F
+
+        _, seq_lr = _segment_sums(values["w"] * (logprobs - values["ref_lp"]), segment)
+        if seq_lr.numel() == 0:
+            return logprobs.sum() * 0.0
+        return (-(2.0 / self.beta) * F.logsigmoid(-self.beta * seq_lr)).sum()
+
+    def stats(self, logprobs: Any, values: dict[str, Any], *, segment: Any = None, context: dict[str, Any] | None = None) -> Stats:
+        lp = logprobs.detach().double()
+        ref = values["ref_lp"].double()
+        d = lp - ref
+        empty = d.numel() == 0
+        return {
+            "kl_ref": ("mean", d.sum()),
+            "ref_diff_max": ("max", d.new_zeros(()) if empty else d.abs().max()),
+        }
+
+
+class KLAnchor(CrossEntropy):
+    """KL-anchored SFT/retain loss ``scale * sum(w * (-lp + beta * kl(lp, ref_lp)))`` on datums
+    carrying ``weights`` and ``ref_logprobs``. Supports ``mode="k3"`` (Schulman non-negative
+    ``exp(ref - lp) - (ref - lp) - 1``) or ``mode="mse"`` (``(lp - ref)^2``). ``scale`` defaults
+    to ``1 / sum(weights)``."""
+
+    name = "kl_anchor"
+
+    def __init__(self, beta: float = 0.1, mode: str = "k3", scale: float | None = None) -> None:
+        super().__init__(scale)
+        if not (math.isfinite(beta) and 0 <= beta <= 100):
+            raise RecipeDataError("kl_anchor beta must be a finite number in [0, 100].")
+        if mode not in ("k3", "mse"):
+            raise RecipeDataError(f"kl_anchor mode must be 'k3' or 'mse', not {mode!r}.")
+        self.beta = float(beta)
+        self.mode = mode
+
+    def prepare(self, datums: Sequence[Datum]) -> Prepared:
+        w = _field(datums, "weights", self.name)
+        ref_lp = _field(datums, "ref_logprobs", self.name)
+        total = float(sum(float(x.sum()) for x in w))
+        scale = self.scale if self.scale is not None else (1.0 / total if total else 1.0)
+        return Prepared(w, {"w": w, "ref_lp": ref_lp}, scale, total)
+
+    def _kl(self, logprobs: Any, ref_lp: Any) -> Any:
+        import torch
+
+        if self.mode == "mse":
+            diff = logprobs - ref_lp
+            return diff * diff
+        delta = torch.clamp(ref_lp - logprobs, -MAX_LOG_RATIO, MAX_LOG_RATIO)
+        return torch.exp(delta) - delta - 1.0
+
+    def terms(self, logprobs: Any, values: dict[str, Any]) -> Any:
+        kl = self._kl(logprobs, values["ref_lp"])
+        return (values["w"] * (-logprobs + self.beta * kl)).sum()
+
+    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
+        lp = logprobs.detach()
+        ref = values["ref_lp"]
+        kl = self._kl(lp, ref).double()
+        d = (lp.double() - ref.double()).abs()
+        empty = d.numel() == 0
+        return {
+            "sft_loss_mean": ("mean", (-lp.double()).sum()),
+            "kl_ref": ("mean", kl.sum()),
+            "ref_diff_max": ("max", d.new_zeros(()) if empty else d.max()),
+        }
+
+
 def from_wire(loss: dict[str, Any]) -> Loss:
     """The engine loss for a ``forward_backward`` request's ``loss`` (grad-server validated it)."""
     kind = loss.get("type")
@@ -346,6 +708,22 @@ def from_wire(loss: dict[str, Any]) -> Loss:
             kl_coef=float(loss.get("kl_coef", 0.0)),
             scale=explicit,
         )
+    if kind == "simpo":
+        return SimPO(beta=float(loss.get("beta", 2.0)), gamma=float(loss.get("gamma", 0.5)), scale=explicit)
+    if kind == "orpo":
+        return ORPO(beta=float(loss.get("beta", 0.1)), scale=explicit)
+    if kind == "kto":
+        return KTO(
+            beta=float(loss.get("beta", 0.1)),
+            desirable_weight=float(loss.get("desirable_weight", 1.0)),
+            undesirable_weight=float(loss.get("undesirable_weight", 1.0)),
+            scale=explicit,
+        )
+    if kind == "npo":
+        return NPO(beta=float(loss.get("beta", 0.1)), scale=explicit)
+    if kind == "kl_anchor":
+        return KLAnchor(beta=float(loss.get("beta", 0.1)), mode=str(loss.get("mode", "k3")), scale=explicit)
     raise RecipeDataError(
-        f"Unknown loss type {kind!r}; supported: cross_entropy, linear, importance_sampling, ppo, cispo, dro, stable_reinforce."
+        f"Unknown loss type {kind!r}; supported: cross_entropy, linear, importance_sampling, ppo, cispo, dro, "
+        "stable_reinforce, simpo, orpo, kto, npo, kl_anchor."
     )

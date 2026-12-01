@@ -105,6 +105,7 @@ export interface TokenDatum {
   coefficients?: FloatArray | undefined;
   samplingLogprobs?: FloatArray | undefined;
   advantages?: FloatArray | undefined;
+  refLogprobs?: FloatArray | undefined;
   /** Multimodal payloads aligned in left-to-right appearance order with placeholder tokens in `tokens`. */
   media?: readonly MediaItem[] | undefined;
 }
@@ -188,6 +189,7 @@ const encodeDatum = (d: DatumInput, i: number) => {
     ...(d.coefficients !== undefined ? { coefficients: float32Tensor(d.coefficients, `data[${i}].coefficients`) } : {}),
     ...(d.samplingLogprobs !== undefined ? { samplingLogprobs: float32Tensor(d.samplingLogprobs, `data[${i}].samplingLogprobs`) } : {}),
     ...(d.advantages !== undefined ? { advantages: float32Tensor(d.advantages, `data[${i}].advantages`) } : {}),
+    ...(d.refLogprobs !== undefined ? { refLogprobs: float32Tensor(d.refLogprobs, `data[${i}].refLogprobs`) } : {}),
     ...(d.media !== undefined && d.media.length > 0 ? { media: [...d.media] } : {}),
   };
 };
@@ -237,26 +239,40 @@ export type LossInput =
   | ReturnType<typeof losses.cispo>
   | ReturnType<typeof losses.dro>
   | ReturnType<typeof losses.stableReinforce>
+  | ReturnType<typeof losses.simpo>
+  | ReturnType<typeof losses.orpo>
+  | ReturnType<typeof losses.kto>
+  | ReturnType<typeof losses.npo>
+  | ReturnType<typeof losses.klAnchor>
   | TrainerLoss;
 
 const RL_LOSSES = new Set(["importance_sampling", "ppo", "cispo", "dro", "stable_reinforce"]);
+const BETA_LOSSES = new Set(["dro", "simpo", "orpo", "kto", "npo", "kl_anchor"]);
+const TRAINER_LOSS_KINDS = new Set(["cross_entropy", "linear", ...RL_LOSSES, "simpo", "orpo", "kto", "npo", "kl_anchor"]);
 
 const toLoss = (loss: LossInput): TrainerLoss => {
   if ("type" in loss) return loss;
-  const { kind, scale, clipLow, clipHigh, klCoef, beta, ...rest } = loss as {
+  const { kind, scale, clipLow, clipHigh, klCoef, beta, gamma, desirableWeight, undesirableWeight, mode, ...rest } = loss as {
     kind: string;
     scale?: number;
     clipLow?: number;
     clipHigh?: number;
     klCoef?: number;
     beta?: number;
+    gamma?: number;
+    desirableWeight?: number;
+    undesirableWeight?: number;
+    mode?: "k3" | "mse";
     reduction?: string;
   };
   if (rest.reduction !== undefined) {
     throw new GradUsageError("A trainer loss takes `scale`, not `reduction` (a recipe option): pass scale = 1 / the batch's weight sum to average.", "invalid_loss");
   }
-  if (!["cross_entropy", "linear", ...RL_LOSSES].includes(kind)) {
-    throw new GradUsageError(`A trainer's loss is losses.crossEntropy(), linear(), importanceSampling(), ppo(), cispo(), dro() or stableReinforce(), not ${kind}.`, "invalid_loss");
+  if (!TRAINER_LOSS_KINDS.has(kind)) {
+    throw new GradUsageError(
+      `A trainer's loss is losses.crossEntropy(), linear(), importanceSampling(), ppo(), cispo(), dro(), stableReinforce(), simpo(), orpo(), kto(), npo() or klAnchor(), not ${kind}.`,
+      "invalid_loss",
+    );
   }
   if (kind !== "ppo" && kind !== "cispo" && kind !== "stable_reinforce" && (clipLow !== undefined || clipHigh !== undefined)) {
     throw new GradUsageError(`clipLow and clipHigh are ppo/cispo/stable_reinforce's, not ${kind}'s.`, "invalid_loss");
@@ -264,8 +280,17 @@ const toLoss = (loss: LossInput): TrainerLoss => {
   if (kind !== "stable_reinforce" && klCoef !== undefined) {
     throw new GradUsageError(`klCoef is stable_reinforce's, not ${kind}'s.`, "invalid_loss");
   }
-  if (kind !== "dro" && beta !== undefined) {
-    throw new GradUsageError(`beta is dro's, not ${kind}'s.`, "invalid_loss");
+  if (!BETA_LOSSES.has(kind) && beta !== undefined) {
+    throw new GradUsageError(`beta is dro/simpo/orpo/kto/npo/kl_anchor's, not ${kind}'s.`, "invalid_loss");
+  }
+  if (kind !== "simpo" && gamma !== undefined) {
+    throw new GradUsageError(`gamma is simpo's, not ${kind}'s.`, "invalid_loss");
+  }
+  if (kind !== "kto" && (desirableWeight !== undefined || undesirableWeight !== undefined)) {
+    throw new GradUsageError(`desirableWeight and undesirableWeight are kto's, not ${kind}'s.`, "invalid_loss");
+  }
+  if (kind !== "kl_anchor" && mode !== undefined) {
+    throw new GradUsageError(`mode is kl_anchor's, not ${kind}'s.`, "invalid_loss");
   }
   return {
     type: kind,
@@ -274,6 +299,10 @@ const toLoss = (loss: LossInput): TrainerLoss => {
     ...(clipHigh !== undefined ? { clipHigh } : {}),
     ...(klCoef !== undefined ? { klCoef } : {}),
     ...(beta !== undefined ? { beta } : {}),
+    ...(gamma !== undefined ? { gamma } : {}),
+    ...(desirableWeight !== undefined ? { desirableWeight } : {}),
+    ...(undesirableWeight !== undefined ? { undesirableWeight } : {}),
+    ...(mode !== undefined ? { mode } : {}),
   } as TrainerLoss;
 };
 
@@ -300,6 +329,29 @@ const toOptimStep = (adam: AdamWInput) => {
 export type ForwardBackwardOutput = Omit<ForwardBackwardResult, "type">;
 export type ForwardOutput = Omit<ForwardResultData, "type" | "logprobs"> & { logprobs: Float32Array[] };
 export type OptimStepOutput = Omit<OptimStepResult, "type">;
+
+/** Options for `trainer.trainStep(data, options)`. */
+export interface StepOptions {
+  /** Loss to optimize (default: `losses.crossEntropy()`). */
+  loss?: LossInput | undefined;
+  optim: AdamWInput;
+  temperature?: number | undefined;
+  /** Extra client-side scalars logged alongside `loss` at `optimStep.step` when `log` is `true`. */
+  metrics?: Record<string, number> | undefined;
+  /** Best-effort log `{ loss, ...metrics }` at `optimStep.step` (default: `true`). */
+  log?: boolean | undefined;
+}
+
+/** Result of one pipelined `forwardBackward` + `optimStep` call via `trainer.trainStep(...)`. */
+export interface StepResult {
+  step: number;
+  loss: number;
+  gradNorm: number | null;
+  /** Server-side `forwardBackward` loss diagnostics (e.g. `tokenAccuracy`, `marginMean`, `klRef`). */
+  metrics: ForwardBackwardOutput["metrics"];
+  forwardBackward: ForwardBackwardOutput;
+  optimStep: OptimStepOutput;
+}
 /** One sample: its tokens and log-probs, optional per-token `topLogprobs`, `text`, the parsed assistant `message` (`parsed` false: a malformed tool call, raw text in `content`). */
 export interface Sample {
   tokens: Int32Array;
@@ -552,6 +604,32 @@ export class Trainer {
   /** One AdamW step on the pending gradients (`optim.adamW({ lr })`; betas 0.9/0.95, eps 1e-8, gradClip 1 by default). */
   optimStep(adamW: AdamWInput): OpFuture<OptimStepOutput> {
     return this.#submit("optim_step", () => toOptimStep(adamW), (r) => strip(r as OptimStepResult));
+  }
+
+  /** Pipelines `forwardBackward` + `optimStep`, awaits both, optionally logs metrics (best-effort) at `optimStep.step`, and returns a `StepResult`. */
+  async trainStep(data: readonly DatumInput[], options: StepOptions): Promise<StepResult> {
+    const fb = this.forwardBackward(
+      data,
+      options.loss,
+      options.temperature !== undefined ? { temperature: options.temperature } : {},
+    );
+    const opt = this.optimStep(options.optim);
+    const [fbRes, optRes] = await Promise.all([fb.result(), opt.result()]);
+    if (options.log ?? true) {
+      try {
+        await this.logMetrics(optRes.step, { loss: fbRes.loss, ...(options.metrics ?? {}) });
+      } catch {
+        // Best-effort telemetry: never fail a completed optimizer step.
+      }
+    }
+    return {
+      step: optRes.step,
+      loss: fbRes.loss,
+      gradNorm: optRes.gradNorm,
+      metrics: fbRes.metrics,
+      forwardBackward: fbRes,
+      optimStep: optRes,
+    };
   }
 
   /** Samples from the current weights, in op order. Train a sample with `Datum.fromSample(result, sample)`. */

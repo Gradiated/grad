@@ -138,6 +138,8 @@ export {
   type SampleStream,
   type SampleWeights,
   type SaveStateOutput,
+  type StepOptions,
+  type StepResult,
   type TokenArray,
   type TokenDatum,
   type TrainerOptions,

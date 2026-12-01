@@ -40,7 +40,7 @@ export interface FromHfOptions extends WaitOptions {
   revision?: string;
   limit?: number;
   connector?: Connector;
-  /** Column mapping (also accepted at the top level: `prompt: "question"`). */
+  /** Column mapping (common shorthands are also accepted at the top level; full 19-field mapping goes in `columns`). */
   columns?: HfColumnMapping;
   messages?: string;
   prompt?: string;

@@ -240,20 +240,31 @@ impl std::fmt::Debug for CreatedApiKey {
 }
 
 impl HfColumnMapping {
-    /// Set a column by its mapping name (`messages`, `prompt`, ...).
+    /// Set a column by its mapping name (`messages`, `system`, `prompt`, ...).
     pub fn set(&mut self, key: &str, column: String) -> Result<(), String> {
         let slot = match key {
             "messages" => &mut self.messages,
+            "system" => &mut self.system,
             "prompt" => &mut self.prompt,
             "completion" => &mut self.completion,
+            "input" => &mut self.input,
+            "output" => &mut self.output,
             "chosen" => &mut self.chosen,
             "rejected" => &mut self.rejected,
             "answer" => &mut self.answer,
+            "expected_output" => &mut self.expected_output,
+            "tools" => &mut self.tools,
             "query" => &mut self.query,
             "positive" => &mut self.positive,
+            "negatives" => &mut self.negatives,
+            "scores" => &mut self.scores,
+            "label" => &mut self.label,
+            "id" => &mut self.id,
+            "group_id" => &mut self.group_id,
+            "session_id" => &mut self.session_id,
             other => {
                 return Err(format!(
-                    "unknown column mapping '{}' (expected messages, prompt, completion, chosen, rejected, answer, query or positive)",
+                    "unknown column mapping '{}' (expected messages, system, prompt, completion, input, output, chosen, rejected, answer, expected_output, tools, query, positive, negatives, scores, label, id, group_id or session_id)",
                     other
                 ))
             }

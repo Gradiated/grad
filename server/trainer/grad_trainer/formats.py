@@ -17,16 +17,151 @@ from typing import Any, Callable
 
 from .records import NATIVE_FIELDS, coerce_messages, coerce_scores, message, record_metadata
 
+_SHAREGPT_ROLES: dict[str, str] = {
+    "human": "user",
+    "user": "user",
+    "gpt": "assistant",
+    "assistant": "assistant",
+    "model": "assistant",
+    "bot": "assistant",
+    "chatgpt": "assistant",
+    "bing": "assistant",
+    "bard": "assistant",
+    "system": "system",
+    "tool": "tool",
+    "observation": "tool",
+    "function_response": "tool",
+    "function_call": "assistant",
+    "tool_call": "assistant",
+}
+
+_PRIMARY_NATIVE_FIELDS = (
+    "messages",
+    "prompt",
+    "completion",
+    "chosen",
+    "rejected",
+    "query",
+    "positive",
+    "state",
+    "questions",
+)
+
+_AUX_NATIVE_FIELDS = (
+    "id",
+    "session_id",
+    "group_id",
+    "tools",
+    "negatives",
+    "scores",
+    "metrics",
+    "metadata",
+    "expected_output",
+    "role",
+    "source",
+    "timestamp",
+)
+
+
+def is_sharegpt_conversations(value: Any) -> bool:
+    """True when ``value`` is a non-empty ShareGPT / OpenHermes conversation list."""
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(
+            isinstance(item, dict)
+            and ("from" in item or "role" in item)
+            and ("value" in item or "content" in item)
+            for item in value
+        )
+    )
+
+
+def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
+    """Normalize ShareGPT ``[{from, value}]`` (or standard ``[{role, content}]``) turns to chat messages."""
+    if not isinstance(conversations, list):
+        return coerce_messages(conversations)
+    out: list[dict[str, Any]] = []
+    for item in conversations:
+        if not isinstance(item, dict):
+            continue
+        if "role" in item:
+            out.append(message(item, "user"))
+        elif "from" in item or "value" in item:
+            raw_role = str(item.get("from", "user")).strip().lower()
+            role = _SHAREGPT_ROLES.get(raw_role, raw_role or "user")
+            out.append(message({"role": role, "content": item.get("value", "")}, role))
+    return out
+
+
+def detect_standard_layout(row: dict[str, Any]) -> tuple[dict[str, Any], set[str]] | None:
+    """Recognize standard public dataset layouts (ShareGPT/OpenHermes, Alpaca, QA/Math).
+
+    Returns ``(normalized_fields, consumed_columns)`` or ``None`` when the row already carries
+    native grad content fields or does not match a standard layout.
+    """
+    if row.get("schema") == "grad.trajectory/1" or any(row.get(k) is not None for k in _PRIMARY_NATIVE_FIELDS):
+        return None
+    if is_sharegpt_conversations(row.get("conversations")):
+        msgs = normalize_sharegpt_messages(row["conversations"])
+        consumed = {"conversations"}
+        sys_val = row.get("system")
+        if isinstance(sys_val, str) and sys_val.strip():
+            if not msgs or msgs[0].get("role") != "system":
+                msgs = [{"role": "system", "content": sys_val}, *msgs]
+            consumed.add("system")
+        return {"messages": msgs}, consumed
+    if isinstance(row.get("instruction"), str) and isinstance(row.get("output"), str):
+        instr = row["instruction"]
+        inp = row.get("input")
+        prompt = f"{instr}\n\n{inp}" if isinstance(inp, str) and inp.strip() else instr
+        consumed = {"instruction", "output"}
+        if "input" in row:
+            consumed.add("input")
+        sys_val = row.get("system")
+        if isinstance(sys_val, str) and sys_val.strip():
+            consumed.add("system")
+            return (
+                {
+                    "messages": [
+                        {"role": "system", "content": sys_val},
+                        {"role": "user", "content": prompt},
+                        {"role": "assistant", "content": row["output"]},
+                    ]
+                },
+                consumed,
+            )
+        return {"prompt": prompt, "completion": row["output"]}, consumed
+    if row.get("question") is not None and row.get("answer") is not None:
+        return {"prompt": row["question"], "expected_output": row["answer"]}, {"question", "answer"}
+    if row.get("problem") is not None and row.get("solution") is not None:
+        return {"prompt": row["problem"], "expected_output": row["solution"]}, {"problem", "solution"}
+    return None
+
+
+def is_standard_layout(row: dict[str, Any]) -> bool:
+    return detect_standard_layout(row) is not None
+
 
 def parse_grad_trajectories(row: dict[str, Any]) -> dict[str, Any]:
-    record = {k: row[k] for k in NATIVE_FIELDS if row.get(k) is not None}
+    detected = detect_standard_layout(row)
+    if detected is not None:
+        record, consumed = detected
+        for k in _AUX_NATIVE_FIELDS:
+            if k not in record and k not in consumed and row.get(k) is not None:
+                record[k] = row[k]
+    else:
+        record = {k: row[k] for k in NATIVE_FIELDS if row.get(k) is not None}
     if "messages" in record:
-        record["messages"] = coerce_messages(row["messages"])
+        raw_msgs = record["messages"]
+        record["messages"] = (
+            normalize_sharegpt_messages(raw_msgs) if is_sharegpt_conversations(raw_msgs) else coerce_messages(raw_msgs)
+        )
     for key in ("id", "session_id", "group_id"):
         if key in record:
             record[key] = str(record[key])
     if "scores" in record:
-        record["scores"] = coerce_scores(row["scores"])
+        record["scores"] = coerce_scores(record["scores"])
         if not record["scores"]:
             del record["scores"]
     return record

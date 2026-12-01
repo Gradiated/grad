@@ -283,10 +283,36 @@ def hf_source(
             if key in mapping and mapping[key] != value:
                 raise ValueError(f"Column {key!r} is given twice (columns= and {key}=).")
             mapping[key] = value
-    allowed = {"messages", "prompt", "completion", "chosen", "rejected", "answer", "query", "positive"}
+    allowed = {
+        "messages",
+        "system",
+        "prompt",
+        "completion",
+        "input",
+        "output",
+        "chosen",
+        "rejected",
+        "answer",
+        "expected_output",
+        "tools",
+        "query",
+        "positive",
+        "negatives",
+        "scores",
+        "label",
+        "id",
+        "group_id",
+        "session_id",
+    }
     unknown = sorted(set(mapping) - allowed)
     if unknown:
         raise ValueError(f"Unknown column mapping(s) {unknown}; use {sorted(allowed)}.")
+    col_re = re.compile(r"^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$")
+    for key, col in mapping.items():
+        if not isinstance(col, str) or not col or len(col) > 128 or not col_re.fullmatch(col) or any(not seg.strip() for seg in col.split(".")):
+            raise ValueError(
+                f"Invalid column path for {key!r}: {col!r} (expected non-empty dot-separated segments with no '..' or control characters)."
+            )
     if mapping:
         source["columns"] = mapping
     if metadata_columns is not None:

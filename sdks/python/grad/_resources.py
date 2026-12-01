@@ -329,8 +329,12 @@ class Datasets(_Resource):
         For gated or private datasets pass ``secret=client.secrets.get("hf-token")``: the worker
         receives the token from the workspace secret store, never from this process.
 
-        Column mappings (``messages="messages"``, ``prompt="question"``, ``answer=``,
-        ``chosen=``/``rejected=``, ``query=``/``positive=``) say which columns hold what.
+        Common column shorthands (``messages=``, ``prompt=``, ``completion=``, ``answer=``,
+        ``chosen=``/``rejected=``, ``query=``/``positive=``) and the full ``columns={...}`` mapping
+        (also supporting ``system``, ``input``, ``output``, ``expected_output``, ``tools``,
+        ``negatives``, ``scores``, ``label``, ``id``, ``group_id``, ``session_id``) accept top-level
+        column names or dotted nested paths (e.g. ``"data.question"``). When omitted, standard
+        ShareGPT/OpenHermes, Alpaca, and QA/Math layouts are auto-detected.
         Pass ``metadata_columns={"key": "column"}`` (or a list of column names) to preserve
         specific non-native columns in ``record["metadata"]``, or ``keep_extra_metadata=True``
         to preserve all unmapped columns. ``subset`` is an alias of ``config``. The dataset name

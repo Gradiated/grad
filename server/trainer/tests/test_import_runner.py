@@ -189,6 +189,171 @@ class ImportRunnerTests(TempDirCase):
             with self.assertRaisesRegex(SourceUnavailableError, "datasets"):
                 self.run_import({"type": "hf", "repo": "org/chats"})
 
+    def test_huggingface_nested_columns_expanded_fields_and_auto_detect(self) -> None:
+        fake = types.SimpleNamespace(load_dataset=lambda *a, **k: iter([]))
+        with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""}):
+            # 1. Dotted nested paths + system + prompt/completion + label + id/group_id/session_id + metadata
+            nested_rows = [
+                {
+                    "data": {"sys": "Be concise.", "question": "2+2?", "answer": "4"},
+                    "meta": {"source": "custom", "rid": "r1", "gid": "g1", "sid": "s1"},
+                    "is_good": True,
+                    "extra": "keep-me",
+                },
+                {
+                    "data": {"sys": "Be concise.", "question": "3+3?", "answer": "7"},
+                    "meta": {"source": "custom", "rid": "r2", "gid": "g1", "sid": "s1"},
+                    "is_good": False,
+                    "extra": "keep-me-2",
+                },
+            ]
+            fake.load_dataset = lambda *a, **k: iter(nested_rows)
+            summary, batches = self.run_import(
+                {
+                    "type": "hf",
+                    "repo": "org/nested",
+                    "columns": {
+                        "system": "data.sys",
+                        "prompt": "data.question",
+                        "completion": "data.answer",
+                        "label": "is_good",
+                        "id": "meta.rid",
+                        "group_id": "meta.gid",
+                        "session_id": "meta.sid",
+                    },
+                    "metadata_columns": {"origin": "meta.source"},
+                    "keep_extra_metadata": True,
+                }
+            )
+            self.assertEqual(summary.records, 2)
+            r0, r1 = batches[0]
+            self.assertEqual(r0["id"], "r1")
+            self.assertEqual(r0["group_id"], "g1")
+            self.assertEqual(r0["session_id"], "s1")
+            self.assertEqual(
+                r0["messages"],
+                [
+                    {"role": "system", "content": "Be concise."},
+                    {"role": "user", "content": "2+2?"},
+                    {"role": "assistant", "content": "4"},
+                ],
+            )
+            self.assertEqual(r0["scores"], {"label": 1.0})
+            self.assertEqual(r1["scores"], {"label": 0.0})
+            self.assertEqual(r0["metadata"], {"extra": "keep-me", "origin": "custom"})
+
+            # Missing nested segment raises clear error
+            with self.assertRaisesRegex(SourceUnavailableError, "missing segment 'nope' under 'data'"):
+                self.run_import({"type": "hf", "repo": "org/nested", "columns": {"prompt": "data.nope"}})
+            # Unsafe path rejected
+            with self.assertRaisesRegex(SourceUnavailableError, "Invalid Hugging Face column path"):
+                self.run_import({"type": "hf", "repo": "org/nested", "columns": {"prompt": "data..question"}})
+
+            # 2. system + messages prepends system only when missing
+            fake.load_dataset = lambda *a, **k: iter(
+                [
+                    {"sys": "You are helpful.", "chat": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]},
+                    {"sys": "Ignored.", "chat": [{"role": "system", "content": "Already set."}, {"role": "user", "content": "hi"}]},
+                ]
+            )
+            _, batches = self.run_import({"type": "hf", "repo": "org/sysmsg", "columns": {"system": "sys", "messages": "chat"}})
+            self.assertEqual(batches[0][0]["messages"][0], {"role": "system", "content": "You are helpful."})
+            self.assertEqual(batches[0][1]["messages"][0], {"role": "system", "content": "Already set."})
+
+            # 3. input/output/expected_output/tools/negatives explicit mapping + scores overrides label
+            fake.load_dataset = lambda *a, **k: iter(
+                [
+                    {
+                        "instr": "Translate",
+                        "ctx": "Hello",
+                        "resp": "Bonjour",
+                        "gold": "Bonjour",
+                        "tool_defs": [{"type": "function"}],
+                        "negs": ["Hola", "Ciao"],
+                        "sc": {"quality": 0.9},
+                        "lbl": False,
+                    }
+                ]
+            )
+            _, batches = self.run_import(
+                {
+                    "type": "hf",
+                    "repo": "org/allfields",
+                    "columns": {
+                        "prompt": "instr",
+                        "input": "ctx",
+                        "output": "resp",
+                        "expected_output": "gold",
+                        "tools": "tool_defs",
+                        "negatives": "negs",
+                        "scores": "sc",
+                        "label": "lbl",
+                    },
+                }
+            )
+            rec = batches[0][0]
+            self.assertEqual(rec["prompt"], "Translate\n\nHello")
+            self.assertEqual(rec["completion"], "Bonjour")
+            self.assertEqual(rec["expected_output"], "Bonjour")
+            self.assertEqual(rec["tools"], [{"type": "function"}])
+            self.assertEqual(rec["negatives"], ["Hola", "Ciao"])
+            self.assertEqual(rec["scores"], {"quality": 0.9})
+
+            # 4. Auto-detect: ShareGPT / OpenHermes conversations
+            fake.load_dataset = lambda *a, **k: iter(
+                [
+                    {
+                        "conversations": [
+                            {"from": "system", "value": "Sys"},
+                            {"from": "human", "value": "Hi"},
+                            {"from": "gpt", "value": "Hello!"},
+                        ],
+                        "source_tag": "openhermes",
+                    }
+                ]
+            )
+            _, batches = self.run_import({"type": "hf", "repo": "org/sharegpt", "keep_extra_metadata": True})
+            self.assertEqual(
+                batches[0][0]["messages"],
+                [
+                    {"role": "system", "content": "Sys"},
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello!"},
+                ],
+            )
+            self.assertEqual(batches[0][0]["metadata"], {"source_tag": "openhermes"})
+
+            # 5. Auto-detect: Alpaca (non-empty and empty input)
+            fake.load_dataset = lambda *a, **k: iter(
+                [
+                    {"instruction": "Summarize", "input": "Long text", "output": "Short"},
+                    {"instruction": "Say hi", "input": "", "output": "Hi!"},
+                ]
+            )
+            _, batches = self.run_import({"type": "hf", "repo": "org/alpaca"})
+            self.assertEqual(batches[0][0]["prompt"], "Summarize\n\nLong text")
+            self.assertEqual(batches[0][0]["completion"], "Short")
+            self.assertEqual(batches[0][1]["prompt"], "Say hi")
+            self.assertEqual(batches[0][1]["completion"], "Hi!")
+
+            # 6. Auto-detect: QA (question+answer) and Math (problem+solution)
+            fake.load_dataset = lambda *a, **k: iter([{"question": "1+1?", "answer": "2"}])
+            _, batches = self.run_import({"type": "hf", "repo": "org/gsm8k"})
+            self.assertEqual((batches[0][0]["prompt"], batches[0][0]["expected_output"]), ("1+1?", "2"))
+
+            fake.load_dataset = lambda *a, **k: iter([{"problem": "Solve x=1", "solution": "1"}])
+            _, batches = self.run_import({"type": "hf", "repo": "org/math"})
+            self.assertEqual((batches[0][0]["prompt"], batches[0][0]["expected_output"]), ("Solve x=1", "1"))
+
+            # 7. Explicit columns ALWAYS take precedence over auto-detect
+            fake.load_dataset = lambda *a, **k: iter(
+                [{"instruction": "auto-instr", "output": "auto-out", "my_q": "custom-q", "my_a": "custom-a"}]
+            )
+            _, batches = self.run_import(
+                {"type": "hf", "repo": "org/override", "columns": {"prompt": "my_q", "completion": "my_a"}}
+            )
+            self.assertEqual((batches[0][0]["prompt"], batches[0][0]["completion"]), ("custom-q", "custom-a"))
+
 
 class FileFormatDetectionTests(TempDirCase):
     """Uploads reach the worker without an extension, so formats are detected by content."""

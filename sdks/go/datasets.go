@@ -458,8 +458,9 @@ type HFOptions struct {
 	Split    string
 	Revision string
 	Limit    int
-	// Column mapping.
-	Messages, Prompt, Completion, Chosen, Rejected, Answer, Query, Positive string
+	// Column mapping (supports top-level column names or dotted nested paths).
+	Messages, System, Prompt, Completion, Input, Output, Chosen, Rejected, Answer, ExpectedOutput string
+	Tools, Query, Positive, Negatives, Scores, Label, ID, GroupID, SessionID                      string
 	// Connector forces a trace connector (default auto).
 	Connector string
 	// Secret holds a Hugging Face token for gated or private datasets.
@@ -468,8 +469,27 @@ type HFOptions struct {
 
 func (o HFOptions) source(repo string) generated.ImportSource {
 	src := generated.ImportSource{Kind: generated.ImportSourceKindHF, Repo: &repo, Split: optString(o.Split), Config: optString(o.Subset), Revision: optString(o.Revision), Limit: optInt(o.Limit)}
-	cols := generated.HFColumnMapping{Messages: optString(o.Messages), Prompt: optString(o.Prompt), Completion: optString(o.Completion), Chosen: optString(o.Chosen),
-		Rejected: optString(o.Rejected), Answer: optString(o.Answer), Query: optString(o.Query), Positive: optString(o.Positive)}
+	cols := generated.HFColumnMapping{
+		Messages:       optString(o.Messages),
+		System:         optString(o.System),
+		Prompt:         optString(o.Prompt),
+		Completion:     optString(o.Completion),
+		Input:          optString(o.Input),
+		Output:         optString(o.Output),
+		Chosen:         optString(o.Chosen),
+		Rejected:       optString(o.Rejected),
+		Answer:         optString(o.Answer),
+		ExpectedOutput: optString(o.ExpectedOutput),
+		Tools:          optString(o.Tools),
+		Query:          optString(o.Query),
+		Positive:       optString(o.Positive),
+		Negatives:      optString(o.Negatives),
+		Scores:         optString(o.Scores),
+		Label:          optString(o.Label),
+		ID:             optString(o.ID),
+		GroupID:        optString(o.GroupID),
+		SessionID:      optString(o.SessionID),
+	}
 	if cols != (generated.HFColumnMapping{}) {
 		src.Columns = &cols
 	}

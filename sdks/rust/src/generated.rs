@@ -1229,10 +1229,19 @@ string_enum! {
 pub struct HfColumnMapping {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages: Option<String>,
+    /// System prompt column; prepended to messages or combined with prompt/completion into messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion: Option<String>,
+    /// Alpaca-style secondary input (appended to prompt when both are strings, or mapped to prompt/record input).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Output column (mapped to completion unless completion is also set, or preserved as structured record output).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chosen: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1240,9 +1249,26 @@ pub struct HfColumnMapping {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub positive: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub negatives: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scores: Option<String>,
+    /// Numeric or boolean label column mapped into scores.label when scores is not explicitly set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `ImportJob`.
@@ -1311,7 +1337,7 @@ pub struct ImportSource {
     pub revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub columns: Option<HfColumnMapping>,
-    /// Map of metadata key to Hugging Face column name to preserve in each record's `metadata` object.
+    /// Map of metadata key to Hugging Face column name (or dotted nested path) to preserve in each record's `metadata` object.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_columns: Option<BTreeMap<String, String>>,
     /// Preserve all unmapped Hugging Face columns in each record's `metadata` object.
@@ -2845,7 +2871,7 @@ string_enum! {
     }
 }
 
-/// Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness.
+/// Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrainerLossMetrics {
@@ -2874,6 +2900,30 @@ pub struct TrainerLossMetrics {
     /// ppo, cispo, and stable_reinforce: the share of trained tokens whose ratio was clipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip_fraction: Option<f64>,
+    /// simpo and orpo: fraction of preference pairs where chosen has higher length-normalized log-prob than rejected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preference_accuracy: Option<f64>,
+    /// simpo and orpo: mean reward margin (`beta * (avg_lp_chosen - avg_lp_rejected)`) or log-odds ratio (`log_odds_chosen - log_odds_rejected`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin_mean: Option<f64>,
+    /// simpo and kto: mean implicit reward on chosen / desirable sequences.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chosen_reward_mean: Option<f64>,
+    /// simpo and kto: mean implicit reward on rejected / undesirable sequences.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected_reward_mean: Option<f64>,
+    /// orpo and kl_anchor: mean SFT negative log-likelihood component.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sft_loss_mean: Option<f64>,
+    /// orpo: mean odds-ratio preference loss component.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub or_loss_mean: Option<f64>,
+    /// kto, npo and kl_anchor: reference divergence diagnostic (batch `z_ref` for kto, mean log-ratio for npo, mean KL penalty for kl_anchor).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kl_ref: Option<f64>,
+    /// kto, npo and kl_anchor: max |logprob - ref_logprob| over trained tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ref_diff_max: Option<f64>,
 }
 
 /// A client-logged scalar metrics snapshot (e.g. `mean_reward`, `mean_turns`, custom RL metrics) at a training step.
