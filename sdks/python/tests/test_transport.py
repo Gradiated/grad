@@ -447,7 +447,13 @@ class ActionableHintsAndReprTests(unittest.TestCase):
         from grad.trainers import _sample_body
 
         # 1. Bare 404 on api.gradiated.com/v1/whoami should report endpoint_not_found, not cloud_training_unavailable
-        err = error_from_response(404, "Not Found", {}, "GET", "https://api.gradiated.com/v1/whoami")
+        err = error_from_response(
+            status=404,
+            body=b"Not Found",
+            headers={},
+            method="GET",
+            url="https://api.gradiated.com/v1/whoami",
+        )
         self.assertEqual(err.code, "endpoint_not_found")
         self.assertIn("/v1/whoami", str(err))
 
