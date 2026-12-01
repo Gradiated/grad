@@ -44,15 +44,81 @@ struct DetectedStack {
     workdir: String,
 }
 
+/// Validate a relative monorepo `--subdir` path, rejecting traversal or absolute paths.
+pub fn validate_subdir(raw: &str) -> CliResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::usage("--subdir cannot be empty"));
+    }
+    if trimmed.contains('\0') || trimmed.contains('\\') {
+        return Err(CliError::usage(format!(
+            "invalid --subdir '{}': use forward-slash relative paths without backslashes or NUL bytes",
+            raw
+        )));
+    }
+    if trimmed.starts_with('/') || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':') {
+        return Err(CliError::usage(format!(
+            "invalid --subdir '{}': must be a relative path inside the repository",
+            raw
+        )));
+    }
+    let stripped = trimmed.trim_start_matches("./").trim_end_matches('/');
+    if stripped.is_empty() {
+        return Err(CliError::usage(format!(
+            "invalid --subdir '{}': must point to a subdirectory",
+            raw
+        )));
+    }
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(CliError::usage(format!(
+                "invalid --subdir '{}': path traversal segments ('.', '..', empty) are not allowed",
+                raw
+            )));
+        }
+        parts.push(seg);
+    }
+    Ok(parts.join("/"))
+}
+
+/// Validate a `--base-image` Docker image reference.
+pub fn validate_base_image(raw: &str) -> CliResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err(CliError::usage(format!(
+            "invalid --base-image '{}': must be a non-empty Docker image reference without whitespace",
+            raw
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Scaffold a Harbor task directory from a template or by inspecting an existing directory (`--from`).
 pub fn init(ctx: &Ctx, a: EnvInitArgs) -> CliResult {
+    let base_image = a
+        .base_image
+        .as_deref()
+        .map(validate_base_image)
+        .transpose()?;
+    let subdir = a.subdir.as_deref().map(validate_subdir).transpose()?;
+    if subdir.is_some() && a.from_dir.is_none() {
+        return Err(CliError::usage(
+            "--subdir can only be used together with `--from <dir>`",
+        ));
+    }
+
     let name = match (&a.name, &a.from_dir) {
         (Some(n), _) => {
             validate_slug(n)?;
             n.clone()
         }
         (None, Some(from_dir)) => {
-            let canonical = std::fs::canonicalize(from_dir).unwrap_or_else(|_| from_dir.clone());
+            let target = match &subdir {
+                Some(sub) => from_dir.join(sub),
+                None => from_dir.clone(),
+            };
+            let canonical = std::fs::canonicalize(&target).unwrap_or(target);
             let raw = canonical
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -77,11 +143,26 @@ pub fn init(ctx: &Ctx, a: EnvInitArgs) -> CliResult {
     }
 
     if let Some(from_dir) = a.from_dir {
-        return init_from_dir(ctx, &name, &from_dir, &task_dir, a.compose);
+        return init_from_dir(
+            ctx,
+            &name,
+            &from_dir,
+            &task_dir,
+            a.compose,
+            base_image.as_deref(),
+            subdir.as_deref(),
+        );
     }
 
     let template = a.template.as_deref().unwrap_or("minimal");
-    init_template(ctx, &name, template, &task_dir, a.compose)
+    init_template(
+        ctx,
+        &name,
+        template,
+        &task_dir,
+        a.compose,
+        base_image.as_deref(),
+    )
 }
 
 fn init_template(
@@ -90,6 +171,7 @@ fn init_template(
     template: &str,
     task_dir: &Path,
     compose: bool,
+    base_image: Option<&str>,
 ) -> CliResult {
     let task_toml = format!(
         "version = \"1.0\"\n\n[metadata]\nname = \"{}\"\n\n[agent]\ntimeout_sec = 600\n\n[verifier]\ntimeout_sec = 300\n\n[environment]\ncpus = 2\nmemory_mb = 2048\nallow_internet = false\nworkdir = \"/workspace\"\n",
@@ -105,13 +187,17 @@ fn init_template(
             let pyproject = "[project]\nname = \"grad-task\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\n\n[tool.pytest.ini_options]\npythonpath = [\"src\"]\n";
             let src_init = "def add(a: int, b: int) -> int:\n    return a - b\n";
             let test_app = "from app import add\n\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n    assert add(-1, 1) == 0\n";
-            let dockerfile = "FROM python:3.12-slim\nRUN pip install --no-cache-dir uv pytest\nWORKDIR /workspace\nCOPY repo/ /workspace/\n";
+            let img = base_image.unwrap_or("python:3.12-slim");
+            let dockerfile = format!(
+                "FROM {}\nRUN pip install --no-cache-dir uv pytest\nWORKDIR /workspace\nCOPY repo/ /workspace/\n",
+                img
+            );
             let solve_sh = "#!/usr/bin/env bash\nset -euo pipefail\ncat <<'EOF' > /workspace/src/app/__init__.py\ndef add(a: int, b: int) -> int:\n    return a + b\nEOF\n";
             let test_sh = "#!/usr/bin/env bash\nset -euo pipefail\nmkdir -p /logs/verifier\ncd /workspace\nif pytest -q /tests/test_app.py; then\n  printf '{\"reward\": 1.0, \"scores\": {\"pytest\": 1.0}}\\n' > /logs/verifier/reward.json\nelse\n  printf '{\"reward\": 0.0, \"scores\": {\"pytest\": 0.0}}\\n' > /logs/verifier/reward.json\n  exit 1\nfi\n";
 
             write_file(&task_dir.join("task.toml"), &task_toml, false)?;
             write_file(&task_dir.join("instruction.md"), &instruction_md, false)?;
-            write_file(&task_dir.join("environment/Dockerfile"), dockerfile, false)?;
+            write_file(&task_dir.join("environment/Dockerfile"), &dockerfile, false)?;
             write_file(
                 &task_dir.join("environment/repo/pyproject.toml"),
                 pyproject,
@@ -135,13 +221,14 @@ fn init_template(
             let tsconfig = "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"NodeNext\",\n    \"strict\": true,\n    \"noEmit\": true\n  },\n  \"include\": [\"src\"]\n}\n";
             let src_index = "export const sum = (values) => {\n  return 0;\n};\n";
             let test_file = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { sum } from '/workspace/src/index.mjs';\n\ntest('sum adds numbers', () => {\n  assert.equal(sum([1, 2, 3]), 6);\n  assert.equal(sum([]), 0);\n});\n";
-            let dockerfile = "FROM node:22-slim\nWORKDIR /workspace\nCOPY repo/ /workspace/\n";
+            let img = base_image.unwrap_or("node:22-slim");
+            let dockerfile = format!("FROM {}\nWORKDIR /workspace\nCOPY repo/ /workspace/\n", img);
             let solve_sh = "#!/usr/bin/env bash\nset -euo pipefail\ncat <<'EOF' > /workspace/src/index.mjs\nexport const sum = (values) => values.reduce((acc, n) => acc + n, 0);\nEOF\n";
             let test_sh = "#!/usr/bin/env bash\nset -euo pipefail\nmkdir -p /logs/verifier\ncd /workspace\nif node --test /tests/index.test.mjs; then\n  printf '{\"reward\": 1.0, \"scores\": {\"node_test\": 1.0}}\\n' > /logs/verifier/reward.json\nelse\n  printf '{\"reward\": 0.0, \"scores\": {\"node_test\": 0.0}}\\n' > /logs/verifier/reward.json\n  exit 1\nfi\n";
 
             write_file(&task_dir.join("task.toml"), &task_toml, false)?;
             write_file(&task_dir.join("instruction.md"), &instruction_md, false)?;
-            write_file(&task_dir.join("environment/Dockerfile"), dockerfile, false)?;
+            write_file(&task_dir.join("environment/Dockerfile"), &dockerfile, false)?;
             write_file(
                 &task_dir.join("environment/repo/package.json"),
                 pkg_json,
@@ -166,13 +253,17 @@ fn init_template(
                 "# {}\n\nImplement the required solution in `/workspace/app.py` so that `solve()` returns `42`.\n",
                 name
             );
-            let dockerfile = "FROM python:3.12-slim\nWORKDIR /workspace\nRUN printf 'def solve():\\n    return 0\\n' > /workspace/app.py\n";
+            let img = base_image.unwrap_or("python:3.12-slim");
+            let dockerfile = format!(
+                "FROM {}\nWORKDIR /workspace\nRUN printf 'def solve():\\n    return 0\\n' > /workspace/app.py\n",
+                img
+            );
             let solve_sh = "#!/usr/bin/env bash\nset -euo pipefail\nprintf 'def solve():\\n    return 42\\n' > /workspace/app.py\n";
             let test_sh = "#!/usr/bin/env bash\nset -euo pipefail\nmkdir -p /logs/verifier\nif python3 -c 'import sys; sys.path.insert(0, \"/workspace\"); import app; assert app.solve() == 42'; then\n  printf '{\"reward\": 1.0}\\n' > /logs/verifier/reward.json\nelse\n  printf '{\"reward\": 0.0}\\n' > /logs/verifier/reward.json\n  exit 1\nfi\n";
 
             write_file(&task_dir.join("task.toml"), &task_toml, false)?;
             write_file(&task_dir.join("instruction.md"), &instruction_md, false)?;
-            write_file(&task_dir.join("environment/Dockerfile"), dockerfile, false)?;
+            write_file(&task_dir.join("environment/Dockerfile"), &dockerfile, false)?;
             write_file(&task_dir.join("solution/solve.sh"), solve_sh, true)?;
             write_file(&task_dir.join("tests/test.sh"), test_sh, true)?;
         }
@@ -221,6 +312,8 @@ fn init_from_dir(
     from_dir: &Path,
     task_dir: &Path,
     compose_flag: bool,
+    base_image: Option<&str>,
+    subdir: Option<&str>,
 ) -> CliResult {
     if !from_dir.is_dir() {
         return Err(CliError::usage(format!(
@@ -228,8 +321,39 @@ fn init_from_dir(
             from_dir.display()
         )));
     }
-    let src_root = std::fs::canonicalize(from_dir).unwrap_or_else(|_| from_dir.to_path_buf());
-    let stack = detect_stack(&src_root);
+    let repo_root = std::fs::canonicalize(from_dir).unwrap_or_else(|_| from_dir.to_path_buf());
+    let src_root = if let Some(sub) = subdir {
+        let joined = repo_root.join(sub);
+        if !joined.is_dir() {
+            return Err(CliError::usage(format!(
+                "--subdir '{}' does not exist or is not a directory under '{}'",
+                sub,
+                repo_root.display()
+            )));
+        }
+        let canon = std::fs::canonicalize(&joined).map_err(|e| {
+            CliError::new(
+                EXIT_ERROR,
+                "io_error",
+                format!("{}: {}", joined.display(), e),
+            )
+        })?;
+        if !canon.starts_with(&repo_root) {
+            return Err(CliError::usage(format!(
+                "--subdir '{}' resolves outside repository root '{}'",
+                sub,
+                repo_root.display()
+            )));
+        }
+        canon
+    } else {
+        repo_root.clone()
+    };
+
+    let mut stack = detect_stack(&src_root);
+    if let Some(img) = base_image {
+        stack.base_image = img.to_string();
+    }
     let use_compose = compose_flag || stack.has_compose.is_some();
 
     let repo_dest = task_dir.join("environment/repo");
@@ -319,6 +443,7 @@ fn init_from_dir(
         "name": name,
         "path": task_dir,
         "source": src_root,
+        "subdir": subdir,
         "detected_stack": stack.stack_label,
         "base_image": stack.base_image,
         "test_cmd": stack.test_cmd,
@@ -329,6 +454,13 @@ fn init_from_dir(
 
 /// Turn a Git PR / commit range into a leak-free Harbor task directory.
 pub fn from_git(ctx: &Ctx, a: EnvFromGitArgs) -> CliResult {
+    let base_image = a
+        .base_image
+        .as_deref()
+        .map(validate_base_image)
+        .transpose()?;
+    let subdir = a.subdir.as_deref().map(validate_subdir).transpose()?;
+
     let (_tmp_clone, repo_path) = resolve_git_source(&a.source)?;
 
     let (base_sha, head_sha) = if let Some(commit) = a.commit.as_deref() {
@@ -353,6 +485,25 @@ pub fn from_git(ctx: &Ctx, a: EnvFromGitArgs) -> CliResult {
         )));
     }
 
+    if let Some(sub) = subdir.as_deref() {
+        let tree_spec = format!("{}:{}", base_sha, sub);
+        let kind =
+            git_output_string(&repo_path, &["cat-file", "-t", &tree_spec]).map_err(|_| {
+                CliError::usage(format!(
+                    "--subdir '{}' does not exist at base commit {}",
+                    sub,
+                    &base_sha[..8.min(base_sha.len())]
+                ))
+            })?;
+        if kind.trim() != "tree" {
+            return Err(CliError::usage(format!(
+                "--subdir '{}' is not a directory at base commit {}",
+                sub,
+                &base_sha[..8.min(base_sha.len())]
+            )));
+        }
+    }
+
     let short_head = &head_sha[..8.min(head_sha.len())];
     let name = match a.name {
         Some(n) => {
@@ -361,7 +512,10 @@ pub fn from_git(ctx: &Ctx, a: EnvFromGitArgs) -> CliResult {
         }
         None => {
             let base_slug = slug_from_source(&a.source);
-            let combined = format!("{}-{}", base_slug, short_head);
+            let combined = match subdir.as_deref() {
+                Some(sub) => format!("{}-{}-{}", base_slug, slug_from_source(sub), short_head),
+                None => format!("{}-{}", base_slug, short_head),
+            };
             let slug = slug_from_source(&combined);
             validate_slug(&slug)?;
             slug
@@ -376,10 +530,14 @@ pub fn from_git(ctx: &Ctx, a: EnvFromGitArgs) -> CliResult {
         )));
     }
 
-    // 1. Export the exact base commit tree via `git archive` — ZERO `.git/` history, ZERO commits after `base_sha`.
+    // 1. Export the exact base commit tree (or monorepo subdir) via `git archive` — ZERO `.git/` history.
+    let archive_tree = match subdir.as_deref() {
+        Some(sub) => format!("{}:{}", base_sha, sub),
+        None => base_sha.clone(),
+    };
     let archive_bytes = git_output_bytes(
         &repo_path,
-        &["archive", "--format=tar.gz", base_sha.as_str()],
+        &["archive", "--format=tar.gz", archive_tree.as_str()],
     )?;
     let repo_dest = task_dir.join("environment/repo");
     grad_sdk::unpack_environment_bundle(&archive_bytes, &repo_dest).map_err(|e| {
@@ -390,11 +548,24 @@ pub fn from_git(ctx: &Ctx, a: EnvFromGitArgs) -> CliResult {
         )
     })?;
 
-    // 2. Partition changed files between `base_sha` and `head_sha` into held-back tests vs solution.
-    let changed_raw = git_output_string(
-        &repo_path,
-        &["diff", "--name-only", base_sha.as_str(), head_sha.as_str()],
-    )?;
+    // 2. Partition changed files between `base_sha` and `head_sha` (scoped to `subdir` if set).
+    let changed_raw = match subdir.as_deref() {
+        Some(sub) => git_output_string(
+            &repo_path,
+            &[
+                "diff",
+                "--name-only",
+                base_sha.as_str(),
+                head_sha.as_str(),
+                "--",
+                sub,
+            ],
+        )?,
+        None => git_output_string(
+            &repo_path,
+            &["diff", "--name-only", base_sha.as_str(), head_sha.as_str()],
+        )?,
+    };
     let changed_files: Vec<String> = changed_raw
         .lines()
         .map(str::trim)
@@ -404,19 +575,30 @@ pub fn from_git(ctx: &Ctx, a: EnvFromGitArgs) -> CliResult {
     if changed_files.is_empty() {
         let _ = std::fs::remove_dir_all(&task_dir);
         return Err(CliError::usage(format!(
-            "no file differences between {} and {}",
+            "no file differences between {} and {}{}",
             &base_sha[..8.min(base_sha.len())],
-            short_head
+            short_head,
+            subdir
+                .as_deref()
+                .map(|s| format!(" under '{}'", s))
+                .unwrap_or_default()
         )));
     }
 
     let mut test_files = Vec::new();
     let mut solution_files = Vec::new();
+    let sub_prefix = subdir.as_deref().map(|s| format!("{}/", s));
     for path in &changed_files {
+        let rel_for_match = sub_prefix
+            .as_deref()
+            .and_then(|p| path.strip_prefix(p))
+            .unwrap_or(path.as_str());
         let is_test = if a.test_globs.is_empty() {
-            is_default_test_path(path)
+            is_default_test_path(rel_for_match)
         } else {
-            a.test_globs.iter().any(|g| simple_glob_match(g, path))
+            a.test_globs
+                .iter()
+                .any(|g| simple_glob_match(g, rel_for_match) || simple_glob_match(g, path))
         };
         if is_test {
             test_files.push(path.clone());
@@ -428,16 +610,31 @@ pub fn from_git(ctx: &Ctx, a: EnvFromGitArgs) -> CliResult {
     let test_patch = if test_files.is_empty() {
         String::new()
     } else {
-        git_diff_files(&repo_path, &base_sha, &head_sha, &test_files)?
+        git_diff_files(
+            &repo_path,
+            &base_sha,
+            &head_sha,
+            &test_files,
+            subdir.as_deref(),
+        )?
     };
     let solution_patch = if solution_files.is_empty() {
         String::new()
     } else {
-        git_diff_files(&repo_path, &base_sha, &head_sha, &solution_files)?
+        git_diff_files(
+            &repo_path,
+            &base_sha,
+            &head_sha,
+            &solution_files,
+            subdir.as_deref(),
+        )?
     };
 
     // 3. Detect stack ONLY from the exported base tree (`repo_dest`) to avoid any leakage.
     let mut stack = detect_stack(&repo_dest);
+    if let Some(img) = base_image.as_deref() {
+        stack.base_image = img.to_string();
+    }
     if let Some(cmd) = a.test_cmd.as_deref() {
         stack.test_cmd = cmd.to_string();
     }
@@ -500,6 +697,7 @@ pub fn from_git(ctx: &Ctx, a: EnvFromGitArgs) -> CliResult {
     ctx.out.kv(&[
         ("base_commit", base_sha.clone()),
         ("detected_stack", stack.stack_label.clone()),
+        ("base_image", stack.base_image.clone()),
         ("test_files", test_files.len().to_string()),
         ("solution_files", solution_files.len().to_string()),
         ("test_cmd", stack.test_cmd.clone()),
@@ -517,6 +715,8 @@ pub fn from_git(ctx: &Ctx, a: EnvFromGitArgs) -> CliResult {
         "name": name,
         "path": task_dir,
         "base_commit": base_sha,
+        "subdir": subdir,
+        "base_image": stack.base_image,
         "detected_stack": stack.stack_label,
         "test_files": test_files,
         "solution_files": solution_files,
@@ -641,8 +841,16 @@ fn git_diff_files(
     base_sha: &str,
     head_sha: &str,
     files: &[String],
+    subdir: Option<&str>,
 ) -> CliResult<String> {
-    let mut args: Vec<&str> = vec!["diff", "--binary", base_sha, head_sha, "--"];
+    let rel_flag = subdir.map(|s| format!("--relative={}", s));
+    let mut args: Vec<&str> = vec!["diff", "--binary"];
+    if let Some(ref rf) = rel_flag {
+        args.push(rf.as_str());
+    }
+    args.push(base_sha);
+    args.push(head_sha);
+    args.push("--");
     for f in files {
         args.push(f.as_str());
     }
@@ -1146,6 +1354,8 @@ mod tests {
                     from_dir: None,
                     template: Some(tpl.into()),
                     compose: tpl == "minimal",
+                    base_image: None,
+                    subdir: None,
                     dir: tmp.path.clone(),
                 },
             )
@@ -1196,6 +1406,8 @@ mod tests {
                 from_dir: Some(src.clone()),
                 template: None,
                 compose: false,
+                base_image: None,
+                subdir: None,
                 dir: out_parent.clone(),
             },
         )
@@ -1290,6 +1502,8 @@ mod tests {
                 test_globs: vec![],
                 test_cmd: None,
                 instruction: None,
+                base_image: None,
+                subdir: None,
             },
         )
         .unwrap();
@@ -1340,6 +1554,8 @@ mod tests {
                 test_globs: vec!["tests/**".into()],
                 test_cmd: Some("python3 -m pytest".into()),
                 instruction: Some(inst_file.to_string_lossy().into_owned()),
+                base_image: None,
+                subdir: None,
             },
         )
         .unwrap();
@@ -1356,6 +1572,8 @@ mod tests {
                 test_globs: vec![],
                 test_cmd: None,
                 instruction: Some("Inline instruction".into()),
+                base_image: None,
+                subdir: None,
             },
         )
         .unwrap_err();
@@ -1373,6 +1591,8 @@ mod tests {
                 test_globs: vec![],
                 test_cmd: None,
                 instruction: None,
+                base_image: None,
+                subdir: None,
             },
         )
         .is_err());
@@ -1419,6 +1639,8 @@ mod tests {
                 from_dir: Some(node_pnpm.clone()),
                 template: None,
                 compose: false,
+                base_image: None,
+                subdir: None,
                 dir: out_dir.clone(),
             },
         )
@@ -1481,6 +1703,8 @@ mod tests {
                 from_dir: None,
                 template: None,
                 compose: false,
+                base_image: None,
+                subdir: None,
                 dir: out_dir.clone(),
             },
         )
@@ -1492,6 +1716,8 @@ mod tests {
                 from_dir: None,
                 template: None,
                 compose: false,
+                base_image: None,
+                subdir: None,
                 dir: out_dir.clone(),
             },
         )
@@ -1503,6 +1729,8 @@ mod tests {
                 from_dir: Some(tmp.path.join("nope")),
                 template: None,
                 compose: false,
+                base_image: None,
+                subdir: None,
                 dir: out_dir.clone(),
             },
         )
@@ -1526,5 +1754,184 @@ mod tests {
         };
         assert!(di.is_ignored("a/drop.log", false));
         assert!(!di.is_ignored("keep.log", false));
+    }
+
+    #[test]
+    fn monorepo_subdir_and_base_image_work_and_reject_traversal() {
+        // Validation unit checks
+        assert_eq!(validate_subdir("apps/studio/").unwrap(), "apps/studio");
+        assert_eq!(validate_subdir("./packages/ai").unwrap(), "packages/ai");
+        for bad in [
+            "",
+            "   ",
+            "/etc/passwd",
+            "../escape",
+            "apps/../etc",
+            "apps/./sub",
+            "apps\\sub",
+            ".",
+            "./",
+            "C:/windows",
+        ] {
+            assert!(validate_subdir(bad).is_err(), "expected err for {:?}", bad);
+        }
+        assert_eq!(validate_base_image("node:22-slim").unwrap(), "node:22-slim");
+        assert!(validate_base_image("").is_err());
+        assert!(validate_base_image("node:22\nRUN evil").is_err());
+
+        let tmp = TempEnvDir::new("grad-monorepo").unwrap();
+        let ctx = test_ctx();
+        let mono = tmp.path.join("big-monorepo");
+        std::fs::create_dir_all(mono.join("apps/web")).unwrap();
+        std::fs::create_dir_all(mono.join("packages/agent/src")).unwrap();
+        std::fs::create_dir_all(mono.join("packages/agent/tests")).unwrap();
+        std::fs::write(mono.join("apps/web/huge.txt"), "SHOULD_NOT_BE_COPIED").unwrap();
+        std::fs::write(
+            mono.join("packages/agent/package.json"),
+            r#"{"name":"agent","scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mono.join("packages/agent/src/calc.mjs"),
+            "export const add = (a, b) => a - b;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mono.join("packages/agent/tests/calc.test.mjs"),
+            "import assert from 'node:assert/strict';\nassert.equal(1, 1);\n",
+        )
+        .unwrap();
+
+        // 1. `grad envs init --from <mono> --subdir packages/agent --base-image node:20-bookworm`
+        let out_dir = tmp.path.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        init(
+            &ctx,
+            EnvInitArgs {
+                name: None,
+                from_dir: Some(mono.clone()),
+                template: None,
+                compose: false,
+                base_image: Some("node:20-bookworm".into()),
+                subdir: Some("packages/agent".into()),
+                dir: out_dir.clone(),
+            },
+        )
+        .unwrap();
+        let init_dir = out_dir.join("agent");
+        assert!(init_dir.join("environment/repo/package.json").is_file());
+        assert!(!init_dir.join("environment/repo/apps").exists());
+        let df = std::fs::read_to_string(init_dir.join("environment/Dockerfile")).unwrap();
+        assert!(df.starts_with("FROM node:20-bookworm\n"));
+
+        // Error cases for init: --subdir without --from, non-existent --subdir
+        assert!(init(
+            &ctx,
+            EnvInitArgs {
+                name: Some("bad-sub".into()),
+                from_dir: None,
+                template: None,
+                compose: false,
+                base_image: None,
+                subdir: Some("packages/agent".into()),
+                dir: out_dir.clone(),
+            },
+        )
+        .is_err());
+        assert!(init(
+            &ctx,
+            EnvInitArgs {
+                name: Some("missing-sub".into()),
+                from_dir: Some(mono.clone()),
+                template: None,
+                compose: false,
+                base_image: None,
+                subdir: Some("packages/nope".into()),
+                dir: out_dir.clone(),
+            },
+        )
+        .is_err());
+
+        // 2. `grad envs from-git <mono> --commit HEAD --subdir packages/agent --base-image node:22-alpine`
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&mono)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        git(&["init", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "initial monorepo"]);
+
+        std::fs::write(mono.join("apps/web/huge.txt"), "UNRELATED_WEB_CHANGE").unwrap();
+        std::fs::write(
+            mono.join("packages/agent/src/calc.mjs"),
+            "export const add = (a, b) => a + b;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mono.join("packages/agent/tests/calc.test.mjs"),
+            "import assert from 'node:assert/strict';\nimport { add } from '../src/calc.mjs';\nassert.equal(add(2, 3), 5);\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "fix agent add"]);
+
+        from_git(
+            &ctx,
+            EnvFromGitArgs {
+                source: mono.to_string_lossy().into_owned(),
+                base: None,
+                head: None,
+                commit: Some("HEAD".into()),
+                name: Some("mono-agent-fix".into()),
+                dir: out_dir.clone(),
+                test_globs: vec![],
+                test_cmd: None,
+                instruction: None,
+                base_image: Some("node:22-alpine".into()),
+                subdir: Some("packages/agent".into()),
+            },
+        )
+        .unwrap();
+
+        let git_task = out_dir.join("mono-agent-fix");
+        assert!(git_task.join("environment/repo/package.json").is_file());
+        assert!(!git_task.join("environment/repo/apps").exists());
+        let git_df = std::fs::read_to_string(git_task.join("environment/Dockerfile")).unwrap();
+        assert!(git_df.starts_with("FROM node:22-alpine\n"));
+        // Patches must use relative paths inside `packages/agent` so `git apply` works in `/workspace`
+        let sol_patch = std::fs::read_to_string(git_task.join("solution/solution.patch")).unwrap();
+        assert!(sol_patch.contains("a/src/calc.mjs"));
+        assert!(!sol_patch.contains("packages/agent/"));
+        assert!(!sol_patch.contains("UNRELATED_WEB_CHANGE"));
+        let test_patch = std::fs::read_to_string(git_task.join("tests/test.patch")).unwrap();
+        assert!(test_patch.contains("a/tests/calc.test.mjs"));
+
+        // Non-existent --subdir in from-git is rejected cleanly
+        assert!(from_git(
+            &ctx,
+            EnvFromGitArgs {
+                source: mono.to_string_lossy().into_owned(),
+                base: None,
+                head: None,
+                commit: Some("HEAD".into()),
+                name: Some("mono-bad".into()),
+                dir: out_dir.clone(),
+                test_globs: vec![],
+                test_cmd: None,
+                instruction: None,
+                base_image: None,
+                subdir: Some("packages/missing".into()),
+            },
+        )
+        .is_err());
     }
 }

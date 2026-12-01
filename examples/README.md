@@ -14,6 +14,9 @@ Every script accepts `--dry-run` so you can verify syntax, wiring, and advantage
 | [`proxy_coding_agent.py`](proxy_coding_agent.py) | Running external harnesses (Claude Code, Codex, OpenCode, OpenAI/Anthropic SDKs) through `with snap.proxy() as p:` and training PPO on captured token-aligned trajectories. |
 | [`vlm_multimodal.py`](vlm_multimodal.py) | Multimodal chat records using OpenAI `image_url` and `input_audio` content parts for SFT and RL on the Trainer API. |
 | [`rl_numerics_check.py`](rl_numerics_check.py) | Sampler-vs-trainer KL (`kl_sample_train`, `kl_sample_train_v2`, `sample_train_max_diff`), `recompute_logprobs`, and `top_logprobs` token entropy diagnostic check. |
+| [`byo_eval_python.py`](byo_eval_python.py) | 5-minute local BYO eval using `RolloutProxy`, `run_byo_eval`, Braintrust scorer adapter, and `to_sft_records` / `to_dpo_pairs` / `to_grpo_groups`. |
+| [`gepa_prompt_opt.py`](gepa_prompt_opt.py) | GEPA / Reflective Prompt Optimization (`optimize_prompt`) over `RolloutProxy` `prompt_overrides` with Pareto frontier tracking and unified diff output. |
+| [`byo_eval_typescript.ts`](byo_eval_typescript.ts) | TypeScript local BYO eval using `createRolloutProxy`, `runByoEval`, `fromBraintrustScorer`, and `toSftRecords` / `toDpoPairs`. |
 
 ## Quick start
 

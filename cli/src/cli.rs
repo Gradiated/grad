@@ -366,6 +366,18 @@ Examples:
         #[command(subcommand)]
         action: LocalCmd,
     },
+
+    /// Start a local loopback OpenAI + Anthropic proxy for BYO evals and trajectory capture
+    #[command(after_help = "\
+Examples:
+  grad proxy --out ./trajectories.jsonl
+  grad proxy --port 8787 --system-prompt-file ./candidate.txt --out ./eval.jsonl
+  grad proxy --gradiated-models qwen/qwen3-8b,sql-agent@latest --out ./compare.jsonl
+
+Point any agent or eval harness at the printed OPENAI_BASE_URL / ANTHROPIC_BASE_URL
+(or session-scoped /s/<session_id>/v1/...). Frontier BYOK headers pass through directly
+with 0% markup and are never logged or written to --out.")]
+    Proxy(ProxyArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1942,6 +1954,12 @@ pub struct EnvInitArgs {
     /// Include a multi-service `environment/docker-compose.yaml` stack
     #[arg(long)]
     pub compose: bool,
+    /// Override the inferred Docker base image (e.g. `node:22-slim`, `python:3.12-slim`)
+    #[arg(long, value_name = "IMAGE")]
+    pub base_image: Option<String>,
+    /// Scope `--from` detection and repo copy to a subdirectory inside a monorepo (e.g. `apps/studio`)
+    #[arg(long, value_name = "PATH")]
+    pub subdir: Option<String>,
     /// Parent directory to scaffold the task in
     #[arg(long, default_value = ".", value_name = "DIR")]
     pub dir: PathBuf,
@@ -1975,6 +1993,40 @@ pub struct EnvFromGitArgs {
     /// Custom task instruction text or path to a Markdown file
     #[arg(long, value_name = "TEXT_OR_FILE")]
     pub instruction: Option<String>,
+    /// Override the inferred Docker base image (e.g. `node:22-slim`, `python:3.12-slim`)
+    #[arg(long, value_name = "IMAGE")]
+    pub base_image: Option<String>,
+    /// Scope archive export, stack detection, and diff patches to a subdirectory inside a monorepo
+    #[arg(long, value_name = "PATH")]
+    pub subdir: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ProxyArgs {
+    /// Loopback bind address
+    #[arg(long, default_value = "127.0.0.1", value_name = "HOST")]
+    pub host: String,
+    /// Bind port (`0` picks an ephemeral free port)
+    #[arg(long, default_value_t = 8787, value_name = "PORT")]
+    pub port: u16,
+    /// Upstream base URL for OpenAI-compatible requests (`/v1/chat/completions`, `/v1/responses`)
+    #[arg(long, default_value = "https://api.openai.com", value_name = "URL")]
+    pub openai_upstream: String,
+    /// Upstream base URL for Anthropic-compatible requests (`/v1/messages`)
+    #[arg(long, default_value = "https://api.anthropic.com", value_name = "URL")]
+    pub anthropic_upstream: String,
+    /// Comma-separated model names or prefixes routed to the configured Gradiated `--base-url`
+    #[arg(long, value_delimiter = ',', value_name = "MODELS")]
+    pub gradiated_models: Vec<String>,
+    /// Inject the contents of this file as the system prompt on outgoing requests
+    #[arg(long, value_name = "PATH")]
+    pub system_prompt_file: Option<PathBuf>,
+    /// Append one `grad.trajectory/1` JSONL record per completed request to this file
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
+    /// HTTP header used to identify sessions when not using `/s/<session_id>/...` paths
+    #[arg(long, default_value = "x-grad-session", value_name = "HEADER")]
+    pub session_header: String,
 }
 
 #[derive(Args, Debug)]

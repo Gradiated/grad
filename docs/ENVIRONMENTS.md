@@ -4,6 +4,7 @@ An **environment** runs your multi-turn task, tools, and verifiers **locally on 
 
 - **RL training loops:** roll out against a live [`Trainer`](TRAINER_API.md) or frozen `trainer.snapshot()`, compute group advantages, and update with `losses.PPO` (recommended default for async/stale rollouts), `losses.StableReinforce`, `losses.ImportanceSampling`, `losses.CISPO`, or `losses.DRO`.
 - **Agent evals (`mode="env"`):** roll out one or more policies against the same environment, post trajectories to `grad-server`, score any server-side `Judge` items, and gate pull requests in CI with 95% confidence intervals and exit codes.
+- **5-minute local BYO evals & GEPA prompt optimization:** keep your existing agent harness and local secrets on your machine with `RolloutProxy` / `createRolloutProxy` / `grad proxy`, proxy-optional `start_rollout`, `run_byo_eval`, and `optimize_prompt` — see [docs/BYO_EVALS.md](BYO_EVALS.md).
 
 The `Environment` classes, rollout runner, advantage estimators, and `grad eval --env` runner are **Python-only** because your tool and environment code executes in-process. TypeScript, Go, and Rust provide full wire parity for RL losses, snapshots, `continue` prompts, `ops/wait`, and env-eval endpoints (see [TRAINER_API.md](TRAINER_API.md)).
 
@@ -313,9 +314,13 @@ grad envs init ts-task --template node-ts
 # Auto-detect stack (Python/uv, Node/TS, Rust, Go, devcontainer, Compose) from an existing repo (read-only)
 grad envs init --from ./my-repo
 
+# Scope a large monorepo to one package/subdir and override the Docker base image
+grad envs init --from ./my-monorepo --subdir apps/studio --base-image node:22-slim
+
 # Turn a Git commit or PR range into a leak-free Harbor task (base tree via `git archive`, zero `.git/` history)
 grad envs from-git ./my-repo --commit <SHA>
 grad envs from-git https://github.com/org/repo --base main --head fix-branch --test-glob "tests/**"
+grad envs from-git ./my-monorepo --commit <SHA> --subdir packages/agent --base-image python:3.12-slim
 
 # Structural validation (pure Rust, zero Docker/Python required)
 grad envs verify ./fix-bug

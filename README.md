@@ -261,6 +261,8 @@ Turn misses directly into your next dataset with `ev.failures().to_dataset("sql-
 
 For multi-turn tool-using agents, run **agent evals** (`mode="env"`) locally or in CI with statistical regression gates (`Gate(max_drop=0.02)` / `grad eval --env ... --max-drop 0.02`, exiting `8` on regression and `9` on excessive rollout errors). See [docs/ENVIRONMENTS.md](docs/ENVIRONMENTS.md) and [`examples/workflows/agent-eval.yml`](examples/workflows/agent-eval.yml).
 
+Already have your own local eval script or agent harness? Compare BYOK frontier models, personal-subscription CLIs, and Gradiated models in under 5 minutes — and optimize system prompts with GEPA (`optimize_prompt`) — using `RolloutProxy`, `createRolloutProxy`, or `grad proxy` ([docs/BYO_EVALS.md](docs/BYO_EVALS.md)).
+
 ## Artifacts
 
 Every completed run or trainer export publishes an immutable, versioned artifact (`sql-helper@2026-11-27-1`). Download the verified weights and serve them anywhere:
@@ -339,6 +341,7 @@ On an interactive terminal, `grad train --wait` and `grad runs watch RUN` open a
 | [SDKs overview](sdks/README.md) | Choosing an SDK, shared guarantees, cross-language API cheatsheet |
 | [Trainer API](docs/TRAINER_API.md) | Custom training loops, RL losses, snapshots, streaming, adapter hot-swap, distillation |
 | [Environments & agent evals](docs/ENVIRONMENTS.md) | Tool environments, MCP, context compaction, `SnapshotProxy`, CI regression gates |
+| [Local BYO evals & GEPA](docs/BYO_EVALS.md) | 5-minute `RolloutProxy` / `createRolloutProxy` / `grad proxy`, BYOK + proxy-optional evals, GEPA prompt optimization |
 | [CLI terminal UI](docs/CLI_TUI.md) | Live run monitor, keybindings, plain/JSON modes, trainer inspection |
 | [Artifact formats](docs/ARTIFACT_FORMATS.md) | Bundle envelope, schemas, reference loaders, upload/import validation |
 | [Self-hosting](docs/SELF_HOSTING.md) | Docker Compose, Helm, server & eval config, worker auth, TLS, monitoring, runbooks |

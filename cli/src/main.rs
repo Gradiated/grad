@@ -42,6 +42,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Ui(a) => ui::ui(ctx, a).await,
         Command::Doctor => doctor::doctor(ctx).await,
         Command::Local { action } => local::local(ctx, action).await,
+        Command::Proxy(a) => proxy::proxy(ctx, a).await,
         Command::Completion { shell } => {
             use clap::CommandFactory;
             // Into a buffer: clap_complete panics on a closed stdout (`grad completion zsh | head`).
