@@ -65,6 +65,7 @@ export interface DatasetService {
     idempotency?: IdempotencyInput,
   ): Promise<Created<Dataset>>;
   get(workspaceId: string, name: string): Promise<Dataset>;
+  delete(workspaceId: string, name: string): Promise<void>;
   list(
     workspaceId: string,
     query: PageRequest & ListFilter,
@@ -528,6 +529,27 @@ export const createDatasetService = (
         },
       ),
     get,
+    delete: async (workspaceId, name) => {
+      const result = await store.datasets.delete(workspaceId, name);
+      if (result.status === "not_found") throw notFound("dataset", name);
+      if (result.status === "in_use") {
+        const why =
+          result.kind === "import"
+            ? `active import ${result.id}; wait for it to finish first`
+            : `${result.kind} ${result.id}`;
+        throw conflict(
+          "dataset_in_use",
+          `Dataset '${name}' is referenced by ${why} and cannot be deleted.`,
+        );
+      }
+
+      if (result.partKeys.length > 0) {
+        const unreferenced = await store.unreferencedKeys(result.partKeys);
+        for (const key of unreferenced) {
+          await storage.delete(key).catch(() => undefined);
+        }
+      }
+    },
     list: (workspaceId, { limit, cursor, ...filter }) =>
       store.datasets.list(workspaceId, { limit, cursor }, filter),
     push: async (workspaceId, name, records, metadata, idempotency) => {

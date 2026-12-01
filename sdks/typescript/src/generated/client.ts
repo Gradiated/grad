@@ -730,6 +730,15 @@ export class ApiClient {
   }
 
   /**
+   * Delete a dataset and its versions (409 while referenced by runs, evals, sources, or active imports)
+   *
+   * `DELETE /v1/datasets/{name}`
+   */
+  async deleteDataset(name: string, options?: RequestOptions): Promise<void> {
+    await this.transport.json({ method: "DELETE", path: `/v1/datasets/${encodePathParam(name, "name")}` }, options);
+  }
+
+  /**
    * Soft-delete a registered environment
    *
    * `DELETE /v1/environments/{id}`

@@ -363,6 +363,13 @@ impl Datasets<'_> {
         get(self.c, Req::get(format!("/v1/datasets/{}", seg(name)))).await
     }
 
+    /// Delete a dataset and its versions (`409` while referenced by runs, evals, sources, or active imports).
+    pub async fn delete(&self, name: &str) -> Result<()> {
+        check_path_param("dataset name", name)?;
+        let req = Req::new(Method::DELETE, format!("/v1/datasets/{}", seg(name)));
+        self.c.t().send(&req).await.map(drop)
+    }
+
     /// Record count of the dataset's latest version.
     pub async fn count(&self, name: &str) -> Result<i64> {
         Ok(self.get(name).await?.record_count)
@@ -1001,10 +1008,6 @@ impl Client {
         };
         for (k, v) in &ticket.headers {
             req.headers.push((k.to_ascii_lowercase(), v.clone()));
-        }
-        if !req.headers.iter().any(|(k, _)| k == "content-type") {
-            req.headers
-                .push(("content-type".into(), "application/octet-stream".into()));
         }
         self.t().send(&req).await?;
         Ok(ticket)

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -18,10 +19,21 @@ import stat
 import time
 import urllib.parse
 import warnings
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    _msvcrt = None  # type: ignore[assignment]
 
 from ._errors import GradConfigError
 
@@ -165,6 +177,83 @@ def oauth_needs_refresh(
         return True
     current = time.time() if now is None else now
     return exp <= current + leeway
+
+
+def oauth_lock_path(path: Path) -> Path:
+    """Sibling OS lockfile path for cross-process OAuth refresh coordination."""
+    return Path(f"{path}.lock")
+
+
+@contextlib.contextmanager
+def oauth_config_lock(path: Path | None) -> Iterator[None]:
+    """Acquire an exclusive cross-process OS file lock on ``<path>.lock``.
+
+    The lockfile is intentionally never unlinked so concurrent processes always
+    synchronize on the same inode.
+    """
+    if path is None:
+        yield
+        return
+    parent = path.parent
+    if not parent.exists():
+        parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(parent, 0o700)
+    lock_path = oauth_lock_path(path)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            locked = True
+        elif _msvcrt is not None:  # pragma: no cover - Windows
+            os.lseek(fd, 0, os.SEEK_SET)
+            while True:
+                try:
+                    _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            try:
+                if _fcntl is not None:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                elif _msvcrt is not None:  # pragma: no cover - Windows
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def load_oauth_tokens(path: Path, profile: str) -> tuple[str | None, str | None, str | None]:
+    """Read ``(access_token, refresh_token, expires_at)`` for ``profile`` from disk."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, OSError):
+        return (None, None, None)
+    if not raw.strip():
+        return (None, None, None)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return (None, None, None)
+    if not isinstance(data, dict):
+        return (None, None, None)
+    profiles = data.get("profiles")
+    if not isinstance(profiles, dict):
+        return (None, None, None)
+    entry = profiles.get(profile)
+    if not isinstance(entry, dict):
+        return (None, None, None)
+    return (
+        _opt_str(entry, "access_token"),
+        _opt_str(entry, "refresh_token"),
+        _opt_str(entry, "expires_at"),
+    )
 
 
 def save_oauth_tokens(

@@ -5876,3 +5876,66 @@ fn unified_runs_get_watch_and_stop_auto_dispatch_runs_and_trainers() {
     expect(&r, 2);
     assert!(r.stderr.contains("interactive trainers"), "{}", r.stderr);
 }
+
+#[test]
+fn datasets_delete_and_s3_403_has_no_bogus_scope_hint() {
+    let srv = MockServer::start(|r| {
+        match (r.method.as_str(), r.path()) {
+        ("DELETE", "/v1/datasets/ephemeral") => Reply::bytes(204, vec![], vec![]),
+        ("DELETE", "/v1/datasets/busy-ds") => {
+            Reply::problem(409, "dataset_in_use", "Dataset 'busy-ds' is referenced by run_1.")
+        }
+        ("POST", "/v1/uploads") => Reply::json(
+            201,
+            json!({
+                "upload_id": "up_s3_fail",
+                "method": "PUT",
+                "url": "/s3-presigned/up_s3_fail?X-Amz-Signature=deadbeef",
+                "headers": {},
+                "expires_at": "2030-01-01T00:00:00Z"
+            }),
+        ),
+        ("PUT", "/s3-presigned/up_s3_fail") => Reply::bytes(
+            403,
+            vec![("content-type", "application/xml".into())],
+            b"<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match.</Message></Error>".to_vec(),
+        ),
+        _ => Reply::problem(404, "dataset_not_found", "Dataset not found."),
+    }
+    });
+    let sb = Sandbox::new("datasets-delete-and-s3-403");
+    let u = Some(srv.url.as_str());
+
+    // 1. `grad datasets delete ephemeral --json` succeeds.
+    let r = run(sb.grad(u), &["datasets", "delete", "ephemeral", "--json"]);
+    expect(&r, 0);
+    assert_eq!(
+        r.json()["data"],
+        json!({"name": "ephemeral", "deleted": true})
+    );
+
+    // 2. `grad datasets rm busy-ds` surfaces 409 conflict with exit code 5.
+    let r = run(sb.grad(u), &["datasets", "rm", "busy-ds"]);
+    expect(&r, 5);
+    assert!(r.stderr.contains("run_1"), "{}", r.stderr);
+
+    // 3. Presigned S3 403 XML during `grad import` does NOT show the bogus API-key scope hint
+    //    and does NOT exit with EXIT_AUTH (3).
+    let file = sb.path("sample.jsonl");
+    std::fs::write(&file, "{\"messages\":[]}\n").unwrap();
+    let r = run(
+        sb.grad(u),
+        &["import", file.to_str().unwrap(), "--dataset", "s3-test"],
+    );
+    expect(&r, 1);
+    assert!(
+        r.stderr.contains("SignatureDoesNotMatch"),
+        "expected S3 error code in stderr: {}",
+        r.stderr
+    );
+    assert!(
+        !r.stderr.contains("grad keys create --scopes"),
+        "must not emit API-key scope hint on S3 403: {}",
+        r.stderr
+    );
+}

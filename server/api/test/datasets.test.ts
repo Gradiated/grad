@@ -704,9 +704,8 @@ describe("datasets, uploads and imports", () => {
     }
     const failed = await t.json(`/v1/imports/${imp.body.id}`);
     expect(failed.body).toMatchObject({ status: "failed" });
-    expect((await t.json("/v1/datasets/prefs")).body).toMatchObject({
-      version: 0,
-    });
+    // Failed initial import cleans up the empty v0 dataset rather than leaving a zombie.
+    expect((await t.json("/v1/datasets/prefs")).status).toBe(404);
 
     const second = await t.json<{ id: string }>("/v1/datasets/prefs/imports", {
       body: { source: { kind: "hf", repo: "org/name" } },

@@ -39,7 +39,10 @@ from ._config import (
     ResolvedConfig,
     format_rfc3339,
     is_loopback,
+    load_oauth_tokens,
+    oauth_config_lock,
     oauth_needs_refresh,
+    parse_rfc3339,
     save_oauth_tokens,
 )
 from ._errors import (
@@ -215,122 +218,156 @@ class Transport:
             ):
                 return self._oauth_access_token
 
-            endpoint = self._oauth_token_endpoint
-            refresh_token = self._oauth_refresh_token
-            if not endpoint or not refresh_token:
-                raise AuthenticationError(
-                    status=401,
-                    code="oauth_refresh_failed",
-                    title="OAuth refresh failed",
-                    detail="OAuth session cannot be refreshed (missing refresh_token or token_endpoint).",
-                    request_id=None,
-                    method="POST",
-                    url=endpoint or self.base_url,
-                    hint="Run `grad login` to sign in again.",
+            with oauth_config_lock(self._oauth_config_path):
+                if self._oauth_config_path is not None:
+                    disk_at, disk_rt, disk_exp = load_oauth_tokens(self._oauth_config_path, self._oauth_profile)
+                    now = self.clock.wall_time()
+                    if disk_at and (failed_token is None or disk_at != failed_token):
+                        disk_fresh = not oauth_needs_refresh(disk_at, disk_exp, now=now)
+                        disk_exp_epoch = parse_rfc3339(disk_exp)
+                        disk_rotated_usable = (
+                            bool(disk_rt)
+                            and disk_rt != self._oauth_refresh_token
+                            and (disk_exp_epoch is None or disk_exp_epoch > now)
+                        )
+                        if disk_fresh or disk_rotated_usable:
+                            self._oauth_access_token = disk_at
+                            if disk_rt:
+                                self._oauth_refresh_token = disk_rt
+                            self._oauth_expires_at = disk_exp
+                            return disk_at
+                    if disk_rt and disk_rt != self._oauth_refresh_token:
+                        self._oauth_refresh_token = disk_rt
+                        if disk_at:
+                            self._oauth_access_token = disk_at
+                        self._oauth_expires_at = disk_exp
+
+                endpoint = self._oauth_token_endpoint
+                refresh_token = self._oauth_refresh_token
+                if not endpoint or not refresh_token:
+                    raise AuthenticationError(
+                        status=401,
+                        code="oauth_refresh_failed",
+                        title="OAuth refresh failed",
+                        detail="OAuth session cannot be refreshed (missing refresh_token or token_endpoint).",
+                        request_id=None,
+                        method="POST",
+                        url=endpoint or self.base_url,
+                        hint="Run `grad login` to sign in again.",
+                    )
+
+                form: list[tuple[str, str]] = [
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh_token),
+                    ("client_id", self._oauth_client_id),
+                ]
+                if self._oauth_resource:
+                    form.append(("resource", self._oauth_resource))
+                body = urllib.parse.urlencode(form).encode("utf-8")
+                hdrs = {
+                    "User-Agent": USER_AGENT,
+                    "Accept": "application/json",
+                    "Accept-Encoding": "identity",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                }
+                req = self.http.build_request(
+                    "POST",
+                    endpoint,
+                    headers=hdrs,
+                    content=body,
+                    timeout=httpx.Timeout(min(30.0, self.timeout)),
                 )
-
-            form: list[tuple[str, str]] = [
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh_token),
-                ("client_id", self._oauth_client_id),
-            ]
-            if self._oauth_resource:
-                form.append(("resource", self._oauth_resource))
-            body = urllib.parse.urlencode(form).encode("utf-8")
-            hdrs = {
-                "User-Agent": USER_AGENT,
-                "Accept": "application/json",
-                "Accept-Encoding": "identity",
-                "Content-Type": "application/x-www-form-urlencoded",
-            }
-            req = self.http.build_request("POST", endpoint, headers=hdrs, content=body, timeout=httpx.Timeout(min(30.0, self.timeout)))
-            try:
-                resp = self.http.send(req)
-            except httpx.TransportError as exc:
-                raise self.connection_error("POST", endpoint, exc) from exc
-            try:
-                raw = resp.read()
-            except httpx.TransportError as exc:
-                raise self.connection_error("POST", endpoint, exc) from exc
-            finally:
-                resp.close()
-
-            if not resp.is_success:
-                err_code = "oauth_refresh_failed"
-                detail = f"OAuth token refresh failed (HTTP {resp.status_code})."
                 try:
-                    err_obj = json.loads(raw.decode("utf-8-sig"))
-                except ValueError:
-                    err_obj = None
-                if isinstance(err_obj, dict):
-                    oauth_err = err_obj.get("error")
-                    oauth_desc = err_obj.get("error_description")
-                    if isinstance(oauth_err, str) and oauth_err:
-                        err_code = oauth_err
-                        detail = f"OAuth token refresh rejected ({oauth_err}: {oauth_desc})" if isinstance(oauth_desc, str) and oauth_desc else f"OAuth token refresh rejected ({oauth_err})"
-                raise AuthenticationError(
-                    status=resp.status_code,
-                    code=err_code,
-                    title="OAuth refresh failed",
-                    detail=detail,
-                    request_id=resp.headers.get("x-request-id"),
-                    method="POST",
-                    url=endpoint,
-                    headers=resp.headers,
-                    body=err_obj if err_obj is not None else raw.decode("utf-8", errors="replace"),
-                    hint="Session expired or revoked. Run `grad login` to sign in again.",
-                )
+                    resp = self.http.send(req)
+                except httpx.TransportError as exc:
+                    raise self.connection_error("POST", endpoint, exc) from exc
+                try:
+                    raw = resp.read()
+                except httpx.TransportError as exc:
+                    raise self.connection_error("POST", endpoint, exc) from exc
+                finally:
+                    resp.close()
 
-            try:
-                payload = json.loads(raw.decode("utf-8-sig"))
-            except ValueError as exc:
-                raise InvalidResponseError(
-                    f"OAuth token refresh at {endpoint} returned invalid JSON: {exc}",
-                    method="POST",
-                    url=endpoint,
-                    status=resp.status_code,
-                    request_id=resp.headers.get("x-request-id"),
-                ) from None
+                if not resp.is_success:
+                    err_code = "oauth_refresh_failed"
+                    detail = f"OAuth token refresh failed (HTTP {resp.status_code})."
+                    try:
+                        err_obj = json.loads(raw.decode("utf-8-sig"))
+                    except ValueError:
+                        err_obj = None
+                    if isinstance(err_obj, dict):
+                        oauth_err = err_obj.get("error")
+                        oauth_desc = err_obj.get("error_description")
+                        if isinstance(oauth_err, str) and oauth_err:
+                            err_code = oauth_err
+                            detail = (
+                                f"OAuth token refresh rejected ({oauth_err}: {oauth_desc})"
+                                if isinstance(oauth_desc, str) and oauth_desc
+                                else f"OAuth token refresh rejected ({oauth_err})"
+                            )
+                    raise AuthenticationError(
+                        status=resp.status_code,
+                        code=err_code,
+                        title="OAuth refresh failed",
+                        detail=detail,
+                        request_id=resp.headers.get("x-request-id"),
+                        method="POST",
+                        url=endpoint,
+                        headers=resp.headers,
+                        body=err_obj if err_obj is not None else raw.decode("utf-8", errors="replace"),
+                        hint="Session expired or revoked. Run `grad login` to sign in again.",
+                    )
 
-            access = payload.get("access_token") if isinstance(payload, dict) else None
-            if not isinstance(access, str) or not access.strip():
-                raise AuthenticationError(
-                    status=resp.status_code,
-                    code="oauth_refresh_failed",
-                    title="OAuth refresh failed",
-                    detail="OAuth server returned an empty access_token during refresh.",
-                    request_id=resp.headers.get("x-request-id"),
-                    method="POST",
-                    url=endpoint,
-                    hint="Run `grad login` to sign in again.",
-                )
-            access = access.strip()
+                try:
+                    payload = json.loads(raw.decode("utf-8-sig"))
+                except ValueError as exc:
+                    raise InvalidResponseError(
+                        f"OAuth token refresh at {endpoint} returned invalid JSON: {exc}",
+                        method="POST",
+                        url=endpoint,
+                        status=resp.status_code,
+                        request_id=resp.headers.get("x-request-id"),
+                    ) from None
 
-            rotated = payload.get("refresh_token") if isinstance(payload, dict) else None
-            new_refresh = rotated.strip() if isinstance(rotated, str) and rotated.strip() else None
-            if new_refresh:
-                self._oauth_refresh_token = new_refresh
+                access = payload.get("access_token") if isinstance(payload, dict) else None
+                if not isinstance(access, str) or not access.strip():
+                    raise AuthenticationError(
+                        status=resp.status_code,
+                        code="oauth_refresh_failed",
+                        title="OAuth refresh failed",
+                        detail="OAuth server returned an empty access_token during refresh.",
+                        request_id=resp.headers.get("x-request-id"),
+                        method="POST",
+                        url=endpoint,
+                        hint="Run `grad login` to sign in again.",
+                    )
+                access = access.strip()
 
-            expires_in = payload.get("expires_in") if isinstance(payload, dict) else None
-            new_expires_at: str | None = None
-            if isinstance(expires_in, (int, float)) and not isinstance(expires_in, bool) and expires_in > 0:
-                new_expires_at = format_rfc3339(self.clock.wall_time() + float(expires_in))
+                rotated = payload.get("refresh_token") if isinstance(payload, dict) else None
+                new_refresh = rotated.strip() if isinstance(rotated, str) and rotated.strip() else None
+                if new_refresh:
+                    self._oauth_refresh_token = new_refresh
 
-            scope = payload.get("scope") if isinstance(payload, dict) else None
-            new_scope = scope.strip() if isinstance(scope, str) and scope.strip() else None
+                expires_in = payload.get("expires_in") if isinstance(payload, dict) else None
+                new_expires_at: str | None = None
+                if isinstance(expires_in, (int, float)) and not isinstance(expires_in, bool) and expires_in > 0:
+                    new_expires_at = format_rfc3339(self.clock.wall_time() + float(expires_in))
 
-            self._oauth_access_token = access
-            self._oauth_expires_at = new_expires_at
-            if self._oauth_config_path is not None:
-                save_oauth_tokens(
-                    self._oauth_config_path,
-                    self._oauth_profile,
-                    access_token=access,
-                    refresh_token=new_refresh,
-                    expires_at=new_expires_at,
-                    oauth_scope=new_scope,
-                )
-            return access
+                scope = payload.get("scope") if isinstance(payload, dict) else None
+                new_scope = scope.strip() if isinstance(scope, str) and scope.strip() else None
+
+                self._oauth_access_token = access
+                self._oauth_expires_at = new_expires_at
+                if self._oauth_config_path is not None:
+                    save_oauth_tokens(
+                        self._oauth_config_path,
+                        self._oauth_profile,
+                        access_token=access,
+                        refresh_token=new_refresh,
+                        expires_at=new_expires_at,
+                        oauth_scope=new_scope,
+                    )
+                return access
 
     def _headers(
         self,

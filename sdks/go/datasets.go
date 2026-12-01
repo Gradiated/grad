@@ -115,6 +115,20 @@ func (s *DatasetsService) Get(ctx context.Context, name string) (*Dataset, error
 	return s.c.dataset(d), nil
 }
 
+// Delete deletes a dataset and its versions (ConflictError while referenced).
+func (s *DatasetsService) Delete(ctx context.Context, name string) error {
+	api, err := s.c.api()
+	if err != nil {
+		return err
+	}
+	return api.DeleteDataset(ctx, name)
+}
+
+// Delete deletes this dataset and its versions (ConflictError while referenced).
+func (d *Dataset) Delete(ctx context.Context) error {
+	return d.c.Datasets.Delete(ctx, d.Name)
+}
+
 // Count returns the record count of a dataset's latest version.
 func (s *DatasetsService) Count(ctx context.Context, name string) (int, error) {
 	d, err := s.Get(ctx, name)

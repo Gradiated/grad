@@ -395,3 +395,101 @@ func TestOAuth401RetryOnceAndConcurrentDeduplication(t *testing.T) {
 		t.Fatalf("want AuthenticationError(invalid_grant), got %v", err)
 	}
 }
+
+func TestOAuthCrossClientFlockPreventsRefreshTokenReuse(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	var mu sync.Mutex
+	usedRTs := map[string]bool{}
+	revoked := false
+	refreshCount := 0
+	apiCalls := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			_ = r.ParseForm()
+			rt := r.FormValue("refresh_token")
+			mu.Lock()
+			if usedRTs[rt] || revoked {
+				revoked = true
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"refresh token reuse detected"}`))
+				return
+			}
+			usedRTs[rt] = true
+			refreshCount++
+			mu.Unlock()
+			time.Sleep(100 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"at_v2","refresh_token":"rt_v2","expires_in":3600}`))
+			return
+		}
+		mu.Lock()
+		isRevoked := revoked
+		apiCalls++
+		mu.Unlock()
+		if isRevoked || r.Header.Get("Authorization") != "Bearer at_v2" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"code":"unauthorized"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	writeOAuthConfig(t, cfgPath, map[string]any{
+		"profiles": map[string]any{
+			"default": map[string]any{
+				"base_url":       srv.URL,
+				"access_token":   "at_v1",
+				"refresh_token":  "rt_v1",
+				"expires_at":     now.Add(-10 * time.Second).Format(time.RFC3339),
+				"token_endpoint": srv.URL + "/oauth/token",
+			},
+		},
+	})
+
+	// Three independent clients sharing the same config.json race to refresh.
+	const clients = 3
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, clients)
+	for range clients {
+		c := grad.NewClient(
+			grad.WithConfigFile(cfgPath),
+			grad.WithEnv(func(string) string { return "" }),
+			grad.WithClock(func() time.Time { return now }),
+		)
+		wg.Add(1)
+		go func(cl *grad.Client) {
+			defer wg.Done()
+			<-start
+			if _, err := cl.Models.List(ctx); err != nil {
+				errs <- err
+			}
+		}(c)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent client failed: %v", err)
+	}
+	if revoked {
+		t.Fatal("refresh token reuse was triggered across clients")
+	}
+	if refreshCount != 1 {
+		t.Fatalf("expected 1 refresh across %d clients, got %d", clients, refreshCount)
+	}
+	if apiCalls != clients {
+		t.Fatalf("expected %d API calls, got %d", clients, apiCalls)
+	}
+	if _, err := os.Stat(cfgPath + ".lock"); err != nil {
+		t.Fatalf("expected sibling lockfile %s.lock to exist: %v", cfgPath, err)
+	}
+}

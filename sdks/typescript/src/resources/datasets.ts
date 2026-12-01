@@ -141,6 +141,11 @@ export class Dataset {
     return this;
   }
 
+  /** Deletes this dataset and its versions (409 ConflictError while referenced). */
+  async delete(options?: RequestOptions): Promise<void> {
+    await this.#core.api.deleteDataset(this.name, options);
+  }
+
   /** Current record count (refreshes from the server). */
   async count(options?: RequestOptions): Promise<number> {
     await this.refresh(options);
@@ -491,6 +496,11 @@ export class DatasetsResource {
 
   async get(name: string, options?: RequestOptions): Promise<Dataset> {
     return new Dataset(this.core, await this.core.api.getDataset(name, options));
+  }
+
+  /** Deletes a dataset and its versions (409 ConflictError while referenced). */
+  async delete(name: DatasetRef, options?: RequestOptions): Promise<void> {
+    await this.core.api.deleteDataset(datasetName(name), options);
   }
 
   /** Record count of the dataset's latest version. */

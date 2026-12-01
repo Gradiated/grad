@@ -352,7 +352,8 @@ impl Transport {
         }
     }
 
-    async fn problem(&self, resp: reqwest::Response, method: &Method, url: &Url) -> Error {
+    async fn problem(&self, resp: reqwest::Response, req: &Req, url: &Url) -> Error {
+        let method = &req.method;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         let header_rid = headers
@@ -372,15 +373,27 @@ impl Transport {
             .ok()
             .and_then(|s| s.canonical_reason())
             .unwrap_or("error");
-        let mut detail = field("detail").unwrap_or_else(|| {
-            let t = text.trim();
-            if t.is_empty() || obj.is_some() {
-                reason.to_string()
-            } else {
-                t.chars().take(500).collect()
+        let s3_xml = parse_s3_xml_error(&text);
+        let external_storage = !req.auth
+            && (s3_xml.is_some()
+                || (obj.is_none()
+                    && (req.absolute || self.base.as_ref().is_some_and(|b| !same_origin(b, url)))));
+        let mut detail = if let Some((s3_code, s3_msg)) = &s3_xml {
+            match s3_msg {
+                Some(m) => format!("{}: {}", s3_code, m),
+                None => s3_code.clone(),
             }
-        });
-        if status == 401 {
+        } else {
+            field("detail").unwrap_or_else(|| {
+                let t = text.trim();
+                if t.is_empty() || obj.is_some() {
+                    reason.to_string()
+                } else {
+                    t.chars().take(500).collect()
+                }
+            })
+        };
+        if status == 401 && req.auth {
             if self.api_key.is_none() {
                 detail.push_str(" No API key was sent: set GRADIATED_API_KEY, pass --api-key, or run `grad login`.");
             }
@@ -388,7 +401,15 @@ impl Transport {
                 detail.push_str(&format!(" Note: {}.", h));
             }
         }
-        let mut code = field("code").unwrap_or_else(|| format!("http_{}", status));
+        let mut code = if external_storage {
+            if *method == Method::PUT {
+                "storage_upload_failed".into()
+            } else {
+                "storage_error".into()
+            }
+        } else {
+            field("code").unwrap_or_else(|| format!("http_{}", status))
+        };
         if is_cloud_bare_404(status, obj, url) {
             code = "cloud_training_unavailable".into();
             detail = crate::error::CLOUD_TRAINING_UNAVAILABLE.into();
@@ -398,10 +419,15 @@ impl Transport {
                 detail.push_str(hint);
             }
         }
+        let title = if external_storage {
+            "Storage error".to_string()
+        } else {
+            field("title").unwrap_or_else(|| reason.to_string())
+        };
         let body = ApiErrorBody {
             status,
             code,
-            title: field("title").unwrap_or_else(|| reason.to_string()),
+            title,
             detail,
             request_id: field("request_id").or(header_rid),
             errors: obj.and_then(|o| o.get("errors")).cloned(),
@@ -434,7 +460,7 @@ impl Transport {
                             .and_then(|v| v.to_str().ok())
                             .and_then(|loc| url.join(loc).ok());
                         let Some(target) = target else {
-                            return Err(self.problem(resp, &method, &url).await);
+                            return Err(self.problem(resp, req, &url).await);
                         };
                         let refuse = |reason: &str| Error::Redirect {
                             method: method.to_string(),
@@ -455,7 +481,7 @@ impl Transport {
                         url = target;
                         continue;
                     }
-                    let err = self.problem(resp, &method, &url).await;
+                    let err = self.problem(resp, req, &url).await;
                     let ra = err.api().and_then(|b| b.retry_after);
                     // 429 queue_limit is the workspace's queued-jobs cap, not rate limiting.
                     let capped = matches!(err, Error::QueueLimit(_));
@@ -582,6 +608,25 @@ fn code_hint(code: &str) -> Option<&'static str> {
         "sample_only_trainer" => Some("This session was opened in mode='sample'; open a training session with client.trainers().create(...) to run training ops."),
         _ => None,
     }
+}
+
+/// Extract `<Code>` and `<Message>` from an S3-compatible XML error body.
+fn parse_s3_xml_error(body: &str) -> Option<(String, Option<String>)> {
+    let trimmed = body.trim();
+    if !trimmed.contains("<Error") || !trimmed.contains("<Code>") {
+        return None;
+    }
+    let tag = |name: &str| -> Option<String> {
+        let open = format!("<{}>", name);
+        let close = format!("</{}>", name);
+        let start = trimmed.find(&open)? + open.len();
+        let end = trimmed[start..].find(&close)?;
+        let value = trimmed[start..start + end].trim();
+        (!value.is_empty()).then(|| value.to_string())
+    };
+    let code = tag("Code")?;
+    let message = tag("Message");
+    Some((code, message))
 }
 
 /// Gradiated Cloud doesn't route grad's `/v1` API yet: its bare 404 (no problem `code`) means

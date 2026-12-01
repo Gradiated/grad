@@ -278,6 +278,7 @@ impl Error {
     pub(crate) fn from_status(body: ApiErrorBody) -> Self {
         let body = Box::new(body);
         match (body.status, body.code.as_str()) {
+            (_, "storage_upload_failed" | "storage_error") => Error::Api(body),
             (_, "inference_unavailable") => Error::InferenceUnavailable(body),
             (429, "queue_limit") => Error::QueueLimit(body),
             (_, "cloud_training_unavailable") => Error::FeatureUnavailable(body),

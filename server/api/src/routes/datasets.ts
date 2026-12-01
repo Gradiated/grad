@@ -118,6 +118,30 @@ export const registerDatasetRoutes = (
 
   app.openapi(
     createRoute({
+      method: "delete",
+      path: "/v1/datasets/{name}",
+      operationId: "deleteDataset",
+      summary:
+        "Delete a dataset and its versions (409 while referenced by runs, evals, sources, or active imports)",
+      tags,
+      request: { params: NameParamSchema },
+      responses: {
+        204: { description: "Deleted." },
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      await services.datasets.delete(
+        workspaceOf(c, "datasets:write"),
+        c.req.valid("param").name,
+      );
+
+      return c.body(null, 204);
+    },
+  );
+
+  app.openapi(
+    createRoute({
       method: "post",
       path: "/v1/datasets/{name}/records",
       operationId: "pushDatasetRecords",

@@ -263,4 +263,105 @@ describe("OAuth 2.1 profile resolution and auto-refresh", () => {
     const bad = new Grad({ profile: "nope", configPath: cfgPath, fetch: async () => new Response() });
     await expect(bad.models.list()).rejects.toBeInstanceOf(GradUsageError);
   });
+
+  it("serializes concurrent refreshes across independent clients via sibling lockfile and adopts disk tokens", async () => {
+    const nowMs = Date.parse("2026-11-30T12:00:00Z");
+    await writeConfig({
+      profiles: {
+        default: oauthProfile({
+          access_token: "at_v1",
+          refresh_token: "rt_v1",
+          expires_at: isoAt(nowMs - 10_000),
+        }),
+      },
+    });
+
+    const usedRts = new Set<string>();
+    let refreshCount = 0;
+    let revoked = false;
+    const strictFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === "https://auth.test/oauth/token") {
+        const form = new URLSearchParams(String(init?.body ?? ""));
+        const rt = form.get("refresh_token") ?? "";
+        if (usedRts.has(rt) || revoked) {
+          revoked = true;
+          return new Response(
+            JSON.stringify({ error: "invalid_grant", error_description: "refresh token reuse detected" }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        }
+        usedRts.add(rt);
+        refreshCount += 1;
+        await new Promise((r) => setTimeout(r, 80));
+        return new Response(
+          JSON.stringify({ access_token: "at_v2", refresh_token: "rt_v2", expires_in: 3600 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      const auth = new Headers(init?.headers).get("authorization");
+      if (revoked || auth !== "Bearer at_v2") {
+        return new Response(JSON.stringify({ code: "unauthorized" }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const clientA = new Grad({ configPath: cfgPath, now: () => nowMs, fetch: strictFetch });
+    const clientB = new Grad({ configPath: cfgPath, now: () => nowMs, fetch: strictFetch });
+    const clientC = new Grad({ configPath: cfgPath, now: () => nowMs, fetch: strictFetch });
+
+    const results = await Promise.all([clientA.models.list(), clientB.models.list(), clientC.models.list()]);
+    expect(results).toHaveLength(3);
+    expect(revoked).toBe(false);
+    expect(refreshCount).toBe(1);
+
+    // If a client holds stale rt_v1 in memory and disk already rotated to expired (at_v2, rt_v2),
+    // it adopts rt_v2 from disk before POSTing so rt_v1 is never replayed.
+    const clientStale = new Grad({ configPath: cfgPath, now: () => nowMs + 7_200_000, fetch: strictFetch });
+    // Force clientStale to resolve config while config still has rt_v1, then simulate another process rotating to rt_v2.
+    await writeConfig({
+      profiles: {
+        default: oauthProfile({
+          access_token: "at_old",
+          refresh_token: "rt_old",
+          expires_at: isoAt(nowMs + 7_200_000 - 10_000),
+        }),
+      },
+    });
+    const observedRts: string[] = [];
+    const clientAdopt = new Grad({
+      configPath: cfgPath,
+      now: () => nowMs + 7_200_000,
+      fetch: async (input, init) => {
+        if (String(input) === "https://auth.test/oauth/token") {
+          const rt = new URLSearchParams(String(init?.body ?? "")).get("refresh_token") ?? "";
+          observedRts.push(rt);
+          return new Response(
+            JSON.stringify({ access_token: "at_v3", refresh_token: "rt_v3", expires_in: 3600 }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await clientAdopt.config();
+    await writeConfig({
+      profiles: {
+        default: oauthProfile({
+          access_token: "at_mid_expired",
+          refresh_token: "rt_mid",
+          expires_at: isoAt(nowMs + 7_200_000 - 5_000),
+        }),
+      },
+    });
+    await clientAdopt.models.list();
+    expect(observedRts).toEqual(["rt_mid"]);
+    void clientStale;
+  });
 });

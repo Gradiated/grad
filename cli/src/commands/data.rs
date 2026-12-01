@@ -235,6 +235,12 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             out.line(format!("✓ Created dataset {}", d.name));
             out.done(&d)
         }
+        DatasetsCmd::Delete { name } => {
+            let c = ctx.client().await?;
+            c.datasets().delete(&name).await?;
+            out.line(format!("✓ Deleted dataset {}", name));
+            out.done(&serde_json::json!({ "name": name, "deleted": true }))
+        }
         DatasetsCmd::Push {
             name,
             file,

@@ -4,6 +4,8 @@ import { GradUsageError } from "./errors.js";
 export const DEFAULT_BASE_URL = "https://api.gradiated.com";
 export const DEFAULT_OAUTH_CLIENT_ID = "grad-cli";
 export const OAUTH_REFRESH_LEEWAY_MS = 60_000;
+const OAUTH_LOCK_STALE_MS = 30_000;
+const OAUTH_LOCK_TIMEOUT_MS = 60_000;
 
 export interface ProfileConfig {
   baseURL?: string | undefined;
@@ -110,6 +112,87 @@ export const loadProfile = async (
     ...(oauthResource !== undefined ? { oauthResource } : {}),
     ...(oauthScope !== undefined ? { oauthScope } : {}),
   };
+};
+
+const isPidAlive = (pid: number): boolean => {
+  const proc = (globalThis as { process?: { kill?: (p: number, sig: number) => void } }).process;
+  if (!proc?.kill || !Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    proc.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: string }).code !== "ESRCH";
+  }
+};
+
+/**
+ * Runs `fn` while holding an exclusive cross-process sibling lockfile next to
+ * `path` (`<path>.refresh.lock`, mode 0600, atomic `O_CREAT|O_EXCL`). Recovers
+ * locks left by dead PIDs or older than 30 s. No-op outside Node.
+ */
+export const withOAuthConfigLock = async <T>(
+  path: string | undefined,
+  fn: () => Promise<T>,
+): Promise<T> => {
+  if (!path || !isNode()) return fn();
+  const fs = await import("node:fs/promises");
+  const nodePath = await import("node:path");
+
+  const dir = nodePath.dirname(path);
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+
+  const lockPath = `${path}.refresh.lock`;
+  const pid = (globalThis as { process?: { pid?: number } }).process?.pid ?? 0;
+  const deadline = Date.now() + OAUTH_LOCK_TIMEOUT_MS;
+  let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+
+  while (handle === undefined) {
+    try {
+      handle = await fs.open(lockPath, "wx", 0o600);
+      await handle.writeFile(JSON.stringify({ pid, createdAt: Date.now() }), "utf8");
+      await handle.sync().catch(() => undefined);
+    } catch (error) {
+      if ((error as { code?: string }).code !== "EEXIST") {
+        throw new GradUsageError(
+          `Could not lock ${lockPath}: ${(error as Error).message}`,
+          "config_unwritable",
+        );
+      }
+      if (Date.now() >= deadline) {
+        throw new GradUsageError(
+          `Timed out waiting for OAuth refresh lock ${lockPath}.`,
+          "config_locked",
+        );
+      }
+      let stale = false;
+      try {
+        const [raw, stat] = await Promise.all([fs.readFile(lockPath, "utf8"), fs.stat(lockPath)]);
+        const ageMs = Date.now() - stat.mtimeMs;
+        if (ageMs >= OAUTH_LOCK_STALE_MS) {
+          stale = true;
+        } else if (raw.trim() !== "") {
+          const parsed = JSON.parse(raw) as { pid?: unknown };
+          if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
+            stale = true;
+          }
+        }
+      } catch {
+        // Lock disappeared or is mid-write; retry after a short pause.
+      }
+      if (stale) {
+        await fs.unlink(lockPath).catch(() => undefined);
+        continue;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    await handle.close().catch(() => undefined);
+    await fs.unlink(lockPath).catch(() => undefined);
+  }
 };
 
 /**
