@@ -40,40 +40,6 @@ export const EnvironmentTaskMetaSchema = z
 
 export type EnvironmentTaskMeta = z.infer<typeof EnvironmentTaskMetaSchema>;
 
-export const SANDBOX_DRIVERS = [
-  "auto",
-  "docker",
-  "kubernetes",
-  "firecracker",
-] as const;
-
-export const RemoteEnvironmentOptionsSchema = z
-  .strictObject({
-    driver: z.enum(SANDBOX_DRIVERS).optional().openapi({
-      description:
-        "Sandbox daemon driver (`auto`, `docker`, `kubernetes`, `firecracker`).",
-    }),
-    max_turns: z.number().int().min(1).max(256).optional().openapi({
-      description: "Maximum multi-turn tool iterations per task rollout.",
-    }),
-    tools: z.enum(["coding", "bash"]).optional().openapi({
-      description:
-        "Built-in agent tool profile: `coding` (bash + file/search tools) or `bash` only.",
-    }),
-    harness_cmd: z.string().min(1).max(4000).optional().openapi({
-      description:
-        "Optional external agent harness command executed inside the sandbox instead of the built-in tool loop.",
-    }),
-    timeout_s: z.number().int().min(1).max(86_400).optional().openapi({
-      description: "Per-task rollout timeout override in seconds.",
-    }),
-  })
-  .openapi("RemoteEnvironmentOptions");
-
-export type RemoteEnvironmentOptions = z.infer<
-  typeof RemoteEnvironmentOptionsSchema
->;
-
 export const CreateEnvironmentRequestSchema = z
   .strictObject({
     name: SlugSchema.openapi({

@@ -117,18 +117,6 @@ spec:
             {{- with .Values.evals.inferenceBaseUrl }}
             - {name: GRAD_INFERENCE_BASE_URL, value: {{ . | quote }}}
             {{- end }}
-            {{- $sandboxUrl := "" }}
-            {{- if .Values.sandboxd.enabled }}
-            {{- $sandboxUrl = printf "http://%s-sandboxd:%v" (include "grad.fullname" .) .Values.sandboxd.service.port }}
-            {{- else if .Values.sandboxd.externalUrl }}
-            {{- $sandboxUrl = .Values.sandboxd.externalUrl }}
-            {{- end }}
-            {{- with $sandboxUrl }}
-            - {name: GRAD_SANDBOX_URL, value: {{ . | quote }}}
-            {{- if $.Values.sandboxd.tokenSecretKey }}
-            {{- include "grad.secretEnv" (list $ "GRAD_SANDBOX_TOKEN" $.Values.sandboxd.tokenSecretKey true) | nindent 12 }}
-            {{- end }}
-            {{- end }}
             - {name: GRAD_WORKER_AUTOSCALING, value: {{ $autoscaling | quote }}}
             - {name: METRICS_ENABLED, value: {{ .Values.metrics.enabled | quote }}}
             {{- if .Values.metrics.enabled }}

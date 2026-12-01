@@ -235,7 +235,7 @@ async fn call(c: &Client, case: &str) -> Result<()> {
             let req = PlanEvalRequest {
                 name: model("parity-eval"),
                 models: vec!["test/tiny-qwen3".into(), ARTIFACT.into()],
-                dataset: Some("support".into()),
+                dataset: "support".into(),
                 dataset_version: Some(1),
                 rubric: Some(vec![judge(), non_empty]),
                 baseline: model("test/tiny-qwen3"),

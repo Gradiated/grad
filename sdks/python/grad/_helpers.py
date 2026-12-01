@@ -122,8 +122,6 @@ def eval_body(
     name: str | None,
     dataset: Any,
     dataset_version: int | None,
-    environment: Any = None,
-    environment_options: Mapping[str, Any] | None = None,
     rubric: Any,
     baseline: Any,
     samples: int | None,
@@ -137,19 +135,11 @@ def eval_body(
         models = [models]
     if not models:
         raise ValueError("evals need at least one model in models=[...].")
-    body: dict[str, Any] = {"models": [model_ref(m) for m in models]}
+    if dataset is None:
+        raise ValueError("evals require dataset=....")
+    body: dict[str, Any] = {"models": [model_ref(m) for m in models], "dataset": dataset_name(dataset)}
     if name is not None:
         body["name"] = check_slug(name, "eval name")
-    if dataset is not None and environment is not None:
-        raise ValueError("Pass either dataset=... or environment=..., not both.")
-    if dataset is None and environment is None:
-        raise ValueError("evals require either dataset=... or environment=....")
-    if dataset is not None:
-        body["dataset"] = dataset_name(dataset)
-    if environment is not None:
-        body["environment"] = environment_ref(environment)
-    if environment_options is not None:
-        body["environment_options"] = dict(environment_options)
     for key, value in (
         ("dataset_version", dataset_version),
         ("samples", samples),

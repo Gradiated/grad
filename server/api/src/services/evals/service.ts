@@ -42,7 +42,6 @@ import {
   invalid,
   isTransient,
   notFound,
-  unavailable,
 } from "../../errors.js";
 import { createOnce, type Created } from "../../idempotency.js";
 import { newId } from "../../ids.js";
@@ -68,7 +67,6 @@ import type {
 
 import { streamVersionGzip, writeRecordsPart } from "../dataset-records.js";
 import { datasetPartKey, type DatasetService } from "../datasets.js";
-import type { EnvironmentService } from "../environments.js";
 import {
   assertCompletion,
   fenceOf,
@@ -90,11 +88,7 @@ import { scoreUpdate } from "../record-merge.js";
 import { settleLabelledRuns } from "../router-labels.js";
 import type { UsageService } from "../usage.js";
 import { createEvalAggregator } from "./aggregate.js";
-import {
-  assertNonEmptyPlan,
-  planEvalRequest,
-  SANDBOX_UNAVAILABLE_DETAIL,
-} from "./planner.js";
+import { assertNonEmptyPlan, planEvalRequest } from "./planner.js";
 import { combineScores } from "./scoring.js";
 
 /** Outputs' score fields read at a time while an eval completes. */
@@ -331,10 +325,9 @@ export const createEvalService = (
   collaborators: {
     datasets: DatasetService;
     usage: UsageService;
-    environments?: EnvironmentService;
   },
 ): EvalService => {
-  const { datasets, usage, environments } = collaborators;
+  const { datasets, usage } = collaborators;
   const { store, clock } = deps;
 
   const load = async (workspaceId: string, id: string): Promise<EvalRecord> => {
@@ -359,28 +352,12 @@ export const createEvalService = (
     baseline: record.baseline,
     baseline_eval: record.baseline_eval,
     env: record.env,
-    ...(record.environment_id !== null
-      ? {
-          environment_id: record.environment_id,
-          environment_ref: record.environment_ref,
-          environment_options: record.environment_options,
-        }
-      : {}),
     gate: record.gate,
-    task_source:
-      record.mode === "remote_env" && record.environment_id !== null
-        ? {
-            kind: "environment",
-            dataset: record.environment_ref ?? "",
-            version: 0,
-            environment_id: record.environment_id,
-            environment_ref: record.environment_ref,
-          }
-        : {
-            kind: "dataset",
-            dataset: record.dataset_name ?? "",
-            version: record.dataset_version ?? 0,
-          },
+    task_source: {
+      kind: "dataset",
+      dataset: record.dataset_name,
+      version: record.dataset_version,
+    },
     rubric: record.rubric,
     samples: record.samples,
     temperature: record.temperature,
@@ -641,58 +618,10 @@ export const createEvalService = (
         ]),
       );
 
-    if (row.mode === "remote_env" && row.environment_id) {
-      const envRecord = await store.environments.getById(row.environment_id);
-      if (!envRecord) {
-        throw notFound("environment", row.environment_id);
-      }
-      const bundleUrl = await deps.storage.presignDownload(
-        envRecord.bundle_key,
-        3600,
-      );
-
-      return {
-        id: row.id,
-        kind: "eval",
-        attempt: row.attempt,
-        lease_seconds: row.lease_seconds,
-        lease_expires_at: row.lease_expires_at as string,
-        run: null,
-        import: null,
-        eval: {
-          id: row.id,
-          workspace_id: row.workspace_id,
-          name: row.name,
-          mode: row.mode,
-          models: row.models,
-          model_targets: inferenceModels(row.model_targets),
-          judge_targets: judgeTargetsWire(row.judge_targets),
-          rubric: row.rubric,
-          samples: row.samples,
-          temperature: row.temperature,
-          max_tokens: row.max_tokens,
-          limit: row.limit,
-          done: await store.evals.listDoneOutputs(row.id, row.samples),
-          environment_id: envRecord.id,
-          environment_ref:
-            row.environment_ref ?? `${envRecord.name}@${envRecord.version}`,
-          environment_bundle_url: bundleUrl,
-          environment_tasks: envRecord.tasks_meta,
-          environment_options: row.environment_options,
-          environment_default_spec: envRecord.default_spec,
-        },
-        price_per_million_tokens: null,
-        max_cost_usd: null,
-        dataset: null,
-        resume: null,
-        base: null,
-      };
-    }
-
     const resolved = await datasets.resolve(
       row.workspace_id,
-      row.dataset_name ?? "",
-      row.dataset_version ?? undefined,
+      row.dataset_name,
+      row.dataset_version,
     );
 
     return {
@@ -1078,9 +1007,6 @@ export const createEvalService = (
     },
   ): Promise<NewEval> => {
     if (checkpoint && evalsOnCloud(deps)) throw checkpointEvalsUnsupported();
-    if (request.environment !== undefined && !deps.sandboxConfigured) {
-      throw unavailable("sandbox_unavailable", SANDBOX_UNAVAILABLE_DETAIL);
-    }
     const plan = await planEvalRequest(
       deps,
       datasets,
@@ -1088,13 +1014,8 @@ export const createEvalService = (
       request,
       mode,
       checkpoint?.targets,
-      environments,
     );
-    if (
-      plan.mode === "eval" ||
-      plan.mode === "env" ||
-      plan.mode === "remote_env"
-    ) {
+    if (plan.mode === "eval" || plan.mode === "env") {
       assertNonEmptyPlan(plan);
     }
     // Evals, dataset.score() and env evals with judges spend on the platform's
@@ -1128,9 +1049,6 @@ export const createEvalService = (
       baseline: request.baseline ?? null,
       baseline_eval: request.baseline_eval ?? null,
       env: request.env ?? null,
-      environment_id: plan.environment?.id ?? null,
-      environment_ref: plan.environmentRef ?? null,
-      environment_options: request.environment_options ?? null,
       gate: request.gate
         ? {
             max_drop: request.gate.max_drop,
@@ -1141,9 +1059,9 @@ export const createEvalService = (
             min_detectable_drop: null,
           }
         : null,
-      dataset_id: plan.dataset?.dataset.id ?? null,
-      dataset_name: plan.dataset?.dataset.name ?? null,
-      dataset_version: plan.dataset?.version.version ?? null,
+      dataset_id: plan.dataset.dataset.id,
+      dataset_name: plan.dataset.dataset.name,
+      dataset_version: plan.dataset.version.version,
       rubric: plan.rubric,
       mode: plan.mode,
       samples: request.samples,
@@ -1272,17 +1190,7 @@ export const createEvalService = (
 
   return {
     plan: async (workspaceId, request) =>
-      (
-        await planEvalRequest(
-          deps,
-          datasets,
-          workspaceId,
-          request,
-          "eval",
-          undefined,
-          environments,
-        )
-      ).response,
+      (await planEvalRequest(deps, datasets, workspaceId, request)).response,
 
     create: (workspaceId, request, idempotency) =>
       createOnce(

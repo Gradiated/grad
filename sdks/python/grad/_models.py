@@ -1139,8 +1139,6 @@ class EvalPlan(APIObject):
 
     task_source_kind: str | None = None
     dataset_version: int = 0
-    environment_id: str | None = None
-    environment_ref: str | None = None
     estimated_tasks: int = 0
     estimated_model_calls: int = 0
     estimated_judge_calls: int = 0
@@ -1284,9 +1282,6 @@ class Eval(APIObject):
     baseline: str | None = None
     baseline_eval: AttrDict | None = None
     env: AttrDict | None = None
-    environment_id: str | None = None
-    environment_ref: str | None = None
-    environment_options: dict[str, Any] | None = None
     task_source: dict[str, Any] = field(default_factory=dict)
     rubric: list[dict[str, Any]] = field(default_factory=list)
     samples: int = 1

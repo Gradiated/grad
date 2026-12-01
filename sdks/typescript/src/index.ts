@@ -183,7 +183,6 @@ export type {
   PhaseEvent,
   PlanEvalResponse,
   RecipeSpec,
-  RemoteEnvironmentOptions,
   ResolvedRunConfig,
   RouterParetoSummary,
   RunCounts,

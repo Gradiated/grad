@@ -25,7 +25,6 @@ import type {
   MetricPoint,
   Modality,
   RecipeKind,
-  RemoteEnvironmentOptions,
   ResolvedRunConfig,
   RunStatus,
   Secret,
@@ -855,14 +854,11 @@ export interface EvalDomain {
   baseline: string | null;
   baseline_eval: EvalBaselineRef | null;
   env: EvalEnvConfig | null;
-  environment_id: string | null;
-  environment_ref: string | null;
-  environment_options: RemoteEnvironmentOptions | null;
   gate: EvalGateResult | null;
   last_output_at: string | null;
-  dataset_id: string | null;
-  dataset_name: string | null;
-  dataset_version: number | null;
+  dataset_id: string;
+  dataset_name: string;
+  dataset_version: number;
   rubric: EvalRubricItem[];
   /** `score`: `dataset.score()` grades the records' own outputs (model `record`). */
   mode: EvalMode;
@@ -991,14 +987,8 @@ export interface EvalRepository {
         | "total_cost_usd"
         | "scored_dataset_version"
         | "last_output_at"
-        | "environment_id"
-        | "environment_ref"
-        | "environment_options"
       > & {
         totalOutputs: number;
-        environment_id?: string | null | undefined;
-        environment_ref?: string | null | undefined;
-        environment_options?: RemoteEnvironmentOptions | null | undefined;
       },
   ): Promise<EvalRecord>;
   get(workspaceId: string, id: string): Promise<EvalRecord | null>;

@@ -34,8 +34,6 @@ const EndpointShape = {
   GRAD_INFERENCE_API_KEY: optionalString,
   GRAD_JUDGE_BASE_URL: optionalString,
   GRAD_JUDGE_API_KEY: optionalString,
-  GRAD_SANDBOX_URL: optionalString,
-  GRAD_SANDBOX_TOKEN: optionalString,
 };
 
 type EndpointEnv = {
@@ -243,8 +241,6 @@ export interface ServerEnvironment extends RawEnvironment {
   uiEnabled: boolean;
   /** GRAD_INFERENCE_BASE_URL is set: evals can be created (eval workers call it). */
   inferenceConfigured: boolean;
-  /** GRAD_SANDBOX_URL is set: remote environment evals can be created (eval workers call grad-sandboxd). */
-  sandboxConfigured: boolean;
   warnings: string[];
 }
 
@@ -375,7 +371,6 @@ export const parseServerEnvironment = (
     "GRAD_INFERENCE_API_KEY",
     "GRAD_JUDGE_API_KEY",
     "EVAL_CONCURRENCY",
-    "GRAD_EVAL_SANDBOX_CONCURRENCY",
     "EVAL_EXECUTOR",
   ]) {
     if (raw[name]?.trim()) {
@@ -445,7 +440,6 @@ export const parseServerEnvironment = (
     inferenceConfigured:
       endpoints.inferenceBaseUrl !== undefined ||
       env.GRAD_CLOUD_GATEWAY_URL !== undefined,
-    sandboxConfigured: env.GRAD_SANDBOX_URL !== undefined,
     warnings,
   };
 };
@@ -458,13 +452,6 @@ export const WorkerEnvironmentSchema = z.object({
   GRAD_POLL_INTERVAL_S: z.coerce.number().min(0.05).max(60).default(1),
   /** Concurrent generations per eval. */
   EVAL_CONCURRENCY: z.coerce.number().int().min(1).max(256).default(8),
-  /** Concurrent sandboxed rollouts per remote_env eval. */
-  GRAD_EVAL_SANDBOX_CONCURRENCY: z.coerce
-    .number()
-    .int()
-    .min(1)
-    .max(64)
-    .default(4),
   /** How long an eval waits for capacity (503 capacity_unavailable) before it fails. */
   GRAD_EVAL_CAPACITY_WAIT_SECONDS: z.coerce
     .number()

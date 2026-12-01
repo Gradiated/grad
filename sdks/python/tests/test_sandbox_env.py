@@ -34,7 +34,7 @@ from grad import (
 )
 from grad.policies import TurnRequest, TurnResult
 from grad.sandbox_env import default_sandbox_provider
-from grad.sandboxes import DockerProvider, ExecResult, RemoteSandboxProvider
+from grad.sandboxes import DockerProvider, ExecResult
 from grad.trainers import Sample, SampledPrompt, SampleResult
 
 
@@ -156,15 +156,10 @@ class _ScriptedPolicy:
 
 
 class SandboxEnvironmentTests(unittest.TestCase):
-    def test_default_sandbox_provider_uses_env_var(self) -> None:
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("GRAD_SANDBOX_URL", None)
-            self.assertIsInstance(default_sandbox_provider(), DockerProvider)
-
-        with mock.patch.dict(os.environ, {"GRAD_SANDBOX_URL": "http://127.0.0.1:7777"}, clear=False):
-            prov = default_sandbox_provider()
-            self.assertIsInstance(prov, RemoteSandboxProvider)
-            prov.close()
+    def test_default_sandbox_provider_returns_docker_provider(self) -> None:
+        prov = default_sandbox_provider()
+        self.assertIsInstance(prov, DockerProvider)
+        prov.close()
 
     def test_coding_tools_verify_holdback_and_rubric(self) -> None:
         with tempfile.TemporaryDirectory() as td:

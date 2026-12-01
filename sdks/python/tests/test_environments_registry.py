@@ -1,4 +1,4 @@
-"""Tests for ``client.environments`` and remote-env eval kwargs."""
+"""Tests for ``client.environments`` (push, pull, list, get, delete, load)."""
 
 from __future__ import annotations
 
@@ -150,7 +150,7 @@ class TestEnvironmentsRegistry(unittest.TestCase):
         with self.assertRaises(TypeError):
             environment_ref(123)
 
-    def test_environments_client_crud_and_remote_evals(self) -> None:
+    def test_environments_client_crud(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env_dir = Path(tmp) / "coding-suite"
             (env_dir / "environment").mkdir(parents=True)
@@ -199,67 +199,6 @@ class TestEnvironmentsRegistry(unittest.TestCase):
                     return httpx.Response(200, json=data)
                 if request.method == "DELETE" and request.url.path.startswith("/v1/environments/"):
                     return httpx.Response(200, json={"id": "env_0123456789abcdef01234567", "deleted": True})
-                if request.method == "POST" and request.url.path == "/v1/evals/plan":
-                    return httpx.Response(
-                        200,
-                        json={
-                            "task_source_kind": "environment",
-                            "dataset_version": 0,
-                            "environment_id": "env_0123456789abcdef01234567",
-                            "environment_ref": "coding-suite@v1",
-                            "estimated_tasks": 1,
-                            "estimated_model_calls": 1,
-                            "estimated_judge_calls": 0,
-                            "estimated_cost_usd": 0.01,
-                            "judge_models": [],
-                            "local_scorers": [],
-                            "pass_threshold": 0.5,
-                            "warnings": [],
-                        },
-                    )
-                if request.method == "POST" and request.url.path == "/v1/evals":
-                    return httpx.Response(
-                        202,
-                        json={
-                            "id": "eval_0123456789abcdef01234567",
-                            "workspace_id": "ws_test",
-                            "name": "env-check",
-                            "status": "queued",
-                            "mode": "remote_env",
-                            "models": ["qwen/qwen3-8b"],
-                            "baseline": None,
-                            "baseline_eval": None,
-                            "env": None,
-                            "environment_id": "env_0123456789abcdef01234567",
-                            "environment_ref": "coding-suite@v1",
-                            "environment_options": body.get("environment_options") if body else None,
-                            "gate": None,
-                            "task_source": {
-                                "kind": "environment",
-                                "dataset": "coding-suite@v1",
-                                "version": 0,
-                                "environment_id": "env_0123456789abcdef01234567",
-                                "environment_ref": "coding-suite@v1",
-                            },
-                            "rubric": [{"name": "reward", "kind": "code", "weight": 1}],
-                            "samples": 1,
-                            "temperature": 0.7,
-                            "max_tokens": 1024,
-                            "pass_threshold": 0.5,
-                            "judge_models": [],
-                            "local_scorers": [],
-                            "progress": {"total_outputs": 1, "generated": 0, "pending_local_scores": 0},
-                            "summary": [],
-                            "total_cost_usd": 0.0,
-                            "scored_dataset_version": None,
-                            "error": None,
-                            "waiting_reason": None,
-                            "last_output_at": None,
-                            "created_at": "2026-01-01T00:00:00Z",
-                            "updated_at": "2026-01-01T00:00:00Z",
-                            "completed_at": None,
-                        },
-                    )
                 raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
             client = Grad(
@@ -287,27 +226,8 @@ class TestEnvironmentsRegistry(unittest.TestCase):
                 refreshed = fetched.refresh(include_bundle_url=True)
                 self.assertEqual(refreshed.id, pushed.id)
 
-                plan = client.evals.plan(
-                    models=["qwen/qwen3-8b"],
-                    environment=pushed,
-                    environment_options={"driver": "docker", "max_turns": 10, "tools": "coding"},
-                )
-                self.assertEqual(plan.task_source_kind, "environment")
-                self.assertEqual(plan.environment_ref, "coding-suite@v1")
-
-                ev = client.evals.create(
-                    name="env-check",
-                    models=["qwen/qwen3-8b"],
-                    environment="coding-suite@v1",
-                    environment_options={"driver": "docker", "tools": "bash"},
-                )
-                self.assertEqual(ev.mode, "remote_env")
-                self.assertEqual(ev.environment_ref, "coding-suite@v1")
-
                 with self.assertRaises(ValueError):
                     client.evals.plan(models=["qwen/qwen3-8b"])
-                with self.assertRaises(ValueError):
-                    client.evals.plan(models=["qwen/qwen3-8b"], dataset="ds", environment="coding-suite@v1")
 
                 self.assertTrue(client.environments.delete(pushed))
                 self.assertTrue(fetched.delete())
@@ -315,14 +235,13 @@ class TestEnvironmentsRegistry(unittest.TestCase):
             finally:
                 client.close()
 
-    def test_environments_load_harbor_and_sandbox_with_cache(self) -> None:
+    def test_environments_pull_and_load_harbor_and_sandbox_with_cache(self) -> None:
         import hashlib
         from unittest import mock
         from grad._helpers import pack_environment_bundle
         from grad.harbor import HarborEnvironment, init_harbor_task
         from grad.sandbox_env import SandboxEnvironment
         from grad.sandboxes.docker import DockerProvider
-        from grad.sandboxes.remote import RemoteSandboxProvider
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -365,6 +284,7 @@ class TestEnvironmentsRegistry(unittest.TestCase):
                 return httpx.Response(404)
 
             cache_dir = root / "cache"
+            pull_dest = root / "pulled"
             client = Grad(
                 api_key="grad_test",
                 base_url="http://127.0.0.1:8787",
@@ -372,28 +292,30 @@ class TestEnvironmentsRegistry(unittest.TestCase):
             )
             try:
                 with mock.patch("grad._resources.httpx.get", side_effect=fake_httpx_get):
-                    env_remote = client.environments.load(
-                        "load-me@v1",
-                        sandbox_url="http://127.0.0.1:8790",
-                        sandbox_token="sbx-tok",
-                        cache_dir=cache_dir,
-                    )
-                    self.assertIsInstance(env_remote, HarborEnvironment)
-                    self.assertIsInstance(env_remote.provider, RemoteSandboxProvider)
+                    pulled_path = client.environments.pull("load-me@v1", pull_dest)
+                    self.assertEqual(pulled_path, pull_dest.resolve())
+                    self.assertTrue((pulled_path / "task.toml").is_file())
                     self.assertEqual(dl_count, 1)
 
-                    # Second load hits SHA-256 cache without re-downloading
-                    env_local = client.environments.load("load-me@v1", local=True, cache_dir=cache_dir)
+                    # Load defaults to local DockerProvider and populates SHA-256 cache
+                    env_local = client.environments.load("load-me@v1", cache_dir=cache_dir)
                     self.assertIsInstance(env_local, HarborEnvironment)
                     self.assertIsInstance(env_local.provider, DockerProvider)
-                    self.assertEqual(dl_count, 1)
+                    self.assertEqual(dl_count, 2)
 
-                    # Plain sandbox format loads as SandboxEnvironment
-                    sbx_env = client.environments.load("plain-sbx@v1", local=True, cache_dir=cache_dir)
+                    # Second load hits SHA-256 cache without re-downloading
+                    env_cached = client.environments.load("load-me@v1", cache_dir=cache_dir)
+                    self.assertIsInstance(env_cached, HarborEnvironment)
+                    self.assertIsInstance(env_cached.provider, DockerProvider)
+                    self.assertEqual(dl_count, 2)
+
+                    # Plain sandbox format loads as SandboxEnvironment with DockerProvider
+                    sbx_env = client.environments.load("plain-sbx@v1", cache_dir=cache_dir)
                     self.assertIsInstance(sbx_env, SandboxEnvironment)
                     self.assertNotIsInstance(sbx_env, HarborEnvironment)
+                    self.assertIsInstance(sbx_env.provider, DockerProvider)
                     self.assertEqual(sbx_env.verify_cmd, "bash /tests/test.sh")
-                    self.assertEqual(dl_count, 2)
+                    self.assertEqual(dl_count, 3)
             finally:
                 client.close()
 

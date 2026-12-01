@@ -147,7 +147,7 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         action: DatasetsCmd,
     },
 
-    /// Scaffold, push, manage, verify and import remote environments (Harbor & sandbox bundles)
+    /// Scaffold, push, pull, manage, verify and shell into environments (Harbor & sandbox bundles)
     #[command(alias = "environments")]
     Envs {
         #[command(subcommand)]
@@ -1116,38 +1116,12 @@ pub struct EvalPlanArgs {
     /// Models to compare, comma-separated (catalog ids or NAME@VERSION artifacts)
     #[arg(long, value_delimiter = ',', required = true)]
     pub models: Vec<String>,
-    /// Dataset of held-out tasks (mutually exclusive with --environment)
-    #[arg(
-        long,
-        required_unless_present = "environment",
-        conflicts_with = "environment"
-    )]
-    pub dataset: Option<String>,
+    /// Dataset of held-out tasks
+    #[arg(long)]
+    pub dataset: String,
     /// Pin a dataset version
     #[arg(long)]
     pub dataset_version: Option<i64>,
-    /// Registered remote environment (`env_...`, `name@version`, or `name@latest`)
-    #[arg(long, value_name = "REF", conflicts_with = "dataset")]
-    pub environment: Option<String>,
-    /// Remote sandbox driver (`auto`, `docker`, `kubernetes`, `firecracker`)
-    #[arg(
-        long,
-        value_parser = ["auto", "docker", "kubernetes", "firecracker"],
-        requires = "environment"
-    )]
-    pub env_driver: Option<String>,
-    /// Maximum agent turns per remote environment task
-    #[arg(long, requires = "environment")]
-    pub env_max_turns: Option<i64>,
-    /// Built-in agent tool profile for remote environment tasks (`coding` or `bash`)
-    #[arg(long, value_parser = ["coding", "bash"], requires = "environment")]
-    pub env_tools: Option<String>,
-    /// External agent harness command for remote environment tasks
-    #[arg(long, requires = "environment")]
-    pub env_harness_cmd: Option<String>,
-    /// Per-task rollout timeout override in seconds for remote environment tasks
-    #[arg(long, requires = "environment")]
-    pub env_timeout_s: Option<i64>,
     /// Rubric file: YAML/JSON list of items (regex, validator, judge)
     #[arg(long, value_name = "FILE")]
     pub rubric: Option<PathBuf>,
@@ -1185,14 +1159,8 @@ impl From<EvalPlanArgs> for EvalRunArgs {
         EvalRunArgs {
             name: p.name,
             models: p.models,
-            dataset: p.dataset,
+            dataset: Some(p.dataset),
             dataset_version: p.dataset_version,
-            environment: p.environment,
-            env_driver: p.env_driver,
-            env_max_turns: p.env_max_turns,
-            env_tools: p.env_tools,
-            env_harness_cmd: p.env_harness_cmd,
-            env_timeout_s: p.env_timeout_s,
             rubric: p.rubric,
             baseline: p.baseline,
             samples: p.samples,
@@ -1216,61 +1184,12 @@ pub struct EvalRunArgs {
     /// Models to compare, comma-separated (catalog ids or NAME@VERSION artifacts)
     #[arg(long, value_delimiter = ',', required = true)]
     pub models: Vec<String>,
-    /// Dataset of held-out tasks (optional with --env or --environment)
-    #[arg(
-        long,
-        required_unless_present_any = ["env", "environment"],
-        conflicts_with = "environment"
-    )]
+    /// Dataset of held-out tasks (optional with --env)
+    #[arg(long, required_unless_present = "env")]
     pub dataset: Option<String>,
     /// Pin a dataset version
     #[arg(long)]
     pub dataset_version: Option<i64>,
-    /// Registered remote environment (`env_...`, `name@version`, or `name@latest`)
-    #[arg(
-        long,
-        value_name = "REF",
-        conflicts_with_all = ["dataset", "env"],
-        help_heading = "Remote environments (--environment)"
-    )]
-    pub environment: Option<String>,
-    /// Remote sandbox driver (`auto`, `docker`, `kubernetes`, `firecracker`)
-    #[arg(
-        long,
-        value_parser = ["auto", "docker", "kubernetes", "firecracker"],
-        requires = "environment",
-        help_heading = "Remote environments (--environment)"
-    )]
-    pub env_driver: Option<String>,
-    /// Maximum agent turns per remote environment task
-    #[arg(
-        long,
-        requires = "environment",
-        help_heading = "Remote environments (--environment)"
-    )]
-    pub env_max_turns: Option<i64>,
-    /// Built-in agent tool profile for remote environment tasks (`coding` or `bash`)
-    #[arg(
-        long,
-        value_parser = ["coding", "bash"],
-        requires = "environment",
-        help_heading = "Remote environments (--environment)"
-    )]
-    pub env_tools: Option<String>,
-    /// External agent harness command for remote environment tasks
-    #[arg(
-        long,
-        requires = "environment",
-        help_heading = "Remote environments (--environment)"
-    )]
-    pub env_harness_cmd: Option<String>,
-    /// Per-task rollout timeout override in seconds for remote environment tasks
-    #[arg(
-        long,
-        requires = "environment",
-        help_heading = "Remote environments (--environment)"
-    )]
-    pub env_timeout_s: Option<i64>,
     /// Rubric file: YAML/JSON list of items (regex, validator, judge)
     #[arg(long, value_name = "FILE")]
     pub rubric: Option<PathBuf>,
@@ -1907,10 +1826,6 @@ profile follows it. `grad local status` prints the real URLs.")]
         /// GRAD_GRAFANA_PORT, default 18788, and GRAD_PROMETHEUS_PORT, default 18789)
         #[arg(long)]
         observability: bool,
-        /// Add grad-sandboxd for remote isolated environments and evals (exposes API on
-        /// GRAD_SANDBOXD_PORT, default 8790, and proxy on GRAD_SANDBOXD_PROXY_PORT, default 8791)
-        #[arg(long)]
-        sandboxes: bool,
         /// Build images from this source checkout instead of pulling them
         #[arg(long)]
         build: bool,
@@ -1992,6 +1907,8 @@ pub enum EnvsCmd {
     FromGit(EnvFromGitArgs),
     /// Pack and register an environment directory or `.tar.gz` bundle on the server
     Push(EnvPushArgs),
+    /// Download and unpack a registered environment bundle into a local directory
+    Pull(EnvPullArgs),
     /// List registered environments
     #[command(alias = "ls")]
     List(EnvListArgs),
@@ -2001,9 +1918,9 @@ pub enum EnvsCmd {
     /// Soft-delete a registered environment
     #[command(alias = "rm")]
     Delete(EnvDeleteArgs),
-    /// Validate Harbor/sandbox tasks and optionally run baseline & oracle verification
+    /// Validate Harbor/sandbox tasks and optionally run local Docker baseline & oracle verification
     Verify(EnvVerifyArgs),
-    /// Launch an interactive shell inside a local or remote environment sandbox
+    /// Launch an interactive shell inside a local Docker environment sandbox
     Shell(EnvShellArgs),
     /// Import external benchmark environments
     Import {
@@ -2076,6 +1993,16 @@ pub struct EnvPushArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct EnvPullArgs {
+    /// Registered environment ref (`env_...`, `name@version`, or `name@latest`)
+    #[arg(value_name = "REF")]
+    pub reference: String,
+    /// Destination directory to unpack the environment bundle into (default: `./<name>`)
+    #[arg(long, short = 'o', value_name = "DIR")]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
 pub struct EnvListArgs {
     /// Filter to versions of this exact environment name
     #[arg(long)]
@@ -2106,29 +2033,17 @@ pub struct EnvDeleteArgs {
 
 #[derive(Args, Debug)]
 pub struct EnvVerifyArgs {
-    /// Path to a Harbor/sandbox directory, or a registered ref (`name@v1`, `env_...`) with --remote
+    /// Local Harbor/sandbox directory or registered environment ref (`name@v1`, `env_...`)
     pub path: String,
-    /// Execute `solution/solve.sh` and verify `tests/test.sh` passes
+    /// Execute `solution/solve.sh` and verify `tests/test.sh` passes locally in Docker
     #[arg(long)]
     pub oracle: bool,
     /// Verify `reward == 0` on the unpatched environment before running `solution/solve.sh`
     #[arg(long)]
     pub check_baseline: bool,
-    /// Verify remotely via `grad-sandboxd` without requiring local Docker or Python SDK
-    #[arg(long)]
-    pub remote: bool,
     /// Verify only one named task from a multi-task directory
     #[arg(long)]
     pub task: Option<String>,
-    /// Sandbox provider (`auto`, `docker`, or `remote`)
-    #[arg(long, value_parser = ["auto", "docker", "remote"])]
-    pub provider: Option<String>,
-    /// Remote `grad-sandboxd` base URL
-    #[arg(long, value_name = "URL")]
-    pub sandbox_url: Option<String>,
-    /// Bearer token for remote `grad-sandboxd`
-    #[arg(long, value_name = "TOKEN")]
-    pub sandbox_token: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -2138,15 +2053,6 @@ pub struct EnvShellArgs {
     /// Task name inside a multi-task Harbor directory
     #[arg(long)]
     pub task: Option<String>,
-    /// Run shell session against remote `grad-sandboxd` instead of local Docker
-    #[arg(long)]
-    pub remote: bool,
-    /// Remote `grad-sandboxd` base URL (implies --remote)
-    #[arg(long, value_name = "URL")]
-    pub sandbox_url: Option<String>,
-    /// Bearer token for remote `grad-sandboxd`
-    #[arg(long, value_name = "TOKEN")]
-    pub sandbox_token: Option<String>,
     /// Shell executable to start inside the sandbox (default: auto-detect bash or sh)
     #[arg(long, value_name = "BIN")]
     pub shell: Option<String>,

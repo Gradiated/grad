@@ -578,7 +578,7 @@ EvalGateResult = TypedDict(
 
 EvalGateRule: TypeAlias = "Literal['significant', 'delta']"
 
-EvalMode: TypeAlias = "Literal['eval', 'score', 'env', 'remote_env']"
+EvalMode: TypeAlias = "Literal['eval', 'score', 'env']"
 
 EvalModelSummary = TypedDict(
     "EvalModelSummary",
@@ -696,9 +696,6 @@ EvalRun = TypedDict(
         "baseline": "str | None",
         "baseline_eval": "EvalBaselineRef | None",
         "env": "EvalEnvConfig | None",
-        "environment_id": "NotRequired[str | None]",
-        "environment_ref": "NotRequired[str | None]",
-        "environment_options": "NotRequired[RemoteEnvironmentOptions | None]",
         "gate": "EvalGateResult | None",
         "task_source": "dict[str, Any]",
         "rubric": "list[EvalRubricItem]",
@@ -1057,10 +1054,8 @@ PlanEvalRequest = TypedDict(
         "baseline_eval": "NotRequired[EvalBaselineRef]",
         "gate": "NotRequired[EvalGateInput]",
         "env": "NotRequired[EvalEnvConfig]",
-        "dataset": "NotRequired[str]",
+        "dataset": "str",
         "dataset_version": "NotRequired[int]",
-        "environment": "NotRequired[str]",
-        "environment_options": "NotRequired[RemoteEnvironmentOptions]",
         "rubric": "NotRequired[list[EvalRubricItem]]",
         "samples": "NotRequired[int]",
         "temperature": "NotRequired[float]",
@@ -1073,10 +1068,8 @@ PlanEvalRequest = TypedDict(
 PlanEvalResponse = TypedDict(
     "PlanEvalResponse",
     {
-        "task_source_kind": "Literal['dataset', 'environment']",
+        "task_source_kind": "Literal['dataset']",
         "dataset_version": "int",
-        "environment_id": "NotRequired[str | None]",
-        "environment_ref": "NotRequired[str | None]",
         "estimated_tasks": "int",
         "estimated_model_calls": "int",
         "estimated_judge_calls": "int",
@@ -1322,17 +1315,6 @@ RegisterTrainerCheckpointRequest = TypedDict(
         "upload_id": "str",
         "format": "NotRequired[ArtifactFormat | None]",
         "metadata": "NotRequired[dict[str, Any]]",
-    },
-)
-
-RemoteEnvironmentOptions = TypedDict(
-    "RemoteEnvironmentOptions",
-    {
-        "driver": "NotRequired[Literal['auto', 'docker', 'kubernetes', 'firecracker']]",
-        "max_turns": "NotRequired[int]",
-        "tools": "NotRequired[Literal['coding', 'bash']]",
-        "harness_cmd": "NotRequired[str]",
-        "timeout_s": "NotRequired[int]",
     },
 )
 
@@ -2686,7 +2668,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "EvalOutput": frozenset({"error", "eval_id", "expected_output", "id", "input", "model", "output", "record", "sample_index", "score", "scores", "task_id", "task_index", "trajectory", "trajectory_url", "usage"}),
     "EvalReport": frozenset({"base_kl", "baseline", "best_step", "beta", "candidates", "corpus_size", "dropped_records", "ece", "eval_examples", "eval_kl", "eval_loss", "eval_pairs", "eval_points", "eval_records", "eval_token_accuracy", "fallback_model", "fallback_quality", "final_step", "heads", "kl_reduction", "metric_mode", "metric_name", "mrr", "ndcg_at_10", "no_context_kl", "num_tokens", "pareto_summary", "pointwise_brier", "preference_accuracy", "recall_at_1", "recall_at_10", "recall_at_5", "reward_margin", "rollout", "routes_any_traffic", "selected_step", "selection_examples", "teacher", "train_examples", "train_pairs", "train_points", "train_records", "trained_token_fraction", "truncated", "warnings"}),
     "EvalRubricItem": frozenset({"flags", "kind", "model", "name", "pattern", "prompt", "runtime", "validator", "weight"}),
-    "EvalRun": frozenset({"baseline", "baseline_eval", "completed_at", "console_url", "created_at", "env", "environment_id", "environment_options", "environment_ref", "error", "gate", "id", "judge_models", "last_output_at", "local_scorers", "max_tokens", "mode", "models", "name", "pass_threshold", "progress", "rubric", "samples", "scored_dataset_version", "status", "summary", "task_source", "temperature", "total_cost_usd", "updated_at", "waiting_reason", "workspace_id"}),
+    "EvalRun": frozenset({"baseline", "baseline_eval", "completed_at", "console_url", "created_at", "env", "error", "gate", "id", "judge_models", "last_output_at", "local_scorers", "max_tokens", "mode", "models", "name", "pass_threshold", "progress", "rubric", "samples", "scored_dataset_version", "status", "summary", "task_source", "temperature", "total_cost_usd", "updated_at", "waiting_reason", "workspace_id"}),
     "EvalTaskOutcome": frozenset({"judge_model", "model", "passed", "record", "sample_scores", "score", "task_id"}),
     "EvalTrajectory": frozenset({"error", "finish_reason", "messages", "policy", "turns"}),
     "ExportResult": frozenset({"artifact", "type"}),
@@ -2712,8 +2694,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "OptimizerSpec": frozenset({"betas", "grad_clip", "kind", "weight_decay"}),
     "PhaseEvent": frozenset({"attempt", "autoscaling", "gpu", "message", "phase", "queue_position", "run_id", "seq", "step", "timestamp", "type", "workers_online"}),
     "PlanCostBreakdown": frozenset({"eval_usd", "teacher_usd", "train_usd"}),
-    "PlanEvalRequest": frozenset({"baseline", "baseline_eval", "dataset", "dataset_version", "env", "environment", "environment_options", "gate", "limit", "max_tokens", "models", "name", "pass_threshold", "rubric", "samples", "temperature"}),
-    "PlanEvalResponse": frozenset({"dataset_version", "environment_id", "environment_ref", "estimated_cost_usd", "estimated_judge_calls", "estimated_model_calls", "estimated_tasks", "judge_models", "local_scorers", "pass_threshold", "task_source_kind", "warnings"}),
+    "PlanEvalRequest": frozenset({"baseline", "baseline_eval", "dataset", "dataset_version", "env", "gate", "limit", "max_tokens", "models", "name", "pass_threshold", "rubric", "samples", "temperature"}),
+    "PlanEvalResponse": frozenset({"dataset_version", "estimated_cost_usd", "estimated_judge_calls", "estimated_model_calls", "estimated_tasks", "judge_models", "local_scorers", "pass_threshold", "task_source_kind", "warnings"}),
     "PlanRunRequest": frozenset({"dataset", "max_cost_usd", "name", "recipe", "split"}),
     "PlanRunResponse": frozenset({"cost_breakdown", "dataset_version", "estimated_cost_usd", "estimated_duration_s", "estimated_steps", "estimated_tokens", "labeling", "min_gpu_memory_gb", "price_per_million_tokens", "resolved_config", "teacher", "total_records", "trained_token_fraction", "usable_records", "warnings"}),
     "PoolingSpec": frozenset({"kind"}),
@@ -2734,7 +2716,6 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RegisterImportPartRequest": frozenset({"attempt", "count", "detected_scores", "records", "resets", "score_updates", "seq", "sha256", "upload_id", "worker_id"}),
     "RegisterImportPartResponse": frozenset({"staged"}),
     "RegisterTrainerCheckpointRequest": frozenset({"attempt", "eval_score", "format", "metadata", "step", "upload_id", "worker_id"}),
-    "RemoteEnvironmentOptions": frozenset({"driver", "harness_cmd", "max_turns", "timeout_s", "tools"}),
     "RenderDatasetRequest": frozenset({"limit", "model", "preserve_thinking", "thinking", "train_on"}),
     "RenderDatasetResponse": frozenset({"dataset", "examples", "model", "template_revision", "token_counts"}),
     "RenderResult": frozenset({"data", "type"}),
@@ -2834,7 +2815,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "ArtifactImportStatus": ("queued", "running", "completed", "failed",),
     "EnvironmentFormat": ("harbor", "sandbox",),
     "EvalGateRule": ("significant", "delta",),
-    "EvalMode": ("eval", "score", "env", "remote_env",),
+    "EvalMode": ("eval", "score", "env",),
     "EvalStatus": ("queued", "running", "awaiting_outputs", "awaiting_scores", "completed", "failed", "cancelled",),
     "ImportStatus": ("queued", "running", "completed", "failed",),
     "ImportableArtifactFormat": ("peft_lora", "merged_safetensors", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle",),

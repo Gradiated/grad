@@ -75,24 +75,6 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.api.service.port }}
-    {{- if .Values.sandboxd.enabled }}
-    - to:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: sandboxd
-      ports:
-        - protocol: TCP
-          port: {{ .Values.sandboxd.service.port }}
-    {{- else if .Values.sandboxd.externalUrl }}
-    - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            except: [169.254.0.0/16]
-      ports:
-        - protocol: TCP
-          port: {{ .Values.sandboxd.service.port }}
-    {{- end }}
     {{- with .Values.networkPolicy.workerEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

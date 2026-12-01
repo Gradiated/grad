@@ -602,10 +602,10 @@ class SandboxSpec:
             )
 
     def to_wire(self, *, max_context_bytes: int = MAX_CONTEXT_BYTES) -> dict[str, Any]:
-        """Serialize this spec to the ``grad-sandboxd`` v1 JSON wire shape.
+        """Serialize this spec to a JSON-compatible dictionary.
 
         Packs Dockerfile or Compose build contexts as base64 gzipped tarballs, rejecting
-        path-traversal symlinks and contexts over ``max_context_bytes`` (default 50 MiB).
+        path-traversal symlinks and contexts over ``max_context_bytes`` (default 64 MiB).
         """
         self.validate_source()
         payload: dict[str, Any] = {
@@ -682,7 +682,7 @@ class ExecResult:
 
 
 class Sandbox(ABC):
-    """One live isolated sandbox handle (container, Compose stack, or remote microVM)."""
+    """One live isolated sandbox handle (local container or Compose stack)."""
 
     id: str
     provider_name: str

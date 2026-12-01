@@ -89,7 +89,7 @@ export const createServices = (deps: AppDependencies): Services => {
     datasets,
     artifactImports,
   });
-  const evals = createEvalService(deps, { datasets, usage, environments });
+  const evals = createEvalService(deps, { datasets, usage });
   const runs = createRunLifecycle(deps, {
     datasets,
     uploads,

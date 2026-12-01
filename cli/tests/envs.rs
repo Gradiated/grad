@@ -1,4 +1,4 @@
-//! Integration tests for `grad envs` and remote-env `grad evals` flags.
+//! Integration tests for `grad envs` (init, from-git, push, pull, list, get, delete, verify, shell).
 
 #[path = "../../sdks/rust/tests/support/mock.rs"]
 mod mock;
@@ -231,136 +231,6 @@ fn envs_init_push_list_get_delete_and_import_harbor() {
     assert_eq!(deleted["deleted"], true);
 }
 
-#[test]
-fn evals_plan_and_create_with_remote_environment_flags() {
-    let sb = Sandbox::new("eval-remote");
-    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
-        ("POST", "/v1/evals/plan") => Reply::json(
-            200,
-            json!({
-                "task_source_kind": "environment",
-                "dataset_version": 0,
-                "environment_id": "env_0123456789abcdef01234567",
-                "environment_ref": "coding-bench@v1",
-                "estimated_tasks": 3,
-                "estimated_model_calls": 3,
-                "estimated_judge_calls": 0,
-                "estimated_cost_usd": 0.05,
-                "judge_models": [],
-                "local_scorers": [],
-                "pass_threshold": 0.5,
-                "warnings": []
-            }),
-        ),
-        ("POST", "/v1/evals") => Reply::json(
-            202,
-            json!({
-                "id": "eval_0123456789abcdef01234567",
-                "workspace_id": "ws_cli",
-                "name": "coding-eval",
-                "status": "queued",
-                "mode": "remote_env",
-                "models": ["qwen/qwen3-8b"],
-                "baseline": null,
-                "baseline_eval": null,
-                "env": null,
-                "environment_id": "env_0123456789abcdef01234567",
-                "environment_ref": "coding-bench@v1",
-                "environment_options": {
-                    "driver": "docker",
-                    "max_turns": 8,
-                    "tools": "coding",
-                    "timeout_s": 300
-                },
-                "gate": null,
-                "task_source": {
-                    "kind": "environment",
-                    "dataset": "coding-bench@v1",
-                    "version": 0,
-                    "environment_id": "env_0123456789abcdef01234567",
-                    "environment_ref": "coding-bench@v1"
-                },
-                "rubric": [{"name": "reward", "kind": "code", "weight": 1}],
-                "samples": 1,
-                "temperature": 0.0,
-                "max_tokens": 1024,
-                "pass_threshold": 0.5,
-                "judge_models": [],
-                "local_scorers": [],
-                "progress": {"total_outputs": 3, "generated": 0, "pending_local_scores": 0},
-                "summary": [],
-                "total_cost_usd": 0.0,
-                "scored_dataset_version": null,
-                "error": null,
-                "waiting_reason": null,
-                "last_output_at": null,
-                "created_at": "2026-11-30T00:00:00Z",
-                "updated_at": "2026-11-30T00:00:00Z",
-                "completed_at": null
-            }),
-        ),
-        _ => Reply::problem(404, "not_found", "nope"),
-    });
-
-    let (code, stdout, stderr) = run(
-        sb.grad(Some(&srv.url)),
-        &[
-            "evals",
-            "plan",
-            "--environment",
-            "coding-bench@v1",
-            "--models",
-            "qwen/qwen3-8b",
-            "--env-driver",
-            "docker",
-            "--env-max-turns",
-            "8",
-            "--env-tools",
-            "coding",
-            "--env-timeout-s",
-            "300",
-            "--json",
-        ],
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    let plan = parse_data(&stdout);
-    assert_eq!(plan["environment_ref"], "coding-bench@v1");
-
-    let plan_req = srv.last("POST", "/v1/evals/plan").unwrap().json();
-    assert_eq!(plan_req["environment"], "coding-bench@v1");
-    assert_eq!(plan_req["environment_options"]["driver"], "docker");
-    assert_eq!(plan_req["environment_options"]["max_turns"], 8);
-    assert_eq!(plan_req["environment_options"]["tools"], "coding");
-    assert_eq!(plan_req["environment_options"]["timeout_s"], 300);
-
-    let (code, stdout, stderr) = run(
-        sb.grad(Some(&srv.url)),
-        &[
-            "evals",
-            "create",
-            "--environment",
-            "coding-bench@v1",
-            "--models",
-            "qwen/qwen3-8b",
-            "--env-driver",
-            "docker",
-            "--env-max-turns",
-            "8",
-            "--env-tools",
-            "coding",
-            "--env-timeout-s",
-            "300",
-            "--json",
-        ],
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    let created = parse_data(&stdout);
-    assert_eq!(created["mode"], "remote_env");
-    let create_req = srv.last("POST", "/v1/evals").unwrap().json();
-    assert_eq!(create_req["environment"], "coding-bench@v1");
-    assert_eq!(create_req["environment_options"]["driver"], "docker");
-}
-
 fn write_exec(path: &std::path::Path, content: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
@@ -373,17 +243,8 @@ fn write_exec(path: &std::path::Path, content: &str) {
     }
 }
 
-fn run_stdin(mut c: Command, args: &[&str], stdin_data: &str) -> (i32, String, String) {
-    let out = c.args(args).write_stdin(stdin_data).output().unwrap();
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
-}
-
 #[test]
-fn envs_verify_structural_remote_registered_ref_and_python_paths() {
+fn envs_pull_verify_structural_registered_ref_and_python_paths() {
     let sb = Sandbox::new("verify-all");
 
     // 1. Scaffold a task and test pure-Rust structural verification (text + JSON + .git warning + errors).
@@ -417,127 +278,7 @@ fn envs_verify_structural_remote_registered_ref_and_python_paths() {
     let bundle_bytes = grad_sdk::pack_environment_dir(&sb.path("vtask")).unwrap();
     let bundle_sha = grad_sdk::sha256_hex(&bundle_bytes);
 
-    // 2. Mock grad-sandboxd + mock grad-server for `--remote --oracle --check-baseline` (local + registered ref).
-    let solved = std::sync::Arc::new(std::sync::Mutex::new(
-        std::collections::HashSet::<String>::new(),
-    ));
-    let next_id = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let fail_oracle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let solved_c = solved.clone();
-    let next_id_c = next_id.clone();
-    let fail_oracle_c = fail_oracle.clone();
-
-    let sbx_srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
-        ("POST", "/v1/sandboxes") => {
-            let n = next_id_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            Reply::json(201, json!({"id": format!("sbx_{n}")}))
-        }
-        ("POST", p) if p.contains("/archive/upload") => Reply::json(200, json!({"ok": true})),
-        ("PUT", p) if p.contains("/files") => Reply::json(200, json!({"ok": true})),
-        ("POST", p) if p.ends_with("/exec") => {
-            let sbx_id = p.split('/').nth(3).unwrap_or("").to_string();
-            let body = r.json();
-            let cmd = body["command"].as_str().unwrap_or("");
-            if cmd.contains("/solution/solve.sh") {
-                solved_c.lock().unwrap().insert(sbx_id);
-                if fail_oracle_c.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Reply::json(
-                        200,
-                        json!({"exit_code": 1, "stdout": "solve failed", "stderr": "boom", "duration_s": 0.1, "timed_out": false}),
-                    );
-                }
-            }
-            Reply::json(
-                200,
-                json!({"exit_code": 0, "stdout": "ok", "stderr": "", "duration_s": 0.1, "timed_out": false}),
-            )
-        }
-        ("GET", p) if p.contains("/files") => {
-            let sbx_id = p.split('/').nth(3).unwrap_or("");
-            if r.query().contains("reward.json") {
-                let is_solved = solved_c.lock().unwrap().contains(sbx_id);
-                let rew = if is_solved && !fail_oracle_c.load(std::sync::atomic::Ordering::SeqCst) {
-                    1.0
-                } else {
-                    0.0
-                };
-                Reply::json(200, json!({"reward": rew}))
-            } else {
-                Reply::problem(404, "not_found", "missing")
-            }
-        }
-        ("DELETE", p) if p.starts_with("/v1/sandboxes/") => {
-            Reply::json(200, json!({"deleted": true}))
-        }
-        _ => Reply::problem(404, "not_found", "unknown"),
-    });
-
-    // Write `sandbox_url` and `sandbox_token` into `config.json` profile to exercise profile resolution too!
-    let cfg_path = sb.path("xdg/gradiated/config.json");
-    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &cfg_path,
-        serde_json::to_string_pretty(&json!({
-            "default_profile": "local",
-            "profiles": {
-                "local": {
-                    "base_url": "http://127.0.0.1:18787",
-                    "api_key": "grad_local_key",
-                    "sandbox_url": sbx_srv.url,
-                    "sandbox_token": "tok_profile"
-                }
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    // Remote verify using config-file sandbox_url (text output).
-    let (code, stdout, stderr) = run(
-        sb.grad(None),
-        &[
-            "envs",
-            "verify",
-            "./vtask",
-            "--remote",
-            "--oracle",
-            "--check-baseline",
-        ],
-    );
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(stdout.contains("PASS vtask"), "stdout: {stdout}");
-
-    // Remote verify failing case (text + JSON) prints solve_output & verifier_output without crashing.
-    fail_oracle.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (code, stdout, stderr) = run(
-        sb.grad(None),
-        &[
-            "envs",
-            "verify",
-            "./vtask",
-            "--remote",
-            "--oracle",
-            "--check-baseline",
-        ],
-    );
-    assert_ne!(code, 0);
-    assert!(stdout.contains("FAIL vtask"), "stdout: {stdout}");
-    assert!(stderr.contains("solve_output"), "stderr: {stderr}");
-
-    let (code, _, stderr) = run(
-        sb.grad(None),
-        &[
-            "envs", "verify", "./vtask", "--remote", "--oracle", "--json",
-        ],
-    );
-    assert_ne!(code, 0);
-    let err_env: Value = serde_json::from_str(&stderr).unwrap();
-    assert_eq!(err_env["ok"], false);
-    assert_eq!(err_env["error"]["code"], "oracle_failed");
-    assert_eq!(err_env["error"]["details"]["ok"], false);
-    fail_oracle.store(false, std::sync::atomic::Ordering::SeqCst);
-
-    // Remote verify on a REGISTERED ref (`vtask@v1`) served by mock grad-server!
+    // 2. Registered ref (`vtask@v1`) served by mock grad-server for `grad envs pull` & `grad envs verify`!
     let bundle_c = bundle_bytes.clone();
     let sha_c = bundle_sha.clone();
     let api_srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
@@ -548,12 +289,6 @@ fn envs_verify_structural_remote_registered_ref_and_python_paths() {
             e["bundle_url"] = json!("/bundle/vtask.tar.gz");
             Reply::json(200, e)
         }
-        ("GET", "/v1/environments/badsha%40v1") => {
-            let mut e = sample_env("badsha", "v1");
-            e["bundle_sha256"] = json!("0".repeat(64));
-            e["bundle_url"] = json!("/bundle/vtask.tar.gz");
-            Reply::json(200, e)
-        }
         ("GET", "/bundle/vtask.tar.gz") => Reply::Full {
             status: 200,
             headers: vec![("Content-Type".into(), "application/gzip".into())],
@@ -561,7 +296,6 @@ fn envs_verify_structural_remote_registered_ref_and_python_paths() {
         },
         _ => Reply::problem(404, "not_found", "nope"),
     });
-    // Rewrite bundle_url to full URL via a second mock or test get/list empty + bad format/slug.
     let api_url = api_srv.url.clone();
     let bundle_c2 = bundle_bytes.clone();
     let sha_c2 = bundle_sha.clone();
@@ -585,20 +319,28 @@ fn envs_verify_structural_remote_registered_ref_and_python_paths() {
         },
     });
 
+    // `grad envs pull vtask@v1 --out ./pulled-vtask --json`
     let (code, stdout, stderr) = run(
         sb.grad(Some(&api_srv2.url)),
         &[
             "envs",
-            "verify",
+            "pull",
             "vtask@v1",
-            "--remote",
-            "--oracle",
-            "--sandbox-url",
-            &sbx_srv.url,
-            "--sandbox-token",
-            "tok",
+            "--out",
+            "./pulled-vtask",
             "--json",
         ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let pulled = parse_data(&stdout);
+    assert_eq!(pulled["name"], "vtask");
+    assert_eq!(pulled["version"], "v1");
+    assert!(sb.path("pulled-vtask/task.toml").is_file());
+
+    // `grad envs verify vtask@v1 --json` downloads and structurally validates the registered ref locally.
+    let (code, stdout, stderr) = run(
+        sb.grad(Some(&api_srv2.url)),
+        &["envs", "verify", "vtask@v1", "--json"],
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(parse_data(&stdout)["ok"], true);
@@ -606,19 +348,12 @@ fn envs_verify_structural_remote_registered_ref_and_python_paths() {
     // SHA-256 mismatch on downloaded registered ref fails closed.
     let (code, _, stderr) = run(
         sb.grad(Some(&api_srv2.url)),
-        &[
-            "envs",
-            "verify",
-            "badsha@v1",
-            "--remote",
-            "--sandbox-url",
-            &sbx_srv.url,
-        ],
+        &["envs", "pull", "badsha@v1", "--out", "./bad-out"],
     );
     assert_ne!(code, 0);
     assert!(stderr.contains("SHA-256 mismatch"), "stderr: {stderr}");
 
-    // Empty `envs list`, `envs get --include-bundle-url`, invalid `--format`, invalid slug.
+    // Empty `envs list`, `envs get --include-bundle-url`, invalid slug.
     let (code, stdout, _) = run(sb.grad(Some(&api_srv.url)), &["envs", "list"]);
     assert_eq!(code, 0);
     assert!(stdout.contains("No environments registered."));
@@ -678,8 +413,6 @@ exit 0
             "./vtask",
             "--oracle",
             "--check-baseline",
-            "--provider",
-            "docker",
             "--json",
         ],
     );
@@ -737,7 +470,7 @@ exit 0
 }
 
 #[test]
-fn envs_shell_remote_and_local_docker_and_compose() {
+fn envs_shell_local_docker_and_compose() {
     let sb = Sandbox::new("shell-all");
 
     // Create single Dockerfile task (with shm_size + env), image-only task, Compose task, and multi-task suite.
@@ -773,79 +506,7 @@ fn envs_shell_remote_and_local_docker_and_compose() {
         std::fs::write(multi.join(t).join("instruction.md"), "Task.\n").unwrap();
     }
 
-    // 1. Remote shell against mock `grad-sandboxd` (covering stdout, stderr, non-zero exit, exec error, empty lines, exit, DELETE).
-    let deleted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let deleted_c = deleted.clone();
-    let sbx_srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
-        ("POST", "/v1/sandboxes") => Reply::json(201, json!({"id": "sbx_shell_1"})),
-        ("POST", "/v1/sandboxes/sbx_shell_1/exec") => {
-            let cmd = r.json()["command"].as_str().unwrap_or("").to_string();
-            if cmd == "failcmd" {
-                Reply::json(
-                    200,
-                    json!({"exit_code": 2, "stdout": "", "stderr": "bad arg\n", "duration_s": 0.01, "timed_out": false}),
-                )
-            } else if cmd == "errcmd" {
-                Reply::problem(500, "exec_err", "boom")
-            } else {
-                Reply::json(
-                    200,
-                    json!({"exit_code": 0, "stdout": format!("ran:{cmd}\n"), "stderr": "", "duration_s": 0.01, "timed_out": false}),
-                )
-            }
-        }
-        ("DELETE", "/v1/sandboxes/sbx_shell_1") => {
-            deleted_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Reply::json(200, json!({"deleted": true}))
-        }
-        _ => Reply::problem(404, "not_found", "nope"),
-    });
-
-    let (code, stdout, stderr) = run_stdin(
-        sb.grad(None),
-        &[
-            "envs",
-            "shell",
-            "./img-shell",
-            "--remote",
-            "--sandbox-url",
-            &sbx_srv.url,
-            "--sandbox-token",
-            "tok",
-        ],
-        "echo hi\n\nfailcmd\nerrcmd\nexit\n",
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert!(stdout.contains("ran:echo hi"), "stdout: {stdout}");
-    assert!(stderr.contains("[exit 2]"), "stderr: {stderr}");
-    assert!(stderr.contains("error:"), "stderr: {stderr}");
-    assert!(stderr.contains("Destroyed remote sandbox sbx_shell_1"));
-    assert_eq!(deleted.load(std::sync::atomic::Ordering::SeqCst), 1);
-
-    // Remote shell JSON mode + EOF exit + missing sandbox URL error.
-    let (code, stdout, stderr) = run_stdin(
-        sb.grad(None),
-        &[
-            "envs",
-            "shell",
-            "./img-shell",
-            "--remote",
-            "--sandbox-url",
-            &sbx_srv.url,
-            "--json",
-        ],
-        "quit\n",
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    let sh_json = parse_data(&stdout);
-    assert_eq!(sh_json["mode"], "remote");
-    assert_eq!(sh_json["sandbox_id"], "sbx_shell_1");
-
-    let (code, _, stderr) = run(sb.grad(None), &["envs", "shell", "./img-shell", "--remote"]);
-    assert_ne!(code, 0);
-    assert!(stderr.contains("grad-sandboxd URL"), "stderr: {stderr}");
-
-    // 2. Local Docker shell with fake `GRAD_DOCKER` script covering Dockerfile, Image, Compose, cleanup, and failures.
+    // Local Docker shell with fake `GRAD_DOCKER` script covering Dockerfile, Image, Compose, cleanup, and failures.
     let docker_log = sb.path("docker.log");
     let fake_docker = sb.path("bin/fake-docker");
     write_exec(

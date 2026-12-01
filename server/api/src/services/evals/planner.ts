@@ -35,13 +35,8 @@ import {
   recordPromptAndResponse,
 } from "../../records.js";
 import { estimateTextTokens } from "../../render.js";
-import type {
-  EnvironmentRecord,
-  EvalRecord,
-  EvalTask,
-} from "../../store/types.js";
+import type { EvalRecord, EvalTask } from "../../store/types.js";
 import type { DatasetService, ResolvedDatasetVersion } from "../datasets.js";
-import type { EnvironmentService } from "../environments.js";
 import { MIN_GATE_PAIRED_TASKS } from "./aggregate.js";
 
 /** Deterministic canonical hash of a rubric for baseline_eval comparability checks. */
@@ -68,9 +63,7 @@ type JudgeTargets = EvalRecord["judge_targets"];
 interface ResolvedEvalPlan {
   response: PlanEvalResponse;
   mode: EvalMode;
-  dataset: ResolvedDatasetVersion | null;
-  environment: EnvironmentRecord | null;
-  environmentRef: string | null;
+  dataset: ResolvedDatasetVersion;
   targets: ModelTargets;
   /** Usable records (at most the request's limit): one task each. */
   taskCount: number;
@@ -407,13 +400,6 @@ const datasetRubric = (dataset: {
 const JUDGE_UNAVAILABLE_DETAIL =
   "Judges need a model endpoint: set GRAD_INFERENCE_BASE_URL on the server and the eval workers (and GRAD_JUDGE_BASE_URL on the eval workers when judges are served elsewhere). Regex, validator and code scorers need no endpoint.";
 
-const DEFAULT_REMOTE_ENV_RUBRIC: EvalRubricItem[] = [
-  { name: "reward", kind: "code", weight: 1 },
-];
-
-export const SANDBOX_UNAVAILABLE_DETAIL =
-  "Remote environment evals require grad-sandboxd: set GRAD_SANDBOX_URL (and GRAD_SANDBOX_TOKEN if configured) on grad-server and the eval worker.";
-
 /**
  * Plans an eval. `mode: "score"` (`dataset.score()`) grades the records' own
  * answers under the model name `record`, so it calls no model and only needs
@@ -426,14 +412,8 @@ export const planEvalRequest = async (
   request: PlanEvalRequest,
   mode: EvalMode = "eval",
   fixedTargets?: ModelTargets,
-  environments?: EnvironmentService,
 ): Promise<ResolvedEvalPlan> => {
-  const remoteEnvMode = request.environment !== undefined;
-  const effectiveMode: EvalMode = remoteEnvMode
-    ? "remote_env"
-    : request.env
-      ? "env"
-      : mode;
+  const effectiveMode: EvalMode = request.env ? "env" : mode;
   const scoring = effectiveMode === "score";
   const envMode = effectiveMode === "env";
 
@@ -489,40 +469,12 @@ export const planEvalRequest = async (
     );
   }
 
-  let dataset: ResolvedDatasetVersion | null = null;
-  let environment: EnvironmentRecord | null = null;
-  let environmentRef: string | null = null;
-  let rubric: EvalRubricItem[];
-
-  if (remoteEnvMode) {
-    const rawRef = request.environment as string;
-    environment = environments
-      ? await environments.getRecord(workspaceId, rawRef)
-      : await deps.store.environments.get(
-          workspaceId,
-          decodeURIComponent(rawRef),
-        );
-    if (!environment) {
-      throw new ApiError(
-        404,
-        "environment_not_found",
-        "Environment not found",
-        `environment '${rawRef}' was not found.`,
-      );
-    }
-    environmentRef = `${environment.name}@${environment.version}`;
-    rubric = request.rubric ?? DEFAULT_REMOTE_ENV_RUBRIC;
-  } else {
-    if (!request.dataset) {
-      throw validationFailed("Specify either 'dataset' or 'environment'.");
-    }
-    dataset = await datasets.resolve(
-      workspaceId,
-      request.dataset,
-      request.dataset_version,
-    );
-    rubric = request.rubric ?? datasetRubric(dataset.dataset);
-  }
+  const dataset = await datasets.resolve(
+    workspaceId,
+    request.dataset,
+    request.dataset_version,
+  );
+  const rubric = request.rubric ?? datasetRubric(dataset.dataset);
 
   const judgeItems = rubric.filter((r) => r.kind === "judge");
   if (!deps.inferenceConfigured && judgeItems.length > 0) {
@@ -562,22 +514,14 @@ export const planEvalRequest = async (
     if (base.mode !== effectiveMode) {
       mismatches.push(`mode (${base.mode} vs ${effectiveMode})`);
     }
-    if (remoteEnvMode && environment) {
-      if (base.environment_id !== environment.id) {
-        mismatches.push(
-          `environment (${base.environment_ref ?? base.environment_id ?? "none"} vs ${environmentRef})`,
-        );
-      }
-    } else if (dataset) {
-      if (
-        base.dataset_id !== dataset.dataset.id ||
-        base.dataset_name !== dataset.dataset.name ||
-        base.dataset_version !== dataset.version.version
-      ) {
-        mismatches.push(
-          `dataset (${base.dataset_name}@v${base.dataset_version} vs ${dataset.dataset.name}@v${dataset.version.version})`,
-        );
-      }
+    if (
+      base.dataset_id !== dataset.dataset.id ||
+      base.dataset_name !== dataset.dataset.name ||
+      base.dataset_version !== dataset.version.version
+    ) {
+      mismatches.push(
+        `dataset (${base.dataset_name}@v${base.dataset_version} vs ${dataset.dataset.name}@v${dataset.version.version})`,
+      );
     }
     if (rubricHash(base.rubric) !== rubricHash(rubric)) {
       mismatches.push("rubric");
@@ -640,31 +584,12 @@ export const planEvalRequest = async (
     targetModalities = resolved.modalities;
   }
 
-  const built =
-    remoteEnvMode && environment
-      ? {
-          count:
-            request.limit !== undefined
-              ? Math.min(environment.task_count, request.limit)
-              : environment.task_count,
-          skipped: 0,
-          alreadyScored: 0,
-          promptTokens:
-            (request.limit !== undefined
-              ? Math.min(environment.task_count, request.limit)
-              : environment.task_count) * 1024,
-          referenceTokens:
-            (request.limit !== undefined
-              ? Math.min(environment.task_count, request.limit)
-              : environment.task_count) * 1024,
-          modalities: new Set<Modality>(["text"]),
-        }
-      : await countTasks(
-          datasets.records((dataset as ResolvedDatasetVersion).version),
-          request.limit,
-          scoring ? names : null,
-          envMode,
-        );
+  const built = await countTasks(
+    datasets.records(dataset.version),
+    request.limit,
+    scoring ? names : null,
+    envMode,
+  );
   const taskCount = built.count;
 
   const hasMedia =
@@ -692,13 +617,9 @@ export const planEvalRequest = async (
     }
   }
 
-  const localScorers = remoteEnvMode
-    ? request.rubric
-      ? rubric
-          .filter((r) => r.kind === "code" && r.name !== "reward")
-          .map((r) => r.name)
-      : []
-    : rubric.filter((r) => r.kind === "code").map((r) => r.name);
+  const localScorers = rubric
+    .filter((r) => r.kind === "code")
+    .map((r) => r.name);
   const passThreshold = resolvePassThreshold(rubric, request.pass_threshold);
 
   const outputs = taskCount * request.models.length * request.samples;
@@ -724,9 +645,6 @@ export const planEvalRequest = async (
   const estimatedCost = Number(cost.toFixed(6));
 
   const warnings: string[] = [];
-  if (remoteEnvMode && !deps.sandboxConfigured) {
-    warnings.push(SANDBOX_UNAVAILABLE_DETAIL);
-  }
   if (built.skipped > 0) {
     warnings.push(
       scoring
@@ -741,11 +659,9 @@ export const planEvalRequest = async (
   }
   if (taskCount === 0 && !scoring) {
     warnings.push(
-      remoteEnvMode
-        ? "The environment has no tasks; nothing would be evaluated."
-        : envMode
-          ? "The dataset has no records; nothing would be evaluated."
-          : "The dataset has no records with a usable prompt; nothing would be evaluated.",
+      envMode
+        ? "The dataset has no records; nothing would be evaluated."
+        : "The dataset has no records with a usable prompt; nothing would be evaluated.",
     );
   }
   if (request.samples === 1 && !scoring) {
@@ -796,14 +712,8 @@ export const planEvalRequest = async (
 
   return {
     response: {
-      task_source_kind: remoteEnvMode ? "environment" : "dataset",
-      dataset_version: dataset ? dataset.version.version : 0,
-      ...(remoteEnvMode && environment
-        ? {
-            environment_id: environment.id,
-            environment_ref: environmentRef,
-          }
-        : {}),
+      task_source_kind: "dataset",
+      dataset_version: dataset.version.version,
       estimated_tasks: taskCount,
       estimated_model_calls: modelCalls,
       estimated_judge_calls: judgeCalls,
@@ -815,8 +725,6 @@ export const planEvalRequest = async (
     },
     mode: effectiveMode,
     dataset,
-    environment,
-    environmentRef,
     targets,
     taskCount,
     rubric,
@@ -833,11 +741,9 @@ export const assertNonEmptyPlan = (plan: ResolvedEvalPlan): void => {
       422,
       "empty_eval",
       "Nothing to evaluate",
-      plan.mode === "remote_env"
-        ? `Environment '${plan.environmentRef ?? plan.environment?.id ?? "unknown"}' has no tasks.`
-        : plan.mode === "env"
-          ? `Dataset '${plan.dataset?.dataset.name ?? "unknown"}' version ${plan.dataset?.version.version ?? 0} has no records.`
-          : `Dataset '${plan.dataset?.dataset.name ?? "unknown"}' version ${plan.dataset?.version.version ?? 0} has no records with a usable prompt.`,
+      plan.mode === "env"
+        ? `Dataset '${plan.dataset.dataset.name}' version ${plan.dataset.version.version} has no records.`
+        : `Dataset '${plan.dataset.dataset.name}' version ${plan.dataset.version.version} has no records with a usable prompt.`,
     );
   }
 };

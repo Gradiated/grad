@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 from collections.abc import Sequence
@@ -15,7 +14,6 @@ from .cli import EXIT_ERROR, UsageError
 from .harbor import HarborEnvironment, init_harbor_task, load_harbor
 from .sandboxes.base import SandboxProvider
 from .sandboxes.docker import DockerProvider
-from .sandboxes.remote import RemoteSandboxProvider
 
 __all__ = ["envs_cmd", "envs_parser"]
 
@@ -47,14 +45,6 @@ def envs_parser() -> argparse.ArgumentParser:
         help="Verify reward == 0 on the unpatched environment before running solution/solve.sh",
     )
     p_verify.add_argument("--task", help="Verify only one named task from a multi-task directory")
-    p_verify.add_argument(
-        "--provider",
-        choices=("docker", "remote"),
-        default=None,
-        help="Sandbox provider (default: remote if --sandbox-url/$GRAD_SANDBOX_URL is set, else docker)",
-    )
-    p_verify.add_argument("--sandbox-url", help="Remote grad-sandboxd base URL (implies --provider remote)")
-    p_verify.add_argument("--sandbox-token", help="Bearer token for remote grad-sandboxd")
     p_verify.add_argument("--json", action="store_true", help="Print JSON output")
 
     p_imp = sub.add_parser("import-harbor", help="Import Harbor tasks from a local path or Git/GitHub source.")
@@ -76,10 +66,6 @@ def _slug_from_source(source: str) -> str:
 
 
 def _select_provider(args: argparse.Namespace) -> SandboxProvider:
-    sandbox_url = args.sandbox_url or os.environ.get("GRAD_SANDBOX_URL")
-    choice = args.provider or ("remote" if sandbox_url else "docker")
-    if choice == "remote":
-        return RemoteSandboxProvider(base_url=sandbox_url, token=args.sandbox_token)
     return DockerProvider(stream_build_progress=not bool(getattr(args, "json", False)))
 
 

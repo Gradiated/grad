@@ -35,7 +35,7 @@ export const EnvironmentsPage = () => {
       <div className="page-header">
         <div>
           <h1 className="page-title">Environments</h1>
-          <div className="page-sub">Versioned Harbor benchmarks and sandbox bundles evaluated remotely by grad-sandboxd.</div>
+          <div className="page-sub">Versioned Harbor benchmarks and sandbox bundles shared via the registry and run locally with Docker.</div>
         </div>
       </div>
       <div className="toolbar">
@@ -90,7 +90,7 @@ export const EnvironmentsPage = () => {
           ) : (
             <Empty title="No environments yet" icon={<IconEnvironments />}>
               <div className="stack">
-                <span>Scaffold and push a Harbor task or sandbox workspace to run remote evaluations.</span>
+                <span>Scaffold and push a Harbor task or sandbox workspace to share and run locally via Docker.</span>
                 <Command cmd="grad envs init my-task && grad envs push ./my-task --name my-task" />
               </div>
             </Empty>
@@ -123,7 +123,8 @@ export const EnvironmentDetailPage = ({ id }: { id: string }) => {
   };
 
   const ref = env ? `${env.name}@${env.version}` : id;
-  const evalCommand = `grad evals create --environment ${ref} --models qwen/qwen3-8b`;
+  const pullCommand = `grad envs pull ${ref} && grad envs verify ./${env?.name ?? "env"} --oracle`;
+  const loadSnippet = `env = client.environments.load("${ref}")`;
   const hasDefaultSpec = Boolean(env && Object.keys(env.defaultSpec).length > 0);
 
   return (
@@ -165,10 +166,11 @@ export const EnvironmentDetailPage = ({ id }: { id: string }) => {
       {env && (
         <div className="split">
           <div className="stack">
-            <Card title="Run remote evaluation">
+            <Card title="Run locally with Docker">
               <div className="stack">
-                <span className="muted">Evaluate one or more models against this environment bundle on grad-sandboxd:</span>
-                <Command cmd={evalCommand} />
+                <span className="muted">Pull and verify this environment locally with Docker, or load it in Python with DockerProvider:</span>
+                <Command cmd={pullCommand} />
+                <Command cmd={loadSnippet} />
               </div>
             </Card>
             <Card title={`Tasks (${env.tasksMeta.length})`}>

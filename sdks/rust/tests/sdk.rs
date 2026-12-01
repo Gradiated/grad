@@ -1810,7 +1810,7 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
     let c = client(&srv.url);
     let req = PlanEvalRequest {
         models: vec!["cand@1".into()],
-        dataset: Some("calc-holdout".into()),
+        dataset: "calc-holdout".into(),
         env: Some(EvalEnvConfig {
             name: "calc_env:env".into(),
             max_turns: 4,

@@ -153,7 +153,6 @@ export const buildDependencies = async (
     catalog: prices ? pricedCatalog(catalog, prices) : catalog,
     clock,
     inferenceConfigured: env.inferenceConfigured,
-    sandboxConfigured: env.sandboxConfigured,
     secrets: createSecretsCipher({
       key: env.GRAD_SECRETS_KEY,
       oldKeys: env.GRAD_SECRETS_KEYS_OLD,

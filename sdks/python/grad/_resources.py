@@ -1275,8 +1275,6 @@ class Evals(_Resource):
         *,
         models: Sequence[Any],
         dataset: Any = None,
-        environment: Any = None,
-        environment_options: Mapping[str, Any] | None = None,
         rubric: Any = None,
         name: str | None = None,
         baseline: Any = None,
@@ -1306,8 +1304,6 @@ class Evals(_Resource):
         *,
         models: Sequence[Any],
         dataset: Any = None,
-        environment: Any = None,
-        environment_options: Mapping[str, Any] | None = None,
         rubric: Any = None,
         name: str | None = None,
         baseline: Any = None,
@@ -1530,8 +1526,6 @@ def _eval_kwargs(values: Mapping[str, Any]) -> dict[str, Any]:
         "name",
         "dataset",
         "dataset_version",
-        "environment",
-        "environment_options",
         "rubric",
         "baseline",
         "samples",
@@ -1613,15 +1607,30 @@ class Environments(_Resource):
         """Soft-delete a registered environment by id or ``name@version``."""
         return dict(self._wire.delete_environment(h.environment_ref(ref)))
 
+    def pull(self, ref: Any, dest: str | os.PathLike[str]) -> Path:
+        """Download and safely unpack a registered environment bundle into ``dest``."""
+        from .sandboxes.base import unpack_tar_gz_safe
+
+        meta = self.get(ref, include_bundle_url=True)
+        if not meta.bundle_url:
+            raise InvalidResponseError(
+                f"Environment {meta.ref!r} response did not include bundle_url.",
+                method="GET",
+                url=self._client._transport.url(f"/v1/environments/{meta.id}"),
+                status=200,
+                request_id=None,
+            )
+        raw_bytes = self._download_bundle(meta.bundle_url, expected_sha256=meta.bundle_sha256 or None)
+        target = Path(dest).expanduser().resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        unpack_tar_gz_safe(raw_bytes, target)
+        return target
+
     def load(
         self,
         ref: Any,
         *,
         provider: Any = None,
-        local: bool = False,
-        sandbox_url: str | None = None,
-        sandbox_token: str | None = None,
-        driver: str | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
         tools: Any = "coding",
         max_turns: int = 30,
@@ -1635,15 +1644,13 @@ class Environments(_Resource):
     ) -> Any:
         """Fetch a registered environment bundle and return a ready-to-rollout :class:`HarborEnvironment` or :class:`SandboxEnvironment`.
 
-        Uses :class:`RemoteSandboxProvider` by default (from ``sandbox_url=`` or ``GRAD_SANDBOX_URL``),
-        or local :class:`DockerProvider` when ``local=True``. Pass ``provider=`` to override.
+        Uses local :class:`DockerProvider` by default. Pass ``provider=`` to override.
         """
         from .harbor import HarborEnvironment, _discover_harbor_dirs
         from .records import Task
         from .sandbox_env import SandboxEnvironment
-        from .sandboxes.base import SandboxError, SandboxSpec, unpack_tar_gz_safe
+        from .sandboxes.base import SandboxError, unpack_tar_gz_safe
         from .sandboxes.docker import DockerProvider
-        from .sandboxes.remote import RemoteSandboxProvider
 
         meta = self.get(ref, include_bundle_url=True)
         if not meta.bundle_url:
@@ -1680,17 +1687,7 @@ class Environments(_Resource):
                 raise
 
         root = _unwrap_single_env_dir(extract_dir)
-        resolved_provider: Any
-        if provider is not None:
-            resolved_provider = provider
-        elif local:
-            resolved_provider = DockerProvider()
-        else:
-            resolved_provider = RemoteSandboxProvider(
-                base_url=sandbox_url,
-                token=sandbox_token,
-                driver=driver,
-            )
+        resolved_provider: Any = provider if provider is not None else DockerProvider()
 
         if meta.format == "harbor" or _discover_harbor_dirs(root):
             return HarborEnvironment.from_source(

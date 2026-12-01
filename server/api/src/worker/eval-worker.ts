@@ -42,11 +42,6 @@ import {
   type WorkerClient,
 } from "./client.js";
 import { openDownloadedVersion } from "./dataset-file.js";
-import {
-  loadRemoteEnvironmentTasks,
-  runRemoteEnvRollout,
-  type SandboxdConfig,
-} from "./remote-env-runner.js";
 
 /**
  * The eval worker (`grad-server worker --kinds eval`): claims eval jobs
@@ -68,8 +63,6 @@ interface EvalWorkerOptions {
   regex: RegexEvaluator;
   /** Concurrent generations per eval (EVAL_CONCURRENCY). */
   concurrency: number;
-  /** Concurrent sandboxed rollouts per remote_env eval (GRAD_EVAL_SANDBOX_CONCURRENCY). */
-  sandboxConcurrency?: number | undefined;
   leaseSeconds?: number;
   /** Outputs per batch (at most 200). */
   batchSize?: number;
@@ -97,10 +90,6 @@ interface EvalWorkerOptions {
    * filling the disk. No limit by default.
    */
   tmpMaxBytes?: number | undefined;
-  /** Remote sandbox daemon config (GRAD_SANDBOX_URL / GRAD_SANDBOX_TOKEN) for remote_env evals. */
-  sandboxd?: SandboxdConfig | undefined;
-  /** Custom fetch for downloading environment bundles (defaults to global fetch). */
-  bundleFetch?: typeof fetch | undefined;
 }
 
 export interface EvalWorker {
@@ -114,7 +103,6 @@ export interface EvalWorker {
 
 const TASK_PAGE = 200;
 const DEFAULT_LEASE_SECONDS = 180;
-export const DEFAULT_SANDBOX_CONCURRENCY = 4;
 const OUTAGE_RETRY_MAX_MS = 30_000;
 /** The longest wait between two failed rounds of the worker loop. */
 const FAILURE_BACKOFF_MAX_MS = 60_000;
@@ -337,10 +325,6 @@ export const unconfiguredInference = (): InferenceClients => {
 export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
   const { client } = options;
   const leaseSeconds = options.leaseSeconds ?? DEFAULT_LEASE_SECONDS;
-  const sandboxConcurrency = Math.max(
-    1,
-    options.sandboxConcurrency ?? DEFAULT_SANDBOX_CONCURRENCY,
-  );
   const batchSize = Math.min(200, options.batchSize ?? 25);
   const batchMaxAgeMs = options.batchMaxAgeMs ?? 5_000;
   let counts = emptyCounts();
@@ -515,18 +499,11 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
   const runAttempt = async (job: TrainerJob): Promise<string> => {
     const ev = job.eval;
     const ref: AttemptRef = { id: job.id, attempt: job.attempt };
-    const isRemoteEnv = ev?.mode === "remote_env";
-    if (
-      !ev ||
-      (!isRemoteEnv && !job.dataset) ||
-      (isRemoteEnv && !ev.environment_bundle_url)
-    ) {
+    if (!ev || !job.dataset) {
       await client
         .complete(ref, {
           status: "failed",
-          error: isRemoteEnv
-            ? "The claimed remote environment eval job carries no environment_bundle_url."
-            : "The claimed eval job carries no eval or dataset.",
+          error: "The claimed eval job carries no eval or dataset.",
         })
         .catch(() => undefined);
       return "failed";
@@ -610,68 +587,7 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
     let version: Awaited<ReturnType<typeof openDownloadedVersion>> | null =
       null;
     try {
-      if (ev.mode === "remote_env") {
-        if (!options.sandboxd) {
-          throw new Error(
-            "This eval worker has no GRAD_SANDBOX_URL configured for remote environment evals.",
-          );
-        }
-        const sandboxd = options.sandboxd;
-        const envTasks = await loadRemoteEnvironmentTasks(
-          ev.environment_bundle_url as string,
-          {
-            name: ev.environment_ref ?? ev.name,
-            defaultSpec: ev.environment_default_spec,
-            limit: ev.limit,
-            fetchImpl: options.bundleFetch,
-          },
-        );
-        const done = new Map(
-          Object.entries(ev.done).map(([model, indices]) => [
-            model,
-            new Set(indices),
-          ]),
-        );
-        const work: Array<{
-          taskIndex: number;
-          model: string;
-          sample: number;
-        }> = [];
-        for (let taskIndex = 0; taskIndex < envTasks.length; taskIndex += 1) {
-          for (const model of ev.models) {
-            for (let sample = 0; sample < ev.samples; sample += 1) {
-              const idx = taskIndex * ev.samples + sample;
-              if (!done.get(model)?.has(idx)) {
-                work.push({ taskIndex, model, sample });
-              }
-            }
-          }
-        }
-        await runPool(work, sandboxConcurrency, async (item) => {
-          if (halted()) return;
-          const task = envTasks[item.taskIndex];
-          if (!task) return;
-          try {
-            await add(
-              await runRemoteEnvRollout({
-                ev,
-                task,
-                taskIndex: item.taskIndex,
-                model: item.model,
-                sampleIndex: item.sample,
-                sandboxd,
-                modelClient: inference.models,
-                scoringCtx: ctx,
-                halted: () => halted(),
-              }),
-            );
-          } catch (error) {
-            if (!(error instanceof InferenceOutage)) throw error;
-            outage ??= error;
-          }
-        });
-        await send();
-      } else if (ev.mode === "env") {
+      if (ev.mode === "env") {
         // Env eval with judges: judge stored trajectories and write judge scores back.
         const judgeRubric = ev.rubric.filter((r) => r.kind === "judge");
         let scoreBuf: ScoreInput[] = [];
