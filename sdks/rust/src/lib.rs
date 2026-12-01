@@ -18,7 +18,9 @@ mod util;
 
 use std::time::Duration;
 
-pub use config::{ConfigFile, ConfigInputs, Profile, ResolvedConfig, Source as ConfigSource};
+pub use config::{
+    ConfigFile, ConfigInputs, ConfigLock, Profile, ResolvedConfig, Source as ConfigSource,
+};
 pub use download::{DownloadOptions, DownloadedArtifact, ExtractLimits};
 pub use error::{ApiErrorBody, Error, Result};
 pub use events::{

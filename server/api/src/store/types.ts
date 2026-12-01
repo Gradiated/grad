@@ -237,6 +237,29 @@ export interface DatasetRepository {
   }): Promise<Dataset | null>;
   /** Deletes every staged part of a job (it failed); returns their keys. */
   discardStaged(jobId: string): Promise<string[]>;
+  /**
+   * Deletes a dataset and its parts when unreferenced by runs, evals, sources,
+   * or active imports. Returns the deleted part keys (for best-effort storage
+   * cleanup) or the blocking reference.
+   */
+  delete(
+    workspaceId: string,
+    name: string,
+  ): Promise<
+    | { status: "deleted"; partKeys: string[] }
+    | { status: "not_found" }
+    | {
+        status: "in_use";
+        kind: "run" | "eval" | "source" | "import";
+        id: string;
+      }
+  >;
+  /**
+   * Deletes an empty (version 0, 0 records) dataset if it has no parts, no
+   * referencing runs/evals/sources, and no active imports. Used to avoid
+   * leaving zombie v0 datasets behind when an initial import fails.
+   */
+  deleteIfEmpty(workspaceId: string, datasetId: string): Promise<boolean>;
 }
 
 // --- Jobs (the one queue) -----------------------------------------------------

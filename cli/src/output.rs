@@ -114,7 +114,20 @@ impl From<SdkError> for CliError {
             SdkError::InferenceUnavailable(b) if b.detail.trim().is_empty() => Some(
                 "Server-side inference/evals are not enabled on this server.".to_string(),
             ),
-            SdkError::PermissionDenied(_) => Some("Use a key with the scope this command needs (`grad keys create --scopes ...`).".to_string()),
+            SdkError::PermissionDenied(b)
+                if b.code == "insufficient_scope" || b.code == "forbidden" =>
+            {
+                Some(
+                    "Use a key with the scope this command needs (`grad keys create --scopes ...`)."
+                        .to_string(),
+                )
+            }
+            SdkError::Api(b) if b.code == "storage_upload_failed" || b.code == "storage_error" => {
+                Some(
+                    "Object storage rejected the presigned transfer; check system clock sync and retry."
+                        .to_string(),
+                )
+            }
             SdkError::Api(b) if b.status == 410 || b.code == "checkpoint_expired" => Some(
                 "This checkpoint passed its TTL and was removed. List active checkpoints with `grad runs checkpoints RUN` or keep future ones permanent with `grad checkpoints update ID --permanent`."
                     .to_string(),

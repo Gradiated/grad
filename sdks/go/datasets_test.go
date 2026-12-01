@@ -23,6 +23,7 @@ func TestDatasetsCreateGetListPushRecordsRender(t *testing.T) {
 	f := newFake(t, map[string]route{
 		"POST /v1/datasets":                      jsonBody(201, wire(t, "dataset-created.json")),
 		"GET /v1/datasets/support-prod":          jsonBody(200, wire(t, "dataset.json")),
+		"DELETE /v1/datasets/support-prod":       func(w http.ResponseWriter, _ *http.Request, _ []byte) { w.WriteHeader(http.StatusNoContent) },
 		"POST /v1/datasets/support-prod/records": jsonBody(200, wire(t, "dataset.json")),
 		"GET /v1/datasets": func(w http.ResponseWriter, r *http.Request, b []byte) {
 			if r.URL.Query().Get("cursor") == page2Cursor {
@@ -53,6 +54,12 @@ func TestDatasetsCreateGetListPushRecordsRender(t *testing.T) {
 	got, err := c.Datasets.Get(ctx, "support-prod")
 	if err != nil || got.RecordCount != 3 {
 		t.Fatalf("get: %+v %v", got, err)
+	}
+	if err := c.Datasets.Delete(ctx, "support-prod"); err != nil {
+		t.Fatalf("datasets.delete: %v", err)
+	}
+	if err := got.Delete(ctx); err != nil {
+		t.Fatalf("dataset.delete: %v", err)
 	}
 	all, err := grad.Collect(c.Datasets.List(ctx, grad.DatasetListOptions{}))
 	if err != nil || len(all) != 2 || all[0].Name != "support-eval" || all[1].Name != "support-prod" {

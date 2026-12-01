@@ -530,6 +530,110 @@ export const createDatasetRepository = (
           [jobId],
         )
       ).flatMap((r) => (r.key ? [r.key] : [])),
+    delete: (workspaceId, name) =>
+      db.atomic(async () => {
+        const dataset = first(
+          await db.query<{ id: string }>(
+            "SELECT id FROM grad_datasets WHERE workspace_id = $1 AND name = $2 FOR UPDATE",
+            [workspaceId, name],
+          ),
+        );
+        if (!dataset) return { status: "not_found" as const };
+
+        const run = first(
+          await db.query<{ id: string }>(
+            "SELECT id FROM grad_runs WHERE dataset_id = $1 LIMIT 1",
+            [dataset.id],
+          ),
+        );
+        if (run)
+          return {
+            status: "in_use" as const,
+            kind: "run" as const,
+            id: run.id,
+          };
+
+        const ev = first(
+          await db.query<{ id: string }>(
+            "SELECT id FROM grad_evals WHERE dataset_id = $1 LIMIT 1",
+            [dataset.id],
+          ),
+        );
+        if (ev)
+          return {
+            status: "in_use" as const,
+            kind: "eval" as const,
+            id: ev.id,
+          };
+
+        const source = first(
+          await db.query<{ id: string }>(
+            "SELECT id FROM grad_sources WHERE dataset_id = $1 LIMIT 1",
+            [dataset.id],
+          ),
+        );
+        if (source) {
+          return {
+            status: "in_use" as const,
+            kind: "source" as const,
+            id: source.id,
+          };
+        }
+
+        const activeImport = first(
+          await db.query<{ id: string }>(
+            `SELECT id FROM grad_jobs
+             WHERE workspace_id = $1 AND kind = 'import'
+               AND status IN ('queued', 'running')
+               AND payload->>'dataset_id' = $2
+             LIMIT 1`,
+            [workspaceId, dataset.id],
+          ),
+        );
+        if (activeImport) {
+          return {
+            status: "in_use" as const,
+            kind: "import" as const,
+            id: activeImport.id,
+          };
+        }
+
+        const parts = await db.query<{ key: string }>(
+          "SELECT DISTINCT key FROM grad_dataset_parts WHERE dataset_id = $1 AND key IS NOT NULL",
+          [dataset.id],
+        );
+
+        await db.query("DELETE FROM grad_datasets WHERE id = $1", [dataset.id]);
+
+        return {
+          status: "deleted" as const,
+          partKeys: parts.map((p) => p.key),
+        };
+      }),
+    deleteIfEmpty: async (workspaceId, datasetId) => {
+      const rows = await db.query<{ id: string }>(
+        `DELETE FROM grad_datasets d
+         WHERE d.workspace_id = $1
+           AND d.id = $2
+           AND d.version = 0
+           AND d.record_count = 0
+           AND NOT EXISTS (SELECT 1 FROM grad_dataset_parts p WHERE p.dataset_id = d.id)
+           AND NOT EXISTS (SELECT 1 FROM grad_runs r WHERE r.dataset_id = d.id)
+           AND NOT EXISTS (SELECT 1 FROM grad_evals e WHERE e.dataset_id = d.id)
+           AND NOT EXISTS (SELECT 1 FROM grad_sources s WHERE s.dataset_id = d.id)
+           AND NOT EXISTS (
+             SELECT 1 FROM grad_jobs j
+             WHERE j.workspace_id = d.workspace_id
+               AND j.kind = 'import'
+               AND j.status IN ('queued', 'running')
+               AND j.payload->>'dataset_id' = d.id
+           )
+         RETURNING d.id`,
+        [workspaceId, datasetId],
+      );
+
+      return rows.length > 0;
+    },
   };
 
   return repo;

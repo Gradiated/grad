@@ -39,22 +39,67 @@ type configProfile struct {
 	OAuthScope         string `json:"oauth_scope"`
 }
 
+func parseRFC3339(raw string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
 func oauthNeedsRefresh(accessToken, expiresAt string, now time.Time) bool {
 	if strings.TrimSpace(accessToken) == "" {
 		return true
 	}
-	raw := strings.TrimSpace(expiresAt)
-	if raw == "" {
+	exp, ok := parseRFC3339(expiresAt)
+	if !ok {
 		return true
 	}
-	exp, err := time.Parse(time.RFC3339, raw)
-	if err != nil {
-		exp, err = time.Parse(time.RFC3339Nano, raw)
-		if err != nil {
-			return true
-		}
-	}
 	return !exp.After(now.Add(oauthRefreshLeeway))
+}
+
+func lockOAuthConfig(path string) (func(), error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, &GradError{Code: "invalid_config", Message: fmt.Sprintf("creating config directory %s: %v", dir, err), Cause: err}
+	}
+	lockPath := path + ".lock"
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, &GradError{Code: "invalid_config", Message: fmt.Sprintf("opening OAuth lock file %s: %v", lockPath, err), Cause: err}
+	}
+	if err := flockExclusive(f); err != nil {
+		_ = f.Close()
+		return nil, &GradError{Code: "invalid_config", Message: fmt.Sprintf("locking OAuth lock file %s: %v", lockPath, err), Cause: err}
+	}
+	return func() {
+		_ = flockUnlock(f)
+		_ = f.Close()
+	}, nil
+}
+
+func loadOAuthTokensFromDisk(path, profile string) (accessToken, refreshToken, expiresAt string, ok bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return "", "", "", false
+	}
+	var file struct {
+		Profiles map[string]configProfile `json:"profiles"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		return "", "", "", false
+	}
+	entry, exists := file.Profiles[profile]
+	if !exists {
+		return "", "", "", false
+	}
+	return strings.TrimSpace(entry.AccessToken), strings.TrimSpace(entry.RefreshToken), strings.TrimSpace(entry.ExpiresAt), true
 }
 
 type oauthTokenManager struct {
@@ -131,6 +176,38 @@ func (m *oauthTokenManager) refresh(ctx context.Context, failedToken string) (st
 		}
 	} else if m.accessToken != "" && !oauthNeedsRefresh(m.accessToken, m.expiresAt, m.now()) {
 		return m.accessToken, nil
+	}
+
+	if m.configPath != "" {
+		unlock, err := lockOAuthConfig(m.configPath)
+		if err != nil {
+			return "", err
+		}
+		defer unlock()
+
+		if diskAt, diskRt, diskExp, ok := loadOAuthTokensFromDisk(m.configPath, m.profile); ok {
+			now := m.now()
+			if diskAt != "" && (failedToken == "" || diskAt != failedToken) {
+				diskFresh := !oauthNeedsRefresh(diskAt, diskExp, now)
+				diskExpTime, hasDiskExp := parseRFC3339(diskExp)
+				diskRotatedUsable := diskRt != "" && diskRt != m.refreshToken && (!hasDiskExp || diskExpTime.After(now))
+				if diskFresh || diskRotatedUsable {
+					m.accessToken = diskAt
+					if diskRt != "" {
+						m.refreshToken = diskRt
+					}
+					m.expiresAt = diskExp
+					return diskAt, nil
+				}
+			}
+			if diskRt != "" && diskRt != m.refreshToken {
+				m.refreshToken = diskRt
+				if diskAt != "" {
+					m.accessToken = diskAt
+				}
+				m.expiresAt = diskExp
+			}
+		}
 	}
 
 	if m.refreshToken == "" || m.tokenEndpoint == "" {

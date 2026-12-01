@@ -27,6 +27,7 @@ import {
   oauthNeedsRefresh,
   saveOAuthTokens,
   validateBaseURL,
+  withOAuthConfigLock,
 } from "./config.js";
 import { GradUsageError } from "./errors.js";
 import type { Core } from "./core.js";
@@ -221,134 +222,165 @@ class OAuthTokenManager {
       return this.#accessToken;
     }
     if (this.#inFlight !== undefined) return this.#inFlight;
-    const promise = this.#doRefresh().finally(() => {
+    const promise = this.#doRefresh(failedToken).finally(() => {
       if (this.#inFlight === promise) this.#inFlight = undefined;
     });
     this.#inFlight = promise;
     return promise;
   }
 
-  async #doRefresh(): Promise<string> {
-    const endpoint = this.#tokenEndpoint;
-    const refreshToken = this.#refreshToken;
-    if (!endpoint || !refreshToken) {
-      throw new AuthenticationError("OAuth session cannot be refreshed (missing refresh_token or token_endpoint). Run `grad login` to sign in again.", {
-        status: 401,
-        code: "oauth_refresh_failed",
-        title: "OAuth refresh failed",
-        detail: "OAuth session cannot be refreshed.",
-        type: "about:blank",
-        requestId: undefined,
-        method: "POST",
-        url: endpoint ?? "",
-        headers: new Headers(),
-        body: undefined,
-        fieldErrors: [],
-        retryAfterMs: undefined,
-      });
-    }
-
-    const params = new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: refreshToken,
-      client_id: this.#clientId,
-    });
-    if (this.#resource) params.set("resource", this.#resource);
-
-    let response: Response;
-    try {
-      response = await this.#fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: params.toString(),
-      });
-    } catch (error) {
-      throw new APIConnectionError(`OAuth token refresh failed contacting ${endpoint}: ${(error as Error).message}`, {
-        code: "oauth_refresh_failed",
-        cause: error,
-      });
-    }
-
-    const text = await response.text().catch(() => "");
-    let parsed: Record<string, unknown> | undefined;
-    try {
-      const json = text.trim() === "" ? undefined : (JSON.parse(text.replace(/^\uFEFF/, "")) as unknown);
-      if (typeof json === "object" && json !== null && !Array.isArray(json)) {
-        parsed = json as Record<string, unknown>;
+  async #doRefresh(failedToken: string | undefined): Promise<string> {
+    return withOAuthConfigLock(this.#configPath, async () => {
+      if (this.#configPath !== undefined) {
+        const disk = await loadProfile(this.#configPath, this.#profile).catch(() => undefined);
+        if (disk !== undefined) {
+          const diskAt = disk.accessToken;
+          const diskRt = disk.refreshToken;
+          const diskExp = disk.expiresAt;
+          const nowMs = this.#now();
+          if (diskAt !== undefined && (failedToken === undefined || diskAt !== failedToken)) {
+            const diskFresh = !oauthNeedsRefresh(diskAt, diskExp, nowMs);
+            const diskExpMs = diskExp !== undefined ? Date.parse(diskExp) : Number.NaN;
+            const diskRotatedUsable =
+              diskRt !== undefined &&
+              diskRt !== this.#refreshToken &&
+              (Number.isNaN(diskExpMs) || diskExpMs > nowMs);
+            if (diskFresh || diskRotatedUsable) {
+              this.#accessToken = diskAt;
+              if (diskRt !== undefined) this.#refreshToken = diskRt;
+              this.#expiresAt = diskExp;
+              return diskAt;
+            }
+          }
+          if (diskRt !== undefined && diskRt !== this.#refreshToken) {
+            this.#refreshToken = diskRt;
+            if (diskAt !== undefined) this.#accessToken = diskAt;
+            this.#expiresAt = diskExp;
+          }
+        }
       }
-    } catch {
-      parsed = undefined;
-    }
 
-    if (!response.ok) {
-      const oauthErr = typeof parsed?.error === "string" && parsed.error !== "" ? parsed.error : "oauth_refresh_failed";
-      const oauthDesc = typeof parsed?.error_description === "string" && parsed.error_description !== "" ? parsed.error_description : undefined;
-      const detail = oauthDesc ? `OAuth token refresh rejected (${oauthErr}: ${oauthDesc})` : `OAuth token refresh rejected (${oauthErr})`;
-      throw new AuthenticationError(`${detail}. Session expired or revoked. Run \`grad login\` to sign in again.`, {
-        status: response.status,
-        code: oauthErr,
-        title: "OAuth refresh failed",
-        detail,
-        type: "about:blank",
-        requestId: response.headers.get("x-request-id") ?? undefined,
-        method: "POST",
-        url: endpoint,
-        headers: response.headers,
-        body: parsed ?? text,
-        fieldErrors: [],
-        retryAfterMs: undefined,
+      const endpoint = this.#tokenEndpoint;
+      const refreshToken = this.#refreshToken;
+      if (!endpoint || !refreshToken) {
+        throw new AuthenticationError("OAuth session cannot be refreshed (missing refresh_token or token_endpoint). Run `grad login` to sign in again.", {
+          status: 401,
+          code: "oauth_refresh_failed",
+          title: "OAuth refresh failed",
+          detail: "OAuth session cannot be refreshed.",
+          type: "about:blank",
+          requestId: undefined,
+          method: "POST",
+          url: endpoint ?? "",
+          headers: new Headers(),
+          body: undefined,
+          fieldErrors: [],
+          retryAfterMs: undefined,
+        });
+      }
+
+      const params = new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: refreshToken,
+        client_id: this.#clientId,
       });
-    }
+      if (this.#resource) params.set("resource", this.#resource);
 
-    if (parsed === undefined) {
-      throw new ResponseDecodeError(`OAuth token refresh at ${endpoint} returned invalid JSON.`, {
-        status: response.status,
-        code: "invalid_json",
-        requestId: response.headers.get("x-request-id") ?? undefined,
+      let response: Response;
+      try {
+        response = await this.#fetchImpl(endpoint, {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: params.toString(),
+        });
+      } catch (error) {
+        throw new APIConnectionError(`OAuth token refresh failed contacting ${endpoint}: ${(error as Error).message}`, {
+          code: "oauth_refresh_failed",
+          cause: error,
+        });
+      }
+
+      const text = await response.text().catch(() => "");
+      let parsed: Record<string, unknown> | undefined;
+      try {
+        const json = text.trim() === "" ? undefined : (JSON.parse(text.replace(/^\uFEFF/, "")) as unknown);
+        if (typeof json === "object" && json !== null && !Array.isArray(json)) {
+          parsed = json as Record<string, unknown>;
+        }
+      } catch {
+        parsed = undefined;
+      }
+
+      if (!response.ok) {
+        const oauthErr = typeof parsed?.error === "string" && parsed.error !== "" ? parsed.error : "oauth_refresh_failed";
+        const oauthDesc = typeof parsed?.error_description === "string" && parsed.error_description !== "" ? parsed.error_description : undefined;
+        const detail = oauthDesc ? `OAuth token refresh rejected (${oauthErr}: ${oauthDesc})` : `OAuth token refresh rejected (${oauthErr})`;
+        throw new AuthenticationError(`${detail}. Session expired or revoked. Run \`grad login\` to sign in again.`, {
+          status: response.status,
+          code: oauthErr,
+          title: "OAuth refresh failed",
+          detail,
+          type: "about:blank",
+          requestId: response.headers.get("x-request-id") ?? undefined,
+          method: "POST",
+          url: endpoint,
+          headers: response.headers,
+          body: parsed ?? text,
+          fieldErrors: [],
+          retryAfterMs: undefined,
+        });
+      }
+
+      if (parsed === undefined) {
+        throw new ResponseDecodeError(`OAuth token refresh at ${endpoint} returned invalid JSON.`, {
+          status: response.status,
+          code: "invalid_json",
+          requestId: response.headers.get("x-request-id") ?? undefined,
+        });
+      }
+
+      const access = typeof parsed.access_token === "string" ? parsed.access_token.trim() : "";
+      if (access === "") {
+        throw new AuthenticationError("OAuth server returned an empty access_token during refresh. Run `grad login` to sign in again.", {
+          status: response.status,
+          code: "oauth_refresh_failed",
+          title: "OAuth refresh failed",
+          detail: "OAuth server returned an empty access_token during refresh.",
+          type: "about:blank",
+          requestId: response.headers.get("x-request-id") ?? undefined,
+          method: "POST",
+          url: endpoint,
+          headers: response.headers,
+          body: parsed,
+          fieldErrors: [],
+          retryAfterMs: undefined,
+        });
+      }
+
+      const rotated = typeof parsed.refresh_token === "string" && parsed.refresh_token.trim() !== "" ? parsed.refresh_token.trim() : undefined;
+      if (rotated !== undefined) this.#refreshToken = rotated;
+
+      const expiresIn = parsed.expires_in;
+      const newExpiresAt =
+        typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0
+          ? new Date(this.#now() + expiresIn * 1000).toISOString().replace(/\.\d{3}Z$/, "Z")
+          : undefined;
+
+      const scope = typeof parsed.scope === "string" && parsed.scope.trim() !== "" ? parsed.scope.trim() : undefined;
+
+      this.#accessToken = access;
+      this.#expiresAt = newExpiresAt;
+      await saveOAuthTokens(this.#configPath, this.#profile, {
+        accessToken: access,
+        refreshToken: rotated,
+        expiresAt: newExpiresAt,
+        oauthScope: scope,
       });
-    }
-
-    const access = typeof parsed.access_token === "string" ? parsed.access_token.trim() : "";
-    if (access === "") {
-      throw new AuthenticationError("OAuth server returned an empty access_token during refresh. Run `grad login` to sign in again.", {
-        status: response.status,
-        code: "oauth_refresh_failed",
-        title: "OAuth refresh failed",
-        detail: "OAuth server returned an empty access_token during refresh.",
-        type: "about:blank",
-        requestId: response.headers.get("x-request-id") ?? undefined,
-        method: "POST",
-        url: endpoint,
-        headers: response.headers,
-        body: parsed,
-        fieldErrors: [],
-        retryAfterMs: undefined,
-      });
-    }
-
-    const rotated = typeof parsed.refresh_token === "string" && parsed.refresh_token.trim() !== "" ? parsed.refresh_token.trim() : undefined;
-    if (rotated !== undefined) this.#refreshToken = rotated;
-
-    const expiresIn = parsed.expires_in;
-    const newExpiresAt =
-      typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0
-        ? new Date(this.#now() + expiresIn * 1000).toISOString().replace(/\.\d{3}Z$/, "Z")
-        : undefined;
-
-    const scope = typeof parsed.scope === "string" && parsed.scope.trim() !== "" ? parsed.scope.trim() : undefined;
-
-    this.#accessToken = access;
-    this.#expiresAt = newExpiresAt;
-    await saveOAuthTokens(this.#configPath, this.#profile, {
-      accessToken: access,
-      refreshToken: rotated,
-      expiresAt: newExpiresAt,
-      oauthScope: scope,
+      return access;
     });
-    return access;
   }
 }
 

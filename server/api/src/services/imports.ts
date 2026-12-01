@@ -232,6 +232,11 @@ export const createImportService = (
       const keys = await store.datasets.discardStaged(job.id);
       if (isSyncPayload(closed.source)) {
         await collaborators.sources.failSync(closed);
+      } else if (!closed.artifact && closed.dataset_id) {
+        await store.datasets.deleteIfEmpty(
+          closed.workspace_id,
+          closed.dataset_id,
+        );
       }
       return { updated: closed, discarded: keys };
     });
@@ -361,20 +366,6 @@ export const createImportService = (
           return toPublicImport(job);
         },
         async () => {
-          const dataset = await store.datasets.getOrCreate({
-            workspaceId,
-            name: datasetName,
-            metadata: {},
-          });
-          const common = {
-            workspaceId,
-            maxAttempts: settings.maxAttempts,
-            maxQueued: settings.queue.maxQueued,
-            datasetId: dataset.id,
-            datasetName: dataset.name,
-            connector: body.connector,
-            idempotency,
-          };
           if (body.source.kind === "hf" || body.source.kind === "benchmark") {
             if (body.source.kind === "hf" && body.source.secret !== undefined) {
               await collaborators.secrets.require(
@@ -383,16 +374,31 @@ export const createImportService = (
                 HF_USE,
               );
             }
-            return toPublicImport(
-              await store.imports.create({
-                ...common,
-                source:
-                  body.source.kind === "hf"
-                    ? { ...body.source }
-                    : benchmarkSource(body.source.benchmark, body.source.limit),
+            const source =
+              body.source.kind === "hf"
+                ? { ...body.source }
+                : benchmarkSource(body.source.benchmark, body.source.limit);
+            const created = await store.transaction(async () => {
+              const dataset = await store.datasets.getOrCreate({
+                workspaceId,
+                name: datasetName,
+                metadata: {},
+              });
+
+              return store.imports.create({
+                workspaceId,
+                maxAttempts: settings.maxAttempts,
+                maxQueued: settings.queue.maxQueued,
+                datasetId: dataset.id,
+                datasetName: dataset.name,
+                connector: body.connector,
+                idempotency,
+                source,
                 uploadKey: null,
-              }),
-            );
+              });
+            });
+
+            return toPublicImport(created);
           }
 
           const blob = await uploads.commit(body.source.upload_id, (sha) =>
@@ -400,30 +406,54 @@ export const createImportService = (
           );
           // A file is imported into a dataset once (a retry gets that
           // import) unless that import failed.
-          const imported = () =>
-            store.imports.findByUpload(dataset.id, blob.sha256);
-          const existing = await imported();
+          const findUploaded = async () => {
+            const existingDs = await store.datasets.get(
+              workspaceId,
+              datasetName,
+            );
+
+            return existingDs
+              ? store.imports.findByUpload(existingDs.id, blob.sha256)
+              : null;
+          };
+          const existing = await findUploaded();
           if (existing) return toPublicImport(existing);
 
-          return toPublicImport(
-            await store.imports
-              .create({
-                ...common,
-                source: {
-                  kind: "upload",
-                  upload_id: blob.sha256,
-                  format: body.source.format,
-                  size_bytes: blob.sizeBytes,
-                  sha256: blob.sha256,
-                },
+          const uploadSource = {
+            kind: "upload",
+            upload_id: blob.sha256,
+            format: body.source.format,
+            size_bytes: blob.sizeBytes,
+            sha256: blob.sha256,
+          };
+
+          const created = await store
+            .transaction(async () => {
+              const dataset = await store.datasets.getOrCreate({
+                workspaceId,
+                name: datasetName,
+                metadata: {},
+              });
+
+              return store.imports.create({
+                workspaceId,
+                maxAttempts: settings.maxAttempts,
+                maxQueued: settings.queue.maxQueued,
+                datasetId: dataset.id,
+                datasetName: dataset.name,
+                connector: body.connector,
+                idempotency,
+                source: uploadSource,
                 uploadKey: blob.key,
-              })
-              .catch(async (error: unknown) => {
-                const raced = await imported();
-                if (!raced) throw error;
-                return raced;
-              }),
-          );
+              });
+            })
+            .catch(async (error: unknown) => {
+              const raced = await findUploaded();
+              if (!raced) throw error;
+              return raced;
+            });
+
+          return toPublicImport(created);
         },
       ),
 

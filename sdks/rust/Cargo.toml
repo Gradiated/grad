@@ -29,5 +29,8 @@ tar = { version = "0.4", default-features = false }
 tokio = { version = "1", features = ["time", "fs", "rt", "sync"] }
 tokio-util = { version = "0.7", features = ["io"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "fs"] }

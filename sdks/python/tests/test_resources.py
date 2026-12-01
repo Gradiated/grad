@@ -418,6 +418,13 @@ class DatasetTests(unittest.TestCase):
         self.assertIs(ds.push([{"prompt": "x"}]), ds)
         self.assertEqual((ds.version, ds.record_count), (2, 3))
 
+    def test_dataset_delete(self) -> None:
+        client, sender, _ = make_client({"DELETE /v1/datasets/support": Reply(204)})
+        client.datasets.delete("support")
+        ds = grad.Dataset.from_api(DATASET, client)
+        ds.delete()
+        self.assertEqual([(r.method, r.path) for r in sender.sent], [("DELETE", "/v1/datasets/support"), ("DELETE", "/v1/datasets/support")])
+
 
 class RunTests(unittest.TestCase):
     def test_plan_readout(self) -> None:

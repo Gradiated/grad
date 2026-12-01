@@ -2216,3 +2216,92 @@ async fn environments_crud_and_pack_dir() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn presigned_upload_omits_unsigned_content_type_and_classifies_s3_403() {
+    // 1. When ticket.headers omits content-type, no content-type header is injected on PUT.
+    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("POST", "/v1/uploads") => Reply::json(
+            201,
+            json!({
+                "upload_id": "up_no_ct",
+                "method": "PUT",
+                "url": "/blobs/uploads/up_no_ct?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef",
+                "headers": {"x-amz-meta-test": "1"},
+                "expires_at": "2030-01-01T00:00:00Z"
+            }),
+        ),
+        ("PUT", "/blobs/uploads/up_no_ct") => Reply::bytes(200, vec![], vec![]),
+        _ => Reply::problem(404, "not_found", "not found"),
+    });
+    let dir = tmpdir("upload-no-ct");
+    let file = dir.join("sample.jsonl");
+    std::fs::write(&file, b"{\"messages\":[]}\n").unwrap();
+    let c = client(&srv.url);
+    let ticket = c.upload_file(&file).await.unwrap();
+    assert_eq!(ticket.upload_id, "up_no_ct");
+    let put = srv.last("PUT", "/blobs/uploads/up_no_ct").unwrap();
+    assert!(
+        put.header("content-type").is_none(),
+        "must not inject unsigned content-type header, got: {:?}",
+        put.header("content-type")
+    );
+    assert_eq!(put.header("x-amz-meta-test"), Some("1"));
+
+    // 2. S3 XML 403 on presigned PUT maps to Error::Api(storage_upload_failed), not PermissionDenied.
+    let s3_err_srv = MockServer::start(|r| {
+        match (r.method.as_str(), r.path()) {
+        ("POST", "/v1/uploads") => Reply::json(
+            201,
+            json!({
+                "upload_id": "up_s3_403",
+                "method": "PUT",
+                "url": "/blobs/uploads/up_s3_403?X-Amz-Signature=bad",
+                "headers": {},
+                "expires_at": "2030-01-01T00:00:00Z"
+            }),
+        ),
+        ("PUT", "/blobs/uploads/up_s3_403") => Reply::bytes(
+            403,
+            vec![("content-type", "application/xml".into())],
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided.</Message></Error>".to_vec(),
+        ),
+        _ => Reply::problem(404, "not_found", "not found"),
+    }
+    });
+    let err = client(&s3_err_srv.url)
+        .upload_file(&file)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Api(_)),
+        "S3 403 XML must not map to PermissionDenied: {:?}",
+        err
+    );
+    assert_eq!(err.code(), "storage_upload_failed");
+    assert_eq!(err.status(), 403);
+    assert!(err.to_string().contains("SignatureDoesNotMatch"), "{}", err);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn datasets_delete_calls_delete_endpoint() {
+    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("DELETE", "/v1/datasets/my-ds") => Reply::bytes(204, vec![], vec![]),
+        ("DELETE", "/v1/datasets/in-use") => {
+            Reply::problem(409, "dataset_in_use", "Dataset is referenced by run_1.")
+        }
+        _ => Reply::problem(404, "dataset_not_found", "Dataset not found."),
+    });
+    let c = client(&srv.url);
+    c.datasets().delete("my-ds").await.unwrap();
+    assert_eq!(srv.count("DELETE", "/v1/datasets/my-ds"), 1);
+
+    let err = c.datasets().delete("in-use").await.unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)));
+    assert_eq!(err.code(), "dataset_in_use");
+
+    let missing = c.datasets().delete("nope").await.unwrap_err();
+    assert!(matches!(missing, Error::NotFound(_)));
+}

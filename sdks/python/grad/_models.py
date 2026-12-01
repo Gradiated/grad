@@ -324,6 +324,10 @@ class Dataset(APIObject):
         self._update_from(self._need_client().datasets.get(self.name))
         return self
 
+    def delete(self) -> None:
+        """Delete this dataset and its versions (raises :class:`grad.ConflictError` while referenced)."""
+        self._need_client().datasets.delete(self.name)
+
     def count(self) -> int:
         """Current number of records (reloads the dataset)."""
         return self.refresh().record_count

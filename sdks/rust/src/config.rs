@@ -196,6 +196,176 @@ impl ConfigFile {
         }
         Ok(())
     }
+
+    /// Sibling lockfile path used to serialize cross-process OAuth refreshes (`<path>.lock`).
+    pub fn lock_path(path: &Path) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+
+    /// Acquire an exclusive cross-process OS file lock on `<path>.lock`.
+    ///
+    /// The lockfile is intentionally never unlinked so concurrent processes always
+    /// synchronize on the same inode.
+    pub fn lock(path: &Path) -> Result<ConfigLock> {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        create_private_dir(dir)?;
+        let lock_path = Self::lock_path(path);
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&lock_path)
+            .map_err(|e| Error::io(&lock_path, e))?;
+        flock_exclusive(&file).map_err(|e| Error::io(&lock_path, e))?;
+        Ok(ConfigLock { file })
+    }
+}
+
+/// Exclusive cross-process OS file lock guard for [`ConfigFile::lock`].
+#[derive(Debug)]
+pub struct ConfigLock {
+    file: fs::File,
+}
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        let _ = flock_unlock(&self.file);
+    }
+}
+
+#[cfg(unix)]
+fn flock_exclusive(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    loop {
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(unix)]
+fn flock_unlock(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+mod win_lock {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut c_void,
+    }
+
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            file: *mut c_void,
+            flags: u32,
+            reserved: u32,
+            len_low: u32,
+            len_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            file: *mut c_void,
+            reserved: u32,
+            len_low: u32,
+            len_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    pub fn lock(file: &File) -> std::io::Result<()> {
+        let mut ol = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as *mut c_void,
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                1,
+                0,
+                &mut ol,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    pub fn unlock(file: &File) -> std::io::Result<()> {
+        let mut ol = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event: std::ptr::null_mut(),
+        };
+        let ok = unsafe { UnlockFileEx(file.as_raw_handle() as *mut c_void, 0, 1, 0, &mut ol) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn flock_exclusive(file: &fs::File) -> std::io::Result<()> {
+    win_lock::lock(file)
+}
+
+#[cfg(windows)]
+fn flock_unlock(file: &fs::File) -> std::io::Result<()> {
+    win_lock::unlock(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn flock_exclusive(_file: &fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn flock_unlock(_file: &fs::File) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn create_private_dir(dir: &Path) -> Result<()> {

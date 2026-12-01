@@ -156,10 +156,13 @@ describe("data model: one queue, artifacts, staged parts, sweeps", () => {
     expect(await t.deps.storage.head(staleKey)).toBeNull();
   });
 
-  it("a failed import drops its staged parts", async () => {
-    await t.json("/v1/datasets/dropped/imports", {
-      body: { source: { kind: "hf", repo: "o/n" } },
-    });
+  it("a failed initial import drops its staged parts and cleans up the empty v0 dataset", async () => {
+    const created = await t.json<{ id: string }>(
+      "/v1/datasets/dropped/imports",
+      {
+        body: { source: { kind: "hf", repo: "o/n" } },
+      },
+    );
     const job = (await worker.claim())!;
     await worker.records(job, 0, sftRecords(2));
     const failed = await worker.call<{ import: { status: string } }>(
@@ -172,9 +175,140 @@ describe("data model: one queue, artifacts, staged parts, sweeps", () => {
       dropped: 0,
       count: 0,
     });
+    expect((await t.json("/v1/datasets/dropped")).status).toBe(404);
     expect(
-      (await t.json<{ version: number }>("/v1/datasets/dropped")).body.version,
-    ).toBe(0);
+      (await t.json<{ status: string }>(`/v1/imports/${created.body.id}`)).body
+        .status,
+    ).toBe("failed");
+  });
+
+  it("failed import keeps existing v1+ datasets and active concurrent imports, and invalid create leaves no v0 dataset", async () => {
+    // 1. Synchronous validation failure (missing upload) leaves no zombie dataset.
+    const badUpload = await t.json("/v1/datasets/ghost-upload/imports", {
+      body: {
+        source: { kind: "upload", upload_id: "a".repeat(64) },
+      },
+    });
+    expect(badUpload.status).toBe(409);
+    expect((await t.json("/v1/datasets/ghost-upload")).status).toBe(404);
+
+    // 2. Existing v1 dataset is preserved when a subsequent import fails.
+    const pushed = await t.json<{ version: number }>(
+      "/v1/datasets/existing-ds/records",
+      { body: { records: sftRecords(2) } },
+    );
+    expect(pushed.status).toBe(200);
+    expect(pushed.body.version).toBe(1);
+    await t.json("/v1/datasets/existing-ds/imports", {
+      body: { source: { kind: "hf", repo: "bad/repo" } },
+    });
+    const impExisting = (await worker.claim())!;
+    await worker.call(`/v1/trainer-jobs/${impExisting.id}/complete`, {
+      ...worker.ref(impExisting),
+      status: "failed",
+      error: "repo not found",
+    });
+    const afterExisting = await t.json<{
+      version: number;
+      record_count: number;
+    }>("/v1/datasets/existing-ds");
+    expect(afterExisting.status).toBe(200);
+    expect(afterExisting.body).toMatchObject({ version: 1, record_count: 2 });
+
+    // 3. When two imports target a brand-new dataset and the first fails while
+    //    the second is still queued, the dataset stays alive for the second.
+    await t.json("/v1/datasets/concurrent-ds/imports", {
+      body: { source: { kind: "hf", repo: "bad/first" } },
+    });
+    await t.json("/v1/datasets/concurrent-ds/imports", {
+      body: { source: { kind: "hf", repo: "good/second" } },
+    });
+    const imp1 = (await worker.claim())!;
+    await worker.call(`/v1/trainer-jobs/${imp1.id}/complete`, {
+      ...worker.ref(imp1),
+      status: "failed",
+      error: "first failed",
+    });
+    expect((await t.json("/v1/datasets/concurrent-ds")).status).toBe(200);
+    const imp2 = (await worker.claim())!;
+    await worker.records(imp2, 0, sftRecords(3));
+    await worker.call(`/v1/trainer-jobs/${imp2.id}/complete`, {
+      ...worker.ref(imp2),
+      status: "completed",
+    });
+    const afterConcurrent = await t.json<{
+      version: number;
+      record_count: number;
+    }>("/v1/datasets/concurrent-ds");
+    expect(afterConcurrent.status).toBe(200);
+    expect(afterConcurrent.body).toMatchObject({ version: 1, record_count: 3 });
+  });
+
+  it("DELETE /v1/datasets/{name} deletes unreferenced datasets and rejects referenced ones with 409", async () => {
+    // 404 on unknown dataset.
+    expect(
+      (await t.json("/v1/datasets/no-such-ds", { method: "DELETE" })).status,
+    ).toBe(404);
+
+    // Create + push a dataset, verify its part blob is removed on delete.
+    const pushed = await t.json<{ id: string }>(
+      "/v1/datasets/ephemeral/records",
+      { body: { records: sftRecords(2) } },
+    );
+    expect(pushed.status).toBe(200);
+    const version = await t.deps.store.datasets.getVersion(pushed.body.id, 1);
+    const partKey = version!.parts[0]!.key;
+    expect(await t.deps.storage.head(partKey)).not.toBeNull();
+
+    const deleted = await t.request("/v1/datasets/ephemeral", {
+      method: "DELETE",
+    });
+    expect(deleted.status).toBe(204);
+    expect((await t.json("/v1/datasets/ephemeral")).status).toBe(404);
+    expect(await t.deps.storage.head(partKey)).toBeNull();
+
+    // Active queued import blocks deletion with 409 dataset_in_use.
+    await t.json("/v1/datasets/importing-ds/imports", {
+      body: { source: { kind: "hf", repo: "o/n" } },
+    });
+    const busyImport = await t.json<{ code: string }>(
+      "/v1/datasets/importing-ds",
+      { method: "DELETE" },
+    );
+    expect(busyImport.status).toBe(409);
+    expect(busyImport.body.code).toBe("dataset_in_use");
+
+    // Once the import finishes, the dataset can be deleted cleanly.
+    const impJob = (await worker.claim())!;
+    await worker.records(impJob, 0, sftRecords(2));
+    await worker.call(`/v1/trainer-jobs/${impJob.id}/complete`, {
+      ...worker.ref(impJob),
+      status: "completed",
+    });
+    expect(
+      (await t.request("/v1/datasets/importing-ds", { method: "DELETE" }))
+        .status,
+    ).toBe(204);
+
+    // Dataset referenced by a run cannot be deleted (409 dataset_in_use).
+    const run = await createSftRun(t);
+    const inUseByRun = await t.json<{ code: string }>(
+      `/v1/datasets/${run.dataset_name}`,
+      { method: "DELETE" },
+    );
+    expect(inUseByRun.status).toBe(409);
+    expect(inUseByRun.body.code).toBe("dataset_in_use");
+
+    // Read-only key cannot delete a dataset (403 insufficient_scope).
+    const readOnly = await t.json<{ secret: string }>("/v1/keys", {
+      body: { name: "reader", scopes: ["datasets:read"] },
+    });
+    const denied = await t.json<{ code: string }>(
+      `/v1/datasets/${run.dataset_name}`,
+      { method: "DELETE", token: readOnly.body.secret },
+    );
+    expect(denied.status).toBe(403);
+    expect(denied.body.code).toBe("forbidden");
   });
 
   it("sweeps job blobs nothing references once ORPHAN_BLOB_DAYS pass (r8 B3)", async () => {

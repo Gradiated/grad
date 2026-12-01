@@ -166,6 +166,10 @@ class Datasets(_Resource):
         """A dataset by name."""
         return Dataset.from_api(self._wire.get_dataset(h.dataset_name(name)), self._client)
 
+    def delete(self, name: Any) -> None:
+        """Delete a dataset and its versions (raises :class:`grad.ConflictError` while referenced)."""
+        self._wire.delete_dataset(h.dataset_name(name))
+
     def list(self, *, search: str | None = None, limit: int | None = None) -> Page[Dataset]:
         """Datasets, newest first (iterating walks every page); ``search`` keeps names containing it (any case) or the exact id."""
         return self._page(Dataset, lambda cursor: self._wire.list_datasets(limit=limit, cursor=cursor, q=search))

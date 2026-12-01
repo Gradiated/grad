@@ -922,3 +922,123 @@ fn self_hosted_404_falls_back_to_api_key_and_rejects_explicit_oauth_flags() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn cross_process_concurrent_refresh_uses_flock_and_avoids_reuse_detection() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct State {
+        used_rts: HashSet<String>,
+        refreshes: usize,
+        revoked: bool,
+        api_calls: usize,
+    }
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let state_srv = state.clone();
+
+    let srv = MockServer::start(move |r: &Recorded| match (r.method.as_str(), r.path()) {
+        ("POST", "/oauth/token") => {
+            let form = form_map(r);
+            let rt = form.get("refresh_token").cloned().unwrap_or_default();
+            let n = {
+                let mut st = state_srv.lock().unwrap();
+                if st.used_rts.contains(&rt) || st.revoked {
+                    st.revoked = true;
+                    return Reply::json(
+                        400,
+                        json!({
+                            "error": "invalid_grant",
+                            "error_description": "refresh token reuse detected"
+                        }),
+                    );
+                }
+                st.used_rts.insert(rt);
+                st.refreshes += 1;
+                st.refreshes
+            };
+            // Hold refresh briefly so concurrent CLI processes contend on config.json.lock.
+            std::thread::sleep(Duration::from_millis(150));
+            Reply::json(
+                200,
+                json!({
+                    "access_token": format!("at_v{}", n + 1),
+                    "refresh_token": format!("rt_v{}", n + 1),
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }),
+            )
+        }
+        ("GET", "/v1/base-models") => {
+            let revoked = {
+                let mut st = state_srv.lock().unwrap();
+                st.api_calls += 1;
+                st.revoked
+            };
+            if revoked || r.header("authorization") != Some("Bearer at_v2") {
+                Reply::problem(401, "unauthorized", "expected refreshed token at_v2")
+            } else {
+                Reply::json(200, json!({"data": []}))
+            }
+        }
+        _ => Reply::problem(404, "not_found", "not found"),
+    });
+
+    let sb = Sandbox::new("concurrent-refresh-flock");
+    sb.write_config(&json!({
+        "profiles": {
+            "default": {
+                "base_url": srv.url,
+                "access_token": "at_v1_expired",
+                "refresh_token": "rt_v1",
+                "expires_at": "2020-01-01T00:00:00Z",
+                "token_endpoint": format!("{}/oauth/token", srv.url),
+                "oauth_client_id": "grad-cli",
+                "oauth_resource": srv.url
+            }
+        }
+    }));
+
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        let child = sb
+            .std_grad()
+            .args(["models", "list", "--json"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        children.push(child);
+    }
+
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "concurrent grad process failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let st = state.lock().unwrap();
+    assert!(!st.revoked, "refresh token reuse detection was triggered");
+    assert_eq!(
+        st.refreshes, 1,
+        "expected exactly 1 refresh across 3 processes"
+    );
+    assert_eq!(st.api_calls, 3);
+    drop(st);
+
+    let cfg = sb.read_config();
+    assert_eq!(cfg["profiles"]["default"]["access_token"], "at_v2");
+    assert_eq!(cfg["profiles"]["default"]["refresh_token"], "rt_v2");
+    assert!(
+        grad_sdk::ConfigFile::lock_path(&sb.config_path()).exists(),
+        "expected sibling lockfile config.json.lock"
+    );
+}

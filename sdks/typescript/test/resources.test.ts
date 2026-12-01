@@ -204,7 +204,8 @@ describe("datasets and imports", () => {
       .on("GET", "/v1/datasets", json(wire("datasets-page-1.json")), json(wire("datasets-page-2.json")))
       .on("POST", "/v1/datasets/support-prod/records", json(wire("dataset.json")))
       .on("POST", "/v1/datasets/support-prod/render", json({ dataset: "support-prod", model: "m", template_revision: "t", token_counts: "estimated", examples: [] }))
-      .on("GET", "/v1/datasets/support-prod/records", json(wire("dataset-records-page.json")));
+      .on("GET", "/v1/datasets/support-prod/records", json(wire("dataset-records-page.json")))
+      .on("DELETE", "/v1/datasets/support-prod", () => new Response(null, { status: 204 }));
     const { grad } = makeGrad(server);
 
     const created = await grad.datasets.create("support-prod", { metadata: { team: "support" } });
@@ -215,6 +216,9 @@ describe("datasets and imports", () => {
     const ds = await grad.datasets.get("support-prod");
     expect(ds.recordCount).toBe(3);
     expect(await ds.count()).toBe(3);
+    await grad.datasets.delete("support-prod");
+    await ds.delete();
+    expect(server.callsTo("DELETE", "/v1/datasets/support-prod")).toHaveLength(2);
 
     const firstPage = await grad.datasets.list({ limit: 1 });
     expect(firstPage.data).toHaveLength(1);

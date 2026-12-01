@@ -3021,6 +3021,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "create_run": ("POST", "/v1/runs"),
     "create_trainer": ("POST", "/v1/trainers"),
     "create_upload": ("POST", "/v1/uploads"),
+    "delete_dataset": ("DELETE", "/v1/datasets/{name}"),
     "delete_environment": ("DELETE", "/v1/environments/{id}"),
     "delete_secret": ("DELETE", "/v1/secrets/{name}"),
     "delete_source": ("DELETE", "/v1/sources/{id}"),
@@ -3185,6 +3186,10 @@ class GeneratedApiClient:
     def create_upload(self, body: CreateUploadRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> UploadTicket:
         """Get an upload URL for a file to import (PUT the bytes, then create a dataset import, artifact import, or environment)."""
         return cast("UploadTicket", self._t.request("POST", "/v1/uploads", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def delete_dataset(self, name: str, *, timeout: float | None = None) -> Any:
+        """Delete a dataset and its versions (409 while referenced by runs, evals, sources, or active imports)."""
+        return self._t.request("DELETE", f"/v1/datasets/{quote_path_param(name, 'name')}", timeout=timeout)
 
     def delete_environment(self, id: str, *, timeout: float | None = None) -> DeleteEnvironmentResponse:
         """Soft-delete a registered environment."""

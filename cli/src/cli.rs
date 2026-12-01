@@ -466,6 +466,12 @@ pub enum DatasetsCmd {
         /// Dataset name
         name: String,
     },
+    /// Delete a dataset and its versions (fails while runs, evals, sources, or active imports use it)
+    #[command(aliases = ["remove", "rm"])]
+    Delete {
+        /// Dataset name
+        name: String,
+    },
     /// Push a JSONL file of records (streamed in batches; each batch appends a version)
     #[command(after_help = "Example:\n  grad datasets push support-sft ./train.jsonl")]
     Push {

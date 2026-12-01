@@ -325,6 +325,18 @@ func (c *Client) CreateUpload(ctx context.Context, body *CreateUploadRequest, op
 	return &out, nil
 }
 
+// DeleteDataset calls DELETE /v1/datasets/{name}.
+//
+// Delete a dataset and its versions (409 while referenced by runs, evals, sources, or active imports).
+func (c *Client) DeleteDataset(ctx context.Context, name string, opts ...RequestOption) error {
+	p0, err := EscapePathParam("name", name)
+	if err != nil {
+		return err
+	}
+	spec := RequestSpec{Method: "DELETE", Path: "/v1/datasets/" + p0}
+	return c.T.DoJSON(ctx, spec, nil, opts...)
+}
+
 // DeleteEnvironment calls DELETE /v1/environments/{id}.
 //
 // Soft-delete a registered environment.

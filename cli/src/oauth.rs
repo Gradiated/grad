@@ -1222,6 +1222,45 @@ pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
         return Ok(RefreshOutcome::StillValid);
     }
 
+    let initial_refresh_token = refresh_token;
+
+    // Serialize refreshes across processes sharing this config.json via a sibling OS flock.
+    let lock_target = path.clone();
+    let _lock = tokio::task::spawn_blocking(move || ConfigFile::lock(&lock_target))
+        .await
+        .map_err(|e| {
+            CliError::general(
+                "oauth_lock_failed",
+                format!("could not acquire OAuth config lock: {}", e),
+            )
+        })??;
+
+    // Re-read config.json under the lock: another process may already have refreshed or rotated.
+    file = ConfigFile::load(&path)?;
+    let Some(profile) = file.profiles.get(&profile_name).cloned() else {
+        return Ok(RefreshOutcome::NotApplicable);
+    };
+    if non_empty(profile.api_key.as_deref()).is_some() {
+        return Ok(RefreshOutcome::NotApplicable);
+    }
+    let Some(refresh_token) = non_empty(profile.refresh_token.as_deref()).map(str::to_string)
+    else {
+        return Ok(RefreshOutcome::NotApplicable);
+    };
+
+    let now = SystemTime::now();
+    if !needs_refresh(&profile, now) {
+        return Ok(RefreshOutcome::StillValid);
+    }
+    let disk_rotated_usable = refresh_token != initial_refresh_token
+        && non_empty(profile.access_token.as_deref()).is_some()
+        && non_empty(profile.expires_at.as_deref())
+            .and_then(parse_rfc3339)
+            .is_none_or(|exp| exp > now);
+    if disk_rotated_usable {
+        return Ok(RefreshOutcome::StillValid);
+    }
+
     let Some(token_endpoint) = non_empty(profile.token_endpoint.as_deref()).map(str::to_string)
     else {
         return Err(CliError::new(
