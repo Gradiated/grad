@@ -135,13 +135,28 @@ export const registerDatasetRoutes = (
     }),
     async (c) => {
       const input = c.req.valid("json");
-      const pushed = await services.datasets.push(
-        workspaceOf(c, "datasets:write"),
-        c.req.valid("param").name,
-        input.records,
-        input.metadata,
-        await idempotencyOf(c),
-      );
+      const workspaceId = workspaceOf(c, "datasets:write");
+      const name = c.req.valid("param").name;
+      const idempotency = await idempotencyOf(c);
+      const pushed =
+        input.upload_id !== undefined
+          ? await services.datasets.pushStaged(
+              workspaceId,
+              name,
+              {
+                uploadId: input.upload_id,
+                format: input.format,
+                metadata: input.metadata,
+              },
+              idempotency,
+            )
+          : await services.datasets.push(
+              workspaceId,
+              name,
+              input.records ?? [],
+              input.metadata,
+              idempotency,
+            );
 
       return c.json(replayAware(c, pushed), 200);
     },

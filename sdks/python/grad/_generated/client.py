@@ -497,6 +497,8 @@ DeleteEnvironmentResponse = TypedDict(
     },
 )
 
+DeploymentMode: TypeAlias = "Literal['cloud', 'self-hosted']"
+
 DroLoss = TypedDict(
     "DroLoss",
     {
@@ -1109,6 +1111,7 @@ PlanRunResponse = TypedDict(
         "labeling": "dict[str, Any] | None",
         "teacher": "dict[str, Any] | None",
         "cost_breakdown": "PlanCostBreakdown",
+        "router_summary": "NotRequired[RouterPlanSummary | None]",
         "warnings": "list[str]",
     },
 )
@@ -1217,10 +1220,14 @@ PromoteCheckpointRequest = TypedDict(
     },
 )
 
+PushDatasetFormat: TypeAlias = "Literal['jsonl', 'jsonl.gz']"
+
 PushDatasetRequest = TypedDict(
     "PushDatasetRequest",
     {
-        "records": "list[DatasetRecord]",
+        "records": "NotRequired[list[DatasetRecord]]",
+        "upload_id": "NotRequired[str]",
+        "format": "NotRequired[PushDatasetFormat]",
         "metadata": "NotRequired[dict[str, Any]]",
     },
 )
@@ -1434,6 +1441,16 @@ RetrievalMetrics = TypedDict(
 
 RolloutSpec: TypeAlias = "dict[str, Any]"
 
+RouterModelSummary = TypedDict(
+    "RouterModelSummary",
+    {
+        "records": "int",
+        "groups": "int",
+        "mean_score": "float | None",
+        "missing_cost_records": "int",
+    },
+)
+
 RouterParetoSummary = TypedDict(
     "RouterParetoSummary",
     {
@@ -1446,6 +1463,55 @@ RouterParetoSummary = TypedDict(
         "ece": "float | None",
         "threshold": "float | None",
         "temperature": "float",
+    },
+)
+
+RouterPlanSummary = TypedDict(
+    "RouterPlanSummary",
+    {
+        "sampled": "bool",
+        "total_groups": "int",
+        "complete_groups": "int",
+        "partial_groups": "int",
+        "fallback_model": "str",
+        "missing_fallback_groups": "int",
+        "missing_cost_records": "int",
+        "all_candidates_priced": "bool",
+        "per_model": "dict[str, RouterModelSummary]",
+        "split_counts": "RouterSplitCounts",
+        "session_skew": "RouterSessionSkew | None",
+        "estimated_prompt_tokens": "RouterPromptTokensSummary",
+    },
+)
+
+RouterPromptTokensSummary = TypedDict(
+    "RouterPromptTokensSummary",
+    {
+        "p50": "int",
+        "p95": "int",
+        "max": "int",
+        "estimated_truncated_groups": "int",
+        "max_seq_len": "int",
+        "truncation_side": "Literal['left']",
+        "estimation_method": "Literal['chars_div_4']",
+    },
+)
+
+RouterSessionSkew = TypedDict(
+    "RouterSessionSkew",
+    {
+        "unique_sessions": "int",
+        "top_session_share": "float",
+        "max_session_records": "int",
+    },
+)
+
+RouterSplitCounts = TypedDict(
+    "RouterSplitCounts",
+    {
+        "train_groups": "int",
+        "selection_groups": "int",
+        "heldout_groups": "int",
     },
 )
 
@@ -2463,6 +2529,24 @@ WarningEvent = TypedDict(
     },
 )
 
+WhoamiCapabilities = TypedDict(
+    "WhoamiCapabilities",
+    {
+        "inference_evals": "bool",
+    },
+)
+
+WhoamiResponse = TypedDict(
+    "WhoamiResponse",
+    {
+        "workspace_id": "str",
+        "workspace_name": "str | None",
+        "auth_kind": "str",
+        "deployment_mode": "DeploymentMode",
+        "capabilities": "WhoamiCapabilities",
+    },
+)
+
 ListApiKeysResponse = TypedDict(
     "ListApiKeysResponse",
     {
@@ -2697,7 +2781,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PlanEvalRequest": frozenset({"baseline", "baseline_eval", "dataset", "dataset_version", "env", "gate", "limit", "max_tokens", "models", "name", "pass_threshold", "rubric", "samples", "temperature"}),
     "PlanEvalResponse": frozenset({"dataset_version", "estimated_cost_usd", "estimated_judge_calls", "estimated_model_calls", "estimated_tasks", "judge_models", "local_scorers", "pass_threshold", "task_source_kind", "warnings"}),
     "PlanRunRequest": frozenset({"dataset", "max_cost_usd", "name", "recipe", "split"}),
-    "PlanRunResponse": frozenset({"cost_breakdown", "dataset_version", "estimated_cost_usd", "estimated_duration_s", "estimated_steps", "estimated_tokens", "labeling", "min_gpu_memory_gb", "price_per_million_tokens", "resolved_config", "teacher", "total_records", "trained_token_fraction", "usable_records", "warnings"}),
+    "PlanRunResponse": frozenset({"cost_breakdown", "dataset_version", "estimated_cost_usd", "estimated_duration_s", "estimated_steps", "estimated_tokens", "labeling", "min_gpu_memory_gb", "price_per_million_tokens", "resolved_config", "router_summary", "teacher", "total_records", "trained_token_fraction", "usable_records", "warnings"}),
     "PoolingSpec": frozenset({"kind"}),
     "PostEvalOutputsRequest": frozenset({"outputs"}),
     "PostEvalOutputsResponse": frozenset({"accepted", "generated"}),
@@ -2710,7 +2794,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PpoLoss": frozenset({"clip_high", "clip_low", "scale", "type"}),
     "Problem": frozenset({"code", "detail", "request_id", "status", "title", "type"}),
     "PromoteCheckpointRequest": frozenset({"name"}),
-    "PushDatasetRequest": frozenset({"metadata", "records"}),
+    "PushDatasetRequest": frozenset({"format", "metadata", "records", "upload_id"}),
     "RecipeEval": frozenset({"dataset", "limit", "name", "rubric", "version"}),
     "RecipeSpec": frozenset({"adapter", "batch_size", "beta", "checkpoint_ttl_days", "context_text", "doc_prefix", "epochs", "eval_every", "evals", "fallback", "kind", "loggers", "loss", "lr", "lr_scale", "matryoshka_dims", "max_new_tokens", "max_quality_drop", "max_seq_len", "model", "models", "num_tokens", "optimizer", "pool", "preserve_thinking", "pricing", "query_prefix", "reduction", "rollout", "rubric", "schedule", "select", "slot_token", "teacher", "temp", "thinking", "train_on", "warmup"}),
     "RegisterImportPartRequest": frozenset({"attempt", "count", "detected_scores", "records", "resets", "score_updates", "seq", "sha256", "upload_id", "worker_id"}),
@@ -2725,7 +2809,12 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ResolvedRunConfig": frozenset({"adapter", "base_artifact", "batch_size", "checkpoint_evals", "checkpoint_every_steps", "checkpoint_ttl_days", "dataset", "dataset_version", "epochs", "eval_every_steps", "label_eval_id", "loggers", "lr", "lr_source", "model", "name", "optimizer", "preserve_thinking", "recipe_kind", "recipe_params", "reduction", "rule_version", "schedule", "select", "split", "template_revision", "thinking", "train_on", "warmup"}),
     "ResumeRunRequest": frozenset({"max_cost_usd"}),
     "RetrievalMetrics": frozenset({"mrr", "ndcg_at_10", "recall_at_1", "recall_at_10", "recall_at_5"}),
+    "RouterModelSummary": frozenset({"groups", "mean_score", "missing_cost_records", "records"}),
     "RouterParetoSummary": frozenset({"cost_savings_pct", "ece", "offload_rate", "quality_drop", "quality_drop_ci95", "routed_quality", "target_max_drop", "temperature", "threshold"}),
+    "RouterPlanSummary": frozenset({"all_candidates_priced", "complete_groups", "estimated_prompt_tokens", "fallback_model", "missing_cost_records", "missing_fallback_groups", "partial_groups", "per_model", "sampled", "session_skew", "split_counts", "total_groups"}),
+    "RouterPromptTokensSummary": frozenset({"estimated_truncated_groups", "estimation_method", "max", "max_seq_len", "p50", "p95", "truncation_side"}),
+    "RouterSessionSkew": frozenset({"max_session_records", "top_session_share", "unique_sessions"}),
+    "RouterSplitCounts": frozenset({"heldout_groups", "selection_groups", "train_groups"}),
     "Run": frozenset({"artifact_id", "attempt", "autoscaling", "checkpoint_evals", "console_url", "cost_usd", "created_at", "current_step", "dataset_id", "dataset_name", "dataset_version", "error", "eval_report", "finished_at", "id", "last_interruption", "latest_metric", "max_attempts", "max_cost_usd", "min_gpu_memory_gb", "name", "phase", "phase_since", "price_per_million_tokens", "queue_message", "queue_position", "recipe_kind", "resolved_config", "status", "tokens_processed", "total_steps", "updated_at", "warnings", "workers_online", "workspace_id"}),
     "RunCounts": frozenset({"by_status", "total"}),
     "RunEventsPage": frozenset({"data", "next_cursor", "run_id", "status", "tail_cursor"}),
@@ -2806,6 +2895,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "UsageSummary": frozenset({"by_kind", "cost_usd", "from", "group_by", "groups", "records", "sampled_tokens", "to", "tokens", "top_evals", "top_runs"}),
     "WaitTrainerOpsRequest": frozenset({"ids", "wait_s"}),
     "WarningEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
+    "WhoamiCapabilities": frozenset({"inference_evals"}),
+    "WhoamiResponse": frozenset({"auth_kind", "capabilities", "deployment_mode", "workspace_id", "workspace_name"}),
 }
 """Property names of every object schema (for client-side typo checks)."""
 
@@ -2813,6 +2904,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "ApiKeyScope": ("admin", "datasets:read", "datasets:write", "runs:read", "runs:write", "artifacts:read", "artifacts:write", "artifacts:pin", "secrets:read", "secrets:write", "sources:read", "sources:write", "deployments:write", "feedback:write", "env:serve",),
     "ArtifactFormat": ("peft_lora", "merged_safetensors", "prefix_kv", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle", "reference",),
     "ArtifactImportStatus": ("queued", "running", "completed", "failed",),
+    "DeploymentMode": ("cloud", "self-hosted",),
     "EnvironmentFormat": ("harbor", "sandbox",),
     "EvalGateRule": ("significant", "delta",),
     "EvalMode": ("eval", "score", "env",),
@@ -2825,6 +2917,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "MediaMime": ("image/png", "image/jpeg", "image/webp", "audio/wav",),
     "Modality": ("text", "image", "audio",),
     "OptimStepObjective": ("sft", "rl", "dpo",),
+    "PushDatasetFormat": ("jsonl", "jsonl.gz",),
     "RecipeKind": ("sft", "dpo", "router", "decision", "cartridge", "embedding", "distill", "reward", "grpo",),
     "RunPhase": ("queued", "waiting_for_compute", "starting", "loading_model", "training", "evaluating", "checkpointing", "uploading", "completing", "stopping",),
     "RunStatus": ("queued", "running", "completed", "failed", "cancelled", "stopped_budget", "stopped_balance",),
@@ -2926,6 +3019,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "update_source": ("PATCH", "/v1/sources/{id}"),
     "upload_media": ("POST", "/v1/media"),
     "wait_trainer_ops": ("POST", "/v1/trainers/{id}/ops/wait"),
+    "whoami": ("GET", "/v1/whoami"),
 }
 """Public operationId (snake_case) -> (HTTP method, path template)."""
 
@@ -3312,3 +3406,7 @@ class GeneratedApiClient:
     def wait_trainer_ops(self, id: str, body: WaitTrainerOpsRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> WaitTrainerOpsResponse:
         """Long-poll many ops (either lane): the finished ones among ids, as soon as there is one."""
         return cast("WaitTrainerOpsResponse", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/ops/wait", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def whoami(self, *, timeout: float | None = None) -> WhoamiResponse:
+        """Identify the authenticated caller, workspace, and server mode."""
+        return cast("WhoamiResponse", self._t.request("GET", "/v1/whoami", timeout=timeout))

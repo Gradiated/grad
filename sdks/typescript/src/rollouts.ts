@@ -69,6 +69,8 @@ export interface StartRolloutOptions {
 export interface RolloutFinishInput {
   reward: number;
   scores?: Record<string, number>;
+  metrics?: Record<string, number>;
+  groupId?: string;
   feedback?: string;
   model?: string;
   messages?: readonly ChatMessage[];
@@ -1087,11 +1089,20 @@ export const startRollout = (options: StartRolloutOptions = {}): RolloutSession 
         output_tokens: proxiedState ? proxiedState.outputTokens : 0,
         turns,
       };
+      if (input.metrics !== undefined) {
+        for (const [k, v] of Object.entries(input.metrics)) {
+          if (typeof v !== "number" || !Number.isFinite(v)) {
+            throw new Error(`metrics['${k}'] must be a finite number, got ${String(v)}.`);
+          }
+          metrics[k] = v;
+        }
+      }
 
+      const effectiveGroupId = input.groupId ?? options.taskId;
       const traj: Trajectory = {
         schema: TRAJECTORY_SCHEMA,
         sessionId,
-        ...(options.taskId !== undefined ? { groupId: options.taskId } : {}),
+        ...(effectiveGroupId !== undefined ? { groupId: effectiveGroupId } : {}),
         timestamp: new Date().toISOString(),
         messages: finalMessages,
         ...(proxiedState?.tools ? { tools: structuredClone(proxiedState.tools) } : {}),

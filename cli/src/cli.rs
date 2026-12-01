@@ -128,6 +128,9 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
     /// Revoke OAuth session (if any) and remove saved credentials for a profile
     Logout,
 
+    /// Show the authenticated workspace, auth kind, deployment mode, and server capabilities
+    Whoami,
+
     /// Show how the CLI is configured (base URL, key source, profile)
     Config {
         #[command(subcommand)]

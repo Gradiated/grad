@@ -46,6 +46,7 @@ export const RUST_MODELS = [
   "UploadTicket",
   "UsageRecord",
   "UsageSummary",
+  "WhoamiResponse",
 ];
 
 /** Schemas whose property names the CLI checks user input against (`<Type>::FIELDS`). */

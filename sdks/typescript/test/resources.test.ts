@@ -226,13 +226,54 @@ describe("datasets and imports", () => {
     expect(server.callsTo("GET", "/v1/datasets").at(-1)?.url.searchParams.get("cursor")).toBe(firstPage.nextCursor);
 
     const records = Array.from({ length: 5 }, (_, i) => ({ sessionId: `s${i}`, messages: [{ role: "user" as const, content: `q${i}` }], scores: { tests_passed: 1 } }));
-    const pushed = await grad.datasets.push("support-prod", records, { batchSize: 2, metadata: { source: "unit" } });
+    const uploadTicket = {
+      upload_id: "b".repeat(64),
+      method: "PUT",
+      url: "https://storage.test/uploads/staged-push",
+      headers: { "content-type": "application/octet-stream" },
+      expires_at: "2030-01-01T00:00:00Z",
+    };
+    server.on("POST", "/v1/uploads", json(uploadTicket, 201));
+    let uploadedGz: Buffer | undefined;
+    server.on("PUT", "/uploads/staged-push", (call) => {
+      uploadedGz = call.bytes;
+      return new Response(null, { status: 200 });
+    });
+    const pushed = await grad.datasets.push("support-prod", records, {
+      batchSize: 2,
+      metadata: { source: "unit" },
+      idempotencyKey: "ts-atomic-key-1",
+    });
     expect(pushed.recordCount).toBe(3);
-    const pushes = server.callsTo("POST", "/v1/datasets/support-prod/records").map((c) => JSON.parse(c.body ?? "{}"));
-    expect(pushes.map((p) => p.records.length)).toEqual([2, 2, 1]);
-    expect(pushes[0].metadata).toEqual({ source: "unit" });
-    expect(pushes[1].metadata).toBeUndefined();
-    expect(pushes[0].records[0]).toEqual({ session_id: "s0", messages: [{ role: "user", content: "q0" }], scores: { tests_passed: 1 } });
+    const pushes = server.callsTo("POST", "/v1/datasets/support-prod/records");
+    expect(pushes).toHaveLength(1);
+    expect(JSON.parse(pushes[0]!.body ?? "{}")).toEqual({
+      upload_id: uploadTicket.upload_id,
+      format: "jsonl.gz",
+      metadata: { source: "unit" },
+    });
+    expect(pushes[0]!.headers.get("idempotency-key")).toBe("ts-atomic-key-1");
+    expect(uploadedGz).toBeDefined();
+    const { gunzipSync } = await import("node:zlib");
+    const jsonlLines = gunzipSync(uploadedGz!).toString("utf8").trim().split("\n");
+    expect(jsonlLines).toHaveLength(5);
+    expect(JSON.parse(jsonlLines[0]!)).toEqual({ session_id: "s0", messages: [{ role: "user", content: "q0" }], scores: { tests_passed: 1 } });
+
+    server.on("GET", "/v1/whoami", json({
+      workspace_id: "ws_ts",
+      workspace_name: "TS Corp",
+      auth_kind: "api_key",
+      deployment_mode: "cloud",
+      capabilities: { inference_evals: false },
+    }));
+    const me = await grad.whoami();
+    expect(me).toEqual({
+      workspaceId: "ws_ts",
+      workspaceName: "TS Corp",
+      authKind: "api_key",
+      deploymentMode: "cloud",
+      capabilities: { inferenceEvals: false },
+    });
 
     await ds.push([{ messages: [] }], { maxBatchBytes: 1 });
     await expect(grad.datasets.push("support-prod", [])).rejects.toBeInstanceOf(GradUsageError);

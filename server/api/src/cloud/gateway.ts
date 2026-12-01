@@ -58,6 +58,12 @@ export const evalsOnCloud = (
   deps: Pick<AppDependencies, "evalModels" | "prices">,
 ): boolean => Boolean(deps.evalModels || deps.prices);
 
+/** True when this server runs in Gradiated Cloud mode (Cloud auth, billing, or gateway). */
+export const isCloudMode = (
+  deps: Pick<AppDependencies, "evalModels" | "prices" | "settings">,
+): boolean =>
+  Boolean(deps.settings.keysManagedByCloud || deps.evalModels || deps.prices);
+
 /**
  * Gradiated Cloud serves evals only from published artifacts (eval-only
  * Versions); a checkpoint (`ckpt_…`) has none, so `recipe.evals` is refused

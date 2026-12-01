@@ -817,6 +817,15 @@ type DeleteEnvironmentResponse struct {
 	Deleted bool   `json:"deleted"`
 }
 
+// DeploymentMode Whether this server is Gradiated Cloud (`cloud`) or a self-hosted deployment (`self-hosted`).
+type DeploymentMode string
+
+// Values of DeploymentMode.
+const (
+	DeploymentModeCloud      DeploymentMode = "cloud"
+	DeploymentModeSelfHosted DeploymentMode = "self-hosted"
+)
+
 // DroLoss `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`.
 type DroLoss struct {
 	Type DroLossType `json:"type"`
@@ -2404,7 +2413,9 @@ type PlanRunResponse struct {
 	// Teacher On-policy distill runs: the teacher's scoring tokens at the teacher's price (included in estimated_tokens as student-price tokens, and in estimated_cost_usd).
 	Teacher       *PlanRunResponseTeacher `json:"teacher"`
 	CostBreakdown PlanCostBreakdown       `json:"cost_breakdown"`
-	Warnings      []string                `json:"warnings"`
+	// RouterSummary Pre-flight router data health summary (populated for router recipes; null otherwise).
+	RouterSummary *RouterPlanSummary `json:"router_summary,omitempty"`
+	Warnings      []string           `json:"warnings"`
 }
 
 // PlanRunResponseLabeling The labeling eval that runs before training (billed as an eval, included in estimated_cost_usd): router runs with a Judge/validator rubric replay prompts against the candidates; off-policy distill runs have the teacher answer each prompt.
@@ -2489,10 +2500,22 @@ type PromoteCheckpointRequest struct {
 	Name *string `json:"name,omitempty"`
 }
 
+// PushDatasetFormat Format of the staged upload (`jsonl` or `jsonl.gz`); only valid with `upload_id`. Defaults to auto-detection via gzip magic bytes.
+type PushDatasetFormat string
+
+// Values of PushDatasetFormat.
+const (
+	PushDatasetFormatJsonl   PushDatasetFormat = "jsonl"
+	PushDatasetFormatJsonlGz PushDatasetFormat = "jsonl.gz"
+)
+
 // PushDatasetRequest is generated from the OpenAPI schema.
 type PushDatasetRequest struct {
-	// Records Records to append; together they become the next dataset version.
-	Records []DatasetRecord `json:"records"`
+	// Records Records to append inline; together they become the next dataset version. Mutually exclusive with `upload_id`.
+	Records []DatasetRecord `json:"records,omitzero"`
+	// UploadID Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all records atomically as one dataset version; mutually exclusive with `records`.
+	UploadID *string            `json:"upload_id,omitempty"`
+	Format   *PushDatasetFormat `json:"format,omitempty"`
 	// Metadata Keys merged into the dataset's metadata.
 	Metadata map[string]any `json:"metadata,omitempty"`
 }
@@ -2931,6 +2954,14 @@ const (
 	RolloutSpecKindOffPolicy RolloutSpecKind = "off_policy"
 )
 
+// RouterModelSummary is generated from the OpenAPI schema.
+type RouterModelSummary struct {
+	Records            int      `json:"records"`
+	Groups             int      `json:"groups"`
+	MeanScore          *float64 `json:"mean_score"`
+	MissingCostRecords int      `json:"missing_cost_records"`
+}
+
 // RouterParetoSummary Router quality vs. cost on the held-out report fold, against the fallback model. Values are null when no report prompt was scored for every candidate.
 type RouterParetoSummary struct {
 	TargetMaxDrop float64  `json:"target_max_drop"`
@@ -2979,6 +3010,64 @@ func (m *RouterParetoSummary) UnmarshalJSON(data []byte) error {
 	*m = RouterParetoSummary(p)
 	m.AdditionalProperties = extra
 	return nil
+}
+
+// RouterPlanSummary is generated from the OpenAPI schema.
+type RouterPlanSummary struct {
+	// Sampled True when the plan inspected a bounded sample of the dataset version (counts are scaled to the dataset size).
+	Sampled               bool                          `json:"sampled"`
+	TotalGroups           int                           `json:"total_groups"`
+	CompleteGroups        int                           `json:"complete_groups"`
+	PartialGroups         int                           `json:"partial_groups"`
+	FallbackModel         string                        `json:"fallback_model"`
+	MissingFallbackGroups int                           `json:"missing_fallback_groups"`
+	MissingCostRecords    int                           `json:"missing_cost_records"`
+	AllCandidatesPriced   bool                          `json:"all_candidates_priced"`
+	PerModel              map[string]RouterModelSummary `json:"per_model"`
+	SplitCounts           RouterSplitCounts             `json:"split_counts"`
+	SessionSkew           *RouterSessionSkew            `json:"session_skew"`
+	EstimatedPromptTokens RouterPromptTokensSummary     `json:"estimated_prompt_tokens"`
+}
+
+// RouterPromptTokensSummary is generated from the OpenAPI schema.
+type RouterPromptTokensSummary struct {
+	P50                      int                                       `json:"p50"`
+	P95                      int                                       `json:"p95"`
+	Max                      int                                       `json:"max"`
+	EstimatedTruncatedGroups int                                       `json:"estimated_truncated_groups"`
+	MaxSeqLen                int                                       `json:"max_seq_len"`
+	TruncationSide           RouterPromptTokensSummaryTruncationSide   `json:"truncation_side"`
+	EstimationMethod         RouterPromptTokensSummaryEstimationMethod `json:"estimation_method"`
+}
+
+// RouterPromptTokensSummaryEstimationMethod is an enumeration of allowed values.
+type RouterPromptTokensSummaryEstimationMethod string
+
+// Values of RouterPromptTokensSummaryEstimationMethod.
+const (
+	RouterPromptTokensSummaryEstimationMethodCharsDiv4 RouterPromptTokensSummaryEstimationMethod = "chars_div_4"
+)
+
+// RouterPromptTokensSummaryTruncationSide is an enumeration of allowed values.
+type RouterPromptTokensSummaryTruncationSide string
+
+// Values of RouterPromptTokensSummaryTruncationSide.
+const (
+	RouterPromptTokensSummaryTruncationSideLeft RouterPromptTokensSummaryTruncationSide = "left"
+)
+
+// RouterSessionSkew is generated from the OpenAPI schema.
+type RouterSessionSkew struct {
+	UniqueSessions    int     `json:"unique_sessions"`
+	TopSessionShare   float64 `json:"top_session_share"`
+	MaxSessionRecords int     `json:"max_session_records"`
+}
+
+// RouterSplitCounts is generated from the OpenAPI schema.
+type RouterSplitCounts struct {
+	TrainGroups     int `json:"train_groups"`
+	SelectionGroups int `json:"selection_groups"`
+	HeldoutGroups   int `json:"heldout_groups"`
 }
 
 // Run is generated from the OpenAPI schema.
@@ -4376,3 +4465,21 @@ type WarningEventType string
 const (
 	WarningEventTypeWarning WarningEventType = "warning"
 )
+
+// WhoamiCapabilities is generated from the OpenAPI schema.
+type WhoamiCapabilities struct {
+	// InferenceEvals Whether server-side evals, LLM judges, and prompt-labeling evals are enabled on this server.
+	InferenceEvals bool `json:"inference_evals"`
+}
+
+// WhoamiResponse is generated from the OpenAPI schema.
+type WhoamiResponse struct {
+	// WorkspaceID Authenticated workspace id.
+	WorkspaceID string `json:"workspace_id"`
+	// WorkspaceName Workspace display name when available, else null.
+	WorkspaceName *string `json:"workspace_name"`
+	// AuthKind How the request authenticated (e.g. `"api_key"`, `"session"`, `"dev"`, `"worker"`).
+	AuthKind       string             `json:"auth_kind"`
+	DeploymentMode DeploymentMode     `json:"deployment_mode"`
+	Capabilities   WhoamiCapabilities `json:"capabilities"`
+}

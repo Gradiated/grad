@@ -1,4 +1,4 @@
-import { scopesImply, type AuthPrincipal } from "../adapters.js";
+import { scopesImply, type AuthKind, type AuthPrincipal } from "../adapters.js";
 import { WORKSPACE_SCOPES, type ApiKeyScope } from "../contracts.js";
 
 /** The roles Gradiated Cloud members (and their keys) have. */
@@ -53,12 +53,18 @@ const KNOWN_SCOPES: ReadonlySet<string> = new Set(WORKSPACE_SCOPES);
 /** A Cloud member's (or member key's) principal in `workspaceId`. */
 export const cloudPrincipal = (input: {
   workspaceId: string;
+  workspaceName?: string | null | undefined;
+  authKind?: AuthKind | undefined;
   actor: string;
   role: CloudRole;
   scopes: readonly string[] | null | undefined;
 }): AuthPrincipal => ({
   kind: "workspace",
   workspaceId: input.workspaceId,
+  ...(input.workspaceName !== undefined
+    ? { workspaceName: input.workspaceName }
+    : {}),
+  ...(input.authKind !== undefined ? { authKind: input.authKind } : {}),
   actor: input.actor,
   scopes: scopesFor(input.role, input.scopes),
 });

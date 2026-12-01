@@ -88,6 +88,7 @@ from ._models import (
     UsageSummary,
     UsageTotal,
     WarningEvent,
+    Whoami,
 )
 from ._version import __version__
 from .client import Grad
@@ -380,6 +381,7 @@ __all__ = [
     "ValidationError",
     "WaitTimeoutError",
     "WarningEvent",
+    "Whoami",
     "__version__",
     "adapters",
     "advantages",

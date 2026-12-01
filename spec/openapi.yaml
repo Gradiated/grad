@@ -147,6 +147,47 @@ components:
         - detail
         - code
         - request_id
+    WhoamiResponse:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+          minLength: 1
+          description: Authenticated workspace id.
+        workspace_name:
+          anyOf:
+            - type: string
+              minLength: 1
+            - type: "null"
+          description: Workspace display name when available, else null.
+        auth_kind:
+          type: string
+          minLength: 1
+          description: How the request authenticated (e.g. `"api_key"`, `"session"`, `"dev"`, `"worker"`).
+        deployment_mode:
+          $ref: "#/components/schemas/DeploymentMode"
+        capabilities:
+          $ref: "#/components/schemas/WhoamiCapabilities"
+      required:
+        - workspace_id
+        - workspace_name
+        - auth_kind
+        - deployment_mode
+        - capabilities
+    DeploymentMode:
+      type: string
+      enum:
+        - cloud
+        - self-hosted
+      description: Whether this server is Gradiated Cloud (`cloud`) or a self-hosted deployment (`self-hosted`).
+    WhoamiCapabilities:
+      type: object
+      properties:
+        inference_evals:
+          type: boolean
+          description: Whether server-side evals, LLM judges, and prompt-labeling evals are enabled on this server.
+      required:
+        - inference_evals
     CreatedApiKey:
       type: object
       properties:
@@ -311,13 +352,18 @@ components:
             $ref: "#/components/schemas/DatasetRecord"
           minItems: 1
           maxItems: 50000
-          description: Records to append; together they become the next dataset version.
+          description: Records to append inline; together they become the next dataset version. Mutually exclusive with `upload_id`.
+        upload_id:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: 'Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all
+            records atomically as one dataset version; mutually exclusive with `records`.'
+        format:
+          $ref: "#/components/schemas/PushDatasetFormat"
         metadata:
           type: object
           additionalProperties: {}
           description: Keys merged into the dataset's metadata.
-      required:
-        - records
       additionalProperties: false
     DatasetRecord:
       type: object
@@ -493,6 +539,13 @@ components:
             $ref: "#/components/schemas/ChatMessage"
         payload: {}
       additionalProperties: {}
+    PushDatasetFormat:
+      type: string
+      enum:
+        - jsonl
+        - jsonl.gz
+      description: Format of the staged upload (`jsonl` or `jsonl.gz`); only valid with `upload_id`. Defaults to
+        auto-detection via gzip magic bytes.
     DatasetRecordsPage:
       type: object
       properties:
@@ -1666,6 +1719,11 @@ components:
             as student-price tokens, and in estimated_cost_usd)."
         cost_breakdown:
           $ref: "#/components/schemas/PlanCostBreakdown"
+        router_summary:
+          anyOf:
+            - $ref: "#/components/schemas/RouterPlanSummary"
+            - type: "null"
+          description: Pre-flight router data health summary (populated for router recipes; null otherwise).
         warnings:
           type: array
           items:
@@ -2088,6 +2146,144 @@ components:
         - teacher_usd
         - eval_usd
       description: estimated_cost_usd split by what bills it; the parts sum to it (to rounding).
+    RouterPlanSummary:
+      type: object
+      properties:
+        sampled:
+          type: boolean
+          description: True when the plan inspected a bounded sample of the dataset version (counts are scaled to the dataset size).
+        total_groups:
+          type: integer
+          minimum: 0
+        complete_groups:
+          type: integer
+          minimum: 0
+        partial_groups:
+          type: integer
+          minimum: 0
+        fallback_model:
+          type: string
+        missing_fallback_groups:
+          type: integer
+          minimum: 0
+        missing_cost_records:
+          type: integer
+          minimum: 0
+        all_candidates_priced:
+          type: boolean
+        per_model:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/RouterModelSummary"
+        split_counts:
+          $ref: "#/components/schemas/RouterSplitCounts"
+        session_skew:
+          anyOf:
+            - $ref: "#/components/schemas/RouterSessionSkew"
+            - type: "null"
+        estimated_prompt_tokens:
+          $ref: "#/components/schemas/RouterPromptTokensSummary"
+      required:
+        - sampled
+        - total_groups
+        - complete_groups
+        - partial_groups
+        - fallback_model
+        - missing_fallback_groups
+        - missing_cost_records
+        - all_candidates_priced
+        - per_model
+        - split_counts
+        - session_skew
+        - estimated_prompt_tokens
+    RouterModelSummary:
+      type: object
+      properties:
+        records:
+          type: integer
+          minimum: 0
+        groups:
+          type: integer
+          minimum: 0
+        mean_score:
+          type:
+            - number
+            - "null"
+        missing_cost_records:
+          type: integer
+          minimum: 0
+      required:
+        - records
+        - groups
+        - mean_score
+        - missing_cost_records
+    RouterSplitCounts:
+      type: object
+      properties:
+        train_groups:
+          type: integer
+          minimum: 0
+        selection_groups:
+          type: integer
+          minimum: 0
+        heldout_groups:
+          type: integer
+          minimum: 0
+      required:
+        - train_groups
+        - selection_groups
+        - heldout_groups
+    RouterSessionSkew:
+      type: object
+      properties:
+        unique_sessions:
+          type: integer
+          minimum: 0
+        top_session_share:
+          type: number
+          minimum: 0
+          maximum: 1
+        max_session_records:
+          type: integer
+          minimum: 0
+      required:
+        - unique_sessions
+        - top_session_share
+        - max_session_records
+    RouterPromptTokensSummary:
+      type: object
+      properties:
+        p50:
+          type: integer
+          minimum: 0
+        p95:
+          type: integer
+          minimum: 0
+        max:
+          type: integer
+          minimum: 0
+        estimated_truncated_groups:
+          type: integer
+          minimum: 0
+        max_seq_len:
+          type: integer
+          minimum: 1
+        truncation_side:
+          type: string
+          enum:
+            - left
+        estimation_method:
+          type: string
+          enum:
+            - chars_div_4
+      required:
+        - p50
+        - p95
+        - max
+        - estimated_truncated_groups
+        - max_seq_len
+        - truncation_side
+        - estimation_method
     PlanRunRequest:
       type: object
       properties:
@@ -8848,6 +9044,67 @@ paths:
                       $ref: "#/components/schemas/TrainableModel"
                 required:
                   - data
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/whoami:
+    get:
+      operationId: whoami
+      summary: Identify the authenticated caller, workspace, and server mode
+      tags:
+        - Auth
+      responses:
+        "200":
+          description: Authenticated identity and server capabilities.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WhoamiResponse"
         "400":
           description: Malformed request.
           content:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import builtins
+import gzip
 import hashlib
 import io
 import json
@@ -183,12 +184,14 @@ class Datasets(_Resource):
         connector: str = "auto",
         format: str = "auto",
         timeout: float | None = None,
+        idempotency_key: str | None = None,
     ) -> Dataset:
         """Append records (dicts, ``Trajectory``/``Record`` objects, any iterable) or a file.
 
-        Records are sent in chunks of ``chunk_size`` (each chunk becomes a dataset
-        version). A path (``"./train.jsonl"``, ``.json``, ``.parquet``) is uploaded and
-        imported server-side (with ``connector``), waiting up to ``timeout`` seconds.
+        Small pushes that fit in one inline chunk are sent in a single request. Larger pushes
+        are gzipped to JSONL, uploaded once via ``/v1/uploads``, and committed atomically as
+        one dataset version. A path (``"./train.jsonl"``, ``.json``, ``.parquet``) is uploaded
+        and imported server-side (with ``connector``), waiting up to ``timeout`` seconds.
         """
         h.check_slug(name, "dataset name")
         if h.is_path_like(records):
@@ -200,20 +203,81 @@ class Datasets(_Resource):
                 "push() takes a list/iterable of records or a path to a .jsonl/.json/.parquet file; "
                 f"{records!r:.60} is neither (does the file exist?)."
             )
-        result: Dataset | None = None
-        first = True
-        for offset, chunk in h.chunk_records(typing.cast(Iterable[Any], records), max_records=chunk_size):
-            body: dict[str, Any] = {"records": chunk}
-            if metadata is not None and first:
-                body["metadata"] = dict(metadata)
-            try:
-                result = Dataset.from_api(self._wire.push_dataset_records(name, body), self._client)
-            except ValidationError as exc:
-                raise h.renumber_validation(exc, offset, len(chunk)) from None
-            first = False
-        if result is None:
+        chunks = h.chunk_records(typing.cast(Iterable[Any], records), max_records=chunk_size)
+        first_item = next(chunks, None)
+        if first_item is None:
             raise ValueError("push() got no records; pass at least one record (or create an empty dataset with datasets.create).")
-        return result
+        _, first_chunk = first_item
+        second_item = next(chunks, None)
+        if second_item is None:
+            body: dict[str, Any] = {"records": first_chunk}
+            if metadata is not None:
+                body["metadata"] = dict(metadata)
+            return Dataset.from_api(
+                self._wire.push_dataset_records(name, body, idempotency_key=idempotency_key, timeout=timeout),
+                self._client,
+            )
+
+        return self._push_staged_atomic(
+            name,
+            first_chunk,
+            second_item[1],
+            (chunk for _, chunk in chunks),
+            metadata=metadata,
+            timeout=timeout,
+            idempotency_key=idempotency_key,
+        )
+
+    def _push_staged_atomic(
+        self,
+        name: str,
+        first_chunk: builtins.list[dict[str, Any]],
+        second_chunk: builtins.list[dict[str, Any]],
+        rest_chunks: Iterator[builtins.list[dict[str, Any]]],
+        *,
+        metadata: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
+        idempotency_key: str | None = None,
+    ) -> Dataset:
+        with tempfile.TemporaryFile() as raw_fh:
+            with gzip.GzipFile(fileobj=raw_fh, mode="wb") as gz_fh:
+                for chunk in (first_chunk, second_chunk):
+                    for rec in chunk:
+                        gz_fh.write((json.dumps(rec, separators=(",", ":"), default=str) + "\n").encode("utf-8"))
+                for chunk in rest_chunks:
+                    for rec in chunk:
+                        gz_fh.write((json.dumps(rec, separators=(",", ":"), default=str) + "\n").encode("utf-8"))
+            size_bytes = raw_fh.tell()
+            raw_fh.seek(0)
+            digest = hashlib.sha256()
+            for block in iter(lambda: raw_fh.read(1024 * 1024), b""):
+                digest.update(block)
+            sha256_hex = digest.hexdigest()
+            ticket = self._wire.create_upload(
+                {
+                    "purpose": "dataset_import",
+                    "filename": f"{name}.jsonl.gz"[:255],
+                    "size_bytes": size_bytes,
+                    "sha256": sha256_hex,
+                },
+                timeout=timeout,
+            )
+            raw_fh.seek(0)
+            self._client._transport.upload(
+                ticket["url"],
+                raw_fh,
+                length=size_bytes,
+                headers=ticket.get("headers") or {},
+                method=ticket.get("method") or "PUT",
+                timeout=max(self._client._transport.timeout, timeout or 0.0, 300.0),
+            )
+        commit_body: dict[str, Any] = {"upload_id": ticket["upload_id"], "format": "jsonl.gz"}
+        if metadata is not None:
+            commit_body["metadata"] = dict(metadata)
+        return Dataset.from_api(
+            self._wire.push_dataset_records(name, commit_body, idempotency_key=idempotency_key, timeout=timeout),
+            self._client,
+        )
 
     def import_file(self, name: str, path: str | os.PathLike[str], *, connector: str = "auto", format: str = "auto") -> ImportJob:
         """Upload a local file and start a server-side import job (``.wait()`` on the result)."""

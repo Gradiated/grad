@@ -2,12 +2,14 @@ package grad
 
 import (
 	"bufio"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"iter"
 	"net/http"
@@ -188,8 +190,64 @@ type batcher struct {
 	cfg     *pushConfig
 	pending []json.RawMessage
 	size    int
-	last    *generated.Dataset
 	pushed  int
+	staged  *os.File
+	gz      *gzip.Writer
+	hash    hash.Hash
+	gzSize  int64
+}
+
+func (b *batcher) cleanup() {
+	if b.gz != nil {
+		_ = b.gz.Close()
+		b.gz = nil
+	}
+	if b.staged != nil {
+		name := b.staged.Name()
+		_ = b.staged.Close()
+		_ = os.Remove(name)
+		b.staged = nil
+	}
+}
+
+func (b *batcher) startStaged() error {
+	f, err := os.CreateTemp("", "grad-push-*.jsonl.gz")
+	if err != nil {
+		return fmt.Errorf("grad: creating staged push temp file: %w", err)
+	}
+	b.staged = f
+	b.hash = sha256.New()
+	b.gz = gzip.NewWriter(&countingWriter{w: io.MultiWriter(f, b.hash), n: &b.gzSize})
+	for _, raw := range b.pending {
+		if err := b.writeStagedLine(raw); err != nil {
+			b.cleanup()
+			return err
+		}
+	}
+	b.pushed += len(b.pending)
+	b.pending, b.size = b.pending[:0], 0
+	return nil
+}
+
+type countingWriter struct {
+	w io.Writer
+	n *int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	*c.n += int64(n)
+	return n, err
+}
+
+func (b *batcher) writeStagedLine(raw json.RawMessage) error {
+	if _, err := b.gz.Write(raw); err != nil {
+		return fmt.Errorf("grad: compressing staged push: %w", err)
+	}
+	if _, err := b.gz.Write([]byte{'\n'}); err != nil {
+		return fmt.Errorf("grad: compressing staged push: %w", err)
+	}
+	return nil
 }
 
 func (b *batcher) add(record any) error {
@@ -197,58 +255,99 @@ func (b *batcher) add(record any) error {
 	if err != nil {
 		return fmt.Errorf("grad: encoding record %d: %w", b.pushed+len(b.pending), err)
 	}
-	if len(b.pending) > 0 && (len(b.pending) >= b.cfg.batchSize || b.size+len(raw) > b.cfg.maxBytes) {
-		if err := b.flush(); err != nil {
+	if b.staged != nil {
+		if err := b.writeStagedLine(raw); err != nil {
 			return err
 		}
+		b.pushed++
+		return nil
+	}
+	if len(b.pending) > 0 && (len(b.pending) >= b.cfg.batchSize || b.size+len(raw) > b.cfg.maxBytes) {
+		if err := b.startStaged(); err != nil {
+			return err
+		}
+		if err := b.writeStagedLine(raw); err != nil {
+			return err
+		}
+		b.pushed++
+		return nil
 	}
 	b.pending = append(b.pending, raw)
 	b.size += len(raw) + 1
 	return nil
 }
 
-func (b *batcher) flush() error {
+func (b *batcher) done() (*Dataset, error) {
+	defer b.cleanup()
+	if b.staged != nil {
+		api, err := b.s.c.api()
+		if err != nil {
+			return nil, err
+		}
+		if err := b.gz.Close(); err != nil {
+			return nil, fmt.Errorf("grad: finalizing staged push: %w", err)
+		}
+		b.gz = nil
+		sha := hex.EncodeToString(b.hash.Sum(nil))
+		filename := b.name + ".jsonl.gz"
+		if len(filename) > 255 {
+			filename = filename[:255]
+		}
+		ticket, err := api.CreateUpload(b.ctx, &generated.CreateUploadRequest{
+			Purpose:   generated.CreateUploadRequestPurposeDatasetImport,
+			Filename:  filename,
+			SizeBytes: int(b.gzSize),
+			SHA256:    sha,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := b.staged.Seek(0, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("grad: seeking staged push: %w", err)
+		}
+		if err := b.s.c.upload(b.ctx, ticket, b.staged, b.gzSize); err != nil {
+			return nil, err
+		}
+		fmtGz := generated.PushDatasetFormatJsonlGz
+		d, err := api.PushDatasetRecords(b.ctx, b.name, &generated.PushDatasetRequest{
+			UploadID: &ticket.UploadID,
+			Format:   &fmtGz,
+			Metadata: b.cfg.metadata,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return b.s.c.dataset(d), nil
+	}
 	if len(b.pending) == 0 {
-		return nil
+		return nil, newError("empty_push", "no records to push to dataset %q", b.name)
 	}
 	api, err := b.s.c.api()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	records := make([]Trajectory, len(b.pending))
 	for i, raw := range b.pending {
 		if err := json.Unmarshal(raw, &records[i]); err != nil {
-			return fmt.Errorf("grad: record %d is not a valid record: %w", b.pushed+i, err)
+			return nil, fmt.Errorf("grad: record %d is not a valid record: %w", b.pushed+i, err)
 		}
 	}
-	body := &generated.PushDatasetRequest{Records: records}
-	if b.last == nil {
-		body.Metadata = b.cfg.metadata
-	}
-	d, err := api.PushDatasetRecords(b.ctx, b.name, body)
+	d, err := api.PushDatasetRecords(b.ctx, b.name, &generated.PushDatasetRequest{
+		Records:  records,
+		Metadata: b.cfg.metadata,
+	})
 	if err != nil {
-		return err
-	}
-	b.last = d
-	b.pushed += len(b.pending)
-	b.pending, b.size = b.pending[:0], 0
-	return nil
-}
-
-func (b *batcher) done() (*Dataset, error) {
-	if err := b.flush(); err != nil {
 		return nil, err
 	}
-	if b.last == nil {
-		return nil, newError("empty_push", "no records to push to dataset %q", b.name)
-	}
-	return b.s.c.dataset(b.last), nil
+	return b.s.c.dataset(d), nil
 }
 
-// Push appends records (creating the dataset if needed), in batches of at most 1000 records / 8 MB.
-// Each batch creates a new dataset version.
+// Push appends records (creating the dataset if needed). Small pushes fit in one inline
+// request; larger pushes are gzipped to JSONL, uploaded once via /v1/uploads, and
+// committed atomically as a single dataset version.
 func (s *DatasetsService) Push(ctx context.Context, name string, records []Trajectory, opts ...PushOption) (*Dataset, error) {
 	b := &batcher{s: s, ctx: ctx, name: name, cfg: pushOptions(opts)}
+	defer b.cleanup()
 	for i := range records {
 		if err := b.add(&records[i]); err != nil {
 			return nil, err
@@ -257,7 +356,7 @@ func (s *DatasetsService) Push(ctx context.Context, name string, records []Traje
 	return b.done()
 }
 
-// PushFile streams a JSONL file of records into the dataset in batches.
+// PushFile streams a JSONL file of records into the dataset as one atomic version.
 // For Parquet, provider exports or very large files use Dataset.ImportFile.
 func (s *DatasetsService) PushFile(ctx context.Context, name, path string, opts ...PushOption) (*Dataset, error) {
 	f, err := os.Open(path)
@@ -266,6 +365,7 @@ func (s *DatasetsService) PushFile(ctx context.Context, name, path string, opts 
 	}
 	defer f.Close()
 	b := &batcher{s: s, ctx: ctx, name: name, cfg: pushOptions(opts)}
+	defer b.cleanup()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 1<<20), 64<<20)
 	line := 0

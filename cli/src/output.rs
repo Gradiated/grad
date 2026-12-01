@@ -111,8 +111,8 @@ impl From<SdkError> for CliError {
                 "Run `grad login`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local."
                     .to_string(),
             ),
-            SdkError::InferenceUnavailable(b) if !b.detail.contains("INFERENCE_BASE_URL") => Some(
-                "Evals need an OpenAI-compatible endpoint: set GRAD_INFERENCE_BASE_URL (and GRAD_INFERENCE_API_KEY) on the server.".to_string(),
+            SdkError::InferenceUnavailable(b) if b.detail.trim().is_empty() => Some(
+                "Server-side inference/evals are not enabled on this server.".to_string(),
             ),
             SdkError::PermissionDenied(_) => Some("Use a key with the scope this command needs (`grad keys create --scopes ...`).".to_string()),
             SdkError::Api(b) if b.status == 410 || b.code == "checkpoint_expired" => Some(

@@ -52,6 +52,8 @@ const CachedCloudAuthSchema = z.discriminatedUnion("kind", [
     principal: z.object({
       kind: z.literal("workspace"),
       workspaceId: z.string(),
+      workspaceName: z.string().nullable().optional(),
+      authKind: z.enum(["api_key", "session", "dev", "worker"]).optional(),
       actor: z.string(),
       scopes: z.array(z.string()),
     }),
@@ -86,6 +88,7 @@ const principalOfClaims = (claims: JwtClaims): AuthPrincipal | null => {
 
   return cloudPrincipal({
     workspaceId: ws,
+    authKind: "session",
     actor: claims.sub,
     role: claims.role,
     scopes,
@@ -103,6 +106,7 @@ const principalOfRow = (row: AuthViewRow, now: Date): AuthPrincipal | null => {
 
   return cloudPrincipal({
     workspaceId: row.workspace_id,
+    authKind: "api_key",
     actor: row.actor || `key:${row.api_key_id}`,
     role: row.role,
     scopes: row.scopes,

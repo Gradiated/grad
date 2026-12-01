@@ -21,6 +21,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
     match cli.command {
         Command::Login(a) => auth::login(ctx, a).await,
         Command::Logout => auth::logout(ctx).await,
+        Command::Whoami => auth::whoami(ctx).await,
         Command::Config { action } => auth::config(ctx, action),
         Command::Models { action } => data::models(ctx, action).await,
         Command::Datasets { action } => data::datasets(ctx, action).await,

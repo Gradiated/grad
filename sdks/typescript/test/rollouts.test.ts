@@ -512,4 +512,27 @@ describe("RolloutProxy & BYO evals", () => {
     expect(edgeReport.trajectories[2]?.scores.fmt).toBe(1);
     expect(edgeReport.trajectories[3]?.metadata.finish_reason).toBe("error");
   });
+
+  it("RolloutSession.finish accepts arbitrary numeric metrics, groupId, and metadata.model", () => {
+    const session = startRollout({ taskId: "task-default", model: "qwen/qwen3-8b" });
+    session.addMessage({ role: "user", content: "What is 2+2?" });
+    session.addMessage({ role: "assistant", content: "4" });
+    const traj = session.finish({
+      reward: 1,
+      scores: { resolved: 1 },
+      metrics: { cost_usd: 0.0042, latency_ms: 95.5 },
+      groupId: "prompt-group-42",
+      metadata: { model: "qwen/qwen3-1.7b", tier: "fast" },
+    });
+    expect(traj.groupId).toBe("prompt-group-42");
+    expect(traj.metadata.model).toBe("qwen/qwen3-1.7b");
+    expect(traj.metadata.tier).toBe("fast");
+    expect(traj.metrics.cost_usd).toBeCloseTo(0.0042);
+    expect(traj.metrics.latency_ms).toBeCloseTo(95.5);
+    expect(traj.scores.resolved).toBe(1);
+
+    expect(() =>
+      startRollout().finish({ reward: 1, metrics: { cost_usd: Number.NaN } }),
+    ).toThrow(/finite number/);
+  });
 });

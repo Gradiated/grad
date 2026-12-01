@@ -65,6 +65,7 @@ export const chainWorkerAuthenticators = (
 
 export const toAuthPrincipal = (worker: WorkerPrincipal): AuthPrincipal => ({
   kind: "worker",
+  authKind: "worker",
   workspaceId: "_platform",
   actor: worker.identity,
   scopes: ["trainer:worker"],

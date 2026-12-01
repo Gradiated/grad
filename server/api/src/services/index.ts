@@ -70,8 +70,8 @@ export interface Services {
 }
 
 export const createServices = (deps: AppDependencies): Services => {
-  const datasets = createDatasetService(deps);
   const uploads = createUploadService(deps);
+  const datasets = createDatasetService(deps, { uploads });
   const environments = createEnvironmentService(deps, { uploads });
   const usage = createUsageService(deps);
   const secrets = createSecretService(deps);

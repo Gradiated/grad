@@ -1,3 +1,4 @@
+import { CODEC } from "../generated/client.js";
 import type {
   Dataset as DatasetData,
   FilterDatasetRequest,
@@ -9,7 +10,7 @@ import type {
   RenderDatasetRequest,
   RenderDatasetResponse,
 } from "../generated/models.js";
-import type { RequestOptions } from "../transport.js";
+import { convertKeys, type RequestOptions } from "../transport.js";
 import { isNodeRuntime, type Core } from "../core.js";
 import { GradUsageError, ImportFailedError } from "../errors.js";
 import { Paginator, statusQuery } from "../pagination.js";
@@ -283,29 +284,107 @@ export const pushRecords = async (
   } else {
     source = iterate(records);
   }
-  let batch: DatasetRecord[] = [];
+
+  const iterator = source[Symbol.asyncIterator]();
+  const firstBatch: DatasetRecord[] = [];
   let bytes = 0;
-  let result: DatasetData | undefined;
-  let first = true;
-  const flush = async () => {
-    if (batch.length === 0) return;
-    result = await core.api.pushDatasetRecords(
+  let overflow: DatasetRecord | undefined;
+
+  while (true) {
+    const next = await iterator.next();
+    if (next.done) break;
+    const record = next.value;
+    const size = jsonSize(record);
+    if (firstBatch.length > 0 && (firstBatch.length >= batchSize || bytes + size > maxBatchBytes)) {
+      overflow = record;
+      break;
+    }
+    firstBatch.push(record);
+    bytes += size;
+  }
+
+  if (firstBatch.length === 0) {
+    throw new GradUsageError(`No records to push to dataset '${name}'.`, "empty_push");
+  }
+
+  if (overflow === undefined) {
+    return core.api.pushDatasetRecords(
       name,
-      { records: batch, ...(first && metadata !== undefined ? { metadata } : {}) },
+      { records: firstBatch, ...(metadata !== undefined ? { metadata } : {}) },
       request,
     );
-    first = false;
+  }
+
+  if (isNodeRuntime()) {
+    const { packJsonlGz } = await import("../node/files.js");
+    const lines = async function* (): AsyncGenerator<string> {
+      for (const rec of firstBatch) {
+        yield `${JSON.stringify(convertKeys(CODEC, "DatasetRecord", rec, "encode"))}\n`;
+      }
+      yield `${JSON.stringify(convertKeys(CODEC, "DatasetRecord", overflow, "encode"))}\n`;
+      while (true) {
+        const next = await iterator.next();
+        if (next.done) break;
+        yield `${JSON.stringify(convertKeys(CODEC, "DatasetRecord", next.value, "encode"))}\n`;
+      }
+    };
+    const packed = await packJsonlGz(lines(), `${name}.jsonl.gz`);
+    const { idempotencyKey: _ignored, ...uploadRequest } = request;
+    try {
+      const ticket = await core.api.createUpload(
+        {
+          purpose: "dataset_import",
+          filename: packed.filename,
+          sizeBytes: packed.sizeBytes,
+          sha256: packed.sha256,
+        },
+        uploadRequest,
+      );
+      const put = await core.upload(
+        ticket.url,
+        ticket.headers,
+        { path: packed.path, sizeBytes: packed.sizeBytes },
+        uploadRequest,
+      );
+      await put.cancel();
+      return await core.api.pushDatasetRecords(
+        name,
+        {
+          uploadId: ticket.uploadId,
+          format: "jsonl.gz",
+          ...(metadata !== undefined ? { metadata } : {}),
+        },
+        request,
+      );
+    } finally {
+      await packed.cleanup();
+    }
+  }
+
+  // Non-Node (browser) fallback: chunk inline.
+  let result = await core.api.pushDatasetRecords(
+    name,
+    { records: firstBatch, ...(metadata !== undefined ? { metadata } : {}) },
+    request,
+  );
+  let batch: DatasetRecord[] = [overflow];
+  bytes = jsonSize(overflow);
+  const flush = async () => {
+    if (batch.length === 0) return;
+    result = await core.api.pushDatasetRecords(name, { records: batch }, request);
     batch = [];
     bytes = 0;
   };
-  for await (const record of source) {
+  while (true) {
+    const next = await iterator.next();
+    if (next.done) break;
+    const record = next.value;
     const size = jsonSize(record);
     if (batch.length > 0 && (batch.length >= batchSize || bytes + size > maxBatchBytes)) await flush();
     batch.push(record);
     bytes += size;
   }
   await flush();
-  if (!result) throw new GradUsageError(`No records to push to dataset '${name}'.`, "empty_push");
   return result;
 };
 

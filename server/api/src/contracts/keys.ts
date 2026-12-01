@@ -1,6 +1,11 @@
 import { z } from "@hono/zod-openapi";
 
-import { IsoTimestampSchema, ModalitySchema, SlugSchema } from "./common.js";
+import {
+  IsoTimestampSchema,
+  ModalitySchema,
+  nullable,
+  SlugSchema,
+} from "./common.js";
 import { RecipeKindSchema } from "./runs.js";
 
 export const WORKSPACE_SCOPES = [
@@ -111,3 +116,40 @@ export const TrainableModelSchema = z
   .openapi("TrainableModel");
 
 export type TrainableModel = z.infer<typeof TrainableModelSchema>;
+
+export const DeploymentModeSchema = z
+  .enum(["cloud", "self-hosted"])
+  .openapi("DeploymentMode", {
+    description:
+      "Whether this server is Gradiated Cloud (`cloud`) or a self-hosted deployment (`self-hosted`).",
+  });
+
+export type DeploymentMode = z.infer<typeof DeploymentModeSchema>;
+
+export const WhoamiCapabilitiesSchema = z
+  .object({
+    inference_evals: z.boolean().openapi({
+      description:
+        "Whether server-side evals, LLM judges, and prompt-labeling evals are enabled on this server.",
+    }),
+  })
+  .openapi("WhoamiCapabilities");
+
+export const WhoamiResponseSchema = z
+  .object({
+    workspace_id: z.string().min(1).openapi({
+      description: "Authenticated workspace id.",
+    }),
+    workspace_name: nullable(z.string().min(1)).openapi({
+      description: "Workspace display name when available, else null.",
+    }),
+    auth_kind: z.string().min(1).openapi({
+      description:
+        'How the request authenticated (e.g. `"api_key"`, `"session"`, `"dev"`, `"worker"`).',
+    }),
+    deployment_mode: DeploymentModeSchema,
+    capabilities: WhoamiCapabilitiesSchema,
+  })
+  .openapi("WhoamiResponse");
+
+export type WhoamiResponse = z.infer<typeof WhoamiResponseSchema>;

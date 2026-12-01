@@ -15,7 +15,7 @@ import {
   type PlanEvalRequest,
   type PlanEvalResponse,
 } from "../../contracts.js";
-import { evalsOnCloud } from "../../cloud/gateway.js";
+import { isCloudMode } from "../../cloud/gateway.js";
 import type { AppDependencies } from "../../deps.js";
 import {
   ApiError,
@@ -368,7 +368,10 @@ const INFERENCE_UNAVAILABLE_DETAIL =
 
 /** Gradiated Cloud before its gateway's eval lane is connected: nothing for the caller to set. */
 const CLOUD_EVALS_UNAVAILABLE_DETAIL =
-  "Evals aren't available on Gradiated Cloud yet: they are coming soon. Training, datasets and artifact downloads work now.";
+  "Server-side evals aren't available on Gradiated Cloud yet: run local/BYO scoring or wait for Cloud evals. Training, datasets and artifact downloads work now.";
+
+const CLOUD_JUDGE_UNAVAILABLE_DETAIL =
+  "Server-side LLM judges aren't available on Gradiated Cloud yet: use regex, validator, or local/BYO scoring (or score records locally before pushing).";
 
 const DEFAULT_RUBRIC: EvalRubricItem[] = [
   { name: "non_empty", kind: "validator", weight: 1, validator: "non_empty" },
@@ -463,7 +466,7 @@ export const planEvalRequest = async (
   if (!deps.inferenceConfigured && !scoring && !envMode) {
     throw unavailable(
       "inference_unavailable",
-      evalsOnCloud(deps)
+      isCloudMode(deps)
         ? CLOUD_EVALS_UNAVAILABLE_DETAIL
         : INFERENCE_UNAVAILABLE_DETAIL,
     );
@@ -478,7 +481,12 @@ export const planEvalRequest = async (
 
   const judgeItems = rubric.filter((r) => r.kind === "judge");
   if (!deps.inferenceConfigured && judgeItems.length > 0) {
-    throw unavailable("inference_unavailable", JUDGE_UNAVAILABLE_DETAIL);
+    throw unavailable(
+      "inference_unavailable",
+      isCloudMode(deps)
+        ? CLOUD_JUDGE_UNAVAILABLE_DETAIL
+        : JUDGE_UNAVAILABLE_DETAIL,
+    );
   }
 
   const names = rubric.map((r) => r.name);
