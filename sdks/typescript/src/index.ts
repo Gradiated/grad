@@ -8,6 +8,29 @@ export { adapters, Context, loggers, losses, optim, pooling, Recipe, recipes, ro
 export { Judge, Rubric, Scorer, validators, type BuiltinValidator, type RubricInput, type RubricItem, type ScoreFn, type ScoreInput } from "./rubrics.js";
 export { Trajectory } from "./trajectory.js";
 export {
+  createRolloutProxy,
+  fromBraintrustScorer,
+  fromLangSmithFeedback,
+  runByoEval,
+  startRollout,
+  toDpoPairs,
+  toSftRecords,
+  type BraintrustScoreInput,
+  type ByoEvalCallbackResult,
+  type ByoEvalReport,
+  type DatasetPushClient,
+  type DpoPairRecord,
+  type LangSmithFeedbackInput,
+  type ModelEvalSummary,
+  type NormalizedScore,
+  type RolloutFinishInput,
+  type RolloutProxy,
+  type RolloutProxyOptions,
+  type RolloutSession,
+  type RunByoEvalOptions,
+  type StartRolloutOptions,
+} from "./rollouts.js";
+export {
   audioPart,
   audioPartFromFile,
   extractMedia,

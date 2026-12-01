@@ -9,6 +9,7 @@ pub mod envs_scaffold;
 pub mod envs_shell;
 pub mod envs_verify;
 pub mod eval;
+pub mod proxy;
 pub mod sources;
 pub mod train;
 pub mod trainers;

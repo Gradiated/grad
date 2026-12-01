@@ -25,6 +25,8 @@ RECIPES = [
     "proxy_coding_agent.py",
     "vlm_multimodal.py",
     "rl_numerics_check.py",
+    "byo_eval_python.py",
+    "gepa_prompt_opt.py",
 ]
 
 
