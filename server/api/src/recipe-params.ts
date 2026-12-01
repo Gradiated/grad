@@ -27,6 +27,18 @@ const RECIPE_FIELDS = {
   query_prefix: ["embedding"],
   doc_prefix: ["embedding"],
   max_seq_len: ["embedding"],
+  validator: ["grpo"],
+  validator_pattern: ["grpo"],
+  system_prompt: ["grpo"],
+  group_size: ["grpo"],
+  max_tokens: ["grpo"],
+  temperature: ["grpo"],
+  advantage: ["grpo"],
+  kl_coef: ["grpo"],
+  clip_low: ["grpo"],
+  clip_high: ["grpo"],
+  skip_zero_var: ["grpo"],
+  max_steps: ["grpo"],
 } as const satisfies Partial<Record<keyof RecipeSpec, readonly RecipeKind[]>>;
 
 const LLM_ONLY_FIELDS = [
@@ -41,6 +53,17 @@ const LOSS_RECIPES: Record<LossSpec["kind"], readonly RecipeKind[]> = {
   dpo: ["dpo"],
   infonce: ["embedding"],
   top_k_kl_distill: ["cartridge", "distill"],
+  grpo: ["grpo"],
+};
+
+export const normalizeGrpoValidator = (
+  validator: RecipeSpec["validator"] | undefined,
+): string => {
+  if (validator === undefined) return "exact_match";
+  if (validator === "math") return "math_equivalence";
+  if (validator === "json_valid") return "json";
+
+  return validator;
 };
 
 const DEFAULT_OPTIMIZER: OptimizerSpec = {
@@ -268,8 +291,73 @@ export const resolveRecipeParams = (
           typeof recipe.rubric === "string" ? recipe.rubric : LABEL_SCORE;
       }
       break;
+    case "grpo": {
+      const validator = normalizeGrpoValidator(recipe.validator);
+      if (validator === "regex") {
+        if (!recipe.validator_pattern) {
+          throw invalid(
+            "recipe_param_invalid",
+            "recipe.validator='regex' requires recipe.validator_pattern.",
+          );
+        }
+        try {
+          new RegExp(recipe.validator_pattern);
+        } catch (err) {
+          throw invalid(
+            "recipe_param_invalid",
+            `Invalid recipe.validator_pattern: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        params.validator_pattern = recipe.validator_pattern;
+      } else if (recipe.validator_pattern !== undefined) {
+        throw invalid(
+          "recipe_param_unsupported",
+          `recipe.validator_pattern only applies when recipe.validator is 'regex' (got '${validator}').`,
+        );
+      }
+
+      const maxTokens = recipe.max_tokens ?? 1024;
+      if (
+        options.maxContextTokens !== undefined &&
+        maxTokens >= options.maxContextTokens
+      ) {
+        throw invalid(
+          "recipe_param_invalid",
+          `recipe.max_tokens (${maxTokens}) must be less than model '${options.modelId ?? "llm"}' max context (${options.maxContextTokens} tokens).`,
+        );
+      }
+
+      const clipLow =
+        pick(
+          recipe.clip_low,
+          loss?.kind === "grpo" ? loss.clip_low : undefined,
+          ["clip_low", "clip_low"],
+        ) ?? 0.2;
+      const clipHigh =
+        pick(
+          recipe.clip_high,
+          loss?.kind === "grpo" ? loss.clip_high : undefined,
+          ["clip_high", "clip_high"],
+        ) ?? 0.2;
+
+      params.validator = validator;
+      if (recipe.system_prompt !== undefined) {
+        params.system_prompt = recipe.system_prompt;
+      }
+      params.group_size = recipe.group_size ?? 8;
+      params.max_tokens = maxTokens;
+      params.temperature = recipe.temperature ?? 1.0;
+      params.advantage = recipe.advantage ?? "group_std";
+      params.kl_coef = recipe.kl_coef ?? 0.04;
+      params.skip_zero_var = recipe.skip_zero_var ?? true;
+      if (recipe.max_steps !== undefined) {
+        params.max_steps = recipe.max_steps;
+      }
+      params.loss = { kind: "grpo", clip_low: clipLow, clip_high: clipHigh };
+      break;
+    }
     default:
-      // sft and decision: cross_entropy (reduction above); grpo never gets here.
+      // sft and decision: cross_entropy (reduction above).
       break;
   }
 

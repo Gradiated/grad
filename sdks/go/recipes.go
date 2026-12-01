@@ -498,6 +498,63 @@ func (r EmbeddingRecipe) RecipeSpec() (RecipeSpec, error) {
 	return s, err
 }
 
+// GRPORecipe runs server-managed verifiable single-turn RL (GRPO, Dr. GRPO, DAPO Clip-Higher, RLOO).
+type GRPORecipe struct {
+	Common
+	// Validator is the built-in deterministic reward validator (default "exact_match";
+	// also "math"/"math_equivalence", "final_number", "choice", "contains", "json"/"json_valid", "non_empty", "regex").
+	Validator string
+	// ValidatorPattern is the regular expression pattern when Validator is "regex".
+	ValidatorPattern string
+	// SystemPrompt is an optional system prompt prepended to every prompt.
+	SystemPrompt string
+	// GroupSize is completions sampled per prompt (default 8, min 2).
+	GroupSize int
+	// MaxTokens is the maximum generated tokens per completion (default 1024).
+	MaxTokens int
+	// Temperature is the rollout sampling temperature in (0, 2] (default 1.0).
+	Temperature float64
+	// Advantage is "group_std" (default), "dr_grpo", or "rloo".
+	Advantage string
+	// KLCoef is the k3 KL penalty against initial/base weights (default 0.04; grad.Float(0) disables KL).
+	KLCoef *float64
+	// ClipLow is the lower PPO/GRPO clip epsilon (default 0.2).
+	ClipLow *float64
+	// ClipHigh is the upper PPO/GRPO clip epsilon (default 0.2; e.g. 0.28 for DAPO Clip-Higher).
+	ClipHigh *float64
+	// SkipZeroVar skips zero-variance rollout groups when true (default true).
+	SkipZeroVar *bool
+	// MaxSteps optionally caps the number of optimizer steps.
+	MaxSteps int
+}
+
+// RecipeSpec implements Recipe.
+func (r GRPORecipe) RecipeSpec() (RecipeSpec, error) {
+	s, err := r.spec(generated.RecipeKindGrpo)
+	if err != nil {
+		return s, err
+	}
+	if r.Validator != "" {
+		v := generated.RecipeSpecValidator(r.Validator)
+		s.Validator = &v
+	}
+	s.ValidatorPattern = optString(r.ValidatorPattern)
+	s.SystemPrompt = optString(r.SystemPrompt)
+	s.GroupSize = optInt(r.GroupSize)
+	s.MaxTokens = optInt(r.MaxTokens)
+	s.Temperature = optFloat(r.Temperature)
+	if r.Advantage != "" {
+		a := generated.RecipeSpecAdvantage(r.Advantage)
+		s.Advantage = &a
+	}
+	s.KLCoef = r.KLCoef
+	s.ClipLow = r.ClipLow
+	s.ClipHigh = r.ClipHigh
+	s.SkipZeroVar = r.SkipZeroVar
+	s.MaxSteps = optInt(r.MaxSteps)
+	return s, nil
+}
+
 // RawRecipe sends a wire RecipeSpec unchanged.
 type RawRecipe RecipeSpec
 

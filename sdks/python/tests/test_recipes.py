@@ -279,13 +279,79 @@ class RecipeTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             grad.loggers.WandB("p", secret=3)
 
-    def test_grpo_is_typed_but_refuses_to_submit(self) -> None:
-        recipe = GRPORecipe(model="qwen/qwen3-4b", rubric=grad.Rubric([grad.Judge(model="m")]), group_size=16, kl_coef=0.01, max_staleness=1, advantage=grad.advantages.GroupStd())
-        with self.assertRaises(grad.NotAvailableInV0Error) as ctx:
-            coerce_recipe(recipe)
-        self.assertIn("Wave 2", str(ctx.exception))
-        self.assertEqual(GRPORecipe().max_new_tokens, "auto")
-        self.assertEqual(GRPORecipe().temperature, 1.0)
+    def test_grpo_recipe_wire_fields(self) -> None:
+        self.assertEqual(GRPORecipe().to_spec(), {"kind": "grpo"})
+        recipe = GRPORecipe(
+            model="qwen/qwen3-8b",
+            validator="math",
+            system_prompt="Solve step by step.",
+            group_size=8,
+            max_tokens=512,
+            temperature=0.9,
+            advantage="dr_grpo",
+            kl_coef=0.04,
+            clip_low=0.2,
+            clip_high=0.28,
+            skip_zero_var=True,
+            max_steps=50,
+        )
+        self.assertEqual(
+            recipe.to_spec(),
+            {
+                "kind": "grpo",
+                "model": "qwen/qwen3-8b",
+                "validator": "math",
+                "system_prompt": "Solve step by step.",
+                "group_size": 8,
+                "max_tokens": 512,
+                "temperature": 0.9,
+                "advantage": "dr_grpo",
+                "kl_coef": 0.04,
+                "clip_low": 0.2,
+                "clip_high": 0.28,
+                "skip_zero_var": True,
+                "max_steps": 50,
+            },
+        )
+        # Accepts validator & advantage objects and losses.GRPO shorthand.
+        from_objs = GRPORecipe(
+            validator=grad.validators.Regex(r"####\s*\d+"),
+            advantage=grad.advantages.GroupMean(),
+            loss=losses.GRPO(clip_low=0.15, clip_high=0.28),
+        )
+        self.assertEqual(
+            from_objs.to_spec(),
+            {
+                "kind": "grpo",
+                "validator": "regex",
+                "validator_pattern": r"####\s*\d+",
+                "advantage": "dr_grpo",
+                "clip_low": 0.15,
+                "clip_high": 0.28,
+            },
+        )
+        self.assertEqual(
+            GRPORecipe(validator=grad.validators.MathEquivalence(), advantage=grad.advantages.GroupStd()).to_spec(),
+            {"kind": "grpo", "validator": "math_equivalence", "advantage": "group_std"},
+        )
+        for bad in (
+            lambda: GRPORecipe(validator="nope"),
+            lambda: GRPORecipe(validator="regex"),
+            lambda: GRPORecipe(validator="math", validator_pattern="x"),
+            lambda: GRPORecipe(group_size=1),
+            lambda: GRPORecipe(max_tokens=0),
+            lambda: GRPORecipe(temperature=0.0),
+            lambda: GRPORecipe(temperature=2.5),
+            lambda: GRPORecipe(advantage="nope"),
+            lambda: GRPORecipe(kl_coef=-0.1),
+            lambda: GRPORecipe(clip_low=0.1, loss=losses.GRPO(clip_low=0.2)),
+            lambda: GRPORecipe(clip_high=1.5),
+            lambda: GRPORecipe(max_steps=0),
+        ):
+            with self.assertRaises(ValueError):
+                bad()
+        with self.assertRaises(grad.NotAvailableInV0Error):
+            GRPORecipe(loss=losses.DPO())
 
     def test_distill_recipe_wire_fields(self) -> None:
         on = DistillRecipe(model="qwen/qwen3-4b", teacher="qwen/qwen3-32b", rollout=OnPolicy(max_new_tokens=128), loss=losses.TopKKLDistill(top_k=16), context=Context.from_text("x"))
@@ -345,8 +411,7 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("did you mean 'lr_scale'", str(ctx.exception))
         with self.assertRaises(ValueError):
             coerce_recipe({"model": "x"})
-        with self.assertRaises(grad.NotAvailableInV0Error):
-            coerce_recipe({"kind": "grpo"})
+        self.assertEqual(coerce_recipe({"kind": "grpo", "validator": "math"})[0], {"kind": "grpo", "validator": "math"})
         with self.assertRaises(TypeError):
             coerce_recipe("sft")
         art = grad.Artifact.from_api({"id": "a@1", "name": "a", "version": "1"})

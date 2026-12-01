@@ -28,6 +28,7 @@ pub use events::{
     PhaseEvent, RunEvent, RunEventStream, RunEventsPage, RunMetricEvent, MAX_EVENT_RECONNECTS,
 };
 pub use models::*;
+pub use recipes::GRPORecipe;
 pub use resources::*;
 pub use sse::{SseEvent, SseParser};
 pub use trainer::{

@@ -23,6 +23,7 @@ V0_RECIPES: dict[str, tuple[str, str]] = {
     "embedding": ("embedding", "EmbeddingRunner"),
     "distill": ("distill", "DistillRunner"),
     "reward": ("reward", "RewardRunner"),
+    "grpo": ("grpo", "GRPORunner"),
 }
 BACKENDS = ("torch", "reference")
 _TORCH_STACK = {"torch", "transformers", "peft", "safetensors", "tokenizers", "accelerate"}

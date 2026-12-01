@@ -74,11 +74,11 @@ export const EvalReportSchema = z
   .looseObject({
     metric_name: z.string().openapi({
       description:
-        "Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding).",
+        "Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding), eval_reward (grpo).",
     }),
     metric_mode: z.enum(["min", "max"]).optional().openapi({
       description:
-        "Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr). best_step and the pinned best checkpoint follow it.",
+        "Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr, eval_reward). best_step and the pinned best checkpoint follow it.",
     }),
     selected_step: count,
     best_step: count.nullable(),
@@ -153,6 +153,28 @@ export const EvalReportSchema = z
       description:
         "Retrieval metrics of the untrained base encoder. Written by: embedding.",
     }),
+
+    eval_reward: score.optional().openapi(recipes("grpo")),
+    eval_pass_at_1: score.optional().openapi(recipes("grpo")),
+    baseline_reward: score.optional().openapi({
+      description:
+        "Held-out reward of the initial policy before GRPO updates. Written by: grpo.",
+    }),
+    baseline_pass_at_1: score.optional().openapi({
+      description:
+        "Held-out pass@1 of the initial policy before GRPO updates. Written by: grpo.",
+    }),
+    final_train_reward: score.optional().openapi(recipes("grpo")),
+    mean_train_reward: score.optional().openapi(recipes("grpo")),
+    zero_var_skip_rate: score.optional().openapi(recipes("grpo")),
+    mean_completion_tokens: score.optional().openapi(recipes("grpo")),
+    mean_kl_ref: score.optional().openapi(recipes("grpo")),
+    validator: z.string().optional().openapi(recipes("grpo")),
+    advantage: z.string().optional().openapi(recipes("grpo")),
+    group_size: count.optional().openapi(recipes("grpo")),
+    kl_coef: z.number().optional().openapi(recipes("grpo")),
+    clip_low: z.number().optional().openapi(recipes("grpo")),
+    clip_high: z.number().optional().openapi(recipes("grpo")),
   })
   .openapi("EvalReport");
 

@@ -86,6 +86,62 @@ pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
     set("num_tokens", a.num_tokens.map(|x| json!(x)));
     set("pool", a.pool.as_ref().map(|k| json!({ "kind": k })));
     set("temp", positive(a.temp, "--temp")?.map(|x| json!(x)));
+    set("validator", a.validator.clone().map(Value::String));
+    set(
+        "validator_pattern",
+        a.validator_pattern.clone().map(Value::String),
+    );
+    set("system_prompt", a.system_prompt.clone().map(Value::String));
+    if let Some(g) = a.group_size {
+        if g < 2 {
+            return Err(CliError::usage(format!(
+                "--group-size must be >= 2, got {}",
+                g
+            )));
+        }
+        set("group_size", Some(json!(g)));
+    }
+    if let Some(m) = a.max_tokens {
+        if m < 1 {
+            return Err(CliError::usage(format!(
+                "--max-tokens must be >= 1, got {}",
+                m
+            )));
+        }
+        set("max_tokens", Some(json!(m)));
+    }
+    if let Some(t) = a.temperature {
+        if !t.is_finite() || t <= 0.0 || t > 2.0 {
+            return Err(CliError::usage(format!(
+                "--temperature must be in (0, 2], got {}",
+                t
+            )));
+        }
+        set("temperature", Some(json!(t)));
+    }
+    set("advantage", a.advantage.clone().map(Value::String));
+    set(
+        "kl_coef",
+        in_range(a.kl_coef, "--kl-coef", 0.0, 10.0)?.map(|x| json!(x)),
+    );
+    set(
+        "clip_low",
+        in_range(a.clip_low, "--clip-low", 0.0, 1.0)?.map(|x| json!(x)),
+    );
+    set(
+        "clip_high",
+        in_range(a.clip_high, "--clip-high", 0.0, 1.0)?.map(|x| json!(x)),
+    );
+    set("skip_zero_var", a.skip_zero_var.map(|x| json!(x)));
+    if let Some(s) = a.max_steps {
+        if s < 1 {
+            return Err(CliError::usage(format!(
+                "--max-steps must be >= 1, got {}",
+                s
+            )));
+        }
+        set("max_steps", Some(json!(s)));
+    }
     set("teacher", a.teacher.clone().map(Value::String));
     set(
         "rollout",
@@ -2144,5 +2200,63 @@ mod tests {
         assert_eq!(j[2]["kind"], "managed");
         assert_eq!(j[4]["kind"], "interactive");
         assert_eq!(j[4]["status"], "parked");
+    }
+
+    #[test]
+    fn build_request_maps_grpo_flags() {
+        let a = RunSpecArgs {
+            dataset: Some("gsm8k".into()),
+            name: Some("grpo-gsm8k".into()),
+            recipe: Some("grpo".into()),
+            model: Some("qwen/qwen3-8b".into()),
+            validator: Some("math".into()),
+            system_prompt: Some("Solve step by step.".into()),
+            group_size: Some(8),
+            max_tokens: Some(512),
+            temperature: Some(0.9),
+            advantage: Some("dr_grpo".into()),
+            kl_coef: Some(0.04),
+            clip_low: Some(0.2),
+            clip_high: Some(0.28),
+            skip_zero_var: Some(false),
+            max_steps: Some(25),
+            max_cost_usd: Some(10.0),
+            ..Default::default()
+        };
+        let req = build_request(&a).unwrap();
+        assert_eq!(req.dataset, "gsm8k");
+        assert_eq!(req.name, "grpo-gsm8k");
+        assert_eq!(req.max_cost_usd, Some(10.0));
+        assert_eq!(req.recipe.kind, grad_sdk::RecipeKind::Grpo);
+        assert_eq!(req.recipe.model.as_deref(), Some("qwen/qwen3-8b"));
+        assert_eq!(
+            req.recipe.validator,
+            Some(grad_sdk::RecipeSpecValidator::Math)
+        );
+        assert_eq!(
+            req.recipe.system_prompt.as_deref(),
+            Some("Solve step by step.")
+        );
+        assert_eq!(req.recipe.group_size, Some(8));
+        assert_eq!(req.recipe.max_tokens, Some(512));
+        assert_eq!(req.recipe.temperature, Some(0.9));
+        assert_eq!(
+            req.recipe.advantage,
+            Some(grad_sdk::RecipeSpecAdvantage::DrGrpo)
+        );
+        assert_eq!(req.recipe.kl_coef, Some(0.04));
+        assert_eq!(req.recipe.clip_low, Some(0.2));
+        assert_eq!(req.recipe.clip_high, Some(0.28));
+        assert_eq!(req.recipe.skip_zero_var, Some(false));
+        assert_eq!(req.recipe.max_steps, Some(25));
+
+        // Reject invalid GRPO bounds eagerly.
+        let mut bad_group = a.clone();
+        bad_group.group_size = Some(1);
+        assert!(build_request(&bad_group).is_err());
+
+        let mut bad_temp = a.clone();
+        bad_temp.temperature = Some(0.0);
+        assert!(build_request(&bad_temp).is_err());
     }
 }

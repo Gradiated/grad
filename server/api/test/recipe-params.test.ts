@@ -41,6 +41,7 @@ const catalog = createModelCatalog(
         cartridge: 1e-2,
         distill: 1e-3,
         reward: 1e-3,
+        grpo: 1e-4,
       },
     },
     {
@@ -249,6 +250,28 @@ const FULL_REQUESTS: Record<
     records: Array.from({ length: 24 }, (_, i) => ({
       query: `q${i}`,
       positive: `p${i}`,
+    })),
+  },
+  grpo: {
+    recipe: {
+      kind: "grpo",
+      model: "test/tiny-qwen3",
+      validator: "math",
+      system_prompt: "Solve step by step.",
+      group_size: 4,
+      max_tokens: 16,
+      temperature: 0.8,
+      advantage: "dr_grpo",
+      kl_coef: 0.05,
+      loss: { kind: "grpo", clip_low: 0.15, clip_high: 0.28 },
+      skip_zero_var: false,
+      max_steps: 2,
+      batch_size: 4,
+    },
+    records: Array.from({ length: 24 }, (_, i) => ({
+      id: `g${i}`,
+      prompt: `What is ${i} + 1?`,
+      expected_output: `#### ${i + 1}`,
     })),
   },
 };

@@ -153,7 +153,44 @@ describe("recipes", () => {
     expect(() => recipes.sft({ lr: 1e-3, optimizer: optim.adamW({ lr: 1e-4 }) })).toThrow(/conflicts/);
     expect(() => recipes.router({ models: ["a", "b"], rubric: new Scorer("mine", { fn: () => 1 }) })).toThrow(/sandbox/);
     expect(() => recipes.router({ rubric: new Judge({ name: "j", model: "m" }) })).toThrow(/pass models/);
-    expect((recipes as Record<string, unknown>).grpo).toBeUndefined();
+    expect(() => recipes.grpo({ clipLow: 0.1, loss: losses.grpo({ clipLow: 0.2 }) })).toThrow(/conflicts/);
+    expect(() => recipes.grpo({ loss: losses.dpo() as never })).toThrow(/loss kind 'grpo'/);
+  });
+
+  it("builds managed GRPO recipes via recipes.grpo and GRPORecipe", async () => {
+    const spec = await recipes
+      .grpo({
+        model: "qwen/qwen3-8b",
+        validator: "math",
+        systemPrompt: "Solve step by step.",
+        groupSize: 8,
+        maxTokens: 1024,
+        temperature: 1.0,
+        advantage: "dr_grpo",
+        klCoef: 0.04,
+        clipLow: 0.2,
+        clipHigh: 0.28,
+        skipZeroVar: true,
+        maxSteps: 100,
+      })
+      .toSpec();
+    expect(spec).toEqual({
+      kind: "grpo",
+      model: "qwen/qwen3-8b",
+      validator: "math",
+      systemPrompt: "Solve step by step.",
+      groupSize: 8,
+      maxTokens: 1024,
+      temperature: 1.0,
+      advantage: "dr_grpo",
+      klCoef: 0.04,
+      clipLow: 0.2,
+      clipHigh: 0.28,
+      skipZeroVar: true,
+      maxSteps: 100,
+    });
+    const viaLoss = await recipes.grpo({ loss: losses.grpo({ clipLow: 0.15, clipHigh: 0.28 }) }).toSpec();
+    expect(viaLoss).toEqual({ kind: "grpo", clipLow: 0.15, clipHigh: 0.28 });
   });
 
   it("splits carry strategy and options", () => {

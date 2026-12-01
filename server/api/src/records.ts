@@ -271,6 +271,40 @@ const isPreferencePair = (r: DatasetRecord): boolean =>
     r.messages !== undefined ||
     (Array.isArray(r.chosen) && Array.isArray(r.rejected)));
 
+export const GRPO_PROMPT_ONLY_VALIDATORS = new Set([
+  "json",
+  "json_valid",
+  "non_empty",
+  "regex",
+]);
+
+/** Reference target string for verifiable RL (expected_output, else trailing assistant/completion). */
+export const grpoReferenceText = (record: DatasetRecord): string | null => {
+  const expected = record.expected_output;
+  if (typeof expected === "string") {
+    return expected.trim().length > 0 ? expected : null;
+  }
+  if (typeof expected === "number") return String(expected);
+  if (isObject(expected)) {
+    for (const key of ["content", "answer", "label"] as const) {
+      const value = expected[key];
+      if (typeof value === "string" && value.trim().length > 0) return value;
+    }
+    const entries = Object.entries(expected);
+    if (
+      entries.length === 1 &&
+      typeof entries[0]?.[1] === "string" &&
+      entries[0][1].trim().length > 0
+    ) {
+      return entries[0][1];
+    }
+  }
+
+  const ref = recordPromptAndReference(record)?.reference ?? null;
+
+  return ref !== null && ref.trim().length > 0 ? ref : null;
+};
+
 interface RouterLabelOptions {
   /** Score name that measures quality (`scores[rubric]`). */
   rubric?: string | undefined;
@@ -278,6 +312,8 @@ interface RouterLabelOptions {
   labelled?: boolean | undefined;
   /** Explicit candidate models (lowercase ids). */
   candidates?: readonly string[] | undefined;
+  /** GRPO only: built-in validator name (some validators don't require a reference). */
+  validator?: string | undefined;
 }
 
 const looksLikeModelId = (key: string): boolean =>
@@ -367,6 +403,7 @@ const SHAPE_HELP: Record<string, string> = {
     'Decision models need a state and a label: {"state": {...} | "messages": [...], "expected_output": {"label": ...}} or "scores".',
   embedding:
     'Embedding training needs {"query": ..., "positive": ..., "negatives"?: [...]}.',
+  grpo: 'GRPO needs prompts with a verifiable target: {"prompt": ..., "expected_output": ...} or {"messages": [{"role": "user", ...}], "expected_output": ...} (json, non_empty and regex validators only need a prompt).',
 };
 
 export const recordShapeHelp = (kind: RecipeKind): string =>
@@ -518,6 +555,20 @@ export const assessRecipeUsability = (
         typeof r.positive === "string" &&
         r.positive.trim().length > 0;
       if (!ok) reason = "record needs non-empty 'query' and 'positive'";
+    } else if (kind === "grpo") {
+      const parts = recordPromptAndReference(r);
+      const hasPrompt =
+        parts !== null && parts.prompt.some((m) => m.role === "user");
+      const needsRef = !GRPO_PROMPT_ONLY_VALIDATORS.has(
+        routerOptions.validator ?? "exact_match",
+      );
+      const hasRef = grpoReferenceText(r) !== null;
+      ok = hasPrompt && (!needsRef || hasRef);
+      if (!ok) {
+        reason = !hasPrompt
+          ? "record has no user prompt"
+          : "record has no verifiable expected_output (or assistant answer)";
+      }
     }
     if (ok) usable += 1;
     else

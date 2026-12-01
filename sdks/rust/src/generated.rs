@@ -816,9 +816,9 @@ pub struct EvalOutputUsage {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EvalReport {
-    /// Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding).
+    /// Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding), eval_reward (grpo).
     pub metric_name: String,
-    /// Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr). best_step and the pinned best checkpoint follow it.
+    /// Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr, eval_reward). best_step and the pinned best checkpoint follow it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metric_mode: Option<EvalReportMetricMode>,
     pub selected_step: i64,
@@ -937,13 +937,58 @@ pub struct EvalReport {
     /// Retrieval metrics of the untrained base encoder. Written by: embedding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline: Option<RetrievalMetrics>,
+    /// Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_reward: Option<f64>,
+    /// Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_pass_at_1: Option<f64>,
+    /// Held-out reward of the initial policy before GRPO updates. Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_reward: Option<f64>,
+    /// Held-out pass@1 of the initial policy before GRPO updates. Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_pass_at_1: Option<f64>,
+    /// Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_train_reward: Option<f64>,
+    /// Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_train_reward: Option<f64>,
+    /// Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zero_var_skip_rate: Option<f64>,
+    /// Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_completion_tokens: Option<f64>,
+    /// Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_kl_ref: Option<f64>,
+    /// Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validator: Option<String>,
+    /// Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advantage: Option<String>,
+    /// Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_size: Option<i64>,
+    /// Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kl_coef: Option<f64>,
+    /// Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_low: Option<f64>,
+    /// Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_high: Option<f64>,
     /// Members not declared in the schema (round-tripped verbatim).
     #[serde(flatten)]
     pub additional_properties: BTreeMap<String, Value>,
 }
 
 string_enum! {
-    /// Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr). best_step and the pinned best checkpoint follow it.
+    /// Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr, eval_reward). best_step and the pinned best checkpoint follow it.
     EvalReportMetricMode {
         Min => "min",
         Max => "max",
@@ -1473,11 +1518,15 @@ pub struct LossSpec {
     pub temp: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_k: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_low: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_high: Option<f64>,
 }
 
 impl LossSpec {
     /// Every property name in the schema.
-    pub const FIELDS: &'static [&'static str] = &["kind", "reduction", "beta", "temp", "top_k"];
+    pub const FIELDS: &'static [&'static str] = &["kind", "reduction", "beta", "temp", "top_k", "clip_low", "clip_high"];
 }
 
 string_enum! {
@@ -1487,6 +1536,7 @@ string_enum! {
         Dpo => "dpo",
         Infonce => "infonce",
         TopKKlDistill => "top_k_kl_distill",
+        Grpo => "grpo",
     }
 }
 
@@ -1949,6 +1999,42 @@ pub struct RecipeSpec {
     /// CartridgeRecipe: a reserved token that marks where the cartridge goes (default: the first reserved token that tokenizes atomically).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slot_token: Option<String>,
+    /// GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json').
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validator: Option<RecipeSpecValidator>,
+    /// GRPORecipe: regular expression pattern used when validator is 'regex'.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validator_pattern: Option<String>,
+    /// GRPORecipe: optional system prompt prepended to every prompt before rollout generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    /// GRPORecipe: completions sampled per prompt in each rollout group (default 8, min 2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_size: Option<i64>,
+    /// GRPORecipe: maximum generated tokens per sampled completion (default 1024).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<i64>,
+    /// GRPORecipe: rollout sampling temperature in (0, 2] (default 1.0; top_p is fixed at 1.0 for exact importance sampling).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// GRPORecipe: group advantage estimator: 'group_std' (GRPO, default), 'dr_grpo' (mean-centered without std division), or 'rloo' (leave-one-out).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advantage: Option<RecipeSpecAdvantage>,
+    /// GRPORecipe: Schulman k3 KL penalty coefficient against initial/base weights (default 0.04; 0 disables KL).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kl_coef: Option<f64>,
+    /// GRPORecipe: lower PPO/GRPO importance-ratio clip epsilon (default 0.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_low: Option<f64>,
+    /// GRPORecipe: upper PPO/GRPO importance-ratio clip epsilon (default 0.2; e.g. 0.28 for DAPO Clip-Higher).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_high: Option<f64>,
+    /// GRPORecipe: skip prompt groups whose rollout rewards have near-zero variance (default true).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_zero_var: Option<bool>,
+    /// GRPORecipe: optional maximum number of optimizer steps (caps epochs * steps_per_epoch).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<i64>,
     /// Extra evals on each checkpoint during training (the eval executor, billed like any eval). Results are in run.checkpoint_evals, the run's checkpoint_eval events and eval_report.checkpoint_evals.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evals: Option<Vec<RecipeEval>>,
@@ -1959,7 +2045,16 @@ pub struct RecipeSpec {
 
 impl RecipeSpec {
     /// Every property name in the schema.
-    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reduction", "select", "checkpoint_ttl_days", "beta", "models", "max_quality_drop", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "evals", "loggers"];
+    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reduction", "select", "checkpoint_ttl_days", "beta", "models", "max_quality_drop", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
+}
+
+string_enum! {
+    /// GRPORecipe: group advantage estimator: 'group_std' (GRPO, default), 'dr_grpo' (mean-centered without std division), or 'rloo' (leave-one-out).
+    RecipeSpecAdvantage {
+        GroupStd => "group_std",
+        DrGrpo => "dr_grpo",
+        Rloo => "rloo",
+    }
 }
 
 string_enum! {
@@ -2001,6 +2096,22 @@ string_enum! {
     RecipeSpecTrainOn {
         Last => "last",
         AllAssistant => "all_assistant",
+    }
+}
+
+string_enum! {
+    /// GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json').
+    RecipeSpecValidator {
+        ExactMatch => "exact_match",
+        Contains => "contains",
+        Math => "math",
+        MathEquivalence => "math_equivalence",
+        FinalNumber => "final_number",
+        Choice => "choice",
+        Json => "json",
+        JsonValid => "json_valid",
+        NonEmpty => "non_empty",
+        Regex => "regex",
     }
 }
 

@@ -608,9 +608,9 @@ export interface EvalOutput {
 }
 
 export interface EvalReport {
-  /** Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding). */
+  /** Selection metric: eval_loss (sft, router, decision, off-policy distill, pointwise-only reward), preference_accuracy (dpo, reward), eval_kl (cartridge, on-policy distill), mrr (embedding), eval_reward (grpo). */
   metricName: string;
-  /** Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr). best_step and the pinned best checkpoint follow it. */
+  /** Direction of metric_name: min (lower is better: eval_loss, eval_kl) or max (higher is better: preference_accuracy, mrr, eval_reward). best_step and the pinned best checkpoint follow it. */
   metricMode?: "min" | "max" | undefined;
   selectedStep: number;
   bestStep: number | null;
@@ -691,6 +691,36 @@ export interface EvalReport {
   corpusSize?: number | undefined;
   /** Retrieval metrics of the untrained base encoder. Written by: embedding. */
   baseline?: RetrievalMetrics | null | undefined;
+  /** Written by: grpo. */
+  evalReward?: number | null | undefined;
+  /** Written by: grpo. */
+  evalPassAt1?: number | null | undefined;
+  /** Held-out reward of the initial policy before GRPO updates. Written by: grpo. */
+  baselineReward?: number | null | undefined;
+  /** Held-out pass@1 of the initial policy before GRPO updates. Written by: grpo. */
+  baselinePassAt1?: number | null | undefined;
+  /** Written by: grpo. */
+  finalTrainReward?: number | null | undefined;
+  /** Written by: grpo. */
+  meanTrainReward?: number | null | undefined;
+  /** Written by: grpo. */
+  zeroVarSkipRate?: number | null | undefined;
+  /** Written by: grpo. */
+  meanCompletionTokens?: number | null | undefined;
+  /** Written by: grpo. */
+  meanKlRef?: number | null | undefined;
+  /** Written by: grpo. */
+  validator?: string | undefined;
+  /** Written by: grpo. */
+  advantage?: string | undefined;
+  /** Written by: grpo. */
+  groupSize?: number | undefined;
+  /** Written by: grpo. */
+  klCoef?: number | undefined;
+  /** Written by: grpo. */
+  clipLow?: number | undefined;
+  /** Written by: grpo. */
+  clipHigh?: number | undefined;
   [key: string]: unknown;
 }
 
@@ -1028,6 +1058,10 @@ export type LossSpec = {
 } | {
   kind: "top_k_kl_distill";
   topK?: number | undefined;
+} | {
+  kind: "grpo";
+  clipLow?: number | undefined;
+  clipHigh?: number | undefined;
 };
 
 /** Inline base64-encoded (`data`) or uploaded (`media_id`) image (`image/png`, `image/jpeg`, `image/webp`) or WAV audio (`audio/wav`) payload aligned with expanded media placeholder tokens in `tokens`. */
@@ -1402,6 +1436,30 @@ export interface RecipeSpec {
   maxNewTokens?: number | undefined;
   /** CartridgeRecipe: a reserved token that marks where the cartridge goes (default: the first reserved token that tokenizes atomically). */
   slotToken?: string | undefined;
+  /** GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json'). */
+  validator?: "exact_match" | "contains" | "math" | "math_equivalence" | "final_number" | "choice" | "json" | "json_valid" | "non_empty" | "regex" | undefined;
+  /** GRPORecipe: regular expression pattern used when validator is 'regex'. */
+  validatorPattern?: string | undefined;
+  /** GRPORecipe: optional system prompt prepended to every prompt before rollout generation. */
+  systemPrompt?: string | undefined;
+  /** GRPORecipe: completions sampled per prompt in each rollout group (default 8, min 2). */
+  groupSize?: number | undefined;
+  /** GRPORecipe: maximum generated tokens per sampled completion (default 1024). */
+  maxTokens?: number | undefined;
+  /** GRPORecipe: rollout sampling temperature in (0, 2] (default 1.0; top_p is fixed at 1.0 for exact importance sampling). */
+  temperature?: number | undefined;
+  /** GRPORecipe: group advantage estimator: 'group_std' (GRPO, default), 'dr_grpo' (mean-centered without std division), or 'rloo' (leave-one-out). */
+  advantage?: "group_std" | "dr_grpo" | "rloo" | undefined;
+  /** GRPORecipe: Schulman k3 KL penalty coefficient against initial/base weights (default 0.04; 0 disables KL). */
+  klCoef?: number | undefined;
+  /** GRPORecipe: lower PPO/GRPO importance-ratio clip epsilon (default 0.2). */
+  clipLow?: number | undefined;
+  /** GRPORecipe: upper PPO/GRPO importance-ratio clip epsilon (default 0.2; e.g. 0.28 for DAPO Clip-Higher). */
+  clipHigh?: number | undefined;
+  /** GRPORecipe: skip prompt groups whose rollout rewards have near-zero variance (default true). */
+  skipZeroVar?: boolean | undefined;
+  /** GRPORecipe: optional maximum number of optimizer steps (caps epochs * steps_per_epoch). */
+  maxSteps?: number | undefined;
   /** Extra evals on each checkpoint during training (the eval executor, billed like any eval). Results are in run.checkpoint_evals, the run's checkpoint_eval events and eval_report.checkpoint_evals. */
   evals?: Array<RecipeEval> | undefined;
   /** Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run. */

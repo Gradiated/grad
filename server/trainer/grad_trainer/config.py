@@ -23,6 +23,7 @@ DEFAULT_LR: dict[str, float] = {
     "embedding": 2e-5,
     "distill": 2e-4,
     "reward": 1e-4,
+    "grpo": 2.5e-5,
 }
 DEFAULT_BATCH_SIZE = 128
 # Checkpoint at least this often (wall clock), besides every checkpoint_every_steps steps, so
@@ -85,11 +86,12 @@ class TrainSpec:
     template_revision: str | None
     rule_version: str
     base_artifact_id: str | None = None
+    max_steps: int | None = None
     raw: dict[str, Any] = field(repr=False, default_factory=dict)
 
     def fingerprint(self) -> dict[str, Any]:
         """Fields that must match between a checkpoint and the run resuming from it."""
-        return {
+        fp: dict[str, Any] = {
             "kind": self.kind,
             "model": self.model,
             "batch_size": self.batch_size,
@@ -99,6 +101,9 @@ class TrainSpec:
             "adapter": self.adapter,
             "base_artifact": self.base_artifact_id,
         }
+        if self.max_steps is not None:
+            fp["max_steps"] = self.max_steps
+        return fp
 
 
 def _num(value: Any, name: str, *, minimum: float | None = None) -> float:
@@ -200,6 +205,8 @@ def parse_train_spec(kind: str, config: Mapping[str, Any]) -> TrainSpec:
         raise RecipeConfigError("'base_artifact' must be an object with an 'id'.")
     params = dict(config.get("recipe_params") or {})
     max_seq_len = config.get("max_seq_len")
+    raw_max_steps = config.get("max_steps", params.get("max_steps"))
+    max_steps = None if raw_max_steps is None else _int(raw_max_steps, "max_steps")
 
     return TrainSpec(
         kind=kind,
@@ -231,6 +238,7 @@ def parse_train_spec(kind: str, config: Mapping[str, Any]) -> TrainSpec:
         template_revision=config.get("template_revision"),
         rule_version=str(config.get("rule_version", "auto@1")),
         base_artifact_id=None if base is None else str(base["id"]),
+        max_steps=max_steps,
         raw=dict(config),
     )
 

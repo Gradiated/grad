@@ -30,8 +30,11 @@ import {
 import { resolveRecipeParams } from "./recipe-params.js";
 import {
   assessRecipeUsability,
+  GRPO_PROMPT_ONLY_VALIDATORS,
+  grpoReferenceText,
   promptMessages,
   recordConversation,
+  recordPromptAndReference,
   recordShapeHelp,
   preferenceItems,
   routerObservations,
@@ -136,7 +139,9 @@ const CALIBRATED_BATCH_SIZE = 128;
 const defaultBatchSize = (kind: RecipeKind, items: number): number =>
   kind === "embedding"
     ? CALIBRATED_BATCH_SIZE
-    : Math.min(CALIBRATED_BATCH_SIZE, Math.max(8, Math.floor(items / 4)));
+    : kind === "grpo"
+      ? Math.min(32, Math.max(4, Math.floor(items / 4)))
+      : Math.min(CALIBRATED_BATCH_SIZE, Math.max(8, Math.floor(items / 4)));
 
 /** Minimum batch size we will ever recommend for InfoNCE contrastive training. */
 const MIN_CONTRASTIVE_BATCH_ADVICE = 16;
@@ -578,6 +583,49 @@ const countTokens = (
       const counts = estimateEmbeddingRecordTokens(record, embOpts);
       if (counts) evalTokens += counts.total;
     }
+  } else if (recipe.kind === "grpo") {
+    trainItems = 0;
+    const groupSize = recipe.group_size ?? 8;
+    const maxTokens = recipe.max_tokens ?? 1024;
+    const passes = (recipe.kl_coef ?? 0.04) > 0 ? 3 : 2;
+    const needsRef = !GRPO_PROMPT_ONLY_VALIDATORS.has(
+      recipe.validator ?? "exact_match",
+    );
+    const withSystem = (prompt: ChatMessage[]): ChatMessage[] => {
+      if (!recipe.system_prompt) return prompt;
+      if (prompt[0]?.role === "system") {
+        return [
+          {
+            role: "system",
+            content: `${recipe.system_prompt}\n\n${messageText(prompt[0])}`,
+          },
+          ...prompt.slice(1),
+        ];
+      }
+
+      return [{ role: "system", content: recipe.system_prompt }, ...prompt];
+    };
+    const promptLen = (record: DatasetRecord): number | null => {
+      const parts = recordPromptAndReference(record);
+      if (!parts || !parts.prompt.some((m) => m.role === "user")) return null;
+      if (needsRef && grpoReferenceText(record) === null) return null;
+
+      return promptTokens(withSystem(parts.prompt), renderOptions);
+    };
+    for (const record of train) {
+      const p = promptLen(record);
+      if (p === null) continue;
+      trainItems += 1;
+      const seq = Math.min(p + maxTokens, maxSeqLen);
+      const completion = Math.max(0, seq - p);
+      totalTokens += groupSize * seq * passes;
+      trainedTokens += groupSize * completion * passes;
+      if (p + maxTokens > maxSeqLen) truncated += 1;
+    }
+    for (const record of evalSet) {
+      const p = promptLen(record);
+      if (p !== null) evalTokens += Math.min(p + maxTokens, maxSeqLen);
+    }
   } else {
     for (const record of train) {
       const counts = estimateRecordTokens(record, renderOptions);
@@ -605,7 +653,8 @@ const resolveLr = (
   if (recipe.lr !== "auto") {
     return { lr: recipe.lr * recipe.lr_scale, lrSource: "explicit" };
   }
-  const baseLr = model.calibrated_lrs[recipe.kind] as number;
+  const baseLr = (model.calibrated_lrs[recipe.kind] ??
+    (recipe.kind === "grpo" ? model.calibrated_lrs.rl : undefined)) as number;
   const scale = Math.sqrt(batchSize / CALIBRATED_BATCH_SIZE) * recipe.lr_scale;
 
   return {
@@ -729,6 +778,7 @@ export const planRun = (
     rubric: typeof recipe.rubric === "string" ? recipe.rubric : undefined,
     labelled,
     candidates: recipe.models,
+    validator: recipe.validator,
   });
   const usability = {
     ...sampled,
@@ -865,8 +915,12 @@ export const planRun = (
       ? effectiveEmbeddingTrainItems(trainItems, batchSize)
       : trainItems;
   const stepsPerEpoch = Math.max(1, Math.ceil(effectiveTrainItems / batchSize));
-  const estimatedSteps = stepsPerEpoch * recipe.epochs;
-  if (estimatedSteps < 100) {
+  const rawSteps = stepsPerEpoch * recipe.epochs;
+  const estimatedSteps =
+    recipe.kind === "grpo" && recipe.max_steps !== undefined
+      ? Math.min(rawSteps, recipe.max_steps)
+      : rawSteps;
+  if (estimatedSteps < 100 && recipe.max_steps === undefined) {
     warnings.push(
       fewStepsWarning({
         kind: recipe.kind,
@@ -884,9 +938,18 @@ export const planRun = (
     );
   }
 
+  const fullEpochs = Math.floor(estimatedSteps / stepsPerEpoch);
+  const remSteps = estimatedSteps % stepsPerEpoch;
+  const processedItems =
+    fullEpochs * effectiveTrainItems +
+    Math.min(effectiveTrainItems, remSteps * batchSize);
+  const effectiveEpochs =
+    effectiveTrainItems > 0 ? processedItems / effectiveTrainItems : 0;
   const estimatedTokens = distill
     ? distill.estimatedTokens
-    : totalTokens * recipe.epochs;
+    : estimatedSteps < rawSteps
+      ? Math.round(totalTokens * effectiveEpochs)
+      : totalTokens * recipe.epochs;
   const price = model.price_per_million_tokens_usd;
   const labeling = context.labeling ?? null;
   // What the run bills: every token through the model on a training step, at
