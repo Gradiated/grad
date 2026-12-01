@@ -27,6 +27,11 @@ import { registerRunRoutes } from "./routes/runs.js";
 import { registerSecretRoutes } from "./routes/secrets.js";
 import { registerSourceRoutes } from "./routes/sources.js";
 import { registerTrainerJobRoutes } from "./routes/trainer-jobs.js";
+import {
+  formatProtocolError,
+  isTrainerEndpointPath,
+  registerTrainerEndpointRoutes,
+} from "./routes/trainer-endpoint.js";
 import { registerTrainerRoutes } from "./routes/trainers.js";
 import { registerUsageRoutes } from "./routes/usage.js";
 import { registerWhoamiRoutes } from "./routes/whoami.js";
@@ -68,6 +73,11 @@ const CORS_REQUEST_HEADERS = [
   "Idempotency-Key",
   "Last-Event-ID",
   "X-Request-Id",
+  "x-api-key",
+  "anthropic-version",
+  "X-Grad-Session",
+  "X-Grad-Session-Id",
+  "X-Session-Id",
 ];
 /** What it may read back. */
 const CORS_EXPOSED_HEADERS = [
@@ -107,9 +117,42 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
     },
   });
 
-  app.onError((error, c) =>
-    errorResponse(error, c.get("requestId") ?? "req_unknown", c.req.path),
-  );
+  app.onError((error, c) => {
+    const endpointKind = isTrainerEndpointPath(c.req.path);
+    if (endpointKind) {
+      const status = error instanceof ApiError ? error.status : 500;
+      const msg =
+        error instanceof ApiError
+          ? error.detail || error.message
+          : "Internal server error.";
+      const etype =
+        status === 401
+          ? "authentication_error"
+          : status === 403
+            ? "permission_error"
+            : status === 404
+              ? "not_found_error"
+              : status >= 500
+                ? "api_error"
+                : "invalid_request_error";
+
+      return formatProtocolError(
+        endpointKind,
+        status === 503 && endpointKind === "anthropic" ? 529 : status,
+        msg,
+        status === 503 && endpointKind === "anthropic"
+          ? "overloaded_error"
+          : etype,
+        error instanceof ApiError ? error.code : etype,
+      );
+    }
+
+    return errorResponse(
+      error,
+      c.get("requestId") ?? "req_unknown",
+      c.req.path,
+    );
+  });
 
   app.notFound(
     (c) =>
@@ -272,11 +315,18 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
 
   app.use("/v1/*", async (c, next) => {
     const workerRoute = c.req.path.startsWith("/v1/trainer-jobs/");
+    const endpointKind = isTrainerEndpointPath(c.req.path);
+    const bearer = parseBearer(c.req.header("authorization"));
+    const apiKeyHeader =
+      endpointKind !== null ? c.req.header("x-api-key")?.trim() : undefined;
+    const rawToken = bearer ?? (apiKeyHeader || undefined);
     let principal: Awaited<ReturnType<typeof deps.auth.authenticate>>;
     try {
-      principal = await deps.auth.authenticate(
-        parseBearer(c.req.header("authorization")),
-      );
+      if (rawToken?.startsWith("grad_ep_")) {
+        principal = await services.trainerEndpoint.authenticateToken(rawToken);
+      } else {
+        principal = await deps.auth.authenticate(rawToken);
+      }
     } catch (error) {
       if (workerRoute) {
         metrics.workerAuth.inc({
@@ -302,6 +352,16 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
       );
     }
     if (!principal) {
+      if (endpointKind) {
+        return formatProtocolError(
+          endpointKind,
+          401,
+          "Authentication required: provide a valid API key or trainer endpoint token.",
+          "authentication_error",
+          "unauthorized",
+        );
+      }
+
       return problemResponse(
         c,
         401,
@@ -354,6 +414,7 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
   registerSourceRoutes(app, services);
   registerMediaRoutes(app, services);
   registerTrainerRoutes(app, deps, services);
+  registerTrainerEndpointRoutes(app, deps, services);
 
   app.doc31("/openapi.json", {
     openapi: "3.1.0",

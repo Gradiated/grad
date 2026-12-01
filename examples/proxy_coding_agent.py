@@ -1,10 +1,10 @@
-"""Train on external coding agent harnesses (Claude Code, Codex, OpenCode) via ``snap.proxy()``.
+"""Train on external coding agent harnesses (Claude Code, Codex, OpenCode) via ``snap.endpoint()``.
 
-Starts a local OpenAI + Anthropic capturing proxy backed by a live :class:`grad.Snapshot`.
-Point ``ANTHROPIC_BASE_URL=proxy.anthropic_url`` (Claude Code) or
-``OPENAI_BASE_URL=proxy.openai_url`` (Codex / OpenCode) with a per-episode ``X-Grad-Session``
-header, grade each episode's git diff / test result, and train PPO on the captured token-aligned
-trajectories.
+Mints a short-lived, scoped server-side OpenAI + Anthropic sampling endpoint bound to a live
+:class:`grad.Snapshot`. Point ``ANTHROPIC_BASE_URL=ep.anthropic_base_url`` (Claude Code) or
+``OPENAI_BASE_URL=ep.openai_base_url`` (Codex / OpenCode) with ``ep.api_key`` and a per-episode
+``X-Grad-Session`` header, grade each episode's git diff / test result, and train PPO on the
+captured token-aligned trajectories.
 
 Usage:
     python examples/proxy_coding_agent.py --dry-run
@@ -19,15 +19,15 @@ from typing import Any
 import httpx
 
 import grad
-from grad import Grad, SnapshotProxy, advantages, losses, optim
+from grad import Grad, TokenSegment, Trajectory, advantages, losses, optim
 
 
-def run_agent_episode(openai_url: str, session_id: str, prompt: str) -> str:
-    """Simulate an external OpenAI-SDK agent making a 2-turn request through the proxy."""
-    headers = {"X-Grad-Session": session_id, "Authorization": "Bearer local-proxy"}
+def run_agent_episode(openai_base_url: str, api_key: str, session_id: str, prompt: str) -> str:
+    """Simulate an external OpenAI-SDK agent making a 2-turn request through the trainer endpoint."""
+    headers = {"X-Grad-Session": session_id, "Authorization": f"Bearer {api_key}"}
     with httpx.Client(timeout=180.0) as http:
         r1 = http.post(
-            f"{openai_url}/chat/completions",
+            f"{openai_base_url}/chat/completions",
             headers=headers,
             json={"model": "student", "messages": [{"role": "user", "content": prompt}], "max_tokens": 64},
         )
@@ -35,7 +35,7 @@ def run_agent_episode(openai_url: str, session_id: str, prompt: str) -> str:
         msg1 = r1.json()["choices"][0]["message"]
 
         r2 = http.post(
-            f"{openai_url}/chat/completions",
+            f"{openai_base_url}/chat/completions",
             headers=headers,
             json={
                 "model": "student",
@@ -52,93 +52,58 @@ def run_agent_episode(openai_url: str, session_id: str, prompt: str) -> str:
 
 
 def run_dry_run() -> dict[str, float]:
-    """Exercise SnapshotProxy end-to-end over real loopback HTTP with a fake Snapshot."""
-    from grad.trainers import Sample, SampledPrompt, SampleResult
-
-    class _Resolved:
-        def __init__(self, value: Any) -> None:
-            self._v = value
-            self.op: dict[str, Any] = {"usage": {"cost_usd": 0.0}}
-
-        def result(self, timeout: float | None = None) -> Any:
-            return self._v
-
-    class _FakeSnapshot:
-        seq = 1
-        label = "trn_dry@0"
-
-        class _Trainer:
-            id = "trn_dry"
-            model = "qwen/qwen3-8b"
-
-        trainer = _Trainer()
-
-        def __init__(self) -> None:
-            self._cont_calls = 0
-
-        def info(self) -> dict[str, Any]:
-            return {"label": self.label, "trainer_id": self.trainer.id, "snapshot_seq": self.seq, "step": 0}
-
-        def sample(self, prompt: Any, **_kw: Any) -> _Resolved:
-            if isinstance(prompt, dict) and "continue" in prompt:
-                self._cont_calls += 1
-                base_tokens = list(prompt["continue"]["tokens"])
-                prompt_tokens = [*base_tokens, 50, 51]
-                reply = "Fixed: handle empty input by returning []." if self._cont_calls % 2 == 1 else "Still broken."
-                tokens = [20, 21, 99]
-            else:
-                prompt_tokens = [1, 2, 3]
-                reply = "def dedup(xs): return list(dict.fromkeys(xs))"
-                tokens = [10, 11, 99]
-            return _Resolved(
-                SampleResult(
-                    results=[
-                        SampledPrompt(
-                            prompt_tokens=prompt_tokens,
-                            samples=[
-                                Sample(
-                                    tokens=tokens,
-                                    logprobs=[-0.2] * len(tokens),
-                                    text=reply,
-                                    finish_reason="stop",
-                                    message={"role": "assistant", "content": reply},
-                                )
-                            ],
-                        )
-                    ]
-                )
+    """Exercise advantage + datum preparation on token-aligned endpoint trajectories offline."""
+    trajs: list[Trajectory] = []
+    for idx, reply in enumerate(["Fixed: handle empty input by returning [].", "Still broken."]):
+        seg = TokenSegment()
+        seg.add([1, 2, 3])
+        seg.add([10, 11, 99], turn=0, logprobs=[-0.2, -0.2, -0.2])
+        seg.add([50, 51])
+        seg.add([20, 21, 99], turn=1, logprobs=[-0.2, -0.2, -0.2])
+        trajs.append(
+            Trajectory(
+                session_id=f"ep-{idx + 1}",
+                messages=[
+                    {"role": "user", "content": "Implement dedup(xs) preserving order."},
+                    {"role": "assistant", "content": "def dedup(xs): return list(dict.fromkeys(xs))"},
+                    {"role": "user", "content": "Tests failed on empty input; fix the edge case."},
+                    {"role": "assistant", "content": reply},
+                ],
+                segments=[seg],
+                turns=2,
+                finish_reason="stop",
+                reward=1.0 if "Fixed:" in reply else 0.0,
+                policy={"label": "trn_dry@0", "trainer_id": "trn_dry", "snapshot_seq": 1, "step": 0},
+                sampling={"temperature": 1.0, "top_p": 1.0},
             )
-
-    snap: Any = _FakeSnapshot()
-    with SnapshotProxy(snap) as proxy:
-        run_agent_episode(proxy.openai_url, "ep-1", "Implement dedup(xs) preserving order.")
-        run_agent_episode(proxy.openai_url, "ep-2", "Implement dedup(xs) preserving order.")
-        trajs = proxy.trajectories()
-
-    for t in trajs:
-        t.reward = 1.0 if "Fixed:" in t.text else 0.0
+        )
 
     batch = grad.with_advantages([trajs], advantages.GroupStd())
-    summary = {
+    summary: dict[str, float] = {
         "trajectories": float(len(trajs)),
         "mean_reward": grad.mean_reward([trajs]),
         "datums": float(len(batch)),
     }
-    print(f"[dry-run] proxy coding agent RL OK: {summary}")
+    print(f"[dry-run] trainer endpoint coding agent RL OK: {summary}")
     return summary
 
 
 def run_live(args: argparse.Namespace) -> None:
     client = Grad()
     with (
-        client.trainers.create(model=args.model, name="proxy-coding-agent", max_cost_usd=args.max_cost_usd) as trainer,
+        client.trainers.create(model=args.model, name="endpoint-coding-agent", max_cost_usd=args.max_cost_usd) as trainer,
         trainer.snapshot() as snap,
-        snap.proxy(thinking="auto", preserve_thinking=False) as proxy,
+        snap.endpoint(thinking="auto", preserve_thinking=False) as ep,
     ):
-        print(f"Proxy listening at OpenAI={proxy.openai_url} Anthropic={proxy.anthropic_url}")
+        print(f"Endpoint ready: OpenAI={ep.openai_base_url} Anthropic={ep.anthropic_base_url}")
         for idx in range(args.episodes):
-            run_agent_episode(proxy.openai_url, f"ep-{idx}", "Write a Python function dedup(xs) preserving order.")
-        trajs = proxy.trajectories()
+            run_agent_episode(
+                ep.openai_base_url,
+                ep.api_key,
+                f"ep-{idx}",
+                "Write a Python function dedup(xs) preserving order.",
+            )
+        trajs = ep.trajectories()
         for t in trajs:
             t.reward = 1.0 if "return" in t.text else 0.0
         batch = grad.with_advantages([trajs], advantages.GroupStd())
@@ -146,11 +111,12 @@ def run_live(args: argparse.Namespace) -> None:
             fb = trainer.forward_backward(batch, loss=losses.PPO()).result()
             opt = trainer.optim_step(optim.AdamW(lr="auto", objective="rl")).result()
             print(f"step={opt.step} trajectories={len(trajs)} loss={fb.loss:.4f}")
+        ep.clear_sessions()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Capture external coding agent trajectories via snap.proxy().")
-    parser.add_argument("--dry-run", action="store_true", help="Run an offline loopback proxy smoke test.")
+    parser = argparse.ArgumentParser(description="Capture external coding agent trajectories via snap.endpoint().")
+    parser.add_argument("--dry-run", action="store_true", help="Run an offline smoke test.")
     parser.add_argument("--model", default="qwen/qwen3-8b")
     parser.add_argument("--episodes", type=int, default=4)
     parser.add_argument("--max-cost-usd", type=float, default=10.0)

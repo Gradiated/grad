@@ -510,35 +510,32 @@ class HarnessEnvironmentTests(unittest.TestCase):
             self.assertTrue(all(sb.closed for sb in provider.created))
 
     def test_captures_exact_tokens_from_snapshot_proxy(self) -> None:
-        class _FakeFuture:
-            def __init__(self, result: SampleResult) -> None:
-                self._result = result
-                self.op = {"usage": {"cost_usd": 0.002}}
+        from test_trainer_endpoint import FakeEndpointSnapshot
 
-            def result(self, timeout: float | None = None) -> SampleResult:
-                return self._result
-
-        class _FakeSnapshot:
-            seq = 7
-            label = "trn_fake@7"
-            trainer = types.SimpleNamespace(id="trn_fake", model="qwen/qwen3-8b")
-
-            def info(self) -> dict[str, Any]:
-                return {"label": self.label, "trainer_id": "trn_fake", "snapshot_seq": 7}
-
-            def turn(self, request: TurnRequest) -> TurnResult:
-                return TurnResult(message={"role": "assistant", "content": "42"}, text="42")
-
-            def sample(self, prompt: Any, **kwargs: Any) -> _FakeFuture:
-                smp = Sample(
-                    text="42",
-                    tokens=[101, 102],
-                    logprobs=[-0.1, -0.2],
-                    finish_reason="stop",
-                    parsed=True,
-                    message={"role": "assistant", "content": "42"},
+        snap = FakeEndpointSnapshot(
+            model="qwen/qwen3-8b",
+            seq=7,
+            trainer_id="trn_fake",
+            replies=[
+                SampleResult(
+                    results=[
+                        SampledPrompt(
+                            prompt_tokens=[1, 2, 3],
+                            samples=[
+                                Sample(
+                                    text="42",
+                                    tokens=[101, 102],
+                                    logprobs=[-0.1, -0.2],
+                                    finish_reason="stop",
+                                    parsed=True,
+                                    message={"role": "assistant", "content": "42"},
+                                )
+                            ],
+                        )
+                    ]
                 )
-                return _FakeFuture(SampleResult(results=[SampledPrompt(prompt_tokens=[1, 2, 3], samples=[smp])]))
+            ],
+        )
 
         def exec_agent(sb: _MemorySandbox, cmd: Any, env: Mapping[str, str] | None = None, **kwargs: Any) -> ExecResult:
             if cmd == "check":
@@ -549,7 +546,11 @@ class HarnessEnvironmentTests(unittest.TestCase):
                 data=json.dumps(
                     {"model": env["GRAD_MODEL"], "messages": [{"role": "user", "content": env["GRAD_PROMPT"]}]}
                 ).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {env['OPENAI_API_KEY']}"},
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {env['OPENAI_API_KEY']}",
+                    "X-Grad-Session": env["GRAD_SESSION_ID"],
+                },
             )
             with urllib.request.urlopen(req, timeout=5.0) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
@@ -558,7 +559,7 @@ class HarnessEnvironmentTests(unittest.TestCase):
 
         provider = _MemoryProvider(exec_handler=exec_agent)
         env = HarnessEnvironment(agent_cmd="agent", image="python:3.12-slim", provider=provider, verify_cmd="check")
-        traj = env.run_rollout(_FakeSnapshot(), Task(prompt="What is 6*7?", id="math1"))
+        traj = env.run_rollout(snap, Task(prompt="What is 6*7?", id="math1"))
         self.assertEqual(traj.finish_reason, "done")
         self.assertEqual(traj.reward, 1.0)
         self.assertEqual(len(traj.segments), 1)

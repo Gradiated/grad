@@ -10,7 +10,7 @@ group-scoped rubric functions) as a native :class:`grad.Environment` so it runs 
 For custom ``verifiers.v1`` environments that override ``rollout()`` / ``a_rollout()`` and drive
 their own multi-turn/tool/sandbox loop against an OpenAI-compatible client,
 :func:`run_verifiers_via_proxy` (and :meth:`VerifiersEnvironment.run_via_proxy`) runs them
-against a loopback :class:`grad.SnapshotProxy`, capturing exact token-aligned RL trajectories
+against a server-side :class:`grad.TrainerEndpoint`, capturing exact token-aligned RL trajectories
 and attaching both per-rollout and group-level rubric scores.
 
 ``verifiers`` is an optional extra (``pip install 'grad-sdk[verifiers]'``); importing this
@@ -38,9 +38,9 @@ import httpx
 
 from .. import _aio
 from ..environments import Action, Environment, Observation, tool_schema
-from ..proxy import SnapshotProxy
 from ..records import Task, Trajectory
 from ..rubrics import GroupScorer, Rubric, RubricItem, StatefulScorer, combine
+from ..trainers import TrainerEndpoint
 
 __all__ = [
     "VerifiersEnvironment",
@@ -894,7 +894,7 @@ class VerifiersEnvironment(Environment[_VerifiersHandle]):
         sampling_args: Mapping[str, Any] | None = None,
         client_factory: Callable[[str, str, dict[str, str]], Any] | None = None,
     ) -> list[list[Trajectory]]:
-        """Run custom ``vf_env.rollout()`` / ``a_rollout()`` loops via a loopback :class:`grad.SnapshotProxy`."""
+        """Run custom ``vf_env.rollout()`` / ``a_rollout()`` loops via a server-side :class:`grad.TrainerEndpoint`."""
         return run_verifiers_via_proxy(
             self,
             snapshot,
@@ -1200,9 +1200,9 @@ def _merge_rollout_result(raw_result: Any, state: dict[str, Any]) -> None:
 
 
 class VerifiersProxyRunner:
-    """Runs custom ``verifiers.v1`` ``rollout()`` / ``a_rollout()`` loops via a live :class:`grad.SnapshotProxy`.
+    """Runs custom ``verifiers.v1`` ``rollout()`` / ``a_rollout()`` loops via a server-side :class:`grad.TrainerEndpoint`.
 
-    Each rollout gets an isolated ``X-Grad-Session`` on the loopback proxy so multi-turn
+    Each rollout gets an isolated ``X-Grad-Session`` on the trainer endpoint so multi-turn
     extensions automatically use ``continue`` prompts and produce exact token-aligned
     :class:`grad.Trajectory` objects (with ``TokenSegment`` and ``sampling_logprobs``) scored
     by the environment's per-rollout and group-level rubrics.
@@ -1250,7 +1250,7 @@ class VerifiersProxyRunner:
 
     def _run_one(
         self,
-        proxy: SnapshotProxy,
+        endpoint: TrainerEndpoint | Any,
         rollout_fn: Callable[..., Any],
         is_async: bool,
         model_id: str,
@@ -1263,8 +1263,8 @@ class VerifiersProxyRunner:
         rollout_id = f"vf_{uuid.uuid4().hex[:16]}"
         session_id = rollout_id
         headers: dict[str, str] = {"X-Grad-Session": session_id}
-        if proxy._auth_token:
-            headers["Authorization"] = f"Bearer {proxy._auth_token}"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
 
         prompt_msgs = task.prompt_messages()
         info = dict(task.metadata)
@@ -1290,8 +1290,9 @@ class VerifiersProxyRunner:
             "example_id": task_index,
         }
 
+        openai_url = str(getattr(endpoint, "openai_base_url", None) or getattr(endpoint, "openai_url", ""))
         client = _make_proxy_client(
-            proxy.openai_url,
+            openai_url,
             api_key,
             headers,
             is_async=is_async,
@@ -1301,8 +1302,8 @@ class VerifiersProxyRunner:
             "client": client,
             "openai_client": client,
             "model": model_id,
-            "base_url": proxy.openai_url,
-            "openai_url": proxy.openai_url,
+            "base_url": openai_url,
+            "openai_url": openai_url,
             "api_key": api_key,
             "prompt": prompt_msgs,
             "messages": prompt_msgs,
@@ -1325,8 +1326,8 @@ class VerifiersProxyRunner:
             raw_result = _invoke_kw(rollout_fn, available)
             _merge_rollout_result(raw_result, state)
 
-            captured = proxy.trajectories(session_id=session_id)
-            proxy.reset_trajectories(session_id=session_id)
+            captured = endpoint.trajectories(session_id)
+            endpoint.clear_sessions(session_id)
             reset_done = True
             if captured:
                 traj = captured[-1]
@@ -1334,7 +1335,7 @@ class VerifiersProxyRunner:
                 traj = Trajectory(
                     messages=prompt_msgs + list(state.get("completion") or []),
                     finish_reason="error",
-                    error="verifiers rollout made no proxy requests",
+                    error="verifiers rollout made no endpoint requests",
                 )
 
             traj.task_id = task.id or f"vf_{task_index}"
@@ -1391,7 +1392,7 @@ class VerifiersProxyRunner:
         finally:
             if not reset_done:
                 with contextlib.suppress(Exception):
-                    proxy.reset_trajectories(session_id=session_id)
+                    endpoint.clear_sessions(session_id)
             _close_proxy_client(client)
 
     def run(
@@ -1401,7 +1402,7 @@ class VerifiersProxyRunner:
         *,
         group_size: int = 1,
     ) -> list[list[Trajectory]]:
-        """Execute ``group_size`` rollouts per task through ``snapshot``'s loopback proxy and return grouped trajectories."""
+        """Execute ``group_size`` rollouts per task through ``snapshot``'s server-side endpoint and return grouped trajectories."""
         if isinstance(group_size, bool) or group_size < 1:
             raise ValueError(f"group_size must be at least 1, got {group_size!r}.")
         raw_tasks = self._env.tasks if tasks is None else tasks
@@ -1412,20 +1413,26 @@ class VerifiersProxyRunner:
         rollout_fn = self._rollout_method()
         is_async = _is_async_callable(rollout_fn)
 
-        proxy_kwargs: dict[str, Any] = {
-            "thinking": self.thinking,
-            "preserve_thinking": self.preserve_thinking,
-            "default_max_tokens": self.max_tokens,
-        }
-        proxy_fn = getattr(snapshot, "proxy", None)
-        proxy_ctx: SnapshotProxy = proxy_fn(**proxy_kwargs) if callable(proxy_fn) else SnapshotProxy(snapshot, **proxy_kwargs)
+        endpoint_fn = getattr(snapshot, "endpoint", None)
+        if isinstance(snapshot, TrainerEndpoint):
+            endpoint_ctx: Any = contextlib.nullcontext(snapshot)
+        elif callable(endpoint_fn):
+            endpoint_ctx = endpoint_fn(
+                thinking=self.thinking,
+                preserve_thinking=self.preserve_thinking,
+            )
+        else:
+            raise TypeError(
+                f"Expected a grad.Snapshot, grad.Trainer, grad.SamplingClient, or grad.TrainerEndpoint, got {type(snapshot).__name__}."
+            )
 
         work = [(t_idx, s_idx) for t_idx in range(len(task_list)) for s_idx in range(group_size)]
         results: dict[tuple[int, int], Trajectory] = {}
 
-        with proxy_ctx as proxy:
-            model_id = self.model or proxy._default_model_id()
-            api_key = proxy._auth_token or "grad-proxy"
+        with endpoint_ctx as endpoint:
+            trainer_obj = getattr(endpoint, "trainer", None) or getattr(snapshot, "trainer", snapshot)
+            model_id = self.model or str(getattr(trainer_obj, "model", None) or getattr(snapshot, "model", None) or "grad")
+            api_key = str(getattr(endpoint, "api_key", "") or "")
             sampling_args: dict[str, Any] = {
                 "max_tokens": self.max_tokens,
                 "temperature": self.temperature,
@@ -1440,7 +1447,7 @@ class VerifiersProxyRunner:
                     fut_map = {
                         pool.submit(
                             self._run_one,
-                            proxy,
+                            endpoint,
                             rollout_fn,
                             is_async,
                             model_id,
@@ -1462,7 +1469,7 @@ class VerifiersProxyRunner:
             else:
                 for t_idx, s_idx in work:
                     results[(t_idx, s_idx)] = self._run_one(
-                        proxy,
+                        endpoint,
                         rollout_fn,
                         is_async,
                         model_id,
@@ -1499,7 +1506,7 @@ def run_verifiers_via_proxy(
     sampling_args: Mapping[str, Any] | None = None,
     client_factory: Callable[[str, str, dict[str, str]], Any] | None = None,
 ) -> list[list[Trajectory]]:
-    """Run a custom ``verifiers.v1`` ``rollout()`` / ``a_rollout()`` loop against a live :class:`grad.SnapshotProxy`.
+    """Run a custom ``verifiers.v1`` ``rollout()`` / ``a_rollout()`` loop against a server-side :class:`grad.TrainerEndpoint`.
 
     Accepts a raw ``verifiers.v1`` environment or a :class:`VerifiersEnvironment`, plus a
     :class:`grad.Snapshot`, :class:`grad.Trainer`, or :class:`grad.SamplingClient`. Captures

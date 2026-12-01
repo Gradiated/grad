@@ -1481,3 +1481,116 @@ export const ParkResponseSchema = z
     }),
   })
   .openapi("TrainerParkResponse");
+
+// -- server-side OpenAI / Anthropic sampling endpoint & session trajectories --
+
+export const CreateTrainerEndpointTokenRequestSchema = z
+  .strictObject({
+    snapshot_seq: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_TRAINER_SEQ)
+      .optional()
+      .openapi({
+        description:
+          "Optional snapshot seq to bind this token to. When set, the token can only sample from that snapshot.",
+      }),
+    ttl_s: z.number().int().min(60).max(86_400).default(3600).openapi({
+      description:
+        "Token lifetime in seconds (60..86400, default 3600). Automatically invalid once the trainer closes.",
+    }),
+    thinking: z.enum(["auto", "on", "off"]).default("auto").openapi({
+      description:
+        "Default thinking mode applied to OpenAI/Anthropic requests authenticated with this token.",
+    }),
+    preserve_thinking: z.boolean().default(false).openapi({
+      description:
+        "Default preserve_thinking flag applied to multi-turn continuations authenticated with this token.",
+    }),
+  })
+  .openapi("CreateTrainerEndpointTokenRequest");
+export type CreateTrainerEndpointTokenRequest = z.infer<
+  typeof CreateTrainerEndpointTokenRequestSchema
+>;
+
+export const TrainerEndpointTokenResponseSchema = z
+  .object({
+    token: z.string().min(1).openapi({
+      description:
+        "Short-lived bearer / x-api-key token scoped strictly to OpenAI/Anthropic sampling on this trainer (and optional snapshot).",
+    }),
+    expires_at: IsoTimestampSchema,
+    trainer_id: z.string().min(1),
+    snapshot_seq: nullable(z.number().int().min(1)),
+    openai_base_url: z.string().min(1).openapi({
+      description:
+        "OpenAI-compatible base URL (pass as OPENAI_BASE_URL; SDK appends /chat/completions).",
+    }),
+    anthropic_base_url: z.string().min(1).openapi({
+      description:
+        "Anthropic-compatible base URL (pass as ANTHROPIC_BASE_URL; SDK appends /v1/messages).",
+    }),
+  })
+  .openapi("TrainerEndpointTokenResponse");
+export type TrainerEndpointTokenResponse = z.infer<
+  typeof TrainerEndpointTokenResponseSchema
+>;
+
+export const TrainerSessionSegmentSchema = z
+  .object({
+    tokens: TensorSchema,
+    weights: TensorSchema,
+    sampling_logprobs: TensorSchema,
+    turn_ids: TensorSchema,
+    media: z.array(MediaItemSchema).optional(),
+  })
+  .openapi("TrainerSessionSegment", {
+    description:
+      "One contiguous token segment captured on the trainer's OpenAI/Anthropic sampling endpoint.",
+  });
+export type TrainerSessionSegment = z.infer<typeof TrainerSessionSegmentSchema>;
+
+export const TrainerSessionTrajectorySchema = z
+  .object({
+    rollout_id: z.string().min(1),
+    session_id: z.string().min(1),
+    messages: z.array(z.record(z.string(), z.unknown())),
+    tools: nullable(ToolsSchema).optional(),
+    segments: z.array(TrainerSessionSegmentSchema),
+    turns: z.number().int().min(0),
+    finish_reason: z.string(),
+    policy: z.record(z.string(), z.unknown()),
+    sampling: z.record(z.string(), z.unknown()),
+    usage: z.object({
+      prompt_tokens: z.number().int().min(0),
+      completion_tokens: z.number().int().min(0),
+      cost_usd: z.number().min(0),
+    }),
+    metrics: z.record(z.string(), z.number()),
+  })
+  .openapi("TrainerSessionTrajectory", {
+    description:
+      "Token-aligned trajectory captured automatically from OpenAI/Anthropic endpoint turns for a trainer session.",
+  });
+export type TrainerSessionTrajectory = z.infer<
+  typeof TrainerSessionTrajectorySchema
+>;
+
+export const TrainerSessionsResponseSchema = z
+  .object({
+    data: z.array(TrainerSessionTrajectorySchema),
+  })
+  .openapi("TrainerSessionsResponse");
+export type TrainerSessionsResponse = z.infer<
+  typeof TrainerSessionsResponseSchema
+>;
+
+export const ClearTrainerSessionsResponseSchema = z
+  .object({
+    cleared: z.number().int().min(0),
+  })
+  .openapi("ClearTrainerSessionsResponse");
+export type ClearTrainerSessionsResponse = z.infer<
+  typeof ClearTrainerSessionsResponseSchema
+>;

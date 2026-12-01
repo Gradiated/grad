@@ -389,6 +389,7 @@ export interface TrainerService {
     entries: StreamEntry[];
     op: TrainerOp | null;
     terminal: boolean;
+    busError?: boolean;
   }>;
   /** Worker: appends streaming delta chunks for a running op. */
   postOpChunks(
@@ -670,7 +671,10 @@ export const createTrainerService = (
     tokenizer: t.info
       ? { repo: t.info.tokenizer_repo, revision: t.info.tokenizer_revision }
       : null,
-    template_revision: t.info?.template_revision ?? null,
+    template_revision:
+      t.info?.template_revision ??
+      catalog.find(t.model)?.template_revision ??
+      null,
     stop_token_ids: t.info?.stop_token_ids ?? null,
     queue_message: queueMessage,
     from_artifact: t.from_artifact_id,
@@ -1745,17 +1749,37 @@ export const createTrainerService = (
       const terminal = op.status === "done" || op.status === "failed";
       let entries: StreamEntry[] = [];
       try {
-        entries = await opStreamBus.read(
-          opId,
-          afterId,
-          terminal ? 0 : timeoutMs,
-          signal,
-        );
+        if (terminal) {
+          entries = await opStreamBus.read(opId, afterId, 0, signal);
+          if (entries.length === 0 && timeoutMs > 0) {
+            const finishedAtMs = op.finished_at
+              ? Date.parse(op.finished_at)
+              : Number.NaN;
+            const recentlyFinished =
+              !Number.isFinite(finishedAtMs) ||
+              clock.now().getTime() - finishedAtMs <= 5_000;
+            if (recentlyFinished) {
+              entries = await opStreamBus.read(
+                opId,
+                afterId,
+                Math.min(timeoutMs, 300),
+                signal,
+              );
+            }
+          }
+        } else {
+          entries = await opStreamBus.read(opId, afterId, timeoutMs, signal);
+        }
       } catch (error) {
         if (signal?.aborted) return { entries: [], op: null, terminal: false };
         log("warn", "op-stream read failed", { error, job_id: t.id });
         if (terminal) {
-          return { entries: [], op: await publicOp(op), terminal: true };
+          return {
+            entries: [],
+            op: await publicOp(op),
+            terminal: true,
+            busError: true,
+          };
         }
         const waitMs = Math.min(Math.max(timeoutMs, 0), 250);
         if (waitMs > 0) {
@@ -2389,8 +2413,8 @@ export const createTrainerService = (
       });
       if (!finished && resultKey) await deleteQuietly([resultKey]);
       if (finished) {
-        await deleteQuietly([finished.request_key]);
         await notifyStreamEof(opId, id);
+        await deleteQuietly([finished.request_key]);
       }
 
       return { accepted: finished !== null };
@@ -2578,8 +2602,8 @@ export const createTrainerService = (
       });
       if (!finished && resultKey) await deleteQuietly([resultKey]);
       if (finished) {
-        await deleteQuietly([finished.request_key, ...sampleKeys]);
         if (op.type === "sample") await notifyStreamEof(op.id, id);
+        await deleteQuietly([finished.request_key, ...sampleKeys]);
       }
 
       return { accepted: finished !== null };

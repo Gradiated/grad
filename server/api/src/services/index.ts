@@ -28,6 +28,10 @@ import { createMediaService, type MediaService } from "./media.js";
 import type { OpStreamBus } from "./op-stream-bus.js";
 import { createRunLifecycle, type RunLifecycle } from "./runs.js";
 import {
+  createTrainerEndpointService,
+  type TrainerEndpointService,
+} from "./trainer-endpoint.js";
+import {
   createTrainerSignals,
   type TrainerSignals,
 } from "./trainer-signals.js";
@@ -51,6 +55,7 @@ export interface Services {
   artifactImports: ArtifactImportService;
   runs: RunLifecycle;
   trainers: TrainerService;
+  trainerEndpoint: TrainerEndpointService;
   media: MediaService;
   /** The replica's trainer long-poll wake-ups (one LISTEN). */
   trainerSignals: TrainerSignals;
@@ -122,6 +127,10 @@ export const createServices = (deps: AppDependencies): Services => {
     opStreamBus,
     cacheBackend: ephemeral.cache,
   });
+  const trainerEndpoint = createTrainerEndpointService(deps, {
+    trainers,
+    cacheBackend: ephemeral.cache,
+  });
   const media = createMediaService(deps);
   const queue = createJobQueue(deps, {
     train: runs.handler,
@@ -186,6 +195,7 @@ export const createServices = (deps: AppDependencies): Services => {
     artifactImports,
     runs,
     trainers,
+    trainerEndpoint,
     media,
     trainerSignals,
     opStreamBus,

@@ -272,3 +272,97 @@ async fn train_multimodal_projector_create_and_resume_guard() {
     let wire = serde_json::to_value(&adapter_spec).unwrap();
     assert_eq!(wire["train_multimodal_projector"], true);
 }
+
+#[tokio::test]
+async fn trainer_endpoint_and_session_trajectories() {
+    let tid = "trn_ep_rs";
+    let srv = MockServer::start(move |req| match (req.method.as_str(), req.path()) {
+        ("POST", "/v1/trainers") => Reply::json(
+            202,
+            json!({
+                "id": tid,
+                "name": "ep",
+                "model": "test/tiny-qwen3",
+                "mode": "train",
+                "modalities": ["text"],
+                "adapter": { "kind": "lora", "rank": 32, "alpha": 32 },
+                "status": "ready",
+                "step": 0,
+                "next_seq": 1,
+                "pending_ops": 0,
+                "closing": false,
+                "max_cost_usd": 5.0,
+                "reserved_cost_usd": 0.0,
+                "price_per_million_tokens": 1.0,
+                "idle_timeout_s": 300,
+                "max_seq_len": 32768
+            }),
+        ),
+        ("POST", "/v1/trainers/trn_ep_rs/endpoint-tokens") => Reply::json(
+            201,
+            json!({
+                "token": "grad_ep_rs_token",
+                "expires_at": "2026-12-02T00:00:00Z",
+                "trainer_id": tid,
+                "snapshot_seq": null,
+                "openai_base_url": "/v1/trainers/trn_ep_rs/openai/v1",
+                "anthropic_base_url": "/v1/trainers/trn_ep_rs/anthropic"
+            }),
+        ),
+        ("GET", "/v1/trainers/trn_ep_rs/sessions/ep-1/trajectories") => Reply::json(
+            200,
+            json!({
+                "data": [{
+                    "rollout_id": "ep-1",
+                    "session_id": "ep-1",
+                    "messages": [
+                        { "role": "user", "content": "hi" },
+                        { "role": "assistant", "content": "hello" }
+                    ],
+                    "segments": [{
+                        "tokens": grad::int32_tensor(&[1, 2, 10]),
+                        "weights": grad::float32_tensor(&[0.0, 0.0, 1.0]),
+                        "sampling_logprobs": grad::float32_tensor(&[0.0, 0.0, -0.25]),
+                        "turn_ids": grad::int32_tensor(&[-1, -1, 0])
+                    }],
+                    "turns": 1,
+                    "finish_reason": "done",
+                    "policy": { "trainer_id": tid },
+                    "sampling": { "temperature": 0.7 },
+                    "usage": { "prompt_tokens": 2, "completion_tokens": 1, "cost_usd": 0.001 },
+                    "metrics": { "resets": 0.0 }
+                }]
+            }),
+        ),
+        ("DELETE", "/v1/trainers/trn_ep_rs/sessions/ep-1") => {
+            Reply::json(200, json!({ "cleared": 1 }))
+        }
+        _ => Reply::json(404, json!({ "detail": "not found" })),
+    });
+
+    let c = client(&srv.url);
+    let trainer = c
+        .trainers()
+        .create("test/tiny-qwen3", &TrainerOptions::new(5.0))
+        .await
+        .unwrap();
+    let ep = trainer
+        .endpoint(&grad::EndpointOptions {
+            ttl_s: Some(900),
+            thinking: Some("on".into()),
+            preserve_thinking: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ep.api_key, "grad_ep_rs_token");
+    assert!(ep.openai_base_url.ends_with("/v1/trainers/trn_ep_rs/openai/v1"));
+    assert!(ep.anthropic_base_url.ends_with("/v1/trainers/trn_ep_rs/anthropic"));
+
+    let trajs = trainer.trajectories(Some("ep-1")).await.unwrap();
+    assert_eq!(trajs.len(), 1);
+    assert_eq!(trajs[0].segments[0].tokens, vec![1, 2, 10]);
+    assert_eq!(trajs[0].segments[0].weights, vec![0.0, 0.0, 1.0]);
+    assert_eq!(trajs[0].segments[0].turn_ids, vec![-1, -1, 0]);
+    assert_eq!(trainer.clear_sessions(Some("ep-1")).await.unwrap(), 1);
+}

@@ -439,6 +439,16 @@ const (
 	CispoLossTypeCispo CispoLossType = "cispo"
 )
 
+// ClearTrainerSessionsParams holds the query and header parameters of ClearTrainerSessions.
+type ClearTrainerSessionsParams struct {
+	Session *string
+}
+
+// ClearTrainerSessionsResponse is generated from the OpenAPI schema.
+type ClearTrainerSessionsResponse struct {
+	Cleared int `json:"cleared"`
+}
+
 // ClientEvalOutputInput is generated from the OpenAPI schema.
 type ClientEvalOutputInput struct {
 	Model          string                      `json:"model"`
@@ -574,6 +584,28 @@ type CreateSourceRequest struct {
 	// VersionInterval Seconds between the dataset versions scheduled syncs commit (default 900). A scheduled sync may fetch every minute; its parts wait, staged, until the interval has passed or enough records are waiting, so a busy source doesn't add a version a minute. 0: every sync commits. Manual and full syncs always commit, and so does removing the schedule or the source, or the source pausing.
 	VersionInterval *int `json:"version_interval,omitempty"`
 }
+
+// CreateTrainerEndpointTokenRequest is generated from the OpenAPI schema.
+type CreateTrainerEndpointTokenRequest struct {
+	// SnapshotSeq Optional snapshot seq to bind this token to. When set, the token can only sample from that snapshot.
+	SnapshotSeq *int `json:"snapshot_seq,omitempty"`
+	// TTLS Token lifetime in seconds (60..86400, default 3600). Automatically invalid once the trainer closes.
+	TTLS *int `json:"ttl_s,omitempty"`
+	// Thinking Default thinking mode applied to OpenAI/Anthropic requests authenticated with this token.
+	Thinking *CreateTrainerEndpointTokenRequestThinking `json:"thinking,omitempty"`
+	// PreserveThinking Default preserve_thinking flag applied to multi-turn continuations authenticated with this token.
+	PreserveThinking *bool `json:"preserve_thinking,omitempty"`
+}
+
+// CreateTrainerEndpointTokenRequestThinking Default thinking mode applied to OpenAI/Anthropic requests authenticated with this token.
+type CreateTrainerEndpointTokenRequestThinking string
+
+// Values of CreateTrainerEndpointTokenRequestThinking.
+const (
+	CreateTrainerEndpointTokenRequestThinkingAuto CreateTrainerEndpointTokenRequestThinking = "auto"
+	CreateTrainerEndpointTokenRequestThinkingOn   CreateTrainerEndpointTokenRequestThinking = "on"
+	CreateTrainerEndpointTokenRequestThinkingOff  CreateTrainerEndpointTokenRequestThinking = "off"
+)
 
 // CreateTrainerRequest is generated from the OpenAPI schema.
 type CreateTrainerRequest struct {
@@ -2056,6 +2088,11 @@ type ListTrainerOpsResponse struct {
 	Data []TrainerOp `json:"data"`
 	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
 	NextCursor *string `json:"next_cursor"`
+}
+
+// ListTrainerSessionTrajectoriesParams holds the query and header parameters of ListTrainerSessionTrajectories.
+type ListTrainerSessionTrajectoriesParams struct {
+	Session *string
 }
 
 // ListTrainerSnapshotsResponse is generated from the OpenAPI schema.
@@ -4130,6 +4167,19 @@ const (
 	TrainerAdapterTypeKindLora TrainerAdapterTypeKind = "lora"
 )
 
+// TrainerEndpointTokenResponse is generated from the OpenAPI schema.
+type TrainerEndpointTokenResponse struct {
+	// Token Short-lived bearer / x-api-key token scoped strictly to OpenAI/Anthropic sampling on this trainer (and optional snapshot).
+	Token       string `json:"token"`
+	ExpiresAt   string `json:"expires_at"`
+	TrainerID   string `json:"trainer_id"`
+	SnapshotSeq *int   `json:"snapshot_seq"`
+	// OpenaiBaseURL OpenAI-compatible base URL (pass as OPENAI_BASE_URL; SDK appends /chat/completions).
+	OpenaiBaseURL string `json:"openai_base_url"`
+	// AnthropicBaseURL Anthropic-compatible base URL (pass as ANTHROPIC_BASE_URL; SDK appends /v1/messages).
+	AnthropicBaseURL string `json:"anthropic_base_url"`
+}
+
 // TrainerExportRequest is generated from the OpenAPI schema.
 type TrainerExportRequest struct {
 	// Seq This op's place in the trainer's order: the trainer's `next_seq`, then one more per op. A resend of the same seq and body returns the op it created; any other seq is 409 `seq_conflict`.
@@ -4457,6 +4507,42 @@ const (
 type TrainerSampleQueue struct {
 	Queued  int `json:"queued"`
 	Running int `json:"running"`
+}
+
+// TrainerSessionSegment One contiguous token segment captured on the trainer's OpenAI/Anthropic sampling endpoint.
+type TrainerSessionSegment struct {
+	Tokens           Tensor      `json:"tokens"`
+	Weights          Tensor      `json:"weights"`
+	SamplingLogprobs Tensor      `json:"sampling_logprobs"`
+	TurnIDs          Tensor      `json:"turn_ids"`
+	Media            []MediaItem `json:"media,omitzero"`
+}
+
+// TrainerSessionTrajectory Token-aligned trajectory captured automatically from OpenAI/Anthropic endpoint turns for a trainer session.
+type TrainerSessionTrajectory struct {
+	RolloutID    string                        `json:"rollout_id"`
+	SessionID    string                        `json:"session_id"`
+	Messages     []map[string]any              `json:"messages"`
+	Tools        []map[string]any              `json:"tools,omitzero"`
+	Segments     []TrainerSessionSegment       `json:"segments"`
+	Turns        int                           `json:"turns"`
+	FinishReason string                        `json:"finish_reason"`
+	Policy       map[string]any                `json:"policy"`
+	Sampling     map[string]any                `json:"sampling"`
+	Usage        TrainerSessionTrajectoryUsage `json:"usage"`
+	Metrics      map[string]float64            `json:"metrics"`
+}
+
+// TrainerSessionTrajectoryUsage is generated from the OpenAPI schema.
+type TrainerSessionTrajectoryUsage struct {
+	PromptTokens     int     `json:"prompt_tokens"`
+	CompletionTokens int     `json:"completion_tokens"`
+	CostUSD          float64 `json:"cost_usd"`
+}
+
+// TrainerSessionsResponse is generated from the OpenAPI schema.
+type TrainerSessionsResponse struct {
+	Data []TrainerSessionTrajectory `json:"data"`
 }
 
 // TrainerStatus queued (waiting for a GPU), loading (a worker is loading the base and adapter), ready (running ops), parked (idle: its state is saved and no GPU is held; the next op resumes it), closed, failed (see `error`).

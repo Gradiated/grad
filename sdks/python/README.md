@@ -96,7 +96,7 @@ with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
 
 - **Built-in losses:** `CrossEntropy`, `Linear`, `PPO`, `StableReinforce`, `ImportanceSampling`, `CISPO`, and `DRO`.
 - **Sampling & streaming:** use `trainer.sample_stream(...)` for token-by-token SSE deltas, `trainer.snapshot()` for frozen concurrent rollouts, and `client.open_sampler(model=...)` for a sample-only session with adapter hot-swap.
-- **RL environments & distillation:** pair a trainer with `grad.environments.Tools`, `grad.MCP`, `grad.ContextCompactor`, `snap.proxy()` (`SnapshotProxy`), and `grad.distillation` (`OnPolicyDistiller`, `PromptDistiller`, `SelfDistiller`). See [docs/ENVIRONMENTS.md](../../docs/ENVIRONMENTS.md) and [`examples/README.md`](../../examples/README.md).
+- **RL environments & distillation:** pair a trainer with `grad.environments.Tools`, `grad.MCP`, `grad.ContextCompactor`, `snap.endpoint()` (`TrainerEndpoint`), and `grad.distillation` (`OnPolicyDistiller`, `PromptDistiller`, `SelfDistiller`). See [docs/ENVIRONMENTS.md](../../docs/ENVIRONMENTS.md) and [`examples/README.md`](../../examples/README.md).
 - **Context manager cleanup:** exiting the `with` block drains queued ops, saves the final checkpoint (`trainer.last_checkpoint`), and releases the GPU; exiting on an exception aborts pending ops.
 
 ### Custom losses (`grad-sdk[torch]`)

@@ -121,6 +121,8 @@ export {
   type AdamWInput,
   type ContinuePrompt,
   type DatumInput,
+  type DecodedSessionSegment,
+  type DecodedSessionTrajectory,
   type ExportOutput,
   type FloatArray,
   type ForwardBackwardOutput,
@@ -142,6 +144,8 @@ export {
   type StepResult,
   type TokenArray,
   type TokenDatum,
+  type TrainerEndpoint,
+  type TrainerEndpointOptions,
   type TrainerOptions,
 } from "./resources/trainers.js";
 export {

@@ -29,7 +29,6 @@ from grad import (
     TrainerOpError,
 )
 from grad.media import extract_media, image_part
-from grad.proxy import SnapshotProxy
 from grad.trainers import Future, Sample, SampledPrompt, SampleResult
 
 TINY_PNG = bytes.fromhex(
@@ -265,102 +264,7 @@ class SampleStreamAndHotSwapTests(unittest.TestCase):
             client.close()
 
 
-class ProxyLiveStreamingTests(unittest.TestCase):
-    def test_proxy_live_sse_openai_and_anthropic_with_trajectory_capture(self) -> None:
-        class _StreamingSnapshot:
-            seq = 3
-            trainer = mock.Mock(id="trn_live", model="qwen/qwen3-8b")
-            label = "trn_live@0"
-
-            def info(self) -> dict[str, Any]:
-                return {"label": self.label, "trainer_id": self.trainer.id, "snapshot_seq": self.seq, "step": 0}
-
-            def release(self) -> None:
-                return None
-
-            def sample_stream(self, prompts: Any, **kwargs: Any) -> Any:
-                sample = Sample(
-                    tokens=[10, 11, 12],
-                    logprobs=[-0.1, -0.2, -0.05],
-                    text="Hello world",
-                    finish_reason="stop",
-                    message={"role": "assistant", "content": "Hello world"},
-                    parsed=True,
-                )
-                sr = SampleResult(
-                    results=[SampledPrompt(prompt_tokens=[1, 2, 3], samples=[sample], reset=False)]
-                )
-                fut: Any = mock.Mock()
-                fut.op = {"usage": {"cost_usd": 0.002}}
-
-                class _FakeStream:
-                    future = fut
-
-                    def __enter__(self) -> _FakeStream:
-                        return self
-
-                    def __exit__(self, *_: object) -> None:
-                        return None
-
-                    def __iter__(self) -> Any:
-                        yield SampleDelta(index=0, text="Hello", tokens=[10, 11], logprobs=[-0.1, -0.2], seq=1)
-                        yield SampleDelta(index=0, text=" world", tokens=[12], logprobs=[-0.05], done=True, seq=2)
-
-                    def result(self, timeout: float | None = None) -> SampleResult:
-                        return sr
-
-                return _FakeStream()
-
-        snap: Any = _StreamingSnapshot()
-        with SnapshotProxy(snap) as proxy:
-            # 1. OpenAI live SSE
-            r_oai = httpx.post(
-                f"{proxy.openai_url}/chat/completions",
-                json={
-                    "model": "qwen/qwen3-8b",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "stream": True,
-                },
-                headers={"X-Grad-Session-Id": "sess-oai"},
-            )
-            self.assertEqual(r_oai.status_code, 200)
-            oai_chunks = [
-                json.loads(line[6:])
-                for line in r_oai.text.splitlines()
-                if line.startswith("data: ") and line != "data: [DONE]"
-            ]
-            oai_text = "".join(c["choices"][0]["delta"].get("content", "") for c in oai_chunks)
-            self.assertEqual(oai_text, "Hello world")
-            self.assertIn("data: [DONE]", r_oai.text)
-
-            # 2. Anthropic live SSE
-            r_ant = httpx.post(
-                f"{proxy.anthropic_url}/v1/messages",
-                json={
-                    "model": "qwen/qwen3-8b",
-                    "max_tokens": 16,
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "stream": True,
-                },
-                headers={"X-Grad-Session-Id": "sess-ant"},
-            )
-            self.assertEqual(r_ant.status_code, 200)
-            ant_deltas = [
-                json.loads(line[6:])["delta"]["text"]
-                for line in r_ant.text.splitlines()
-                if line.startswith("data: ") and json.loads(line[6:]).get("type") == "content_block_delta"
-            ]
-            self.assertEqual(ant_deltas, ["Hello", " world"])
-
-            # 3. Trajectories captured exact tokens + sampling_logprobs!
-            trajs = proxy.trajectories()
-            self.assertEqual(len(trajs), 2)
-            for traj in trajs:
-                self.assertEqual(len(traj.segments), 1)
-                seg = traj.segments[0]
-                self.assertEqual(list(seg.tokens), [1, 2, 3, 10, 11, 12])
-                self.assertEqual(list(seg.sampling_logprobs), [0.0, 0.0, 0.0, -0.1, -0.2, -0.05])
-
+class StreamAndMediaRegressionTests(unittest.TestCase):
     def test_p11_r1_valkey_stream_id_reconnect_and_flat_error_and_upload_idempotency(self) -> None:
         # 1. Valkey Stream ID reconnect sends exact Last-Event-ID and deduplicates replayed entries
         op_id = "op_valkey1"
@@ -478,83 +382,6 @@ class ProxyLiveStreamingTests(unittest.TestCase):
             self.assertEqual(upload_posts["n"], 2)
         finally:
             client_m.close()
-
-    def test_p11_r1_proxy_live_sse_zero_delta_anthropic_and_multi_choice_openai(self) -> None:
-        class _ZeroDeltaAndMultiSnapshot:
-            seq = 5
-            trainer = mock.Mock(id="trn_z", model="qwen/qwen3-8b")
-            label = "trn_z@0"
-
-            def info(self) -> dict[str, Any]:
-                return {"label": self.label, "trainer_id": self.trainer.id, "snapshot_seq": self.seq, "step": 0}
-
-            def release(self) -> None:
-                return None
-
-            def sample_stream(self, prompts: Any, **kwargs: Any) -> Any:
-                n = int(kwargs.get("num_samples", 1))
-                samples = [
-                    Sample(
-                        tokens=[10 + i],
-                        logprobs=[-0.1],
-                        text=f"ans-{i}",
-                        finish_reason="stop",
-                        message={"role": "assistant", "content": f"ans-{i}", "reasoning_content": f"think-{i}"},
-                        parsed=True,
-                    )
-                    for i in range(n)
-                ]
-                sr = SampleResult(results=[SampledPrompt(prompt_tokens=[1, 2], samples=samples, reset=False)])
-                fut: Any = mock.Mock()
-                fut.op = {"usage": {"cost_usd": 0.001}}
-
-                class _Stream:
-                    future = fut
-
-                    def __enter__(self) -> _Stream:
-                        return self
-
-                    def __exit__(self, *_: object) -> None:
-                        return None
-
-                    def __iter__(self) -> Any:
-                        # For n==2, emit delta ONLY for choice 0; for n==1 (Anthropic), emit ZERO deltas!
-                        if n == 2:
-                            yield SampleDelta(index=0, text="ans-0", tokens=[10], logprobs=[-0.1], done=True, seq=1)
-                        return
-
-                    def result(self, timeout: float | None = None) -> SampleResult:
-                        return sr
-
-                return _Stream()
-
-        snap: Any = _ZeroDeltaAndMultiSnapshot()
-        with SnapshotProxy(snap) as proxy:
-            # Anthropic with zero live deltas must still emit thinking + text blocks (not empty!)
-            r_ant = httpx.post(
-                f"{proxy.anthropic_url}/v1/messages",
-                json={"model": "qwen/qwen3-8b", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}], "stream": True},
-                headers={"X-Grad-Session": "s-ant-zero"},
-            )
-            self.assertEqual(r_ant.status_code, 200)
-            events = [json.loads(line[6:]) for line in r_ant.text.splitlines() if line.startswith("data: ")]
-            thinking_deltas = [e["delta"]["thinking"] for e in events if e.get("type") == "content_block_delta" and e["delta"]["type"] == "thinking_delta"]
-            text_deltas = [e["delta"]["text"] for e in events if e.get("type") == "content_block_delta" and e["delta"]["type"] == "text_delta"]
-            self.assertEqual(thinking_deltas, ["think-0"])
-            self.assertEqual(text_deltas, ["ans-0"])
-
-            # OpenAI with n=2 where only choice 0 streamed deltas must still emit choice 1's reasoning & content
-            r_oai = httpx.post(
-                f"{proxy.openai_url}/chat/completions",
-                json={"model": "qwen/qwen3-8b", "n": 2, "messages": [{"role": "user", "content": "hi"}], "stream": True},
-                headers={"X-Grad-Session": "s-oai-n2"},
-            )
-            self.assertEqual(r_oai.status_code, 200)
-            chunks = [json.loads(line[6:]) for line in r_oai.text.splitlines() if line.startswith("data: ") and line != "data: [DONE]"]
-            c1_content = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"][0]["index"] == 1)
-            c1_reason = "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in chunks if c["choices"][0]["index"] == 1)
-            self.assertEqual(c1_content, "ans-1")
-            self.assertEqual(c1_reason, "think-1")
 
 
 if __name__ == "__main__":

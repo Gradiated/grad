@@ -369,4 +369,101 @@ describe("p11 Wave 1B TypeScript SDK: media, streaming, hot-swap weights", () =>
     expect(deltas.map((d) => d.text)).toEqual(["Hel", "lo"]);
     expect((await stream.result()).results[0]!.samples[0]!.text).toBe("Hello");
   });
+
+  it("mints scoped trainer/snapshot endpoints and decodes session trajectories", async () => {
+    const tid = "trn_ep_ts";
+    let tokenBody: Record<string, unknown> | undefined;
+    const trajectories = [
+      {
+        rollout_id: "ep-1",
+        session_id: "ep-1",
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "assistant", content: "hello" },
+        ],
+        segments: [
+          {
+            tokens: i32([1, 2, 10, 11]),
+            weights: f32([0, 0, 1, 1]),
+            sampling_logprobs: f32([0, 0, -0.25, -0.5]),
+            turn_ids: i32([-1, -1, 0, 0]),
+          },
+        ],
+        turns: 1,
+        finish_reason: "done",
+        policy: { trainer_id: tid, snapshot_seq: 1 },
+        sampling: { temperature: 0.7 },
+        usage: { prompt_tokens: 2, completion_tokens: 2, cost_usd: 0.001 },
+        metrics: { resets: 0, compaction_resets: 0, template_resets: 0 },
+      },
+    ];
+
+    const client = new Grad({
+      apiKey: "test",
+      baseURL: "http://127.0.0.1:9999",
+      fetch: async (input, init) => {
+        const url = new URL(typeof input === "string" ? input : input.toString());
+        if (init?.method === "POST" && url.pathname === "/v1/trainers") {
+          return new Response(
+            JSON.stringify({
+              id: tid,
+              name: "ep",
+              model: "test/tiny-qwen3",
+              modalities: ["text"],
+              mode: "train",
+              adapter: { kind: "lora", rank: 32, alpha: 32 },
+              status: "ready",
+              step: 0,
+              next_seq: 1,
+              pending_ops: 0,
+              closing: false,
+              max_snapshots: 4,
+              snapshot_ttl_s: 600,
+              max_cost_usd: 5,
+              reserved_cost_usd: 0,
+              price_per_million_tokens: 1,
+              idle_timeout_s: 300,
+              max_seq_len: 32768,
+            }),
+            { status: 202, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (init?.method === "POST" && url.pathname === `/v1/trainers/${tid}/endpoint-tokens`) {
+          tokenBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              token: "grad_ep_ts_token",
+              expires_at: "2026-12-02T00:00:00Z",
+              trainer_id: tid,
+              snapshot_seq: (tokenBody.snapshot_seq as number | undefined) ?? null,
+              openai_base_url: `/v1/trainers/${tid}/openai/v1`,
+              anthropic_base_url: `/v1/trainers/${tid}/anthropic`,
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (init?.method === "GET" && url.pathname === `/v1/trainers/${tid}/sessions/ep-1/trajectories`) {
+          return new Response(JSON.stringify({ data: trajectories }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (init?.method === "DELETE" && url.pathname === `/v1/trainers/${tid}/sessions/ep-1`) {
+          return new Response(JSON.stringify({ cleared: 1 }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        throw new Error(`Unexpected ${init?.method} ${url.pathname}`);
+      },
+    });
+
+    const trainer = await client.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const ep = await trainer.endpoint({ ttlS: 900, thinking: "on", preserveThinking: true });
+    expect(tokenBody).toEqual({ ttl_s: 900, thinking: "on", preserve_thinking: true });
+    expect(ep.apiKey).toBe("grad_ep_ts_token");
+    expect(ep.openaiBaseUrl).toBe(`http://127.0.0.1:9999/v1/trainers/${tid}/openai/v1`);
+    expect(ep.anthropicBaseUrl).toBe(`http://127.0.0.1:9999/v1/trainers/${tid}/anthropic`);
+
+    const decoded = await ep.trajectories("ep-1");
+    expect(decoded).toHaveLength(1);
+    expect(Array.from(decoded[0]!.segments[0]!.tokens)).toEqual([1, 2, 10, 11]);
+    expect(Array.from(decoded[0]!.segments[0]!.weights)).toEqual([0, 0, 1, 1]);
+    expect(Array.from(decoded[0]!.segments[0]!.turnIds)).toEqual([-1, -1, 0, 0]);
+    expect(await ep.clearSessions("ep-1")).toBe(1);
+  });
 });

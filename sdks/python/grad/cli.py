@@ -18,10 +18,8 @@ import importlib.util
 import json
 import math
 import os
-import signal
 import sys
-import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -311,111 +309,57 @@ def _exit_code_for_error(exc: GradError) -> int:
 
 
 def proxy_parser() -> argparse.ArgumentParser:
-    p = _Parser(prog="python -m grad.cli proxy", description="Run a local OpenAI + Anthropic proxy backed by a live grad trainer snapshot.")
+    p = _Parser(
+        prog="python -m grad.cli proxy",
+        description="Mint a scoped server-side OpenAI + Anthropic sampling endpoint for a live grad trainer or snapshot.",
+    )
     p.add_argument("--trainer", required=True, help="Trainer id (trn_...)")
-    p.add_argument("--snapshot", type=int, help="Existing snapshot seq (default: take a new snapshot and release it on exit)")
-    p.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
-    p.add_argument("--port", type=int, default=0, help="Bind port (default: 0 for an ephemeral port)")
+    p.add_argument("--snapshot", type=int, help="Existing snapshot seq (default: sample on trainer's live lane)")
+    p.add_argument("--ttl-s", type=int, default=3600, help="Scoped endpoint token TTL in seconds (default: 3600)")
     p.add_argument("--thinking", choices=("auto", "on", "off"), default="auto", help="Default thinking mode (default: auto)")
     p.add_argument("--preserve-thinking", action="store_true", help="Preserve prior-turn thinking on continue prompts")
-    p.add_argument("--default-max-tokens", type=int, default=1024, help="Fallback max_tokens when omitted by a client (default: 1024)")
-    p.add_argument("--auth-token", help="Require Authorization: Bearer <token> or x-api-key (default: $GRAD_PROXY_TOKEN)")
-    p.add_argument("--json", action="store_true", help="Print startup metadata as one JSON object")
+    p.add_argument("--json", action="store_true", help="Print endpoint metadata as one JSON object")
     return p
 
 
-_PROXY_STOP: threading.Event | None = None
-
-
-def _wait_forever() -> None:
-    (_PROXY_STOP or threading.Event()).wait()
-
-
-def proxy_cmd(argv: Sequence[str], *, wait: Callable[[], None] | None = None) -> int:
-    global _PROXY_STOP
+def proxy_cmd(argv: Sequence[str]) -> int:
     from .client import Grad
-    from .proxy import _is_loopback_host
-    from .trainers import Snapshot
 
     args = proxy_parser().parse_args(argv)
-    if args.port < 0 or args.port > 65535:
-        raise UsageError(f"--port must be between 0 and 65535, got {args.port}.")
-    if args.default_max_tokens < 1:
-        raise UsageError(f"--default-max-tokens must be at least 1, got {args.default_max_tokens}.")
+    if args.ttl_s < 60 or args.ttl_s > 86400:
+        raise UsageError(f"--ttl-s must be between 60 and 86400, got {args.ttl_s}.")
     if args.snapshot is not None and args.snapshot < 1:
         raise UsageError(f"--snapshot must be at least 1, got {args.snapshot}.")
 
-    auth_token = args.auth_token if args.auth_token is not None else os.environ.get("GRAD_PROXY_TOKEN")
-    if auth_token is not None:
-        auth_token = auth_token.strip() or None
-        if args.auth_token is not None and auth_token is None:
-            raise UsageError("--auth-token must be non-empty.")
-
-    if not _is_loopback_host(args.host) and not auth_token:
-        print(
-            f"warning: binding grad proxy to non-loopback host {args.host!r} without --auth-token or GRAD_PROXY_TOKEN",
-            file=sys.stderr,
-            flush=True,
-        )
-
     client = Grad()
     trainer = client.trainers.get(args.trainer)
-    snap: Snapshot | None = None
-    if args.snapshot is not None:
-        infos = trainer.snapshots()
-        match = next((s for s in infos if int(s.seq) == args.snapshot), None)
-        if match is None:
-            raise UsageError(f"Snapshot {args.snapshot} not found on trainer {trainer.id}.")
-        snap = Snapshot._from_info(trainer, match)
-
-    stop_event = threading.Event()
-    prev_stop = _PROXY_STOP
-    _PROXY_STOP = stop_event
-    prev_sigterm: Any = None
-    installed_sigterm = False
-    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
-        prev_sigterm = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, lambda _signum, _frame: stop_event.set())
-        installed_sigterm = True
-    try:
-        with trainer.proxy(
-            snapshot=snap,
-            host=args.host,
-            port=args.port,
-            thinking=args.thinking,
-            preserve_thinking=args.preserve_thinking,
-            default_max_tokens=args.default_max_tokens,
-            auth_token=auth_token,
-        ) as proxy:
-            if args.json:
-                print(
-                    json.dumps(
-                        {
-                            "trainer_id": trainer.id,
-                            "snapshot_seq": proxy.snapshot.seq,
-                            "base_url": proxy.base_url,
-                            "openai_url": proxy.openai_url,
-                            "anthropic_url": proxy.anthropic_url,
-                        }
-                    ),
-                    flush=True,
-                )
-            else:
-                print(f"grad proxy listening for {proxy.snapshot.label}", flush=True)
-                print(f"  OPENAI_BASE_URL={proxy.openai_url}", flush=True)
-                print(f"  ANTHROPIC_BASE_URL={proxy.anthropic_url}", flush=True)
-                print("Press Ctrl-C to stop.", file=sys.stderr, flush=True)
-            try:
-                if wait is not None:
-                    wait()
-                else:
-                    _wait_forever()
-            except KeyboardInterrupt:
-                pass
-    finally:
-        _PROXY_STOP = prev_stop
-        if installed_sigterm:
-            signal.signal(signal.SIGTERM, prev_sigterm)
+    ep = trainer.endpoint(
+        snapshot=args.snapshot,
+        ttl_s=args.ttl_s,
+        thinking=args.thinking,
+        preserve_thinking=args.preserve_thinking,
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "trainer_id": ep.trainer_id,
+                    "snapshot_seq": ep.snapshot_seq,
+                    "openai_base_url": ep.openai_base_url,
+                    "anthropic_base_url": ep.anthropic_base_url,
+                    "api_key": ep.api_key,
+                    "expires_at": ep.expires_at,
+                }
+            ),
+            flush=True,
+        )
+    else:
+        target = f"{ep.trainer_id}@{ep.snapshot_seq}" if ep.snapshot_seq is not None else ep.trainer_id
+        print(f"grad trainer endpoint for {target} (expires {ep.expires_at})", flush=True)
+        print(f"  OPENAI_BASE_URL={ep.openai_base_url}", flush=True)
+        print(f"  OPENAI_API_KEY={ep.api_key}", flush=True)
+        print(f"  ANTHROPIC_BASE_URL={ep.anthropic_base_url}", flush=True)
+        print(f"  ANTHROPIC_API_KEY={ep.api_key}", flush=True)
     return 0
 
 
@@ -425,7 +369,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             "usage: python -m grad.cli {env-eval|proxy|envs} ...\n"
             "  env-eval --env MODULE:ATTR --models A,B --inference-url URL ...\n"
-            "  proxy --trainer TRN_ID [--snapshot SEQ] [--port 0]\n"
+            "  proxy --trainer TRN_ID [--snapshot SEQ] [--ttl-s 3600] [--json]\n"
             "  envs {init|verify|import-harbor} ...",
             file=sys.stderr,
         )

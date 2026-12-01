@@ -34,10 +34,11 @@ pub use sse::{SseEvent, SseParser};
 pub use trainer::{
     audio_part, audio_part_from_file, decode_float32, decode_int32, extract_media, float32_tensor,
     image_part, image_part_from_file, int32_tensor, media_audio_part, media_image_part, AdamW,
-    Datum, ForwardOutput, Loss, OpFuture, OpOptions, OpOutput, Prompt, Rendered, Sample,
-    SampleDelta, SampleFuture, SampleGroup, SampleOptions, SampleStream, SamplingClient,
-    SaveStateOptions, Snapshot, SnapshotInfo, SnapshotOutput, SnapshotSampleOptions,
-    TrainerOptions, TrainerSession,
+    Datum, DecodedSessionSegment, DecodedSessionTrajectory, EndpointOptions, ForwardOutput, Loss,
+    OpFuture, OpOptions, OpOutput, Prompt, Rendered, Sample, SampleDelta, SampleFuture,
+    SampleGroup, SampleOptions, SampleStream, SamplingClient, SaveStateOptions,
+    SessionTrajectoryUsage, Snapshot, SnapshotInfo, SnapshotOutput, SnapshotSampleOptions,
+    TrainerEndpoint, TrainerOptions, TrainerSession,
 };
 pub use usage::{UsageBound, UsageQuery, UsageSummaryQuery};
 pub use util::sha256_hex;

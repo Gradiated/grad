@@ -3,6 +3,7 @@ package grad_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -187,6 +188,68 @@ func TestP11SampleStreamAndHotSwapWeights(t *testing.T) {
 	}
 }
 
+func TestSampleStreamPropagatesSSEErrorEvent(t *testing.T) {
+	ctx := context.Background()
+	f := newFake(t, map[string]route{
+		"POST /v1/trainers": jsonValue(http.StatusAccepted, map[string]any{
+			"id": "trn_err1", "name": "sampler", "model": "test/tiny-qwen3", "mode": "sample",
+			"modalities": []string{"text"},
+			"adapter":    map[string]any{"kind": "lora", "rank": 32, "alpha": 32},
+			"status":     "ready", "step": 0, "next_seq": 1, "pending_ops": 0, "closing": false,
+			"max_cost_usd": 5.0, "reserved_cost_usd": 0.0, "price_per_million_tokens": 1.0,
+			"idle_timeout_s": 300, "max_seq_len": 32768,
+		}),
+		"POST /v1/trainers/trn_err1/sample": jsonValue(http.StatusAccepted, map[string]any{
+			"id": "op_err1", "seq": 1, "type": "sample", "status": "queued",
+			"usage": map[string]any{"tokens": 0, "cost_usd": 0.0},
+		}),
+		"GET /v1/trainers/trn_err1/ops/op_err1/stream": func(w http.ResponseWriter, r *http.Request, _ []byte) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(strings.Join([]string{
+				"id: 1",
+				"event: delta",
+				`data: {"index":0,"delta_tokens":[10],"delta_text":"Hi"}`,
+				"",
+				"event: error",
+				`data: {"code":"invalid_continuation","message":"prefix mismatch"}`,
+				"",
+				"",
+			}, "\n")))
+		},
+		"GET /v1/trainers/trn_err1/ops": jsonValue(http.StatusOK, map[string]any{"data": []any{}}),
+	})
+
+	c, _ := f.client()
+	sampler, err := c.OpenSampler(ctx, grad.SamplerParams{Model: "test/tiny-qwen3", MaxCostUSD: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := sampler.SampleStream(ctx, []grad.Prompt{{Tokens: []int32{1, 2}}}, grad.SampleOptions{MaxTokens: 8})
+	var gotDeltas int
+	var gotErr error
+	for _, err := range stream.Deltas(ctx) {
+		if err != nil {
+			gotErr = err
+			break
+		}
+		gotDeltas++
+	}
+	if gotDeltas != 1 {
+		t.Fatalf("expected 1 delta before error, got %d", gotDeltas)
+	}
+	if gotErr == nil {
+		t.Fatal("expected SSE error event to be propagated, got nil")
+	}
+	var opErr *grad.TrainerOpError
+	if !errors.As(gotErr, &opErr) {
+		t.Fatalf("expected *grad.TrainerOpError, got %T (%v)", gotErr, gotErr)
+	}
+	if opErr.Code != "invalid_continuation" || !strings.Contains(opErr.Message, "prefix mismatch") {
+		t.Fatalf("unexpected TrainerOpError: code=%q message=%q", opErr.Code, opErr.Message)
+	}
+}
+
 func TestP11TrainMultimodalProjector(t *testing.T) {
 	ctx := context.Background()
 	spec, err := (grad.DPORecipe{
@@ -235,5 +298,101 @@ func TestP11TrainMultimodalProjector(t *testing.T) {
 	}
 	if trn.Adapter.TrainMultimodalProjector == nil || !*trn.Adapter.TrainMultimodalProjector {
 		t.Fatalf("expected TrainMultimodalProjector=true in trainer adapter, got %#v", trn.Adapter)
+	}
+}
+
+func TestTrainerEndpointAndSessions(t *testing.T) {
+	ctx := context.Background()
+	const tid = "trn_ep_go"
+	var tokenBody map[string]any
+
+	f := newFake(t, map[string]route{
+		"POST /v1/trainers": func(w http.ResponseWriter, r *http.Request, raw []byte) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": tid, "name": "ep", "model": "test/tiny-qwen3", "mode": "train",
+				"modalities": []string{"text"}, "adapter": map[string]any{"kind": "lora", "rank": 32, "alpha": 32},
+				"status": "ready", "step": 0, "next_seq": 1, "pending_ops": 0, "closing": false,
+				"max_cost_usd": 5.0, "reserved_cost_usd": 0.0, "price_per_million_tokens": 1.0,
+				"idle_timeout_s": 300, "max_seq_len": 32768,
+			})
+		},
+		"POST /v1/trainers/" + tid + "/endpoint-tokens": func(w http.ResponseWriter, r *http.Request, raw []byte) {
+			if err := json.Unmarshal(raw, &tokenBody); err != nil {
+				t.Fatal(err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":              "grad_ep_go_token",
+				"expires_at":         "2026-12-02T00:00:00Z",
+				"trainer_id":         tid,
+				"snapshot_seq":       nil,
+				"openai_base_url":    "/v1/trainers/" + tid + "/openai/v1",
+				"anthropic_base_url": "/v1/trainers/" + tid + "/anthropic",
+			})
+		},
+		"GET /v1/trainers/" + tid + "/sessions/ep-1/trajectories": func(w http.ResponseWriter, r *http.Request, raw []byte) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{
+						"rollout_id": "ep-1",
+						"session_id": "ep-1",
+						"messages":   []map[string]any{{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}},
+						"segments": []map[string]any{
+							{
+								"tokens":            grad.Int32Tensor([]int32{1, 2, 10}),
+								"weights":           grad.Float32Tensor([]float32{0, 0, 1}),
+								"sampling_logprobs": grad.Float32Tensor([]float32{0, 0, -0.25}),
+								"turn_ids":          grad.Int32Tensor([]int32{-1, -1, 0}),
+							},
+						},
+						"turns":         1,
+						"finish_reason": "done",
+						"policy":        map[string]any{"trainer_id": tid},
+						"sampling":      map[string]any{"temperature": 0.7},
+						"usage":         map[string]any{"prompt_tokens": 2, "completion_tokens": 1, "cost_usd": 0.001},
+						"metrics":       map[string]float64{"resets": 0},
+					},
+				},
+			})
+		},
+		"DELETE /v1/trainers/" + tid + "/sessions/ep-1": func(w http.ResponseWriter, r *http.Request, raw []byte) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"cleared": 1})
+		},
+	})
+	c, _ := f.client()
+	trn, err := c.Trainers.Create(ctx, grad.TrainerParams{Model: "test/tiny-qwen3", MaxCostUSD: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttl := 900
+	preserve := true
+	ep, err := trn.Endpoint(ctx, grad.EndpointOptions{TTLS: &ttl, Thinking: "on", PreserveThinking: &preserve})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ep.APIKey != "grad_ep_go_token" {
+		t.Fatalf("unexpected api key %q", ep.APIKey)
+	}
+	if tokenBody["thinking"] != "on" || tokenBody["preserve_thinking"] != true {
+		t.Fatalf("unexpected endpoint token body: %#v", tokenBody)
+	}
+	if !strings.HasSuffix(ep.OpenAIBaseURL, "/v1/trainers/"+tid+"/openai/v1") {
+		t.Fatalf("unexpected openai base url %q", ep.OpenAIBaseURL)
+	}
+	trajs, err := ep.Trajectories(ctx, "ep-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trajs) != 1 || len(trajs[0].Segments) != 1 || len(trajs[0].Segments[0].Tokens) != 3 {
+		t.Fatalf("unexpected decoded trajectories: %#v", trajs)
+	}
+	cleared, err := ep.ClearSessions(ctx, "ep-1")
+	if err != nil || cleared != 1 {
+		t.Fatalf("expected cleared=1, got %d, err=%v", cleared, err)
 	}
 }

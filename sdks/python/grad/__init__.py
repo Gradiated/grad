@@ -155,7 +155,6 @@ from .harbor import (
     load_harbor,
     swebench_to_harbor,
 )
-from .proxy import SnapshotProxy
 from .rollouts import (
     ByoEvalReport,
     ModelEvalSummary,
@@ -197,6 +196,7 @@ from .trainers import (
     SnapshotInfo,
     StepResult,
     Trainer,
+    TrainerEndpoint,
     masked_mean,
 )
 from ._rl import Batch, KL, mean_reward, recompute_logprobs, with_advantages
@@ -231,7 +231,7 @@ __all__ = [
     "SelfDistiller",
     "Snapshot",
     "SnapshotInfo",
-    "SnapshotProxy",
+    "TrainerEndpoint",
     "ByoEvalReport",
     "GepaIteration",
     "GepaResult",

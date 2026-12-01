@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { createModelCatalog } from "../src/catalog.js";
 import {
+  createMemoryOpStreamBus,
+  type OpStreamBus,
+} from "../src/services/op-stream-bus.js";
+import {
   makeTestApp,
   TINY_MODELS_JSON,
   WORKSPACE_A,
@@ -133,15 +137,17 @@ describe("p11 Wave 1B: 32K context, streaming, media uploads, hot-swap weights",
   };
 
   it("supports 32K max_seq_len on long-context models and rejects > 32768", async () => {
-    const res = await t.json<{ id: string; max_seq_len: number }>(
-      "/v1/trainers",
-      {
-        method: "POST",
-        body: { model: "test/long-qwen35", max_cost_usd: 5 },
-      },
-    );
+    const res = await t.json<{
+      id: string;
+      max_seq_len: number;
+      template_revision: string | null;
+    }>("/v1/trainers", {
+      method: "POST",
+      body: { model: "test/long-qwen35", max_cost_usd: 5 },
+    });
     expect(res.status, JSON.stringify(res.body)).toBe(202);
     expect(res.body.max_seq_len).toBe(32768);
+    expect(res.body.template_revision).toBe("qwen3.5@1");
 
     const sampleRes = await t.json("/v1/trainers/" + res.body.id + "/sample", {
       method: "POST",
@@ -841,5 +847,144 @@ describe("p11 Wave 1B: 32K context, streaming, media uploads, hot-swap weights",
     );
     expect(expiredRes.status).toBe(410);
     expect(expiredRes.body.code).toBe("checkpoint_expired");
+  });
+
+  it("drains all buffered and delayed trailing chunks before emitting SSE done on fast completion", async () => {
+    // 1. Partial-batch drain: bus returns at most 2 entries per read even when 5 deltas + eof exist.
+    const inner = createMemoryOpStreamBus({ readCount: 2 });
+    let holdTrailing: (() => void) | null = null;
+    const delayedBus: OpStreamBus = {
+      append: async (opId, chunks, opts) => {
+        if (chunks.some((c) => c.eof) && holdTrailing) {
+          await new Promise<void>((resolve) => {
+            const release = holdTrailing!;
+            holdTrailing = null;
+            setTimeout(() => {
+              release();
+              resolve();
+            }, 35);
+          });
+        }
+
+        return inner.append(opId, chunks, opts);
+      },
+      read: (opId, afterId, blockMs, signal) =>
+        inner.read(opId, afterId, blockMs, signal),
+      close: () => inner.close(),
+    };
+
+    const app2 = await makeTestApp({
+      catalog: createModelCatalog(CATALOG_64K),
+      opStreamBus: delayedBus,
+    });
+    const w2 = new FakeWorker(app2);
+    try {
+      const tr = await app2.json<{ id: string }>("/v1/trainers", {
+        method: "POST",
+        body: { model: "test/tiny-qwen3", max_cost_usd: 5 },
+      });
+      expect(tr.status).toBe(202);
+      const job = (await w2.claim({ kinds: ["trainer"] })) as TrainerJob;
+      await w2.call(`/v1/trainer-jobs/${job.id}/ready`, {
+        ...w2.ref(job),
+        tokenizer_repo: null,
+        tokenizer_revision: null,
+        template_revision: "qwen3@3",
+        stop_token_ids: [151645],
+      });
+
+      const sub = await app2.json<{ id: string }>(
+        `/v1/trainers/${tr.body.id}/sample`,
+        {
+          method: "POST",
+          body: {
+            seq: 1,
+            prompts: [{ tokens: tensor([1, 2], "int32") }],
+            max_tokens: 16,
+            stream: true,
+          },
+        },
+      );
+      const opId = sub.body.id;
+      await w2.call(`/v1/trainer-jobs/${job.id}/ops/next`, {
+        ...w2.ref(job),
+        after_seq: 0,
+        wait_s: 0,
+      });
+
+      // Post initial 3 chunks.
+      await w2.call(`/v1/trainer-jobs/${job.id}/ops/${opId}/chunks`, {
+        ...w2.ref(job),
+        start_seq: 1,
+        chunks: [
+          { index: 0, delta_tokens: [10], delta_text: "A" },
+          { index: 0, delta_tokens: [11], delta_text: "B" },
+          { index: 0, delta_tokens: [12], delta_text: "C" },
+        ],
+      });
+
+      // Simulate fast completion race: Postgres commits op.status="done" BEFORE
+      // trailing chunks ("D", "E") and eof land in opStreamBus 35ms later.
+      holdTrailing = () => {
+        void inner.append(
+          opId,
+          [
+            { index: 0, delta_tokens: [13], delta_text: "D" },
+            { index: 0, delta_tokens: [14], delta_text: "E", done: true },
+          ],
+          { startSeq: 4 },
+        );
+      };
+
+      const donePromise = w2.call(`/v1/trainer-jobs/${job.id}/ops/1/result`, {
+        ...w2.ref(job),
+        status: "done",
+        step: 0,
+        tokens: 7,
+        compute_ms: 5,
+        result: {
+          results: [
+            {
+              prompt_tokens: tensor([1, 2], "int32"),
+              reset: false,
+              samples: [
+                {
+                  tokens: tensor([10, 11, 12, 13, 14], "int32"),
+                  logprobs: tensor([-0.1, -0.1, -0.1, -0.1, -0.1], "float32"),
+                  text: "ABCDE",
+                  finish_reason: "stop",
+                  message: { role: "assistant", content: "ABCDE" },
+                  parsed: true,
+                },
+              ],
+            },
+          ],
+        },
+      });
+
+      // Open SSE stream immediately while Postgres has already marked done and trailing chunks are in flight.
+      await new Promise((r) => setTimeout(r, 10));
+      const sseRes = await app2.request(
+        `/v1/trainers/${tr.body.id}/ops/${opId}/stream`,
+      );
+      await donePromise;
+      const frames = parseSse(await sseRes.text());
+      expect(frames.map((f) => f.event)).toEqual([
+        "delta",
+        "delta",
+        "delta",
+        "delta",
+        "delta",
+        "done",
+      ]);
+      expect(
+        frames
+          .slice(0, 5)
+          .map((f) => (f.data as { delta_text: string }).delta_text)
+          .join(""),
+      ).toBe("ABCDE");
+    } finally {
+      await app2.close();
+    }
   });
 });

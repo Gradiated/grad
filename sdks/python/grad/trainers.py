@@ -55,12 +55,11 @@ from ._models import APIObject, Artifact, AttrDict, Checkpoint, Page, _attrdict
 from ._resources import DEFAULT_WAIT_TIMEOUT, SSE_READ_TIMEOUT, _Resource
 from ._transport import SSEDecoder, iter_sse
 from .media import Audio, Image, MediaItem, coerce_media_item, extract_prompt_media
-from .records import PreferencePair, Record, Trajectory
+from .records import PreferencePair, Record, TokenSegment, Trajectory
 from .specs import AdamWSpec, AdapterSpec, losses
 
 if TYPE_CHECKING:
     from .client import Grad
-    from .proxy import SnapshotProxy
 
 __all__ = [
     "CustomLossOutput",
@@ -84,6 +83,7 @@ __all__ = [
     "SnapshotInfo",
     "StepResult",
     "Trainer",
+    "TrainerEndpoint",
     "Trainers",
     "masked_mean",
 ]
@@ -1261,35 +1261,28 @@ class Snapshot:
         fut._resolve(info)
         return cls(trainer, fut)
 
-    def proxy(
+    def endpoint(
         self,
         *,
-        host: str = "127.0.0.1",
-        port: int = 0,
+        ttl_s: int = 3600,
         thinking: Any = "auto",
         preserve_thinking: bool = False,
-        default_max_tokens: int = 1024,
-        auth_token: str | None = None,
-        max_body_bytes: int | None = None,
-        max_concurrency: int | None = None,
-        request_timeout_s: float | None = None,
-    ) -> SnapshotProxy:
-        """Start a local OpenAI + Anthropic-compatible capturing proxy backed by this snapshot."""
-        from .proxy import DEFAULT_MAX_CONCURRENCY, DEFAULT_REQUEST_TIMEOUT_S, MAX_BODY_BYTES, SnapshotProxy
-
-        return SnapshotProxy(
-            self,
-            host=host,
-            port=port,
+    ) -> TrainerEndpoint:
+        """Mint a scoped server-side OpenAI + Anthropic sampling endpoint bound to this snapshot."""
+        return self.trainer.endpoint(
+            snapshot=self,
+            ttl_s=ttl_s,
             thinking=thinking,
             preserve_thinking=preserve_thinking,
-            default_max_tokens=default_max_tokens,
-            auth_token=auth_token,
-            own_snapshot=False,
-            max_body_bytes=MAX_BODY_BYTES if max_body_bytes is None else max_body_bytes,
-            max_concurrency=DEFAULT_MAX_CONCURRENCY if max_concurrency is None else max_concurrency,
-            request_timeout_s=DEFAULT_REQUEST_TIMEOUT_S if request_timeout_s is None else request_timeout_s,
         )
+
+    def trajectories(self, session_id: str | None = None) -> builtins.list[Trajectory]:
+        """Fetch recorded token-aligned trajectories for this snapshot's trainer."""
+        return self.trainer.trajectories(session_id)
+
+    def clear_sessions(self, session_id: str | None = None) -> int:
+        """Clear recorded endpoint session trajectories on this snapshot's trainer."""
+        return self.trainer.clear_sessions(session_id)
 
     def release(self) -> SnapshotInfo | None:
         """Release it (idempotent): its queued samples fail ``snapshot_released``."""
@@ -1301,6 +1294,101 @@ class Snapshot:
         info = SnapshotInfo.from_api(self.trainer._need_client().wire.release_trainer_snapshot(self.trainer.id, str(self.seq)), self.trainer._client)
         self._released = True
         return info
+
+
+@dataclass
+class TrainerEndpoint:
+    """Server-side OpenAI + Anthropic-compatible sampling endpoint for a trainer or snapshot.
+
+    Point any external harness (OpenAI SDK, Anthropic SDK, Claude Code, Codex, LangGraph) at
+    ``openai_base_url`` or ``anthropic_base_url`` with ``api_key``, then fetch token-aligned
+    trajectories via ``trajectories()``.
+    """
+
+    trainer_id: str
+    snapshot_seq: int | None
+    openai_base_url: str
+    anthropic_base_url: str
+    api_key: str
+    expires_at: str
+    trainer: Trainer = field(repr=False)
+    snapshot: Snapshot | None = field(default=None, repr=False)
+    _own_snapshot: bool = field(default=False, repr=False)
+    _closed: bool = field(default=False, repr=False)
+
+    @property
+    def openai_url(self) -> str:
+        """Alias for ``openai_base_url``."""
+        return self.openai_base_url
+
+    @property
+    def anthropic_url(self) -> str:
+        """Alias for ``anthropic_base_url``."""
+        return self.anthropic_base_url
+
+    @property
+    def base_url(self) -> str:
+        """Server root for this endpoint (same as ``anthropic_base_url``)."""
+        return self.anthropic_base_url
+
+    def trajectories(self, session_id: str | None = None) -> builtins.list[Trajectory]:
+        """Fetch recorded token-aligned :class:`grad.Trajectory` objects for this trainer."""
+        return self.trainer.trajectories(session_id)
+
+    def clear_sessions(self, session_id: str | None = None) -> int:
+        """Clear recorded session trajectories (all sessions, or one ``session_id``)."""
+        return self.trainer.clear_sessions(session_id)
+
+    def close(self) -> None:
+        """Release the snapshot if this endpoint implicitly created one (idempotent)."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._own_snapshot and self.snapshot is not None:
+            with contextlib.suppress(GradError):
+                self.snapshot.release()
+
+    def __enter__(self) -> TrainerEndpoint:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+def _decode_session_trajectory(raw: Mapping[str, Any]) -> Trajectory:
+    segments: builtins.list[TokenSegment] = []
+    for raw_seg in raw.get("segments") or []:
+        if not isinstance(raw_seg, Mapping):
+            continue
+        toks = [int(x) for x in _values(decode_tensor(raw_seg["tokens"]))]
+        wts = [float(x) for x in _values(decode_tensor(raw_seg["weights"]))]
+        lps = [float(x) for x in _values(decode_tensor(raw_seg["sampling_logprobs"]))]
+        tids = [int(x) for x in _values(decode_tensor(raw_seg["turn_ids"]))]
+        media = [coerce_media_item(m) for m in (raw_seg.get("media") or [])]
+        segments.append(
+            TokenSegment(
+                tokens=toks,
+                weights=wts,
+                sampling_logprobs=lps,
+                turn_ids=tids,
+                media=media,
+            )
+        )
+    raw_tools = raw.get("tools")
+    tools = [dict(t) for t in raw_tools] if isinstance(raw_tools, list) else None
+    return Trajectory(
+        messages=[dict(m) for m in (raw.get("messages") or []) if isinstance(m, Mapping)],
+        session_id=str(raw.get("session_id")) if raw.get("session_id") is not None else None,
+        tools=tools,
+        segments=segments,
+        turns=int(raw.get("turns") or 0),
+        finish_reason=str(raw.get("finish_reason")) if raw.get("finish_reason") is not None else None,
+        policy=dict(raw.get("policy") or {}),
+        sampling=dict(raw.get("sampling") or {}),
+        usage=dict(raw.get("usage") or {}),
+        metrics={str(k): float(v) for k, v in (raw.get("metrics") or {}).items()},
+        rollout_id=str(raw.get("rollout_id")) if raw.get("rollout_id") is not None else None,
+    )
 
 
 # ----------------------------------------------------------------------------- trainer
@@ -1859,48 +1947,67 @@ class Trainer(APIObject):
                 released.append(self.release_snapshot(info))
         return released
 
-    def proxy(
+    def endpoint(
         self,
         *,
-        snapshot: Snapshot | None = None,
-        host: str = "127.0.0.1",
-        port: int = 0,
+        snapshot: int | Snapshot | SnapshotInfo | None = None,
+        ttl_s: int = 3600,
         thinking: Any = "auto",
         preserve_thinking: bool = False,
-        default_max_tokens: int = 1024,
-        auth_token: str | None = None,
-        max_body_bytes: int | None = None,
-        max_concurrency: int | None = None,
-        request_timeout_s: float | None = None,
-    ) -> SnapshotProxy:
-        """Start a local OpenAI + Anthropic-compatible capturing proxy.
+    ) -> TrainerEndpoint:
+        """Mint a scoped server-side OpenAI + Anthropic sampling endpoint for this trainer (or snapshot)."""
+        from .recipes import _thinking
 
-        When ``snapshot`` is omitted, takes a fresh snapshot of the current weights and releases it
-        when the proxy closes.
-        """
-        from .proxy import DEFAULT_MAX_CONCURRENCY, DEFAULT_REQUEST_TIMEOUT_S, MAX_BODY_BYTES, SnapshotProxy
+        client = self._need_client()
+        snap_obj: Snapshot | None = snapshot if isinstance(snapshot, Snapshot) else None
+        snap_seq: int | None = (
+            int(snapshot.seq)
+            if isinstance(snapshot, (Snapshot, SnapshotInfo))
+            else (int(snapshot) if snapshot is not None else None)
+        )
+        thinking_mode = str(_thinking(thinking)) if thinking is not None else "auto"
+        body: dict[str, Any] = {
+            "ttl_s": int(ttl_s),
+            "thinking": thinking_mode,
+            "preserve_thinking": bool(preserve_thinking),
+        }
+        if snap_seq is not None:
+            body["snapshot_seq"] = snap_seq
+        resp = client.wire.create_trainer_endpoint_token(self.id, body)
+        base = str(getattr(client, "base_url", "") or "").rstrip("/")
+        raw_oai = str(resp["openai_base_url"])
+        raw_ant = str(resp["anthropic_base_url"])
+        openai_base_url = raw_oai if raw_oai.startswith(("http://", "https://")) else f"{base}{raw_oai}"
+        anthropic_base_url = raw_ant if raw_ant.startswith(("http://", "https://")) else f"{base}{raw_ant}"
+        return TrainerEndpoint(
+            trainer_id=str(resp["trainer_id"]),
+            snapshot_seq=resp["snapshot_seq"],
+            openai_base_url=openai_base_url,
+            anthropic_base_url=anthropic_base_url,
+            api_key=str(resp["token"]),
+            expires_at=str(resp["expires_at"]),
+            trainer=self,
+            snapshot=snap_obj,
+            _own_snapshot=False,
+        )
 
-        own = snapshot is None
-        snap = self.snapshot() if snapshot is None else snapshot
-        try:
-            return SnapshotProxy(
-                snap,
-                host=host,
-                port=port,
-                thinking=thinking,
-                preserve_thinking=preserve_thinking,
-                default_max_tokens=default_max_tokens,
-                auth_token=auth_token,
-                own_snapshot=own,
-                max_body_bytes=MAX_BODY_BYTES if max_body_bytes is None else max_body_bytes,
-                max_concurrency=DEFAULT_MAX_CONCURRENCY if max_concurrency is None else max_concurrency,
-                request_timeout_s=DEFAULT_REQUEST_TIMEOUT_S if request_timeout_s is None else request_timeout_s,
-            )
-        except BaseException:
-            if own:
-                with contextlib.suppress(GradError):
-                    snap.release()
-            raise
+    def trajectories(self, session_id: str | None = None) -> builtins.list[Trajectory]:
+        """Fetch recorded token-aligned :class:`grad.Trajectory` objects captured on this trainer's endpoint."""
+        client = self._need_client()
+        if session_id is not None:
+            resp = client.wire.get_trainer_session_trajectories(self.id, session_id)
+        else:
+            resp = client.wire.list_trainer_session_trajectories(self.id)
+        return [_decode_session_trajectory(item) for item in (resp.get("data") or [])]
+
+    def clear_sessions(self, session_id: str | None = None) -> int:
+        """Clear recorded endpoint session trajectories (all sessions, or one ``session_id``)."""
+        client = self._need_client()
+        if session_id is not None:
+            resp = client.wire.delete_trainer_session(self.id, session_id)
+        else:
+            resp = client.wire.clear_trainer_sessions(self.id)
+        return int(resp.get("cleared") or 0)
 
     def _staleness(self, batch: Any) -> builtins.list[int]:
         """Optimizer steps submitted between each datum's snapshot op and now (exact: ops run in seq order)."""
@@ -2559,33 +2666,29 @@ class SamplingClient:
         """Release all pending and live snapshots on this sampler."""
         return self.trainer.release_snapshots()
 
-    def proxy(
+    def endpoint(
         self,
         *,
-        snapshot: Snapshot | None = None,
-        host: str = "127.0.0.1",
-        port: int = 0,
+        snapshot: int | Snapshot | SnapshotInfo | None = None,
+        ttl_s: int = 3600,
         thinking: Any = "auto",
         preserve_thinking: bool = False,
-        default_max_tokens: int = 1024,
-        auth_token: str | None = None,
-        max_body_bytes: int | None = None,
-        max_concurrency: int | None = None,
-        request_timeout_s: float | None = None,
-    ) -> SnapshotProxy:
-        """Start a local OpenAI + Anthropic-compatible capturing proxy backed by this sampler."""
-        return self.trainer.proxy(
+    ) -> TrainerEndpoint:
+        """Mint a scoped server-side OpenAI + Anthropic sampling endpoint backed by this sampler."""
+        return self.trainer.endpoint(
             snapshot=snapshot,
-            host=host,
-            port=port,
+            ttl_s=ttl_s,
             thinking=thinking,
             preserve_thinking=preserve_thinking,
-            default_max_tokens=default_max_tokens,
-            auth_token=auth_token,
-            max_body_bytes=max_body_bytes,
-            max_concurrency=max_concurrency,
-            request_timeout_s=request_timeout_s,
         )
+
+    def trajectories(self, session_id: str | None = None) -> builtins.list[Trajectory]:
+        """Fetch recorded token-aligned trajectories from this sampler's endpoint."""
+        return self.trainer.trajectories(session_id)
+
+    def clear_sessions(self, session_id: str | None = None) -> int:
+        """Clear recorded endpoint session trajectories on this sampler."""
+        return self.trainer.clear_sessions(session_id)
 
     def close(self, *, abort: bool = False, timeout: float | None = None) -> SamplingClient:
         """Close the sample-only trainer and release its GPU."""

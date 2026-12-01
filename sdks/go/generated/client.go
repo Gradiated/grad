@@ -114,6 +114,28 @@ func (c *Client) CancelRun(ctx context.Context, id string, opts ...RequestOption
 	return &out, nil
 }
 
+// ClearTrainerSessions calls DELETE /v1/trainers/{id}/sessions.
+//
+// Clear recorded trajectories for all sessions (or one ?session=...) on a trainer.
+func (c *Client) ClearTrainerSessions(ctx context.Context, id string, params *ClearTrainerSessionsParams, opts ...RequestOption) (*ClearTrainerSessionsResponse, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if params != nil {
+		if params.Session != nil {
+			q.Add("session", FormatScalar(*params.Session))
+		}
+	}
+	spec := RequestSpec{Method: "DELETE", Path: "/v1/trainers/" + p0 + "/sessions", Query: q}
+	var out ClearTrainerSessionsResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // CloseTrainer calls POST /v1/trainers/{id}/close.
 //
 // Close a trainer: run the ops already submitted (or fail them with abort), save the final state, release the GPU.
@@ -310,6 +332,22 @@ func (c *Client) CreateTrainer(ctx context.Context, body *CreateTrainerRequest, 
 	return &out, nil
 }
 
+// CreateTrainerEndpointToken calls POST /v1/trainers/{id}/endpoint-tokens.
+//
+// Mint a short-lived token scoped strictly to OpenAI/Anthropic sampling on this trainer.
+func (c *Client) CreateTrainerEndpointToken(ctx context.Context, id string, body *CreateTrainerEndpointTokenRequest, opts ...RequestOption) (*TrainerEndpointTokenResponse, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/endpoint-tokens", Body: body, Idempotent: true}
+	var out TrainerEndpointTokenResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // CreateUpload calls POST /v1/uploads.
 //
 // Get an upload URL for a file to import (PUT the bytes, then create a dataset import, artifact import, or environment).
@@ -375,6 +413,26 @@ func (c *Client) DeleteSource(ctx context.Context, id string, opts ...RequestOpt
 	}
 	spec := RequestSpec{Method: "DELETE", Path: "/v1/sources/" + p0}
 	return c.T.DoJSON(ctx, spec, nil, opts...)
+}
+
+// DeleteTrainerSession calls DELETE /v1/trainers/{id}/sessions/{session_id}.
+//
+// Clear recorded trajectories for one trainer session.
+func (c *Client) DeleteTrainerSession(ctx context.Context, id string, sessionID string, opts ...RequestOption) (*ClearTrainerSessionsResponse, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	p1, err := EscapePathParam("session_id", sessionID)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "DELETE", Path: "/v1/trainers/" + p0 + "/sessions/" + p1}
+	var out ClearTrainerSessionsResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // DownloadArtifact calls GET /v1/artifacts/{id}/download.
@@ -658,6 +716,26 @@ func (c *Client) GetTrainerOp(ctx context.Context, id string, opID string, param
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/trainers/" + p0 + "/ops/" + p1, Query: q}
 	var out TrainerOp
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetTrainerSessionTrajectories calls GET /v1/trainers/{id}/sessions/{session_id}/trajectories.
+//
+// Get recorded token-aligned trajectories for one trainer session.
+func (c *Client) GetTrainerSessionTrajectories(ctx context.Context, id string, sessionID string, opts ...RequestOption) (*TrainerSessionsResponse, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	p1, err := EscapePathParam("session_id", sessionID)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/trainers/" + p0 + "/sessions/" + p1 + "/trajectories"}
+	var out TrainerSessionsResponse
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}
@@ -1195,6 +1273,28 @@ func (c *Client) ListTrainerOps(ctx context.Context, id string, params *ListTrai
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/trainers/" + p0 + "/ops", Query: q}
 	var out ListTrainerOpsResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListTrainerSessionTrajectories calls GET /v1/trainers/{id}/sessions.
+//
+// List recorded token-aligned trajectories from this trainer's OpenAI/Anthropic endpoint.
+func (c *Client) ListTrainerSessionTrajectories(ctx context.Context, id string, params *ListTrainerSessionTrajectoriesParams, opts ...RequestOption) (*TrainerSessionsResponse, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if params != nil {
+		if params.Session != nil {
+			q.Add("session", FormatScalar(*params.Session))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/trainers/" + p0 + "/sessions", Query: q}
+	var out TrainerSessionsResponse
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

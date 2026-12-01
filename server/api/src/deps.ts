@@ -25,6 +25,8 @@ interface AppSettings {
   ssePollMs: number;
   /** Event streams one API key may hold open per replica. */
   sseStreamsPerKey: number;
+  /** Maximum concurrent OpenAI/Anthropic trainer endpoint requests per replica. */
+  trainerEndpointMaxConcurrency: number;
   /** Bill an open attempt once this many tokens are unbilled ... */
   usageFlushTokens: number;
   /** ... or once this long passed since its last usage row. */
@@ -80,6 +82,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   workerAutoscaling: false,
   ssePollMs: 2000,
   sseStreamsPerKey: 20,
+  trainerEndpointMaxConcurrency: 64,
   usageFlushTokens: 1_000_000,
   usageFlushSeconds: 300,
   keysManagedByCloud: false,

@@ -27,7 +27,6 @@ from grad import (
     image_part,
 )
 from grad.media import coerce_media_item, extract_prompt_media
-from grad.proxy import SnapshotProxy
 from grad.trainers import _datum
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00"
@@ -316,60 +315,40 @@ class MultimodalTrainerPlumbingTests(unittest.TestCase):
         self.assertEqual(lane.results[0].media, [want_item])
         self.assertEqual(captured["lane_sample"]["prompts"][0]["media"], [want_item.to_dict()])
 
-    def test_snapshot_proxy_preserves_multimodal_content_and_segment_media(self) -> None:
+    def test_snapshot_endpoint_preserves_multimodal_content_and_segment_media(self) -> None:
+        from test_trainer_endpoint import FakeEndpointSnapshot
+
         img = image_part(PNG_BYTES)
         want_item = Image.from_bytes(PNG_BYTES).to_media_item()
-
-        class FakeFuture:
-            def __init__(self, value: Any) -> None:
-                self._value = value
-                self.op = {"usage": {"cost_usd": 0.001}}
-
-            def result(self, timeout: float | None = None) -> Any:
-                return self._value
-
-        class FakeSnapshot:
-            def __init__(self) -> None:
-                self.trainer = type("T", (), {"id": "trn_1", "model": "qwen/qwen3.5-2b"})()
-                self.seq = 1
-                self.seen_prompts: list[Any] = []
-
-            def info(self) -> dict[str, Any]:
-                return {"label": "trn_1@0", "trainer_id": "trn_1", "snapshot_seq": self.seq, "step": 0}
-
-            def sample(self, prompts: Any, **kwargs: Any) -> FakeFuture:
-                self.seen_prompts.append(prompts)
-                sample = Sample(
-                    tokens=[3, 4],
-                    logprobs=[-0.1, -0.2],
-                    text="a cat",
-                    finish_reason="stop",
-                    message={"role": "assistant", "content": "a cat"},
-                    parsed=True,
-                )
-                return FakeFuture(SampleResult(results=[SampledPrompt(prompt_tokens=[1, 2], samples=[sample], media=[want_item])]))
-
-        snap = FakeSnapshot()
-        proxy = SnapshotProxy(snap)  # type: ignore[arg-type]
-        try:
+        sample = Sample(
+            tokens=[3, 4],
+            logprobs=[-0.1, -0.2],
+            text="a cat",
+            finish_reason="stop",
+            message={"role": "assistant", "content": "a cat"},
+            parsed=True,
+        )
+        snap = FakeEndpointSnapshot(
+            model="qwen/qwen3.5-2b",
+            seq=1,
+            replies=[SampleResult(results=[SampledPrompt(prompt_tokens=[1, 2], samples=[sample], media=[want_item])])],
+        )
+        with snap.endpoint() as ep:
             import httpx
 
             resp = httpx.post(
-                f"{proxy.openai_url}/chat/completions",
+                f"{ep.openai_base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {ep.api_key}"},
                 json={
                     "model": "qwen/qwen3.5-2b",
                     "messages": [{"role": "user", "content": [img, {"type": "text", "text": "describe"}]}],
                 },
             )
             self.assertEqual(resp.status_code, 200)
-            traj = proxy.trajectories()[0]
+            traj = ep.trajectories()[0]
             self.assertEqual(len(traj.segments), 1)
             self.assertEqual(traj.segments[0].media, [want_item])
-            prompt = snap.seen_prompts[0]
-            msg_list = prompt[0]["messages"] if isinstance(prompt, list) else prompt["messages"]
-            self.assertIsInstance(msg_list[0]["content"], list)
-        finally:
-            proxy.close()
+            self.assertIsInstance(snap.calls[0]["messages"][0]["content"], list)
 
     def test_rl_kl_and_recompute_logprobs_preserve_media(self) -> None:
         import grad

@@ -9451,6 +9451,173 @@ components:
         - delta_text
       additionalProperties: false
       description: Incremental token delta emitted during a streaming `sample` op.
+    TrainerEndpointTokenResponse:
+      type: object
+      properties:
+        token:
+          type: string
+          minLength: 1
+          description: Short-lived bearer / x-api-key token scoped strictly to OpenAI/Anthropic sampling on this trainer (and
+            optional snapshot).
+        expires_at:
+          type: string
+          format: date-time
+        trainer_id:
+          type: string
+          minLength: 1
+        snapshot_seq:
+          anyOf:
+            - type: integer
+              minimum: 1
+            - type: "null"
+        openai_base_url:
+          type: string
+          minLength: 1
+          description: OpenAI-compatible base URL (pass as OPENAI_BASE_URL; SDK appends /chat/completions).
+        anthropic_base_url:
+          type: string
+          minLength: 1
+          description: Anthropic-compatible base URL (pass as ANTHROPIC_BASE_URL; SDK appends /v1/messages).
+      required:
+        - token
+        - expires_at
+        - trainer_id
+        - snapshot_seq
+        - openai_base_url
+        - anthropic_base_url
+    CreateTrainerEndpointTokenRequest:
+      type: object
+      properties:
+        snapshot_seq:
+          type: integer
+          minimum: 1
+          maximum: 2147483647
+          description: Optional snapshot seq to bind this token to. When set, the token can only sample from that snapshot.
+        ttl_s:
+          type: integer
+          minimum: 60
+          maximum: 86400
+          default: 3600
+          description: Token lifetime in seconds (60..86400, default 3600). Automatically invalid once the trainer closes.
+        thinking:
+          type: string
+          enum:
+            - auto
+            - on
+            - off
+          default: auto
+          description: Default thinking mode applied to OpenAI/Anthropic requests authenticated with this token.
+        preserve_thinking:
+          type: boolean
+          default: false
+          description: Default preserve_thinking flag applied to multi-turn continuations authenticated with this token.
+      additionalProperties: false
+    TrainerSessionsResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrainerSessionTrajectory"
+      required:
+        - data
+    TrainerSessionTrajectory:
+      type: object
+      properties:
+        rollout_id:
+          type: string
+          minLength: 1
+        session_id:
+          type: string
+          minLength: 1
+        messages:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+        tools:
+          anyOf:
+            - type: array
+              items:
+                type: object
+                additionalProperties: {}
+            - type: "null"
+        segments:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrainerSessionSegment"
+        turns:
+          type: integer
+          minimum: 0
+        finish_reason:
+          type: string
+        policy:
+          type: object
+          additionalProperties: {}
+        sampling:
+          type: object
+          additionalProperties: {}
+        usage:
+          type: object
+          properties:
+            prompt_tokens:
+              type: integer
+              minimum: 0
+            completion_tokens:
+              type: integer
+              minimum: 0
+            cost_usd:
+              type: number
+              minimum: 0
+          required:
+            - prompt_tokens
+            - completion_tokens
+            - cost_usd
+        metrics:
+          type: object
+          additionalProperties:
+            type: number
+      required:
+        - rollout_id
+        - session_id
+        - messages
+        - segments
+        - turns
+        - finish_reason
+        - policy
+        - sampling
+        - usage
+        - metrics
+      description: Token-aligned trajectory captured automatically from OpenAI/Anthropic endpoint turns for a trainer session.
+    TrainerSessionSegment:
+      type: object
+      properties:
+        tokens:
+          $ref: "#/components/schemas/Tensor"
+        weights:
+          $ref: "#/components/schemas/Tensor"
+        sampling_logprobs:
+          $ref: "#/components/schemas/Tensor"
+        turn_ids:
+          $ref: "#/components/schemas/Tensor"
+        media:
+          type: array
+          items:
+            $ref: "#/components/schemas/MediaItem"
+      required:
+        - tokens
+        - weights
+        - sampling_logprobs
+        - turn_ids
+      description: One contiguous token segment captured on the trainer's OpenAI/Anthropic sampling endpoint.
+    ClearTrainerSessionsResponse:
+      type: object
+      properties:
+        cleared:
+          type: integer
+          minimum: 0
+      required:
+        - cleared
   parameters:
     IdempotencyKey:
       schema:
@@ -18176,6 +18343,381 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/TrainerOpChunksResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/endpoint-tokens:
+    post:
+      operationId: createTrainerEndpointToken
+      summary: Mint a short-lived token scoped strictly to OpenAI/Anthropic sampling on this trainer
+      tags: &a11
+        - Trainers
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTrainerEndpointTokenRequest"
+      responses:
+        "201":
+          description: Scoped endpoint token and OpenAI/Anthropic base URLs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerEndpointTokenResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/sessions:
+    get:
+      operationId: listTrainerSessionTrajectories
+      summary: List recorded token-aligned trajectories from this trainer's OpenAI/Anthropic endpoint
+      tags: *a11
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: false
+          name: session
+          in: query
+      responses:
+        "200":
+          description: Recorded session trajectories.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerSessionsResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    delete:
+      operationId: clearTrainerSessions
+      summary: Clear recorded trajectories for all sessions (or one ?session=...) on a trainer
+      tags: *a11
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: false
+          name: session
+          in: query
+      responses:
+        "200":
+          description: Cleared session count.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClearTrainerSessionsResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/sessions/{session_id}/trajectories:
+    get:
+      operationId: getTrainerSessionTrajectories
+      summary: Get recorded token-aligned trajectories for one trainer session
+      tags: *a11
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: session_id
+          in: path
+      responses:
+        "200":
+          description: Trajectories recorded for this session.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainerSessionsResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainers/{id}/sessions/{session_id}:
+    delete:
+      operationId: deleteTrainerSession
+      summary: Clear recorded trajectories for one trainer session
+      tags: *a11
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: session_id
+          in: path
+      responses:
+        "200":
+          description: Cleared session count.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClearTrainerSessionsResponse"
         "400":
           description: Malformed request.
           content:

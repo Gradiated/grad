@@ -147,6 +147,133 @@ class RenderTests(unittest.TestCase):
         self.assertFalse(reset)
         self.assertEqual(cont_tokens[: len(prefix)], prefix)
 
+    def test_qwen3_multiturn_tool_calls_reuse_prefix_turns_1_to_5(self) -> None:
+        """Real Qwen3 multi-turn tool calls across turns 1->5 must keep reset=False for both
+        preserve_thinking=True and False, thinking='auto' and 'off', and realistic formatting
+        variations (empty <think>, compact/reordered JSON args, single newline after </think>,
+        trailing newline before <|im_end|>, and client-omitted reasoning_content)."""
+        from transformers import AutoTokenizer
+
+        from fixtures.tiny_models import QWEN_ID, ensure_tiny_models
+        from grad_trainer.templates import parse_assistant, render_continuation
+
+        tok = AutoTokenizer.from_pretrained(str(ensure_tiny_models()[QWEN_ID]))
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "calc",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+                        "required": ["a", "b"],
+                    },
+                },
+            }
+        ]
+        raw_outputs_auto = [
+            '<think>\n\n</think>\n\n<tool_call>\n{"name": "calc", "arguments": {"a": 1, "b": 2}}\n</tool_call><|im_end|>',
+            '<think>\nNext step\n</think>\n<tool_call>\n{"name":"calc","arguments":{"b":4,"a":3}}\n</tool_call>\n<|im_end|>',
+            '<think>\nStep 3\n</think>\n\n<tool_call>\n{"name": "calc", "arguments": {"a": 5, "b": 6}}\n</tool_call><|im_end|>',
+            '<think>\nStep 4\n</think>\n\n<tool_call>{"name": "calc", "arguments": {"a": 7, "b": 8}}</tool_call><|im_end|>',
+        ]
+        raw_outputs_off = [
+            '<tool_call>\n{"name": "calc", "arguments": {"a": 1, "b": 2}}\n</tool_call><|im_end|>',
+            '<tool_call>\n{"name":"calc","arguments":{"b":4,"a":3}}\n</tool_call>\n<|im_end|>',
+            '<tool_call>\n{"name": "calc", "arguments": {"a": 5, "b": 6}}\n</tool_call><|im_end|>',
+            '<tool_call>{"name": "calc", "arguments": {"a": 7, "b": 8}}</tool_call><|im_end|>',
+        ]
+        for thinking, outputs in (("auto", raw_outputs_auto), ("off", raw_outputs_off)):
+            for preserve_thinking in (False, True):
+                for drop_reasoning in (False, True):
+                    with self.subTest(
+                        thinking=thinking,
+                        preserve_thinking=preserve_thinking,
+                        drop_reasoning=drop_reasoning,
+                    ):
+                        messages: list[dict] = [
+                            {"role": "system", "content": "Use calc."},
+                            {"role": "user", "content": "Compute 4 sums."},
+                        ]
+                        prompt_text = render_chat(
+                            messages,
+                            tools=tools,
+                            thinking=thinking,
+                            preserve_thinking=preserve_thinking,
+                            add_generation_prompt=True,
+                            enable_thinking=thinking != "off",
+                            template_revision="qwen3@3",
+                        ).text
+                        prefix = list(tok(prompt_text, add_special_tokens=False)["input_ids"])
+                        for turn, raw in enumerate(outputs, start=1):
+                            sampled = list(tok(raw, add_special_tokens=False)["input_ids"])
+                            prefix = prefix + sampled
+                            msg, ok = parse_assistant(raw, "qwen3@3", tools)
+                            self.assertTrue(ok, raw)
+                            # Simulate OpenAI/Anthropic/TS clients re-serializing JSON args & optionally dropping reasoning.
+                            echoed = dict(msg)
+                            if drop_reasoning:
+                                echoed.pop("reasoning_content", None)
+                            echoed["tool_calls"] = [
+                                {
+                                    **tc,
+                                    "function": {
+                                        "name": tc["function"]["name"],
+                                        "arguments": json.dumps(
+                                            json.loads(tc["function"]["arguments"]),
+                                            sort_keys=True,
+                                        ),
+                                    },
+                                }
+                                for tc in msg.get("tool_calls", [])
+                            ]
+                            messages.append(echoed)
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": echoed["tool_calls"][0]["id"],
+                                    "content": str(turn * 10),
+                                }
+                            )
+                            next_tokens, reset = render_continuation(
+                                tok,
+                                prefix,
+                                messages,
+                                template_revision="qwen3@3",
+                                tools=tools,
+                                thinking=thinking,
+                                preserve_thinking=preserve_thinking,
+                            )
+                            self.assertFalse(reset, f"unexpected reset on turn {turn + 1}")
+                            self.assertEqual(next_tokens[: len(prefix)], prefix)
+                            prefix = next_tokens
+
+        # History mutation / compaction MUST still trigger reset=True.
+        mutated = [
+            {"role": "system", "content": "Use calc."},
+            {"role": "user", "content": "DIFFERENT USER MESSAGE"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "calc", "arguments": '{"a": 1, "b": 2}'}}]},
+            {"role": "tool", "tool_call_id": "call_0", "content": "10"},
+        ]
+        prompt0 = render_chat(
+            [{"role": "system", "content": "Use calc."}, {"role": "user", "content": "Original"}],
+            tools=tools,
+            add_generation_prompt=True,
+            enable_thinking=True,
+            template_revision="qwen3@3",
+        ).text
+        prefix0 = list(tok(prompt0 + raw_outputs_auto[0], add_special_tokens=False)["input_ids"])
+        _, did_reset = render_continuation(
+            tok,
+            prefix0,
+            mutated,
+            template_revision="qwen3@3",
+            tools=tools,
+            thinking="auto",
+            preserve_thinking=True,
+        )
+        self.assertTrue(did_reset)
+
     def test_sampling_prompt_under_thinking_on_allows_unclosed_or_stripped_history(self) -> None:
         from grad_trainer.session import TokenizerRenderer
         from test_engine import engine
@@ -305,6 +432,101 @@ class RenderParityFixtureTests(unittest.TestCase):
                             break
                         prefix_parts.append(seg.text)
                     self.assertEqual("".join(prefix_parts), gen)
+
+    def test_chatml_continuation_helper_edge_branches(self) -> None:
+        from grad_trainer.templates import (
+            _chatml_continuation_suffix,
+            _qwen3_assistant_equivalent,
+            _qwen3_tool_calls_equal,
+            _split_chatml_turns,
+        )
+
+        # _split_chatml_turns malformed inputs
+        self.assertIsNone(_split_chatml_turns("not-chatml"))
+        self.assertIsNone(_split_chatml_turns("<|im_start|>user"))
+        self.assertIsNone(_split_chatml_turns("<|im_start|>user\nhi<|im_end|>X"))
+        self.assertEqual(_split_chatml_turns(""), [])
+
+        # _qwen3_tool_calls_equal edge branches
+        c_a = {"function": {"name": "a", "arguments": '{"x": 1}'}}
+        c_b = {"function": {"name": "b", "arguments": '{"x": 1}'}}
+        c_a2 = {"function": {"name": "a", "arguments": '{"x": 2}'}}
+        c_bad1 = {"function": {"name": "a", "arguments": "{bad"}}
+        c_bad2 = {"function": {"name": "a", "arguments": "{other"}}
+        self.assertFalse(_qwen3_tool_calls_equal([c_a], []))
+        self.assertFalse(_qwen3_tool_calls_equal([c_a], [c_b]))
+        self.assertFalse(_qwen3_tool_calls_equal([c_a], [c_a2]))
+        self.assertTrue(_qwen3_tool_calls_equal([c_bad1], [c_bad1]))
+        self.assertFalse(_qwen3_tool_calls_equal([c_bad1], [c_bad2]))
+
+        # _qwen3_assistant_equivalent edge branches (reasoning mismatch, content mismatch, malformed tool call)
+        self.assertFalse(
+            _qwen3_assistant_equivalent(
+                "<think>\nr1\n</think>\n\nhi",
+                "<think>\nr2\n</think>\n\nhi",
+                msg_index=1,
+                last_query=0,
+                preserve_thinking=True,
+            )
+        )
+        self.assertFalse(
+            _qwen3_assistant_equivalent(
+                "<think>\n\n</think>\n\nhello",
+                "goodbye",
+                msg_index=1,
+                last_query=0,
+                preserve_thinking=False,
+            )
+        )
+        self.assertTrue(
+            _qwen3_assistant_equivalent(
+                "<think>\n\n</think>\n\n<tool_call>not-json</tool_call>",
+                "<tool_call>not-json</tool_call>",
+                msg_index=1,
+                last_query=0,
+                preserve_thinking=False,
+            )
+        )
+        self.assertFalse(
+            _qwen3_assistant_equivalent(
+                "<tool_call>not-json</tool_call>",
+                "plain ok",
+                msg_index=1,
+                last_query=0,
+                preserve_thinking=False,
+            )
+        )
+
+        # _chatml_continuation_suffix structural mismatch guards
+        msgs = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "next"},
+        ]
+        self.assertIsNone(
+            _chatml_continuation_suffix(
+                "<|im_start|>user\nhi<|im_end|>",
+                "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nok<|im_end|>\n<|im_start|>assistant\n",
+                msgs,
+                preserve_thinking=False,
+            )
+        )
+        self.assertIsNone(
+            _chatml_continuation_suffix(
+                "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nok<|im_end|>",
+                "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nok<|im_end|>\n<|im_start|>assistant\n",
+                [*msgs, {"role": "assistant", "content": "extra"}],
+                preserve_thinking=False,
+            )
+        )
+        self.assertIsNone(
+            _chatml_continuation_suffix(
+                "<|im_start|>system\nhi<|im_end|>\n<|im_start|>assistant\nok<|im_end|>",
+                "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nok<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n",
+                msgs,
+                preserve_thinking=False,
+            )
+        )
 
 
 if __name__ == "__main__":

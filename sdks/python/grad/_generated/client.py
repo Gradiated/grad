@@ -232,6 +232,13 @@ ClaimJobResponse = TypedDict(
     },
 )
 
+ClearTrainerSessionsResponse = TypedDict(
+    "ClearTrainerSessionsResponse",
+    {
+        "cleared": "int",
+    },
+)
+
 ClientEvalOutputInput = TypedDict(
     "ClientEvalOutputInput",
     {
@@ -361,6 +368,16 @@ CreateSourceRequest = TypedDict(
         "max_records_per_sync": "NotRequired[int | None]",
         "max_records_per_day": "NotRequired[int | None]",
         "version_interval": "NotRequired[int]",
+    },
+)
+
+CreateTrainerEndpointTokenRequest = TypedDict(
+    "CreateTrainerEndpointTokenRequest",
+    {
+        "snapshot_seq": "NotRequired[int]",
+        "ttl_s": "NotRequired[int]",
+        "thinking": "NotRequired[Literal['auto', 'on', 'off']]",
+        "preserve_thinking": "NotRequired[bool]",
     },
 )
 
@@ -2053,6 +2070,18 @@ TrainerCheckpointResponse = TypedDict(
     },
 )
 
+TrainerEndpointTokenResponse = TypedDict(
+    "TrainerEndpointTokenResponse",
+    {
+        "token": "str",
+        "expires_at": "str",
+        "trainer_id": "str",
+        "snapshot_seq": "int | None",
+        "openai_base_url": "str",
+        "anthropic_base_url": "str",
+    },
+)
+
 TrainerEvalCallCounts = TypedDict(
     "TrainerEvalCallCounts",
     {
@@ -2414,6 +2443,41 @@ TrainerSampleResultRequest = TypedDict(
         "prompt_tokens": "NotRequired[int]",
         "sampled_tokens": "NotRequired[int]",
         "compute_ms": "NotRequired[int]",
+    },
+)
+
+TrainerSessionSegment = TypedDict(
+    "TrainerSessionSegment",
+    {
+        "tokens": "Tensor",
+        "weights": "Tensor",
+        "sampling_logprobs": "Tensor",
+        "turn_ids": "Tensor",
+        "media": "NotRequired[list[MediaItem]]",
+    },
+)
+
+TrainerSessionTrajectory = TypedDict(
+    "TrainerSessionTrajectory",
+    {
+        "rollout_id": "str",
+        "session_id": "str",
+        "messages": "list[dict[str, Any]]",
+        "tools": "NotRequired[list[dict[str, Any]] | None]",
+        "segments": "list[TrainerSessionSegment]",
+        "turns": "int",
+        "finish_reason": "str",
+        "policy": "dict[str, Any]",
+        "sampling": "dict[str, Any]",
+        "usage": "dict[str, Any]",
+        "metrics": "dict[str, float]",
+    },
+)
+
+TrainerSessionsResponse = TypedDict(
+    "TrainerSessionsResponse",
+    {
+        "data": "list[TrainerSessionTrajectory]",
     },
 )
 
@@ -2821,6 +2885,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CispoLoss": frozenset({"clip_high", "clip_low", "scale", "type"}),
     "ClaimJobRequest": frozenset({"device", "gpu", "kinds", "lease_seconds", "recipes", "worker_id"}),
     "ClaimJobResponse": frozenset({"job", "protocol"}),
+    "ClearTrainerSessionsResponse": frozenset({"cleared"}),
     "ClientEvalOutputInput": frozenset({"error", "expected_output", "input", "model", "output", "record", "sample_index", "scores", "task_id", "task_index", "trajectory", "usage"}),
     "CloseTrainerRequest": frozenset({"abort"}),
     "CompleteTrainerJobRequest": frozenset({"attempt", "error", "error_code", "eval_report", "format", "import_summary", "manifest", "reason", "status", "stop_reason", "tokens_processed", "upload_id", "worker_id"}),
@@ -2832,6 +2897,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateEnvironmentRequest": frozenset({"bundle_tar_gz_b64", "default_spec", "format", "name", "upload_id", "version"}),
     "CreateImportRequest": frozenset({"connector", "source"}),
     "CreateSourceRequest": frozenset({"max_records_per_day", "max_records_per_sync", "provider", "sample_rate", "schedule", "version_interval"}),
+    "CreateTrainerEndpointTokenRequest": frozenset({"preserve_thinking", "snapshot_seq", "thinking", "ttl_s"}),
     "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "checkpoint_ttl_s", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "mode", "model", "name", "snapshot_ttl_s", "total_steps"}),
     "CreateUploadRequest": frozenset({"filename", "purpose", "sha256", "size_bytes"}),
     "CreatedApiKey": frozenset({"key", "secret"}),
@@ -2954,6 +3020,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrainerAdapter": frozenset({"alpha", "kind", "rank", "train_multimodal_projector"}),
     "TrainerCheckpointRequest": frozenset({"attempt", "metadata", "name", "reason", "seq", "step", "ttl_s", "upload_id", "worker_id"}),
     "TrainerCheckpointResponse": frozenset({"checkpoint_id", "expires_at", "metadata", "step"}),
+    "TrainerEndpointTokenResponse": frozenset({"anthropic_base_url", "expires_at", "openai_base_url", "snapshot_seq", "token", "trainer_id"}),
     "TrainerEvalCallCounts": frozenset({"judge_error", "judge_errors", "judge_ok", "model_error", "model_errors", "model_ok"}),
     "TrainerEvalErrorCounts": frozenset({"capacity_unavailable", "malformed", "rate_limited", "rejected", "server_error", "timeout", "unreachable"}),
     "TrainerEvalOutput": frozenset({"completion_tokens", "error", "expected_output", "input", "judge_tokens", "model", "output", "prompt_tokens", "record", "sample_index", "scores", "task_id", "task_index", "trajectory"}),
@@ -2983,6 +3050,9 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrainerSampleClaimRequest": frozenset({"attempt", "gather_ms", "max_tokens", "worker_id"}),
     "TrainerSampleClaimResponse": frozenset({"ops"}),
     "TrainerSampleResultRequest": frozenset({"attempt", "compute_ms", "error", "prompt_tokens", "result", "sampled_tokens", "status", "tokens", "worker_id"}),
+    "TrainerSessionSegment": frozenset({"media", "sampling_logprobs", "tokens", "turn_ids", "weights"}),
+    "TrainerSessionTrajectory": frozenset({"finish_reason", "messages", "metrics", "policy", "rollout_id", "sampling", "segments", "session_id", "tools", "turns", "usage"}),
+    "TrainerSessionsResponse": frozenset({"data"}),
     "TrainerUploadRequest": frozenset({"attempt", "kind", "sha256", "size_bytes", "worker_id"}),
     "TrainerUsage": frozenset({"cost_usd", "prompt_tokens", "sampled_tokens", "tokens"}),
     "TrainerWorkerOp": frozenset({"adapter_format", "adapter_key", "adapter_url", "id", "media_urls", "request", "request_url", "seq", "type"}),
@@ -3042,6 +3112,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
 OPERATIONS: dict[str, tuple[str, str]] = {
     "cancel_eval": ("POST", "/v1/evals/{id}/cancel"),
     "cancel_run": ("POST", "/v1/runs/{id}/cancel"),
+    "clear_trainer_sessions": ("DELETE", "/v1/trainers/{id}/sessions"),
     "close_trainer": ("POST", "/v1/trainers/{id}/close"),
     "complete_eval": ("POST", "/v1/evals/{id}/complete"),
     "count_runs": ("GET", "/v1/runs/counts"),
@@ -3054,11 +3125,13 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "create_eval": ("POST", "/v1/evals"),
     "create_run": ("POST", "/v1/runs"),
     "create_trainer": ("POST", "/v1/trainers"),
+    "create_trainer_endpoint_token": ("POST", "/v1/trainers/{id}/endpoint-tokens"),
     "create_upload": ("POST", "/v1/uploads"),
     "delete_dataset": ("DELETE", "/v1/datasets/{name}"),
     "delete_environment": ("DELETE", "/v1/environments/{id}"),
     "delete_secret": ("DELETE", "/v1/secrets/{name}"),
     "delete_source": ("DELETE", "/v1/sources/{id}"),
+    "delete_trainer_session": ("DELETE", "/v1/trainers/{id}/sessions/{session_id}"),
     "download_artifact": ("GET", "/v1/artifacts/{id}/download"),
     "filter_dataset": ("POST", "/v1/datasets/{name}/filter"),
     "get_api_key": ("GET", "/v1/keys/{id}"),
@@ -3076,6 +3149,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "get_source": ("GET", "/v1/sources/{id}"),
     "get_trainer": ("GET", "/v1/trainers/{id}"),
     "get_trainer_op": ("GET", "/v1/trainers/{id}/ops/{op_id}"),
+    "get_trainer_session_trajectories": ("GET", "/v1/trainers/{id}/sessions/{session_id}/trajectories"),
     "get_usage_summary": ("GET", "/v1/usage/summary"),
     "list_api_keys": ("GET", "/v1/keys"),
     "list_artifact_imports": ("GET", "/v1/artifact-imports"),
@@ -3096,6 +3170,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "list_secrets": ("GET", "/v1/secrets"),
     "list_sources": ("GET", "/v1/sources"),
     "list_trainer_ops": ("GET", "/v1/trainers/{id}/ops"),
+    "list_trainer_session_trajectories": ("GET", "/v1/trainers/{id}/sessions"),
     "list_trainer_snapshots": ("GET", "/v1/trainers/{id}/snapshots"),
     "list_trainers": ("GET", "/v1/trainers"),
     "list_usage": ("GET", "/v1/usage"),
@@ -3169,6 +3244,10 @@ class GeneratedApiClient:
         """Cancel a training run (a running attempt is stopped and billed)."""
         return cast("Run", self._t.request("POST", f"/v1/runs/{quote_path_param(id, 'id')}/cancel", headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
+    def clear_trainer_sessions(self, id: str, *, session: str | None = None, timeout: float | None = None) -> ClearTrainerSessionsResponse:
+        """Clear recorded trajectories for all sessions (or one ?session=...) on a trainer."""
+        return cast("ClearTrainerSessionsResponse", self._t.request("DELETE", f"/v1/trainers/{quote_path_param(id, 'id')}/sessions", query={"session": session}, timeout=timeout))
+
     def close_trainer(self, id: str, body: CloseTrainerRequest | Mapping[str, Any] | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> Trainer:
         """Close a trainer: run the ops already submitted (or fail them with abort), save the final state, release the GPU."""
         return cast("Trainer", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/close", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
@@ -3217,6 +3296,10 @@ class GeneratedApiClient:
         """Start a trainer: a LoRA on one GPU that you drive op by op."""
         return cast("Trainer", self._t.request("POST", "/v1/trainers", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
+    def create_trainer_endpoint_token(self, id: str, body: CreateTrainerEndpointTokenRequest | Mapping[str, Any] | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerEndpointTokenResponse:
+        """Mint a short-lived token scoped strictly to OpenAI/Anthropic sampling on this trainer."""
+        return cast("TrainerEndpointTokenResponse", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/endpoint-tokens", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
     def create_upload(self, body: CreateUploadRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> UploadTicket:
         """Get an upload URL for a file to import (PUT the bytes, then create a dataset import, artifact import, or environment)."""
         return cast("UploadTicket", self._t.request("POST", "/v1/uploads", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
@@ -3236,6 +3319,10 @@ class GeneratedApiClient:
     def delete_source(self, id: str, *, timeout: float | None = None) -> Any:
         """Remove a source (its dataset and versions stay)."""
         return self._t.request("DELETE", f"/v1/sources/{quote_path_param(id, 'id')}", timeout=timeout)
+
+    def delete_trainer_session(self, id: str, session_id: str, *, timeout: float | None = None) -> ClearTrainerSessionsResponse:
+        """Clear recorded trajectories for one trainer session."""
+        return cast("ClearTrainerSessionsResponse", self._t.request("DELETE", f"/v1/trainers/{quote_path_param(id, 'id')}/sessions/{quote_path_param(session_id, 'session_id')}", timeout=timeout))
 
     def download_artifact(self, id: str, *, timeout: float | None = None) -> Response:
         """Download an artifact bundle (.grad.tar.gz); verify X-Artifact-Sha256 (streams `application/octet-stream`; read or close the response)."""
@@ -3304,6 +3391,10 @@ class GeneratedApiClient:
     def get_trainer_op(self, id: str, op_id: str, *, wait: float | None = None, timeout: float | None = None) -> TrainerOp:
         """Get an op; with wait, long-poll until it finishes."""
         return cast("TrainerOp", self._t.request("GET", f"/v1/trainers/{quote_path_param(id, 'id')}/ops/{quote_path_param(op_id, 'op_id')}", query={"wait": wait}, timeout=timeout))
+
+    def get_trainer_session_trajectories(self, id: str, session_id: str, *, timeout: float | None = None) -> TrainerSessionsResponse:
+        """Get recorded token-aligned trajectories for one trainer session."""
+        return cast("TrainerSessionsResponse", self._t.request("GET", f"/v1/trainers/{quote_path_param(id, 'id')}/sessions/{quote_path_param(session_id, 'session_id')}/trajectories", timeout=timeout))
 
     def get_usage_summary(self, *, from_: str | None = None, to: str | None = None, group_by: Literal['day', 'week', 'month', 'model', 'recipe', 'kind'] | None = None, timeout: float | None = None) -> UsageSummary:
         """Total cost and tokens over a period (default: this UTC month), by kind, the top runs and evals, and optional groups."""
@@ -3389,6 +3480,10 @@ class GeneratedApiClient:
     def list_trainer_ops(self, id: str, *, limit: int | None = None, cursor: str | None = None, after_seq: int | None = None, wait: float | None = None, timeout: float | None = None) -> ListTrainerOpsResponse:
         """List a trainer's ops (newest first), or with after_seq the finished ones after it, in order, waiting for the first."""
         return cast("ListTrainerOpsResponse", self._t.request("GET", f"/v1/trainers/{quote_path_param(id, 'id')}/ops", query={"limit": limit, "cursor": cursor, "after_seq": after_seq, "wait": wait}, timeout=timeout))
+
+    def list_trainer_session_trajectories(self, id: str, *, session: str | None = None, timeout: float | None = None) -> TrainerSessionsResponse:
+        """List recorded token-aligned trajectories from this trainer's OpenAI/Anthropic endpoint."""
+        return cast("TrainerSessionsResponse", self._t.request("GET", f"/v1/trainers/{quote_path_param(id, 'id')}/sessions", query={"session": session}, timeout=timeout))
 
     def list_trainer_snapshots(self, id: str, *, timeout: float | None = None) -> ListTrainerSnapshotsResponse:
         """List a trainer's pending and live snapshots."""
