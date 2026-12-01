@@ -568,8 +568,14 @@ Example:
     File(ImportArgs),
     /// Import a Hugging Face dataset (pulled by the trainer worker)
     #[command(after_help = "\
-Example:
-  grad datasets import hf HuggingFaceH4/ultrachat_200k --split train_sft --limit 2000 --name ultrachat")]
+Examples:
+  grad datasets import hf HuggingFaceH4/ultrachat_200k --split train_sft --limit 2000 --name ultrachat
+  grad datasets import hf org/custom --column system=sys --column prompt=data.question --column completion=data.answer
+
+When --column is omitted, standard ShareGPT/OpenHermes (`conversations`), Alpaca (`instruction`/`input`/`output`),
+and QA/Math (`question`/`answer`, `problem`/`solution`) layouts are auto-detected alongside native grad fields.
+Supported --column fields: messages, system, prompt, completion, input, output, chosen, rejected, answer,
+expected_output, tools, query, positive, negatives, scores, label, id, group_id, session_id (dotted paths allowed).")]
     Hf {
         /// Hugging Face repo (owner/name)
         repo: String,
@@ -588,10 +594,10 @@ Example:
         /// Import at most this many rows
         #[arg(long)]
         limit: Option<i64>,
-        /// Map a field to a column, e.g. --column prompt=question (repeatable)
+        /// Map a field to a column or dotted path (e.g. --column prompt=data.question, --column system=sys, --column label=is_good; repeatable)
         #[arg(long = "column", value_name = "FIELD=COLUMN")]
         columns: Vec<String>,
-        /// Preserve a column in record.metadata as KEY=COLUMN (repeatable)
+        /// Preserve a column (or dotted path) in record.metadata as KEY=COLUMN (repeatable)
         #[arg(long = "metadata-column", value_name = "KEY=COLUMN")]
         metadata_columns: Vec<String>,
         /// Preserve all unmapped Hugging Face columns in record.metadata

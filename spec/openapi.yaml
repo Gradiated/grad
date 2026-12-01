@@ -1343,7 +1343,9 @@ components:
                 type: string
                 minLength: 1
                 maxLength: 128
-              description: Map of metadata key to Hugging Face column name to preserve in each record's `metadata` object.
+                pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+              description: Map of metadata key to Hugging Face column name (or dotted nested path) to preserve in each record's
+                `metadata` object.
             keep_extra_metadata:
               type: boolean
               description: Preserve all unmapped Hugging Face columns in each record's `metadata` object.
@@ -1402,34 +1404,97 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+        system:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
         prompt:
           type: string
           minLength: 1
           maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
         completion:
           type: string
           minLength: 1
           maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+        input:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+        output:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
         chosen:
           type: string
           minLength: 1
           maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
         rejected:
           type: string
           minLength: 1
           maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
         answer:
           type: string
           minLength: 1
           maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+        expected_output:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+        tools:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
         query:
           type: string
           minLength: 1
           maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
         positive:
           type: string
           minLength: 1
           maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+        negatives:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+        scores:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+        label:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+        group_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
+        session_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$
       default: {}
       additionalProperties: false
     Environment:
@@ -7215,13 +7280,43 @@ components:
           minimum: 0
           maximum: 1
           description: "ppo, cispo, and stable_reinforce: the share of trained tokens whose ratio was clipped."
+        preference_accuracy:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: "simpo and orpo: fraction of preference pairs where chosen has higher length-normalized log-prob than
+            rejected."
+        margin_mean:
+          type: number
+          description: "simpo and orpo: mean reward margin (`beta * (avg_lp_chosen - avg_lp_rejected)`) or log-odds ratio
+            (`log_odds_chosen - log_odds_rejected`)."
+        chosen_reward_mean:
+          type: number
+          description: "simpo and kto: mean implicit reward on chosen / desirable sequences."
+        rejected_reward_mean:
+          type: number
+          description: "simpo and kto: mean implicit reward on rejected / undesirable sequences."
+        sft_loss_mean:
+          type: number
+          description: "orpo and kl_anchor: mean SFT negative log-likelihood component."
+        or_loss_mean:
+          type: number
+          description: "orpo: mean odds-ratio preference loss component."
+        kl_ref:
+          type: number
+          description: "kto, npo and kl_anchor: reference divergence diagnostic (batch `z_ref` for kto, mean log-ratio for npo,
+            mean KL penalty for kl_anchor)."
+        ref_diff_max:
+          type: number
+          minimum: 0
+          description: "kto, npo and kl_anchor: max |logprob - ref_logprob| over trained tokens."
       required:
         - tokens
         - trained_tokens
         - token_accuracy
-      description: "Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and
-        `stable_reinforce`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics
-        plus staleness."
+      description: Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`,
+        `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and
+        `kl_anchor`.
     ForwardResult:
       type: object
       properties:
@@ -7613,6 +7708,8 @@ components:
               $ref: "#/components/schemas/Tensor"
             advantages:
               $ref: "#/components/schemas/Tensor"
+            ref_logprobs:
+              $ref: "#/components/schemas/Tensor"
             media:
               type: array
               items:
@@ -7625,10 +7722,11 @@ components:
           additionalProperties: false
           description: "Token ids (`tokens`, int32, length T) and per-token float32 fields of the same length, index i meaning
             token i: `weights` (how much predicting `tokens[i]` from `tokens[:i]` counts: cross_entropy's weights, the
-            RL losses' mask and weighting), `coefficients` (the linear loss's d(loss)/d(logprob), what a client-side
-            custom loss sends), `sampling_logprobs` (the log-prob each token had when it was sampled: a sample's
-            `logprobs`, 0 on prompt and environment tokens) and `advantages` (the RL losses' per-token advantage). Index
-            0 of each must be 0: nothing predicts the first token."
+            RL/preference/reference losses' mask and weighting), `coefficients` (the linear loss's d(loss)/d(logprob),
+            what a client-side custom loss sends), `sampling_logprobs` (the log-prob each token had when it was sampled:
+            a sample's `logprobs`, 0 on prompt and environment tokens), `advantages` (the RL losses' per-token
+            advantage, or KTO's +1/-1 desirability) and `ref_logprobs` (per-token reference model log-probs for `kto`,
+            `npo` and `kl_anchor`). Index 0 of each must be 0: nothing predicts the first token."
         - type: object
           properties:
             messages:
@@ -7670,6 +7768,11 @@ components:
         - $ref: "#/components/schemas/CispoLoss"
         - $ref: "#/components/schemas/DroLoss"
         - $ref: "#/components/schemas/StableReinforceLoss"
+        - $ref: "#/components/schemas/SimpoLoss"
+        - $ref: "#/components/schemas/OrpoLoss"
+        - $ref: "#/components/schemas/KtoLoss"
+        - $ref: "#/components/schemas/NpoLoss"
+        - $ref: "#/components/schemas/KlAnchorLoss"
       discriminator:
         propertyName: type
         mapping:
@@ -7680,6 +7783,11 @@ components:
           cispo: "#/components/schemas/CispoLoss"
           dro: "#/components/schemas/DroLoss"
           stable_reinforce: "#/components/schemas/StableReinforceLoss"
+          simpo: "#/components/schemas/SimpoLoss"
+          orpo: "#/components/schemas/OrpoLoss"
+          kto: "#/components/schemas/KtoLoss"
+          npo: "#/components/schemas/NpoLoss"
+          kl_anchor: "#/components/schemas/KlAnchorLoss"
       description: "A weighted sum over tokens, additive over datums: `scale * sum(w * term)`."
     CrossEntropyLoss:
       type: object
@@ -7837,6 +7945,135 @@ components:
       description: "`scale * sum(w * (-min(r * A, clip(r, 1 - clip_low, 1 + clip_high) * A) + kl_coef * k3))` with asymmetric
         clipping (default `clip_low=0.2`, `clip_high=0.28`) and optional non-negative Schulman k3 KL penalty. Reads
         `weights`, `sampling_logprobs` and `advantages`."
+    SimpoLoss:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - simpo
+        scale:
+          type: number
+          exclusiveMinimum: 0
+          description: Default `1 / num_pairs` of this call.
+        beta:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 100
+          default: 2
+        gamma:
+          type: number
+          minimum: 0
+          maximum: 100
+          default: 0.5
+      required:
+        - type
+      additionalProperties: false
+      description: Simple Preference Optimization over paired chosen/rejected datums (`[chosen_0, rejected_0, ...]`). Uses
+        length-normalized average log-probs `avg_lp = sum(w * lp) / sum(w)` with per-pair loss `-log_sigmoid(beta *
+        (avg_lp_chosen - avg_lp_rejected) - gamma)`. Reads `weights` (or chat datums).
+    OrpoLoss:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - orpo
+        scale:
+          type: number
+          exclusiveMinimum: 0
+          description: Default `1 / num_pairs` of this call.
+        beta:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 100
+          default: 0.1
+      required:
+        - type
+      additionalProperties: false
+      description: Odds-Ratio Preference Optimization over paired chosen/rejected datums (`[chosen_0, rejected_0, ...]`).
+        Combines length-normalized SFT NLL on chosen (`-avg_lp_chosen`) with `beta * -log_sigmoid(log_odds_chosen -
+        log_odds_rejected)`. Reads `weights` (or chat datums).
+    KtoLoss:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - kto
+        scale:
+          type: number
+          exclusiveMinimum: 0
+          description: Default `1 / num_active_datums` of this call.
+        beta:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 10
+          default: 0.1
+        desirable_weight:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 100
+          default: 1
+        undesirable_weight:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 100
+          default: 1
+      required:
+        - type
+      additionalProperties: false
+      description: Kahneman-Tversky Optimization on unpaired single datums carrying `weights`, `ref_logprobs`, and binary
+        desirability in `advantages` (`+1` desirable / `-1` undesirable) with batch-wide KL baseline `z_ref`.
+    NpoLoss:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - npo
+        scale:
+          type: number
+          exclusiveMinimum: 0
+          description: Default `1 / num_active_datums` of this call.
+        beta:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 10
+          default: 0.1
+      required:
+        - type
+      additionalProperties: false
+      description: "Negative Preference Optimization for unlearning on forget datums carrying `weights` and `ref_logprobs`:
+        `-(2 / beta) * log_sigmoid(-beta * sum(w * (lp - ref_lp)))`."
+    KlAnchorLoss:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - kl_anchor
+        scale:
+          type: number
+          exclusiveMinimum: 0
+          description: Default `1 / sum(weights)` of this call.
+        beta:
+          type: number
+          minimum: 0
+          maximum: 100
+          default: 0.1
+        mode:
+          type: string
+          enum:
+            - k3
+            - mse
+          default: k3
+      required:
+        - type
+      additionalProperties: false
+      description: KL-anchored SFT/retain loss (`scale * sum(w * (-lp + beta * kl(lp, ref_lp)))`) on datums carrying `weights`
+        and `ref_logprobs`, with `mode='k3'` (Schulman non-negative `exp(ref - lp) - (ref - lp) - 1`) or `mode='mse'`
+        (`(lp - ref)^2`).
     ForwardRequest:
       type: object
       properties:

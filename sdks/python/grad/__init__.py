@@ -193,6 +193,7 @@ from .trainers import (
     SaveStateResult,
     Snapshot,
     SnapshotInfo,
+    StepResult,
     Trainer,
     masked_mean,
 )
@@ -278,6 +279,7 @@ __all__ = [
     "SamplingClient",
     "SaveStateResult",
     "StableReinforce",
+    "StepResult",
     "Trainer",
     "TrainerOpError",
     "masked_mean",

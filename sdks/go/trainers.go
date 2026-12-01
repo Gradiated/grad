@@ -113,6 +113,7 @@ type Datum struct {
 	Coefficients     []float32
 	SamplingLogprobs []float32
 	Advantages       []float32
+	RefLogprobs      []float32
 	// Media holds inline multimodal payloads aligned with placeholder tokens in Tokens.
 	Media []MediaItem
 
@@ -169,7 +170,7 @@ type Continuation struct {
 
 func (d Datum) wire(i int) (generated.Datum, error) {
 	if len(d.Messages) > 0 {
-		if d.Tokens != nil || d.Weights != nil || d.Coefficients != nil || d.SamplingLogprobs != nil || d.Advantages != nil {
+		if d.Tokens != nil || d.Weights != nil || d.Coefficients != nil || d.SamplingLogprobs != nil || d.Advantages != nil || d.RefLogprobs != nil {
 			return generated.Datum{}, newError("invalid_datum", "data[%d] has both messages and tokens", i)
 		}
 		w := generated.Datum{Messages: d.Messages, Tools: d.Tools}
@@ -196,6 +197,9 @@ func (d Datum) wire(i int) (generated.Datum, error) {
 	}
 	if d.Advantages != nil {
 		w.Advantages = ptr(Float32Tensor(d.Advantages))
+	}
+	if d.RefLogprobs != nil {
+		w.RefLogprobs = ptr(Float32Tensor(d.RefLogprobs))
 	}
 	if len(d.Media) > 0 {
 		w.Media = append([]MediaItem(nil), d.Media...)
@@ -257,6 +261,40 @@ type StableReinforce struct {
 	Scale                     float64
 }
 
+// SimPO is Simple Preference Optimization over paired [chosen_0, rejected_0, ...] datums
+// (Beta 2.0, Gamma 0.5).
+type SimPO struct {
+	Beta, Gamma *float64
+	Scale       float64
+}
+
+// ORPO is Odds-Ratio Preference Optimization over paired [chosen_0, rejected_0, ...] datums
+// (Beta 0.1).
+type ORPO struct {
+	Beta  *float64
+	Scale float64
+}
+
+// KTO is Kahneman-Tversky Optimization on unpaired datums with RefLogprobs and +1/-1 Advantages
+// (Beta 0.1, DesirableWeight 1.0, UndesirableWeight 1.0).
+type KTO struct {
+	Beta, DesirableWeight, UndesirableWeight *float64
+	Scale                                    float64
+}
+
+// NPO is Negative Preference Optimization on forget datums with RefLogprobs (Beta 0.1).
+type NPO struct {
+	Beta  *float64
+	Scale float64
+}
+
+// KLAnchor is KL-anchored SFT/retain loss (Beta 0.1, Mode "k3" or "mse") with RefLogprobs.
+type KLAnchor struct {
+	Beta  *float64
+	Mode  string
+	Scale float64
+}
+
 func (l ImportanceSampling) trainerLoss() generated.TrainerLoss {
 	return generated.TrainerLoss{Type: "importance_sampling", Scale: optFloat(l.Scale)}
 }
@@ -275,6 +313,31 @@ func (l DRO) trainerLoss() generated.TrainerLoss {
 
 func (l StableReinforce) trainerLoss() generated.TrainerLoss {
 	return generated.TrainerLoss{Type: "stable_reinforce", Scale: optFloat(l.Scale), ClipLow: l.ClipLow, ClipHigh: l.ClipHigh, KLCoef: l.KLCoef}
+}
+
+func (l SimPO) trainerLoss() generated.TrainerLoss {
+	return generated.TrainerLoss{Type: "simpo", Scale: optFloat(l.Scale), Beta: l.Beta, Gamma: l.Gamma}
+}
+
+func (l ORPO) trainerLoss() generated.TrainerLoss {
+	return generated.TrainerLoss{Type: "orpo", Scale: optFloat(l.Scale), Beta: l.Beta}
+}
+
+func (l KTO) trainerLoss() generated.TrainerLoss {
+	return generated.TrainerLoss{Type: "kto", Scale: optFloat(l.Scale), Beta: l.Beta, DesirableWeight: l.DesirableWeight, UndesirableWeight: l.UndesirableWeight}
+}
+
+func (l NPO) trainerLoss() generated.TrainerLoss {
+	return generated.TrainerLoss{Type: "npo", Scale: optFloat(l.Scale), Beta: l.Beta}
+}
+
+func (l KLAnchor) trainerLoss() generated.TrainerLoss {
+	var mode *generated.TrainerLossMode
+	if l.Mode != "" {
+		m := generated.TrainerLossMode(l.Mode)
+		mode = &m
+	}
+	return generated.TrainerLoss{Type: "kl_anchor", Scale: optFloat(l.Scale), Beta: l.Beta, Mode: mode}
 }
 
 // OpOptions are ForwardBackward's and Forward's optional settings.

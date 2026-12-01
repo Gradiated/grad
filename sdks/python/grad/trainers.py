@@ -81,6 +81,7 @@ __all__ = [
     "SaveStateResult",
     "Snapshot",
     "SnapshotInfo",
+    "StepResult",
     "Trainer",
     "Trainers",
     "masked_mean",
@@ -195,11 +196,12 @@ class Datum:
     coefficients: Any = None
     sampling_logprobs: Any = None
     advantages: Any = None
+    ref_logprobs: Any = None
     media: Sequence[MediaItem | Image | Audio | Mapping[str, Any]] | None = None
 
     def __repr__(self) -> str:
         n = len(self.tokens) if hasattr(self.tokens, "__len__") else "?"
-        present = [k for k in ("weights", "coefficients", "sampling_logprobs", "advantages") if getattr(self, k) is not None]
+        present = [k for k in ("weights", "coefficients", "sampling_logprobs", "advantages", "ref_logprobs") if getattr(self, k) is not None]
         parts = [f"tokens={n}"]
         if present:
             parts.append(f"fields={present}")
@@ -210,7 +212,7 @@ class Datum:
     def to_dict(self) -> dict[str, Any]:
         """The wire form (tensors base64-encoded)."""
         out: dict[str, Any] = {"tokens": encode_tensor(self.tokens, "int32")}
-        for name in ("weights", "coefficients", "sampling_logprobs", "advantages"):
+        for name in ("weights", "coefficients", "sampling_logprobs", "advantages", "ref_logprobs"):
             value = getattr(self, name)
             if value is not None:
                 out[name] = encode_tensor(value, "float32")
@@ -294,6 +296,7 @@ class RenderedDatum(Datum):
             self.coefficients,
             self.sampling_logprobs,
             self.advantages,
+            self.ref_logprobs,
             self.media,
         ).to_dict()
 
@@ -379,6 +382,11 @@ _TRAINER_LOSSES: dict[str, tuple[str, ...]] = {
     "cispo": ("clip_low", "clip_high"),
     "dro": ("beta",),
     "stable_reinforce": ("clip_low", "clip_high", "kl_coef"),
+    "simpo": ("beta", "gamma"),
+    "orpo": ("beta",),
+    "kto": ("beta", "desirable_weight", "undesirable_weight"),
+    "npo": ("beta",),
+    "kl_anchor": ("beta", "mode"),
 }
 RL_LOSSES = frozenset({"importance_sampling", "ppo", "cispo", "dro", "stable_reinforce"})
 
@@ -391,7 +399,10 @@ def _loss(loss: Any) -> dict[str, Any]:
             f"loss {kind!r} on a trainer",
             "trainers take losses.CrossEntropy(scale=), losses.Linear(scale=), losses.ImportanceSampling(scale=), "
             "losses.PPO(clip_low=, clip_high=, scale=), losses.CISPO(clip_low=, clip_high=, scale=), "
-            "losses.DRO(beta=, scale=), losses.StableReinforce(clip_low=, clip_high=, kl_coef=, scale=) "
+            "losses.DRO(beta=, scale=), losses.StableReinforce(clip_low=, clip_high=, kl_coef=, scale=), "
+            "losses.SimPO(beta=, gamma=, scale=), losses.ORPO(beta=, scale=), "
+            "losses.KTO(beta=, desirable_weight=, undesirable_weight=, scale=), "
+            "losses.NPO(beta=, scale=), losses.KLAnchor(beta=, mode=, scale=) "
             "or a losses.CustomLoss subclass.",
         )
     out: dict[str, Any] = {"type": kind}
@@ -495,6 +506,18 @@ class OptimStepResult(APIObject):
         if self.lr is not None:
             out.setdefault("lr", self.lr)
         return AttrDict(out)
+
+
+@dataclass(frozen=True)
+class StepResult:
+    """Result of one pipelined ``forward_backward`` + ``optim_step`` via :meth:`Trainer.train_step`."""
+
+    step: int
+    loss: float
+    grad_norm: float | None
+    metrics: AttrDict
+    forward_backward: ForwardBackwardResult
+    optim_step: OptimStepResult
 
 
 @dataclass(kw_only=True, repr=False, eq=False)
@@ -1516,6 +1539,61 @@ class Trainer(APIObject):
         """One AdamW step from the accumulated gradients: ``optim.AdamW(lr=5e-4, ...)``."""
         return self._submit("optim_step", _optim(optimizer), self._decoder(OptimStepResult))
 
+    def train_step(
+        self,
+        data: Any,
+        *,
+        loss: Any,
+        optim: Any,
+        temperature: float | None = None,
+        metrics: Mapping[str, float] | None = None,
+        log: bool = True,
+    ) -> StepResult:
+        """Pipeline ``forward_backward`` + ``optim_step``, wait for both, optionally log metrics,
+        and return a :class:`StepResult`."""
+        fb = self.forward_backward(data, loss=loss, temperature=temperature)
+        opt = self.optim_step(optim)
+        fb_res = fb.result()
+        opt_res = opt.result()
+        if log:
+            to_log: dict[str, float] = {"loss": fb_res.loss, **(metrics or {})}
+            self.log_metrics(opt_res.step, to_log)
+        return StepResult(
+            step=opt_res.step,
+            loss=fb_res.loss,
+            grad_norm=opt_res.grad_norm,
+            metrics=fb_res.metrics,
+            forward_backward=fb_res,
+            optim_step=opt_res,
+        )
+
+    async def train_step_async(
+        self,
+        data: Any,
+        *,
+        loss: Any,
+        optim: Any,
+        temperature: float | None = None,
+        metrics: Mapping[str, float] | None = None,
+        log: bool = True,
+    ) -> StepResult:
+        """Async counterpart to :meth:`train_step`."""
+        fb = self.forward_backward(data, loss=loss, temperature=temperature)
+        opt = self.optim_step(optim)
+        fb_res = await fb
+        opt_res = await opt
+        if log:
+            to_log: dict[str, float] = {"loss": fb_res.loss, **(metrics or {})}
+            await asyncio.to_thread(self.log_metrics, opt_res.step, to_log)
+        return StepResult(
+            step=opt_res.step,
+            loss=fb_res.loss,
+            grad_norm=opt_res.grad_norm,
+            metrics=fb_res.metrics,
+            forward_backward=fb_res,
+            optim_step=opt_res,
+        )
+
     def sample(
         self,
         prompts: Any,
@@ -2021,12 +2099,24 @@ def _torch() -> Any:
 
 class CustomLossOutput:
     """What ``CustomLoss.compute(data, out)`` reads, one entry per datum: ``logprobs`` (float32,
-    ``requires_grad``), ``weights`` (float32; ones after index 0 when the datum had none) and
-    ``tokens`` (int64), each of length T."""
+    ``requires_grad``), ``weights`` (float32; ones after index 0 when the datum had none),
+    ``tokens`` (int64), and ``ref_logprobs`` (detached float32 tensors when
+    ``CustomLoss.include_ref_logprobs`` is True, else ``None``), each of length T."""
 
-    def __init__(self, torch: Any, datums: Sequence[Mapping[str, Any]], logprobs: Sequence[Any]) -> None:
+    def __init__(
+        self,
+        torch: Any,
+        datums: Sequence[Mapping[str, Any]],
+        logprobs: Sequence[Any],
+        ref_logprobs: Sequence[Any] | None = None,
+    ) -> None:
         self.tokens = [torch.tensor(_values(d["tokens"]), dtype=torch.int64) for d in datums]
         self.logprobs = [torch.tensor(_values(lp), dtype=torch.float32, requires_grad=True) for lp in logprobs]
+        self.ref_logprobs: list[Any] | None = (
+            [torch.tensor(_values(lp), dtype=torch.float32) for lp in ref_logprobs]
+            if ref_logprobs is not None
+            else None
+        )
         self.weights = []
         for d, tokens in zip(datums, self.tokens):
             if "weights" in d:
@@ -2052,11 +2142,12 @@ def _custom_forward_backward(
     temperature: float | None = None,
     staleness: Sequence[int] = (),
 ) -> Future[ForwardBackwardResult]:
-    """render (chats) -> forward -> compute() with autograd -> forward_backward(linear, coefficients)."""
+    """render (chats) -> forward (+ initial forward if include_ref_logprobs) -> compute() with autograd -> forward_backward(linear, coefficients)."""
     torch = _torch()
     outputs = tuple(getattr(loss, "outputs", ("logprobs",)))
     if outputs != ("logprobs",):
         raise NotAvailableInV0Error(f"CustomLoss outputs={outputs!r}", 'phase 1 custom losses read outputs=("logprobs",) only.')
+    want_ref = bool(getattr(loss, "include_ref_logprobs", False))
     items = _items(data)
     datums = [_datum(d) for d in items]
     decode = trainer._decoder(ForwardBackwardResult)
@@ -2070,12 +2161,15 @@ def _custom_forward_backward(
                 rendered = trainer.render([datums[i] for i in chats]).result()
                 for i, r in zip(chats, rendered.data):
                     datums[i] = r.to_dict()
-            forward = trainer.forward(datums, temperature=temperature).result()
+            fwd_fut = trainer.forward(datums, temperature=temperature)
+            ref_fut = trainer.forward(datums, weights="initial", temperature=temperature) if want_ref else None
+            forward = fwd_fut.result()
+            ref_logprobs = ref_fut.result().logprobs if ref_fut is not None else None
         except (GradAPIError, APIConnectionError, TrainerOpError) as exc:
             failed: Future[ForwardBackwardResult] = Future(trainer, -1, "forward_backward", decode)
             failed._fail(exc)
             return failed
-        out = CustomLossOutput(torch, datums, forward.logprobs)
+        out = CustomLossOutput(torch, datums, forward.logprobs, ref_logprobs=ref_logprobs)
         value = loss.compute(items, out)
         if not torch.is_tensor(value) or value.numel() != 1 or not value.requires_grad:
             raise TypeError(f"{type(loss).__name__}.compute() must return a scalar tensor computed from out.logprobs, got {value!r}.")

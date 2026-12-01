@@ -54,7 +54,7 @@ from .templates import (
 )
 
 _DTYPES = {"int32": "<i4", "float32": "<f4"}
-PER_TOKEN_FIELDS = ("weights", "coefficients", "sampling_logprobs", "advantages")
+PER_TOKEN_FIELDS = ("weights", "coefficients", "sampling_logprobs", "advantages", "ref_logprobs")
 METRICS = ("tokens", "trained_tokens", "token_accuracy")
 RL_METRICS = (
     "kl_sample_train",
@@ -64,6 +64,16 @@ RL_METRICS = (
     "ratio_mean",
     "ratio_max",
     "clip_fraction",
+)
+EXTRA_LOSS_METRICS = (
+    "preference_accuracy",
+    "margin_mean",
+    "chosen_reward_mean",
+    "rejected_reward_mean",
+    "sft_loss_mean",
+    "or_loss_mean",
+    "kl_ref",
+    "ref_diff_max",
 )
 
 
@@ -724,7 +734,7 @@ class Session:
                 else prepared
             )
             m = e.forward_backward(datums, from_wire(request["loss"]), abort=abort, temperature=float(request.get("temperature", 1.0)))
-            metrics = {k: m[k] for k in (*METRICS, *RL_METRICS) if k in m}
+            metrics = {k: m[k] for k in (*METRICS, *RL_METRICS, *EXTRA_LOSS_METRICS) if k in m}
             if truncated:
                 metrics["truncated"] = truncated
             return Outcome(

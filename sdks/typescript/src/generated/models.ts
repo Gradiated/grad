@@ -432,6 +432,7 @@ export type Datum = {
   coefficients?: Tensor | undefined;
   samplingLogprobs?: Tensor | undefined;
   advantages?: Tensor | undefined;
+  refLogprobs?: Tensor | undefined;
   /** Multimodal payloads aligned in left-to-right appearance order with expanded media placeholder tokens in `tokens`. */
   media?: Array<MediaItem> | undefined;
 } | {
@@ -848,13 +849,24 @@ export interface GpuInfo {
 
 export interface HfColumnMapping {
   messages?: string | undefined;
+  system?: string | undefined;
   prompt?: string | undefined;
   completion?: string | undefined;
+  input?: string | undefined;
+  output?: string | undefined;
   chosen?: string | undefined;
   rejected?: string | undefined;
   answer?: string | undefined;
+  expectedOutput?: string | undefined;
+  tools?: string | undefined;
   query?: string | undefined;
   positive?: string | undefined;
+  negatives?: string | undefined;
+  scores?: string | undefined;
+  label?: string | undefined;
+  id?: string | undefined;
+  groupId?: string | undefined;
+  sessionId?: string | undefined;
 }
 
 export interface ImportJob {
@@ -897,7 +909,7 @@ export type ImportSource = {
   config?: string | undefined;
   revision?: string | undefined;
   columns?: HfColumnMapping | undefined;
-  /** Map of metadata key to Hugging Face column name to preserve in each record's `metadata` object. */
+  /** Map of metadata key to Hugging Face column name (or dotted nested path) to preserve in each record's `metadata` object. */
   metadataColumns?: Record<string, string> | undefined;
   /** Preserve all unmapped Hugging Face columns in each record's `metadata` object. */
   keepExtraMetadata?: boolean | undefined;
@@ -931,6 +943,25 @@ export interface ImportanceSamplingLoss {
 export type InterruptionReason = "lease_lost" | "compute_reclaimed" | "worker_error" | "oom";
 
 export const InterruptionReasonValues = ["lease_lost", "compute_reclaimed", "worker_error", "oom"] as const;
+
+/** KL-anchored SFT/retain loss (`scale * sum(w * (-lp + beta * kl(lp, ref_lp)))`) on datums carrying `weights` and `ref_logprobs`, with `mode='k3'` (Schulman non-negative `exp(ref - lp) - (ref - lp) - 1`) or `mode='mse'` (`(lp - ref)^2`). */
+export interface KlAnchorLoss {
+  type: "kl_anchor";
+  /** Default `1 / sum(weights)` of this call. */
+  scale?: number | undefined;
+  beta?: number | undefined;
+  mode?: "k3" | "mse" | undefined;
+}
+
+/** Kahneman-Tversky Optimization on unpaired single datums carrying `weights`, `ref_logprobs`, and binary desirability in `advantages` (`+1` desirable / `-1` undesirable) with batch-wide KL baseline `z_ref`. */
+export interface KtoLoss {
+  type: "kto";
+  /** Default `1 / num_active_datums` of this call. */
+  scale?: number | undefined;
+  beta?: number | undefined;
+  desirableWeight?: number | undefined;
+  undesirableWeight?: number | undefined;
+}
 
 /** `scale * sum(coefficients * logprobs)` over token datums' `coefficients`: exact for any loss of the tokens' log-probs (not of entropy or other vocabulary-wide outputs). */
 export interface LinearLoss {
@@ -1061,6 +1092,14 @@ export type Modality = "text" | "image" | "audio";
 
 export const ModalityValues = ["text", "image", "audio"] as const;
 
+/** Negative Preference Optimization for unlearning on forget datums carrying `weights` and `ref_logprobs`: `-(2 / beta) * log_sigmoid(-beta * sum(w * (lp - ref_lp)))`. */
+export interface NpoLoss {
+  type: "npo";
+  /** Default `1 / num_active_datums` of this call. */
+  scale?: number | undefined;
+  beta?: number | undefined;
+}
+
 /** Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`). */
 export type OptimStepObjective = "sft" | "rl" | "dpo";
 
@@ -1097,6 +1136,14 @@ export interface OptimizerSpec {
   weightDecay?: number | undefined;
   /** Max global gradient norm; 0 disables clipping. */
   gradClip?: number | undefined;
+}
+
+/** Odds-Ratio Preference Optimization over paired chosen/rejected datums (`[chosen_0, rejected_0, ...]`). Combines length-normalized SFT NLL on chosen (`-avg_lp_chosen`) with `beta * -log_sigmoid(log_odds_chosen - log_odds_rejected)`. Reads `weights` (or chat datums). */
+export interface OrpoLoss {
+  type: "orpo";
+  /** Default `1 / num_pairs` of this call. */
+  scale?: number | undefined;
+  beta?: number | undefined;
 }
 
 export interface PhaseEvent {
@@ -1734,6 +1781,15 @@ export interface SetSecretRequest {
   allowedHosts?: Array<string> | undefined;
 }
 
+/** Simple Preference Optimization over paired chosen/rejected datums (`[chosen_0, rejected_0, ...]`). Uses length-normalized average log-probs `avg_lp = sum(w * lp) / sum(w)` with per-pair loss `-log_sigmoid(beta * (avg_lp_chosen - avg_lp_rejected) - gamma)`. Reads `weights` (or chat datums). */
+export interface SimpoLoss {
+  type: "simpo";
+  /** Default `1 / num_pairs` of this call. */
+  scale?: number | undefined;
+  beta?: number | undefined;
+  gamma?: number | undefined;
+}
+
 export interface Snapshot {
   trainerId: string;
   /** The snapshot op's seq: its id within the trainer. */
@@ -2005,9 +2061,9 @@ export interface TrainerExportRequest {
 }
 
 /** A weighted sum over tokens, additive over datums: `scale * sum(w * term)`. */
-export type TrainerLoss = CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss;
+export type TrainerLoss = CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss | SimpoLoss | OrpoLoss | KtoLoss | NpoLoss | KlAnchorLoss;
 
-/** Over the tokens the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`: with snapshot sampling and no step in between they measure numerics only, otherwise numerics plus staleness. */
+/** Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`. */
 export interface TrainerLossMetrics {
   tokens: number;
   /** Tokens the loss reads (nonzero weight or coefficient). */
@@ -2026,6 +2082,22 @@ export interface TrainerLossMetrics {
   ratioMax?: number | undefined;
   /** ppo, cispo, and stable_reinforce: the share of trained tokens whose ratio was clipped. */
   clipFraction?: number | undefined;
+  /** simpo and orpo: fraction of preference pairs where chosen has higher length-normalized log-prob than rejected. */
+  preferenceAccuracy?: number | undefined;
+  /** simpo and orpo: mean reward margin (`beta * (avg_lp_chosen - avg_lp_rejected)`) or log-odds ratio (`log_odds_chosen - log_odds_rejected`). */
+  marginMean?: number | undefined;
+  /** simpo and kto: mean implicit reward on chosen / desirable sequences. */
+  chosenRewardMean?: number | undefined;
+  /** simpo and kto: mean implicit reward on rejected / undesirable sequences. */
+  rejectedRewardMean?: number | undefined;
+  /** orpo and kl_anchor: mean SFT negative log-likelihood component. */
+  sftLossMean?: number | undefined;
+  /** orpo: mean odds-ratio preference loss component. */
+  orLossMean?: number | undefined;
+  /** kto, npo and kl_anchor: reference divergence diagnostic (batch `z_ref` for kto, mean log-ratio for npo, mean KL penalty for kl_anchor). */
+  klRef?: number | undefined;
+  /** kto, npo and kl_anchor: max |logprob - ref_logprob| over trained tokens. */
+  refDiffMax?: number | undefined;
 }
 
 /** A client-logged scalar metrics snapshot (e.g. `mean_reward`, `mean_turns`, custom RL metrics) at a training step. */

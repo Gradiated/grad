@@ -238,16 +238,41 @@ export const CONNECTOR_NAMES = [
   "langsmith",
 ] as const;
 
+/** A Hugging Face column name or dotted nested path (e.g. `data.question`): non-empty segments, no `..` or control chars. */
+export const HfColumnPathSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(
+    /^[^\x00-\x1f\x7f.]+(?:\.[^\x00-\x1f\x7f.]+)*$/,
+    "Expected a column name or dotted path with non-empty segments and no control characters.",
+  )
+  .refine(
+    (v) => v.split(".").every((s) => s.trim().length > 0),
+    "Column path segments must not be blank.",
+  );
+
 export const HfColumnMappingSchema = z
   .strictObject({
-    messages: z.string().min(1).max(128).optional(),
-    prompt: z.string().min(1).max(128).optional(),
-    completion: z.string().min(1).max(128).optional(),
-    chosen: z.string().min(1).max(128).optional(),
-    rejected: z.string().min(1).max(128).optional(),
-    answer: z.string().min(1).max(128).optional(),
-    query: z.string().min(1).max(128).optional(),
-    positive: z.string().min(1).max(128).optional(),
+    messages: HfColumnPathSchema.optional(),
+    system: HfColumnPathSchema.optional(),
+    prompt: HfColumnPathSchema.optional(),
+    completion: HfColumnPathSchema.optional(),
+    input: HfColumnPathSchema.optional(),
+    output: HfColumnPathSchema.optional(),
+    chosen: HfColumnPathSchema.optional(),
+    rejected: HfColumnPathSchema.optional(),
+    answer: HfColumnPathSchema.optional(),
+    expected_output: HfColumnPathSchema.optional(),
+    tools: HfColumnPathSchema.optional(),
+    query: HfColumnPathSchema.optional(),
+    positive: HfColumnPathSchema.optional(),
+    negatives: HfColumnPathSchema.optional(),
+    scores: HfColumnPathSchema.optional(),
+    label: HfColumnPathSchema.optional(),
+    id: HfColumnPathSchema.optional(),
+    group_id: HfColumnPathSchema.optional(),
+    session_id: HfColumnPathSchema.optional(),
   })
   .openapi("HfColumnMapping");
 
@@ -286,11 +311,11 @@ export const ImportSourceSchema = z
       revision: HfRevisionSchema.optional(),
       columns: HfColumnMappingSchema.default({}),
       metadata_columns: z
-        .record(z.string().min(1).max(128), z.string().min(1).max(128))
+        .record(z.string().min(1).max(128), HfColumnPathSchema)
         .optional()
         .openapi({
           description:
-            "Map of metadata key to Hugging Face column name to preserve in each record's `metadata` object.",
+            "Map of metadata key to Hugging Face column name (or dotted nested path) to preserve in each record's `metadata` object.",
         }),
       keep_extra_metadata: z.boolean().optional().openapi({
         description:

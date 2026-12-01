@@ -364,6 +364,7 @@ pub struct Datum {
     pub coefficients: Option<Vec<f32>>,
     pub sampling_logprobs: Option<Vec<f32>>,
     pub advantages: Option<Vec<f32>>,
+    pub ref_logprobs: Option<Vec<f32>>,
     /// Multimodal payloads aligned in left-to-right appearance order with placeholder tokens in `tokens`.
     pub media: Option<Vec<MediaItem>>,
     pub messages: Option<Vec<ChatMessage>>,
@@ -409,6 +410,12 @@ impl Datum {
 
     pub fn advantages(mut self, v: Vec<f32>) -> Self {
         self.advantages = Some(v);
+        self
+    }
+
+    /// Reference model per-token log-probs (for `kto`, `npo`, and `kl_anchor`).
+    pub fn ref_logprobs(mut self, v: Vec<f32>) -> Self {
+        self.ref_logprobs = Some(v);
         self
     }
 
@@ -475,6 +482,7 @@ impl Datum {
                     ("coefficients", &self.coefficients),
                     ("sampling_logprobs", &self.sampling_logprobs),
                     ("advantages", &self.advantages),
+                    ("ref_logprobs", &self.ref_logprobs),
                 ] {
                     if let Some(v) = values {
                         m.insert(key.into(), json!(float32_tensor(v)));
@@ -625,6 +633,39 @@ pub enum Loss {
         clip_high: Option<f64>,
         kl_coef: Option<f64>,
     },
+    /// Simple Preference Optimization over paired `[chosen_0, rejected_0, ...]` datums
+    /// (`beta` default 2.0, `gamma` default 0.5).
+    Simpo {
+        scale: Option<f64>,
+        beta: Option<f64>,
+        gamma: Option<f64>,
+    },
+    /// Odds-Ratio Preference Optimization over paired `[chosen_0, rejected_0, ...]` datums
+    /// (`beta` default 0.1).
+    Orpo {
+        scale: Option<f64>,
+        beta: Option<f64>,
+    },
+    /// Kahneman-Tversky Optimization on unpaired datums with `ref_logprobs` and `+1`/`-1`
+    /// `advantages` (`beta` 0.1, `desirable_weight` 1.0, `undesirable_weight` 1.0).
+    Kto {
+        scale: Option<f64>,
+        beta: Option<f64>,
+        desirable_weight: Option<f64>,
+        undesirable_weight: Option<f64>,
+    },
+    /// Negative Preference Optimization on forget datums with `ref_logprobs` (`beta` default 0.1).
+    Npo {
+        scale: Option<f64>,
+        beta: Option<f64>,
+    },
+    /// KL-anchored SFT/retain loss (`cross_entropy + beta * kl(lp, ref_lp)`) with `mode` `"k3"`
+    /// (default) or `"mse"`.
+    KlAnchor {
+        scale: Option<f64>,
+        beta: Option<f64>,
+        mode: Option<&'static str>,
+    },
 }
 
 impl Default for Loss {
@@ -636,49 +677,138 @@ impl Default for Loss {
 impl Loss {
     fn wire(&self) -> Value {
         let mut m = Map::new();
-        let (kind, scale, clip_low, clip_high, beta, kl_coef) = match self {
-            Loss::CrossEntropy { scale } => ("cross_entropy", scale, &None, &None, &None, &None),
-            Loss::Linear { scale } => ("linear", scale, &None, &None, &None, &None),
+        let kind = match self {
+            Loss::CrossEntropy { scale } => {
+                if let Some(v) = scale {
+                    m.insert("scale".into(), json!(v));
+                }
+                "cross_entropy"
+            }
+            Loss::Linear { scale } => {
+                if let Some(v) = scale {
+                    m.insert("scale".into(), json!(v));
+                }
+                "linear"
+            }
             Loss::ImportanceSampling { scale } => {
-                ("importance_sampling", scale, &None, &None, &None, &None)
+                if let Some(v) = scale {
+                    m.insert("scale".into(), json!(v));
+                }
+                "importance_sampling"
             }
             Loss::Ppo {
                 scale,
                 clip_low,
                 clip_high,
-            } => ("ppo", scale, clip_low, clip_high, &None, &None),
+            } => {
+                for (k, v) in [
+                    ("scale", scale),
+                    ("clip_low", clip_low),
+                    ("clip_high", clip_high),
+                ] {
+                    if let Some(val) = v {
+                        m.insert(k.into(), json!(val));
+                    }
+                }
+                "ppo"
+            }
             Loss::Cispo {
                 scale,
                 clip_low,
                 clip_high,
-            } => ("cispo", scale, clip_low, clip_high, &None, &None),
-            Loss::Dro { scale, beta } => ("dro", scale, &None, &None, beta, &None),
+            } => {
+                for (k, v) in [
+                    ("scale", scale),
+                    ("clip_low", clip_low),
+                    ("clip_high", clip_high),
+                ] {
+                    if let Some(val) = v {
+                        m.insert(k.into(), json!(val));
+                    }
+                }
+                "cispo"
+            }
+            Loss::Dro { scale, beta } => {
+                for (k, v) in [("scale", scale), ("beta", beta)] {
+                    if let Some(val) = v {
+                        m.insert(k.into(), json!(val));
+                    }
+                }
+                "dro"
+            }
             Loss::StableReinforce {
                 scale,
                 clip_low,
                 clip_high,
                 kl_coef,
-            } => (
-                "stable_reinforce",
+            } => {
+                for (k, v) in [
+                    ("scale", scale),
+                    ("clip_low", clip_low),
+                    ("clip_high", clip_high),
+                    ("kl_coef", kl_coef),
+                ] {
+                    if let Some(val) = v {
+                        m.insert(k.into(), json!(val));
+                    }
+                }
+                "stable_reinforce"
+            }
+            Loss::Simpo { scale, beta, gamma } => {
+                for (k, v) in [("scale", scale), ("beta", beta), ("gamma", gamma)] {
+                    if let Some(val) = v {
+                        m.insert(k.into(), json!(val));
+                    }
+                }
+                "simpo"
+            }
+            Loss::Orpo { scale, beta } => {
+                for (k, v) in [("scale", scale), ("beta", beta)] {
+                    if let Some(val) = v {
+                        m.insert(k.into(), json!(val));
+                    }
+                }
+                "orpo"
+            }
+            Loss::Kto {
                 scale,
-                clip_low,
-                clip_high,
-                &None,
-                kl_coef,
-            ),
+                beta,
+                desirable_weight,
+                undesirable_weight,
+            } => {
+                for (k, v) in [
+                    ("scale", scale),
+                    ("beta", beta),
+                    ("desirable_weight", desirable_weight),
+                    ("undesirable_weight", undesirable_weight),
+                ] {
+                    if let Some(val) = v {
+                        m.insert(k.into(), json!(val));
+                    }
+                }
+                "kto"
+            }
+            Loss::Npo { scale, beta } => {
+                for (k, v) in [("scale", scale), ("beta", beta)] {
+                    if let Some(val) = v {
+                        m.insert(k.into(), json!(val));
+                    }
+                }
+                "npo"
+            }
+            Loss::KlAnchor { scale, beta, mode } => {
+                for (k, v) in [("scale", scale), ("beta", beta)] {
+                    if let Some(val) = v {
+                        m.insert(k.into(), json!(val));
+                    }
+                }
+                if let Some(val) = mode {
+                    m.insert("mode".into(), json!(val));
+                }
+                "kl_anchor"
+            }
         };
         m.insert("type".into(), json!(kind));
-        for (key, value) in [
-            ("scale", scale),
-            ("clip_low", clip_low),
-            ("clip_high", clip_high),
-            ("beta", beta),
-            ("kl_coef", kl_coef),
-        ] {
-            if let Some(v) = value {
-                m.insert(key.into(), json!(v));
-            }
-        }
         Value::Object(m)
     }
 

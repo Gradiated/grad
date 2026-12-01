@@ -208,6 +208,24 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         scores = normalize_traces([{"messages": [{"role": "user", "content": "x"}], "scores": [{"name": "a", "value": 1}, {"name": "b", "value": True}]}])
         self.assertEqual(scores[0]["scores"], {"a": 1.0})
 
+    def test_standard_public_dataset_layouts_auto_detect(self) -> None:
+        sharegpt = {
+            "conversations": [
+                {"from": "human", "value": "Hello"},
+                {"from": "gpt", "value": "Hi there"},
+            ]
+        }
+        alpaca = {"instruction": "Translate", "input": "Cat", "output": "Chat"}
+        qa = {"question": "2+2?", "answer": "4"}
+        math_row = {"problem": "3*3?", "solution": "9"}
+        for row in (sharegpt, alpaca, qa, math_row):
+            self.assertEqual(detect_source(row), "grad_trajectories")
+        recs = normalize_traces([sharegpt, alpaca, qa, math_row])
+        self.assertEqual(recs[0]["messages"], [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi there"}])
+        self.assertEqual((recs[1]["prompt"], recs[1]["completion"]), ("Translate\n\nCat", "Chat"))
+        self.assertEqual((recs[2]["prompt"], recs[2]["expected_output"]), ("2+2?", "4"))
+        self.assertEqual((recs[3]["prompt"], recs[3]["expected_output"]), ("3*3?", "9"))
+
 
 if __name__ == "__main__":
     unittest.main()

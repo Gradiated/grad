@@ -121,6 +121,10 @@ class LossSpec(_Spec):
 
     reduction: str | None = None
     beta: float | None = None
+    gamma: float | None = None
+    desirable_weight: float | None = None
+    undesirable_weight: float | None = None
+    mode: str | None = None
     temp: float | None = None
     top_k: int | None = None
     clip_low: float | None = None
@@ -250,6 +254,70 @@ class losses:
         )
 
     @staticmethod
+    def SimPO(beta: float = 2.0, gamma: float = 0.5, *, scale: float | None = None) -> LossSpec:
+        """Trainers only: Simple Preference Optimization over paired ``[chosen_0, rejected_0, ...]``
+        datums using length-normalized average log-probs ``-log_sigmoid(beta * (avg_lp_c - avg_lp_r) - gamma)``."""
+        if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not math.isfinite(beta) or not 0 < beta <= 100:
+            raise ValueError(f"SimPO beta must be in (0, 100], got {beta!r}.")
+        if isinstance(gamma, bool) or not isinstance(gamma, (int, float)) or not math.isfinite(gamma) or not 0 <= gamma <= 100:
+            raise ValueError(f"SimPO gamma must be in [0, 100], got {gamma!r}.")
+        return LossSpec(kind="simpo", beta=float(beta), gamma=float(gamma), scale=_scale(scale))
+
+    @staticmethod
+    def ORPO(beta: float = 0.1, *, scale: float | None = None) -> LossSpec:
+        """Trainers only: Odds-Ratio Preference Optimization over paired ``[chosen_0, rejected_0, ...]``
+        datums combining length-normalized SFT NLL on chosen with ``beta * -log_sigmoid(log_odds_c - log_odds_r)``."""
+        if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not math.isfinite(beta) or not 0 < beta <= 100:
+            raise ValueError(f"ORPO beta must be in (0, 100], got {beta!r}.")
+        return LossSpec(kind="orpo", beta=float(beta), scale=_scale(scale))
+
+    @staticmethod
+    def KTO(
+        beta: float = 0.1,
+        desirable_weight: float = 1.0,
+        undesirable_weight: float = 1.0,
+        *,
+        scale: float | None = None,
+    ) -> LossSpec:
+        """Trainers only: Kahneman-Tversky Optimization on unpaired single datums carrying
+        ``weights``, ``ref_logprobs``, and binary desirability in ``advantages`` (``+1`` / ``-1``)."""
+        if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not math.isfinite(beta) or not 0 < beta <= 10:
+            raise ValueError(f"KTO beta must be in (0, 10], got {beta!r}.")
+        for name, value in (("desirable_weight", desirable_weight), ("undesirable_weight", undesirable_weight)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 100:
+                raise ValueError(f"KTO {name} must be in (0, 100], got {value!r}.")
+        return LossSpec(
+            kind="kto",
+            beta=float(beta),
+            desirable_weight=float(desirable_weight),
+            undesirable_weight=float(undesirable_weight),
+            scale=_scale(scale),
+        )
+
+    @staticmethod
+    def NPO(beta: float = 0.1, *, scale: float | None = None) -> LossSpec:
+        """Trainers only: Negative Preference Optimization for unlearning on forget datums carrying
+        ``weights`` and ``ref_logprobs``: ``-(2 / beta) * log_sigmoid(-beta * sum(w * (lp - ref_lp)))``."""
+        if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not math.isfinite(beta) or not 0 < beta <= 10:
+            raise ValueError(f"NPO beta must be in (0, 10], got {beta!r}.")
+        return LossSpec(kind="npo", beta=float(beta), scale=_scale(scale))
+
+    @staticmethod
+    def KLAnchor(
+        beta: float = 0.1,
+        mode: Literal["k3", "mse"] = "k3",
+        *,
+        scale: float | None = None,
+    ) -> LossSpec:
+        """Trainers only: KL-anchored SFT/retain loss ``cross_entropy + beta * kl(lp, ref_lp)`` on
+        datums carrying ``weights`` and ``ref_logprobs`` (``mode="k3"`` or ``mode="mse"``)."""
+        if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not math.isfinite(beta) or not 0 <= beta <= 100:
+            raise ValueError(f"KLAnchor beta must be in [0, 100], got {beta!r}.")
+        if mode not in ("k3", "mse"):
+            raise ValueError(f"KLAnchor mode must be 'k3' or 'mse', got {mode!r}.")
+        return LossSpec(kind="kl_anchor", beta=float(beta), mode=mode, scale=_scale(scale))
+
+    @staticmethod
     def BCEWithLogits(head: str | None = None) -> LossSpec:
         """Binary cross-entropy on a head's logits (decision models' ``noul`` questions)."""
         return LossSpec(kind="bce_with_logits", head=head)
@@ -266,15 +334,22 @@ class losses:
         Implement ``compute(data, out)`` and return a scalar torch tensor. ``data`` is the list
         you passed; ``out.logprobs[i]`` is datum ``i``'s per-token log-probs (a float32 tensor of
         length T with ``requires_grad``; ``[0]`` is 0), ``out.weights[i]`` (or ``out.mask(i)``)
-        its weights and ``out.tokens[i]`` its token ids. The SDK renders chats, runs a
-        ``forward`` on the current weights, calls ``compute`` locally with autograd and sends
-        ``forward_backward`` with a linear loss whose coefficients are d(loss)/d(logprob):
-        exactly your loss's gradient. Only losses of the datum tokens' log-probs (not entropy or
-        other vocabulary-wide outputs). Recipes don't take custom losses.
+        its weights and ``out.tokens[i]`` its token ids. Set ``include_ref_logprobs = True`` (or
+        pass ``include_ref_logprobs=True``) to also populate ``out.ref_logprobs`` from
+        ``trainer.forward(rendered, weights="initial")`` as detached float32 tensors. The SDK
+        renders chats, runs a ``forward`` on the current weights, calls ``compute`` locally with
+        autograd and sends ``forward_backward`` with a linear loss whose coefficients are
+        d(loss)/d(logprob): exactly your loss's gradient. Only losses of the datum tokens'
+        log-probs (not entropy or other vocabulary-wide outputs). Recipes don't take custom losses.
         """
 
         outputs: tuple[str, ...] = ("logprobs",)
+        include_ref_logprobs: bool = False
         kind = "custom"
+
+        def __init__(self, *, include_ref_logprobs: bool | None = None) -> None:
+            if include_ref_logprobs is not None:
+                self.include_ref_logprobs = bool(include_ref_logprobs)
 
         def compute(self, data: Any, out: Any) -> Any:
             """Return the scalar loss tensor for ``data`` given its log-probs in ``out``."""

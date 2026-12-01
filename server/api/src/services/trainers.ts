@@ -134,7 +134,18 @@ const LOSS_READS: Record<string, readonly (typeof PER_TOKEN_FIELDS)[number][]> =
     cispo: ["weights", "sampling_logprobs", "advantages"],
     dro: ["weights", "sampling_logprobs", "advantages"],
     stable_reinforce: ["weights", "sampling_logprobs", "advantages"],
+    simpo: ["weights"],
+    orpo: ["weights"],
+    kto: ["weights", "ref_logprobs", "advantages"],
+    npo: ["weights", "ref_logprobs"],
+    kl_anchor: ["weights", "ref_logprobs"],
   };
+
+/** Losses that accept rendered chat datums (they only read `weights`). */
+const CHAT_COMPATIBLE_LOSSES = new Set(["cross_entropy", "simpo", "orpo"]);
+
+/** Losses that require an even, non-empty list of paired `[chosen_0, rejected_0, ...]` datums. */
+const PAIRED_LOSSES = new Set(["simpo", "orpo"]);
 
 /** Ops rejected on `mode: "sample"` trainers with `422 sample_only_trainer`. */
 const SAMPLE_ONLY_REJECTED_OPS: ReadonlySet<OpType> = new Set([
@@ -1035,11 +1046,21 @@ export const createTrainerService = (
     if (type === "forward_backward" || type === "forward") {
       const data = body.data as Datum[];
       const loss = body.loss as { type: string } | undefined;
+      if (
+        loss &&
+        PAIRED_LOSSES.has(loss.type) &&
+        (data.length < 2 || data.length % 2 !== 0)
+      ) {
+        throw invalid(
+          "invalid_datum",
+          `The ${loss.type} loss expects an even, non-empty list of paired [chosen_0, rejected_0, ...] datums; got ${data.length}.`,
+        );
+      }
       let total = 0;
       const reads = loss ? LOSS_READS[loss.type] : undefined;
       data.forEach((d, i) => {
         if (!isTokens(d)) {
-          if (loss && loss.type !== "cross_entropy") {
+          if (loss && !CHAT_COMPATIBLE_LOSSES.has(loss.type)) {
             throw invalid(
               "invalid_datum",
               `data[${i}] is a chat; the ${loss.type} loss reads per-token ${(reads ?? []).join(", ")}, so send tokens.`,

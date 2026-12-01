@@ -810,13 +810,24 @@ HfColumnMapping = TypedDict(
     "HfColumnMapping",
     {
         "messages": "NotRequired[str]",
+        "system": "NotRequired[str]",
         "prompt": "NotRequired[str]",
         "completion": "NotRequired[str]",
+        "input": "NotRequired[str]",
+        "output": "NotRequired[str]",
         "chosen": "NotRequired[str]",
         "rejected": "NotRequired[str]",
         "answer": "NotRequired[str]",
+        "expected_output": "NotRequired[str]",
+        "tools": "NotRequired[str]",
         "query": "NotRequired[str]",
         "positive": "NotRequired[str]",
+        "negatives": "NotRequired[str]",
+        "scores": "NotRequired[str]",
+        "label": "NotRequired[str]",
+        "id": "NotRequired[str]",
+        "group_id": "NotRequired[str]",
+        "session_id": "NotRequired[str]",
     },
 )
 
@@ -860,6 +871,27 @@ ImportanceSamplingLoss = TypedDict(
 InterruptionReason: TypeAlias = "Literal['lease_lost', 'compute_reclaimed', 'worker_error', 'oom']"
 
 JobKind: TypeAlias = "Literal['train', 'import', 'eval', 'trainer']"
+
+KlAnchorLoss = TypedDict(
+    "KlAnchorLoss",
+    {
+        "type": "Literal['kl_anchor']",
+        "scale": "NotRequired[float]",
+        "beta": "NotRequired[float]",
+        "mode": "NotRequired[Literal['k3', 'mse']]",
+    },
+)
+
+KtoLoss = TypedDict(
+    "KtoLoss",
+    {
+        "type": "Literal['kto']",
+        "scale": "NotRequired[float]",
+        "beta": "NotRequired[float]",
+        "desirable_weight": "NotRequired[float]",
+        "undesirable_weight": "NotRequired[float]",
+    },
+)
 
 LinearLoss = TypedDict(
     "LinearLoss",
@@ -981,6 +1013,15 @@ MetricsPage = TypedDict(
 
 Modality: TypeAlias = "Literal['text', 'image', 'audio']"
 
+NpoLoss = TypedDict(
+    "NpoLoss",
+    {
+        "type": "Literal['npo']",
+        "scale": "NotRequired[float]",
+        "beta": "NotRequired[float]",
+    },
+)
+
 OptimStepObjective: TypeAlias = "Literal['sft', 'rl', 'dpo']"
 
 OptimStepRequest = TypedDict(
@@ -1015,6 +1056,15 @@ OptimizerSpec = TypedDict(
         "betas": "NotRequired[list[Any]]",
         "weight_decay": "NotRequired[float]",
         "grad_clip": "NotRequired[float]",
+    },
+)
+
+OrpoLoss = TypedDict(
+    "OrpoLoss",
+    {
+        "type": "Literal['orpo']",
+        "scale": "NotRequired[float]",
+        "beta": "NotRequired[float]",
     },
 )
 
@@ -1636,6 +1686,16 @@ SetSecretRequest = TypedDict(
     },
 )
 
+SimpoLoss = TypedDict(
+    "SimpoLoss",
+    {
+        "type": "Literal['simpo']",
+        "scale": "NotRequired[float]",
+        "beta": "NotRequired[float]",
+        "gamma": "NotRequired[float]",
+    },
+)
+
 Snapshot = TypedDict(
     "Snapshot",
     {
@@ -2036,7 +2096,7 @@ TrainerListEvalOutputsResponse = TypedDict(
     },
 )
 
-TrainerLoss: TypeAlias = "CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss"
+TrainerLoss: TypeAlias = "CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss | SimpoLoss | OrpoLoss | KtoLoss | NpoLoss | KlAnchorLoss"
 
 TrainerLossMetrics = TypedDict(
     "TrainerLossMetrics",
@@ -2052,6 +2112,14 @@ TrainerLossMetrics = TypedDict(
         "ratio_mean": "NotRequired[float]",
         "ratio_max": "NotRequired[float]",
         "clip_fraction": "NotRequired[float]",
+        "preference_accuracy": "NotRequired[float]",
+        "margin_mean": "NotRequired[float]",
+        "chosen_reward_mean": "NotRequired[float]",
+        "rejected_reward_mean": "NotRequired[float]",
+        "sft_loss_mean": "NotRequired[float]",
+        "or_loss_mean": "NotRequired[float]",
+        "kl_ref": "NotRequired[float]",
+        "ref_diff_max": "NotRequired[float]",
     },
 )
 
@@ -2677,9 +2745,11 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ForwardRequest": frozenset({"data", "seq", "temperature", "weights"}),
     "ForwardResult": frozenset({"logprobs", "loss", "loss_sum", "metrics", "type", "weight_sum"}),
     "GpuInfo": frozenset({"memory_gb", "name"}),
-    "HfColumnMapping": frozenset({"answer", "chosen", "completion", "messages", "positive", "prompt", "query", "rejected"}),
+    "HfColumnMapping": frozenset({"answer", "chosen", "completion", "expected_output", "group_id", "id", "input", "label", "messages", "negatives", "output", "positive", "prompt", "query", "rejected", "scores", "session_id", "system", "tools"}),
     "ImportJob": frozenset({"attempt", "connector", "created_at", "dataset", "dataset_version", "detected_scores", "drop_reasons", "dropped_count", "error", "id", "imported_count", "source", "status", "updated_at", "workspace_id"}),
     "ImportanceSamplingLoss": frozenset({"scale", "type"}),
+    "KlAnchorLoss": frozenset({"beta", "mode", "scale", "type"}),
+    "KtoLoss": frozenset({"beta", "desirable_weight", "scale", "type", "undesirable_weight"}),
     "LinearLoss": frozenset({"scale", "type"}),
     "LogEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
     "LogTrainerMetricsRequest": frozenset({"metrics", "step", "timestamp"}),
@@ -2689,9 +2759,11 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "MetricPoint": frozenset({"attempt", "cost_usd", "eval_loss", "eval_metrics", "grad_norm", "loss", "lr", "seq", "step", "timestamp", "tokens", "tokens_per_sec"}),
     "MetricPointInput": frozenset({"cost_usd", "eval_loss", "eval_metrics", "grad_norm", "loss", "lr", "step", "timestamp", "tokens", "tokens_per_sec"}),
     "MetricsPage": frozenset({"data", "next_cursor", "run_id", "status", "tail_cursor"}),
+    "NpoLoss": frozenset({"beta", "scale", "type"}),
     "OptimStepRequest": frozenset({"beta1", "beta2", "eps", "grad_clip_norm", "lr", "objective", "seq", "weight_decay"}),
     "OptimStepResult": frozenset({"grad_norm", "lr", "skipped", "step", "type"}),
     "OptimizerSpec": frozenset({"betas", "grad_clip", "kind", "weight_decay"}),
+    "OrpoLoss": frozenset({"beta", "scale", "type"}),
     "PhaseEvent": frozenset({"attempt", "autoscaling", "gpu", "message", "phase", "queue_position", "run_id", "seq", "step", "timestamp", "type", "workers_online"}),
     "PlanCostBreakdown": frozenset({"eval_usd", "teacher_usd", "train_usd"}),
     "PlanEvalRequest": frozenset({"baseline", "baseline_eval", "dataset", "dataset_version", "env", "gate", "limit", "max_tokens", "models", "name", "pass_threshold", "rubric", "samples", "temperature"}),
@@ -2740,6 +2812,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ScoreDatasetRequest": frozenset({"limit", "name", "rubric", "version"}),
     "Secret": frozenset({"allowed_hosts", "created_at", "name", "updated_at", "workspace_id"}),
     "SetSecretRequest": frozenset({"allowed_hosts", "name", "value"}),
+    "SimpoLoss": frozenset({"beta", "gamma", "scale", "type"}),
     "Snapshot": frozenset({"created_at", "last_sample_at", "released_at", "seq", "status", "step", "trainer_id"}),
     "SnapshotRequest": frozenset({"seq"}),
     "SnapshotResult": frozenset({"snapshot", "type"}),
@@ -2770,7 +2843,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrainerJob": frozenset({"artifact_import", "attempt", "base", "dataset", "eval", "id", "import", "kind", "lease_expires_at", "lease_seconds", "loggers", "max_cost_usd", "price_per_million_tokens", "resume", "run", "traceparent", "trainer"}),
     "TrainerListEvalOutputsRequest": frozenset({"attempt", "cursor", "limit", "worker_id"}),
     "TrainerListEvalOutputsResponse": frozenset({"data", "next_cursor"}),
-    "TrainerLossMetrics": frozenset({"clip_fraction", "entropy", "kl_sample_train", "kl_sample_train_v2", "ratio_max", "ratio_mean", "sample_train_max_diff", "token_accuracy", "tokens", "trained_tokens", "truncated"}),
+    "TrainerLossMetrics": frozenset({"chosen_reward_mean", "clip_fraction", "entropy", "kl_ref", "kl_sample_train", "kl_sample_train_v2", "margin_mean", "or_loss_mean", "preference_accuracy", "ratio_max", "ratio_mean", "ref_diff_max", "rejected_reward_mean", "sample_train_max_diff", "sft_loss_mean", "token_accuracy", "tokens", "trained_tokens", "truncated"}),
     "TrainerMetricPoint": frozenset({"metrics", "step", "timestamp"}),
     "TrainerNextOpRequest": frozenset({"after_seq", "attempt", "wait_s", "worker_id"}),
     "TrainerNextOpResponse": frozenset({"close", "op", "samples", "snapshots"}),

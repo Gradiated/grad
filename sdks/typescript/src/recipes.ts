@@ -66,6 +66,16 @@ export const losses = {
   dro: (options: { beta?: number; scale?: number } = {}) => ({ kind: "dro" as const, ...options }),
   /** A trainer RL loss: asymmetric clipped REINFORCE (`clipLow` 0.2, `clipHigh` 0.28) with optional k3 KL penalty (`klCoef` 0.0). */
   stableReinforce: (options: { clipLow?: number; clipHigh?: number; klCoef?: number; scale?: number } = {}) => ({ kind: "stable_reinforce" as const, ...options }),
+  /** A trainer preference loss: SimPO over paired `[chosen_0, rejected_0, ...]` datums (`beta` 2.0, `gamma` 0.5). */
+  simpo: (options: { beta?: number; gamma?: number; scale?: number } = {}) => ({ kind: "simpo" as const, ...options }),
+  /** A trainer preference loss: ORPO over paired `[chosen_0, rejected_0, ...]` datums (`beta` 0.1). */
+  orpo: (options: { beta?: number; scale?: number } = {}) => ({ kind: "orpo" as const, ...options }),
+  /** A trainer alignment loss: KTO on unpaired datums with `refLogprobs` and `+1`/`-1` `advantages` (`beta` 0.1). */
+  kto: (options: { beta?: number; desirableWeight?: number; undesirableWeight?: number; scale?: number } = {}) => ({ kind: "kto" as const, ...options }),
+  /** A trainer unlearning loss: Negative Preference Optimization on forget datums with `refLogprobs` (`beta` 0.1). */
+  npo: (options: { beta?: number; scale?: number } = {}) => ({ kind: "npo" as const, ...options }),
+  /** A trainer retain/SFT loss: `cross_entropy + beta * kl(lp, ref_lp)` with `mode` `"k3"` (default) or `"mse"`. */
+  klAnchor: (options: { beta?: number; mode?: "k3" | "mse"; scale?: number } = {}) => ({ kind: "kl_anchor" as const, ...options }),
   dpo: (options: { beta?: number } = {}) => ({ kind: "dpo" as const, ...options }),
   infoNCE: (options: { temp?: number } = {}) => ({ kind: "infonce" as const, ...options }),
   topKKLDistill: (options: { topK?: number } = {}): LossSpec => ({ kind: "top_k_kl_distill", ...options }),
