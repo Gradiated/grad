@@ -210,7 +210,14 @@ class SandboxEnvironmentTests(unittest.TestCase):
 
             obs_read = env.step(sb, Action(tool_calls=[ToolCall("read_file", {"path": "/workspace/app.py"}, id="c1")]))
             self.assertFalse(obs_read.done)
-            self.assertIn("return a - b", obs_read.text)
+            self.assertIn("1: def add", obs_read.text)
+            self.assertIn("2:     return a - b", obs_read.text)
+
+            obs_slice = env.step(
+                sb,
+                Action(tool_calls=[ToolCall("read_file", {"path": "/workspace/app.py", "offset": 2, "limit": 1}, id="c1b")]),
+            )
+            self.assertEqual(obs_slice.text, "2:     return a - b")
 
             # Reading held-back file returns error tool message (never crashes rollout)
             obs_missing = env.step(sb, Action(tool_calls=[ToolCall("read_file", {"path": "/tests/hidden_test.py"}, id="c2")]))

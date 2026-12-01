@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import gzip
+import hashlib
 import io
 import logging
 import os
@@ -364,6 +365,7 @@ class DockerSandboxDriver(SandboxDriver):
             "GRAD_SANDBOX_DOCKER_PROXY_HOST", "host.docker.internal"
         )
         self._snapshots: dict[str, dict[str, Any]] = {}
+        self._build_locks: dict[str, asyncio.Lock] = {}
 
     async def is_available(self) -> bool:
         if self.runner is default_command_runner and shutil.which(self.docker_bin) is None:
@@ -387,6 +389,7 @@ class DockerSandboxDriver(SandboxDriver):
 
     async def _create_single(self, sandbox_id: str, spec: SandboxSpec) -> SandboxHandle:
         built_image: str | None = None
+        cached_image: bool = False
         image: str
 
         if spec.snapshot_id:
@@ -395,20 +398,19 @@ class DockerSandboxDriver(SandboxDriver):
                 raise SnapshotNotFoundError(spec.snapshot_id)
             image = str(snap_meta["image"])
         elif spec.dockerfile_tar_b64:
-            built_image = f"grad-sbx-build-{_sanitize_name(sandbox_id)}:latest"
-            await self._build_dockerfile_image(
+            image = await self._ensure_dockerfile_image(
                 sandbox_id,
                 spec.dockerfile_tar_b64,
-                built_image,
                 dockerfile_path=spec.dockerfile_path,
             )
-            image = built_image
+            built_image = image
+            cached_image = True
         elif spec.image:
             image = spec.image
         else:
             raise SandboxError("invalid_spec", "No image, dockerfile, compose, or snapshot provided", 422)
 
-        container_name = f"grad-sbx-{_sanitize_name(sandbox_id)}"
+        container_name = f"grad-sandbox-{_sanitize_name(sandbox_id)}"
         cmd = [
             self.docker_bin,
             "run",
@@ -464,7 +466,7 @@ class DockerSandboxDriver(SandboxDriver):
 
         res = await self.runner(cmd, None, 120.0, None)
         if res.returncode != 0:
-            if built_image:
+            if built_image and not cached_image:
                 await self.runner([self.docker_bin, "rmi", "-f", built_image], None, 30.0, None)
             err = res.stderr.decode("utf-8", errors="replace").strip()
             raise SandboxError("docker_create_failed", f"docker run failed: {err}", 500)
@@ -480,23 +482,64 @@ class DockerSandboxDriver(SandboxDriver):
                 "container_id": container_id,
                 "container_name": container_name,
                 "built_image": built_image,
+                "cached_image": cached_image,
                 "image": image,
             },
         )
 
-    async def _build_dockerfile_image(
+    @staticmethod
+    def dockerfile_cache_tag(
+        raw_tar_gz: bytes, *, dockerfile_path: str | None = None
+    ) -> tuple[str, str]:
+        """Compute content-addressed cache key and tag ``grad-sandbox-cache:<sha256[:16]>``."""
+        hasher = hashlib.sha256(raw_tar_gz)
+        if dockerfile_path and dockerfile_path != "Dockerfile":
+            hasher.update(b"\x00")
+            hasher.update(dockerfile_path.encode("utf-8"))
+        digest = hasher.hexdigest()[:16]
+        return digest, f"grad-sandbox-cache:{digest}"
+
+    async def _ensure_dockerfile_image(
         self,
         sandbox_id: str,
         dockerfile_tar_b64: str,
-        image_tag: str,
         *,
         dockerfile_path: str | None = None,
-    ) -> None:
+    ) -> str:
         try:
             raw = base64.b64decode(dockerfile_tar_b64)
         except Exception as exc:
             raise InvalidArchiveError(f"Invalid base64 in dockerfile_tar_b64: {exc}") from exc
 
+        content_hash, image_tag = self.dockerfile_cache_tag(
+            raw, dockerfile_path=dockerfile_path
+        )
+        lock = self._build_locks.setdefault(content_hash, asyncio.Lock())
+        async with lock:
+            inspect_res = await self.runner(
+                [self.docker_bin, "image", "inspect", image_tag],
+                None,
+                15.0,
+                None,
+            )
+            if inspect_res.returncode == 0:
+                return image_tag
+            await self._build_dockerfile_image(
+                sandbox_id,
+                raw,
+                image_tag,
+                dockerfile_path=dockerfile_path,
+            )
+            return image_tag
+
+    async def _build_dockerfile_image(
+        self,
+        sandbox_id: str,
+        raw: bytes,
+        image_tag: str,
+        *,
+        dockerfile_path: str | None = None,
+    ) -> None:
         build_dir = self.work_dir / "builds" / _sanitize_name(sandbox_id)
         try:
             safe_extract_tar_gz(raw, build_dir)
@@ -868,6 +911,76 @@ class DockerSandboxDriver(SandboxDriver):
             if cid:
                 await self.runner([self.docker_bin, "rm", "-f", cid], None, 30.0, None)
             built_image = handle.metadata.get("built_image")
-            if built_image:
+            cached_image = bool(handle.metadata.get("cached_image"))
+            if built_image and not cached_image and not str(built_image).startswith("grad-sandbox-cache:"):
                 await self.runner([self.docker_bin, "rmi", "-f", str(built_image)], None, 30.0, None)
         handle.status = "stopped"
+
+    async def reap_orphans(self, *, active_ids: set[str] | None = None) -> list[str]:
+        """Remove orphaned grad-sandbox-* containers and networks left by a prior daemon run."""
+        if not await self.is_available():
+            return []
+
+        keep = active_ids or set()
+        reaped: list[str] = []
+        orphan_prefixes = ("grad-sandbox-", "grad-sbx-", "grad_sbx_")
+
+        ps_res = await self.runner(
+            [
+                self.docker_bin,
+                "ps",
+                "-a",
+                "--format",
+                '{{.ID}}\t{{.Names}}\t{{.Label "app.kubernetes.io/managed-by"}}\t{{.Label "grad.sandbox.id"}}',
+            ],
+            None,
+            15.0,
+            None,
+        )
+        if ps_res.returncode == 0:
+            for raw_line in ps_res.stdout.decode("utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split("\t")
+                cid = parts[0].strip() if len(parts) > 0 else ""
+                cname = parts[1].strip() if len(parts) > 1 else ""
+                managed_by = parts[2].strip() if len(parts) > 2 else ""
+                sbx_id = parts[3].strip() if len(parts) > 3 else ""
+                if not cid:
+                    continue
+                if sbx_id and sbx_id in keep:
+                    continue
+                if managed_by == "grad-sandboxd" or cname.startswith(orphan_prefixes):
+                    rm_res = await self.runner(
+                        [self.docker_bin, "rm", "-f", cid], None, 30.0, None
+                    )
+                    if rm_res.returncode == 0:
+                        reaped.append(cid)
+
+        net_res = await self.runner(
+            [self.docker_bin, "network", "ls", "--format", "{{.ID}}\t{{.Name}}"],
+            None,
+            15.0,
+            None,
+        )
+        if net_res.returncode == 0:
+            for raw_line in net_res.stdout.decode("utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split("\t")
+                nid = parts[0].strip() if len(parts) > 0 else ""
+                nname = parts[1].strip() if len(parts) > 1 else ""
+                if not nid or not nname:
+                    continue
+                if nname.startswith(orphan_prefixes):
+                    rm_net = await self.runner(
+                        [self.docker_bin, "network", "rm", nid], None, 15.0, None
+                    )
+                    if rm_net.returncode == 0:
+                        reaped.append(nid)
+
+        if reaped:
+            logger.info("Reaped %d orphaned Docker resource(s) on startup", len(reaped))
+        return reaped

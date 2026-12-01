@@ -149,13 +149,14 @@ def _make_builtin_tools(mode: Literal["coding", "bash"], max_output_chars: int) 
         body = "\n".join(parts) if parts else "(no output)"
         return _truncate(body, max_output_chars)
 
-    def read_file(sandbox: Sandbox, path: str, start_line: int = 1, end_line: int = 200) -> str:
-        """Read lines [start_line..end_line] (1-indexed, inclusive) from a file in the sandbox."""
+    def read_file(sandbox: Sandbox, path: str, offset: int = 1, limit: int = 200) -> str:
+        """Read up to limit lines starting at 1-indexed line offset from a file in the sandbox."""
         text = sandbox.read_text(path)
         lines = text.splitlines()
         total = len(lines)
-        start = max(1, int(start_line))
-        end = max(start, int(end_line))
+        start = max(1, int(offset))
+        count = max(1, int(limit))
+        end = start + count - 1
         slice_lines = lines[start - 1 : end]
         numbered = [f"{start + i}: {line}" for i, line in enumerate(slice_lines)]
         body = "\n".join(numbered)

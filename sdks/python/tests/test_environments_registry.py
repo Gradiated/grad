@@ -159,14 +159,36 @@ class TestEnvironmentsRegistry(unittest.TestCase):
             (env_dir / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\n", encoding="utf-8")
 
             seen: list[tuple[str, str, dict[str, Any] | None]] = []
+            uploaded_blobs: dict[str, bytes] = {}
 
             def handler(request: httpx.Request) -> httpx.Response:
+                if request.method == "PUT" and request.url.path.startswith("/upload-blob/"):
+                    upload_id = request.url.path.rsplit("/", 1)[-1]
+                    uploaded_blobs[upload_id] = request.content
+                    seen.append((request.method, request.url.path, None))
+                    return httpx.Response(200)
                 body = json.loads(request.content.decode("utf-8")) if request.content else None
                 seen.append((request.method, request.url.path, body))
+                if request.method == "POST" and request.url.path == "/v1/uploads":
+                    assert body is not None
+                    assert body["purpose"] == "environment_bundle"
+                    assert body["size_bytes"] > 0
+                    sha = body["sha256"]
+                    return httpx.Response(
+                        201,
+                        json={
+                            "upload_id": sha,
+                            "method": "PUT",
+                            "url": f"http://127.0.0.1:8787/upload-blob/{sha}",
+                            "headers": {"x-amz-checksum-sha256": sha},
+                            "expires_at": "2026-01-02T00:00:00Z",
+                        },
+                    )
                 if request.method == "POST" and request.url.path == "/v1/environments":
                     assert body is not None
-                    raw = base64.b64decode(body["bundle_tar_gz_b64"])
-                    assert len(raw) > 0
+                    assert "bundle_tar_gz_b64" not in body
+                    upload_id = body["upload_id"]
+                    assert upload_id in uploaded_blobs and len(uploaded_blobs[upload_id]) > 0
                     return httpx.Response(201, json=_sample_env_dict(name=body["name"], version=body.get("version", "v1")))
                 if request.method == "GET" and request.url.path == "/v1/environments":
                     return httpx.Response(200, json={"data": [_sample_env_dict()], "next_cursor": None})

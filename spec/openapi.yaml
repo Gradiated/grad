@@ -1205,7 +1205,8 @@ components:
           enum:
             - dataset_import
             - artifact_import
-          description: dataset_import (needs datasets:write) or artifact_import (artifacts:write).
+            - environment_bundle
+          description: dataset_import (needs datasets:write), artifact_import (artifacts:write), or environment_bundle (runs:write).
         filename:
           type: string
           minLength: 1
@@ -1596,17 +1597,22 @@ components:
           description: Optional version tag; auto-increments `v1`, `v2`, ... when omitted.
         format:
           $ref: "#/components/schemas/EnvironmentFormat"
+        upload_id:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: 'Staged `.tar.gz` bundle uploaded via `POST /v1/uploads` (`purpose: "environment_bundle"`, max 64 MiB).
+            Mutually exclusive with `bundle_tar_gz_b64`.'
         bundle_tar_gz_b64:
           type: string
           minLength: 1
-          description: Base64-encoded gzipped tar archive of the environment directory (max 64 MiB decoded).
+          description: Base64-encoded gzipped tar archive for small inline uploads (max 2 MiB decoded). Prefer `upload_id` for
+            larger bundles; mutually exclusive with `upload_id`.
         default_spec:
           type: object
           additionalProperties: {}
           description: Optional default sandbox spec overrides (cpus, memory_mb, network, env, workdir, etc.).
       required:
         - name
-        - bundle_tar_gz_b64
       additionalProperties: false
     DeleteEnvironmentResponse:
       type: object
@@ -9932,8 +9938,9 @@ paths:
   /v1/uploads:
     post:
       operationId: createUpload
-      summary: Get an upload URL for a file to import (PUT the bytes, then create a dataset or artifact import)
-      description: The staged file expires after 7 days unless an import uses it.
+      summary: Get an upload URL for a file to import (PUT the bytes, then create a dataset import, artifact import, or
+        environment)
+      description: The staged file expires after 7 days unless an import or environment uses it.
       tags: *a1
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"

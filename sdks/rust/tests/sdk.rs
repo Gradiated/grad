@@ -2112,7 +2112,8 @@ async fn environments_crud_and_pack_dir() {
             name: "coding-bench".into(),
             version: Some("v1".into()),
             format: Some(EnvironmentFormat::Harbor),
-            bundle_tar_gz_b64: "H4sIAAAAAAAA/w==".into(),
+            upload_id: None,
+            bundle_tar_gz_b64: Some("H4sIAAAAAAAA/w==".into()),
             default_spec: Some(std::collections::BTreeMap::from([(
                 "network".into(),
                 json!("none"),

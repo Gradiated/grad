@@ -22,6 +22,8 @@ import {
   UploadTicketSchema,
 } from "../contracts.js";
 import { idempotencyOf, replayAware } from "../idempotency.js";
+import { invalid } from "../errors.js";
+import { MAX_ENV_BUNDLE_BYTES } from "../services/environment-archive.js";
 import type { Services } from "../services/index.js";
 import { stagingKey } from "../services/uploads.js";
 import {
@@ -275,9 +277,9 @@ export const registerDatasetRoutes = (
       path: "/v1/uploads",
       operationId: "createUpload",
       summary:
-        "Get an upload URL for a file to import (PUT the bytes, then create a dataset or artifact import)",
+        "Get an upload URL for a file to import (PUT the bytes, then create a dataset import, artifact import, or environment)",
       description:
-        "The staged file expires after 7 days unless an import uses it.",
+        "The staged file expires after 7 days unless an import or environment uses it.",
       tags,
       request: jsonBody(CreateUploadRequestSchema),
       responses: {
@@ -287,11 +289,22 @@ export const registerDatasetRoutes = (
     }),
     async (c) => {
       const input = c.req.valid("json");
-      // Dataset files and artifact uploads share the staging prefix.
+      if (
+        input.purpose === "environment_bundle" &&
+        input.size_bytes > MAX_ENV_BUNDLE_BYTES
+      ) {
+        throw invalid(
+          "invalid_environment_bundle",
+          `Environment bundle (${input.size_bytes} bytes) exceeds the ${MAX_ENV_BUNDLE_BYTES / (1024 * 1024)} MiB size limit.`,
+        );
+      }
+      // Dataset files, artifact uploads, and environment bundles share the staging prefix.
       const scope =
         input.purpose === "artifact_import"
           ? "artifacts:write"
-          : "datasets:write";
+          : input.purpose === "environment_bundle"
+            ? "runs:write"
+            : "datasets:write";
       const ticket = await services.uploads.ticket(
         stagingKey(workspaceOf(c, scope), input.sha256),
         input.size_bytes,

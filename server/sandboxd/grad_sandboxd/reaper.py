@@ -1,18 +1,23 @@
-"""TTL lease tracker, capacity enforcer, and background reaper for grad-sandboxd."""
+"""TTL lease tracker, persistent lease store, capacity enforcer, and background reaper for grad-sandboxd."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
 from .models import (
     CapacityExceededError,
     SandboxHandle,
     SandboxNotFoundError,
     SandboxResponse,
+    SandboxSpec,
     format_rfc3339,
     utc_now,
 )
@@ -20,6 +25,14 @@ from .models import (
 logger = logging.getLogger(__name__)
 
 DestroyCallback = Callable[[SandboxHandle], Awaitable[None]]
+
+
+def _parse_rfc3339(raw: str) -> datetime:
+    cleaned = raw.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 @dataclass
@@ -39,9 +52,40 @@ class SandboxLease:
             expires_at=format_rfc3339(self.expires_at),
         )
 
+    def to_record(self) -> dict[str, Any]:
+        return {
+            "sandbox_id": self.handle.sandbox_id,
+            "driver": self.handle.driver,
+            "status": self.handle.status,
+            "spec": self.handle.spec.model_dump(mode="json"),
+            "metadata": dict(self.handle.metadata),
+            "created_at": format_rfc3339(self.created_at),
+            "expires_at": format_rfc3339(self.expires_at),
+            "rollout_id": self.rollout_id,
+            "owner_id": self.owner_id,
+        }
+
+    @classmethod
+    def from_record(cls, raw: dict[str, Any]) -> SandboxLease:
+        spec = SandboxSpec.model_validate(raw.get("spec") or {})
+        handle = SandboxHandle(
+            sandbox_id=str(raw["sandbox_id"]),
+            driver=str(raw["driver"]),
+            spec=spec,
+            status=str(raw.get("status", "running")),
+            metadata=dict(raw.get("metadata") or {}),
+        )
+        return cls(
+            handle=handle,
+            created_at=_parse_rfc3339(str(raw["created_at"])),
+            expires_at=_parse_rfc3339(str(raw["expires_at"])),
+            rollout_id=raw.get("rollout_id"),
+            owner_id=raw.get("owner_id"),
+        )
+
 
 class LeaseManager:
-    """Tracks active sandbox leases, enforces max capacity, and reaps expired leases."""
+    """Tracks active sandbox leases, persists state to disk, enforces capacity, and reaps expired leases."""
 
     def __init__(
         self,
@@ -50,16 +94,87 @@ class LeaseManager:
         reap_interval_s: float = 5.0,
         destroy_callback: DestroyCallback | None = None,
         clock: Callable[[], datetime] = utc_now,
+        state_dir: Path | None = None,
     ) -> None:
         self.max_sandboxes = max_sandboxes
         self.reap_interval_s = reap_interval_s
         self._destroy_callback = destroy_callback
         self._clock = clock
+        self._state_dir = state_dir
         self._leases: dict[str, SandboxLease] = {}
         self._reserved: int = 0
         self._lock = asyncio.Lock()
         self._reaper_task: asyncio.Task[None] | None = None
         self._closed = False
+
+    @property
+    def state_file(self) -> Path | None:
+        if self._state_dir is None:
+            return None
+        return self._state_dir / "leases.json"
+
+    def _persist_locked(self) -> None:
+        path = self.state_file
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": 1,
+                "leases": [lease.to_record() for lease in self._leases.values()],
+            }
+            tmp_path = path.with_suffix(f".json.tmp.{os.getpid()}")
+            tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp_path, path)
+        except Exception:
+            logger.exception("Failed to persist sandbox lease state to %s", path)
+
+    def load_persisted_leases(self) -> list[SandboxLease]:
+        """Read any lease records persisted on disk by a previous daemon run."""
+        path = self.state_file
+        if path is None or not path.is_file():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            logger.exception("Failed to parse persisted lease state at %s", path)
+            return []
+
+        items = raw.get("leases") if isinstance(raw, dict) else None
+        if not isinstance(items, list):
+            return []
+
+        loaded: list[SandboxLease] = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                loaded.append(SandboxLease.from_record(entry))
+            except Exception:
+                logger.warning("Skipping corrupt persisted lease record: %r", entry)
+        return loaded
+
+    async def reap_persisted_leases(self) -> list[str]:
+        """Destroy any leases persisted on disk from a prior daemon process and clear stale state."""
+        stale = self.load_persisted_leases()
+        reaped: list[str] = []
+        for lease in stale:
+            sid = lease.handle.sandbox_id
+            reaped.append(sid)
+            if self._destroy_callback is not None:
+                try:
+                    await self._destroy_callback(lease.handle)
+                except Exception:
+                    logger.exception(
+                        "Error destroying persisted orphaned sandbox %s on startup", sid
+                    )
+
+        async with self._lock:
+            self._persist_locked()
+
+        if reaped:
+            logger.info("Reaped %d persisted orphaned lease(s) on startup: %s", len(reaped), reaped)
+        return reaped
 
     def set_destroy_callback(self, callback: DestroyCallback) -> None:
         self._destroy_callback = callback
@@ -102,6 +217,7 @@ class LeaseManager:
             elif not consume_reservation and len(self._leases) + self._reserved >= self.max_sandboxes:
                 raise CapacityExceededError(self.max_sandboxes)
             self._leases[handle.sandbox_id] = lease
+            self._persist_locked()
         return lease
 
     async def get(self, sandbox_id: str, *, owner_id: str | None = None) -> SandboxLease:
@@ -125,6 +241,7 @@ class LeaseManager:
             if lease is None or (lease.owner_id is not None and owner_id != lease.owner_id):
                 raise SandboxNotFoundError(sandbox_id)
             lease.expires_at = self._clock() + timedelta(seconds=ttl_s)
+            self._persist_locked()
             return lease
 
     async def remove(
@@ -136,7 +253,9 @@ class LeaseManager:
                 return None
             if lease.owner_id is not None and owner_id != lease.owner_id:
                 raise SandboxNotFoundError(sandbox_id)
-            return self._leases.pop(sandbox_id, None)
+            removed = self._leases.pop(sandbox_id, None)
+            self._persist_locked()
+            return removed
 
     async def reap_expired_once(self) -> list[str]:
         """Find and destroy all leases whose ``expires_at`` has passed."""
@@ -146,6 +265,8 @@ class LeaseManager:
             for sid, lease in list(self._leases.items()):
                 if lease.expires_at <= now:
                     expired.append(self._leases.pop(sid))
+            if expired:
+                self._persist_locked()
 
         reaped_ids: list[str] = []
         for lease in expired:
@@ -194,6 +315,7 @@ class LeaseManager:
         async with self._lock:
             remaining = list(self._leases.values())
             self._leases.clear()
+            self._persist_locked()
 
         if remaining and self._destroy_callback is not None:
             async def _safe_destroy(handle: SandboxHandle) -> None:

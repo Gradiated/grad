@@ -89,6 +89,52 @@ async def test_reaper_background_loop() -> None:
         await mgr.close(destroy_all=True)
 
 
+async def test_lease_manager_persists_to_state_dir_and_reaps_on_restart(
+    tmp_path, monkeypatch
+) -> None:
+    from pathlib import Path
+    from grad_sandboxd.app import DaemonConfig
+
+    state_dir = tmp_path / "sandbox-state"
+    monkeypatch.setenv("GRAD_SANDBOX_STATE_DIR", str(state_dir))
+    cfg = DaemonConfig.from_env()
+    assert cfg.state_dir == Path(state_dir)
+
+    now = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
+    spec = SandboxSpec(image="alpine:3.20")
+    mgr1 = LeaseManager(max_sandboxes=4, clock=lambda: now[0], state_dir=state_dir)
+    await mgr1.commit_lease(
+        SandboxHandle(
+            sandbox_id="sbx_persisted_1",
+            driver="docker",
+            spec=spec,
+            metadata={"mode": "single", "container_id": "cid_persisted_1"},
+        ),
+        ttl_s=120,
+        owner_id="ws_1",
+        consume_reservation=False,
+    )
+    assert (state_dir / "leases.json").is_file()
+    assert len(mgr1.load_persisted_leases()) == 1
+
+    # Simulate abrupt crash (no close()) and fresh daemon startup
+    destroyed: list[str] = []
+
+    async def on_destroy(handle: SandboxHandle) -> None:
+        destroyed.append(handle.sandbox_id)
+
+    mgr2 = LeaseManager(
+        max_sandboxes=4,
+        destroy_callback=on_destroy,
+        clock=lambda: now[0],
+        state_dir=state_dir,
+    )
+    reaped = await mgr2.reap_persisted_leases()
+    assert reaped == ["sbx_persisted_1"]
+    assert destroyed == ["sbx_persisted_1"]
+    assert mgr2.load_persisted_leases() == []
+
+
 @pytest.mark.parametrize(
     "url",
     [

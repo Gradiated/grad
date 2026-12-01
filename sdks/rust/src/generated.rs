@@ -428,8 +428,12 @@ pub struct CreateEnvironmentRequest {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<EnvironmentFormat>,
-    /// Base64-encoded gzipped tar archive of the environment directory (max 64 MiB decoded).
-    pub bundle_tar_gz_b64: String,
+    /// Staged `.tar.gz` bundle uploaded via `POST /v1/uploads` (`purpose: "environment_bundle"`, max 64 MiB). Mutually exclusive with `bundle_tar_gz_b64`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
+    /// Base64-encoded gzipped tar archive for small inline uploads (max 2 MiB decoded). Prefer `upload_id` for larger bundles; mutually exclusive with `upload_id`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_tar_gz_b64: Option<String>,
     /// Optional default sandbox spec overrides (cpus, memory_mb, network, env, workdir, etc.).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_spec: Option<BTreeMap<String, Value>>,

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import builtins
+import hashlib
+import io
 import json
 import math
 import os
@@ -1553,13 +1555,30 @@ class Environments(_Resource):
         format: str | None = None,
         default_spec: Mapping[str, Any] | None = None,
     ) -> RegisteredEnvironment:
-        """Pack a local environment directory (or `.tar.gz`) and register it on the server."""
+        """Pack a local environment directory (or `.tar.gz`), upload via presigned ticket, and register it."""
         source = Path(path).expanduser()
         env_name = h.check_slug(name if name is not None else h.artifact_name(source), "environment name")
         bundle = h.pack_environment_bundle(source)
+        sha256 = hashlib.sha256(bundle).hexdigest()
+        ticket = self._wire.create_upload(
+            {
+                "purpose": "environment_bundle",
+                "filename": f"{env_name}.tar.gz"[:255],
+                "size_bytes": len(bundle),
+                "sha256": sha256,
+            }
+        )
+        self._client._transport.upload(
+            ticket["url"],
+            io.BytesIO(bundle),
+            length=len(bundle),
+            headers=ticket.get("headers") or {},
+            method=ticket.get("method") or "PUT",
+            timeout=max(self._client._transport.timeout, 300.0),
+        )
         body: dict[str, Any] = {
             "name": env_name,
-            "bundle_tar_gz_b64": base64.b64encode(bundle).decode("ascii"),
+            "upload_id": ticket["upload_id"],
         }
         if version is not None:
             body["version"] = version

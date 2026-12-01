@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 import type {
   CreateEnvironmentRequest,
   DeleteEnvironmentResponse,
@@ -13,11 +11,13 @@ import {
   inspectEnvironmentBundle,
   MAX_ENV_BUNDLE_BYTES,
 } from "./environment-archive.js";
+import { stagingKey, type UploadService } from "./uploads.js";
 
 const BUNDLE_URL_TTL_SECONDS = 3600;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+export const MAX_INLINE_ENV_BUNDLE_BYTES = 2 * 1024 * 1024;
 
-const decodeBundleBase64 = (raw: string): Buffer => {
+const decodeInlineBundleBase64 = (raw: string): Buffer => {
   const cleaned = raw.replace(/\s+/g, "");
   if (!cleaned || cleaned.length % 4 !== 0 || !BASE64_RE.test(cleaned)) {
     throw invalid(
@@ -27,10 +27,10 @@ const decodeBundleBase64 = (raw: string): Buffer => {
   }
 
   const estimatedBytes = Math.floor((cleaned.length * 3) / 4);
-  if (estimatedBytes > MAX_ENV_BUNDLE_BYTES + 4) {
+  if (estimatedBytes > MAX_INLINE_ENV_BUNDLE_BYTES + 4) {
     throw invalid(
       "invalid_environment_bundle",
-      `Environment bundle exceeds the ${MAX_ENV_BUNDLE_BYTES / (1024 * 1024)} MiB decoded size limit.`,
+      `Inline bundle_tar_gz_b64 exceeds the ${MAX_INLINE_ENV_BUNDLE_BYTES / (1024 * 1024)} MiB limit; upload larger bundles via POST /v1/uploads (purpose: "environment_bundle") and pass upload_id.`,
     );
   }
 
@@ -41,10 +41,10 @@ const decodeBundleBase64 = (raw: string): Buffer => {
       "bundle_tar_gz_b64 decoded to an empty payload.",
     );
   }
-  if (bytes.byteLength > MAX_ENV_BUNDLE_BYTES) {
+  if (bytes.byteLength > MAX_INLINE_ENV_BUNDLE_BYTES) {
     throw invalid(
       "invalid_environment_bundle",
-      `Environment bundle (${bytes.byteLength} bytes) exceeds the ${MAX_ENV_BUNDLE_BYTES / (1024 * 1024)} MiB decoded size limit.`,
+      `Inline bundle_tar_gz_b64 (${bytes.byteLength} bytes) exceeds the ${MAX_INLINE_ENV_BUNDLE_BYTES / (1024 * 1024)} MiB limit; upload larger bundles via POST /v1/uploads (purpose: "environment_bundle") and pass upload_id.`,
     );
   }
 
@@ -94,8 +94,10 @@ export interface EnvironmentService {
 
 export const createEnvironmentService = (
   deps: AppDependencies,
+  collaborators: { uploads: UploadService },
 ): EnvironmentService => {
   const { store, storage } = deps;
+  const { uploads } = collaborators;
 
   const getRecord = async (
     workspaceId: string,
@@ -110,20 +112,51 @@ export const createEnvironmentService = (
 
   return {
     create: async (workspaceId, request) => {
-      const bytes = decodeBundleBase64(request.bundle_tar_gz_b64);
-      const inspected = inspectEnvironmentBundle(bytes, {
-        name: request.name,
-        format: request.format,
-        defaultSpec: request.default_spec,
-      });
-
       const id = newId("env");
       const bundleKey = environmentBundleKey(workspaceId, id);
-      const bundleSha256 = createHash("sha256").update(bytes).digest("hex");
 
-      await storage.put(bundleKey, bytes, {
-        contentType: "application/gzip",
-      });
+      let inspected;
+      if (request.upload_id) {
+        const staged = await uploads.commit(request.upload_id, (sha) =>
+          stagingKey(workspaceId, sha),
+        );
+        if (staged.sizeBytes > MAX_ENV_BUNDLE_BYTES) {
+          throw invalid(
+            "invalid_environment_bundle",
+            `Environment bundle (${staged.sizeBytes} bytes) exceeds the ${MAX_ENV_BUNDLE_BYTES / (1024 * 1024)} MiB size limit.`,
+          );
+        }
+
+        const stream = await storage.getStream(staged.key);
+        inspected = await inspectEnvironmentBundle(stream, {
+          name: request.name,
+          format: request.format,
+          defaultSpec: request.default_spec,
+        });
+        if (inspected.bundleSha256 !== staged.sha256) {
+          throw invalid(
+            "upload_integrity_error",
+            `Upload '${request.upload_id}' does not match its sha256.`,
+          );
+        }
+
+        await storage.copy(staged.key, bundleKey);
+      } else if (request.bundle_tar_gz_b64) {
+        const bytes = decodeInlineBundleBase64(request.bundle_tar_gz_b64);
+        inspected = await inspectEnvironmentBundle(bytes, {
+          name: request.name,
+          format: request.format,
+          defaultSpec: request.default_spec,
+        });
+        await storage.put(bundleKey, bytes, {
+          contentType: "application/gzip",
+        });
+      } else {
+        throw invalid(
+          "invalid_environment_bundle",
+          "Provide exactly one of 'upload_id' or 'bundle_tar_gz_b64'.",
+        );
+      }
 
       try {
         const record = await store.environments.create({
@@ -133,8 +166,8 @@ export const createEnvironmentService = (
           version: request.version,
           format: inspected.format,
           bundleKey,
-          bundleSha256,
-          bundleBytes: bytes.byteLength,
+          bundleSha256: inspected.bundleSha256,
+          bundleBytes: inspected.bundleBytes,
           taskCount: inspected.taskCount,
           tasksMeta: inspected.tasksMeta,
           defaultSpec: request.default_spec ?? {},

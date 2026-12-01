@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { Grad, GradUsageError } from "../src/index.js";
@@ -159,5 +162,66 @@ describe("environments resource and remote-env evals", () => {
     expect(del1.deleted).toBe(true);
     const del2 = await client.environments.delete("coding-bench@v1");
     expect(del2.deleted).toBe(true);
+  });
+
+  it("pushes an environment directory via presigned upload ticket (purpose=environment_bundle)", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "grad-ts-env-"));
+    try {
+      await writeFile(path.join(dir, "Dockerfile"), "FROM alpine:3.20\n", "utf8");
+
+      const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+      let uploadedLen = 0;
+
+      const fetchMock: typeof fetch = async (input, init) => {
+        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        const method = init?.method ?? "GET";
+        if (method === "PUT" && url.pathname.startsWith("/upload-blob/")) {
+          const stream = init?.body as ReadableStream<Uint8Array>;
+          const reader = stream.getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            uploadedLen += value.byteLength;
+          }
+          calls.push({ method, path: url.pathname });
+          return new Response(null, { status: 200 });
+        }
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ method, path: url.pathname, body });
+
+        if (method === "POST" && url.pathname === "/v1/uploads") {
+          expect(body.purpose).toBe("environment_bundle");
+          return new Response(
+            JSON.stringify({
+              upload_id: body.sha256,
+              method: "PUT",
+              url: `http://127.0.0.1:8787/upload-blob/${body.sha256}`,
+              headers: { "x-amz-checksum-sha256": body.sha256 },
+              expires_at: "2026-01-02T00:00:00Z",
+            }),
+            { status: 201 },
+          );
+        }
+        if (method === "POST" && url.pathname === "/v1/environments") {
+          expect(body.upload_id).toMatch(/^[0-9a-f]{64}$/);
+          expect(body.bundle_tar_gz_b64).toBeUndefined();
+          return new Response(JSON.stringify(envFixture({ name: body.name })), { status: 201 });
+        }
+
+        return new Response("not found", { status: 404 });
+      };
+
+      const client = new Grad({ apiKey: "grad_test", baseURL: "http://127.0.0.1:8787", fetch: fetchMock });
+      const pushed = await client.environments.push(dir, { name: "ts-bench", format: "sandbox" });
+      expect(pushed.name).toBe("ts-bench");
+      expect(uploadedLen).toBeGreaterThan(0);
+      expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+        "POST /v1/uploads",
+        expect.stringMatching(/^PUT \/upload-blob\/[0-9a-f]{64}$/),
+        "POST /v1/environments",
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -36,8 +36,9 @@ type Client struct {
 	API *generated.Client
 
 	Models      *ModelsService
-	Datasets    *DatasetsService
-	Imports     *ImportsService
+	Datasets     *DatasetsService
+	Environments *EnvironmentsService
+	Imports      *ImportsService
 	Runs        *RunsService
 	Checkpoints *CheckpointsService
 	Artifacts   *ArtifactsService
@@ -353,6 +354,7 @@ func NewClient(opts ...Option) *Client {
 
 	c.Models = &ModelsService{c: c}
 	c.Datasets = &DatasetsService{c: c}
+	c.Environments = &EnvironmentsService{c: c}
 	c.Imports = &ImportsService{c: c}
 	c.Runs = &RunsService{c: c}
 	c.Checkpoints = &CheckpointsService{c: c}

@@ -48,8 +48,8 @@ export const MAX_JSON_BODY_BYTES = 32 * 1024 * 1024;
 export const MAX_TRAINER_BODY_BYTES = 32 * 1024 * 1024;
 /** An env-eval outputs batch body. */
 export const MAX_EVAL_OUTPUTS_BODY_BYTES = 16 * 1024 * 1024;
-/** Environment bundle push body (base64 of up to 64 MiB tar.gz + JSON metadata). */
-export const MAX_ENVIRONMENT_BODY_BYTES = 96 * 1024 * 1024;
+/** Environment bundle push body (upload_id JSON or inline base64 up to 2 MiB decoded). */
+export const MAX_ENVIRONMENT_BODY_BYTES = 4 * 1024 * 1024;
 /** Large trainer op bodies handled at once per replica. */
 const TRAINER_BODY_SLOTS = 4;
 
@@ -224,30 +224,25 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
           413,
           "payload_too_large",
           "Request payload too large",
-          `Environment bundle bodies are limited to ${MAX_ENVIRONMENT_BODY_BYTES / (1024 * 1024)} MiB (64 MiB decoded tar.gz).`,
+          `Environment creation bodies are limited to ${MAX_ENVIRONMENT_BODY_BYTES / (1024 * 1024)} MiB (2 MiB inline tar.gz); upload larger bundles via POST /v1/uploads with purpose "environment_bundle" and pass upload_id.`,
         ),
     }),
   );
 
-  const generalBodyLimit = bodyLimit({
-    maxSize: MAX_JSON_BODY_BYTES,
-    onError: (c) =>
-      problemResponse(
-        c,
-        413,
-        "payload_too_large",
-        "Request payload too large",
-        `Request bodies are limited to ${MAX_JSON_BODY_BYTES / (1024 * 1024)} MiB; upload large files with an upload ticket.`,
-      ),
-  });
-  app.use("/v1/*", async (c, next) => {
-    if (c.req.path === "/v1/environments" && c.req.method === "POST") {
-      await next();
-      return;
-    }
-
-    return generalBodyLimit(c, next);
-  });
+  app.use(
+    "/v1/*",
+    bodyLimit({
+      maxSize: MAX_JSON_BODY_BYTES,
+      onError: (c) =>
+        problemResponse(
+          c,
+          413,
+          "payload_too_large",
+          "Request payload too large",
+          `Request bodies are limited to ${MAX_JSON_BODY_BYTES / (1024 * 1024)} MiB; upload large files with an upload ticket.`,
+        ),
+    }),
+  );
 
   app.get("/health/live", (c) => c.json({ status: "ok" }, 200));
 

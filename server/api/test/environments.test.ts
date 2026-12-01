@@ -24,14 +24,19 @@ type Json = Record<string, unknown> & {
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, "utf8");
 
-const makeBundleB64 = (files: Record<string, string>): string => {
+const makeBundleBytes = async (
+  files: Record<string, string>,
+): Promise<Buffer> => {
   const map = new Map<string, Uint8Array>();
   for (const [k, v] of Object.entries(files)) {
     map.set(k, utf8(v));
   }
 
-  return packTarGz(map).toString("base64");
+  return packTarGz(map);
 };
+
+const makeBundleB64 = async (files: Record<string, string>): Promise<string> =>
+  (await makeBundleBytes(files)).toString("base64");
 
 const makeRawTarGz = (
   entries: Array<{
@@ -120,7 +125,7 @@ describe("environments registry and remote-env eval gating", () => {
   });
 
   it("creates, versions, lists, fetches by id/ref/latest, presigns bundle_url, and soft-deletes", async () => {
-    const bundleB64 = makeBundleB64(HARBOR_SINGLE_FILES);
+    const bundleB64 = await makeBundleB64(HARBOR_SINGLE_FILES);
     const rawBytes = Buffer.from(bundleB64, "base64");
     const expectedSha = createHash("sha256").update(rawBytes).digest("hex");
 
@@ -236,7 +241,7 @@ describe("environments registry and remote-env eval gating", () => {
   });
 
   it("parses multi-task Harbor suites with Compose and generic sandbox bundles", async () => {
-    const multiB64 = makeBundleB64({
+    const multiB64 = await makeBundleB64({
       "suite/task-a/task.toml": "[environment]\ncpus = 2\nmemory_mb = 1024\n",
       "suite/task-a/instruction.md": "Solve task A.",
       "suite/task-a/environment/Dockerfile": "FROM python:3.12-slim\n",
@@ -259,7 +264,7 @@ describe("environments registry and remote-env eval gating", () => {
     ]);
     expect(multi.body.tasks_meta?.[1]?.requires_compose).toBe(true);
 
-    const sandboxB64 = makeBundleB64({
+    const sandboxB64 = await makeBundleB64({
       Dockerfile: "FROM alpine:3.20\nWORKDIR /work\n",
       "README.md": "Generic sandbox workspace",
     });
@@ -311,7 +316,7 @@ describe("environments registry and remote-env eval gating", () => {
     const createdEnv = await t.json<Json>("/v1/environments", {
       body: {
         name: "swe-mini",
-        bundle_tar_gz_b64: makeBundleB64(HARBOR_SINGLE_FILES),
+        bundle_tar_gz_b64: await makeBundleB64(HARBOR_SINGLE_FILES),
       },
     });
     expect(createdEnv.status).toBe(201);
@@ -363,5 +368,93 @@ describe("environments registry and remote-env eval gating", () => {
     expect(createRes.body.code).toBe("sandbox_unavailable");
     expect(createRes.body.detail).toContain("GRAD_SANDBOX_URL");
     expect(createRes.body.detail).toContain("grad-sandboxd");
+  });
+
+  it("supports presigned S3 upload flow (POST /v1/uploads purpose=environment_bundle -> PUT -> upload_id) and enforces inline/exclusivity limits", async () => {
+    const rawBytes = await makeBundleBytes(HARBOR_SINGLE_FILES);
+    const sha256 = createHash("sha256").update(rawBytes).digest("hex");
+
+    const ticket = await t.json<{
+      upload_id: string;
+      method: string;
+      url: string;
+      headers: Record<string, string>;
+    }>("/v1/uploads", {
+      body: {
+        purpose: "environment_bundle",
+        filename: "coding-bench.tar.gz",
+        size_bytes: rawBytes.byteLength,
+        sha256,
+      },
+    });
+    expect(ticket.status).toBe(201);
+    expect(ticket.body.upload_id).toBe(sha256);
+
+    const putRes = await fetch(ticket.body.url, {
+      method: ticket.body.method,
+      headers: ticket.body.headers,
+      body: new Uint8Array(rawBytes),
+    });
+    expect(putRes.ok).toBe(true);
+
+    const created = await t.json<Json>("/v1/environments", {
+      body: {
+        name: "presigned-bench",
+        upload_id: ticket.body.upload_id,
+      },
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.version).toBe("v1");
+    expect(created.body.format).toBe("harbor");
+    expect(created.body.bundle_sha256).toBe(sha256);
+    expect(created.body.bundle_bytes).toBe(rawBytes.byteLength);
+    expect(created.body.task_count).toBe(1);
+
+    // Verify presigned download returns exact uploaded bytes
+    const fetched = await t.json<Json>(
+      "/v1/environments/presigned-bench@latest?include_bundle_url=true",
+    );
+    expect(fetched.status).toBe(200);
+    const dl = await fetch(String(fetched.body.bundle_url));
+    expect(dl.status).toBe(200);
+    const dlBuf = Buffer.from(await dl.arrayBuffer());
+    expect(createHash("sha256").update(dlBuf).digest("hex")).toBe(sha256);
+
+    // Rejects both upload_id and bundle_tar_gz_b64
+    const both = await t.json<Json>("/v1/environments", {
+      body: {
+        name: "presigned-bench",
+        upload_id: ticket.body.upload_id,
+        bundle_tar_gz_b64: rawBytes.toString("base64"),
+      },
+    });
+    expect(both.status).toBe(422);
+
+    // Rejects neither upload_id nor bundle_tar_gz_b64
+    const neither = await t.json<Json>("/v1/environments", {
+      body: { name: "presigned-bench" },
+    });
+    expect(neither.status).toBe(422);
+
+    // Rejects inline bundle_tar_gz_b64 exceeding 2 MiB decoded
+    const oversizedInline = Buffer.alloc(2 * 1024 * 1024 + 64, 0x41);
+    const tooBig = await t.json<Json>("/v1/environments", {
+      body: {
+        name: "oversized-inline",
+        bundle_tar_gz_b64: oversizedInline.toString("base64"),
+      },
+    });
+    expect(tooBig.status).toBe(422);
+    expect(tooBig.body.code).toBe("invalid_environment_bundle");
+
+    // Rejects uncommitted upload_id with 409 upload_incomplete
+    const missingUpload = await t.json<Json>("/v1/environments", {
+      body: {
+        name: "missing-upload",
+        upload_id: "0".repeat(64),
+      },
+    });
+    expect(missingUpload.status).toBe(409);
+    expect(missingUpload.body.code).toBe("upload_incomplete");
   });
 });

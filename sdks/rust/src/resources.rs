@@ -898,7 +898,7 @@ impl Client {
         self.upload_file_for(path, "dataset_import").await
     }
 
-    /// [`Client::upload_file`] for a `purpose` (`dataset_import` or `artifact_import`).
+    /// [`Client::upload_file`] for a `purpose` (`dataset_import`, `artifact_import`, or `environment_bundle`).
     async fn upload_file_for(&self, path: &Path, purpose: &str) -> Result<UploadTicket> {
         let meta = std::fs::metadata(path).map_err(|e| Error::io(path, e))?;
         if !meta.is_file() {
@@ -2246,6 +2246,35 @@ impl Environments<'_> {
     pub async fn create(&self, req: &CreateEnvironmentRequest) -> Result<Environment> {
         let body = serde_json::to_value(req).map_err(crate::enc)?;
         get(self.c, Req::post("/v1/environments").json(body)).await
+    }
+
+    /// Pack a local environment directory (or `.tar.gz`), upload it via a presigned
+    /// `environment_bundle` upload ticket, and register it (`POST /v1/environments`).
+    pub async fn push(
+        &self,
+        path: &Path,
+        name: &str,
+        version: Option<String>,
+        format: Option<EnvironmentFormat>,
+        default_spec: Option<std::collections::BTreeMap<String, Value>>,
+    ) -> Result<Environment> {
+        let raw = pack_environment_dir(path)?;
+        let tmp = TempDir::new_in(&std::env::temp_dir(), "grad-env-upload")?;
+        let bundle_path = tmp.path.join(format!("{name}.tar.gz"));
+        std::fs::write(&bundle_path, &raw).map_err(|e| Error::io(&bundle_path, e))?;
+        let ticket = self
+            .c
+            .upload_file_for(&bundle_path, "environment_bundle")
+            .await?;
+        self.create(&CreateEnvironmentRequest {
+            name: name.to_string(),
+            version,
+            format,
+            upload_id: Some(ticket.upload_id),
+            bundle_tar_gz_b64: None,
+            default_spec,
+        })
+        .await
     }
 
     /// List registered environments, newest first (one page).
