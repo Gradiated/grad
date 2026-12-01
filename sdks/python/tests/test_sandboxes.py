@@ -177,15 +177,23 @@ services:
 
             spec = SandboxSpec(dockerfile=ctx, env={"FOO": "bar"}, labels={"team": "rl"})
             wire = spec.to_wire()
-            self.assertEqual(wire["dockerfile_path"], "Dockerfile")
-            self.assertIn("FROM python:3.12-slim", wire["dockerfile"])
+            self.assertNotIn("dockerfile_path", wire)
+            self.assertNotIn("dockerfile", wire)
+            self.assertNotIn("context_tar_gz_b64", wire)
             self.assertEqual(wire["env"], {"FOO": "bar"})
             self.assertEqual(wire["labels"], {"team": "rl"})
 
-            raw_tar = base64.b64decode(wire["context_tar_gz_b64"])
+            raw_tar = base64.b64decode(wire["dockerfile_tar_b64"])
             with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tar:
                 names = sorted(m.name for m in tar.getmembers())
             self.assertEqual(names, ["Dockerfile", "hello.txt", "safe_link.txt"])
+
+            # Non-default Dockerfile filename emits optional dockerfile_path
+            custom_df = ctx / "Dockerfile.custom"
+            custom_df.write_text("FROM alpine:3.20\n", encoding="utf-8")
+            custom_wire = SandboxSpec(dockerfile=custom_df).to_wire()
+            self.assertEqual(custom_wire["dockerfile_path"], "Dockerfile.custom")
+            self.assertIn("dockerfile_tar_b64", custom_wire)
 
             # Compose file wire serialization
             comp_dir = tmp_path / "comp"
@@ -194,8 +202,17 @@ services:
             comp_file.write_text("services:\n  app:\n    image: python:3.12-slim\n", encoding="utf-8")
             comp_wire = SandboxSpec(compose_file=comp_file).to_wire()
             self.assertEqual(comp_wire["primary_service"], "app")
-            self.assertEqual(comp_wire["compose_file"], "docker-compose.yaml")
-            self.assertIn("context_tar_gz_b64", comp_wire)
+            self.assertNotIn("compose_file", comp_wire)
+            self.assertNotIn("context_tar_gz_b64", comp_wire)
+            self.assertIn("compose_yaml", comp_wire)
+            self.assertIn("compose_files_tar_b64", comp_wire)
+
+            # Missing compose file, snapshot_id, and explicit primary_service branches
+            with self.assertRaises(SandboxError):
+                SandboxSpec(compose_file=tmp_path / "missing-compose.yaml").to_wire()
+            snap_wire = SandboxSpec(snapshot_id="snap_123", primary_service="app").to_wire()
+            self.assertEqual(snap_wire["snapshot_id"], "snap_123")
+            self.assertEqual(snap_wire["primary_service"], "app")
 
             # Oversize rejection
             with self.assertRaises(SandboxError) as cm:

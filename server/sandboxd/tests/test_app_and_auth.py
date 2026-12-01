@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
+import subprocess
+import sys
 import tarfile
+import time
 from pathlib import Path
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from grad_sandboxd.app import DaemonConfig, create_app
 from grad_sandboxd.drivers import AutoDriverRouter
@@ -342,3 +347,122 @@ async def test_auto_driver_router_selection() -> None:
     with pytest.raises(SandboxError) as exc_info:
         await router.select("firecracker", SandboxSpec(image="alpine:3"))
     assert exc_info.value.status_code == 422
+
+
+def test_sandbox_spec_network_normalization_dockerfile_path_and_float_timeout() -> None:
+    assert SandboxSpec(image="alpine:3", network="none").network == "none"
+    assert SandboxSpec(image="alpine:3", network="egress_allowlist").network == "egress_allowlist"
+    assert SandboxSpec(image="alpine:3", network="full").network == "full"
+    assert SandboxSpec(image="alpine:3", network="allowlist").network == "egress_allowlist"
+    assert SandboxSpec(image="alpine:3", network="bridge").network == "full"
+
+    spec = SandboxSpec(
+        image="alpine:3",
+        dockerfile_path="docker/Dockerfile.custom",
+        timeout_s=120.5,
+    )
+    assert spec.dockerfile_path == "docker/Dockerfile.custom"
+    assert spec.timeout_s == 120.5
+
+    for bad_path in ("", "   ", "/etc/passwd", "../Dockerfile", "sub/../../Dockerfile", "a\x00b"):
+        with pytest.raises(ValidationError):
+            SandboxSpec(image="alpine:3", dockerfile_path=bad_path)
+
+    with pytest.raises(ValidationError):
+        SandboxSpec(image="alpine:3", network="host")  # type: ignore[arg-type]
+
+
+async def test_router_probes_concurrently_and_caches_availability() -> None:
+    class _SlowProbeDriver(FakeSandboxDriver):
+        def __init__(self, name: str, delay_s: float) -> None:
+            super().__init__(name, available=True)
+            self.delay_s = delay_s
+            self.probe_calls = 0
+
+        async def is_available(self) -> bool:
+            self.probe_calls += 1
+            await asyncio.sleep(self.delay_s)
+            return self._available
+
+    d1 = _SlowProbeDriver("firecracker", 0.12)
+    d2 = _SlowProbeDriver("kubernetes", 0.12)
+    d3 = _SlowProbeDriver("docker", 0.12)
+    router = AutoDriverRouter([d1, d2, d3], availability_cache_ttl_s=30.0)
+
+    t0 = time.monotonic()
+    avail1 = await router.available_drivers()
+    elapsed_cold = time.monotonic() - t0
+    assert [d.name for d in avail1] == ["firecracker", "kubernetes", "docker"]
+    # Concurrent probing takes ~0.12s, well under sequential 0.36s
+    assert elapsed_cold < 0.28
+    assert (d1.probe_calls, d2.probe_calls, d3.probe_calls) == (1, 1, 1)
+
+    # Cached call does not re-probe and returns immediately
+    t1 = time.monotonic()
+    avail2 = await router.available_drivers()
+    elapsed_cached = time.monotonic() - t1
+    assert [d.name for d in avail2] == ["firecracker", "kubernetes", "docker"]
+    assert elapsed_cached < 0.05
+    assert (d1.probe_calls, d2.probe_calls, d3.probe_calls) == (1, 1, 1)
+
+    # Explicit refresh=True re-probes and picks up updated driver availability
+    d2._available = False
+    avail3 = await router.available_drivers(refresh=True)
+    assert [d.name for d in avail3] == ["firecracker", "docker"]
+    assert (d1.probe_calls, d2.probe_calls, d3.probe_calls) == (2, 2, 2)
+
+
+def test_daemon_config_env_vars_and_driver_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "GRAD_SANDBOX_LISTEN",
+        "GRAD_SANDBOX_HOST",
+        "GRAD_SANDBOX_PORT",
+        "GRAD_SANDBOX_DRIVERS",
+        "GRAD_SANDBOX_DRIVER",
+        "GRAD_SANDBOX_TOKEN",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # GRAD_SANDBOX_LISTEN sets host & port, GRAD_SANDBOX_DRIVERS filters registered drivers
+    monkeypatch.setenv("GRAD_SANDBOX_LISTEN", "127.0.0.1:18790")
+    monkeypatch.setenv("GRAD_SANDBOX_DRIVERS", "firecracker, docker")
+    monkeypatch.setenv("GRAD_SANDBOX_DRIVER", "docker")
+    cfg = DaemonConfig.from_env()
+    assert cfg.host == "127.0.0.1"
+    assert cfg.port == 18790
+    assert cfg.enabled_drivers == ("firecracker", "docker")
+    assert cfg.default_driver == "docker"
+
+    app = create_app(config=cfg)
+    assert list(app.state.router._drivers.keys()) == ["firecracker", "docker"]
+
+    # Explicit GRAD_SANDBOX_HOST / GRAD_SANDBOX_PORT override GRAD_SANDBOX_LISTEN
+    monkeypatch.setenv("GRAD_SANDBOX_HOST", "0.0.0.0")
+    monkeypatch.setenv("GRAD_SANDBOX_PORT", "9999")
+    cfg2 = DaemonConfig.from_env()
+    assert cfg2.host == "0.0.0.0"
+    assert cfg2.port == 9999
+
+    # IPv6 bracketed listen address
+    monkeypatch.delenv("GRAD_SANDBOX_HOST", raising=False)
+    monkeypatch.delenv("GRAD_SANDBOX_PORT", raising=False)
+    monkeypatch.setenv("GRAD_SANDBOX_LISTEN", "[::1]:8795")
+    cfg3 = DaemonConfig.from_env()
+    assert cfg3.host == "::1"
+    assert cfg3.port == 8795
+
+    # Unknown driver in GRAD_SANDBOX_DRIVERS fails fast
+    with pytest.raises(ValueError, match="Unknown driver"):
+        create_app(config=DaemonConfig(enabled_drivers=("docker", "bogus")))
+
+
+def test_python_m_grad_sandboxd_entrypoint_help() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-m", "grad_sandboxd", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "grad-sandboxd" in proc.stdout

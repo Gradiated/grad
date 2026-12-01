@@ -6,7 +6,9 @@ from typing import Any
 
 import pytest
 
+from grad_sandboxd.drivers.docker import CommandResult
 from grad_sandboxd.drivers.kubernetes import (
+    KubectlKubernetesClient,
     KubernetesSandboxDriver,
     build_network_policy_manifest,
     build_pod_manifest,
@@ -163,6 +165,63 @@ def test_build_network_policy_default_deny_and_allowlist() -> None:
         proxy_port=8791,
     )
     assert len(np_allow["spec"]["egress"]) == 3  # DNS + CIDR + proxy port
+
+    np_canonical_allow = build_network_policy_manifest(
+        "sbx_3",
+        SandboxSpec(image="alpine:3", network="egress_allowlist", egress_allowlist=["10.20.0.0/16"]),
+        namespace="sandboxes",
+    )
+    assert len(np_canonical_allow["spec"]["egress"]) == 2  # DNS + CIDR
+
+    np_full = build_network_policy_manifest(
+        "sbx_4",
+        SandboxSpec(image="alpine:3", network="full"),
+        namespace="sandboxes",
+    )
+    assert len(np_full["spec"]["egress"]) == 1
+    assert np_full["spec"]["egress"][0]["to"][0]["ipBlock"]["cidr"] == "0.0.0.0/0"
+
+    np_bridge = build_network_policy_manifest(
+        "sbx_5",
+        SandboxSpec(image="alpine:3", network="bridge"),
+        namespace="sandboxes",
+    )
+    assert np_bridge["spec"]["egress"] == np_full["spec"]["egress"]
+
+
+def test_build_pod_manifest_float_timeout_rounds_to_int_deadline() -> None:
+    pod, _ = build_pod_manifest(
+        "sbx_flt",
+        SandboxSpec(image="alpine:3", timeout_s=900.4),
+        namespace="default",
+    )
+    assert pod["spec"]["activeDeadlineSeconds"] == 901
+    assert isinstance(pod["spec"]["activeDeadlineSeconds"], int)
+
+
+async def test_kubectl_client_probe_skips_without_kubeconfig_and_uses_short_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Default runner skips immediately when KUBECONFIG points to missing file
+    monkeypatch.setenv("KUBECONFIG", "/nonexistent/kubeconfig-does-not-exist")
+    default_client = KubectlKubernetesClient()
+    assert await default_client.is_available() is False
+
+    # Custom runner receives 1.5s probe timeout
+    seen_timeouts: list[float | None] = []
+
+    async def fake_runner(
+        cmd: list[str],
+        stdin_bytes: bytes | None,
+        timeout_s: float | None,
+        cwd: str | None,
+    ) -> CommandResult:
+        seen_timeouts.append(timeout_s)
+        return CommandResult(0, b"Kubernetes control plane is running\n", b"")
+
+    client = KubectlKubernetesClient(runner=fake_runner)
+    assert await client.is_available() is True
+    assert seen_timeouts == [1.5]
 
 
 async def test_kubernetes_driver_full_lifecycle() -> None:
