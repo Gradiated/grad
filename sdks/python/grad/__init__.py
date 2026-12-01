@@ -131,6 +131,7 @@ from .recipes import (
 )
 from .media import Audio, Image, MediaItem, audio_part, extract_media, image_part
 from .records import Context, PreferencePair, Record, Task, TokenSegment, Trajectory, Triplet
+from .router import RouterPolicy
 from .rubrics import GroupScorer, Judge, Rubric, Scorer, StatefulScorer, combine
 from . import sources
 from . import sandboxes
@@ -352,6 +353,7 @@ __all__ = [
     "RenderPreview",
     "ResolvedConfig",
     "RewardModelRecipe",
+    "RouterPolicy",
     "RouterRecipe",
     "Rubric",
     "Run",

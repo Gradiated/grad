@@ -1,0 +1,285 @@
+"""Unit tests for zero-dependency grad.RouterPolicy."""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import grad
+from grad import RouterPolicy
+
+
+def _utility_config(**overrides: object) -> dict[str, object]:
+    cfg: dict[str, object] = {
+        "format": "router_bundle",
+        "format_version": 2,
+        "candidates": ["ultra_cheap", "near_strong", "strong"],
+        "route_order": ["ultra_cheap", "near_strong"],
+        "fallback_model": "strong",
+        "policy": "utility",
+        "lambda": 15.0,
+        "threshold": None,
+        "temperature": 1.0,
+        "temperatures": {"ultra_cheap": 2.0, "near_strong": 0.5, "strong": 1.0},
+        "pricing": {"ultra_cheap": 0.001, "near_strong": 0.019, "strong": 0.020},
+        "max_quality_drop": 0.02,
+        "calibrated": True,
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+class RouterPolicyTests(unittest.TestCase):
+    def test_exported_and_zero_ml_dependencies(self) -> None:
+        self.assertIs(grad.RouterPolicy, RouterPolicy)
+        for mod in ("torch", "transformers", "peft", "safetensors"):
+            self.assertNotIn(mod, sys.modules)
+
+    def test_from_config_dict_file_and_directory(self) -> None:
+        cfg = _utility_config()
+        from_dict = RouterPolicy.from_config(cfg)
+        self.assertEqual(from_dict.policy, "utility")
+        self.assertEqual(from_dict.lambda_, 15.0)
+        self.assertEqual(from_dict.candidates, ("ultra_cheap", "near_strong", "strong"))
+        self.assertEqual(from_dict.route_order, ("ultra_cheap", "near_strong"))
+        self.assertEqual(from_dict.fallback_model, "strong")
+        self.assertTrue(from_dict.calibrated)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp)
+            cfg_path = bundle_dir / "router_config.json"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+            from_file = RouterPolicy.from_config(cfg_path)
+            from_dir = RouterPolicy.from_config(str(bundle_dir))
+            self.assertEqual(from_file.lambda_, 15.0)
+            self.assertEqual(from_dir.temperatures, from_dict.temperatures)
+
+    def test_legacy_config_without_new_keys_defaults_to_threshold(self) -> None:
+        legacy = {
+            "format": "router_bundle",
+            "format_version": 1,
+            "candidates": ["cheap", "strong"],
+            "fallback_model": "strong",
+            "pricing": {"cheap": 0.001, "strong": 0.010},
+            "threshold": 0.75,
+            "temperature": 2.0,
+            "calibrated": True,
+        }
+        policy = RouterPolicy.from_config(legacy)
+        self.assertEqual(policy.policy, "threshold")
+        self.assertIsNone(policy.lambda_)
+        self.assertEqual(policy.threshold, 0.75)
+        self.assertEqual(policy.route_order, ("cheap",))
+        self.assertEqual(policy.temperatures, {"cheap": 2.0, "strong": 2.0})
+
+        probs = policy.probabilities([2.0, -2.0])
+        self.assertAlmostEqual(probs["cheap"], 1.0 / (1.0 + math.exp(-1.0)))
+        self.assertAlmostEqual(probs["strong"], 1.0 / (1.0 + math.exp(1.0)))
+        self.assertEqual(policy.route({"cheap": 0.75, "strong": 0.99}), "cheap")
+        self.assertEqual(policy.route({"cheap": 0.74, "strong": 0.99}), "strong")
+
+        # Uncalibrated / threshold=None never offloads.
+        uncal = RouterPolicy.from_config({**legacy, "threshold": None, "calibrated": False})
+        self.assertEqual(uncal.route({"cheap": 1.0, "strong": 0.0}), "strong")
+
+    def test_probabilities_sequence_and_mapping_per_candidate_temperatures(self) -> None:
+        policy = RouterPolicy.from_config(_utility_config())
+        p_seq = policy.probabilities([2.0, 1.0, -1.0])
+        p_map = policy.probabilities({"ultra_cheap": 2.0, "near_strong": 1.0, "strong": -1.0})
+        self.assertEqual(p_seq, p_map)
+        self.assertAlmostEqual(p_seq["ultra_cheap"], 1.0 / (1.0 + math.exp(-1.0)))
+        self.assertAlmostEqual(p_seq["near_strong"], 1.0 / (1.0 + math.exp(-2.0)))
+        self.assertAlmostEqual(p_seq["strong"], math.exp(-1.0) / (1.0 + math.exp(-1.0)))
+
+        with self.assertRaises(ValueError):
+            policy.probabilities([1.0, 2.0])
+        with self.assertRaises(KeyError):
+            policy.probabilities({"ultra_cheap": 1.0})
+
+    def test_utility_routing_tie_breaking_and_overrides(self) -> None:
+        policy = RouterPolicy.from_config(_utility_config(**{"lambda": None}))
+        # lambda=None means never offload.
+        self.assertEqual(policy.route({"ultra_cheap": 0.99, "near_strong": 0.99, "strong": 0.1}), "strong")
+
+        # Live lambda override.
+        self.assertEqual(
+            policy.route({"ultra_cheap": 0.85, "near_strong": 0.88, "strong": 0.95}, lambda_=15.0),
+            "ultra_cheap",
+        )
+        # Live costs override changes decision (make ultra_cheap very expensive).
+        self.assertEqual(
+            policy.route(
+                {"ultra_cheap": 0.85, "near_strong": 0.88, "strong": 0.95},
+                lambda_=15.0,
+                costs={"ultra_cheap": 0.100, "near_strong": 0.019, "strong": 0.020},
+            ),
+            "strong",
+        )
+        # Live threshold override on utility policy.
+        self.assertEqual(
+            policy.route({"ultra_cheap": 0.85, "near_strong": 0.88, "strong": 0.95}, threshold=0.86),
+            "near_strong",
+        )
+
+        # Deterministic tie-breaking: cheaper cost -> fallback -> route_order.
+        tie_policy = RouterPolicy.from_config(
+            {
+                "candidates": ["a", "b", "fb"],
+                "route_order": ["a", "b"],
+                "fallback_model": "fb",
+                "policy": "utility",
+                "lambda": 0.0,
+                "pricing": {"a": 1.0, "b": 1.0, "fb": 1.0},
+            }
+        )
+        self.assertEqual(tie_policy.route({"a": 0.8, "b": 0.8, "fb": 0.8}), "fb")
+        self.assertEqual(tie_policy.route({"a": 0.8, "b": 0.8, "fb": 0.2}), "a")
+        self.assertEqual(
+            tie_policy.route({"a": 0.8, "b": 0.8, "fb": 0.8}, costs={"a": 2.0, "b": 1.0, "fb": 2.0}),
+            "b",
+        )
+
+        # Utility config without pricing returns fallback safely.
+        no_price = RouterPolicy.from_config(_utility_config(pricing=None))
+        self.assertEqual(no_price.route({"ultra_cheap": 0.99, "near_strong": 0.99, "strong": 0.1}), "strong")
+
+    def test_multi_tier_evaluate_sweep_and_choose_lambda(self) -> None:
+        policy = RouterPolicy.from_config(_utility_config())
+        rows = (
+            [
+                (
+                    {"ultra_cheap": 0.85, "near_strong": 0.88, "strong": 0.95},
+                    {"ultra_cheap": 1.0, "near_strong": 1.0, "strong": 1.0},
+                )
+            ]
+            * 60
+            + [
+                {
+                    "probs": {"ultra_cheap": 0.20, "near_strong": 0.86, "strong": 0.99},
+                    "scores": {"ultra_cheap": 0.0, "near_strong": 0.0, "strong": 1.0},
+                }
+            ]
+            * 40
+        )
+
+        lam = policy.choose_lambda(rows, max_quality_drop=0.02)
+        self.assertIsNotNone(lam)
+        res = policy.evaluate(rows, lambda_=lam)
+        self.assertAlmostEqual(res["quality"], 1.0)
+        self.assertAlmostEqual(res["routed_quality"], 1.0)
+        self.assertAlmostEqual(res["fallback_quality"], 1.0)
+        self.assertAlmostEqual(res["quality_drop"], 0.0)
+        self.assertAlmostEqual(res["offload_rate"], 0.60)
+        self.assertAlmostEqual(res["cost_savings_pct"], 0.60 * (1.0 - 0.001 / 0.020))
+        self.assertAlmostEqual(res["routed_shares"]["ultra_cheap"], 0.60)
+        self.assertAlmostEqual(res["routed_shares"]["strong"], 0.40)
+
+        frontier = policy.sweep(rows)
+        self.assertGreaterEqual(len(frontier), 2)
+        for a, b in zip(frontier, frontier[1:]):
+            self.assertLess(a["quality_drop"], b["quality_drop"])
+            self.assertLess(a["cost_savings_pct"], b["cost_savings_pct"])
+
+        filtered = policy.sweep(rows, max_quality_drop=0.02)
+        self.assertTrue(all(pt["quality_drop"] <= 0.02 + 1e-12 for pt in filtered))
+        self.assertEqual(len(policy.sweep(rows, max_points=1)), 1)
+        self.assertEqual(policy.sweep([]), [])
+
+        # Empty evaluate returns None metrics and 0.0 shares.
+        empty = policy.evaluate([])
+        self.assertIsNone(empty["quality"])
+        self.assertEqual(empty["routed_shares"], {"ultra_cheap": 0.0, "near_strong": 0.0, "strong": 0.0})
+
+        # Never offload when even lambda=0 violates max_quality_drop.
+        bad = [
+            (
+                {"ultra_cheap": 0.99, "near_strong": 0.1, "strong": 0.2},
+                {"ultra_cheap": 0.0, "near_strong": 0.0, "strong": 1.0},
+            )
+        ] * 10
+        self.assertIsNone(policy.choose_lambda(bad, max_quality_drop=0.02))
+        self.assertIsNone(policy.choose_lambda([], max_quality_drop=0.02))
+        self.assertIsNone(
+            policy.choose_lambda(
+                rows,
+                max_quality_drop=0.02,
+                costs={"ultra_cheap": 0.0, "near_strong": 0.0, "strong": 0.0},
+            )
+        )
+
+    def test_threshold_policy_sweep_and_evaluate(self) -> None:
+        th_policy = RouterPolicy.from_config(
+            {
+                "candidates": ["cheap", "strong"],
+                "route_order": ["cheap"],
+                "fallback_model": "strong",
+                "policy": "threshold",
+                "threshold": 0.7,
+                "pricing": None,
+            }
+        )
+        rows = [
+            ({"cheap": 0.9, "strong": 0.9}, {"cheap": 1.0, "strong": 1.0}),
+            ({"cheap": 0.5, "strong": 0.9}, {"cheap": 0.0, "strong": 1.0}),
+        ]
+        ev = th_policy.evaluate(rows)
+        self.assertAlmostEqual(ev["offload_rate"], 0.5)
+        self.assertAlmostEqual(ev["quality_drop"], 0.0)
+        self.assertIsNone(ev["cost_savings_pct"])
+
+        sw = th_policy.sweep(rows)
+        self.assertGreaterEqual(len(sw), 2)
+        self.assertEqual(sw[0]["policy"], "threshold")
+        self.assertIsNone(sw[0]["lambda"])
+
+        # Sweep with costs override computes cost_savings_pct.
+        sw_priced = th_policy.sweep(rows, costs={"cheap": 1.0, "strong": 10.0})
+        self.assertIsNotNone(sw_priced[-1]["cost_savings_pct"])
+
+    def test_validation_errors(self) -> None:
+        policy = RouterPolicy.from_config(_utility_config())
+        with self.assertRaises(ValueError):
+            policy.route({"ultra_cheap": 0.5, "near_strong": 0.5, "strong": 0.5}, lambda_=1.0, threshold=0.5)
+        with self.assertRaises(ValueError):
+            policy.route({"ultra_cheap": 0.5, "near_strong": 0.5, "strong": 0.5}, lambda_=-1.0)
+        with self.assertRaises(ValueError):
+            policy.route({"ultra_cheap": 0.5, "near_strong": 0.5, "strong": 0.5}, costs={"ultra_cheap": 1.0})
+        with self.assertRaises(ValueError):
+            policy.evaluate([{"probs": "bad", "scores": {}}])
+        with self.assertRaises(TypeError):
+            RouterPolicy.from_config(123)  # type: ignore[arg-type]
+        for bad_cfg in (
+            {"candidates": [], "fallback_model": "a"},
+            {"candidates": ["a", "b"], "fallback_model": "c"},
+            {"candidates": ["a", "b"], "fallback_model": "b", "policy": "bogus"},
+            {"candidates": ["a", "b"], "fallback_model": "b", "temperature": 0.0},
+            {"candidates": ["a", "b"], "fallback_model": "b", "temperature": True},
+            {"candidates": ["a", "b"], "fallback_model": "b", "threshold": float("nan")},
+            {"candidates": ["a", "b"], "fallback_model": "b", "pricing": {"a": -1.0, "b": 1.0}},
+            {"candidates": ["a", "b"], "fallback_model": "b", "pricing": "bad"},
+            {"candidates": ["a", "b"], "fallback_model": "b", "temperatures": "bad"},
+            {"candidates": ["a", "b"], "fallback_model": "b", "route_order": "bad"},
+            {"candidates": ["a", "b"], "fallback_model": ""},
+        ):
+            with self.subTest(bad_cfg), self.assertRaises(ValueError):
+                RouterPolicy.from_config(bad_cfg)
+
+        no_cost_policy = RouterPolicy.from_config(
+            {"candidates": ["a", "b"], "fallback_model": "b", "policy": "utility", "pricing": None}
+        )
+        with self.assertRaises(ValueError):
+            no_cost_policy.choose_lambda([({"a": 0.5, "b": 0.5}, {"a": 1.0, "b": 1.0})], max_quality_drop=0.02)
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_json = Path(tmp) / "router_config.json"
+            bad_json.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                RouterPolicy.from_config(bad_json)
+
+
+if __name__ == "__main__":
+    unittest.main()

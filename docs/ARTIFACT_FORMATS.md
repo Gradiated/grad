@@ -330,7 +330,7 @@ def pooled_state(tokenizer, backbone, config, messages):
 
 ## `router_bundle`
 
-Predicts each candidate model's calibrated success probability (`sigmoid((weight @ h + bias) / temperature)`) and selects the first model in `route_order` (cheapest first) with `p >= threshold`, falling back to `fallback_model`.
+Predicts each candidate model's calibrated success probability (`sigmoid((weight @ h + bias) / temperatures[m])`, falling back to `temperature` on legacy bundles). When `policy == "utility"` (default whenever per-candidate `pricing` is present), routes to `argmax_m (p[m] - lambda * pricing[m])` over `route_order + [fallback_model]` (tie-break: cheaper cost, `fallback_model`, then `route_order`; `lambda: null` never offloads). When `policy == "threshold"` (or omitted in legacy bundles), selects the first model in `route_order` with `p >= threshold`, falling back to `fallback_model`.
 
 - **Files:** `router_config.json` ([`router_bundle.schema.json`](../spec/artifacts/router_bundle.schema.json)), `router_head.safetensors` (`weight` F32 `[C, hidden_size]`, `bias` F32 `[C]`), plus optional LoRA files.
 - **Input:** conversation up to the last non-assistant turn (drop trailing assistant turns).
@@ -352,17 +352,40 @@ class Router:
     def probabilities(self, messages):
         """Calibrated probability of a good answer, per candidate."""
         h = pooled_state(self.tokenizer, self.backbone, self.config, messages).double()
-        probs = torch.sigmoid((self.weight @ h + self.bias) / self.config["temperature"])
+        temps = self.config.get("temperatures") or {}
+        default_t = self.config["temperature"]
+        scale = torch.tensor([temps.get(m, default_t) for m in self.config["candidates"]], dtype=torch.float64)
+        probs = torch.sigmoid((self.weight @ h + self.bias) / scale)
         return dict(zip(self.config["candidates"], probs.tolist()))
 
     def route(self, messages):
+        policy = self.config.get("policy", "threshold")
+        fallback = self.config["fallback_model"]
+        order = self.config["route_order"]
+        if policy == "utility":
+            lam = self.config.get("lambda")
+            costs = self.config.get("pricing")
+            if lam is None or not costs:
+                return fallback
+            probs = self.probabilities(messages)
+            pool = [*order, fallback]
+            order_idx = {m: i for i, m in enumerate(order)}
+            return max(
+                pool,
+                key=lambda m: (
+                    probs[m] - lam * costs[m],
+                    -costs[m],
+                    1 if m == fallback else 0,
+                    -order_idx.get(m, len(order)),
+                ),
+            )
         threshold = self.config["threshold"]
         if threshold is not None:
             probs = self.probabilities(messages)
-            for model in self.config["route_order"]:
+            for model in order:
                 if probs[model] >= threshold:
                     return model
-        return self.config["fallback_model"]
+        return fallback
 ```
 
 ## `decision_bundle`
