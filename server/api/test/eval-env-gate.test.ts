@@ -1387,4 +1387,93 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
       ci_high: 0,
     });
   });
+
+  it("allows rule='delta' gate on < 30 paired tasks and reports by_scorer and mean_turns in env summary", async () => {
+    t = await makeTestApp();
+    const N = 5;
+    await seedDataset(t, "small-env-ds", qaRecords(N));
+    const rubric = [
+      { name: "accuracy", kind: "code", weight: 0.7, runtime: "local" },
+      { name: "format", kind: "code", weight: 0.3, runtime: "local" },
+    ];
+    const env = { name: "small:Env", max_turns: 6 };
+
+    const created = await t.json<EvalRun>("/v1/evals", {
+      method: "POST",
+      body: {
+        name: "small-delta-gate",
+        models: ["base", "cand"],
+        baseline: "base",
+        dataset: "small-env-ds",
+        rubric,
+        samples: 1,
+        temperature: 0.0,
+        env,
+        gate: { max_drop: 0.05, rule: "delta" },
+      },
+    });
+    expect(created.status).toBe(202);
+
+    const outputs = [
+      ...Array.from({ length: N }, (_, i) => ({
+        model: "base",
+        task_index: i,
+        task_id: `t${i + 1}`,
+        sample_index: 0,
+        record: { id: `t${i + 1}` },
+        input: [{ role: "user", content: `q${i}` }],
+        output: "a",
+        scores: { accuracy: 1, format: 0.5 },
+        error: null,
+        trajectory: {
+          messages: [{ role: "user", content: `q${i}` }],
+          turns: 2 + (i % 2), // turns: 2,3,2,3,2 -> mean 2.4
+          finish_reason: "done",
+        },
+      })),
+      ...Array.from({ length: N }, (_, i) => ({
+        model: "cand",
+        task_index: i,
+        task_id: `t${i + 1}`,
+        sample_index: 0,
+        record: { id: `t${i + 1}` },
+        input: [{ role: "user", content: `q${i}` }],
+        output: "a",
+        scores: { accuracy: 0.5, format: 1.0 },
+        error: null,
+        trajectory: {
+          messages: [{ role: "user", content: `q${i}` }],
+          turns: 4,
+          finish_reason: "done",
+        },
+      })),
+    ];
+    const posted = await t.json(`/v1/evals/${created.body.id}/outputs`, {
+      method: "POST",
+      body: { outputs },
+    });
+    expect(posted.status).toBe(200);
+
+    const done = (
+      await t.json<EvalRun>(`/v1/evals/${created.body.id}/complete`, {
+        method: "POST",
+        body: {},
+      })
+    ).body;
+    expect(done.status).toBe("completed");
+    // base = 0.7*1 + 0.3*0.5 = 0.85, cand = 0.7*0.5 + 0.3*1.0 = 0.65 -> delta = -0.2 < -0.05
+    expect(done.gate).toMatchObject({
+      max_drop: 0.05,
+      rule: "delta",
+      passed: false,
+      regressed: ["cand"],
+      paired_tasks: 5,
+    });
+    const baseSummary = done.summary.find((s) => s.model === "base");
+    const candSummary = done.summary.find((s) => s.model === "cand");
+    expect(baseSummary?.by_scorer).toEqual({ accuracy: 1, format: 0.5 });
+    expect(baseSummary?.mean_turns).toBe(2.4);
+    expect(candSummary?.by_scorer).toEqual({ accuracy: 0.5, format: 1 });
+    expect(candSummary?.mean_turns).toBe(4);
+  });
 });

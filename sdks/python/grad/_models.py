@@ -850,6 +850,7 @@ class Checkpoint(APIObject):
     id: str
     run_id: str | None = None
     trainer_id: str | None = None
+    name: str | None = None
     base_model: str | None = None
     step: int = 0
     workspace_id: str | None = None

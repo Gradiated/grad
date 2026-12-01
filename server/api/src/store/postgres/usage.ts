@@ -141,12 +141,12 @@ export const createUsageRepository = (
       inner.push(`u.kind = 'eval' AND u.ref_id = ${params.add(filter.evalId)}`);
     if (filter.runId) {
       // The run's own rows and its evals' (checkpoint evals, its labeling or
-      // teacher eval), found by ref before the joins.
+      // teacher eval), or a trainer's own rows (`trn_...`), found by ref before the joins.
       const run = params.add(filter.runId);
       inner.push(`u.ref_id IN (SELECT ${run}::text
         UNION ALL SELECT id FROM grad_evals WHERE run_id = ${run}
         UNION ALL SELECT resolved_config->>'label_eval_id' FROM grad_runs WHERE id = ${run})`);
-      outer.push(`run_id = ${run}`);
+      outer.push(`(run_id = ${run} OR (kind = 'trainer' AND ref_id = ${run}))`);
     }
     if (filter.kind) outer.push(`usage_kind = ${params.add(filter.kind)}`);
     const after = decodeCursor(page.cursor, ["bigint"]);

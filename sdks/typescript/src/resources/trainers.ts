@@ -579,10 +579,11 @@ export class Trainer {
     );
   }
 
-  /** Per-token log-probs (`logprobs[i]` predicts `tokens[i]`) under the current, base or initial weights or a live snapshot; nothing is trained. */
-  forward(data: readonly DatumInput[], options: { weights?: "current" | "base" | "initial" | `snapshot:${number}` | Snapshot; temperature?: number } = {}): OpFuture<ForwardOutput> {
-    const snapshot = options.weights instanceof Snapshot ? options.weights : undefined;
-    const weights = snapshot ? undefined : (options.weights ?? "current");
+  /** Per-token log-probs (`logprobs[i]` predicts `tokens[i]`) under the current, base or initial weights, a live snapshot, or (on `mode: "sample"`) a hot-swapped adapter; nothing is trained. */
+  forward(data: readonly DatumInput[], options: { weights?: SampleWeights | Snapshot; temperature?: number } = {}): OpFuture<ForwardOutput> {
+    const rawWeights = options.weights;
+    const snapshot = rawWeights instanceof Snapshot ? rawWeights : undefined;
+    const weights = rawWeights instanceof Snapshot ? undefined : (resolveSampleWeights(rawWeights) ?? "current");
     return this.#submit(
       "forward",
       () => {
@@ -1493,7 +1494,7 @@ export class SamplingClient {
     return this.trainer.sampleStream(prompts, options);
   }
 
-  forward(data: readonly DatumInput[], options?: { weights?: "current" | "base" | "initial" | `snapshot:${number}` | Snapshot; temperature?: number }): OpFuture<ForwardOutput> {
+  forward(data: readonly DatumInput[], options?: { weights?: SampleWeights | Snapshot; temperature?: number }): OpFuture<ForwardOutput> {
     return this.trainer.forward(data, options);
   }
 

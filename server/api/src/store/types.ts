@@ -986,6 +986,8 @@ export type EvalScoreRow = Pick<
 > & {
   /** The model answered (output is not null). */
   answered: boolean;
+  /** Number of agent turns when the output carries a trajectory with turns. */
+  turns?: number | null;
 };
 
 /** Per-(task, model) result, aggregated from the outputs' combined scores. */

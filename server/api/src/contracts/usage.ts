@@ -93,7 +93,7 @@ export const UsageQuerySchema = PageQuerySchema.extend({
   ...PeriodQuerySchema.shape,
   run_id: z.string().min(1).max(64).optional().openapi({
     description:
-      "Only usage billed for this run: its training and the evals it started (labeling, teacher answers, checkpoint evals).",
+      "Only usage billed for this run (its training and the evals it started: labeling, teacher answers, checkpoint evals) or trainer (`trn_...`).",
   }),
   eval_id: z.string().min(1).max(64).optional(),
   // Inline enums: the SDK generators take scalar query parameters only.

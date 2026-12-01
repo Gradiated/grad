@@ -115,6 +115,8 @@ components:
         - distill
         - reward
         - grpo
+        - rl
+        - trainer
     Problem:
       type: object
       properties:
@@ -494,6 +496,8 @@ components:
                 type: object
                 additionalProperties: {}
             - type: "null"
+        reasoning_content:
+          type: string
         tool_calls:
           type: array
           items:
@@ -862,8 +866,8 @@ components:
       enum:
         - significant
         - delta
-      description: "`significant` fails when the paired 95% CI upper bound is below `-max_drop`; `delta` fails when the point
-        estimate is below `-max_drop`."
+      description: "`significant` fails when the paired 95% CI upper bound is below `-max_drop` (requires at least 30 paired
+        tasks); `delta` fails when the point estimate is below `-max_drop` (works on any non-empty paired set)."
     EvalRubricItem:
       type: object
       properties:
@@ -970,6 +974,16 @@ components:
             - number
             - "null"
           description: Cost per 1,000 tasks in USD; null when the model has no price.
+        by_scorer:
+          type: object
+          additionalProperties:
+            type: number
+          description: Mean score per rubric scorer over outputs carrying that scorer.
+        mean_turns:
+          type:
+            - number
+            - "null"
+          description: Mean agent turns per rollout (present when outputs include trajectories with turns).
       required:
         - model
         - overall
@@ -3973,9 +3987,11 @@ components:
             - "null"
         format:
           anyOf:
-            - $ref: "#/components/schemas/ArtifactFormat"
+            - $ref: "#/components/schemas/CheckpointFormat"
             - type: "null"
-          description: Artifact format when this checkpoint is exportable (promotable); null for training state only.
+          description: Artifact format when this checkpoint is exportable (promotable); `trainer_state` for an interactive
+            trainer's optimizer-bearing saved state (export weights via `trainer.export()`), or null for training state
+            only.
       required:
         - type
         - run_id
@@ -3986,7 +4002,7 @@ components:
         - checkpoint_id
         - eval_score
         - format
-    ArtifactFormat:
+    CheckpointFormat:
       type: string
       enum:
         - peft_lora
@@ -3998,6 +4014,7 @@ components:
         - decision_bundle
         - reward_bundle
         - reference
+        - trainer_state
     AttemptEvent:
       type: object
       properties:
@@ -4194,6 +4211,12 @@ components:
               minLength: 1
             - type: "null"
           description: The trainer that saved it (a save_state, autosave, park or close); null for a run's.
+        name:
+          anyOf:
+            - type: string
+              minLength: 1
+            - type: "null"
+          description: Optional human-readable label passed to `trainer.save_state(name=...)`.
         attempt:
           type: integer
           minimum: 1
@@ -4209,9 +4232,11 @@ components:
           description: Held-out score at this step; null when it wasn't evaluated.
         format:
           anyOf:
-            - $ref: "#/components/schemas/ArtifactFormat"
+            - $ref: "#/components/schemas/CheckpointFormat"
             - type: "null"
-          description: Artifact format when this checkpoint is exportable (promotable); null for training state only.
+          description: Artifact format when this checkpoint is exportable (promotable); `trainer_state` for an interactive
+            trainer's optimizer-bearing saved state (export weights via `trainer.export()`), or null for training state
+            only.
         sha256:
           type: string
           pattern: ^[0-9a-f]{64}$
@@ -4336,6 +4361,18 @@ components:
         - provenance
         - eval_report
         - created_at
+    ArtifactFormat:
+      type: string
+      enum:
+        - peft_lora
+        - merged_safetensors
+        - prefix_kv
+        - cartridge
+        - encoder_safetensors
+        - router_bundle
+        - decision_bundle
+        - reward_bundle
+        - reference
     ArtifactProvenance:
       type: object
       properties:
@@ -7622,7 +7659,8 @@ components:
           description: "RL losses: max |sampling_logprob - logprob|."
         entropy:
           type: number
-          description: "RL losses: `-mean(sampling_logprob)` over the trained tokens (policy entropy estimator)."
+          description: "RL losses: mean token-level Shannon entropy (`-sum(p * log p)`) of the current policy over the trained
+            tokens."
         ratio_mean:
           type: number
           minimum: 0
@@ -7878,6 +7916,7 @@ components:
       required:
         - role
         - content
+      additionalProperties: {}
       description: The sample parsed with the base's template (reasoning and OpenAI-style tool calls, `arguments` a JSON
         string), from its tokens decoded with special tokens kept. Unparseable markup stays in `content` and `parsed` is
         false.
@@ -7897,6 +7936,11 @@ components:
             step:
               type: integer
               minimum: 0
+            name:
+              anyOf:
+                - type: string
+                  minLength: 1
+                - type: "null"
             expires_at:
               anyOf:
                 - type: string
@@ -13739,11 +13783,11 @@ paths:
             type: string
             minLength: 1
             maxLength: 64
-            description: "Only usage billed for this run: its training and the evals it started (labeling, teacher answers,
-              checkpoint evals)."
+            description: "Only usage billed for this run (its training and the evals it started: labeling, teacher answers,
+              checkpoint evals) or trainer (`trn_...`)."
           required: false
-          description: "Only usage billed for this run: its training and the evals it started (labeling, teacher answers,
-            checkpoint evals)."
+          description: "Only usage billed for this run (its training and the evals it started: labeling, teacher answers,
+            checkpoint evals) or trainer (`trn_...`)."
           name: run_id
           in: query
         - schema:

@@ -22,6 +22,10 @@ interface ModelTotals {
   /** Score minus the baseline's, for the tasks both answered. */
   diffs: number[];
   passAtK: Map<number, number>;
+  scorerSums: Map<string, number>;
+  scorerCounts: Map<string, number>;
+  turnSum: number;
+  turnCount: number;
   tokens: number;
   cost: number;
   errors: number;
@@ -61,6 +65,10 @@ export const createEvalAggregator = (
         scores: [],
         diffs: [],
         passAtK: new Map(ks.map((k) => [k, 0])),
+        scorerSums: new Map(),
+        scorerCounts: new Map(),
+        turnSum: 0,
+        turnCount: 0,
         tokens: 0,
         cost: 0,
         errors: 0,
@@ -135,6 +143,28 @@ export const createEvalAggregator = (
         const score = output.answered
           ? combineScores(evalRun.rubric, output.scores)
           : 0;
+        const modelTotals = totals.get(output.model);
+        if (modelTotals) {
+          for (const [name, value] of Object.entries(output.scores)) {
+            if (typeof value === "number" && Number.isFinite(value)) {
+              modelTotals.scorerSums.set(
+                name,
+                (modelTotals.scorerSums.get(name) ?? 0) + value,
+              );
+              modelTotals.scorerCounts.set(
+                name,
+                (modelTotals.scorerCounts.get(name) ?? 0) + 1,
+              );
+            }
+          }
+          if (
+            typeof output.turns === "number" &&
+            Number.isFinite(output.turns)
+          ) {
+            modelTotals.turnSum += output.turns;
+            modelTotals.turnCount += 1;
+          }
+        }
         cell.samples.push(score);
         cell.tokens += output.prompt_tokens + output.completion_tokens;
         cell.cost += output.cost_usd;
@@ -170,6 +200,12 @@ export const createEvalAggregator = (
             evalRun.model_targets[model] !== undefined &&
             evalRun.model_targets[model].price_per_million_tokens !== null;
 
+          const byScorer: Record<string, number> = {};
+          for (const [name, sum] of t.scorerSums) {
+            const cnt = t.scorerCounts.get(name) ?? 0;
+            if (cnt > 0) byScorer[name] = round4(sum / cnt);
+          }
+
           return {
             model,
             overall: ci.mean,
@@ -186,6 +222,12 @@ export const createEvalAggregator = (
             tokens_per_task: tasks > 0 ? round4(t.tokens / tasks) : 0,
             cost_per_1k_tasks_usd:
               priced && tasks > 0 ? round4((t.cost / tasks) * 1000) : null,
+            ...(Object.keys(byScorer).length > 0
+              ? { by_scorer: byScorer }
+              : {}),
+            ...(t.turnCount > 0
+              ? { mean_turns: round4(t.turnSum / t.turnCount) }
+              : {}),
           };
         },
       );
@@ -215,7 +257,9 @@ export const createEvalAggregator = (
 
         const regressed: string[] = [];
         let passed: boolean | null = null;
-        if (pairedTasks >= MIN_GATE_PAIRED_TASKS && gatedModels.length > 0) {
+        const minRequired =
+          evalRun.gate.rule === "significant" ? MIN_GATE_PAIRED_TASKS : 1;
+        if (pairedTasks >= minRequired && gatedModels.length > 0) {
           for (const m of gatedModels) {
             const vb = byModel.get(m)?.vs_baseline;
             if (!vb) continue;

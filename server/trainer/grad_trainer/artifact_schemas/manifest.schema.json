@@ -57,7 +57,9 @@
         "embedding",
         "distill",
         "reward",
-        "grpo"
+        "grpo",
+        "rl",
+        "trainer"
       ]
     },
     "base_model": {
@@ -297,7 +299,9 @@
               "sft",
               "dpo",
               "distill",
-              "grpo"
+              "grpo",
+              "rl",
+              "trainer"
             ]
           },
           "files": {

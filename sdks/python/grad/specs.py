@@ -235,10 +235,14 @@ class losses:
         *,
         scale: float | None = None,
     ) -> LossSpec:
-        """Trainers only (RL): asymmetric clipped REINFORCE with optional non-negative k3 KL penalty.
+        """Trainers only (RL): asymmetric clipped REINFORCE with optional bounded Schulman k3 KL penalty.
 
         ``clip_low`` / ``clip_high`` default to ``0.2`` / ``0.28`` (Clip-Higher) and ``kl_coef``
-        defaults to ``0.0`` (range ``[0, 10]``).
+        defaults to ``0.0`` (range ``[0, 10]``). ``kl_coef`` penalizes KL divergence to
+        ``sampling_logprobs`` (the behavior policy that generated the batch, clamped to keep
+        off-policy outliers bounded); it is distinct from :class:`grad.KL` (e.g.
+        ``grad.KL(trainer, coef=..., weights="base")``), which shapes advantages against a
+        reference model's log-probs.
         """
         for name, value in (("clip_low", clip_low), ("clip_high", clip_high)):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:

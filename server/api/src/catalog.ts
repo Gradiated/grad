@@ -3,9 +3,9 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 
 import {
-  ALL_RECIPE_KINDS,
   ModalitySchema,
   TrainableModelSchema,
+  V0_RECIPE_KINDS,
   type Modality,
   type RecipeKind,
   type TrainableModel,
@@ -312,7 +312,7 @@ export interface ModelCatalog {
   readonly priceVersion: string;
 }
 
-const RECIPE_KIND_SET = new Set<string>(ALL_RECIPE_KINDS);
+const RECIPE_KIND_SET = new Set<string>(V0_RECIPE_KINDS);
 
 const withRecipes = ({
   chars_per_token: _density,

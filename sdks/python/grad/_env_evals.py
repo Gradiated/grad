@@ -54,10 +54,11 @@ class Gate:
     """Fail the eval (exit 8 in ``grad eval``) when a model regresses against the baseline.
 
     ``rule="significant"`` (the default): regressed when the paired difference's 95% CI upper
-    bound is below ``-max_drop`` (few false alarms). ``rule="delta"``: when the point estimate is
-    below ``-max_drop``. The server refuses to gate on fewer than 30 paired tasks.
-    ``max_error_rate`` (client side, exit 9): more failed rollouts (environment errors, timeouts,
-    policy errors) than this share is an infrastructure failure, not a regression.
+    bound is below ``-max_drop`` (few false alarms; requires at least 30 paired tasks).
+    ``rule="delta"``: regressed when the point estimate is below ``-max_drop`` (works on any
+    non-empty paired set). ``max_error_rate`` (client side, exit 9): more failed rollouts
+    (environment errors, timeouts, policy errors) than this share is an infrastructure failure,
+    not a regression.
     """
 
     max_drop: float = 0.0

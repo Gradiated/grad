@@ -59,7 +59,7 @@ export const V0_RECIPE_KINDS = [
   "grpo",
 ] as const;
 
-export const ALL_RECIPE_KINDS = [...V0_RECIPE_KINDS] as const;
+export const ALL_RECIPE_KINDS = [...V0_RECIPE_KINDS, "rl", "trainer"] as const;
 
 export const GRPO_VALIDATOR_NAMES = [
   "exact_match",
@@ -1025,6 +1025,23 @@ export const ArtifactFormatSchema = z
 
 export type ArtifactFormat = z.infer<typeof ArtifactFormatSchema>;
 
+export const CheckpointFormatSchema = z
+  .enum([
+    "peft_lora",
+    "merged_safetensors",
+    "prefix_kv",
+    "cartridge",
+    "encoder_safetensors",
+    "router_bundle",
+    "decision_bundle",
+    "reward_bundle",
+    "reference",
+    "trainer_state",
+  ])
+  .openapi("CheckpointFormat");
+
+export type CheckpointFormat = z.infer<typeof CheckpointFormatSchema>;
+
 export const NON_DEPLOYABLE_FORMATS: readonly ArtifactFormat[] = ["reference"];
 
 export const CheckpointSchema = z
@@ -1040,6 +1057,10 @@ export const CheckpointSchema = z
       description:
         "The trainer that saved it (a save_state, autosave, park or close); null for a run's.",
     }),
+    name: nullable(z.string().min(1)).optional().openapi({
+      description:
+        "Optional human-readable label passed to `trainer.save_state(name=...)`.",
+    }),
     attempt: z
       .number()
       .int()
@@ -1054,9 +1075,9 @@ export const CheckpointSchema = z
       description:
         "Held-out score at this step; null when it wasn't evaluated.",
     }),
-    format: nullable(ArtifactFormatSchema).openapi({
+    format: nullable(CheckpointFormatSchema).openapi({
       description:
-        "Artifact format when this checkpoint is exportable (promotable); null for training state only.",
+        "Artifact format when this checkpoint is exportable (promotable); `trainer_state` for an interactive trainer's optimizer-bearing saved state (export weights via `trainer.export()`), or null for training state only.",
     }),
     sha256: Sha256HexSchema.openapi({
       description: "SHA-256 of the checkpoint bundle.",

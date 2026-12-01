@@ -792,12 +792,23 @@ class Session:
     def save(self, directory: Path) -> None:
         self.engine.save_state(directory, last_applied_seq=self.applied_seq)
 
+    def inferred_recipe_kind(self) -> str:
+        """Infer the export ``recipe_kind`` from the losses trained on this session."""
+        used = getattr(self.engine, "loss_types", set())
+        if used & {"importance_sampling", "ppo", "cispo", "dro", "stable_reinforce"}:
+            return "rl"
+        if used & {"simpo", "orpo", "kto"}:
+            return "dpo"
+        if used & {"cross_entropy", "kl_anchor"}:
+            return "sft"
+        return "trainer"
+
     def bundle_manifest(self, kind: str) -> dict[str, Any]:
         return {
             **self.engine.manifest(),
             "kind": kind,
             "format": "peft_lora",
-            "recipe_kind": "sft",
+            "recipe_kind": self.inferred_recipe_kind(),
             "step": self.engine.step,
         }
 

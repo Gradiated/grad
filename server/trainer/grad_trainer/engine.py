@@ -129,6 +129,8 @@ class LoraEngine:
         self._initial_version = 0
         # forward_backward calls whose gradients are pending.
         self.pending_calls = 0
+        # Distinct loss names trained on this engine (persisted in engine.json for accurate export recipe_kind).
+        self.loss_types: set[str] = set()
         # The adapter the trainer started from when it isn't a fresh LoRA (forward weights="initial").
         self.initial: dict[str, torch.Tensor] | None = None
         # Frozen copies of the adapter by snapshot seq, on the device (weights="snapshot:<seq>").
@@ -321,6 +323,7 @@ class LoraEngine:
         grad: bool,
         abort: Abort,
         temperature: float = 1.0,
+        compute_entropy: bool = False,
     ) -> Iterator[tc.TokenLogprobs]:
         for group in groups:
             if abort is not None and abort():
@@ -338,7 +341,7 @@ class LoraEngine:
                 )
                 batch = replace(batch, mm_inputs=mm_inputs)
             with torch.set_grad_enabled(grad):
-                yield tc.packed_token_logprobs(self.lm, batch, temperature)
+                yield tc.packed_token_logprobs(self.lm, batch, temperature, compute_entropy=compute_entropy)
 
     def _micro(
         self,
@@ -383,6 +386,7 @@ class LoraEngine:
         examples, has_media, groups = self._plan_micro(datums, prepared.mask, paired=prepared.paired)
         stats = getattr(loss, "stats", None)
         segment_aware = bool(getattr(loss, "segment_aware", False))
+        needs_entropy = bool(getattr(loss, "needs_entropy", False))
         pending = {n: p.grad for n, p in self.params.items()}
         if backward:
             for p in self.params.values():
@@ -404,7 +408,15 @@ class LoraEngine:
                     loss.accumulate_context(state, out.logprobs, out.values, out.segment)  # type: ignore[attr-defined]
                 batch_context = loss.finalize_context(state)  # type: ignore[attr-defined]
             for out in self._run_groups(
-                datums, examples, has_media, groups, prepared.arrays, grad=backward, abort=abort, temperature=temperature
+                datums,
+                examples,
+                has_media,
+                groups,
+                prepared.arrays,
+                grad=backward,
+                abort=abort,
+                temperature=temperature,
+                compute_entropy=needs_entropy,
             ):
                 if prepared.needs_batch_context and batch_context is None:
                     state = loss.init_context()  # type: ignore[attr-defined]
@@ -420,11 +432,12 @@ class LoraEngine:
                 correct += float(out.correct.sum())
                 trained += int(out.logprobs.numel())
                 if stats is not None:
-                    raw_stats = (
-                        stats(out.logprobs, out.values, segment=out.segment, context=batch_context)
-                        if segment_aware
-                        else stats(out.logprobs, out.values)
-                    )
+                    if segment_aware:
+                        raw_stats = stats(out.logprobs, out.values, segment=out.segment, context=batch_context)
+                    elif needs_entropy:
+                        raw_stats = stats(out.logprobs, out.values, entropy=out.entropy)
+                    else:
+                        raw_stats = stats(out.logprobs, out.values)
                     for name, (reduction, v) in raw_stats.items():
                         if reduction == "max":
                             fv = float(v)
@@ -448,6 +461,8 @@ class LoraEngine:
                 if before is not None:
                     p.grad = before if p.grad is None else p.grad.add_(before)
             self.pending_calls += 1
+            if getattr(loss, "name", None):
+                self.loss_types.add(str(loss.name))
         return {
             "loss": loss_sum * prepared.scale,
             "loss_sum": loss_sum,
@@ -887,6 +902,7 @@ class LoraEngine:
             "last_applied_seq": last_applied_seq,
             "model": self.resolved.model_id,
             "lora": self.lora,
+            "loss_types": sorted(self.loss_types),
         }
         (state / STATE_FILE).write_text(json.dumps(meta, sort_keys=True))
 
@@ -922,6 +938,7 @@ class LoraEngine:
         self.step = int(meta["step"])
         self._weights_version += 1
         self.pending_calls = 0 if self.sample_only else int(meta.get("pending_calls", 0))
+        self.loss_types = {str(x) for x in (meta.get("loss_types") or ()) if isinstance(x, str)}
         return meta
 
     @staticmethod

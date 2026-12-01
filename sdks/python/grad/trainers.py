@@ -33,6 +33,7 @@ import numbers
 import sys
 import threading
 import uuid
+import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
@@ -621,6 +622,20 @@ class ExportResult(APIObject):
     _repr_fields = ("artifact",)
     _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {"artifact": lambda v, c: Artifact.from_api(v, c)}
 
+    @property
+    def id(self) -> str:
+        """The exported artifact's id (``name@version``)."""
+        if self.artifact is None:
+            raise ValueError("ExportResult has no artifact.")
+        return self.artifact.id
+
+    @property
+    def ref(self) -> str:
+        """The exported artifact's reference (``name@version``)."""
+        if self.artifact is None:
+            raise ValueError("ExportResult has no artifact.")
+        return self.artifact.ref
+
 
 def _rendered(value: Any, _client: Any) -> Any:
     return [
@@ -972,6 +987,8 @@ def _sample_weights(weights: Any) -> str | None:
     if isinstance(weights, Artifact):
         return f"artifact:{weights.id}"
     if isinstance(weights, str):
+        if "@" in weights and not weights.startswith(("artifact:", "checkpoint:", "snapshot:")):
+            return f"artifact:{weights}"
         return weights
     raise TypeError(
         "weights must be 'current', 'base', 'initial', 'checkpoint:<id>', 'artifact:<id>', "
@@ -1392,6 +1409,34 @@ class Trainer(APIObject):
         self._update_from(Trainer.from_api(self._need_client().wire.get_trainer(self.id), self._client))
         return self
 
+    def wait_ready(self, timeout_s: float = 300.0, *, poll_interval: float = 0.5) -> Trainer:
+        """Block until the trainer's status is ``"ready"``.
+
+        Raises :class:`grad.GradError` if the trainer terminates (``"failed"`` or ``"closed"``)
+        and :class:`grad.WaitTimeoutError` if ``timeout_s`` elapses first.
+        """
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError(f"timeout_s must be a positive finite number, got {timeout_s!r}.")
+        if isinstance(poll_interval, bool) or not isinstance(poll_interval, (int, float)) or not math.isfinite(poll_interval) or poll_interval <= 0:
+            raise ValueError(f"poll_interval must be a positive finite number, got {poll_interval!r}.")
+        clock = self._need_client()._transport.clock
+        deadline = clock.monotonic() + float(timeout_s)
+        while True:
+            if self.status == "ready":
+                return self
+            if self.status in _CLOSED:
+                detail = f": {self.error}" if self.error else ""
+                code = "trainer_failed" if self.status == "failed" else "trainer_closed"
+                raise GradError(f"Trainer {self.id} ended with status {self.status!r} before becoming ready{detail}.", code=code)
+            remaining = deadline - clock.monotonic()
+            if remaining <= 0:
+                raise WaitTimeoutError(
+                    f"Trainer {self.id} did not become ready within {timeout_s}s (status={self.status!r}).",
+                    resource=self,
+                )
+            clock.sleep(min(float(poll_interval), remaining))
+            self.refresh()
+
     def usage(self) -> AttrDict:
         """Running totals for the trainer (``tokens``, ``cost_usd``), fresh from the server."""
         self.refresh()
@@ -1421,6 +1466,12 @@ class Trainer(APIObject):
             body["timestamp"] = timestamp
         return AttrDict(self._need_client().wire.log_trainer_metrics(self.id, body))
 
+    def _upcoming_step(self) -> int:
+        """Step index for the upcoming optimizer step (current step + in-flight optim_steps + 1)."""
+        with self._state_lock:
+            pending_optims = sum(1 for fut in self._pending.values() if fut.type == "optim_step")
+            return self.step + pending_optims + 1
+
     def _forward_batch_metrics(self, raw_metrics: Mapping[str, Any]) -> None:
         """Best-effort auto-forwarding of finite scalar ``Batch.metrics`` to ``/metrics``."""
         if self._client is None or not raw_metrics:
@@ -1436,8 +1487,15 @@ class Trainer(APIObject):
         }
         if not clean:
             return
-        with contextlib.suppress(Exception):
-            self.log_metrics(self.step, clean)
+        step = self._upcoming_step()
+        try:
+            self.log_metrics(step, clean)
+        except Exception as exc:
+            warnings.warn(
+                f"Failed to auto-log batch metrics for trainer {self.id} at step {step}: {exc}",
+                RuntimeWarning,
+                stacklevel=3,
+            )
 
     def close(self, *, abort: bool = False, timeout: float | None = None) -> Trainer:
         """Close the trainer (idempotent). It runs the ops already submitted, saves the final
@@ -1470,7 +1528,9 @@ class Trainer(APIObject):
         """Add the gradient of ``loss`` over ``data`` (gradients accumulate until ``optim_step``).
 
         ``loss`` is ``losses.CrossEntropy()`` (the default), ``losses.Linear()``,
-        ``losses.ImportanceSampling()``, ``losses.PPO()`` or a :class:`losses.CustomLoss`. A custom
+        ``losses.ImportanceSampling()``, ``losses.PPO()``, ``losses.CISPO()``, ``losses.DRO()``,
+        ``losses.StableReinforce()``, ``losses.SimPO()``, ``losses.ORPO()``, ``losses.KTO()``,
+        ``losses.NPO()``, ``losses.KLAnchor()`` or a :class:`losses.CustomLoss`. A custom
         loss blocks until its ``forward`` (and, for chats, ``render``) results are back, then
         returns the ``forward_backward`` future.
 
@@ -1569,8 +1629,14 @@ class Trainer(APIObject):
         opt_res = opt.result(timeout=timeout)
         if log:
             to_log: dict[str, float] = {"loss": fb_res.loss, **(metrics or {})}
-            with contextlib.suppress(Exception):
+            try:
                 self.log_metrics(opt_res.step, to_log)
+            except Exception as exc:
+                warnings.warn(
+                    f"Failed to log metrics for trainer {self.id} at step {opt_res.step}: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         return StepResult(
             step=opt_res.step,
             loss=fb_res.loss,
@@ -1603,8 +1669,14 @@ class Trainer(APIObject):
         opt_res = await opt
         if log:
             to_log: dict[str, float] = {"loss": fb_res.loss, **(metrics or {})}
-            with contextlib.suppress(Exception):
+            try:
                 await asyncio.to_thread(self.log_metrics, opt_res.step, to_log)
+            except Exception as exc:
+                warnings.warn(
+                    f"Failed to log metrics for trainer {self.id} at step {opt_res.step}: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         return StepResult(
             step=opt_res.step,
             loss=fb_res.loss,
@@ -1919,7 +1991,10 @@ class Trainer(APIObject):
                         )
                     decoded = fut._decode(result)
                     if fut.type == "optim_step" and isinstance(result, Mapping):  # keep trainer.step current without a refresh()
-                        self.step = max(self.step, int(result.get("step") or 0))
+                        with self._state_lock:
+                            self.step = max(self.step, int(result.get("step") or 0))
+                            if fut.seq is not None:
+                                self._pending.pop(fut.seq, None)
                     fut._resolve(decoded)
                 except GradError as exc:
                     fut._fail(exc)
@@ -2287,6 +2362,8 @@ class SamplingPolicy:
             if not isinstance(label, str) or not label.strip():
                 raise ValueError("Policy label must be a non-empty string.")
             self.label = label.strip()
+        elif self._weights == "base":
+            self.label = "base"
         elif self._weights is not None:
             self.label = f"{sampler.id}:{self._weights}"
         else:
@@ -2384,6 +2461,11 @@ class SamplingClient:
     def refresh(self) -> SamplingClient:
         """Reload the underlying sample-only trainer from the server."""
         self.trainer.refresh()
+        return self
+
+    def wait_ready(self, timeout_s: float = 300.0, *, poll_interval: float = 0.5) -> SamplingClient:
+        """Block until the underlying sample-only trainer is ``"ready"``."""
+        self.trainer.wait_ready(timeout_s=timeout_s, poll_interval=poll_interval)
         return self
 
     def usage(self) -> AttrDict:

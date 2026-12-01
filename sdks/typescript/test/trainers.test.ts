@@ -14,7 +14,11 @@ import {
   TrainerOpError,
   ValidationError,
   WaitTimeoutError,
+  type ChatMessage,
 } from "../src/index.js";
+import type { SampledAssistantMessage } from "../src/generated/models.js";
+import { CODEC } from "../src/generated/client.js";
+import { convertKeys } from "../src/transport.js";
 import { FakeServer, json, makeGrad, wire, type Call } from "./helpers.js";
 
 interface Fixture {
@@ -927,5 +931,35 @@ describe("Trainer phase 2", () => {
 
     await trainer.sample([[5, 6]], { maxTokens: 4, weights: saved }).result();
     expect(server.lastBody<{ weights?: string }>("POST", `${T}/sample`).weights).toBe("checkpoint:ckpt_bound");
+  });
+
+  it("assigns SampledAssistantMessage to ChatMessage, encodes reasoningContent, and aligns SamplingClient.forward weights", async () => {
+    // 1. SampledAssistantMessage is assignable to ChatMessage under strict TS with zero cast.
+    const messages: ChatMessage[] = [{ role: "user", content: "hi" }];
+    const sampled: SampledAssistantMessage = {
+      role: "assistant",
+      content: "hello",
+      reasoningContent: "step by step",
+      toolCalls: [{ id: "tc_1", type: "function", function: { name: "lookup", arguments: "{}" } }],
+    };
+    messages.push(sampled);
+    expect(messages).toHaveLength(2);
+
+    // 2. CODEC["ChatMessage"] round-trips reasoningContent <-> reasoning_content.
+    const encoded = convertKeys(CODEC, "ChatMessage", sampled, "encode") as Record<string, unknown>;
+    expect(encoded.reasoning_content).toBe("step by step");
+    expect(encoded.reasoningContent).toBeUndefined();
+    const decoded = convertKeys(CODEC, "ChatMessage", encoded, "decode") as ChatMessage;
+    expect(decoded.reasoningContent).toBe("step by step");
+
+    // 3. SamplingClient.forward accepts SampleWeights (Artifact / Checkpoint / string).
+    const server = new FakeServer();
+    new FakeTrainer(server);
+    const { grad } = makeGrad(server);
+    const sampler = await grad.trainers.openSampler({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    await sampler.forward([{ tokens: [1, 2, 3], weights: [0, 1, 1] }], { weights: "checkpoint:ckpt_fwd" }).result();
+    expect(server.lastBody<{ weights?: string }>("POST", `${T}/forward`).weights).toBe("checkpoint:ckpt_fwd");
+    await sampler.forward([{ tokens: [1, 2, 3], weights: [0, 1, 1] }], { weights: { artifact: { id: "my-rl@1" } } as unknown as import("../src/resources/trainers.js").ExportOutput }).result();
+    expect(server.lastBody<{ weights?: string }>("POST", `${T}/forward`).weights).toBe("artifact:my-rl@1");
   });
 });

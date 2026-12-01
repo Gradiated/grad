@@ -55,6 +55,29 @@ fn strip_one_newline(mut s: String) -> String {
     s
 }
 
+fn wrap_hosts(hosts: &[String], max_width: usize) -> Vec<String> {
+    if hosts.is_empty() {
+        return vec!["-".into()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for host in hosts {
+        if current.is_empty() {
+            current.push_str(host);
+        } else if current.len() + 2 + host.len() <= max_width {
+            current.push_str(", ");
+            current.push_str(host);
+        } else {
+            lines.push(current);
+            current = host.clone();
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 pub async fn secrets(ctx: &Ctx, action: SecretsCmd) -> CliResult {
     let out = &ctx.out;
     match action {
@@ -82,7 +105,7 @@ pub async fn secrets(ctx: &Ctx, action: SecretsCmd) -> CliResult {
             let s = c.secrets().get(name.as_str()).await?;
             out.kv(&[
                 ("name", s.name.clone()),
-                ("allowed hosts", s.allowed_hosts.join(",")),
+                ("allowed hosts", s.allowed_hosts.join(", ")),
                 ("created", when(&s.created_at)),
                 ("updated", when(&s.updated_at)),
             ]);
@@ -91,20 +114,25 @@ pub async fn secrets(ctx: &Ctx, action: SecretsCmd) -> CliResult {
         SecretsCmd::List { page: p } => {
             let c = ctx.client().await?;
             let res = c.secrets().list(&page(&p)).await?;
-            out.table(
-                &["name", "allowed hosts", "created", "updated"],
-                res.data
-                    .iter()
-                    .map(|s| {
-                        vec![
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            for s in &res.data {
+                let wrapped = wrap_hosts(&s.allowed_hosts, 56);
+                let created = when(&s.created_at);
+                let updated = when(&s.updated_at);
+                for (idx, chunk) in wrapped.into_iter().enumerate() {
+                    if idx == 0 {
+                        rows.push(vec![
                             s.name.clone(),
-                            s.allowed_hosts.join(","),
-                            when(&s.created_at),
-                            when(&s.updated_at),
-                        ]
-                    })
-                    .collect(),
-            );
+                            chunk,
+                            created.clone(),
+                            updated.clone(),
+                        ]);
+                    } else {
+                        rows.push(vec![String::new(), chunk, String::new(), String::new()]);
+                    }
+                }
+            }
+            out.table(&["name", "allowed hosts", "created", "updated"], rows);
             more_hint(
                 out,
                 "/v1/secrets",

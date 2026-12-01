@@ -199,6 +199,7 @@ export const ChatMessageSchema = z
       .union([z.string(), z.array(z.record(z.string(), z.unknown()))])
       .nullable()
       .optional(),
+    reasoning_content: z.string().optional(),
     tool_calls: z.array(z.record(z.string(), z.unknown())).optional(),
     tool_call_id: z.string().optional(),
     name: z.string().optional(),
