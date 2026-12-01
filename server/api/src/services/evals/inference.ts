@@ -180,7 +180,7 @@ const parseCompletion = (body: unknown): ChatCompletionResult => {
   const text =
     typeof message.content === "string"
       ? message.content
-      : toolCalls.length > 0
+      : rawToolCalls.length > 0
         ? JSON.stringify(message.tool_calls)
         : "";
   const tokens = (value: unknown): number =>
