@@ -87,6 +87,220 @@ class DPOMathTests(TorchCase):
         with self.assertRaisesRegex(RecipeDataError, "assistant turns"):
             extract_pairs([{"prompt": "p", "chosen": [{"role": "user", "content": "x"}], "rejected": "r"}])
 
+    def test_ultrafeedback_shared_prefix_pair_extraction(self) -> None:
+        from grad_trainer.recipes.data import extract_pairs
+
+        # 1. Single-turn UltraFeedback shape (prompt: str + full-conversation chosen/rejected).
+        pairs, dropped = extract_pairs(
+            [
+                {
+                    "id": "uf-single",
+                    "prompt": "Write a haiku about rain.",
+                    "chosen": [
+                        {"role": "user", "content": "Write a haiku about rain."},
+                        {"role": "assistant", "content": "Soft drops hit the glass"},
+                    ],
+                    "rejected": [
+                        {"role": "user", "content": "Write a haiku about rain."},
+                        {"role": "assistant", "content": "Rain is wet."},
+                    ],
+                }
+            ]
+        )
+        self.assertEqual(dropped, 0)
+        self.assertEqual(
+            pairs,
+            [
+                (
+                    [{"role": "user", "content": "Write a haiku about rain."}],
+                    [{"role": "assistant", "content": "Soft drops hit the glass"}],
+                    [{"role": "assistant", "content": "Rain is wet."}],
+                    "uf-single",
+                )
+            ],
+        )
+
+        # 2. Multi-turn UltraFeedback shape (prompt is first user turn, chosen/rejected share full prefix).
+        pairs, dropped = extract_pairs(
+            [
+                {
+                    "id": "uf-multi",
+                    "prompt": "Hi",
+                    "chosen": [
+                        {"role": "user", "content": "Hi"},
+                        {"role": "assistant", "content": "Hello! How can I help?"},
+                        {"role": "user", "content": "Summarize DPO."},
+                        {"role": "assistant", "content": "DPO optimizes preferences directly."},
+                    ],
+                    "rejected": [
+                        {"role": "user", "content": "Hi"},
+                        {"role": "assistant", "content": "Hello! How can I help?"},
+                        {"role": "user", "content": "Summarize DPO."},
+                        {"role": "assistant", "content": "I do not know."},
+                    ],
+                }
+            ]
+        )
+        self.assertEqual(dropped, 0)
+        self.assertEqual(
+            pairs,
+            [
+                (
+                    [
+                        {"role": "user", "content": "Hi"},
+                        {"role": "assistant", "content": "Hello! How can I help?"},
+                        {"role": "user", "content": "Summarize DPO."},
+                    ],
+                    [{"role": "assistant", "content": "DPO optimizes preferences directly."}],
+                    [{"role": "assistant", "content": "I do not know."}],
+                    "uf-multi",
+                )
+            ],
+        )
+
+        # 3. Standard shapes: str and [assistant] completions, including shared leading assistant turn.
+        pairs, dropped = extract_pairs(
+            [
+                {"id": "std-str", "prompt": "Q", "chosen": "Good", "rejected": "Bad"},
+                {
+                    "id": "std-list",
+                    "prompt": [{"role": "user", "content": "Q"}],
+                    "chosen": [{"role": "assistant", "content": "Step 1"}, {"role": "assistant", "content": "Good"}],
+                    "rejected": [{"role": "assistant", "content": "Step 1"}, {"role": "assistant", "content": "Bad"}],
+                },
+            ]
+        )
+        self.assertEqual(dropped, 0)
+        self.assertEqual(pairs[0][1], [{"role": "assistant", "content": "Good"}])
+        self.assertEqual(
+            pairs[1][1],
+            [{"role": "assistant", "content": "Step 1"}, {"role": "assistant", "content": "Good"}],
+        )
+
+        # 4. System prompt + full conversation chosen/rejected (preserved if absent, not duplicated if present).
+        pairs, dropped = extract_pairs(
+            [
+                {
+                    "id": "sys-missing-in-conv",
+                    "prompt": [
+                        {"role": "system", "content": "Be concise."},
+                        {"role": "user", "content": "Q1"},
+                    ],
+                    "chosen": [{"role": "user", "content": "Q1"}, {"role": "assistant", "content": "Short."}],
+                    "rejected": [{"role": "user", "content": "Q1"}, {"role": "assistant", "content": "Very long answer."}],
+                },
+                {
+                    "id": "sys-messages-only",
+                    "messages": [{"role": "system", "content": "Be brief."}],
+                    "chosen": [{"role": "user", "content": "Q2"}, {"role": "assistant", "content": "Yes."}],
+                    "rejected": [{"role": "user", "content": "Q2"}, {"role": "assistant", "content": "No."}],
+                },
+                {
+                    "id": "sys-already-in-conv",
+                    "prompt": [
+                        {"role": "system", "content": "Be concise."},
+                        {"role": "user", "content": "Q3"},
+                    ],
+                    "chosen": [
+                        {"role": "system", "content": "Be concise."},
+                        {"role": "user", "content": "Q3"},
+                        {"role": "assistant", "content": "A"},
+                    ],
+                    "rejected": [
+                        {"role": "system", "content": "Be concise."},
+                        {"role": "user", "content": "Q3"},
+                        {"role": "assistant", "content": "B"},
+                    ],
+                },
+            ]
+        )
+        self.assertEqual(dropped, 0)
+        self.assertEqual(
+            pairs[0][0],
+            [{"role": "system", "content": "Be concise."}, {"role": "user", "content": "Q1"}],
+        )
+        self.assertEqual(
+            pairs[1][0],
+            [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Q2"}],
+        )
+        self.assertEqual(
+            pairs[2][0],
+            [{"role": "system", "content": "Be concise."}, {"role": "user", "content": "Q3"}],
+        )
+
+        # 5. Identical or empty-completion UltraFeedback rows are dropped cleanly (not crashing).
+        pairs, dropped = extract_pairs(
+            [
+                {
+                    "id": "dup-single",
+                    "prompt": "Q",
+                    "chosen": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "Same"}],
+                    "rejected": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "Same"}],
+                },
+                {
+                    "id": "dup-multi",
+                    "prompt": "Q1",
+                    "chosen": [
+                        {"role": "user", "content": "Q1"},
+                        {"role": "assistant", "content": "A1"},
+                        {"role": "user", "content": "Q2"},
+                        {"role": "assistant", "content": "Same"},
+                    ],
+                    "rejected": [
+                        {"role": "user", "content": "Q1"},
+                        {"role": "assistant", "content": "A1"},
+                        {"role": "user", "content": "Q2"},
+                        {"role": "assistant", "content": "Same"},
+                    ],
+                },
+                {
+                    "id": "empty-rej",
+                    "prompt": "Q",
+                    "chosen": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "Good"}],
+                    "rejected": [{"role": "user", "content": "Q"}],
+                },
+            ]
+        )
+        self.assertEqual(pairs, [])
+        self.assertEqual(dropped, 3)
+
+        # 6. Genuinely malformed non-shared user turns still raise RecipeDataError.
+        malformed = [
+            {
+                "prompt": "Q1",
+                "chosen": [
+                    {"role": "user", "content": "Q1"},
+                    {"role": "user", "content": "stray"},
+                    {"role": "assistant", "content": "A"},
+                ],
+                "rejected": [
+                    {"role": "user", "content": "Q1"},
+                    {"role": "assistant", "content": "B"},
+                ],
+            },
+            {
+                "prompt": "Q1",
+                "chosen": [
+                    {"role": "user", "content": "Q1"},
+                    {"role": "assistant", "content": "A1"},
+                    {"role": "user", "content": "unshared follow-up"},
+                    {"role": "assistant", "content": "A2"},
+                ],
+                "rejected": [
+                    {"role": "user", "content": "Q1"},
+                    {"role": "assistant", "content": "B1"},
+                ],
+            },
+            {
+                "prompt": "Q1",
+                "chosen": [{"role": "user", "content": "different1"}, {"role": "assistant", "content": "A"}],
+                "rejected": [{"role": "user", "content": "different2"}, {"role": "assistant", "content": "B"}],
+            },
+        ]
+        for rec in malformed:
+            with self.subTest(rec=rec), self.assertRaisesRegex(RecipeDataError, "DPO completions must be assistant turns"):
+                extract_pairs([rec])
+
 
 class DPOTrainingTests(TorchCase):
     def test_trains_toward_chosen_and_exports_adapter(self) -> None:
@@ -153,3 +367,66 @@ class DPOTrainingTests(TorchCase):
         out = run_recipe("dpo", {**CONFIG, "epochs": 1, "split": {"eval_fraction": 0.0}}, PAIRS + [{"prompt": "x"}], self.tmpdir())
         self.assertIsNone(out.eval_report["preference_accuracy"])
         self.assertTrue(any("dropped" in w for w in out.eval_report["warnings"]))
+
+    def test_ultrafeedback_single_and_multi_turn_dpo_trains_end_to_end(self) -> None:
+        from grad_trainer.config import parse_train_spec
+        from grad_trainer.recipes.dpo import DPOTask
+
+        single_turn = [
+            {
+                "id": f"uf-s{i}",
+                "prompt": f"Explain topic {i}",
+                "chosen": [
+                    {"role": "user", "content": f"Explain topic {i}"},
+                    {"role": "assistant", "content": "clear helpful explanation"},
+                ],
+                "rejected": [
+                    {"role": "user", "content": f"Explain topic {i}"},
+                    {"role": "assistant", "content": "unhelpful nonsense"},
+                ],
+            }
+            for i in range(6)
+        ]
+        multi_turn = [
+            {
+                "id": f"uf-m{i}",
+                "prompt": f"Start chat {i}",
+                "chosen": [
+                    {"role": "user", "content": f"Start chat {i}"},
+                    {"role": "assistant", "content": "earlier shared reply"},
+                    {"role": "user", "content": "Follow up question"},
+                    {"role": "assistant", "content": "clear helpful explanation"},
+                ],
+                "rejected": [
+                    {"role": "user", "content": f"Start chat {i}"},
+                    {"role": "assistant", "content": "earlier shared reply"},
+                    {"role": "user", "content": "Follow up question"},
+                    {"role": "assistant", "content": "unhelpful nonsense"},
+                ],
+            }
+            for i in range(6)
+        ]
+        records = single_turn + multi_turn
+
+        # Verify only the final assistant completion is trained (prompt + earlier assistant turn are masked, not duplicated).
+        task = DPOTask(parse_train_spec("dpo", CONFIG), [single_turn[0], multi_turn[0]], [], self.tmpdir())
+        self.assertEqual(len(task.train_pairs), 2)
+        for idx, (chosen_side, _rejected_side) in enumerate(task.train_pairs):
+            ids, trained = chosen_side
+            full_text = task.tokenizer.decode(list(ids))
+            trained_text = task.tokenizer.decode([t for t, m in zip(ids, trained) if m])
+            if idx == 0:
+                self.assertEqual(full_text.count("Explain topic 0"), 1)
+            else:
+                self.assertEqual(full_text.count("Start chat 0"), 1)
+                self.assertIn("earlier shared reply", full_text)
+                self.assertNotIn("earlier shared reply", trained_text)
+            self.assertIn("clear helpful explanation", trained_text)
+
+        rec = Recorder(self.tmpdir())
+        out = run_recipe("dpo", CONFIG, records, self.tmpdir(), recorder=rec)
+        self.assertEqual((out.status, out.artifact_format), ("completed", "peft_lora"))
+        self.assertEqual(out.eval_report["dropped_records"], 0)
+        self.assertEqual(out.eval_report["train_pairs"] + out.eval_report["eval_pairs"], 12)
+        self.assertGreater(rec.metrics[-1]["reward_margin"], 0.05)
+        self.assertLess(rec.metrics[-1]["loss"], math.log(2))

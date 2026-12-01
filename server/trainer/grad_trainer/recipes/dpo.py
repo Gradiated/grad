@@ -12,8 +12,9 @@ Loss (``losses.DPO(beta)``, sigmoid form)::
 where ``logp`` sums log-probabilities over the completion tokens. Accepted records:
 
 - ``{"prompt": str | messages, "chosen": str | messages, "rejected": str | messages}``;
-  with no ``prompt``, the shared leading messages of ``chosen``/``rejected`` are the prompt
-  (the ``trl`` implicit-prompt format, e.g. ``trl-lib/ultrafeedback_binarized``).
+  with no ``prompt`` (or when ``chosen``/``rejected`` repeat a shared leading conversation
+  prefix alongside ``prompt``, as in ``HuggingFaceH4/ultrafeedback_binarized``), the shared
+  leading messages of ``chosen``/``rejected`` form the prompt.
 - ``grad.trajectory/1`` records sharing a ``group_id`` with ``role: "chosen" | "rejected"``.
 
 Pairs always stay on the same side of the split (``by_session`` is applied ``by_group``).

@@ -11,6 +11,7 @@ import { formatUsd, planRun, splitRecords } from "../src/planner.js";
 import { renderMessages } from "../src/render.js";
 import {
   assessRecipeUsability,
+  preferenceItems,
   recordConversation,
   recordPromptAndReference,
 } from "../src/records.js";
@@ -1323,5 +1324,79 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
         trained: false,
       });
     }
+  });
+
+  it("strips shared prefixes on UltraFeedback-shaped DPO records without duplicating prompt tokens", () => {
+    const u = (content: string) => ({ role: "user" as const, content });
+    const a = (content: string) => ({ role: "assistant" as const, content });
+    const s = (content: string) => ({ role: "system" as const, content });
+
+    const single = {
+      id: "uf-1",
+      prompt: "Write a poem about the sea.",
+      chosen: [u("Write a poem about the sea."), a("Waves roll on")],
+      rejected: [u("Write a poem about the sea."), a("Sea is blue")],
+    };
+    const multi = {
+      id: "uf-2",
+      prompt: "Q1",
+      chosen: [u("Q1"), a("A1"), u("Q2"), a("Good A2")],
+      rejected: [u("Q1"), a("A1"), u("Q2"), a("Bad A2")],
+    };
+    const withSys = {
+      id: "uf-3",
+      prompt: [s("Be concise."), u("Q1")],
+      chosen: [u("Q1"), a("Short")],
+      rejected: [u("Q1"), a("Verbose")],
+    };
+    const dup = {
+      id: "uf-4",
+      prompt: "Q",
+      chosen: [u("Q"), a("Same")],
+      rejected: [u("Q"), a("Same")],
+    };
+
+    expect(preferenceItems([single, multi, withSys, dup])).toEqual([
+      [
+        [u("Write a poem about the sea."), a("Waves roll on")],
+        [u("Write a poem about the sea."), a("Sea is blue")],
+      ],
+      [
+        [u("Q1"), a("A1"), u("Q2"), a("Good A2")],
+        [u("Q1"), a("A1"), u("Q2"), a("Bad A2")],
+      ],
+      [
+        [s("Be concise."), u("Q1"), a("Short")],
+        [s("Be concise."), u("Q1"), a("Verbose")],
+      ],
+    ]);
+
+    const ufRows = Array.from({ length: 20 }, (_, i) => ({
+      id: `uf-${i}`,
+      prompt: `Long prompt ${i}: ${"context ".repeat(30)}`,
+      chosen: [
+        u(`Long prompt ${i}: ${"context ".repeat(30)}`),
+        a(`good answer ${i}`),
+      ],
+      rejected: [
+        u(`Long prompt ${i}: ${"context ".repeat(30)}`),
+        a(`bad answer ${i}`),
+      ],
+    }));
+    const standardRows = ufRows.map((r, i) => ({
+      id: `uf-${i}`,
+      prompt: r.prompt,
+      chosen: `good answer ${i}`,
+      rejected: `bad answer ${i}`,
+    }));
+
+    const ufPlan = plan({ kind: "dpo", model: "test/tiny-qwen3" }, ufRows);
+    const stdPlan = plan(
+      { kind: "dpo", model: "test/tiny-qwen3" },
+      standardRows,
+    );
+    expect(ufPlan.usable_records).toBe(stdPlan.usable_records);
+    expect(ufPlan.estimated_tokens).toBe(stdPlan.estimated_tokens);
+    expect(ufPlan.estimated_steps).toBe(stdPlan.estimated_steps);
   });
 });

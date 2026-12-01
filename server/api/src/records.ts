@@ -546,6 +546,81 @@ const prefixLength = (a: readonly ChatMessage[], b: readonly ChatMessage[]) => {
   return n;
 };
 
+const leadingSystemTurns = (
+  messages: readonly ChatMessage[],
+): ChatMessage[] => {
+  const out: ChatMessage[] = [];
+  for (const turn of messages) {
+    if (turn.role !== "system") break;
+    out.push(turn);
+  }
+
+  return out;
+};
+
+const messagesEqual = (
+  a: readonly ChatMessage[],
+  b: readonly ChatMessage[],
+): boolean =>
+  a.length === b.length &&
+  a.every((msg, i) => sortedJson(msg) === sortedJson(b[i]));
+
+/**
+ * Strips a shared conversation prefix from `chosen`/`rejected` when an
+ * explicit `prompt` or `messages` field is also present (e.g.
+ * `HuggingFaceH4/ultrafeedback_binarized` single- and multi-turn rows).
+ * Mirrors `server/trainer/grad_trainer/recipes/data.py::_strip_shared_prefix`.
+ */
+export const stripSharedPairPrefix = (
+  prompt: ChatMessage[],
+  chosen: ChatMessage[],
+  rejected: ChatMessage[],
+): [ChatMessage[], ChatMessage[], ChatMessage[]] => {
+  let shared = prefixLength(chosen, rejected);
+  if (shared > 0) {
+    if (shared === chosen.length || shared === rejected.length) {
+      while (shared > 0 && chosen[shared - 1]?.role === "assistant") {
+        shared -= 1;
+      }
+    }
+    let prefix = chosen.slice(0, shared);
+    const remChosen = chosen.slice(shared);
+    const remRejected = rejected.slice(shared);
+    const startsWithPrompt =
+      prompt.length > 0 &&
+      prefix.length >= prompt.length &&
+      messagesEqual(prefix.slice(0, prompt.length), prompt);
+    const hasNonAssistant = prefix.some((turn) => turn.role !== "assistant");
+    if (
+      shared > 0 &&
+      remChosen.length > 0 &&
+      remRejected.length > 0 &&
+      (hasNonAssistant || startsWithPrompt)
+    ) {
+      const leadingSystem = leadingSystemTurns(prompt);
+      if (
+        leadingSystem.length > 0 &&
+        !prefix.some((turn) => turn.role === "system")
+      ) {
+        prefix = [...leadingSystem, ...prefix];
+      }
+
+      return [prefix, remChosen, remRejected];
+    }
+  }
+  if (
+    prompt.length > 0 &&
+    chosen.length >= prompt.length &&
+    rejected.length >= prompt.length &&
+    messagesEqual(chosen.slice(0, prompt.length), prompt) &&
+    messagesEqual(rejected.slice(0, prompt.length), prompt)
+  ) {
+    return [prompt, chosen.slice(prompt.length), rejected.slice(prompt.length)];
+  }
+
+  return [prompt, chosen, rejected];
+};
+
 /**
  * The training items of a dpo or reward run, each as the sequences the
  * trainer runs through the model (recipes/data.py::extract_pairs and
@@ -606,9 +681,19 @@ export const preferenceItems = (
     let chosen = asMessages(r.chosen, "assistant");
     let rejected = asMessages(r.rejected, "assistant");
     let prompt: ChatMessage[];
-    if (r.prompt !== undefined) prompt = asMessages(r.prompt, "user");
-    else if (r.messages && r.messages.length > 0) prompt = r.messages;
-    else {
+    if (r.prompt !== undefined) {
+      [prompt, chosen, rejected] = stripSharedPairPrefix(
+        asMessages(r.prompt, "user"),
+        chosen,
+        rejected,
+      );
+    } else if (r.messages && r.messages.length > 0) {
+      [prompt, chosen, rejected] = stripSharedPairPrefix(
+        r.messages,
+        chosen,
+        rejected,
+      );
+    } else {
       const shared = prefixLength(chosen, rejected);
       prompt = chosen.slice(0, shared);
       chosen = chosen.slice(shared);
