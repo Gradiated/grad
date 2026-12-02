@@ -7,7 +7,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- **Cloud integrations follow the main API's contract** (no change while `GRAD_CLOUD_INTEGRATIONS` is off):
+## [0.2.0-alpha.15] - 2026-12-02
+Gradiated Cloud integrations follow the main API's contract (record versions, 409 `integration_changed`, https-only hosts, complete credential sets). Zero new database migrations. On the switch to `GRAD_CLOUD_INTEGRATIONS`, an integration the main API can't take (incomplete credentials or a plain-http host) is logged as `integration not moved to Cloud` and stays in grad's database with what it has: reconnect it in the console, then delete grad's copy.
+
+- **Cloud integrations follow the main API's contract.** Everything below is inert while `GRAD_CLOUD_INTEGRATIONS` is off, except https-only hosts: in Cloud mode (`blockPrivateUrls`), an integration host must be https whichever side stores it, both when it's set and when a credential is sent.
   - Updates send back the record `version` they were based on. A change in between is `409 integration_changed`: grad re-probes a connection test up to three times and returns the conflict for an update.
   - Host changes always carry credentials, and test results carry `last_checked_at`.
   - Integration hosts must be https on Cloud, both on input and at send time.
