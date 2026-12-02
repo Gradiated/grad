@@ -220,12 +220,18 @@ class SampleStreamAndHotSwapTests(unittest.TestCase):
             self.assertEqual(sent_bodies[0]["weights"], "checkpoint:ckpt_abc123")
             self.assertTrue(sent_bodies[0]["stream"])
 
-            # 2. Hot-swap Artifact object & "base" string
+            # 2. Hot-swap Artifact object & "base" string + sample_stream thinking= forwarding
             art = Artifact.from_api({"id": "art_xyz789", "name": "a", "version": 1})
             sampler.sample([1, 2], max_tokens=4, weights=art).result()
             sampler.sample([1, 2], max_tokens=4, weights="base").result()
             self.assertEqual(sent_bodies[1]["weights"], "artifact:art_xyz789")
             self.assertEqual(sent_bodies[2]["weights"], "base")
+            with sampler.sample_stream(
+                [{"role": "user", "content": "hi"}], max_tokens=4, thinking="off"
+            ) as stream_chat:
+                list(stream_chat)
+            self.assertEqual(sent_bodies[3]["prompts"][0]["thinking"], "off")
+            self.assertTrue(sent_bodies[3]["stream"])
         finally:
             client.close()
 

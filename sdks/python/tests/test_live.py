@@ -167,7 +167,8 @@ class SelfHostedLiveTests(_LiveCase):
         self.assertEqual(job.status, "completed")
         dataset = client.datasets.get("support-prod")
         self.assertEqual(dataset.count(), 6)
-        self.assertEqual(len(list(client.datasets.records("support-prod", limit=2))), 6, "records walk every page")
+        self.assertEqual(len(list(client.datasets.records("support-prod", page_size=2))), 6, "records walk every page")
+        self.assertEqual(len(list(client.datasets.records("support-prod", limit=2))), 2, "limit caps yielded records")
         preview = dataset.render(model=LLM)
         self.assertIn("qwen3", str(preview))
 
