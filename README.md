@@ -46,7 +46,7 @@ pip install grad-sdk              # Python SDK
 npm install @gradiated/grad       # TypeScript SDK
 ```
 
-Or download a binary from [GitHub Releases](https://github.com/Gradiated/grad/releases), or install via Cargo with `cargo install --locked grad-cli@0.2.0-alpha.15`. Enable shell completions with `grad completion bash|zsh|fish`.
+Or download a binary from [GitHub Releases](https://github.com/Gradiated/grad/releases), or install via Cargo with `cargo install --locked grad-cli@0.2.0-alpha.16`. Enable shell completions with `grad completion bash|zsh|fish`.
 
 ### 2. Connect to a server
 
