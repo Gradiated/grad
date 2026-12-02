@@ -198,11 +198,19 @@ export class S3ObjectStore implements ObjectStore {
     return { key: clean, sha256, sizeBytes: data.byteLength };
   };
 
-  private getObject = async (key: string, abortSignal: AbortSignal) => {
+  private getObject = async (
+    key: string,
+    abortSignal: AbortSignal,
+    range?: string,
+  ) => {
     const clean = validateObjectKey(key);
     try {
       const response = await this.send(
-        new GetObjectCommand({ Bucket: this.bucket, Key: clean }),
+        new GetObjectCommand({
+          Bucket: this.bucket,
+          Key: clean,
+          ...(range ? { Range: range } : {}),
+        }),
         { abortSignal },
       );
       if (!response.Body) throw new ObjectNotFoundError(clean);
@@ -216,6 +224,18 @@ export class S3ObjectStore implements ObjectStore {
 
   get = async (key: string): Promise<Uint8Array> =>
     (await this.getObject(key, this.signal())).transformToByteArray();
+
+  getRange = async (
+    key: string,
+    start: number,
+    end: number,
+  ): Promise<Uint8Array> => {
+    if (end <= start) return new Uint8Array(0);
+
+    return (
+      await this.getObject(key, this.signal(), `bytes=${start}-${end - 1}`)
+    ).transformToByteArray();
+  };
 
   getStream = async (key: string): Promise<ReadableStream<Uint8Array>> => {
     // An idle timer, not a deadline: it restarts with every chunk.

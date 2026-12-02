@@ -1,0 +1,62 @@
+[
+ {
+  "id": "a",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hé"
+   }
+  ],
+  "timestamp": "2024-01-02T03:04:05.123456Z",
+  "scores": {
+   "x": 1
+  },
+  "metadata": {
+   "env": "prod",
+   "n": 3,
+   "tags": [
+    "t"
+   ],
+   "nested": {
+    "k": [
+     1,
+     null
+    ]
+   }
+  }
+ },
+ {
+  "id": "b",
+  "metadata": {
+   "score_update": true
+  },
+  "scores": {
+   "y": 0.5
+  },
+  "expected_output": null
+ },
+ {
+  "id": "c",
+  "prompt": "p",
+  "chosen": "c",
+  "rejected": "r",
+  "metadata": {
+   "score_filter": {
+    "min_score": 0.5
+   }
+  }
+ },
+ {
+  "id": "d",
+  "schema": "grad.trajectory/1",
+  "input": {
+   "messages": []
+  },
+  "output": null,
+  "metadata": {}
+ },
+ {
+  "id": "e",
+  "scores": {}
+ }
+]

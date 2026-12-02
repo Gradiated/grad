@@ -1,0 +1,39 @@
+{
+ "bits": 1,
+ "base": [
+  [
+   {
+    "file": "py_base_0_0.parquet",
+    "rows": 40
+   },
+   {
+    "file": "py_base_0_1.parquet",
+    "rows": 26
+   }
+  ],
+  [
+   {
+    "file": "py_base_1_0.parquet",
+    "rows": 40
+   },
+   {
+    "file": "py_base_1_1.parquet",
+    "rows": 23
+   }
+  ]
+ ],
+ "deltas": [
+  {
+   "file": "py_ingest_3.parquet",
+   "rows": 100
+  },
+  {
+   "file": "py_ingest_4.parquet",
+   "rows": 100
+  },
+  {
+   "file": "py_ingest_5.parquet",
+   "rows": 100
+  }
+ ]
+}
