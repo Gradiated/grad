@@ -103,7 +103,7 @@ class TrainerLiveTests(_LiveCase):
         # The SDK README's Trainer blocks, run as written with the tiny model (the custom loss
         # block needs torch in this Python).
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-        blocks = [b.replace('"qwen/qwen3-8b"', f'"{LLM}"') for b in re.findall(r"```python\n(.*?)```", readme, flags=re.S)[3:]]
+        blocks = [b.replace('"qwen/qwen3-8b"', f'"{LLM}"') for b in re.findall(r"```python\n(.*?)```", readme, flags=re.S)[4:]]
         self.assertIn("client.trainers.create", blocks[0])
         scope: dict[str, Any] = {"__name__": "readme"}
         with contextlib.redirect_stdout(io.StringIO()):
