@@ -35,7 +35,7 @@ JUDGE = Judge(model="judge/m", prompt="Is the answer correct?", name="quality")
 
 def calls(client: grad.Grad) -> dict[str, Callable[[], Any]]:
     artifact = grad.Artifact.from_api({"id": "art_1", "name": "support-sft", "version": "2026-11-27-1"}, client)
-    secret = grad.SecretRef.from_api({"name": "langfuse-prod"}, client)
+    integration = grad.Integration.from_api({"name": "langfuse-prod"}, client)
     source = grad.Source.from_api(PARITY["responses"]["source"], client)
     sft = SFTRecipe(
         model="test/tiny-qwen3",
@@ -118,22 +118,25 @@ def calls(client: grad.Grad) -> dict[str, Callable[[], Any]]:
             recipe=SFTRecipe(
                 model="test/tiny-qwen3",
                 evals=["gsm8k-200", grad.EvalSpec("support-holdout", rubric=grad.Scorer("starts_select", fn=validators.Regex("^SELECT")), limit=50, name="sql")],
-                loggers=[grad.loggers.WandB("support", secret="wandb-key"), grad.loggers.MLflow("https://mlflow.internal", experiment="sft")],
+                loggers=[grad.loggers.WandB("support", integration="wandb"), grad.loggers.MLflow(experiment="sft")],
             ),
         ),
         "import_benchmark": lambda: client.datasets.from_benchmark("gsm8k", limit=200, name="gsm8k-test-200", wait=False),
         "filter_dataset_ids": lambda: client.datasets.filter("support-logs", ids=["rec_a", "rec_c"]),
         "import_artifact_hf": lambda: client.artifacts.from_hf(
-            "hf://acme/support-lora@v2", base="test/tiny-qwen3", name="support-lora", secret="hf-token", idempotency_key="parity-artifact-import-key"
+            "hf://acme/support-lora@v2", base="test/tiny-qwen3", name="support-lora", integration="hf", idempotency_key="parity-artifact-import-key"
         ),
         "artifact_download_url": lambda: client.artifacts.download_url("support-sft@2026-11-27-1"),
-        "set_secret": lambda: client.secrets.set("langfuse-prod", "pk-lf-1:sk-lf-2"),
-        "set_secret_hosts": lambda: client.secrets.set(
-            "langfuse-self", "pk-lf-1:sk-lf-2", allowed_hosts=["langfuse.internal:3000"]
+        "create_integration": lambda: client.integrations.create(
+            "langfuse", name="langfuse-prod", credentials={"public_key": "pk-lf-1", "secret_key": "sk-lf-2"}
         ),
+        "create_integration_host": lambda: client.integrations.create("mlflow", name="mlflow-internal", host="https://mlflow.internal"),
+        "update_integration": lambda: client.integrations.update("langfuse-prod", credentials={"secret_key": "sk-lf-3"}),
+        "test_integration": lambda: client.integrations.test("langfuse-prod"),
+        "delete_integration": lambda: client.integrations.delete("langfuse-old"),
         "add_source": lambda: client.sources.create(
             "support-prod",
-            grad.sources.Langfuse(host="https://cloud.langfuse.com", secret=secret),
+            integration=integration,
             schedule="*/15 * * * *",
             idempotency_key="parity-source-key",
         ),
@@ -142,7 +145,7 @@ def calls(client: grad.Grad) -> dict[str, Callable[[], Any]]:
         ),
         "add_source_filtered": lambda: client.sources.create(
             "support-prod",
-            grad.sources.Langfuse(secret="langfuse-prod", filters={"environment": ["production"], "min_score": {"helpfulness": 0.8}}),
+            grad.sources.Langfuse(filters={"environment": ["production"], "min_score": {"helpfulness": 0.8}}),
             sample_rate=0.1,
             max_records_per_day=100000,
             version_interval=600,
@@ -199,7 +202,7 @@ class ParityTests(unittest.TestCase):
         scoring = grad.Eval.from_api(responses["scoring"])
         run_plan = grad.Plan.from_api(responses["run_plan"])
         source = grad.Source.from_api(responses["source"])
-        secret = grad.SecretRef.from_api(responses["secret"])
+        integration = grad.Integration.from_api(responses["integration"])
         usage = grad.UsageRecord.from_api(responses["usage_page"]["data"][0])
         totals = grad.UsageSummary.from_api(responses["usage_summary"])
         events: list[Any] = [grad._models.run_event_from_api(e) for e in responses["run_events"]["data"]]
@@ -226,7 +229,7 @@ class ParityTests(unittest.TestCase):
             "run_plan.cost_breakdown.train_usd": (run_plan.cost_breakdown or {}).get("train_usd"),
             "source.id": source.id,
             "source.provider.kind": source.provider.kind,
-            "source.provider.secret": source.provider.secret,
+            "source.provider.integration": source.provider.integration,
             "source.schedule": source.schedule,
             "source.sample_rate": source.sample_rate,
             "source.max_records_per_day": source.max_records_per_day,
@@ -237,8 +240,12 @@ class ParityTests(unittest.TestCase):
             "source.status": source.status,
             "source.consecutive_failures": source.consecutive_failures,
             "source.last_error": source.last_error,
-            "secret.name": secret.name,
-            "secret.allowed_hosts[0]": secret.allowed_hosts[0],
+            "integration.name": integration.name,
+            "integration.provider": integration.provider,
+            "integration.host": integration.host,
+            "integration.status": integration.status,
+            "integration.used_by.count": integration.used_by.count,
+            "integration.used_by.sources[0].dataset": integration.used_by.sources[0]["dataset"],
             "usage[0].kind": usage.kind,
             "usage[0].tokens_through": usage.tokens_through,
             "usage[0].ref_name": usage.ref_name,

@@ -554,6 +554,42 @@ fn live_self_hosted_quickstart() {
     );
     assert_eq!(o.code, 3, "{}", o.stderr);
     ok(&grad(&home, &["--api-key", &secret, "runs", "list"], &[]));
+
+    // grad integrations add --from-env, then a source through it. The fake keys
+    // point at this server, so the connection test fails (reported, exit 0).
+    let env = [
+        ("LANGFUSE_PUBLIC_KEY", "pk-lf-live-fake"),
+        ("LANGFUSE_SECRET_KEY", "sk-lf-live-fake"),
+        ("LANGFUSE_HOST", url.as_str()),
+    ];
+    let o = grad(
+        &home,
+        &["--json", "integrations", "add", "langfuse", "--from-env"],
+        &env,
+    );
+    ok(&o);
+    assert_eq!(o.json()["data"]["name"], "langfuse");
+    assert_eq!(o.json()["data"]["status"], "failing", "{}", o.stdout);
+    assert!(!o.stdout.contains("sk-lf-live-fake"), "{}", o.stdout);
+    let o = grad(
+        &home,
+        &[
+            "--json",
+            "sources",
+            "add",
+            "live-traces",
+            "--from",
+            "langfuse",
+        ],
+        &[],
+    );
+    ok(&o);
+    let source = o.json()["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(o.json()["data"]["provider"]["integration"], "langfuse");
+    let o = grad(&home, &["--json", "integrations", "rm", "langfuse"], &[]);
+    assert_eq!(o.code, 5, "{}", o.stderr);
+    ok(&grad(&home, &["sources", "rm", &source], &[]));
+    ok(&grad(&home, &["integrations", "rm", "langfuse"], &[]));
 }
 
 /// Run `grad` on a pseudo-terminal (util-linux `script`, 100x30), typing

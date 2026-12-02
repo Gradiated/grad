@@ -546,6 +546,7 @@ mod tests {
                 method: "POST".into(),
                 url: "http://127.0.0.1:18787/v1/x".into(),
                 retry_after: None,
+                problem: None,
             })
         };
 

@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { adapters, Context, Datum, Judge, loggers, losses, optim, pooling, recipes, rollouts, Scorer, SecretRef, sources, splits, TrainerOpError, validators, type Grad } from "../src/index.js";
+import { adapters, Context, Datum, Judge, loggers, losses, optim, pooling, recipes, rollouts, Scorer, sources, splits, TrainerOpError, validators, type Grad } from "../src/index.js";
 import type {
   Artifact as ArtifactData,
   ArtifactImport as ArtifactImportData,
   EvalRun,
-  PlanEvalResponse, PlanRunResponse, Run, RunEventsPage, Secret, Source, UsageRecord, UsageSummary } from "../src/generated/models.js";
+  PlanEvalResponse, PlanRunResponse, Run, RunEventsPage, Integration, Source, UsageRecord, UsageSummary } from "../src/generated/models.js";
 import { CODEC } from "../src/generated/client.js";
 import { convertKeys } from "../src/transport.js";
 import { FakeServer, json, makeGrad, wire } from "./helpers.js";
@@ -13,7 +13,7 @@ import { FakeServer, json, makeGrad, wire } from "./helpers.js";
 /** tests/fixtures/wire/sdk-parity.json: every SDK and the CLI send these requests for the same calls. */
 interface Parity {
   requests: { case: string; method: string; path: string; idempotency_key: string | null; body: unknown; query?: Record<string, string> }[];
-  responses: { run: unknown; eval: unknown; eval_plan: unknown; scoring: unknown; run_plan: unknown; source: unknown; secret: unknown; usage_page: { data: unknown[] }; usage_summary: unknown; run_events: { run_id: string }; artifact: unknown; artifact_import: unknown };
+  responses: { run: unknown; eval: unknown; eval_plan: unknown; scoring: unknown; run_plan: unknown; source: unknown; integration: unknown; usage_page: { data: unknown[] }; usage_summary: unknown; run_events: { run_id: string }; artifact: unknown; artifact_import: unknown };
   expect: Record<string, unknown>;
 }
 const parity = wire<Parity>("sdk-parity.json");
@@ -130,7 +130,7 @@ const calls = (grad: Grad): Record<string, () => Promise<unknown>> => ({
       recipe: recipes.sft({
         model: "test/tiny-qwen3",
         evals: ["gsm8k-200", { dataset: "support-holdout", rubric: new Scorer("starts_select", { fn: validators.regex("^SELECT"), weight: 1 }), limit: 50, name: "sql" }],
-        loggers: [loggers.wandb({ project: "support", secret: "wandb-key" }), loggers.mlflow({ trackingUri: "https://mlflow.internal", experiment: "sft" })],
+        loggers: [loggers.wandb({ project: "support", integration: "wandb" }), loggers.mlflow({ experiment: "sft" })],
       }),
     }),
   import_benchmark: () => grad.datasets.fromBenchmark("gsm8k", { limit: 200, name: "gsm8k-test-200", wait: false }),
@@ -139,16 +139,19 @@ const calls = (grad: Grad): Record<string, () => Promise<unknown>> => ({
     await grad.artifacts.fromHf("hf://acme/support-lora@v2", {
       base: "test/tiny-qwen3",
       name: "support-lora",
-      secret: "hf-token",
+      integration: "hf",
       idempotencyKey: "parity-artifact-import-key",
     }),
   artifact_download_url: () => grad.artifacts.downloadUrl("support-sft@2026-11-27-1"),
-  set_secret: () => grad.secrets.set("langfuse-prod", "pk-lf-1:sk-lf-2"),
-  set_secret_hosts: () =>
-    grad.secrets.set("langfuse-self", "pk-lf-1:sk-lf-2", { allowedHosts: ["langfuse.internal:3000"] }),
+  create_integration: () =>
+    grad.integrations.create({ provider: "langfuse", name: "langfuse-prod", credentials: { publicKey: "pk-lf-1", secretKey: "sk-lf-2" } }),
+  create_integration_host: () => grad.integrations.create({ provider: "mlflow", name: "mlflow-internal", host: "https://mlflow.internal" }),
+  update_integration: () => grad.integrations.update("langfuse-prod", { credentials: { secretKey: "sk-lf-3" } }),
+  test_integration: () => grad.integrations.test("langfuse-prod"),
+  delete_integration: () => grad.integrations.delete("langfuse-old"),
   add_source: () =>
     grad.sources.create("support-prod", {
-      provider: sources.langfuse({ host: "https://cloud.langfuse.com", secret: new SecretRef({ name: "langfuse-prod" } as Secret) }),
+      integration: "langfuse-prod",
       schedule: "*/15 * * * *",
       idempotencyKey: "parity-source-key",
     }),
@@ -156,7 +159,7 @@ const calls = (grad: Grad): Record<string, () => Promise<unknown>> => ({
     grad.sources.create("support-prod", { provider: sources.gradiated({ models: ["acme/support"] }), schedule: "0 * * * *" }),
   add_source_filtered: () =>
     grad.sources.create("support-prod", {
-      provider: sources.langfuse({ secret: "langfuse-prod", filters: { environment: ["production"], min_score: { helpfulness: 0.8 } } }),
+      provider: sources.langfuse({ filters: { environment: ["production"], min_score: { helpfulness: 0.8 } } }),
       sampleRate: 0.1,
       maxRecordsPerDay: 100000,
       versionInterval: 600,
@@ -216,7 +219,7 @@ describe("shared parity fixture (tests/fixtures/wire/sdk-parity.json)", () => {
     const scoring = decode<EvalRun>("EvalRun", parity.responses.scoring);
     const runPlan = decode<PlanRunResponse>("PlanRunResponse", parity.responses.run_plan);
     const source = decode<Source>("Source", parity.responses.source);
-    const secret = decode<Secret>("Secret", parity.responses.secret);
+    const integration = decode<Integration>("Integration", parity.responses.integration);
     const usage = decode<UsageRecord>("UsageRecord", parity.responses.usage_page.data[0]);
     const totals = decode<UsageSummary>("UsageSummary", parity.responses.usage_summary);
     const events = decode<RunEventsPage>("RunEventsPage", parity.responses.run_events).data;
@@ -245,7 +248,7 @@ describe("shared parity fixture (tests/fixtures/wire/sdk-parity.json)", () => {
       "run_plan.cost_breakdown.train_usd": runPlan.costBreakdown.trainUsd,
       "source.id": source.id,
       "source.provider.kind": source.provider.kind,
-      "source.provider.secret": source.provider.secret,
+      "source.provider.integration": source.provider.integration,
       "source.schedule": source.schedule,
       "source.sample_rate": source.sampleRate,
       "source.max_records_per_day": source.maxRecordsPerDay,
@@ -256,8 +259,12 @@ describe("shared parity fixture (tests/fixtures/wire/sdk-parity.json)", () => {
       "source.status": source.status,
       "source.consecutive_failures": source.consecutiveFailures,
       "source.last_error": source.lastError,
-      "secret.name": secret.name,
-      "secret.allowed_hosts[0]": secret.allowedHosts[0],
+      "integration.name": integration.name,
+      "integration.provider": integration.provider,
+      "integration.host": integration.host,
+      "integration.status": integration.status,
+      "integration.used_by.count": integration.usedBy.count,
+      "integration.used_by.sources[0].dataset": integration.usedBy.sources[0]?.dataset,
       "usage[0].kind": usage.kind,
       "usage[0].tokens_through": usage.tokensThrough,
       "usage[0].ref_name": usage.refName,

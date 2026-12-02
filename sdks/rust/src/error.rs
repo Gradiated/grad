@@ -13,7 +13,7 @@ use std::time::Duration;
 
 #[cfg(test)]
 use crate::models::RunStatus;
-use crate::models::{ArtifactImport, EvalRun, ImportJob, Run, TrainerOp};
+use crate::models::{ArtifactImport, EvalRun, ImportJob, IntegrationUsage, Run, TrainerOp};
 
 /// The detail of Gradiated Cloud's bare 404 (code `cloud_training_unavailable`) while Cloud
 /// doesn't route grad's `/v1` API yet.
@@ -24,7 +24,7 @@ pub const CLOUD_TRAINING_UNAVAILABLE: &str = "Gradiated Cloud training isn't ava
 pub struct ApiErrorBody {
     /// HTTP status code.
     pub status: u16,
-    /// Machine-readable problem code (`run_not_found`, `secret_in_use`, ...).
+    /// Machine-readable problem code (`run_not_found`, `integration_in_use`, ...).
     pub code: String,
     /// Short problem title.
     pub title: String,
@@ -40,6 +40,22 @@ pub struct ApiErrorBody {
     pub url: String,
     /// `Retry-After` in seconds, when the server sent one.
     pub retry_after: Option<Duration>,
+    /// The whole problem+json object, for fields beyond these (`used_by`, `integrations`).
+    pub problem: Option<Value>,
+}
+
+impl ApiErrorBody {
+    /// 409 `integration_in_use`: what still uses the integration.
+    pub fn used_by(&self) -> Option<IntegrationUsage> {
+        let value = self.problem.as_ref()?.get("used_by")?;
+        serde_json::from_value(value.clone()).ok()
+    }
+
+    /// 422 `integration_ambiguous`: the integrations to choose from.
+    pub fn integration_choices(&self) -> Option<Vec<String>> {
+        let value = self.problem.as_ref()?.get("integrations")?;
+        serde_json::from_value(value.clone()).ok()
+    }
 }
 
 impl fmt::Display for ApiErrorBody {
@@ -108,8 +124,7 @@ pub enum Error {
     /// 501 `inference_unavailable`: no inference endpoint is configured for evals.
     InferenceUnavailable(Box<ApiErrorBody>),
     /// Any other 501: a capability this server has not configured
-    /// (`secrets_unavailable`: no `GRAD_SECRETS_KEY`; `source_unavailable`: the
-    /// `gradiated` source on a self-hosted server). Also Gradiated Cloud's bare
+    /// (`source_unavailable`: the `gradiated` source on a self-hosted server). Also Gradiated Cloud's bare
     /// 404 (`cloud_training_unavailable`) while Cloud doesn't serve training yet.
     FeatureUnavailable(Box<ApiErrorBody>),
     /// 5xx (already retried for idempotent requests).
@@ -250,6 +265,17 @@ impl Error {
             Error::Io { .. } => "io_error".into(),
             _ => "error".into(),
         }
+    }
+
+    /// 409 `integration_in_use`: what still uses the integration.
+    pub fn used_by(&self) -> Option<IntegrationUsage> {
+        self.api().and_then(ApiErrorBody::used_by)
+    }
+
+    /// 422 `integration_ambiguous`: the integrations to choose from (pass one as the
+    /// integration).
+    pub fn integration_choices(&self) -> Option<Vec<String>> {
+        self.api().and_then(ApiErrorBody::integration_choices)
     }
 
     /// Server request id, when the server sent one.
@@ -463,6 +489,7 @@ mod tests {
             method: "POST".into(),
             url: "http://h/v1/x".into(),
             retry_after: None,
+            problem: None,
         }
     }
 
@@ -477,7 +504,7 @@ mod tests {
             (429, "rate_limited", "rate_limited"),
             (429, "queue_limit", "queue_limit"),
             (501, "inference_unavailable", "inference_unavailable"),
-            (501, "secrets_unavailable", "secrets_unavailable"),
+            (501, "source_unavailable", "source_unavailable"),
             (502, "x", "x"),
             (418, "teapot", "teapot"),
         ];

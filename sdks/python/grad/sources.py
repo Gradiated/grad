@@ -1,21 +1,27 @@
-"""Observability providers a dataset can sync from (``dataset.add_source(provider=...)``).
+"""Observability providers a dataset can sync from.
 
-    from grad import Grad, sources
+Usually you name an integration (``client.integrations.create(...)``) and let it say which
+provider it is::
+
+    from grad import Grad
 
     client = Grad()
     source = client.datasets.get("support-prod").add_source(
-        provider=sources.Langfuse(host="https://cloud.langfuse.com", secret=client.secrets.get("langfuse-prod")),
+        integration="langfuse",
+        filters={"tags": ["prod"], "has_feedback": True},
         schedule="*/15 * * * *",
     )
     source.sync().wait()
+
+The provider classes here pick by provider instead (``provider=sources.Langfuse(filters=...)``
+uses the workspace's only Langfuse integration). The host and credentials live on the
+integration; a source keeps ``project`` and ``filters``.
 
 Each sync pulls new traces plus scores and corrections on traces already synced, and saves a
 new dataset version. ``filters`` narrow what is synced (every provider takes ``tags``,
 ``environment``, ``model``, ``version``, ``release``, ``name``, ``user_id``, ``session_id``,
 ``metadata``, ``from``/``to``, ``has_feedback`` and ``min_score``; the server answers 422 for
-any other key), for example ``sources.Langfuse(..., filters={"environment": "production",
-"min_score": {"helpfulness": 0.8}})``. ``secret`` is a :class:`grad.SecretRef` (or a secret name): the key itself
-never leaves the server's secret store.
+any other key).
 """
 
 from __future__ import annotations
@@ -44,36 +50,34 @@ UNSET: Final[Any] = _Unset()
 """A keyword argument left out of ``sources.update``: the field keeps its value."""
 
 
-def secret_name(secret: Any) -> str | None:
-    """A :class:`grad.SecretRef`, an object with ``.name``, or a plain name → the name."""
-    if secret is None:
+def integration_name(integration: Any) -> str | None:
+    """A :class:`grad.Integration`, an object with ``.name``, or a plain name → the name."""
+    if integration is None:
         return None
-    if isinstance(secret, str):
-        return secret
-    name = getattr(secret, "name", None)
+    if isinstance(integration, str) and integration:
+        return integration
+    name = getattr(integration, "name", None)
     if isinstance(name, str) and name:
         return name
-    raise TypeError(f"secret must be a SecretRef from client.secrets.get(...) or a secret name, not {type(secret).__name__}.")
+    raise TypeError(f"integration must be an Integration or an integration name, not {type(integration).__name__}.")
 
 
 @dataclass(frozen=True, kw_only=True)
 class SourceProvider:
-    """A provider and how to reach it. Use one of the subclasses."""
+    """A provider to sync from. Use one of the subclasses. ``integration`` picks one of its
+    integrations (default: the workspace's only one of this provider)."""
 
     kind: ClassVar[str] = ""
-    host: str | None = None
-    secret: Any = None
+    integration: Any = None
     project: str | None = None
     filters: Mapping[str, Any] = field(default_factory=dict)
 
     def to_api(self) -> dict[str, Any]:
         """The ``SourceProvider`` JSON body."""
         body: dict[str, Any] = {"kind": self.kind}
-        if self.host is not None:
-            body["host"] = self.host
-        name = secret_name(self.secret)
+        name = integration_name(self.integration)
         if name is not None:
-            body["secret"] = name
+            body["integration"] = name
         if self.project is not None:
             body["project"] = self.project
         if self.filters:
@@ -83,7 +87,7 @@ class SourceProvider:
 
 @dataclass(frozen=True, kw_only=True)
 class Langfuse(SourceProvider):
-    """Langfuse traces and scores. The secret is ``PUBLIC_KEY:SECRET_KEY``."""
+    """Langfuse traces and scores."""
 
     kind: ClassVar[str] = "langfuse"
 
@@ -112,14 +116,14 @@ class PostHog(SourceProvider):
 
 @dataclass(frozen=True, kw_only=True)
 class Phoenix(SourceProvider):
-    """Arize Phoenix (OpenInference) spans and annotations. ``host`` is required."""
+    """Arize Phoenix (OpenInference) spans and annotations."""
 
     kind: ClassVar[str] = "phoenix"
 
 
 @dataclass(frozen=True, kw_only=True)
 class Gradiated(SourceProvider):
-    """Gradiated Cloud gateway traces and feedback (Cloud only; no host or secret).
+    """Gradiated Cloud gateway traces and feedback (Cloud only; no integration).
 
     ``models``/``tasks``/``versions`` narrow what is synced."""
 
@@ -140,13 +144,32 @@ class Gradiated(SourceProvider):
         return body
 
 
-def provider_body(provider: Any) -> dict[str, Any]:
-    """A :class:`SourceProvider` or a plain mapping (``{"kind": "langfuse", ...}``) → JSON."""
+def provider_body(
+    provider: Any = None,
+    *,
+    integration: Any = None,
+    project: str | None = None,
+    filters: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The wire ``provider`` of a new source: a :class:`SourceProvider` or a mapping with
+    ``kind``, and/or an integration; ``project`` and ``filters`` merge over the provider's."""
+    if provider is None and integration is None:
+        raise TypeError("A source needs integration= (an Integration or its name) or provider= (grad.sources.Langfuse(...), ...).")
+    body: dict[str, Any] = {}
     if isinstance(provider, SourceProvider):
-        return provider.to_api()
-    if isinstance(provider, Mapping) and isinstance(provider.get("kind"), str):
+        body = provider.to_api()
+    elif isinstance(provider, Mapping) and isinstance(provider.get("kind"), str):
         body = dict(provider)
-        if "secret" in body:
-            body["secret"] = secret_name(body["secret"])
-        return body
-    raise TypeError("provider must be one of grad.sources.Langfuse/LangSmith/Braintrust/PostHog/Phoenix/Gradiated, or a mapping with 'kind'.")
+        if body.get("integration") is not None:
+            body["integration"] = integration_name(body["integration"])
+    elif provider is not None:
+        raise TypeError("provider must be one of grad.sources.Langfuse/LangSmith/Braintrust/PostHog/Phoenix/Gradiated, or a mapping with 'kind'.")
+    name = integration_name(integration)
+    if name is not None:
+        body["integration"] = name
+    if project is not None:
+        body["project"] = project
+    merged = {**dict(body.get("filters") or {}), **dict(filters or {})}
+    if merged:
+        body["filters"] = merged
+    return body

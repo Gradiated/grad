@@ -350,77 +350,271 @@ impl ChatMessage {
     }
 }
 
-/// A workspace secret: its name and metadata, never its value. Pass it (or a
-/// plain name) as a provider's or `from_hf`'s secret.
+/// A connection to a provider (Langfuse, Hugging Face, W&B, ...) used by sources, HF
+/// imports and training loggers. Its credentials are never returned.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SecretRef {
-    pub name: String,
+pub struct Integration {
+    /// `int_` and 24 hex characters.
+    pub id: String,
     pub workspace_id: String,
-    /// The only hosts the server sends this secret to.
-    pub allowed_hosts: Vec<String>,
+    /// Unique per workspace; how sources, imports and loggers refer to it.
+    pub name: String,
+    /// `langfuse`, `langsmith`, `braintrust`, `posthog`, `phoenix`, `huggingface`, `wandb`
+    /// or `mlflow`.
+    pub provider: String,
+    /// Where its credentials go: the provider's base URL.
+    pub host: String,
+    /// `ok`, `failing` (`last_error` says why) or `untested`.
+    pub status: String,
+    pub last_error: Option<String>,
+    pub last_checked_at: Option<String>,
+    pub used_by: IntegrationUsage,
     pub created_at: String,
     pub updated_at: String,
 }
 
-impl SecretRef {
+impl Integration {
     /// A reference by name, without asking the server.
     pub fn named(name: impl Into<String>) -> Self {
-        SecretRef {
+        Integration {
             name: name.into(),
             ..Default::default()
         }
     }
 }
 
-/// Anything that names a secret: a [`SecretRef`] or the name itself.
-pub trait SecretName {
-    fn secret_name(&self) -> String;
+/// What references an integration (at most 100 of each kind listed; `count` is the total).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrationUsage {
+    /// Sources, plus imports and runs that have not finished.
+    pub count: u64,
+    pub sources: Vec<IntegrationSourceUse>,
+    /// Queued or running HF imports.
+    pub imports: Vec<IntegrationImportUse>,
+    /// Queued or running runs logging through it.
+    pub runs: Vec<IntegrationRunUse>,
 }
 
-impl SecretName for SecretRef {
-    fn secret_name(&self) -> String {
+/// A source in [`IntegrationUsage`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrationSourceUse {
+    pub id: String,
+    pub dataset: String,
+}
+
+/// An import in [`IntegrationUsage`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrationImportUse {
+    pub id: String,
+}
+
+/// A run in [`IntegrationUsage`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrationRunUse {
+    pub id: String,
+    pub name: String,
+}
+
+/// Anything that names an integration: an [`Integration`] or the name itself.
+pub trait IntegrationName {
+    fn integration_name(&self) -> String;
+}
+
+impl IntegrationName for Integration {
+    fn integration_name(&self) -> String {
         self.name.clone()
     }
 }
 
-impl SecretName for &SecretRef {
-    fn secret_name(&self) -> String {
+impl IntegrationName for &Integration {
+    fn integration_name(&self) -> String {
         self.name.clone()
     }
 }
 
-impl SecretName for &str {
-    fn secret_name(&self) -> String {
+impl IntegrationName for &str {
+    fn integration_name(&self) -> String {
         (*self).to_string()
     }
 }
 
-impl SecretName for String {
-    fn secret_name(&self) -> String {
+impl IntegrationName for String {
+    fn integration_name(&self) -> String {
         self.clone()
+    }
+}
+
+impl IntegrationName for &String {
+    fn integration_name(&self) -> String {
+        (*self).clone()
+    }
+}
+
+/// An integration's write-only keys; set the fields the provider takes: Langfuse
+/// `public_key` and `secret_key`; LangSmith, Braintrust and W&B `api_key`; PostHog
+/// `personal_api_key`; Phoenix `api_key` (optional); Hugging Face `token`; MLflow `token`
+/// (optional). `Debug` never prints them.
+#[derive(Clone, Default, PartialEq, Serialize)]
+pub struct Credentials {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub personal_api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl Credentials {
+    /// Langfuse: the public and the secret key.
+    pub fn langfuse(public_key: impl Into<String>, secret_key: impl Into<String>) -> Self {
+        Credentials {
+            public_key: Some(public_key.into()),
+            secret_key: Some(secret_key.into()),
+            ..Default::default()
+        }
+    }
+
+    /// LangSmith, Braintrust, W&B or Phoenix: an API key.
+    pub fn api_key(key: impl Into<String>) -> Self {
+        Credentials {
+            api_key: Some(key.into()),
+            ..Default::default()
+        }
+    }
+
+    /// PostHog: a personal API key.
+    pub fn personal_api_key(key: impl Into<String>) -> Self {
+        Credentials {
+            personal_api_key: Some(key.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Hugging Face (or an MLflow tracking server): a token.
+    pub fn token(token: impl Into<String>) -> Self {
+        Credentials {
+            token: Some(token.into()),
+            ..Default::default()
+        }
+    }
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let set = |v: &Option<String>| v.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("Credentials")
+            .field("public_key", &set(&self.public_key))
+            .field("secret_key", &set(&self.secret_key))
+            .field("api_key", &set(&self.api_key))
+            .field("personal_api_key", &set(&self.personal_api_key))
+            .field("token", &set(&self.token))
+            .finish()
+    }
+}
+
+/// A new integration ([`Integrations::create`](crate::Integrations::create)).
+///
+/// ```
+/// use grad::{CreateIntegration, Credentials};
+/// let req = CreateIntegration::new("langfuse")
+///     .name("langfuse-prod")
+///     .credentials(Credentials::langfuse("pk-lf-...", "sk-lf-..."));
+/// assert_eq!(req.provider, "langfuse");
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct CreateIntegration {
+    pub provider: String,
+    /// Default: the provider (`langfuse`), then `langfuse-2`, ...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The provider's base URL (default: its public host). Required for Phoenix (the space
+    /// or server URL) and MLflow (the tracking URI).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<Credentials>,
+}
+
+impl CreateIntegration {
+    pub fn new(provider: impl Into<String>) -> Self {
+        CreateIntegration {
+            provider: provider.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    pub fn host(mut self, host: impl Into<String>) -> Self {
+        self.host = Some(host.into());
+        self
+    }
+
+    pub fn credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+}
+
+/// A change to an integration ([`Integrations::update`](crate::Integrations::update)):
+/// `None` keeps a field; `host: Some(None)` resets it to the provider's public host.
+/// `credentials` rotates the fields set (the others keep their value) and resumes every
+/// paused source using the integration. Changing the host of an integration that holds
+/// credentials needs every credential again. The status returns to `untested`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct IntegrationUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<Credentials>,
+}
+
+impl IntegrationUpdate {
+    /// Rotate these credential fields.
+    pub fn credentials(credentials: Credentials) -> Self {
+        IntegrationUpdate {
+            credentials: Some(credentials),
+            ..Default::default()
+        }
     }
 }
 
 /// An observability provider and how to reach it (`SourceProvider` on the wire).
 ///
+/// The host and credentials live on the integration; the kind can come from it too.
+///
 /// ```
-/// use grad::{SecretRef, SourceProvider};
-/// let p = SourceProvider::langfuse()
-///     .host("https://cloud.langfuse.com")
-///     .secret(SecretRef::named("langfuse-prod"));
+/// use grad::SourceProvider;
+/// let p = SourceProvider::from_integration("langfuse-prod").filter("tags", vec!["prod"]);
+/// assert_eq!(p.integration.as_deref(), Some("langfuse-prod"));
+/// // Or by provider, using the workspace's only Langfuse integration:
+/// let p = SourceProvider::langfuse();
 /// assert_eq!(p.kind, "langfuse");
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SourceProvider {
-    /// `langfuse`, `langsmith`, `braintrust`, `posthog`, `phoenix` or `gradiated`.
+    /// `langfuse`, `langsmith`, `braintrust`, `posthog`, `phoenix` or `gradiated`; empty
+    /// with an `integration` (its provider).
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    /// The integration to read through (its host and credentials). Optional with a `kind`
+    /// when the workspace has exactly one integration of that provider (several: 422
+    /// `integration_ambiguous`, see [`Error::integration_choices`](crate::Error::integration_choices)).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
-    /// The name of the workspace secret holding the provider key.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub secret: Option<String>,
+    pub integration: Option<String>,
     /// Required for braintrust (project id or name) and posthog (numeric id).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -437,7 +631,15 @@ impl SourceProvider {
         }
     }
 
-    /// Langfuse traces and scores; the secret is `PUBLIC_KEY:SECRET_KEY`.
+    /// Through an integration; the source's kind is the integration's provider.
+    pub fn from_integration(integration: impl IntegrationName) -> Self {
+        SourceProvider {
+            integration: Some(integration.integration_name()),
+            ..Default::default()
+        }
+    }
+
+    /// Langfuse traces and scores.
     pub fn langfuse() -> Self {
         Self::new("langfuse")
     }
@@ -457,23 +659,19 @@ impl SourceProvider {
         Self::new("posthog")
     }
 
-    /// Arize Phoenix spans and annotations (needs `host`).
+    /// Arize Phoenix spans and annotations.
     pub fn phoenix() -> Self {
         Self::new("phoenix")
     }
 
-    /// Gradiated Cloud gateway traces and feedback (Cloud only; no host or secret).
+    /// Gradiated Cloud gateway traces and feedback (Cloud only; no integration).
     pub fn gradiated() -> Self {
         Self::new("gradiated")
     }
 
-    pub fn host(mut self, host: impl Into<String>) -> Self {
-        self.host = Some(host.into());
-        self
-    }
-
-    pub fn secret(mut self, secret: impl SecretName) -> Self {
-        self.secret = Some(secret.secret_name());
+    /// The integration to read through.
+    pub fn integration(mut self, integration: impl IntegrationName) -> Self {
+        self.integration = Some(integration.integration_name());
         self
     }
 
@@ -555,8 +753,8 @@ pub struct Source {
     pub pending_records: u64,
     /// Null without a schedule or while paused; backs off after failed syncs.
     pub next_sync_at: Option<String>,
-    /// `active`, or `paused` after 10 failed syncs in a row (a manual sync or a new value for
-    /// its secret resumes it).
+    /// `active`, or `paused` after 10 failed syncs in a row (a manual sync, or rotating its
+    /// integration's credentials, resumes it).
     pub status: String,
     pub paused_reason: Option<String>,
     /// The last failed sync's error (provider keys redacted); cleared by a successful sync.

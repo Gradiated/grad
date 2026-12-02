@@ -55,6 +55,31 @@ while let Some(ev) = events.next().await {
 # Ok(()) }
 ```
 
+## Integrations and sources
+
+Connect a provider once as an integration; sources, HF imports and loggers then name it (or use the workspace's only one of that provider). Credentials are write-only, and `Debug` never prints them.
+
+```rust,no_run
+use grad::{CreateIntegration, Credentials, IntegrationUpdate, SourceOptions, SourceProvider};
+# async fn f(client: &grad::Client) -> grad::Result<()> {
+let lf = client
+    .integrations()
+    .create(&CreateIntegration::new("langfuse").credentials(Credentials::langfuse("pk-lf-...", "sk-lf-...")))
+    .await?;
+let lf = client.integrations().test(&lf).await?; // status "ok" or "failing" (last_error)
+
+let provider = SourceProvider::from_integration(&lf).filter("has_feedback", true);
+let opts = SourceOptions { schedule: Some("*/15 * * * *".into()), ..Default::default() };
+client.sources().create_with("support-prod", &provider, &opts).await?;
+
+// Rotate one key; paused sources using the integration resume.
+let rotate = IntegrationUpdate::credentials(Credentials { secret_key: Some("sk-lf-new".into()), ..Default::default() });
+client.integrations().update("langfuse", &rotate).await?;
+# Ok(()) }
+```
+
+Deleting an integration in use is `Error::Conflict` with `err.used_by()`; leaving out the integration where several of the provider exist is `Error::Validation` (`integration_ambiguous`) with `err.integration_choices()`.
+
 ## Interactive trainers
 
 Drive a LoRA on a GPU op by op ([docs/TRAINER_API.md](../../docs/TRAINER_API.md)). `client.trainers().create`, `resume`, and `session` return a `TrainerSession`. Each async op method submits the op in strict `seq` order and returns an `OpFuture` once queued — pipeline the next op before awaiting `.result().await`:

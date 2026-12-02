@@ -69,7 +69,7 @@ async fn retry_conformance() {
                 .await
                 .map(|_| ()),
             "POST" => c.datasets().create("d", None).await.map(|_| ()),
-            _ => c.secrets().delete("s").await,
+            _ => c.integrations().delete("s").await,
         };
         let elapsed = start.elapsed();
         let expect = &case["expect"];

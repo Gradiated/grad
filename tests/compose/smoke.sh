@@ -102,11 +102,11 @@ grep -q "Exported artifact support-router@" router.out || fail "README router"
 "$GRAD" artifacts download support-router@latest --output ./support-router
 test -f support-router/router_config.json || fail "router artifact files"
 
-step "workspace secrets (GRAD_SECRETS_KEY from the local profile)"
-printf 'hf_smoke_not_a_real_token' | "$GRAD" secrets set hf-token
-"$GRAD" secrets list | tee secrets.out
-grep -q hf-token secrets.out || fail "secret not listed"
-grep -q hf_smoke_not_a_real_token secrets.out && fail "secret value echoed"
+step "integrations (credentials sealed with GRAD_SECRETS_KEY from the local profile)"
+printf 'hf_smoke_not_a_real_token' | "$GRAD" integrations add huggingface --name hf-token --credentials-stdin | tee integrations.out
+"$GRAD" integrations list | tee -a integrations.out
+grep -q hf-token integrations.out || fail "integration not listed"
+grep -q hf_smoke_not_a_real_token integrations.out && fail "credential echoed"
 
 step "Python SDK quickstart"
 PYTHONPATH="$ROOT/sdks/python" "$PY" "$ROOT/tests/compose/smoke_sdk.py"
@@ -130,7 +130,7 @@ step "restart: data persists"
 "$GRAD" --json runs list > runs.out || true
 grep -q '"support-sft"' runs.out || fail "run lost across restart: $(cat runs.out)"
 [ "$(local_url)" = "$API_URL" ] || fail "URL changed across restart"
-"$GRAD" secrets list | grep -q hf-token || fail "secret lost across restart"
+"$GRAD" integrations list | grep -q hf-token || fail "integration lost across restart"
 rm -rf support-sft
 "$GRAD" artifacts download support-sft@latest --output ./support-sft
 test -f support-sft/adapter_model.safetensors || fail "artifact lost across restart"

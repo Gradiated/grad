@@ -201,12 +201,11 @@ async fn call(c: &Client, case: &str) -> Result<()> {
                     LoggerSpec {
                         kind: LoggerSpecKind::Wandb,
                         project: model("support"),
-                        secret: model("wandb-key"),
+                        integration: model("wandb"),
                         ..Default::default()
                     },
                     LoggerSpec {
                         kind: LoggerSpecKind::Mlflow,
-                        tracking_uri: model("https://mlflow.internal"),
                         experiment: model("sft"),
                         ..Default::default()
                     },
@@ -263,7 +262,7 @@ async fn call(c: &Client, case: &str) -> Result<()> {
                 &ArtifactHfOptions {
                     base: "test/tiny-qwen3".into(),
                     name: Some("support-lora".into()),
-                    secret: Some("hf-token".into()),
+                    integration: Some("hf".into()),
                     idempotency_key: Some("parity-artifact-import-key".into()),
                     ..Default::default()
                 },
@@ -316,24 +315,39 @@ async fn call(c: &Client, case: &str) -> Result<()> {
             };
             c.datasets().filter("support-logs", &req).await.map(drop)
         }
-        "set_secret" => c
-            .secrets()
-            .set("langfuse-prod", "pk-lf-1:sk-lf-2")
-            .await
-            .map(drop),
-        "set_secret_hosts" => c
-            .secrets()
-            .set_with_hosts(
-                "langfuse-self",
-                "pk-lf-1:sk-lf-2",
-                &["langfuse.internal:3000"],
+        "create_integration" => c
+            .integrations()
+            .create(
+                &CreateIntegration::new("langfuse")
+                    .name("langfuse-prod")
+                    .credentials(Credentials::langfuse("pk-lf-1", "sk-lf-2")),
             )
             .await
             .map(drop),
+        "create_integration_host" => c
+            .integrations()
+            .create(
+                &CreateIntegration::new("mlflow")
+                    .name("mlflow-internal")
+                    .host("https://mlflow.internal"),
+            )
+            .await
+            .map(drop),
+        "update_integration" => c
+            .integrations()
+            .update(
+                "langfuse-prod",
+                &IntegrationUpdate::credentials(Credentials {
+                    secret_key: Some("sk-lf-3".into()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map(drop),
+        "test_integration" => c.integrations().test("langfuse-prod").await.map(drop),
+        "delete_integration" => c.integrations().delete("langfuse-old").await,
         "add_source" => {
-            let provider = SourceProvider::langfuse()
-                .host("https://cloud.langfuse.com")
-                .secret(SecretRef::named("langfuse-prod"));
+            let provider = SourceProvider::from_integration(Integration::named("langfuse-prod"));
             let opts = SourceOptions {
                 schedule: Some("*/15 * * * *".into()),
                 idempotency_key: Some("parity-source-key".into()),
@@ -355,7 +369,6 @@ async fn call(c: &Client, case: &str) -> Result<()> {
             .map(drop),
         "add_source_filtered" => {
             let provider = SourceProvider::langfuse()
-                .secret("langfuse-prod")
                 .filter("environment", json!(["production"]))
                 .filter("min_score", json!({"helpfulness": 0.8}));
             let opts = SourceOptions {
@@ -543,7 +556,8 @@ fn typed_responses() {
     let plan: PlanEvalResponse =
         serde_json::from_value(fx["responses"]["eval_plan"].clone()).unwrap();
     let source: Source = serde_json::from_value(fx["responses"]["source"].clone()).unwrap();
-    let secret: SecretRef = serde_json::from_value(fx["responses"]["secret"].clone()).unwrap();
+    let integration: Integration =
+        serde_json::from_value(fx["responses"]["integration"].clone()).unwrap();
     let usage: UsageRecord =
         serde_json::from_value(fx["responses"]["usage_page"]["data"][0].clone()).unwrap();
     let totals: UsageSummary =
@@ -592,7 +606,7 @@ fn typed_responses() {
         "run_plan.cost_breakdown.train_usd": run_plan.cost_breakdown.train_usd,
         "source.id": source.id,
         "source.provider.kind": source.provider.kind,
-        "source.provider.secret": source.provider.secret,
+        "source.provider.integration": source.provider.integration,
         "source.schedule": source.schedule,
         "source.sample_rate": source.sample_rate,
         "source.max_records_per_day": source.max_records_per_day,
@@ -603,8 +617,12 @@ fn typed_responses() {
         "source.status": source.status,
         "source.consecutive_failures": source.consecutive_failures,
         "source.last_error": source.last_error,
-        "secret.name": secret.name,
-        "secret.allowed_hosts[0]": secret.allowed_hosts[0],
+        "integration.name": integration.name,
+        "integration.provider": integration.provider,
+        "integration.host": integration.host,
+        "integration.status": integration.status,
+        "integration.used_by.count": integration.used_by.count,
+        "integration.used_by.sources[0].dataset": integration.used_by.sources[0].dataset,
         "usage[0].kind": usage.kind.as_str(),
         "usage[0].tokens_through": usage.tokens_through,
         "usage[0].ref_name": usage.ref_name,

@@ -4,6 +4,8 @@
  * that stop at the response headers for streams, SSE parsing, request ids,
  * and the camelCase <-> wire key codec. Browser-safe: no Node imports. */
 
+import type { IntegrationUsage } from "./generated/models.js";
+
 export const SDK_VERSION = "0.2.0-alpha.12";
 
 type Env = Record<string, string | undefined>;
@@ -96,7 +98,22 @@ export class APIError extends GradError {
     this.fieldErrors = init.fieldErrors;
     this.retryAfterMs = init.retryAfterMs;
   }
+
+  /** 409 `integration_in_use`: what still uses the integration (the problem's `used_by`). */
+  get usedBy(): IntegrationUsage | undefined {
+    const value = problemField(this.body, "used_by");
+    return value && typeof value === "object" ? (value as IntegrationUsage) : undefined;
+  }
+
+  /** 422 `integration_ambiguous`: the integrations to choose from (pass one as `integration`). */
+  get integrations(): string[] | undefined {
+    const value = problemField(this.body, "integrations");
+    return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : undefined;
+  }
 }
+
+const problemField = (body: unknown, key: string): unknown =>
+  body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>)[key] : undefined;
 
 export class BadRequestError extends APIError {}
 export class AuthenticationError extends APIError {}

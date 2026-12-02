@@ -9,6 +9,7 @@ import type { AddressInfo } from "node:net";
  *   GET /api/public/v2/observations?isRootObservation=true&fromStartTime&cursor&limit
  *       (one root observation per trace, newest first; io fields are JSON strings)
  *   GET /api/public/v3/scores?fromTimestamp&cursor&limit   (subject = the trace)
+ *   GET /api/public/projects   (grad's integration connection test)
  *
  * Tests drive it over HTTP (no auth, loopback only), so any language can:
  *
@@ -66,7 +67,7 @@ export interface FakeLangfuse {
   url: string;
   publicKey: string;
   secretKey: string;
-  /** The value to store as the grad secret: `public_key:secret_key`. */
+  /** `public_key:secret_key`, as the worker receives it. */
   secret: string;
   traces: Map<string, FakeTrace>;
   scores: Map<string, FakeScore>;
@@ -178,6 +179,10 @@ export const startFakeLangfuse = async (
     path: string,
     query: URLSearchParams,
   ): [number, unknown] => {
+    if (path === "/api/public/projects") {
+      return [200, { data: [{ id: "fake-project", name: "fake" }] }];
+    }
+
     if (path === "/api/public/v2/observations") {
       if (query.get("isRootObservation") !== "true") {
         return [400, { message: "this fake serves root observations only" }];

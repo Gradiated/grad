@@ -63,7 +63,8 @@ _, err := run.Download(ctx, "./sql-helper", grad.Extract())
 | Service | Key methods |
 | --- | --- |
 | `client.Datasets` | `Create`, `Get`, `List`, `Count`, `Push`, `PushFile`, `ImportFile`, `FromHF`, `FromBenchmark`, `Records`, `Render`, `Score`, `Filter` |
-| `client.Sources` / `Secrets` | `Create`, `Get`, `List`, `Update`, `Sync`, `Delete` / `Set`, `Get`, `List`, `Delete` |
+| `client.Integrations` | `Create`, `Get`, `List`, `Update`, `Delete`, `Test` |
+| `client.Sources` | `Create`, `Get`, `List`, `Update`, `Sync`, `Delete` |
 | `client.Imports` | `Get`, `List`, `Wait` |
 | `client.Runs` | `Plan`, `Create`, `Get`, `List`, `Counts`, `Cancel`, `Resume`, `Events`, `Metrics`, `Checkpoints`, `Wait` |
 | `client.Checkpoints` | `Get`, `Update`, `Promote` |
@@ -74,6 +75,25 @@ _, err := run.Download(ctx, "./sql-helper", grad.Extract())
 | `client.Keys` / `Models` | `Create`, `Get`, `List`, `Revoke` / `List`, `Get` |
 | `client.API` | Low-level generated client (one method per OpenAPI operation) |
 
+- **Integrations:** connect a provider once, then use it from sources, HF imports and loggers. Credentials are write-only.
+
+  ```go
+  lf, err := client.Integrations.Create(ctx, grad.IntegrationParams{
+  	Provider:    "langfuse",
+  	Credentials: grad.Credentials{PublicKey: os.Getenv("LANGFUSE_PUBLIC_KEY"), SecretKey: os.Getenv("LANGFUSE_SECRET_KEY")},
+  })
+  err = lf.Test(ctx) // lf.Status: "ok" or "failing" (lf.LastError)
+  src, err := dataset.AddSource(ctx, grad.SourceParams{
+  	Integration: lf, // optional when it's the workspace's only Langfuse integration
+  	Filters:     map[string]any{"tags": []string{"prod"}, "has_feedback": true},
+  	Schedule:    "*/15 * * * *",
+  })
+  // HF imports and loggers take an integration too:
+  // grad.HFOptions{Integration: grad.IntegrationName("hf")}, grad.WandB("rl", "wandb", "").
+  _, err = client.Integrations.Update(ctx, "langfuse", grad.IntegrationUpdate{Credentials: &grad.Credentials{SecretKey: newKey}})
+  ```
+
+  Deleting an integration in use is a `*grad.ConflictError`; `grad.IntegrationUsageOf(err)` lists what uses it. Leaving out the integration where several of the provider exist is a `*grad.ValidationError` `integration_ambiguous`; `grad.IntegrationChoicesOf(err)` lists them.
 - **Recipes:** `SFTRecipe`, `DPORecipe`, `RouterRecipe`, `DecisionModelRecipe`, `CartridgeRecipe`, `EmbeddingRecipe`, `DistillRecipe`, `RewardModelRecipe`, and `RawRecipe`. Shared options live on embedded `grad.Common` (e.g. `grad.DPORecipe{Common: grad.Common{Model: sft.Artifact.Ref()}, Beta: 0.3}`).
 - **Streaming & pagination:** list endpoints return `iter.Seq2[T, error]` (drain with `grad.Collect`). `run.Events(ctx, grad.EventsOptions{Follow: true})` yields typed `grad.RunEvent` values (`EventPhase`, `EventMetric`, `EventCheckpoint`, `EventAttempt`, `EventWarning`, `EventLog`, `EventCompleted`) with automatic `Last-Event-ID` reconnects.
 - **Waits:** `Wait(ctx, opts...)` supports `WithWaitTimeout`, `WithOnStatus`, `WithOnMetric`, `WithOnEvent`, and `WithRubric`.

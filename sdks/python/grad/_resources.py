@@ -17,7 +17,7 @@ import typing
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
@@ -65,7 +65,7 @@ from ._models import (
     Run,
     RunEvent,
     run_event_from_api,
-    SecretRef,
+    Integration,
     Source,
     UsageRecord,
     UsageSummary,
@@ -77,7 +77,7 @@ from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX, ArtifactDownloadUrl,
 from ._transport import SSEDecoder, iter_sse, quote_path_param
 from .recipes import _thinking
 from .records import Trajectory
-from .sources import UNSET, provider_body, secret_name
+from .sources import UNSET, integration_name, provider_body
 from .rubrics import model_ref
 
 if TYPE_CHECKING:
@@ -338,14 +338,15 @@ class Datasets(_Resource):
         limit: int | None = None,
         name: str | None = None,
         connector: str = "auto",
-        secret: Any = None,
+        integration: Any = None,
         wait: bool = True,
         timeout: float | None = None,
     ) -> Dataset:
         """Import a Hugging Face dataset server-side (nothing is downloaded locally).
 
-        For gated or private datasets pass ``secret=client.secrets.get("hf-token")``: the worker
-        receives the token from the workspace secret store, never from this process.
+        Gated or private datasets use a Hugging Face integration (``integration="hf"``; default:
+        the workspace's only one, else public access): the worker receives its token from the
+        server, never from this process.
 
         Common column shorthands (``messages=``, ``prompt=``, ``completion=``, ``answer=``,
         ``chosen=``/``rejected=``, ``query=``/``positive=``) and the full ``columns={...}`` mapping
@@ -381,9 +382,9 @@ class Datasets(_Resource):
             keep_extra_metadata=keep_extra_metadata,
             limit=limit,
         )
-        token = secret_name(secret)
-        if token is not None:
-            source["secret"] = token
+        hf = integration_name(integration)
+        if hf is not None:
+            source["integration"] = hf
         ds_name = h.check_slug(name or h.hf_dataset_name(repo, split, cfg), "dataset name")
         job = ImportJob.from_api(
             self._wire.create_dataset_import(ds_name, {"source": source, "connector": h.check_connector(connector)}),
@@ -602,36 +603,80 @@ def _statuses(value: str | Iterable[str] | None) -> str | None:
     return joined or None
 
 
-class Secrets(_Resource):
-    """Workspace secrets (provider keys, HF tokens). Values are write-only."""
+_CREDENTIAL_FIELDS = ("public_key", "secret_key", "api_key", "personal_api_key", "token")
 
-    def set(self, name: str, value: str, *, allowed_hosts: Sequence[str] | None = None) -> SecretRef:
-        """Create or replace a secret. The value is encrypted at rest and never returned.
 
-        ``allowed_hosts`` are the only hosts the server will send the value to (a source's
-        host, ``huggingface.co`` for HF imports, a logger's host). Leave it out for the
-        public provider hosts; a secret for a self-hosted tool must name its host.
-        """
+def _credentials(credentials: Mapping[str, Any]) -> dict[str, str]:
+    """Credentials on the wire: the provider's fields (``public_key``, ``secret_key``, ``api_key``,
+    ``personal_api_key``, ``token``), non-empty strings."""
+    if not isinstance(credentials, Mapping):
+        raise TypeError("credentials must be a mapping such as {'public_key': ..., 'secret_key': ...}.")
+    out: dict[str, str] = {}
+    for key, value in credentials.items():
+        if key not in _CREDENTIAL_FIELDS:
+            raise ValueError(f"Unknown credential field {key!r}; the fields are {', '.join(_CREDENTIAL_FIELDS)}.")
         if not isinstance(value, str) or not value:
-            raise ValueError("A secret value must be a non-empty string.")
-        body: dict[str, Any] = {"name": h.check_slug(name, "secret name"), "value": value}
-        if allowed_hosts is not None:
-            if isinstance(allowed_hosts, str):
-                raise TypeError("allowed_hosts must be a list of hosts, not a string.")
-            body["allowed_hosts"] = [str(host) for host in allowed_hosts]
-        return SecretRef.from_api(self._wire.set_secret(body), self._client)
+            raise ValueError(f"Credential {key!r} must be a non-empty string.")
+        out[key] = value
+    return out
 
-    def get(self, name: str) -> SecretRef:
-        """A reference to pass as ``secret=`` (checks that the secret exists; no value)."""
-        return SecretRef.from_api(self._wire.get_secret(h.check_slug(name, "secret name")), self._client)
 
-    def list(self, *, limit: int | None = None) -> Page[SecretRef]:
-        """Secret names and metadata, newest first."""
-        return self._page(SecretRef, lambda cursor: self._wire.list_secrets(limit=limit, cursor=cursor))
+def _integration_slug(integration: Any) -> str:
+    return h.check_slug(integration_name(integration) or "", "integration name")
 
-    def delete(self, name: Any) -> None:
-        """Delete a secret (409 ConflictError while a source uses it)."""
-        self._wire.delete_secret(h.check_slug(secret_name(name) or "", "secret name"))
+
+class Integrations(_Resource):
+    """Connections to providers (Langfuse, LangSmith, Braintrust, PostHog, Phoenix, Hugging Face,
+    W&B, MLflow) that sources, HF imports and training loggers use. Credentials are write-only."""
+
+    def create(
+        self,
+        provider: str,
+        *,
+        name: str | None = None,
+        host: str | None = None,
+        credentials: Mapping[str, Any] | None = None,
+    ) -> Integration:
+        """Connect a provider. ``credentials``: Langfuse ``public_key`` + ``secret_key``; LangSmith,
+        Braintrust and W&B ``api_key``; PostHog ``personal_api_key``; Phoenix ``api_key``
+        (optional); Hugging Face ``token``; MLflow ``token`` (optional). ``host`` defaults to the
+        provider's public host (required for Phoenix and MLflow); ``name`` to the provider
+        (``langfuse``, then ``langfuse-2``, ...). It starts ``untested``: call ``.test()``."""
+        body: dict[str, Any] = {"provider": provider}
+        if name is not None:
+            body["name"] = h.check_slug(name, "integration name")
+        if host is not None:
+            body["host"] = host
+        if credentials is not None:
+            body["credentials"] = _credentials(credentials)
+        return Integration.from_api(self._wire.create_integration(body), self._client)
+
+    def get(self, integration: Any) -> Integration:
+        """An integration (never its credentials)."""
+        return Integration.from_api(self._wire.get_integration(_integration_slug(integration)), self._client)
+
+    def list(self, *, provider: str | None = None, limit: int | None = None) -> Page[Integration]:
+        """Integrations, optionally of one provider."""
+        return self._page(Integration, lambda cursor: self._wire.list_integrations(limit=limit, cursor=cursor, provider=cast(Any, provider)))
+
+    def update(self, integration: Any, *, host: Any = UNSET, credentials: Mapping[str, Any] | None = None) -> Integration:
+        """Rotate credentials (fields left out keep their value: ``credentials={"secret_key": ...}``
+        rotates a Langfuse secret key) or change the host (``None``: the provider's public host;
+        a host change needs every credential again). Paused sources that use it resume."""
+        body: dict[str, Any] = {}
+        if host is not UNSET:
+            body["host"] = host
+        if credentials is not None:
+            body["credentials"] = _credentials(credentials)
+        return Integration.from_api(self._wire.update_integration(_integration_slug(integration), body), self._client)
+
+    def delete(self, integration: Any) -> None:
+        """Delete an integration (409 :class:`grad.ConflictError` with ``used_by`` while anything uses it)."""
+        self._wire.delete_integration(_integration_slug(integration))
+
+    def test(self, integration: Any) -> Integration:
+        """Test the connection; returns the integration with its new ``status``."""
+        return Integration.from_api(self._wire.test_integration(_integration_slug(integration)), self._client)
 
 
 class Sources(_Resource):
@@ -643,8 +688,11 @@ class Sources(_Resource):
     def create(
         self,
         dataset: Any,
-        provider: Any,
+        provider: Any = None,
         *,
+        integration: Any = None,
+        project: str | None = None,
+        filters: Mapping[str, Any] | None = None,
         schedule: str | None = None,
         sample_rate: float | None = None,
         max_records_per_sync: int | None = None,
@@ -652,13 +700,15 @@ class Sources(_Resource):
         version_interval: int | None = None,
         idempotency_key: str | None = None,
     ) -> Source:
-        """Connect ``provider`` (``grad.sources.Langfuse(..., filters={...})``, ...) to
-        ``dataset`` (created if missing). ``schedule`` is a five-field UTC cron, so it fires at
+        """Sync ``integration`` (an Integration or its name; its provider, host and credentials
+        apply) into ``dataset`` (created if missing), or pick by ``provider``
+        (``grad.sources.Langfuse(...)``: the workspace's only integration of it). ``project`` and
+        ``filters`` merge over the provider's. ``schedule`` is a five-field UTC cron, so it fires at
         most once a minute. ``sample_rate`` (0-1] keeps that share of traces, chosen by trace id;
         ``max_records_per_sync`` / ``max_records_per_day`` cap the new traces taken.
         ``version_interval`` (seconds, default 900; 0: every sync) is how often scheduled syncs
         commit a dataset version; manual and full syncs always do."""
-        body: dict[str, Any] = {"provider": provider_body(provider)}
+        body: dict[str, Any] = {"provider": provider_body(provider, integration=integration, project=project, filters=filters)}
         for key, value in (
             ("schedule", schedule),
             ("sample_rate", sample_rate),
@@ -1193,21 +1243,22 @@ class Artifacts(_Resource):
         format: str = "peft_lora",
         name: str | None = None,
         revision: str | None = None,
-        secret: str | None = None,
+        integration: Any = None,
         idempotency_key: str | None = None,
     ) -> ArtifactImport:
         """Import weights from the Hugging Face Hub (``hf://owner/name[@revision]``); ``.wait()`` returns the artifact.
 
         The same checks as :meth:`upload`; the artifact pins the commit it imported
-        (``provenance.uri``). ``secret`` names a workspace secret holding an HF token for
-        gated or private repos. ``name`` defaults to the repo's name.
+        (``provenance.uri``). ``integration`` names the Hugging Face integration whose token reads
+        gated or private repos (default: the workspace's only one). ``name`` defaults to the repo's name.
         """
         repo, rev = h.parse_hf_uri(uri, revision)
         source: dict[str, Any] = {"kind": "hf", "repo": repo}
         if rev is not None:
             source["revision"] = rev
-        if secret is not None:
-            source["secret"] = secret_name(secret)
+        hf = integration_name(integration)
+        if hf is not None:
+            source["integration"] = hf
         body: dict[str, Any] = {"source": source, "base_model": model_ref(base), "format": h.check_artifact_format(format)}
         if name is not None:
             body["name"] = h.check_slug(name, "artifact name")

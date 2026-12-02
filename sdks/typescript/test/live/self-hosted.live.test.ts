@@ -203,15 +203,17 @@ describe.skipIf(skip !== undefined)("live: self-hosted with the reference worker
   it("plans checkpoint evals and loggers", async () => {
     await grad.datasets.push("ts-holdout", [{ messages: [{ role: "user", content: "Reset?" }, { role: "assistant", content: "Settings." }] }]);
     await grad.datasets.push("ts-train", [{ messages: [{ role: "user", content: "Reset?" }, { role: "assistant", content: "Settings." }] }]);
+    const wandb = await grad.integrations.create({ provider: "wandb", name: "ts-wandb", credentials: { apiKey: "fake-wandb-key-for-tests" } });
     const plan = await grad.runs.plan({
       dataset: "ts-train",
       name: "tracked",
-      recipe: recipes.sft({ model: "test/tiny-qwen3", evals: ["ts-holdout"], loggers: [loggers.wandb({ project: "p", secret: "wandb-key" })] }),
+      recipe: recipes.sft({ model: "test/tiny-qwen3", evals: ["ts-holdout"], loggers: [loggers.wandb({ project: "p", integration: wandb })] }),
     });
     expect(plan.resolvedConfig.checkpointEvals).toEqual([
       { name: "ts-holdout", dataset: "ts-holdout", datasetVersion: 1, rubric: [{ name: "non_empty", kind: "validator", weight: 1, validator: "non_empty" }], limit: null },
     ]);
-    expect(plan.warnings.join("\n")).toContain("wandb-key");
+    expect(plan.resolvedConfig.loggers?.[0]).toMatchObject({ kind: "wandb", integration: "ts-wandb" });
+    await wandb.delete();
   });
 
   it("queues a pinned benchmark import", async () => {

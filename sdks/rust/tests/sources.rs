@@ -1,4 +1,4 @@
-//! Secrets and observability sources against an in-process mock server.
+//! Integrations and observability sources against an in-process mock server.
 
 mod support;
 
@@ -31,71 +31,245 @@ fn job() -> Value {
            "source": {"kind": "provider", "source_id": "src_01J9X", "full": false}})
 }
 
+fn problem_with(status: u16, code: &str, extra: Value) -> Reply {
+    let mut body = json!({"type": "about:blank", "title": "x", "status": status, "code": code,
+                          "detail": format!("{code} detail"), "request_id": "req_mock"});
+    for (k, v) in extra.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    Reply::json(status, body)
+}
+
 #[tokio::test]
-async fn secrets_set_get_list_delete() {
+async fn integrations_create_test_update_list_delete() {
     let fx = fixture();
-    let secret = fx["responses"]["secret"].clone();
+    let integration = fx["responses"]["integration"].clone();
+    let used_by = integration["used_by"].clone();
     let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
-        ("POST", "/v1/secrets") | ("GET", "/v1/secrets/langfuse-prod") => {
-            Reply::json(200, secret.clone())
-        }
-        ("GET", "/v1/secrets") => {
-            Reply::json(200, json!({"data": [secret.clone()], "next_cursor": null}))
-        }
-        ("DELETE", "/v1/secrets/langfuse-prod") => Reply::bytes(204, vec![], vec![]),
-        ("DELETE", "/v1/secrets/used") => Reply::problem(409, "secret_in_use", "used by src_1"),
-        _ => Reply::problem(501, "secrets_unavailable", "Set GRAD_SECRETS_KEY."),
+        ("POST", "/v1/integrations") => Reply::json(201, integration.clone()),
+        ("GET", "/v1/integrations/langfuse-prod")
+        | ("PATCH", "/v1/integrations/langfuse-prod")
+        | ("POST", "/v1/integrations/langfuse-prod/test") => Reply::json(200, integration.clone()),
+        ("GET", "/v1/integrations") => Reply::json(
+            200,
+            json!({"data": [integration.clone()], "next_cursor": null}),
+        ),
+        ("DELETE", "/v1/integrations/unused") => Reply::bytes(204, vec![], vec![]),
+        ("DELETE", "/v1/integrations/langfuse-prod") => problem_with(
+            409,
+            "integration_in_use",
+            json!({"used_by": used_by.clone()}),
+        ),
+        _ => Reply::problem(404, "integration_not_found", "no such integration"),
     });
     let c = client(&srv.url);
 
-    let r = c.secrets().set("langfuse-prod", "pk:sk").await.unwrap();
-    assert_eq!(r.name, "langfuse-prod");
-    let sent = srv.last("POST", "/v1/secrets").unwrap();
+    let lf = c
+        .integrations()
+        .create(
+            &CreateIntegration::new("langfuse")
+                .name("langfuse-prod")
+                .host("https://cloud.langfuse.com")
+                .credentials(Credentials::langfuse("pk-lf-fake", "sk-lf-fake")),
+        )
+        .await
+        .unwrap();
     assert_eq!(
-        sent.json(),
-        json!({"name": "langfuse-prod", "value": "pk:sk"})
+        (lf.name.as_str(), lf.provider.as_str()),
+        ("langfuse-prod", "langfuse")
     );
-    assert_eq!(sent.header("idempotency-key").unwrap().len(), 36);
-
-    assert_eq!(c.secrets().get("langfuse-prod").await.unwrap(), r);
-    assert_eq!(c.secrets().list_all().await.unwrap(), vec![r.clone()]);
     assert_eq!(
-        c.secrets()
-            .list(&ListParams::default())
+        srv.last("POST", "/v1/integrations").unwrap().json(),
+        json!({"provider": "langfuse", "name": "langfuse-prod", "host": "https://cloud.langfuse.com",
+               "credentials": {"public_key": "pk-lf-fake", "secret_key": "sk-lf-fake"}})
+    );
+    c.integrations()
+        .create(&CreateIntegration::new("mlflow").host("https://mlflow.internal"))
+        .await
+        .unwrap();
+    assert_eq!(
+        srv.last("POST", "/v1/integrations").unwrap().json(),
+        json!({"provider": "mlflow", "host": "https://mlflow.internal"})
+    );
+    assert_eq!(
+        c.integrations()
+            .create(&CreateIntegration::default())
+            .await
+            .unwrap_err()
+            .code(),
+        "invalid_input"
+    );
+
+    let tested = c.integrations().test(&lf).await.unwrap();
+    assert_eq!(tested.status, "failing");
+    assert!(tested.last_error.is_some());
+    assert_eq!(srv.count("POST", "/v1/integrations/langfuse-prod/test"), 1);
+
+    // Rotation sends only the fields given; a reset host is an explicit null.
+    c.integrations()
+        .update(
+            "langfuse-prod",
+            &IntegrationUpdate::credentials(Credentials {
+                secret_key: Some("sk-lf-new".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        srv.last("PATCH", "/v1/integrations/langfuse-prod")
+            .unwrap()
+            .json(),
+        json!({"credentials": {"secret_key": "sk-lf-new"}})
+    );
+    c.integrations()
+        .update(
+            &lf,
+            &IntegrationUpdate {
+                host: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        srv.last("PATCH", "/v1/integrations/langfuse-prod")
+            .unwrap()
+            .json(),
+        json!({"host": null})
+    );
+
+    assert_eq!(c.integrations().get("langfuse-prod").await.unwrap(), lf);
+    assert_eq!(
+        c.integrations().list_all(Some("langfuse")).await.unwrap(),
+        vec![lf.clone()]
+    );
+    assert!(srv
+        .last("GET", "/v1/integrations")
+        .unwrap()
+        .query()
+        .contains("provider=langfuse"));
+    assert_eq!(
+        c.integrations()
+            .list(None, &ListParams::default())
             .await
             .unwrap()
             .data
             .len(),
         1
     );
-    c.secrets().delete(&r).await.unwrap();
-    assert_eq!(srv.count("DELETE", "/v1/secrets/langfuse-prod"), 1);
+    assert!(!srv
+        .last("GET", "/v1/integrations")
+        .unwrap()
+        .query()
+        .contains("provider"));
 
-    let e = c.secrets().delete("used").await.unwrap_err();
+    c.integrations().delete("unused").await.unwrap();
+    let e = c.integrations().delete(&lf).await.unwrap_err();
     assert!(matches!(e, Error::Conflict(_)), "{:?}", e);
-    assert!(matches!(
-        c.secrets().set("x", "").await.unwrap_err(),
-        Error::InvalidInput(_)
-    ));
-    assert!(matches!(
-        c.secrets().get("..").await.unwrap_err(),
-        Error::InvalidInput(_)
-    ));
-    let e = c.secrets().get("other").await.unwrap_err();
-    assert!(matches!(e, Error::FeatureUnavailable(_)), "{:?}", e);
-    assert_eq!(e.code(), "secrets_unavailable");
-    assert!(!e.is_transient());
+    assert_eq!(e.code(), "integration_in_use");
+    let usage = e.used_by().unwrap();
+    assert_eq!(usage.count, 2);
+    assert_eq!(usage.sources[0].dataset, "support-prod");
+    assert_eq!(usage.runs[0].name, "support-sft");
+    assert!(e.integration_choices().is_none());
+
+    let e = c.integrations().get("other").await.unwrap_err();
+    assert!(matches!(e, Error::NotFound(_)), "{:?}", e);
+    assert!(e.used_by().is_none());
+    assert!(c.integrations().get("..").await.is_err());
+}
+
+#[test]
+fn credentials_never_print() {
+    let creds = Credentials::langfuse("pk-lf-visible", "sk-lf-hidden-value");
+    let dbg = format!(
+        "{:?}",
+        CreateIntegration::new("langfuse").credentials(creds)
+    );
+    assert!(
+        !dbg.contains("sk-lf-hidden-value") && !dbg.contains("pk-lf-visible"),
+        "{dbg}"
+    );
+    assert!(dbg.contains("[REDACTED]"), "{dbg}");
+    for (creds, key) in [
+        (Credentials::api_key("k"), "api_key"),
+        (Credentials::personal_api_key("k"), "personal_api_key"),
+        (Credentials::token("k"), "token"),
+    ] {
+        assert_eq!(serde_json::to_value(creds).unwrap(), json!({ key: "k" }));
+    }
+}
+
+#[tokio::test]
+async fn sources_default_to_the_only_integration_and_list_choices_when_ambiguous() {
+    let fx = fixture();
+    let source = fx["responses"]["source"].clone();
+    let srv = MockServer::start(move |r| match r.path() {
+        "/v1/datasets/one/sources" => Reply::json(201, source.clone()),
+        "/v1/datasets/many/sources" => problem_with(
+            422,
+            "integration_ambiguous",
+            json!({"integrations": ["langfuse", "langfuse-2"]}),
+        ),
+        _ => Reply::problem(422, "integration_required", "connect langfuse first"),
+    });
+    let c = client(&srv.url);
+
+    // One integration of the provider: nothing names it, the server picks it.
+    c.sources()
+        .create("one", &SourceProvider::langfuse(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        srv.last("POST", "/v1/datasets/one/sources").unwrap().json(),
+        json!({"provider": {"kind": "langfuse"}})
+    );
+
+    let e = c
+        .sources()
+        .create("many", &SourceProvider::langfuse(), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Validation(_)), "{:?}", e);
+    assert_eq!(e.code(), "integration_ambiguous");
+    assert_eq!(
+        e.integration_choices().unwrap(),
+        vec!["langfuse".to_string(), "langfuse-2".to_string()]
+    );
+
+    let e = c
+        .sources()
+        .create("none", &SourceProvider::langsmith(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "integration_required");
+    assert!(e.integration_choices().is_none());
+
+    // Neither an integration nor a kind is refused before any request.
+    let before = srv.requests().len();
+    let e = c
+        .sources()
+        .create("one", &SourceProvider::default(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "invalid_input");
+    assert_eq!(srv.requests().len(), before);
 }
 
 #[test]
 fn providers_serialise_names_projects_and_filters() {
     let p = SourceProvider::braintrust()
-        .host("https://api.braintrust.dev")
-        .secret(SecretRef::named("bt"))
+        .integration(Integration::named("bt"))
         .project("support-bot");
     assert_eq!(
         serde_json::to_value(&p).unwrap(),
-        json!({"kind": "braintrust", "host": "https://api.braintrust.dev", "secret": "bt", "project": "support-bot"})
+        json!({"kind": "braintrust", "integration": "bt", "project": "support-bot"})
+    );
+    assert_eq!(
+        serde_json::to_value(SourceProvider::from_integration("lf").filter("has_feedback", true))
+            .unwrap(),
+        json!({"integration": "lf", "filters": {"has_feedback": true}})
     );
     let names = [
         SourceProvider::langfuse(),
@@ -110,13 +284,13 @@ fn providers_serialise_names_projects_and_filters() {
         ["langfuse", "langsmith", "posthog", "phoenix", "gradiated"]
     );
     assert_eq!(
-        serde_json::to_value(SourceProvider::langsmith().secret("ls")).unwrap(),
-        json!({"kind": "langsmith", "secret": "ls"})
+        serde_json::to_value(SourceProvider::langsmith().integration("ls")).unwrap(),
+        json!({"kind": "langsmith", "integration": "ls"})
     );
     assert_eq!(
         serde_json::to_value(
             SourceProvider::posthog()
-                .secret(String::from("ph"))
+                .integration(String::from("ph"))
                 .filter("event", "$ai_generation")
         )
         .unwrap()["filters"],
@@ -154,9 +328,8 @@ async fn sources_create_list_sync_remove() {
     });
     let c = client(&srv.url);
 
-    let provider = SourceProvider::langfuse()
-        .host("https://cloud.langfuse.com")
-        .secret("langfuse-prod");
+    let provider =
+        SourceProvider::from_integration("langfuse-prod").filter("tags", json!(["prod"]));
     let s = c
         .datasets()
         .add_source("support-prod", &provider, Some("*/15 * * * *"))
@@ -166,6 +339,7 @@ async fn sources_create_list_sync_remove() {
         (s.id.as_str(), s.provider.kind.as_str()),
         ("src_01J9X", "langfuse")
     );
+    assert_eq!(s.provider.integration.as_deref(), Some("langfuse-prod"));
     assert_eq!(
         s.last_sync.as_ref().unwrap().status,
         ImportStatus::Completed
@@ -174,7 +348,7 @@ async fn sources_create_list_sync_remove() {
         srv.last("POST", "/v1/datasets/support-prod/sources")
             .unwrap()
             .json(),
-        json!({"provider": {"kind": "langfuse", "host": "https://cloud.langfuse.com", "secret": "langfuse-prod"},
+        json!({"provider": {"integration": "langfuse-prod", "filters": {"tags": ["prod"]}},
                "schedule": "*/15 * * * *"})
     );
 
@@ -230,7 +404,7 @@ async fn sources_create_list_sync_remove() {
 #[tokio::test]
 async fn source_pagers_stop_on_a_repeated_cursor() {
     let srv = MockServer::start(|r| match r.path() {
-        "/v1/sources" | "/v1/secrets" => Reply::json(
+        "/v1/sources" | "/v1/integrations" => Reply::json(
             200,
             json!({"data": [{"id": "src_1", "name": "a"}], "next_cursor": "same"}),
         ),
@@ -239,7 +413,7 @@ async fn source_pagers_stop_on_a_repeated_cursor() {
     let c = client(&srv.url);
     for e in [
         c.sources().list_all(Some("d")).await.unwrap_err(),
-        c.secrets().list_all().await.unwrap_err(),
+        c.integrations().list_all(None).await.unwrap_err(),
     ] {
         assert_eq!(e.code(), "pagination_loop", "{:?}", e);
     }
@@ -247,13 +421,13 @@ async fn source_pagers_stop_on_a_repeated_cursor() {
 }
 
 #[tokio::test]
-async fn from_hf_with_a_secret_sends_the_name_only() {
+async fn from_hf_sends_the_integration_name_only() {
     let srv = MockServer::start(|_| Reply::json(202, job()));
     let c = client(&srv.url);
     let source = ImportSource {
         kind: ImportSourceKind::Hf,
         repo: Some("org/gated".into()),
-        secret: Some(SecretRef::named("hf-token").secret_name()),
+        integration: Some(Integration::named("hf").integration_name()),
         ..Default::default()
     };
     c.datasets().from_hf("gated", source, None).await.unwrap();
@@ -261,8 +435,22 @@ async fn from_hf_with_a_secret_sends_the_name_only() {
         .last("POST", "/v1/datasets/gated/imports")
         .unwrap()
         .json();
-    assert_eq!(sent["source"]["secret"], json!("hf-token"));
+    assert_eq!(sent["source"]["integration"], json!("hf"));
     assert_eq!(sent["source"]["repo"], json!("org/gated"));
+
+    // Without one, nothing is sent: the server uses the only huggingface integration, or
+    // public access.
+    let public = ImportSource {
+        kind: ImportSourceKind::Hf,
+        repo: Some("org/public".into()),
+        ..Default::default()
+    };
+    c.datasets().from_hf("public", public, None).await.unwrap();
+    let sent = srv
+        .last("POST", "/v1/datasets/public/imports")
+        .unwrap()
+        .json();
+    assert!(sent["source"].get("integration").is_none(), "{sent}");
 }
 
 #[tokio::test]

@@ -12,7 +12,7 @@ interface RetryCase {
   expect: { attempts: number; error: string | null; sleeps_ms?: number[] };
 }
 
-const ROUTES = { GET: "/v1/datasets", POST: "/v1/datasets", DELETE: "/v1/secrets/s" } as const;
+const ROUTES = { GET: "/v1/datasets", POST: "/v1/datasets", DELETE: "/v1/integrations/s" } as const;
 const SUCCESS = { GET: { data: [], next_cursor: null }, POST: wire("dataset.json"), DELETE: undefined } as const;
 
 describe("retry policy (tests/fixtures/wire/retries.json)", () => {
@@ -28,7 +28,7 @@ describe("retry policy (tests/fixtures/wire/retries.json)", () => {
       const call = {
         GET: () => grad.datasets.list().pages().next(),
         POST: () => grad.datasets.create("d"),
-        DELETE: () => grad.secrets.delete("s"),
+        DELETE: () => grad.integrations.delete("s"),
       }[c.method];
       const outcome = await call().then(
         () => undefined,

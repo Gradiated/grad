@@ -649,47 +649,46 @@ class LoggerSpec:
         return {"kind": self.kind, **{k: v for k, v in self.options.items() if v is not None}}
 
 
-def _secret_name(secret: Any) -> str | None:
-    """A workspace secret given by name or as a ``client.secrets.get(...)`` object."""
-    if secret is None:
+def _integration_name(integration: Any) -> str | None:
+    """An integration given by name or as an :class:`grad.Integration`."""
+    if integration is None:
         return None
-    name = getattr(secret, "name", secret)
+    name = getattr(integration, "name", integration)
     if not isinstance(name, str) or not name:
-        raise TypeError("secret= takes the name of a workspace secret (or client.secrets.get(name)).")
+        raise TypeError("integration= takes an integration name (or a grad.Integration).")
     return name
 
 
 class loggers:
-    """Experiment trackers. Keys come from workspace secrets; a tracker that fails is reported
-    in the worker log and dropped, and never fails the run."""
+    """Experiment trackers. The host and key come from an integration (default: the workspace's
+    only one of that provider); a tracker that fails is reported in the worker log and dropped,
+    and never fails the run."""
 
     @staticmethod
     def WandB(
         project: str,
         *,
-        secret: Any,
+        integration: Any = None,
         entity: str | None = None,
         run_name: str | None = None,
-        host: str | None = None,
     ) -> LoggerSpec:
-        """Weights & Biases; ``secret`` names the workspace secret holding the API key."""
+        """Weights & Biases, through a ``wandb`` integration (its API key and host)."""
         return LoggerSpec(
             kind="wandb",
-            options={"project": project, "secret": _secret_name(secret), "entity": entity, "run_name": run_name, "host": host},
+            options={"project": project, "integration": _integration_name(integration), "entity": entity, "run_name": run_name},
         )
 
     @staticmethod
     def MLflow(
-        tracking_uri: str,
         *,
         experiment: str | None = None,
-        secret: Any = None,
+        integration: Any = None,
         run_name: str | None = None,
     ) -> LoggerSpec:
-        """MLflow; ``secret`` names a workspace secret with a bearer token, if the server needs one."""
+        """MLflow, through an ``mlflow`` integration (its tracking URI and optional token)."""
         return LoggerSpec(
             kind="mlflow",
-            options={"tracking_uri": tracking_uri, "experiment": experiment, "secret": _secret_name(secret), "run_name": run_name},
+            options={"experiment": experiment, "integration": _integration_name(integration), "run_name": run_name},
         )
 
 

@@ -340,9 +340,10 @@ impl Client {
     pub fn usage(&self) -> UsageLedger<'_> {
         UsageLedger { c: self }
     }
-    /// Workspace secrets (provider keys, HF tokens); values are write-only.
-    pub fn secrets(&self) -> Secrets<'_> {
-        Secrets { c: self }
+    /// Integrations: connections to Langfuse, Hugging Face, W&B, ... used by sources, HF
+    /// imports and loggers. Credentials are write-only.
+    pub fn integrations(&self) -> Integrations<'_> {
+        Integrations { c: self }
     }
     /// Observability sources that sync traces and feedback into datasets.
     pub fn sources(&self) -> Sources<'_> {

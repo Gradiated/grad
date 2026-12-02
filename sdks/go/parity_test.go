@@ -32,14 +32,14 @@ type parityFixture struct {
 		Query          map[string]string `json:"query"`
 	} `json:"requests"`
 	Responses struct {
-		Run      json.RawMessage `json:"run"`
-		Eval     json.RawMessage `json:"eval"`
-		EvalPlan json.RawMessage `json:"eval_plan"`
-		Scoring  json.RawMessage `json:"scoring"`
-		RunPlan  json.RawMessage `json:"run_plan"`
-		Source   json.RawMessage `json:"source"`
-		Secret   json.RawMessage `json:"secret"`
-		Usage    struct {
+		Run         json.RawMessage `json:"run"`
+		Eval        json.RawMessage `json:"eval"`
+		EvalPlan    json.RawMessage `json:"eval_plan"`
+		Scoring     json.RawMessage `json:"scoring"`
+		RunPlan     json.RawMessage `json:"run_plan"`
+		Source      json.RawMessage `json:"source"`
+		Integration json.RawMessage `json:"integration"`
+		Usage       struct {
 			Data []json.RawMessage `json:"data"`
 		} `json:"usage_page"`
 		UsageSummary   json.RawMessage `json:"usage_summary"`
@@ -154,7 +154,7 @@ func TestParityRequests(t *testing.T) {
 				Recipe: grad.SFTRecipe{Common: grad.Common{Model: "test/tiny-qwen3",
 					Evals: []grad.CheckpointEval{{Dataset: grad.DatasetName("gsm8k-200")},
 						{Dataset: grad.DatasetName("support-holdout"), Rubric: grad.Rubric{grad.Regex{Name: "starts_select", Pattern: "^SELECT", Weight: 1}}, Limit: 50, Name: "sql"}},
-					Loggers: []grad.Logger{grad.WandB("support", "wandb-key", ""), grad.MLflow("https://mlflow.internal", "sft", "")},
+					Loggers: []grad.Logger{grad.WandB("support", "wandb", ""), grad.MLflow("sft", "")},
 				}}})
 			return err
 		},
@@ -168,25 +168,37 @@ func TestParityRequests(t *testing.T) {
 		},
 		"import_artifact_hf": func() error {
 			_, err := c.Artifacts.FromHF(ctx, "hf://acme/support-lora@v2", grad.FromHFParams{Base: "test/tiny-qwen3", Name: "support-lora",
-				Secret: "hf-token", IdempotencyKey: "parity-artifact-import-key"})
+				Integration: grad.IntegrationName("hf"), IdempotencyKey: "parity-artifact-import-key"})
 			return err
 		},
 		"artifact_download_url": func() error {
 			_, err := c.Artifacts.DownloadURL(ctx, "support-sft@2026-11-27-1")
 			return err
 		},
-		"set_secret": func() error {
-			_, err := c.Secrets.Set(ctx, "langfuse-prod", "pk-lf-1:sk-lf-2")
+		"create_integration": func() error {
+			_, err := c.Integrations.Create(ctx, grad.IntegrationParams{Provider: "langfuse", Name: "langfuse-prod",
+				Credentials: grad.Credentials{PublicKey: "pk-lf-1", SecretKey: "sk-lf-2"}})
 			return err
 		},
-		"set_secret_hosts": func() error {
-			_, err := c.Secrets.Set(ctx, "langfuse-self", "pk-lf-1:sk-lf-2", "langfuse.internal:3000")
+		"create_integration_host": func() error {
+			_, err := c.Integrations.Create(ctx, grad.IntegrationParams{Provider: "mlflow", Name: "mlflow-internal", Host: "https://mlflow.internal"})
 			return err
+		},
+		"update_integration": func() error {
+			_, err := c.Integrations.Update(ctx, "langfuse-prod", grad.IntegrationUpdate{Credentials: &grad.Credentials{SecretKey: "sk-lf-3"}})
+			return err
+		},
+		"test_integration": func() error {
+			_, err := c.Integrations.Test(ctx, "langfuse-prod")
+			return err
+		},
+		"delete_integration": func() error {
+			return c.Integrations.Delete(ctx, "langfuse-old")
 		},
 		"add_source": func() error {
-			secret := &grad.SecretRef{Secret: generated.Secret{Name: "langfuse-prod"}}
+			lf := &grad.Integration{Integration: generated.Integration{Name: "langfuse-prod"}}
 			_, err := c.Sources.Create(ctx, grad.DatasetName("support-prod"), grad.SourceParams{
-				Provider:       grad.LangfuseSource{Host: "https://cloud.langfuse.com", Secret: secret},
+				Integration:    lf,
 				Schedule:       "*/15 * * * *",
 				IdempotencyKey: "parity-source-key",
 			})
@@ -202,7 +214,7 @@ func TestParityRequests(t *testing.T) {
 		"add_source_filtered": func() error {
 			tenMinutes := 600
 			_, err := c.Sources.Create(ctx, grad.DatasetName("support-prod"), grad.SourceParams{
-				Provider: grad.LangfuseSource{Secret: grad.SecretName("langfuse-prod"), Filters: map[string]any{
+				Provider: grad.LangfuseSource{Filters: map[string]any{
 					"environment": []any{"production"}, "min_score": map[string]any{"helpfulness": 0.8}}},
 				SampleRate:       0.1,
 				MaxRecordsPerDay: 100000,
@@ -330,7 +342,7 @@ func TestParityTypedResponses(t *testing.T) {
 	var scoring generated.EvalRun
 	var runPlan generated.PlanRunResponse
 	var source grad.Source
-	var secret grad.SecretRef
+	var integration grad.Integration
 	var artifact grad.Artifact
 	var artifactImport grad.ArtifactImport
 	if err := json.Unmarshal(p.Responses.Artifact, &artifact); err != nil {
@@ -347,7 +359,7 @@ func TestParityTypedResponses(t *testing.T) {
 	if err := json.Unmarshal(p.Responses.UsageSummary, &totals); err != nil {
 		t.Fatal(err)
 	}
-	for raw, into := range map[*json.RawMessage]any{&p.Responses.Run: &run, &p.Responses.Eval: &ev, &p.Responses.EvalPlan: &plan, &p.Responses.Scoring: &scoring, &p.Responses.Source: &source, &p.Responses.Secret: &secret, &p.Responses.RunPlan: &runPlan} {
+	for raw, into := range map[*json.RawMessage]any{&p.Responses.Run: &run, &p.Responses.Eval: &ev, &p.Responses.EvalPlan: &plan, &p.Responses.Scoring: &scoring, &p.Responses.Source: &source, &p.Responses.Integration: &integration, &p.Responses.RunPlan: &runPlan} {
 		if err := json.Unmarshal(*raw, into); err != nil {
 			t.Fatal(err)
 		}
@@ -396,7 +408,7 @@ func TestParityTypedResponses(t *testing.T) {
 		"run_plan.cost_breakdown.train_usd":                runPlan.CostBreakdown.TrainUSD,
 		"source.id":                                        source.ID,
 		"source.provider.kind":                             string(source.Provider.Kind),
-		"source.provider.secret":                           *source.Provider.Secret,
+		"source.provider.integration":                      *source.Provider.Integration,
 		"source.schedule":                                  *source.Schedule,
 		"source.sample_rate":                               source.SampleRate,
 		"source.max_records_per_day":                       float64(*source.MaxRecordsPerDay),
@@ -407,8 +419,12 @@ func TestParityTypedResponses(t *testing.T) {
 		"source.status":                                    string(source.Status),
 		"source.consecutive_failures":                      float64(source.ConsecutiveFailures),
 		"source.last_error":                                *source.LastError,
-		"secret.name":                                      secret.Name,
-		"secret.allowed_hosts[0]":                          secret.AllowedHosts[0],
+		"integration.name":                                 integration.Name,
+		"integration.provider":                             string(integration.Provider),
+		"integration.host":                                 integration.Host,
+		"integration.status":                               string(integration.Status),
+		"integration.used_by.count":                        float64(integration.UsedBy.Count),
+		"integration.used_by.sources[0].dataset":           integration.UsedBy.Sources[0].Dataset,
 		"usage[0].kind":                                    string(usage.Kind),
 		"usage[0].tokens_through":                          float64(usage.TokensThrough),
 		"usage[0].ref_name":                                *usage.RefName,

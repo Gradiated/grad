@@ -862,9 +862,9 @@ class ArtifactRegistryTests(unittest.TestCase):
                 "GET /v1/artifact-imports/imp_1": json_reply({**hf, "status": "running"}),
             }
         )
-        job = client.artifacts.from_hf("hf://acme/lora@main", base="test/tiny-qwen3", secret="hf-token")
+        job = client.artifacts.from_hf("hf://acme/lora@main", base="test/tiny-qwen3", integration="hf")
         self.assertEqual(job.source.repo, "acme/lora")
-        self.assertEqual(sender.sent[0].json["source"], {"kind": "hf", "repo": "acme/lora", "revision": "main", "secret": "hf-token"})
+        self.assertEqual(sender.sent[0].json["source"], {"kind": "hf", "repo": "acme/lora", "revision": "main", "integration": "hf"})
         client.artifacts.from_hf("acme/lora", base="test/tiny-qwen3", revision="v1", name="x")
         self.assertEqual(
             sender.sent[-1].json, {"source": {"kind": "hf", "repo": "acme/lora", "revision": "v1"}, "base_model": "test/tiny-qwen3", "format": "peft_lora", "name": "x"}

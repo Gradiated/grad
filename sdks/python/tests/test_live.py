@@ -279,23 +279,23 @@ class SelfHostedLiveTests(_LiveCase):
 
         mlflow_host, wandb_host = tracker("mlflow", mlflow), tracker("wandb", wandb)
         client = Grad()
-        client.secrets.set("wandb-key", "wandb-live-0123456789", allowed_hosts=[wandb_host])
-        client.secrets.set("mlflow-token", "mlflow-live-0123456789", allowed_hosts=[mlflow_host])
+        wandb_integration = client.integrations.create("wandb", name="wandb-live", host=f"http://{wandb_host}", credentials={"api_key": "wandb-live-0123456789"})
+        client.integrations.create("mlflow", name="mlflow-live", host=f"http://{mlflow_host}", credentials={"token": "mlflow-live-0123456789"})
         dataset = client.datasets.push("sql-sft-tracked", SQL_RECORDS * 10)
         holdout = client.datasets.push("sql-holdout-tracked", SQL_RECORDS)
         recipe = SFTRecipe(
             model=LLM,
             evals=[grad.EvalSpec(holdout, rubric=validators.Regex("SELECT"))],
             loggers=[
-                grad.loggers.MLflow(f"http://{mlflow_host}", experiment="sql", secret=client.secrets.get("mlflow-token")),
-                grad.loggers.WandB("sql-helper", secret=client.secrets.get("wandb-key"), host=f"http://{wandb_host}", run_name="tracked"),
+                grad.loggers.MLflow(experiment="sql", integration="mlflow-live"),
+                grad.loggers.WandB("sql-helper", integration=wandb_integration, run_name="tracked"),
             ],
         )
         run = client.runs.create(dataset=dataset, name="sql-tracked", recipe=recipe).wait(timeout=240)
         self.assertEqual(run.status, "completed", run.error)
         self.assertEqual(run.resolved_config["checkpoint_evals"][0]["dataset"], "sql-holdout-tracked")
-        # The secret names are in the run's config; their values never are.
-        self.assertEqual([lg.get("secret") for lg in run.resolved_config["loggers"]], ["mlflow-token", "wandb-key"])
+        # The integration names are in the run's config; their credentials never are.
+        self.assertEqual([lg.get("integration") for lg in run.resolved_config["loggers"]], ["mlflow-live", "wandb-live"])
         self.assertNotIn("live-0123456789", json.dumps(run.resolved_config))
         # The reference worker's checkpoints can't be served, so each checkpoint eval is recorded as failed.
         self.assertTrue(run.checkpoint_evals)

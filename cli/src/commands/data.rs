@@ -437,7 +437,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 columns,
                 metadata_columns,
                 keep_extra_metadata,
-                secret,
+                integration,
                 wait,
             } => {
                 let c = ctx.client().await?;
@@ -466,7 +466,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                     metadata_columns: (!meta_cols.is_empty()).then_some(meta_cols),
                     keep_extra_metadata: keep_extra_metadata.then_some(true),
                     limit,
-                    secret,
+                    integration,
                     ..Default::default()
                 };
                 let job = c.datasets().from_hf(&name, source, None).await?;

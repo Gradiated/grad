@@ -179,7 +179,7 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
         ArtifactsCmd::Import {
             uri,
             import,
-            secret,
+            integration,
         } => {
             let job = c
                 .artifacts()
@@ -190,7 +190,7 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
                         format: Some(import.format.clone()),
                         name: import.name.clone(),
                         revision: None,
-                        secret,
+                        integration,
                         idempotency_key: import.idempotency_key.clone(),
                     },
                 )

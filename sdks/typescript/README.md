@@ -43,6 +43,26 @@ const artifact = await grad.artifacts.upload("./my-lora", { base: "qwen/qwen3-8b
 const hfArtifact = await grad.artifacts.fromHf("hf://acme/support-lora@main", { base: "qwen/qwen3-8b" }).wait();
 ```
 
+## Integrations and sources
+
+Connect a provider once as an integration, then sync its traces into datasets (or use it for HF imports and training loggers). Credentials are write-only:
+
+```ts
+const lf = await grad.integrations.create({
+  provider: "langfuse",
+  credentials: { publicKey: process.env.LANGFUSE_PUBLIC_KEY!, secretKey: process.env.LANGFUSE_SECRET_KEY! },
+});
+await lf.test(); // lf.status: "ok" | "failing"
+
+const dataset = await grad.datasets.get("support-prod");
+await dataset.addSource({ integration: lf, filters: { tags: ["prod"], has_feedback: true }, schedule: "*/15 * * * *" });
+
+// Rotating credentials resumes every paused source that uses the integration.
+await grad.integrations.update("langfuse", { credentials: { secretKey: process.env.LANGFUSE_SECRET_KEY! } });
+```
+
+`integration` is optional when the workspace has exactly one integration of that provider. Deleting an integration that is in use fails with a `ConflictError` whose `usedBy` lists the sources, imports and runs.
+
 ## Following a run
 
 Stream typed lifecycle events with automatic `Last-Event-ID` reconnects (ends after `completed`), or pass callbacks to `run.wait()`:
@@ -65,7 +85,7 @@ await run.wait({
 | Area | Methods |
 | --- | --- |
 | Datasets | `grad.datasets.create/get/list/count/push/records/render/fromHf/fromBenchmark/score/filter`, `dataset.importFile(path).wait()` |
-| Sources & secrets | `grad.sources.create/get/list/update/sync/delete`, `grad.secrets.set/get/list/delete` |
+| Integrations & sources | `grad.integrations.create/get/list/update/test/delete`, `integration.test()`, `dataset.addSource({ integration })`, `grad.sources.create/get/list/update/sync/delete` |
 | Runs & checkpoints | `grad.runs.plan/create/get/list/counts/cancel/resume`, `run.wait()`, `run.events()`, `run.metrics()`, `run.checkpoints()`, `grad.checkpoints.get/update/promote` |
 | Recipes | `recipes.sft/dpo/router/decisionModel/cartridge/embedding/distill/rewardModel`, `rollouts`, `adapters`, `splits`, `Context` |
 | Artifacts | `grad.artifacts.get/list/stream/downloadUrl/upload/fromHf/listImports/getImport/waitImport`, `artifact.download(dest)` |
