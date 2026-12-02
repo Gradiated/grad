@@ -71,6 +71,8 @@ export interface ObjectStore {
   ): Promise<StoredObject>;
   /** Throws ObjectNotFoundError. */
   get(key: string): Promise<Uint8Array>;
+  /** Bytes [start, end) of an object; throws ObjectNotFoundError. */
+  getRange(key: string, start: number, end: number): Promise<Uint8Array>;
   /** Throws ObjectNotFoundError. */
   getStream(key: string): Promise<ReadableStream<Uint8Array>>;
   head(key: string): Promise<ObjectHead | null>;

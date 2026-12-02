@@ -9,6 +9,7 @@ import { SpanKind, withSpan } from "./tracing.js";
 const OPS = [
   "put",
   "get",
+  "getRange",
   "getStream",
   "head",
   "listOlder",

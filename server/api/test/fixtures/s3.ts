@@ -37,6 +37,7 @@ export const prefixedStore = (
       key,
     }),
     get: (key) => store.get(k(key)),
+    getRange: (key, start, end) => store.getRange(k(key), start, end),
     getStream: (key) => store.getStream(k(key)),
     head: (key) => store.head(k(key)),
     listOlder: async (key, before, limit, after) =>

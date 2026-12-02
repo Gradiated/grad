@@ -24,6 +24,8 @@ dependencies = [
   "jinja2==3.1.6",
   "boto3==1.44.12",
   "jsonschema==4.26.0",
+  "pyarrow==26.0.1",
+  "duckdb==1.5.6",
   "prometheus-client==0.26.0",
   "nvidia-ml-py==13.615.71",
 ]
