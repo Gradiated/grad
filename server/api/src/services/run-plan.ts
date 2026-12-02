@@ -1,3 +1,4 @@
+import type { DatasetVersion } from "../store/types.js";
 import {
   checkpointEvalsUnsupported,
   evalsOnCloud,
@@ -44,6 +45,25 @@ const sameNameWarning = (
   return `${active.length} runs named ${first?.name ?? ""} are already queued or running (${active.map((r) => r.id).join(", ")}); this starts another one.`;
 };
 
+/**
+ * The trainer merges a version into one local Parquet file (about its stored
+ * size, next to the downloaded files: twice it at the peak). A version past
+ * GRAD_TRAIN_MAX_DATASET_GB of stored size is refused at plan time instead of
+ * filling a worker's disk: a filtered or sampled view of it trains.
+ */
+const assertFitsTrainer = (
+  name: string,
+  version: Pick<DatasetVersion, "base" | "delta">,
+): void => {
+  const bytes = (version.base?.bytes ?? 0) + (version.delta?.bytes ?? 0);
+  const maxGb = Number(process.env.GRAD_TRAIN_MAX_DATASET_GB ?? 200);
+  if (bytes / 1e9 <= maxGb) return;
+  throw invalid(
+    "dataset_too_large_for_training",
+    `Dataset '${name}' is ${(bytes / 1e9).toFixed(1)} GB stored, over the ${maxGb} GB a trainer copies locally (GRAD_TRAIN_MAX_DATASET_GB). Train on a filtered or sampled view: dataset.filter(..., sample={"size": N}) or POST /v1/datasets/${name}/filter.`,
+  );
+};
+
 /** Base models up to this much GPU memory (an encoder) train fine on a CPU worker. */
 const CPU_TRAINABLE_GB = 4;
 
@@ -66,6 +86,7 @@ export const createRunPlanner = (
 
   const planFor = async (workspaceId: string, request: PlanRunRequest) => {
     const resolved = await datasets.resolve(workspaceId, request.dataset);
+    assertFitsTrainer(request.dataset, resolved.version);
     // A bounded sample of a big version: the plan never holds it all.
     const { records, total } = await datasets.sample(
       resolved.version,

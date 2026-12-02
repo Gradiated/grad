@@ -23,7 +23,6 @@ import {
   validationFailed,
 } from "../errors.js";
 import { createOnce, type Created } from "../idempotency.js";
-import { newId } from "../ids.js";
 import {
   assertModalitiesSupported,
   validateMessagesMedia,
@@ -124,6 +123,8 @@ export interface DatasetService {
    * for the dataset's current version to be readable; the dataset then.
    */
   waitReadable(dataset: Dataset): Promise<Dataset>;
+  /** Waits (bounded) for a new filter view's records to be readable. */
+  waitFiltered(dataset: Dataset): Promise<Dataset>;
   /**
    * A version's merged records (docs/DATASET_STORAGE.md), read bucket by
    * bucket with range reads: memory is a bucket's delta heads and a chunk of
@@ -361,9 +362,6 @@ const loadStagedPushRecords = async (
   return records;
 };
 
-/** Records per part a filtered view writes. */
-const FILTER_PART_RECORDS = 20_000;
-
 export const createDatasetService = (
   deps: AppDependencies,
   collaborators: { uploads: UploadService; datasetJobs: DatasetJobService },
@@ -457,6 +455,24 @@ export const createDatasetService = (
       (await store.datasets.getById(dataset.workspace_id, dataset.id)) ??
       dataset
     );
+  };
+
+  /** Waits (bounded) for a view's filter job and its version's fold. */
+  const waitFiltered = async (view: Dataset): Promise<Dataset> => {
+    const deadline = Date.now() + pushWaitMs();
+    for (;;) {
+      const now =
+        (await store.datasets.getById(view.workspace_id, view.id)) ?? view;
+      const job = await datasetJobs.filterOf(view.id);
+      const finished = !job || !["queued", "running"].includes(job.status);
+      if (
+        (finished && now.ready_version >= now.version) ||
+        Date.now() >= deadline
+      ) {
+        return now;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
   };
 
   const resolve = async (
@@ -698,6 +714,7 @@ export const createDatasetService = (
     resolve,
     afterCommit,
     waitReadable,
+    waitFiltered,
     records,
     sample,
     filter: async (workspaceId, name, request, options) => {
@@ -721,46 +738,33 @@ export const createDatasetService = (
         );
       }
 
-      // The matches stream into parts of FILTER_PART_RECORDS (never the
-      // whole view in memory), written before the view exists: a read that
-      // fails leaves no empty view for the next identical filter to return.
-      const matches = compileFilter(filter);
-      const id = newId("ds");
-      const parts: DatasetPart[] = [];
-      let chunk: DatasetRecord[] = [];
-      const flush = async () => {
-        if (chunk.length > 0)
-          parts.push(await writePart(workspaceId, id, chunk));
-        chunk = [];
-      };
-      for await (const record of records(source.version)) {
-        if (!matches(record)) continue;
-        chunk.push(record);
-        if (chunk.length === FILTER_PART_RECORDS) await flush();
-      }
-      await flush();
-
-      const dataset = await store.transaction(async () => {
-        const created = await store.datasets.create({
-          id,
-          workspaceId,
-          name: target,
-          metadata: { view },
-        });
-        if (!created || parts.length === 0) return created;
-
-        return store.datasets.appendVersion({ datasetId: id, parts });
+      // A dataset job writes the matches (docs/DATASET_STORAGE.md): the view
+      // exists at once (version 0) and folds its version 1 when they land.
+      compileFilter(filter); // 422 on a malformed condition, before anything exists
+      const dataset = await store.datasets.create({
+        workspaceId,
+        name: target,
+        metadata: { view },
       });
       // A concurrent identical filter won the race.
       if (!dataset)
         return { dataset: await get(workspaceId, target), created: false };
-
-      if (parts.length === 0) return { dataset, created: true };
-      await datasetJobs.requestFold(dataset);
+      await datasetJobs.requestFilter({
+        workspaceId,
+        viewId: dataset.id,
+        source: {
+          dataset_id: source.dataset.id,
+          version: source.version.version,
+        },
+        filter: filter as Record<string, unknown>,
+        sample: filter.sample
+          ? { size: filter.sample.size, seed: filter.sample.seed ?? 0 }
+          : null,
+      });
 
       return {
         dataset:
-          options?.wait === false ? dataset : await waitReadable(dataset),
+          options?.wait === false ? dataset : await waitFiltered(dataset),
         created: true,
       };
     },

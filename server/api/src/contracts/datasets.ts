@@ -511,6 +511,16 @@ export const DatasetFilterSchema = z
         description:
           "Keep only these record ids (what the SDKs send for a filter function they ran locally).",
       }),
+    sample: z
+      .strictObject({
+        size: z.number().int().min(1).max(100_000_000),
+        seed: z.number().int().min(0).max(2_147_483_647).default(0),
+      })
+      .optional()
+      .openapi({
+        description:
+          "Keep a deterministic random sample of `size` of the matching records (the same `seed` always picks the same ones).",
+      }),
   })
   .openapi("DatasetFilter");
 
@@ -527,3 +537,47 @@ export const FilterDatasetRequestSchema = DatasetFilterSchema.extend({
 }).openapi("FilterDatasetRequest");
 
 export type FilterDatasetRequest = z.infer<typeof FilterDatasetRequestSchema>;
+
+// --- Exports ----------------------------------------------------------------
+
+export const ExportFormatSchema = z
+  .enum(["jsonl", "parquet"])
+  .openapi("DatasetExportFormat", {
+    description:
+      "jsonl: gzip-compressed JSON Lines, one record per line as `GET /records` returns it. parquet: the grad.dataset/2 columns (docs/DATASET_STORAGE.md) without `seq` and `kind`.",
+  });
+
+export const CreateExportRequestSchema = z
+  .strictObject({
+    version: z.number().int().min(0).optional().openapi({
+      description: "Version to export (default: the latest ready version).",
+    }),
+    format: ExportFormatSchema.default("jsonl"),
+  })
+  .openapi("CreateDatasetExportRequest");
+
+export const DatasetExportSchema = z
+  .object({
+    id: z.string().min(1),
+    dataset: SlugSchema,
+    version: z.number().int().min(0),
+    format: ExportFormatSchema,
+    status: z.enum(["queued", "running", "completed", "failed", "cancelled"]),
+    files: z
+      .array(
+        z.object({
+          url: z.string().min(1).openapi({
+            description: "Presigned download URL (valid for an hour).",
+          }),
+          bytes: z.number().int().min(0),
+          rows: z.number().int().min(0),
+        }),
+      )
+      .openapi({ description: "Set once completed, in record order." }),
+    error: nullable(z.string()),
+    created_at: IsoTimestampSchema,
+    finished_at: nullable(IsoTimestampSchema),
+  })
+  .openapi("DatasetExport");
+
+export type DatasetExport = z.infer<typeof DatasetExportSchema>;

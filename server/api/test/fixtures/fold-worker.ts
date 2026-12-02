@@ -6,7 +6,17 @@ import {
   encodeSegment,
   type SegmentRow,
 } from "../../src/segments/format.js";
-import { createPlanReader, ROW_COLUMNS } from "../../src/segments/read.js";
+import { gzipSync } from "node:zlib";
+
+import type { DatasetFilter, DatasetRecord } from "../../src/contracts.js";
+import { visibleRecord } from "../../src/segments/merge.js";
+import {
+  createPlanReader,
+  planFromWire,
+  ROW_COLUMNS,
+} from "../../src/segments/read.js";
+import { compileFilter } from "../../src/services/dataset-filter.js";
+import { encodePart } from "../../src/services/dataset-records.js";
 import { createWorkerClient } from "../../src/worker/client.js";
 import { mergeRows } from "./merge-reference.js";
 
@@ -41,7 +51,95 @@ export const startFoldWorker = (t: {
     return (text ? JSON.parse(text) : {}) as Json;
   };
 
-  const rowsOf = async (files: DatasetJobSpec["parts"]) => {
+  const upload = async (
+    job: { id: string; attempt: number },
+    bytes: Uint8Array,
+  ): Promise<string> => {
+    const ref = { worker_id: "fold-worker", attempt: job.attempt };
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const ticket = await call(`/v1/trainer-jobs/${job.id}/uploads`, {
+      ...ref,
+      kind: "records",
+      sha256,
+      size_bytes: bytes.byteLength,
+    });
+    const put = await fetch(String(ticket.url), {
+      method: "PUT",
+      headers: ticket.headers as Record<string, string>,
+      body: Buffer.from(bytes),
+    });
+    if (!put.ok) throw new Error(`upload: ${put.status}`);
+    return String(ticket.upload_id);
+  };
+
+  /** A filter or an export: the source version's merged records, then the op. */
+  const scan = async (job: {
+    id: string;
+    attempt: number;
+    dataset_job: DatasetJobSpec;
+  }) => {
+    const spec = job.dataset_job;
+    const ref = { worker_id: "fold-worker", attempt: job.attempt };
+    let records: DatasetRecord[] = [];
+    for await (const { row } of reader.rows(
+      planFromWire(spec.plan!, `${job.id}:${job.attempt}`),
+    )) {
+      records.push(visibleRecord(row));
+    }
+    if (spec.op === "filter") {
+      const matches = compileFilter((spec.filter ?? {}) as DatasetFilter);
+      records = records.filter(matches);
+      const sample = spec.sample;
+      if (sample) {
+        const key = (r: DatasetRecord) =>
+          createHash("md5").update(`${sample.seed}:${r.id}`).digest("hex");
+        const keep = new Set(
+          [...records]
+            .sort((a, b) => (key(a) < key(b) ? -1 : 1))
+            .slice(0, sample.size),
+        );
+        records = records.filter((r) => keep.has(r));
+      }
+      const parts = [];
+      if (records.length > 0) {
+        const { bytes, part } = encodePart(records);
+        parts.push({
+          upload_id: await upload(job, bytes),
+          sha256: part.sha256,
+          rows: part.rows,
+          count: part.count,
+          min_ts: part.min_ts,
+          max_ts: part.max_ts,
+          score_names: part.score_names,
+        });
+      }
+      await call(`/v1/trainer-jobs/${job.id}/complete`, {
+        ...ref,
+        status: "completed",
+        dataset_result: { parts },
+      });
+      return;
+    }
+    const bytes =
+      spec.format === "parquet"
+        ? encodePart(records).bytes
+        : gzipSync(records.map((r) => `${JSON.stringify(r)}\n`).join(""));
+    await call(`/v1/trainer-jobs/${job.id}/complete`, {
+      ...ref,
+      status: "completed",
+      dataset_result: {
+        files: [
+          {
+            upload_id: await upload(job, bytes),
+            rows: records.length,
+            bytes: bytes.byteLength,
+          },
+        ],
+      },
+    });
+  };
+
+  const rowsOf = async (files: NonNullable<DatasetJobSpec["parts"]>) => {
     const out: SegmentRow[] = [];
     for (const f of files) {
       const ref = { key: f.url, bytes: f.bytes, rows: f.rows };
@@ -55,7 +153,15 @@ export const startFoldWorker = (t: {
     attempt: number;
     dataset_job: DatasetJobSpec;
   }) => {
-    const spec = job.dataset_job;
+    if (job.dataset_job.op !== "fold") return scan(job);
+    const spec = {
+      ...job.dataset_job,
+      base: job.dataset_job.base ?? [],
+      delta: job.dataset_job.delta ?? [],
+      parts: job.dataset_job.parts ?? [],
+      bucket_bits: job.dataset_job.bucket_bits ?? 0,
+      mode: job.dataset_job.mode ?? "minor",
+    };
     const ref = { worker_id: "fold-worker", attempt: job.attempt };
     // Test apps on one schema share the jobs table but not their storage
     // prefix: a job whose inputs aren't in this app's storage is another

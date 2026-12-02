@@ -14,9 +14,11 @@ import { log } from "../telemetry/log.js";
 import type {
   DatasetFold,
   DatasetJobRecord,
+  DatasetPart,
   FoldFile,
   FoldInput,
 } from "../store/types.js";
+import { workerPlan } from "./dataset-plan.js";
 import {
   assertCompletion,
   closedBy,
@@ -96,6 +98,26 @@ export interface DatasetJobService {
    * running; whether a fold is now queued or running.
    */
   requestFold(dataset: { id: string; workspace_id: string }): Promise<boolean>;
+  /** Queues the job that writes a filter view's records (its version 1). */
+  requestFilter(input: {
+    workspaceId: string;
+    viewId: string;
+    source: { dataset_id: string; version: number };
+    filter: Record<string, unknown>;
+    sample: { size: number; seed: number } | null;
+  }): Promise<DatasetJobRecord>;
+  /** The view's filter job, if any. */
+  filterOf(datasetId: string): Promise<DatasetJobRecord | null>;
+  createExport(
+    workspaceId: string,
+    source: { dataset_id: string; version: number },
+    format: "jsonl" | "parquet",
+  ): Promise<DatasetJobRecord>;
+  getExport(workspaceId: string, id: string): Promise<DatasetJobRecord>;
+  /** An export's presigned download URLs (empty until it completes). */
+  exportFiles(
+    job: DatasetJobRecord,
+  ): Promise<Array<{ url: string; bytes: number; rows: number }>>;
   /** Waits up to `timeoutMs` for `version` to be ready; its state then. */
   waitReady(
     datasetId: string,
@@ -187,9 +209,62 @@ export const createDatasetJobService = (
       fenceOf(job, ["running"]),
     );
 
+  /** A filter's or an export's claim: its source version's read plan and the op's settings. */
+  const claimScan = async (
+    row: Parameters<NonNullable<JobKindHandler["onClaim"]>>[0],
+    job: DatasetJobRecord,
+  ): Promise<TrainerJob | null> => {
+    const params = job.params;
+    const version = params
+      ? await store.datasets.getVersion(
+          params.source_dataset_id,
+          params.version,
+        )
+      : null;
+    if (!params || !version || version.state !== "ready") {
+      await finish(job, {
+        status: "failed",
+        error: "The source dataset version is gone or no longer readable.",
+      });
+      return null;
+    }
+    const spec: DatasetJobSpec = {
+      id: job.id,
+      workspace_id: job.workspace_id,
+      dataset_id: job.dataset_id,
+      op: job.op,
+      plan: await workerPlan(storage, version),
+      ...(job.op === "filter"
+        ? {
+            filter: params.filter ?? {},
+            sample: params.sample ?? null,
+            max_part_rows: MAX_FILE_ROWS / 4,
+          }
+        : { format: params.format ?? "jsonl", max_file_rows: MAX_FILE_ROWS }),
+    };
+
+    return {
+      id: row.id,
+      kind: "dataset",
+      attempt: row.attempt,
+      lease_seconds: row.lease_seconds,
+      lease_expires_at: row.lease_expires_at as string,
+      run: null,
+      import: null,
+      eval: null,
+      dataset_job: spec,
+      price_per_million_tokens: null,
+      max_cost_usd: null,
+      dataset: null,
+      resume: null,
+      base: null,
+    } satisfies TrainerJob;
+  };
+
   const handler: JobKindHandler = {
     onClaim: async (row) => {
       const job = await load(row.id);
+      if (job.op !== "fold") return claimScan(row, job);
       const input = await store.datasets.foldInput(job.dataset_id);
       if (!input) {
         // Nothing to fold (another fold got there), or a part to convert first.
@@ -252,9 +327,115 @@ export const createDatasetJobService = (
     },
   };
 
+  /** A filter's parts become its view's next version; an export's files are kept on the job. */
+  const completeScan = async (
+    job: DatasetJobRecord,
+    body: CompleteBody,
+  ): Promise<DatasetJobRecord> => {
+    const result = body.dataset_result ?? { parts: [], files: [] };
+    if (job.op === "filter") {
+      const parts: DatasetPart[] = [];
+      for (const p of result.parts) {
+        const blob = await uploads.commit(p.upload_id, (sha) =>
+          jobBlobKey(job, job.attempt, sha),
+        );
+        parts.push({
+          key: blob.key,
+          count: p.count,
+          resets: false,
+          sha256: p.sha256,
+          bytes: blob.sizeBytes,
+          format: "parquet",
+          rows: p.rows,
+          updates: 0,
+          min_ts: p.min_ts,
+          max_ts: p.max_ts,
+          score_names: p.score_names,
+        });
+      }
+      const done = await store.transaction(async () => {
+        const closed = await finish(job, { status: "completed", error: null });
+        if (!closed) throw leaseLost(job.id);
+        if (parts.length > 0) {
+          await store.datasets.appendVersion({
+            datasetId: job.dataset_id,
+            parts,
+          });
+        }
+        return closed;
+      });
+      if (parts.length > 0) {
+        await requestFold({
+          id: job.dataset_id,
+          workspace_id: job.workspace_id,
+        });
+      }
+      return done;
+    }
+    const files: Array<{ key: string; bytes: number; rows: number }> = [];
+    for (const f of result.files) {
+      const blob = await uploads.commit(f.upload_id, (sha) =>
+        jobBlobKey(job, job.attempt, sha),
+      );
+      files.push({ key: blob.key, bytes: blob.sizeBytes, rows: f.rows });
+    }
+    const done = await finish(job, {
+      status: "completed",
+      error: null,
+      result: { files },
+    });
+    if (!done) throw leaseLost(job.id);
+
+    return done;
+  };
+
   return {
     handler,
     requestFold,
+
+    requestFilter: (input) =>
+      store.datasetJobs.create({
+        workspaceId: input.workspaceId,
+        datasetId: input.viewId,
+        op: "filter",
+        maxAttempts: 3,
+        params: {
+          source_dataset_id: input.source.dataset_id,
+          version: input.source.version,
+          filter: input.filter,
+          sample: input.sample,
+        },
+      }),
+
+    filterOf: (datasetId) => store.datasetJobs.filterOf(datasetId),
+
+    createExport: (workspaceId, source, format) =>
+      store.datasetJobs.create({
+        workspaceId,
+        datasetId: source.dataset_id,
+        op: "export",
+        maxAttempts: 3,
+        params: {
+          source_dataset_id: source.dataset_id,
+          version: source.version,
+          format,
+        },
+      }),
+
+    getExport: async (workspaceId, id) => {
+      const job = await store.datasetJobs.get(workspaceId, id);
+      if (!job || job.op !== "export") throw notFound("export", id);
+      return job;
+    },
+
+    exportFiles: async (job) =>
+      Promise.all(
+        (job.result?.files ?? []).map(async (f) => ({
+          url: await storage.presignDownload(f.key, 3600, { forClient: true }),
+          bytes: f.bytes,
+          rows: f.rows,
+        })),
+      ),
 
     waitReady: async (datasetId, version, timeoutMs) => {
       const deadline = Date.now() + timeoutMs;
@@ -330,6 +511,9 @@ export const createDatasetJobService = (
             fenceOf(job, ["running"]),
           )) ?? job
         );
+      }
+      if (body.status === "completed" && job.op !== "fold") {
+        return completeScan(job, body);
       }
       if (body.status !== "completed" || !job.fold || !body.fold) {
         const error =

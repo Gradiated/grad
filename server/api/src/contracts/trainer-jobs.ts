@@ -96,21 +96,37 @@ export const DatasetJobSpecSchema = z
     id: z.string().min(1),
     workspace_id: z.string().min(1),
     dataset_id: z.string().min(1),
-    op: z.enum(["fold"]),
-    /** The version the fold makes readable. */
-    version: z.number().int().min(1),
-    mode: z.enum(["minor", "major"]).openapi({
+    op: z.enum(["fold", "filter", "export"]).openapi({
       description:
-        "minor: fold `parts` into the delta; major: fold the delta and `parts` into a new base at `bucket_bits` (rewriting only the buckets they touch).",
+        "fold: make the dataset's pending versions readable. filter: write a source version's matching records (`plan`, `filter`, `sample`) as the dataset's parts. export: write a version (`plan`) as downloadable files in `format`.",
     }),
-    input_bucket_bits: z.number().int().min(0).max(12),
-    bucket_bits: z.number().int().min(0).max(12),
-    base: z.array(FoldInputSchema.extend({ bucket: z.number().int().min(0) })),
-    delta: z.array(FoldInputSchema.extend({ bucket: z.number().int().min(0) })),
-    parts: z.array(FoldInputSchema).openapi({
-      description: "Ingest segments after the delta, in ingestion order.",
+    /** Fold: the version it makes readable. */
+    version: z.number().int().min(1).optional(),
+    mode: z.enum(["minor", "major"]).optional().openapi({
+      description:
+        "Fold: minor folds `parts` into the delta; major folds the delta and `parts` into a new base at `bucket_bits` (rewriting only the buckets they touch).",
     }),
-    max_file_rows: z.number().int().min(1),
+    input_bucket_bits: z.number().int().min(0).max(12).optional(),
+    bucket_bits: z.number().int().min(0).max(12).optional(),
+    base: z
+      .array(FoldInputSchema.extend({ bucket: z.number().int().min(0) }))
+      .optional(),
+    delta: z
+      .array(FoldInputSchema.extend({ bucket: z.number().int().min(0) }))
+      .optional(),
+    parts: z.array(FoldInputSchema).optional().openapi({
+      description: "Fold: ingest segments after the delta, in ingestion order.",
+    }),
+    max_file_rows: z.number().int().min(1).optional(),
+    /** Filter and export: the source version's read plan. */
+    plan: z.lazy(() => DatasetReadPlanSchema).optional(),
+    filter: z.record(z.string(), z.unknown()).optional(),
+    sample: z
+      .object({ size: z.number().int().min(1), seed: z.number().int() })
+      .nullable()
+      .optional(),
+    max_part_rows: z.number().int().min(1).optional(),
+    format: z.enum(["jsonl", "parquet"]).optional(),
   })
   .openapi("DatasetJobSpec");
 
@@ -678,6 +694,38 @@ export const CompleteJobRequestSchema = z
       .openapi({
         description:
           "Fold jobs: the files written (each uploaded with a `records` ticket) and the version's merged count.",
+      }),
+    dataset_result: z
+      .object({
+        parts: z
+          .array(
+            z.object({
+              upload_id: Sha256HexSchema,
+              sha256: Sha256HexSchema,
+              rows: z.number().int().min(0),
+              count: z.number().int().min(0),
+              min_ts: IsoTimestampSchema.nullable().default(null),
+              max_ts: IsoTimestampSchema.nullable().default(null),
+              score_names: z.array(z.string().max(160)).max(1000).default([]),
+            }),
+          )
+          .max(100_000)
+          .default([]),
+        files: z
+          .array(
+            z.object({
+              upload_id: Sha256HexSchema,
+              rows: z.number().int().min(0),
+              bytes: z.number().int().min(0),
+            }),
+          )
+          .max(100_000)
+          .default([]),
+      })
+      .optional()
+      .openapi({
+        description:
+          "Filter jobs: the view's parts (each uploaded with a `records` ticket). Export jobs: the files written.",
       }),
     import_summary: z
       .object({

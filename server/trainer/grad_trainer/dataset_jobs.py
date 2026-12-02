@@ -17,7 +17,10 @@ on a base.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import json
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -25,7 +28,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import dataset_sql
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from . import dataset_sql, segments
 
 Download = Callable[[str, Path], None]
 Upload = Callable[[Path, str, int], str]  # (path, sha256, size) -> upload_id
@@ -190,3 +196,218 @@ def _touched(con: Any, changes: list[str], bits: int) -> set[int]:
 def _kept_records(spec: dict[str, Any], touched: set[int]) -> int:
     """Visible records in the base files of the buckets a major fold keeps."""
     return sum(int(f.get("records") or 0) for f in spec.get("base") or [] if int(f["bucket"]) not in touched)
+
+
+# -- filter and export ------------------------------------------------------------------------
+
+_CONDITION = re.compile(r"^\s*(>=|<=|==|!=|>|<)?\s*(-?\d+(?:\.\d+)?(?:[eE]-?\d+)?)\s*$")
+
+
+def _quote(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+def filter_sql(con: Any, flt: dict[str, Any]) -> str | None:
+    """A DatasetFilter (server/api/src/services/dataset-filter.ts) as SQL over merged columns; ``ids``
+    become the temp table ``grad_ids``. None when it filters nothing."""
+    clauses: list[str] = []
+    for name, raw in (flt.get("scores") or {}).items():
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            op, value = "==", float(raw)
+        else:
+            m = _CONDITION.match(str(raw))
+            if not m:
+                raise ValueError(f"score condition {name!r}: {raw!r} is not '<op><number>'")
+            op, value = m.group(1) or "==", float(m.group(2))
+        sql_op = {"==": "=", "!=": "<>"}.get(op, op)
+        clauses.append(f"scores[{_quote(str(name))}] {sql_op} {value!r}")
+    for key, want in (flt.get("metadata") or {}).items():
+        field = f"metadata[{_quote(str(key))}]"
+        if isinstance(want, bool):
+            clauses.append(f"{field} = {_quote('true' if want else 'false')}")
+        elif isinstance(want, (int, float)):
+            clauses.append(f"TRY_CAST({field} AS DOUBLE) = {float(want)!r}")
+        else:
+            clauses.append(f"{field} = {_quote(json.dumps(want, ensure_ascii=False))}")
+    if flt.get("created_after"):
+        clauses.append(f"ts >= {_quote(str(flt['created_after']))}::TIMESTAMPTZ")
+    if flt.get("created_before"):
+        clauses.append(f"ts < {_quote(str(flt['created_before']))}::TIMESTAMPTZ")
+    if flt.get("ids") is not None:
+        con.execute("CREATE OR REPLACE TEMP TABLE grad_ids (id VARCHAR)")
+        con.executemany("INSERT INTO grad_ids VALUES (?)", [[str(i)] for i in flt["ids"]])
+        clauses.append("id IN (SELECT id FROM grad_ids)")
+    return " AND ".join(clauses) if clauses else None
+
+
+def _plan(wire: dict[str, Any], inputs: Path, download: Download) -> dataset_sql.Plan:
+    """A read plan with its files downloaded into ``inputs``."""
+    base = _fetch(list(wire.get("base") or []), inputs, download)
+    deltas = _fetch(list(wire.get("deltas") or []), inputs, download)
+    return dataset_sql.Plan.from_wire(
+        {
+            "bucket_bits": wire.get("bucket_bits") or 0,
+            "base": [{**f, "url": f["path"]} for f in base],
+            "deltas": [{**d, "url": d["path"]} for d in deltas],
+        }
+    )
+
+
+_OUT_COLUMNS = "id, id_hash, ts, session_id, source, tags, scores, metadata, score_filter, expected_output, payload"
+
+
+def run_filter(
+    spec: dict[str, Any],
+    workdir: Path,
+    *,
+    download: Download,
+    upload: Upload,
+    should_stop: Callable[[], bool] = lambda: False,
+    memory_limit: str | None = None,
+) -> FoldResult:
+    """A filtered (and optionally sampled) view: the source version's merged records that match,
+    written as ingest parts of the view (each at most ``max_part_rows``)."""
+    started = time.monotonic()
+    inputs, outputs = workdir / "inputs", workdir / "outputs"
+    inputs.mkdir(parents=True, exist_ok=True)
+    outputs.mkdir(parents=True, exist_ok=True)
+    plan = _plan(spec["plan"], inputs, download)
+    max_rows = int(spec.get("max_part_rows") or 1_000_000)
+    con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
+    parts: list[dict[str, Any]] = []
+    try:
+        where = filter_sql(con, dict(spec.get("filter") or {}))
+        sample = spec.get("sample")
+        cols = f"{_OUT_COLUMNS}, 'record' AS kind"
+        key = f"md5_number({_quote(str(int((sample or {}).get('seed') or 0)))} || ':' || id)"
+        for bucket in range(plan.buckets):
+            if should_stop():
+                raise InterruptedError("stopped")
+            sql = dataset_sql.merged_bucket_sql(con, plan, bucket, where)
+            if sample:
+                sql = f"SELECT * FROM ({sql}) ORDER BY {key} LIMIT {int(sample['size'])}"
+            # Merged order: bucket, then the bucket's own order (phase, file/rank, row).
+            select = f"SELECT {cols}, {bucket}::BIGINT * 1099511627776 + row_number() OVER (ORDER BY phase, k1, k2) AS pos FROM ({sql})"
+            con.execute(f"CREATE TEMP TABLE grad_rows AS {select}" if bucket == 0 else f"INSERT INTO grad_rows {select}")
+        if sample:
+            # The sample's rows across buckets: the lowest keys overall, kept in merged order.
+            con.execute(
+                f"CREATE OR REPLACE TEMP TABLE grad_rows AS SELECT * FROM grad_rows"
+                f" WHERE id IN (SELECT id FROM grad_rows ORDER BY {key} LIMIT {int(sample['size'])})"
+            )
+        total = int(con.execute("SELECT count(*) FROM grad_rows").fetchone()[0])
+        for i, start in enumerate(range(0, total, max_rows)):
+            path = outputs / f"part-{i}.parquet"
+            con.execute(
+                "CREATE OR REPLACE TEMP TABLE grad_state AS SELECT *, row_number() OVER (ORDER BY pos) - 1 AS seq_out"
+                f" FROM grad_rows WHERE pos IN (SELECT pos FROM grad_rows ORDER BY pos LIMIT {max_rows} OFFSET {start})"
+            )
+            rows = dataset_sql.write_query(
+                con,
+                "SELECT id, id_hash, seq_out AS seq, kind, ts, session_id, source, tags, scores, metadata,"
+                " score_filter, expected_output, payload FROM grad_state ORDER BY seq_out",
+                path,
+                sorted_by_hash=False,
+            )
+            stats = con.execute(
+                "SELECT epoch_us(min(ts)), epoch_us(max(ts)),"
+                " coalesce(list_sort(list_distinct(flatten(list(map_keys(scores))))), [])"
+                " FROM grad_state"
+            ).fetchone()
+            sha = _sha256(path)
+            parts.append(
+                {
+                    "upload_id": upload(path, sha, path.stat().st_size),
+                    "sha256": sha,
+                    "rows": rows,
+                    "count": rows,
+                    "min_ts": _iso(stats[0]),
+                    "max_ts": _iso(stats[1]),
+                    "score_names": list(stats[2] or []),
+                }
+            )
+            path.unlink(missing_ok=True)
+    finally:
+        con.close()
+        shutil.rmtree(inputs, ignore_errors=True)
+    return FoldResult(payload={"parts": parts}, rows_in=sum(p["rows"] for p in parts), seconds=time.monotonic() - started)
+
+
+def run_export(
+    spec: dict[str, Any],
+    workdir: Path,
+    *,
+    download: Download,
+    upload: Upload,
+    should_stop: Callable[[], bool] = lambda: False,
+    memory_limit: str | None = None,
+) -> FoldResult:
+    """A version's merged records as downloadable files: gzip JSONL (one record per line, as the
+    API returns them) or Parquet (the segment columns), each at most ``max_file_rows``."""
+    started = time.monotonic()
+    inputs, outputs = workdir / "inputs", workdir / "outputs"
+    inputs.mkdir(parents=True, exist_ok=True)
+    outputs.mkdir(parents=True, exist_ok=True)
+    plan = _plan(spec["plan"], inputs, download)
+    fmt = str(spec.get("format") or "jsonl")
+    max_rows = int(spec.get("max_file_rows") or 5_000_000)
+    con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
+    files: list[dict[str, Any]] = []
+    state: dict[str, Any] = {"out": None, "rows": 0, "path": None, "writer": None}
+
+    def close_file() -> None:
+        if state["path"] is None:
+            return
+        if state["writer"] is not None:
+            state["writer"].close()
+        else:
+            state["out"].close()
+        path = state["path"]
+        sha = _sha256(path)
+        files.append({"upload_id": upload(path, sha, path.stat().st_size), "rows": state["rows"], "bytes": path.stat().st_size})
+        path.unlink(missing_ok=True)
+        state.update(out=None, rows=0, path=None, writer=None)
+
+    def open_file() -> None:
+        path = outputs / f"part-{len(files):05d}.{'parquet' if fmt == 'parquet' else 'jsonl.gz'}"
+        state["path"] = path
+        if fmt == "parquet":
+            state["writer"] = pq.ParquetWriter(path, _EXPORT_SCHEMA, compression="zstd")
+        else:
+            state["out"] = gzip.open(path, "wt", encoding="utf-8", compresslevel=6)
+
+    try:
+        for batch in dataset_sql.iter_merged(con, plan, batch_rows=8192):
+            if should_stop():
+                raise InterruptedError("stopped")
+            for start in range(0, batch.num_rows, max_rows):
+                piece = batch.slice(start, max_rows)
+                if state["path"] is None:
+                    open_file()
+                room = max_rows - state["rows"]
+                piece, rest = piece.slice(0, room), piece.slice(room)
+                if fmt == "parquet":
+                    state["writer"].write_table(pa.Table.from_batches([piece]).select(_EXPORT_COLUMNS).cast(_EXPORT_SCHEMA))
+                else:
+                    for row in piece.to_pylist():
+                        state["out"].write(json.dumps(segments.row_to_record(row, admitted=True), ensure_ascii=False) + "\n")
+                state["rows"] += piece.num_rows
+                if state["rows"] >= max_rows:
+                    close_file()
+                if rest.num_rows:
+                    open_file()
+                    if fmt == "parquet":
+                        state["writer"].write_table(pa.Table.from_batches([rest]).select(_EXPORT_COLUMNS).cast(_EXPORT_SCHEMA))
+                    else:
+                        for row in rest.to_pylist():
+                            state["out"].write(json.dumps(segments.row_to_record(row, admitted=True), ensure_ascii=False) + "\n")
+                    state["rows"] += rest.num_rows
+        close_file()
+    finally:
+        con.close()
+        shutil.rmtree(inputs, ignore_errors=True)
+    return FoldResult(payload={"files": files}, rows_in=sum(f["rows"] for f in files), seconds=time.monotonic() - started)
+
+
+_EXPORT_COLUMNS = [c for c in segments.COLUMNS if c not in ("seq", "kind")]
+_EXPORT_SCHEMA = pa.schema([segments.SCHEMA.field(c) for c in _EXPORT_COLUMNS], metadata={"grad.format": "grad.dataset/2-export"})

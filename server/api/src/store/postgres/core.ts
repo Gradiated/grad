@@ -672,6 +672,7 @@ export const createDatasetRepository = (
              AND NOT EXISTS (
                SELECT 1 FROM grad_jobs j
                WHERE j.kind = 'dataset' AND j.status IN ('queued', 'running')
+                 AND j.payload->>'op' = 'fold'
                  AND j.payload->>'dataset_id' = v.dataset_id)
            GROUP BY v.dataset_id, d.workspace_id
            ORDER BY since LIMIT $1`,

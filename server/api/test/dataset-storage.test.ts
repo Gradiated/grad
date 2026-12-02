@@ -1,4 +1,4 @@
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -139,6 +139,104 @@ describe("dataset storage (Parquet segments)", () => {
       expect(p.status).toBe(200);
       expect(p.body.ready_version).toBeGreaterThanOrEqual(p.body.version);
     }
+  });
+
+  it("filters and samples in a dataset job, into a readable view", async () => {
+    const records = Array.from({ length: 40 }, (_, i) => ({
+      id: `r${i}`,
+      prompt: `p${i}`,
+      scores: { q: i / 40 },
+      metadata: { env: i % 2 ? "prod" : "dev" },
+    }));
+    await t.json("/v1/datasets/src/records", { body: { records } });
+    const view = await t.json<{
+      name: string;
+      version: number;
+      record_count: number;
+      metadata: Record<string, unknown>;
+    }>("/v1/datasets/src/filter", {
+      body: { scores: { q: ">=0.5" }, metadata: { env: "prod" } },
+    });
+    expect(view.status).toBe(201);
+    expect(view.body).toMatchObject({ version: 1, record_count: 10 });
+    const again = await t.json("/v1/datasets/src/filter", {
+      body: { scores: { q: ">=0.5" }, metadata: { env: "prod" } },
+    });
+    expect([again.status, again.body.name]).toEqual([200, view.body.name]);
+
+    const sampled = await t.json<{ name: string; record_count: number }>(
+      "/v1/datasets/src/filter",
+      { body: { sample: { size: 7, seed: 1 } } },
+    );
+    expect(sampled.body.record_count).toBe(7);
+    const page = await t.json<{ data: Array<{ id: string }> }>(
+      `/v1/datasets/${sampled.body.name}/records`,
+    );
+    expect(page.body.data).toHaveLength(7);
+
+    const bad = await t.json("/v1/datasets/src/filter", {
+      body: { scores: { q: "about half" } },
+    });
+    expect([bad.status, bad.body.code]).toEqual([422, "invalid_filter"]);
+  });
+
+  it("exports a version as JSONL or Parquet files", async () => {
+    await t.json("/v1/datasets/out/records", {
+      body: { records: sftRecords(5).map((r, i) => ({ ...r, id: `e${i}` })) },
+    });
+    for (const format of ["jsonl", "parquet"] as const) {
+      const created = await t.json<{ id: string; status: string }>(
+        "/v1/datasets/out/exports",
+        { body: { format } },
+      );
+      expect(created.status).toBe(202);
+      let done: {
+        status: string;
+        files: Array<{ url: string; rows: number }>;
+      } | null = null;
+      for (let i = 0; i < 200 && done?.status !== "completed"; i += 1) {
+        done = (
+          await t.json<{
+            status: string;
+            files: Array<{ url: string; rows: number }>;
+          }>(`/v1/datasets/out/exports/${created.body.id}`)
+        ).body;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(done?.status).toBe("completed");
+      expect(done?.files.reduce((n, f) => n + f.rows, 0)).toBe(5);
+      const bytes = Buffer.from(
+        await (await t.request(done!.files[0]!.url)).arrayBuffer(),
+      );
+      if (format === "jsonl") {
+        const lines = gunzipSync(bytes).toString("utf8").trim().split("\n");
+        expect(
+          lines.map((l) => (JSON.parse(l) as { id: string }).id).sort(),
+        ).toEqual(["e0", "e1", "e2", "e3", "e4"]);
+      } else {
+        expect(bytes.subarray(-4).toString("latin1")).toBe("PAR1");
+      }
+    }
+    const missing = await t.json("/v1/datasets/out/exports/dsj_nope");
+    expect(missing.status).toBe(404);
+  });
+
+  it("refuses to train on a dataset bigger than a trainer copies locally", async () => {
+    await t.json("/v1/datasets/huge/records", {
+      body: { records: sftRecords(3) },
+    });
+    vi.stubEnv("GRAD_TRAIN_MAX_DATASET_GB", "0.000000001");
+    const plan = await t.json("/v1/runs/plan", {
+      body: {
+        dataset: "huge",
+        name: "r",
+        recipe: { kind: "sft", model: "test/tiny-qwen3" },
+      },
+    });
+    expect([plan.status, plan.body.code]).toEqual([
+      422,
+      "dataset_too_large_for_training",
+    ]);
   });
 
   it("folds every push into a readable version, and refuses pending ones", async () => {

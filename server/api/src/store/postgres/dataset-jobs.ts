@@ -15,8 +15,12 @@ const toPayload = (r: Row): DatasetJobPayload => {
 
   return {
     dataset_id: s(p.dataset_id),
-    op: "fold",
+    op: (p.op === "filter" || p.op === "export"
+      ? p.op
+      : "fold") as DatasetJobPayload["op"],
     fold: j<DatasetJobPayload["fold"]>(p.fold, null),
+    params: j<DatasetJobPayload["params"]>(p.params, null),
+    result: j<DatasetJobPayload["result"]>(p.result, null),
   };
 };
 
@@ -32,12 +36,24 @@ export const createDatasetJobRepository = (
     table: null,
     workers,
     notify,
-    types: { json: new Set(["fold"]), timestamps: new Set() },
+    types: {
+      json: new Set(["fold", "params", "result"]),
+      timestamps: new Set(),
+    },
     map: (row) => ({ ...toJob(row), ...toPayload(row) }),
   });
 
   return {
     getById: repo.getById,
+    get: repo.get,
+    filterOf: async (datasetId) =>
+      (
+        await repo.findAll(
+          "payload->>'dataset_id' = $1 AND payload->>'op' = 'filter'",
+          [datasetId],
+          1,
+        )
+      )[0] ?? null,
     update: repo.update,
     anyQueued: async (options) =>
       (
@@ -60,7 +76,13 @@ export const createDatasetJobRepository = (
           maxAttempts: input.maxAttempts,
           maxQueued: input.maxQueued,
           idempotency: input.idempotency,
-          payload: { dataset_id: input.datasetId, op: input.op, fold: null },
+          payload: {
+            dataset_id: input.datasetId,
+            op: input.op,
+            fold: null,
+            params: input.params ?? null,
+            result: null,
+          },
         },
         null,
       ),
