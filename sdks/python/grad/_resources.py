@@ -507,36 +507,38 @@ class Datasets(_Resource):
         *,
         version: int | None = None,
         limit: int | None = None,
-        max_records: int | None = None,
+        page_size: int | None = None,
     ) -> Iterator[AttrDict]:
         """Iterate the records of a version (latest by default), page by page.
 
         Each yielded record is an :class:`AttrDict` (a ``dict`` subclass supporting both
-        ``r["messages"]`` and ``r.messages``). ``limit`` sets the server page size; pass
-        ``max_records`` to stop after yielding at most that many records.
+        ``r["messages"]`` and ``r.messages``). ``limit`` caps the total number of yielded
+        records; ``page_size`` sets the per-request server page size.
         """
-        if max_records is not None and (isinstance(max_records, bool) or not isinstance(max_records, int) or max_records < 0):
-            raise ValueError(f"max_records must be a non-negative integer, got {max_records!r}.")
-        if max_records == 0:
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
+            raise ValueError(f"limit must be a non-negative integer, got {limit!r}.")
+        if page_size is not None and (isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1):
+            raise ValueError(f"page_size must be a positive integer, got {page_size!r}.")
+        if limit == 0:
             return
         ds = h.dataset_name(name)
         trail = CursorTrail(f"GET /v1/datasets/{ds}/records")
         cursor: str | None = None
         yielded = 0
         while True:
-            page_limit = limit
-            if max_records is not None:
-                remaining = max_records - yielded
-                if page_limit is None:
-                    page_limit = min(remaining, 1000)
-                elif remaining < page_limit:
-                    page_limit = remaining
-            page = self._wire.list_dataset_records(ds, version=version, limit=page_limit, cursor=cursor)
+            req_limit = page_size
+            if limit is not None:
+                remaining = limit - yielded
+                if req_limit is None:
+                    req_limit = min(remaining, 1000)
+                elif remaining < req_limit:
+                    req_limit = remaining
+            page = self._wire.list_dataset_records(ds, version=version, limit=req_limit, cursor=cursor)
             raw_items = page.get("data") or []
             for rec in raw_items:
                 yield AttrDict(rec) if isinstance(rec, Mapping) else rec
                 yielded += 1
-                if max_records is not None and yielded >= max_records:
+                if limit is not None and yielded >= limit:
                     return
             cursor = trail.follow(page.get("next_cursor"), raw_items)
             if cursor is None:

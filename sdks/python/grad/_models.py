@@ -357,11 +357,15 @@ class Dataset(APIObject):
         *,
         version: int | None = None,
         limit: int | None = None,
-        max_records: int | None = None,
+        page_size: int | None = None,
     ) -> Iterator[AttrDict]:
-        """Iterate the records of a version (the latest by default), scores merged in."""
+        """Iterate the records of a version (the latest by default), scores merged in.
+
+        ``limit`` caps the total number of yielded records; ``page_size`` controls the
+        per-request server page size.
+        """
         records: Iterator[AttrDict] = self._need_client().datasets.records(
-            self.name, version=version, limit=limit, max_records=max_records
+            self.name, version=version, limit=limit, page_size=page_size
         )
         return records
 

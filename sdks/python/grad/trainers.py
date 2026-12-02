@@ -539,11 +539,15 @@ class Sample(APIObject):
     top_logprobs: list[list[dict[str, Any]]] | None = None
     text: str = ""
     finish_reason: str | None = None
-    message: dict[str, Any] | None = None
+    message: AttrDict | None = None
     parsed: bool = True
 
     _repr_fields = ("text", "finish_reason")
-    _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {"tokens": _tensor, "logprobs": _tensor}
+    _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {
+        "tokens": _tensor,
+        "logprobs": _tensor,
+        "message": _attrdict,
+    }
 
 
 def _samples(value: Any, client: Any) -> Any:
@@ -594,6 +598,17 @@ class SampleResult(APIObject):
     def samples(self) -> builtins.list[Sample]:
         """Every prompt's samples, prompt by prompt."""
         return [s for r in self.results for s in r.samples]
+
+    @property
+    def texts(self) -> builtins.list[str]:
+        """Text of every sample in order (shorthand for ``[s.text for s in result.samples]``)."""
+        return [s.text for s in self.samples]
+
+    @property
+    def text(self) -> str:
+        """Text of the first sample, or ``""`` when there are no samples."""
+        samples = self.samples
+        return samples[0].text if samples else ""
 
 
 def _checkpoint(value: Any, client: Any) -> Checkpoint:

@@ -1306,6 +1306,27 @@ class ResultAndPollResilience(unittest.TestCase):
         self.assertEqual(ss.checkpoint_id, ss.checkpoint.id)
         self.assertEqual(ss.step, ss.checkpoint.step)
 
+        # SampleResult exposes .text/.texts shorthands and Sample.message supports attribute access.
+        sr = grad.SampleResult.from_api(
+            {
+                "results": [
+                    {
+                        "prompt_tokens": i32([1, 2]),
+                        "samples": [
+                            {"tokens": i32([3]), "logprobs": f32([-0.1]), "text": "hello", "message": {"role": "assistant", "content": "hello"}},
+                            {"tokens": i32([4]), "logprobs": f32([-0.2]), "text": "world", "message": {"role": "assistant", "content": "world"}},
+                        ],
+                    }
+                ]
+            }
+        )
+        self.assertEqual(sr.text, "hello")
+        self.assertEqual(sr.texts, ["hello", "world"])
+        self.assertIsInstance(sr.samples[0].message, grad.AttrDict)
+        assert sr.samples[0].message is not None
+        self.assertEqual(sr.samples[0].message.content, "hello")
+        self.assertEqual(grad.SampleResult().text, "")
+
         # sample_stream forwards thinking= into chat prompts (parity with sample()).
         with tr.sample_stream(
             [{"role": "user", "content": "hi"}],
