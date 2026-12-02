@@ -495,7 +495,7 @@ def write_jsonl(path: Path, rows: Iterator[dict[str, Any]], *, level: int = 6) -
 
 def segments_module():
     """grad_trainer.segments from this checkout (the grad.dataset/2 writer)."""
-    trainer = Path(__file__).resolve().parents[3] / "server" / "trainer"
+    trainer = Path(os.environ.get("GRAD_REPO") or Path(__file__).resolve().parents[3]) / "server" / "trainer"
     if str(trainer) not in sys.path:
         sys.path.insert(0, str(trainer))
     from grad_trainer import segments  # noqa: PLC0415

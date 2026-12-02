@@ -76,6 +76,7 @@ log "grad $SHA"
 if [ ! -x "$DATA_DIR/venv/bin/python" ]; then uv venv -q -p 3.13 "$DATA_DIR/venv"; fi
 uv pip install -q -p "$DATA_DIR/venv/bin/python" -r "$SRC/server/trainer/requirements-cpu.lock"
 PY="$DATA_DIR/venv/bin/python"
+export GRAD_REPO="$SRC"
 # The harness of this checkout's revision may be older than the one running this script.
 HARNESS_DIR="$(cd "$(dirname "$0")" && pwd)"
 

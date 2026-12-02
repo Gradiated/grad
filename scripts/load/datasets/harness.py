@@ -69,7 +69,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import tracegen  # noqa: E402
 
-REPO = HERE.parents[2]
+REPO = Path(os.environ.get("GRAD_REPO") or HERE.parents[2])  # the grad checkout under test
 PAGE = os.sysconf("SC_PAGE_SIZE")
 MB = 1024 * 1024
 
@@ -626,7 +626,11 @@ class Run:
                 data = self.measure(run)
             except ApiError as exc:
                 data = {"error": str(exc)}
-            self.created.append(name)
+            if not a.keep:  # a broad view of a billion rows is most of the dataset again
+                try:
+                    self.api.call("DELETE", f"/v1/datasets/{name}")
+                except ApiError:
+                    self.created.append(name)
             data.update({"filter": label, "kind": kind, "source_records": ds.get("record_count")})
             if data.get("records") is not None and ds.get("record_count"):
                 data["selectivity"] = round(data["records"] / ds["record_count"], 5)

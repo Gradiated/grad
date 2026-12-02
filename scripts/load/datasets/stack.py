@@ -26,7 +26,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-REPO = Path(__file__).resolve().parents[3]
+# GRAD_REPO: the grad checkout to run (default: the one holding this script).
+REPO = Path(os.environ.get("GRAD_REPO") or Path(__file__).resolve().parents[3])
 API_DIR = REPO / "server" / "api"
 TRAINER_DIR = REPO / "server" / "trainer"
 PG_IMAGE = "postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73"
