@@ -259,8 +259,12 @@ export const routerGroupKey = (record: DatasetRecord): string => {
 };
 
 /**
- * The train/eval split the trainer uses for a recipe. Router runs split whole
- * prompt groups (by_session means by_group there), like RouterRunner.
+ * The train/eval split the trainer uses for a recipe. Router runs keep prompt
+ * groups whole: with `by_session`, prompt groups whose records agree on a
+ * single `session_id` stay together by that session (preventing multi-turn
+ * conversation leakage), while groups without a `session_id` or with distinct
+ * per-record `session_id`s fall back to their prompt `group_id`. Matches
+ * `RouterRunner`.
  */
 export const splitForRecipe = (
   kind: RecipeKind,
@@ -273,18 +277,45 @@ export const splitForRecipe = (
 ): { train: DatasetRecord[]; eval: DatasetRecord[] } => {
   if (kind !== "router") return splitRecords(records, options);
 
-  const keyed = records.map((r) =>
+  const groupIds = records.map((r) =>
     r.group_id !== undefined && r.group_id !== null
-      ? r
-      : { ...r, group_id: routerGroupKey(r) },
+      ? r.group_id
+      : routerGroupKey(r),
   );
+  const groupSessions = new Map<string, Set<string>>();
+  if (options.strategy === "by_session") {
+    for (let i = 0; i < records.length; i += 1) {
+      const sid = records[i]!.session_id;
+      if (typeof sid === "string" && sid.length > 0) {
+        const gid = groupIds[i]!;
+        let set = groupSessions.get(gid);
+        if (!set) {
+          set = new Set();
+          groupSessions.set(gid, set);
+        }
+        set.add(sid);
+      }
+    }
+  }
+
+  const keyed = records.map((r, i) => {
+    const groupId = groupIds[i]!;
+    if (options.strategy === "by_session") {
+      const sids = groupSessions.get(groupId);
+      const canonicalSid =
+        sids && sids.size === 1
+          ? (sids.values().next().value as string)
+          : groupId;
+      return r.group_id === groupId && r.session_id === canonicalSid
+        ? r
+        : { ...r, group_id: groupId, session_id: canonicalSid };
+    }
+    return r.group_id === groupId ? r : { ...r, group_id: groupId };
+  });
   const original = new Map(
     keyed.map((r, i) => [r, records[i] as DatasetRecord]),
   );
-  const { train, eval: evalSet } = splitRecords(keyed, {
-    ...options,
-    strategy: options.strategy === "by_session" ? "by_group" : options.strategy,
-  });
+  const { train, eval: evalSet } = splitRecords(keyed, options);
   const back = (rs: DatasetRecord[]) =>
     rs.map((r) => original.get(r) as DatasetRecord);
 
@@ -877,6 +908,7 @@ export const planRun = (
       allRecords: records,
       trainRecords: train,
       evalRecords: evalSet,
+      splitStrategy,
       splitSeed,
       maxSeqLen,
       renderOptions,

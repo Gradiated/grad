@@ -243,10 +243,10 @@ describe("router pre-flight health checks in runs.plan", () => {
   it("computes healthy router_summary with zero health warnings on complete priced dataset", async () => {
     t = await makeTestApp();
     const records: Record<string, unknown>[] = [];
-    // 500 prompt groups with 2 candidates each, balanced sessions, cost_usd logged.
+    // 500 prompt groups with 2 candidates each across 250 balanced sessions, cost_usd logged.
     for (let i = 0; i < 500; i += 1) {
       const gid = `g_${i}`;
-      const sid = `sess_${i % 20}`;
+      const sid = `sess_${i % 250}`;
       records.push(
         {
           id: `r_${i}_cheap`,
@@ -359,9 +359,9 @@ describe("router pre-flight health checks in runs.plan", () => {
     expect(rs.split_counts.selection_groups).toBeGreaterThanOrEqual(30);
     expect(rs.split_counts.heldout_groups).toBeGreaterThanOrEqual(30);
     expect(rs.session_skew).toEqual({
-      unique_sessions: 20,
-      top_session_share: 0.05,
-      max_session_records: 50,
+      unique_sessions: 250,
+      top_session_share: 0.004,
+      max_session_records: 4,
     });
     expect(rs.estimated_prompt_tokens).toMatchObject({
       estimated_truncated_groups: 0,

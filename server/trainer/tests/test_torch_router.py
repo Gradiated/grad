@@ -73,6 +73,17 @@ class RoutingMathTests(TorchCase):
         with self.assertRaisesRegex(RecipeDataError, r"\[0, 1\]"):
             collect_groups([{"prompt": "p", "scores": {"a/x": 3.0}}], None, None)
 
+        # Shared session_id within a prompt group is preserved; conflicting per-row session_ids yield None.
+        shared_rows = [
+            {"prompt": "p1", "group_id": "g1", "session_id": "conv-1", "metadata": {"model": "a"}, "scores": {"ok": 1.0}},
+            {"prompt": "p1", "group_id": "g1", "session_id": "conv-1", "metadata": {"model": "b"}, "scores": {"ok": 0.0}},
+            {"prompt": "p2", "group_id": "g2", "session_id": "r1", "metadata": {"model": "a"}, "scores": {"ok": 1.0}},
+            {"prompt": "p2", "group_id": "g2", "session_id": "r2", "metadata": {"model": "b"}, "scores": {"ok": 0.0}},
+        ]
+        sess_groups, _, _ = collect_groups(shared_rows, None, "ok")
+        by_key = {g["key"]: g["session_id"] for g in sess_groups}
+        self.assertEqual(by_key, {"g1": "conv-1", "g2": None})
+
     def test_utility_multi_tier_pool_beats_single_threshold(self) -> None:
         """20x cheaper model + 1.05x cheaper model + fallback: utility routing offloads substantially."""
         from grad_trainer.recipes.router import (

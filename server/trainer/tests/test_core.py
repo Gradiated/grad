@@ -27,7 +27,7 @@ from grad_trainer.metrics import (
     softmax,
 )
 from grad_trainer.models import is_offline, resolve_model
-from grad_trainer.recipes.data import with_prompt_groups
+from grad_trainer.recipes.data import prepare_router_records
 from grad_trainer.splits import split_records, two_folds
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -40,10 +40,8 @@ class SplitParityTests(unittest.TestCase):
         out = []
         for case in cases:
             records, options = case["records"], dict(case["options"])
-            if case.get("kind") == "router":  # as RouterRunner: whole prompt groups, by_session -> by_group
-                records = with_prompt_groups(records)
-                if options["strategy"] == "by_session":
-                    options["strategy"] = "by_group"
+            if case.get("kind") == "router":  # as RouterRunner: whole prompt groups, preserving shared session_id
+                records = prepare_router_records(records, options["strategy"])
             train, held = split_records(records, **options)
             ids = {r["id"] if case.get("kind") else id(r): i for i, r in enumerate(case["records"])}
             key = (lambda r: r["id"]) if case.get("kind") else id
@@ -87,6 +85,37 @@ class SplitParityTests(unittest.TestCase):
         self.assertEqual(sorted(a + b), list(range(10)))
         a, b = two_folds([1], ["x"], 0)
         self.assertEqual((a, b), ([1], []))
+
+    def test_prepare_router_records_preserves_shared_session_and_falls_back_on_conflicts(self) -> None:
+        # Multi-turn conversations where every candidate response for a turn shares session_id.
+        multi_turn = [
+            {"id": f"s{s}-t{t}-m{m}", "session_id": f"conv-{s}", "group_id": f"s{s}-t{t}", "prompt": f"p{s}-{t}"}
+            for s in range(20)
+            for t in range(3)
+            for m in range(2)
+        ]
+        prepared = prepare_router_records(multi_turn, "by_session")
+        train, held = split_records(prepared, strategy="by_session", eval_fraction=0.3, seed=42)
+        train_sessions = {r["session_id"] for r in train}
+        held_sessions = {r["session_id"] for r in held}
+        self.assertTrue(train_sessions and held_sessions)
+        self.assertTrue(train_sessions.isdisjoint(held_sessions))
+        self.assertEqual(len(train) % 6, 0)
+        self.assertEqual(len(held) % 6, 0)
+
+        # Partial session_id within one prompt group propagates the single shared session_id.
+        partial = [
+            {"id": "a0", "session_id": "conv-1", "group_id": "g0", "prompt": "p0"},
+            {"id": "a1", "group_id": "g0", "prompt": "p0"},
+        ]
+        self.assertEqual([r["session_id"] for r in prepare_router_records(partial, "by_session")], ["conv-1", "conv-1"])
+
+        # Distinct per-row session_ids inside one prompt group fall back to group_id so the group stays intact.
+        conflicting = [
+            {"id": "r0", "session_id": "row-0", "group_id": "g0", "prompt": "p0"},
+            {"id": "r1", "session_id": "row-1", "group_id": "g0", "prompt": "p0"},
+        ]
+        self.assertEqual([r["session_id"] for r in prepare_router_records(conflicting, "by_session")], ["g0", "g0"])
 
 
 class MetricsTests(unittest.TestCase):
