@@ -212,15 +212,21 @@ def _row_groups(table: pa.Table) -> Iterator[pa.Table]:
         yield table.slice(start, rows)
 
 
-def encode_records(records: list[dict[str, Any]], path: Path) -> "SegmentInfo":
-    """Writes ``records`` (each with an id) as one ingest segment at ``path``."""
-    rows = [record_to_row(r, i) for i, r in enumerate(records)]
+def encode_rows(rows: list[dict[str, Any]], path: Path) -> "SegmentInfo":
+    """Writes rows (``record_to_row``, in arrival order) as one ingest segment at ``path``: sorted
+    by ``(id_hash, seq)`` past ``SORT_ABOVE_ROWS`` rows. ``sha256`` is left to the caller."""
     info = SegmentInfo.of(rows)
     table = rows_table(rows)
     sort = len(rows) > SORT_ABOVE_ROWS
     if sort:
         table = table.sort_by([("id_hash", "ascending"), ("seq", "ascending")])
     write_table(table, path, sorted_by_hash=sort)
+    return info
+
+
+def encode_records(records: list[dict[str, Any]], path: Path) -> "SegmentInfo":
+    """Writes ``records`` (each with an id) as one ingest segment at ``path``."""
+    info = encode_rows([record_to_row(r, i) for i, r in enumerate(records)], path)
     info.sha256 = content_sha256(records)
     return info
 

@@ -71,7 +71,8 @@ summary = import_runner.run(source, connector, emit_batch=post_records, workdir=
 `http://127.0.0.1:8787`), authenticating with `GRAD_WORKER_TOKEN`, else the file in `GRAD_WORKER_TOKEN_FILE`
 (re-read on every request, so a rotated token needs no restart), else `TRAINER_API_KEY` (then `GRAD_API_KEY`,
 `GRADIATED_API_KEY`), and claims
-the job kinds in `GRAD_WORKER_KINDS` (default `train,import,trainer`). Run GPU pools with `train` and a
+the job kinds in `GRAD_WORKER_KINDS` (default `train,import,trainer,dataset`; `import` implies `dataset`, the
+folds that make dataset versions readable, docs/DATASET_STORAGE.md). Run GPU pools with `train` and a
 CPU pool with `import`: imports and source syncs are the only jobs that carry workspace secrets.
 Also: `GRAD_WORKER_ID` (a name prefix, default host-pid; every process appends a random suffix), `GRAD_LEASE_SECONDS` (180),
 `GRAD_POLL_INTERVAL_S` (1.0), `GRAD_WORKDIR` (a temp dir; each job gets a locked directory in it,

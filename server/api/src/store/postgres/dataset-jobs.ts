@@ -1,0 +1,68 @@
+import type { Clock } from "../../clock.js";
+import type { WorkerPresence } from "../../cache/index.js";
+import type {
+  DatasetJobPayload,
+  DatasetJobRecord,
+  DatasetJobRepository,
+} from "../types.js";
+import type { NotifyBus } from "../../cache/index.js";
+import type { Db, Row } from "./db.js";
+import { createJobBackedRepository } from "./jobs.js";
+import { j, s, toJob } from "./mappers.js";
+
+const toPayload = (r: Row): DatasetJobPayload => {
+  const p = j<Record<string, unknown>>(r.payload, {});
+
+  return {
+    dataset_id: s(p.dataset_id),
+    op: "fold",
+    fold: j<DatasetJobPayload["fold"]>(p.fold, null),
+  };
+};
+
+/** Dataset jobs (folds; filters and exports later): payload-only grad_jobs rows. */
+export const createDatasetJobRepository = (
+  db: Db,
+  clock: Clock,
+  workers?: WorkerPresence,
+  notify?: NotifyBus,
+): DatasetJobRepository => {
+  const repo = createJobBackedRepository<DatasetJobRecord>(db, clock, {
+    kind: "dataset",
+    table: null,
+    workers,
+    notify,
+    types: { json: new Set(["fold"]), timestamps: new Set() },
+    map: (row) => ({ ...toJob(row), ...toPayload(row) }),
+  });
+
+  return {
+    getById: repo.getById,
+    update: repo.update,
+    anyQueued: async (options) =>
+      (
+        await db.query(
+          `SELECT 1 FROM grad_jobs WHERE kind = 'dataset'
+           AND status = ANY($1::text[]) LIMIT 1`,
+          [options?.running ? ["queued", "running"] : ["queued"]],
+        )
+      ).length > 0,
+    activeFold: (datasetId) =>
+      repo.find(
+        "payload->>'dataset_id' = $1 AND payload->>'op' = 'fold' AND status IN ('queued', 'running')",
+        [datasetId],
+      ),
+    create: (input) =>
+      repo.insert(
+        {
+          kind: "dataset",
+          workspaceId: input.workspaceId,
+          maxAttempts: input.maxAttempts,
+          maxQueued: input.maxQueued,
+          idempotency: input.idempotency,
+          payload: { dataset_id: input.datasetId, op: input.op, fold: null },
+        },
+        null,
+      ),
+  };
+};

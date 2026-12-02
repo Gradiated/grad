@@ -59,7 +59,9 @@ import type {
   RunPatch,
   RunRecord,
 } from "../store/types.js";
-import { gzipJsonlStream, streamVersionGzip } from "./dataset-records.js";
+import type { DatasetReadPlan } from "../contracts.js";
+import { writeRecordsPart } from "./dataset-records.js";
+import { workerPlan } from "./dataset-plan.js";
 import type { DatasetService } from "./datasets.js";
 import type { EvalService } from "./evals/service.js";
 import { labelRecords, settleLabelledRuns } from "./router-labels.js";
@@ -329,11 +331,12 @@ export interface RunLifecycle {
     id: string,
     body: EventBody,
   ): Promise<void>;
-  datasetStream(
+  /** The run's training data as a worker read plan (Parquet segments). */
+  datasetPlan(
     principal: AuthPrincipal,
     id: string,
     attempt: number,
-  ): Promise<ReadableStream<Uint8Array>>;
+  ): Promise<DatasetReadPlan>;
 
   /** The train kind's hooks in the job queue. */
   handler: JobKindHandler;
@@ -1540,13 +1543,51 @@ export const createRunLifecycle = (
       return rows.length;
     },
 
-    datasetStream: async (principal, id, attempt) => {
+    datasetPlan: async (principal, id, attempt) => {
       await loadForReader(store, principal, id, attempt);
-      const training = await trainingRecords(await loadById(id));
+      const run = await loadById(id);
+      const training = await trainingRecords(run);
+      if (training.kind === "dataset") {
+        return workerPlan(storage, training.version);
+      }
+      // Labels from an eval: one segment under the run's prefix (content-
+      // addressed, so every attempt and replica writes the same object).
+      const part = await writeRecordsPart(
+        storage,
+        (sha) =>
+          `ws/${encodeURIComponent(run.workspace_id)}/jobs/${run.id}/labels/${sha}.parquet`,
+        training.records,
+      );
 
-      return training.kind === "dataset"
-        ? streamVersionGzip(storage, training.version)
-        : gzipJsonlStream(training.records);
+      // One id each: a one-file delta, read as a ready version.
+      return workerPlan(storage, {
+        dataset_id: run.dataset_id,
+        version: run.dataset_version,
+        state: "ready",
+        record_count: training.records.length,
+        base: null,
+        delta: {
+          id: `labels:${part.sha256}`,
+          kind: "delta",
+          version: run.dataset_version,
+          bucket_bits: 0,
+          rows: part.rows,
+          records: part.count,
+          bytes: part.bytes,
+          files: [
+            {
+              bucket: 0,
+              ordinal: 0,
+              key: part.key,
+              rows: part.rows,
+              records: part.count,
+              bytes: part.bytes,
+              min_ts: part.min_ts,
+              max_ts: part.max_ts,
+            },
+          ],
+        },
+      });
     },
   };
 };

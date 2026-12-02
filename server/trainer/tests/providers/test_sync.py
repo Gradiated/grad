@@ -142,7 +142,8 @@ class MergeTests(unittest.TestCase):
         merged = merge_records(parts)
         self.assertEqual(
             merged,
-            [{"id": "a", "messages": [4], "scores": {"s": 1.0}, "expected_output": "fix"}, {"messages": [2]}, {"id": "b", "messages": [3], "scores": {"early": 1.0}}],
+            # Each record at its latest content (a re-sync moves "a" last).
+            [{"messages": [2]}, {"id": "b", "messages": [3], "scores": {"early": 1.0}}, {"id": "a", "messages": [4], "scores": {"s": 1.0}, "expected_output": "fix"}],
         )
         self.assertEqual(merge_records([{"id": "c", "messages": []}, {"id": "c", "messages": [1]}]), [{"id": "c", "messages": [1]}])
 

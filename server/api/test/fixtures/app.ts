@@ -1,3 +1,4 @@
+import { startFoldWorker } from "./fold-worker.js";
 import {
   createLocalApiKeyAuth,
   createNoopBillingAdapter,
@@ -88,11 +89,14 @@ export interface TestApp {
 }
 
 /** Builds an app over this test file's (emptied) Postgres schema, its own prefix in the run's S3 bucket and a manual clock. */
-export const makeTestApp = async (
-  overrides: Omit<Partial<AppDependencies>, "settings"> & {
-    settings?: SettingsOverrides;
-  } = {},
-): Promise<TestApp> => {
+export const makeTestApp = async ({
+  foldWorker = true,
+  ...overrides
+}: Omit<Partial<AppDependencies>, "settings"> & {
+  settings?: SettingsOverrides;
+  /** Run dataset folds in-process (fixtures/fold-worker.ts); default true. */
+  foldWorker?: boolean;
+} = {}): Promise<TestApp> => {
   const clock =
     overrides.clock instanceof ManualClock
       ? overrides.clock
@@ -119,7 +123,11 @@ export const makeTestApp = async (
     clock,
     inferenceConfigured: false,
     ...overrides,
-    settings: resolveSettings({ maxAttempts: 3, ...overrides.settings }),
+    settings: resolveSettings({
+      maxAttempts: 3,
+      waitForFolds: foldWorker,
+      ...overrides.settings,
+    }),
   };
   const { app, services, startDraining } = createGradApp(deps);
 
@@ -150,6 +158,14 @@ export const makeTestApp = async (
       : Promise.resolve(app.request(pathname, requestInit));
   };
 
+  const folds = foldWorker
+    ? startFoldWorker({
+        request,
+        token: TRAINER_KEY,
+        queued: () => store.datasetJobs.anyQueued().catch(() => false),
+      })
+    : null;
+
   return {
     app,
     services,
@@ -177,6 +193,7 @@ export const makeTestApp = async (
       return secret;
     },
     close: async () => {
+      await folds?.stop();
       await services.events.close();
       await services.trainerSignals.close();
       if (!overrides.ephemeral) {

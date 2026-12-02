@@ -416,7 +416,9 @@ export interface Dataset {
   name: string;
   /** Current version. Every push, import, score or sync that changes records adds one; runs and evals pin a version. */
   version: number;
-  /** Records in the current version after merging: score updates fold into their records, and a full source sync restarts the count. A record pushed again with an id it already has counts again. */
+  /** The latest readable version. A new version is pending until the dataset's fold job merges it (seconds for a small dataset, a few minutes for a large or constantly syncing one); reads, runs and evals use ready versions. */
+  readyVersion: number;
+  /** Records in the current version after merging: score updates fold into their records, and a full source sync restarts the count. Exact once the version is ready (for a dataset over 4M records, once its delta folds into the base); until then an upper bound. */
   recordCount: number;
   /** Free-form metadata you set at creation. */
   metadata: Record<string, unknown>;

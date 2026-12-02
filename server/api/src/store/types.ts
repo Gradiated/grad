@@ -102,7 +102,7 @@ export interface ApiKeyRepository {
 
 // --- Datasets ----------------------------------------------------------------
 
-/** One immutable gzip-compressed JSONL object. */
+/** One immutable dataset segment (a grad.dataset/2 Parquet file). */
 export interface DatasetPart {
   key: string;
   /**
@@ -112,18 +112,81 @@ export interface DatasetPart {
   count: number;
   /** It starts with a reset marker: the version's count restarts here. */
   resets: boolean;
-  /** Of the uncompressed JSONL. */
+  /** Content hash: sha256 of the part's records as JSONL, in arrival order. */
   sha256: string;
-  /** Stored (compressed) size. */
+  /** Stored size. */
+  bytes: number;
+  /** `parquet` (a grad.dataset/2 segment) or `jsonl` (legacy, until converted). */
+  format: "parquet" | "jsonl";
+  /** Stored rows: records plus score updates. */
+  rows: number;
+  updates: number;
+  /** Over its record rows; ISO timestamps or null. */
+  min_ts: string | null;
+  max_ts: string | null;
+  score_names: string[];
+}
+
+/** A legacy gzip JSONL part waiting for its conversion to Parquet. */
+export interface LegacyPart {
+  dataset_id: string;
+  workspace_id: string;
+  key: string;
   bytes: number;
 }
 
-/** A pinned version: every part with version <= `version`, in order. */
+/** One file of a fold: a base bucket's (time-sorted) or a delta's (id_hash-sorted). */
+export interface FoldFile {
+  bucket: number;
+  ordinal: number;
+  key: string;
+  rows: number;
+  records: number;
+  bytes: number;
+  min_ts: string | null;
+  max_ts: string | null;
+}
+
+/** A fold's merged state (docs/DATASET_STORAGE.md): a base or a delta over one. */
+export interface DatasetFold {
+  id: string;
+  kind: "base" | "delta";
+  version: number;
+  bucket_bits: number;
+  rows: number;
+  records: number;
+  bytes: number;
+  files: FoldFile[];
+}
+
+/** pending until a fold holds it; superseded when a later version was folded first. */
+export type VersionState = "pending" | "ready" | "superseded";
+
+/**
+ * A pinned version: its parts (every part with version <= `version`, in
+ * order) and, once folded, the base and delta readers read.
+ */
 export interface DatasetVersion {
   dataset_id: string;
   version: number;
   parts: DatasetPart[];
   record_count: number;
+  state: VersionState;
+  base: DatasetFold | null;
+  delta: DatasetFold | null;
+}
+
+/** What a fold job folds: the latest ready state and the parts after it. */
+export interface FoldInput {
+  dataset_id: string;
+  workspace_id: string;
+  /** The version the fold makes ready (the head when it is claimed). */
+  version: number;
+  /** The ready version it builds on (0: none, or a reset since). */
+  ready_version: number;
+  base: DatasetFold | null;
+  delta: DatasetFold | null;
+  parts: DatasetPart[];
 }
 
 export interface DatasetRepository {
@@ -186,6 +249,47 @@ export interface DatasetRepository {
     datasetId: string,
     key: string,
   ): Promise<IdempotentHit | null>;
+  /** A version's state (one row read: what a waiting push polls), null past the head. */
+  versionStateOf(
+    datasetId: string,
+    version: number,
+  ): Promise<VersionState | null>;
+  /** The latest ready version (0 when none is). */
+  latestReady(datasetId: string): Promise<number>;
+  /**
+   * The input of a fold to the head version, or null when there is nothing
+   * to fold (the head is ready) or a part still waits for its conversion.
+   */
+  foldInput(datasetId: string): Promise<FoldInput | null>;
+  /**
+   * Commits a fold: the fold and its files, `version` ready (with its merged
+   * count) and the pending versions before it superseded. A base fold keeps
+   * the previous base's files of the buckets it didn't rewrite.
+   */
+  commitFold(input: {
+    input: FoldInput;
+    jobId: string;
+    kind: "base" | "delta";
+    bucketBits: number;
+    files: FoldFile[];
+    rewritten: readonly number[];
+    rows: number;
+    records: number;
+  }): Promise<void>;
+  /** Datasets with a pending version and no active fold job, oldest first. */
+  unfolded(limit: number): Promise<
+    Array<{
+      dataset_id: string;
+      workspace_id: string;
+      since: string;
+      base_rows: number;
+      last_fold_at: string | null;
+    }>
+  >;
+  /** Legacy JSONL parts to convert (any datasets), up to `limit`. */
+  listLegacyParts(limit: number): Promise<LegacyPart[]>;
+  /** Points every row of a legacy part at its Parquet segment. */
+  convertPart(oldKey: string, part: DatasetPart): Promise<void>;
   /** Version 0 is the empty dataset; null past the current version. */
   getVersion(
     datasetId: string,
@@ -1579,6 +1683,7 @@ export interface Repositories {
   environments: EnvironmentRepository;
   jobs: JobRepository;
   imports: ImportJobRepository;
+  datasetJobs: DatasetJobRepository;
   runs: RunRepository;
   artifacts: ArtifactRepository;
   evals: EvalRepository;
@@ -2074,4 +2179,39 @@ export interface Store extends Repositories {
   /** The storage keys no artifact or dataset part references. */
   unreferencedKeys(keys: readonly string[]): Promise<string[]>;
   close(): Promise<void>;
+}
+
+// --- Dataset jobs (folds, filters, exports) -------------------------------------
+
+export type DatasetJobStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+/** The fields a dataset job keeps in its job's payload. */
+export interface DatasetJobPayload {
+  dataset_id: string;
+  op: "fold";
+  /** Fold jobs: what the claim decided to fold (set at claim). */
+  fold: (FoldInput & { mode: "minor" | "major"; bucket_bits: number }) | null;
+}
+
+export type DatasetJobRecord = JobFields<DatasetJobStatus> & DatasetJobPayload;
+
+export interface DatasetJobRepository {
+  create(
+    input: JobCreate & { datasetId: string; op: DatasetJobPayload["op"] },
+  ): Promise<DatasetJobRecord>;
+  getById(id: string): Promise<DatasetJobRecord | null>;
+  /** Whether any dataset job is queued (`running` too: whether any is active). */
+  anyQueued(options?: { running?: boolean }): Promise<boolean>;
+  /** A queued or running fold of the dataset, if any. */
+  activeFold(datasetId: string): Promise<DatasetJobRecord | null>;
+  update(
+    id: string,
+    patch: JobPatch & Partial<DatasetJobPayload>,
+    expect?: JobExpectation,
+  ): Promise<DatasetJobRecord | null>;
 }

@@ -159,7 +159,7 @@ Every upload uses checksum-bound presigned PUTs (`Content-Length` + `x-amz-check
 | --- | --- | --- |
 | `artifacts/<workspace>/<sha256>` | Immutable released bundles (trained, promoted, uploaded, imported) | Kept for the life of the workspace |
 | `ws/<workspace>/jobs/<job>/<attempt>/<sha256>` | Checkpoints and staged import parts | Checkpoint retention / `ORPHAN_BLOB_DAYS` |
-| `ws/<workspace>/datasets/...` | Versioned `.jsonl.gz` dataset parts | Kept |
+| `ws/<workspace>/datasets/...` | Versioned Parquet dataset segments ([DATASET_STORAGE.md](DATASET_STORAGE.md)) | Kept |
 | `ws/<workspace>/environments/<id>/bundle.tar.gz` | Immutable versioned Harbor / sandbox environment bundles | Kept while environment is active |
 | `uploads/<workspace>/<sha256>` | Staged dataset and artifact uploads | Swept after 7 days |
 
@@ -182,7 +182,6 @@ node dist/main.js worker --kinds eval
 | `GRAD_JUDGE_BASE_URL`, `GRAD_JUDGE_API_KEY` | inference endpoint | OpenAI-compatible endpoint for `Judge` rubric items. |
 | `EVAL_CONCURRENCY` | `8` | Max concurrent model/judge calls per worker. |
 | `GRAD_EVAL_CAPACITY_WAIT_SECONDS` | `720` | Max seconds a call waits in place on `503 capacity_unavailable` or `429` before failing the eval. |
-| `GRAD_EVAL_TMP_MAX_GB` | none | Max temp disk (GB) for staging a dataset version (Helm sets `evals.tmpSizeGb`, default `20`). |
 | `GRAD_WORKER_ID` | hostname | Worker identifier shown in leases and logs. |
 | `GRAD_LEASE_SECONDS` / `GRAD_POLL_INTERVAL_S` | `180` / `1` | Lease duration and idle poll interval. |
 
@@ -297,6 +296,10 @@ More than 5% of Postgres queries failed over 5 min. Check Postgres health, failo
 
 #### GradStorageErrors
 Object storage requests are failing repeatedly. Check bucket health, IRSA/Pod Identity/static credentials, KMS permissions, and API logs for the S3 error code.
+
+#### GradDatasetFoldBacklog
+
+A dataset version has been pending for more than 15 minutes. New versions become readable only after a fold job (job kind `dataset`, run by the CPU workers of the import pool) merges them; until then reads, runs and evals use the dataset's last ready version ([DATASET_STORAGE.md](DATASET_STORAGE.md#folds)). Check that the import pool has workers (`grad_workers_online{kind="dataset"}`) and look for failed `dataset` jobs in the worker logs. A dataset over 4M records folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120).
 
 #### GradMaintenanceStalled
 No API replica finished a maintenance tick for 5 min (affecting lease expiry, retention, and KEDA gauges). Usually caused by Postgres issues ([GradDatabaseErrors](#graddatabaseerrors)); otherwise roll API pods one at a time.

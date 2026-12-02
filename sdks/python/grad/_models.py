@@ -313,6 +313,7 @@ class Dataset(APIObject):
     name: str
     workspace_id: str | None = None
     version: int = 0
+    ready_version: int = 0
     record_count: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
     created_at: str | None = None

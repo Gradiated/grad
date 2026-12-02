@@ -12,13 +12,15 @@ import { ApiKeyScopeSchema } from "../../contracts.js";
 import { newId } from "../../ids.js";
 import type {
   ApiKeyRepository,
+  DatasetFold,
   DatasetPart,
   DatasetRepository,
+  VersionState,
   IdempotentHit,
   KeyLookupResult,
 } from "../types.js";
 import { Params, type Db } from "./db.js";
-import { toApiKey, toDataset, toPart } from "./mappers.js";
+import { iso, isoN, toApiKey, toDataset, toPart } from "./mappers.js";
 import { filterSql, first, listNewest, nowIso } from "./shared.js";
 
 const findHit = async (
@@ -163,6 +165,16 @@ export const createApiKeyRepository = (
   };
 };
 
+/** A part's format and statistics columns, in insert order. */
+const partStats = (part: DatasetPart): unknown[] => [
+  part.format,
+  part.rows,
+  part.updates,
+  part.min_ts,
+  part.max_ts,
+  part.score_names,
+];
+
 export const createDatasetRepository = (
   db: Db,
   clock: Clock,
@@ -179,8 +191,9 @@ export const createDatasetRepository = (
       const inserted = await db.query(
         `INSERT INTO grad_dataset_parts
            (dataset_id, version, key, count, resets, sha256, bytes, idempotency_key, request_hash,
-            created_at, push_sha256)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz, $11)
+            created_at, push_sha256, format, rows, updates, min_ts, max_ts, score_names)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz, $11, $12, $13, $14,
+                 $15::timestamptz, $16::timestamptz, $17::text[])
          ON CONFLICT (dataset_id, push_sha256) DO NOTHING RETURNING id`,
         [
           datasetId,
@@ -194,6 +207,7 @@ export const createDatasetRepository = (
           i === 0 ? (idempotency?.hash ?? null) : null,
           nowIso(clock),
           push ? part.sha256 : null,
+          ...partStats(part),
         ],
       );
       if (inserted.length === 0) return false;
@@ -229,9 +243,96 @@ export const createDatasetRepository = (
       ),
     );
     if (!row) throw new Error(`Dataset '${datasetId}' not found.`);
+    // Pending until a fold job holds it (docs/DATASET_STORAGE.md).
+    await db.query(
+      `INSERT INTO grad_dataset_versions (dataset_id, version, created_at)
+       VALUES ($1, $2, $3::timestamptz) ON CONFLICT DO NOTHING`,
+      [datasetId, Number(row.version), nowIso(clock)],
+    );
 
     return toDataset(row);
   };
+
+  /** Folds by id, with their files. */
+  const loadFolds = async (
+    ids: readonly (string | null)[],
+  ): Promise<Map<string, DatasetFold>> => {
+    const wanted = ids.filter((id): id is string => id !== null);
+    const out = new Map<string, DatasetFold>();
+    if (wanted.length === 0) return out;
+    const folds = await db.query(
+      "SELECT * FROM grad_dataset_folds WHERE id = ANY($1::text[])",
+      [wanted],
+    );
+    const files = await db.query(
+      `SELECT * FROM grad_dataset_fold_files WHERE fold_id = ANY($1::text[])
+       ORDER BY fold_id, bucket, ordinal`,
+      [wanted],
+    );
+    for (const f of folds) {
+      out.set(String(f.id), {
+        id: String(f.id),
+        kind: f.kind === "base" ? "base" : "delta",
+        version: Number(f.version),
+        bucket_bits: Number(f.bucket_bits),
+        rows: Number(f.rows),
+        records: Number(f.records),
+        bytes: Number(f.bytes),
+        files: files
+          .filter((x) => x.fold_id === f.id)
+          .map((x) => ({
+            bucket: Number(x.bucket),
+            ordinal: Number(x.ordinal),
+            key: String(x.key),
+            rows: Number(x.rows),
+            records: Number(x.records),
+            bytes: Number(x.bytes),
+            min_ts: isoN(x.min_ts),
+            max_ts: isoN(x.max_ts),
+          })),
+      });
+    }
+
+    return out;
+  };
+
+  /** A version's state row, with its folds. */
+  const versionState = async (datasetId: string, version: number) => {
+    const row = first(
+      await db.query(
+        "SELECT * FROM grad_dataset_versions WHERE dataset_id = $1 AND version = $2",
+        [datasetId, version],
+      ),
+    );
+    if (!row) return null;
+    const folds = await loadFolds([
+      row.base_fold as string | null,
+      row.delta_fold as string | null,
+    ]);
+
+    return {
+      state: String(row.state) as VersionState,
+      record_count: row.record_count === null ? null : Number(row.record_count),
+      base: row.base_fold ? (folds.get(String(row.base_fold)) ?? null) : null,
+      delta: row.delta_fold
+        ? (folds.get(String(row.delta_fold)) ?? null)
+        : null,
+    };
+  };
+
+  const partsBetween = async (
+    datasetId: string,
+    after: number,
+    upTo: number,
+  ): Promise<DatasetPart[]> =>
+    (
+      await db.query(
+        `SELECT * FROM grad_dataset_parts
+         WHERE dataset_id = $1 AND version > $2 AND version <= $3 AND key IS NOT NULL
+         ORDER BY version, settled_at, batch, id`,
+        [datasetId, after, upTo],
+      )
+    ).map(toPart);
 
   const repo: DatasetRepository = {
     create: async ({ id, workspaceId, name, metadata, idempotency }) => {
@@ -354,6 +455,39 @@ export const createDatasetRepository = (
         "SELECT dataset_id AS id, request_hash FROM grad_dataset_parts WHERE dataset_id = $1 AND idempotency_key = $2",
         [datasetId, key],
       ),
+    listLegacyParts: async (limit) =>
+      (
+        await db.query(
+          `SELECT DISTINCT ON (p.key) p.dataset_id, d.workspace_id, p.key, p.bytes
+           FROM grad_dataset_parts p JOIN grad_datasets d ON d.id = p.dataset_id
+           WHERE p.format = 'jsonl' AND p.key IS NOT NULL
+           ORDER BY p.key LIMIT $1`,
+          [limit],
+        )
+      ).map((r) => ({
+        dataset_id: String(r.dataset_id),
+        workspace_id: String(r.workspace_id),
+        key: String(r.key),
+        bytes: Number(r.bytes),
+      })),
+    convertPart: async (oldKey, part) => {
+      await db.query(
+        `UPDATE grad_dataset_parts
+         SET key = $2, sha256 = $3, bytes = $4, count = $5, resets = $6, format = $7, rows = $8,
+             updates = $9, min_ts = $10::timestamptz, max_ts = $11::timestamptz,
+             score_names = $12::text[]
+         WHERE key = $1 AND format = 'jsonl'`,
+        [
+          oldKey,
+          part.key,
+          part.sha256,
+          part.bytes,
+          part.count,
+          part.resets,
+          ...partStats(part),
+        ],
+      );
+    },
     getVersion: async (datasetId, version) => {
       const dataset = first(
         await db.query("SELECT version FROM grad_datasets WHERE id = $1", [
@@ -363,29 +497,201 @@ export const createDatasetRepository = (
       if (!dataset || version < 0 || version > Number(dataset.version)) {
         return null;
       }
-      const parts = (
-        await db.query(
-          `SELECT * FROM grad_dataset_parts
-           WHERE dataset_id = $1 AND version BETWEEN 1 AND $2 AND key IS NOT NULL
-           ORDER BY version, settled_at, batch, id`,
-          [datasetId, version],
-        )
-      ).map(toPart);
+      const parts = await partsBetween(datasetId, 0, version);
+      const state =
+        version === 0 ? null : await versionState(datasetId, version);
 
       return {
         dataset_id: datasetId,
         version,
         parts,
-        record_count: tally(parts).added,
+        record_count: state?.record_count ?? tally(parts).added,
+        // Version 0 is the empty dataset: always readable.
+        state: version === 0 ? "ready" : (state?.state ?? "pending"),
+        base: state?.base ?? null,
+        delta: state?.delta ?? null,
       };
     },
+    versionStateOf: async (datasetId, version) => {
+      const row = first(
+        await db.query(
+          "SELECT state FROM grad_dataset_versions WHERE dataset_id = $1 AND version = $2",
+          [datasetId, version],
+        ),
+      );
+
+      return row ? (String(row.state) as VersionState) : null;
+    },
+    latestReady: async (datasetId) =>
+      Number(
+        first(
+          await db.query(
+            `SELECT coalesce(max(version), 0) AS v FROM grad_dataset_versions
+             WHERE dataset_id = $1 AND state = 'ready'`,
+            [datasetId],
+          ),
+        )?.v ?? 0,
+      ),
+    foldInput: async (datasetId) => {
+      const dataset = first(
+        await db.query("SELECT * FROM grad_datasets WHERE id = $1", [
+          datasetId,
+        ]),
+      );
+      if (!dataset) return null;
+      const head = Number(dataset.version);
+      const ready = await repo.latestReady(datasetId);
+      if (head === 0 || ready >= head) return null;
+      const readyState =
+        ready > 0 ? await versionState(datasetId, ready) : null;
+      let parts = await partsBetween(datasetId, ready, head);
+      let base = readyState?.base ?? null;
+      let delta = readyState?.delta ?? null;
+      let readyVersion = ready;
+      // A full resync since: the fold starts over from its resetting part.
+      const reset = parts.map((p) => p.resets).lastIndexOf(true);
+      if (reset >= 0) {
+        parts = parts.slice(reset);
+        base = null;
+        delta = null;
+        readyVersion = 0;
+      }
+      if (ready === 0 && reset < 0) {
+        // Never folded: every part from the last reset of the whole history.
+        const all = await partsBetween(datasetId, 0, head);
+        const from = all.map((p) => p.resets).lastIndexOf(true);
+        parts = all.slice(Math.max(0, from));
+      }
+      if (parts.some((p) => p.format !== "parquet")) return null;
+
+      return {
+        dataset_id: datasetId,
+        workspace_id: String(dataset.workspace_id),
+        version: head,
+        ready_version: readyVersion,
+        base,
+        delta,
+        parts,
+      };
+    },
+    commitFold: ({
+      input,
+      jobId,
+      kind,
+      bucketBits,
+      files,
+      rewritten,
+      rows,
+      records,
+    }) =>
+      db.atomic(async () => {
+        // One fold commits per version; a stale one (another fold, or a
+        // version folded since) changes nothing.
+        const target = first(
+          await db.query(
+            `SELECT state FROM grad_dataset_versions
+             WHERE dataset_id = $1 AND version = $2 FOR UPDATE`,
+            [input.dataset_id, input.version],
+          ),
+        );
+        if (target?.state !== "pending") return;
+        const now = nowIso(clock);
+        const id = newId("fld");
+        // A base keeps the files of the buckets it didn't rewrite.
+        const kept =
+          kind === "base" && input.base && input.base.bucket_bits === bucketBits
+            ? input.base.files.filter((f) => !rewritten.includes(f.bucket))
+            : [];
+        const all = [...kept, ...files];
+        await db.query(
+          `INSERT INTO grad_dataset_folds
+             (id, dataset_id, kind, version, bucket_bits, rows, records, bytes, job_id, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz)`,
+          [
+            id,
+            input.dataset_id,
+            kind,
+            input.version,
+            bucketBits,
+            kind === "base" ? all.reduce((n, f) => n + f.rows, 0) : rows,
+            records,
+            all.reduce((n, f) => n + f.bytes, 0),
+            jobId,
+            now,
+          ],
+        );
+        for (const f of all) {
+          await db.query(
+            `INSERT INTO grad_dataset_fold_files
+               (fold_id, bucket, ordinal, key, rows, records, bytes, min_ts, max_ts)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz)`,
+            [
+              id,
+              f.bucket,
+              f.ordinal,
+              f.key,
+              f.rows,
+              f.records,
+              f.bytes,
+              f.min_ts,
+              f.max_ts,
+            ],
+          );
+        }
+        const baseFold = kind === "base" ? id : (input.base?.id ?? null);
+        const deltaFold = kind === "delta" ? id : null;
+        await db.query(
+          `UPDATE grad_dataset_versions
+           SET state = 'ready', record_count = $3, base_fold = $4, delta_fold = $5,
+               ready_at = $6::timestamptz
+           WHERE dataset_id = $1 AND version = $2`,
+          [input.dataset_id, input.version, records, baseFold, deltaFold, now],
+        );
+        await db.query(
+          `UPDATE grad_dataset_versions SET state = 'superseded'
+           WHERE dataset_id = $1 AND version < $2 AND state = 'pending'`,
+          [input.dataset_id, input.version],
+        );
+        await db.query(
+          `UPDATE grad_datasets SET ready_version = GREATEST(ready_version, $2),
+             record_count = CASE WHEN version = $2 THEN $3 ELSE record_count END
+           WHERE id = $1`,
+          [input.dataset_id, input.version, records],
+        );
+      }),
+    unfolded: async (limit) =>
+      (
+        await db.query(
+          `SELECT v.dataset_id, d.workspace_id, min(v.created_at) AS since,
+                  (SELECT max(f.created_at) FROM grad_dataset_folds f WHERE f.dataset_id = v.dataset_id) AS last_fold_at,
+                  coalesce((SELECT f.rows FROM grad_dataset_folds f
+                            WHERE f.dataset_id = v.dataset_id AND f.kind = 'base'
+                            ORDER BY f.version DESC LIMIT 1), 0) AS base_rows
+           FROM grad_dataset_versions v JOIN grad_datasets d ON d.id = v.dataset_id
+           WHERE v.state = 'pending'
+             AND NOT EXISTS (
+               SELECT 1 FROM grad_jobs j
+               WHERE j.kind = 'dataset' AND j.status IN ('queued', 'running')
+                 AND j.payload->>'dataset_id' = v.dataset_id)
+           GROUP BY v.dataset_id, d.workspace_id
+           ORDER BY since LIMIT $1`,
+          [limit],
+        )
+      ).map((r) => ({
+        dataset_id: String(r.dataset_id),
+        workspace_id: String(r.workspace_id),
+        since: iso(r.since),
+        base_rows: Number(r.base_rows),
+        last_fold_at: isoN(r.last_fold_at),
+      })),
     stagePart: async ({ datasetId, jobId, attempt, batch, part, dropped }) =>
       (
         await db.query(
           `INSERT INTO grad_dataset_parts
              (dataset_id, job_id, attempt, batch, key, count, resets, sha256, bytes, dropped,
-              created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::timestamptz)
+              created_at, format, rows, updates, min_ts, max_ts, score_names)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::timestamptz, $12, $13, $14,
+                   $15::timestamptz, $16::timestamptz, $17::text[])
            ON CONFLICT (job_id, attempt, batch) DO NOTHING RETURNING id`,
           [
             datasetId,
@@ -399,6 +705,7 @@ export const createDatasetRepository = (
             part?.bytes ?? 0,
             dropped,
             nowIso(clock),
+            ...(part ? partStats(part) : ["parquet", 0, 0, null, null, []]),
           ],
         )
       ).length > 0,
@@ -599,7 +906,9 @@ export const createDatasetRepository = (
         }
 
         const parts = await db.query<{ key: string }>(
-          "SELECT DISTINCT key FROM grad_dataset_parts WHERE dataset_id = $1 AND key IS NOT NULL",
+          `SELECT DISTINCT key FROM grad_dataset_parts WHERE dataset_id = $1 AND key IS NOT NULL
+           UNION SELECT DISTINCT ff.key FROM grad_dataset_fold_files ff
+             JOIN grad_dataset_folds f ON f.id = ff.fold_id WHERE f.dataset_id = $1`,
           [dataset.id],
         );
 

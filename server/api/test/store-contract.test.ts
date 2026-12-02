@@ -33,6 +33,12 @@ const part = (key: string, count = 2, resets = false): DatasetPart => ({
   resets,
   sha256: "a".repeat(64),
   bytes: count * 10,
+  format: "parquet",
+  rows: count,
+  updates: 0,
+  min_ts: null,
+  max_ts: null,
+  score_names: [],
 });
 
 const drain = async <T>(

@@ -141,7 +141,7 @@ class WorkerIntegrationTests(unittest.TestCase):
 
     def server(self, **kwargs: Any) -> FakeProtocolServer:
         srv = FakeProtocolServer(api_key=KEY, **kwargs)
-        srv.blobs.setdefault("/v1/trainer-jobs/run_1/dataset", DATASET)
+        srv.serve_dataset([DATASET])
         srv.__enter__()
         self.addCleanup(srv.__exit__)
         return srv

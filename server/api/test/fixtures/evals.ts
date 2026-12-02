@@ -29,14 +29,23 @@ export interface TestEvalWorker extends EvalWorker {
   close: () => Promise<void>;
 }
 
-/** The test app's routes as `fetch` (an API restart: point `target.app` elsewhere). */
+/**
+ * The test app's routes as `fetch` (an API restart: point `target.app`
+ * elsewhere). Presigned storage URLs (dataset segments) go to storage.
+ */
 export const appFetch =
   (target: { app: TestApp["app"] }): typeof fetch =>
-  async (input, init) =>
-    target.app.request(
+  async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (/^https?:\/\//.test(url) && !url.startsWith("http://grad.test")) {
+      return fetch(input, init);
+    }
+
+    return target.app.request(
       input instanceof Request ? input : String(input),
       init as RequestInit,
     );
+  };
 
 /** An eval worker (`grad-server worker --kinds eval`) wired to `t`'s routes. */
 export const startEvalWorker = (
@@ -50,7 +59,6 @@ export const startEvalWorker = (
     outageRetryMs?: number;
     outageMaxMs?: number;
     capacityMaxMs?: number;
-    tmpMaxBytes?: number;
   } = {},
 ): TestEvalWorker => {
   const regex = createRegexEvaluator();
@@ -74,7 +82,6 @@ export const startEvalWorker = (
     ...(options.capacityMaxMs !== undefined
       ? { capacityMaxMs: options.capacityMaxMs }
       : {}),
-    tmpMaxBytes: options.tmpMaxBytes,
   });
 
   return {
@@ -100,11 +107,17 @@ export const fakeInference = (fake: FakeOpenAI): InferenceClients => {
 
 /** Test app with an eval worker whose inference + judge clients point at a fake OpenAI-compatible server. */
 export const makeEvalHarness = async (
-  options: { maxAttempts?: number; billing?: BillingAdapter } = {},
+  options: {
+    maxAttempts?: number;
+    billing?: BillingAdapter;
+    /** False when the test reads through another app on the same schema (one fold worker per schema). */
+    foldWorker?: boolean;
+  } = {},
 ): Promise<EvalHarness> => {
   const fake = await startFakeOpenAI();
   const t = await makeTestApp({
     ...(options.billing ? { billing: options.billing } : {}),
+    ...(options.foldWorker === false ? { foldWorker: false } : {}),
     inferenceConfigured: true,
     settings: {
       maxAttempts: options.maxAttempts ?? 3,

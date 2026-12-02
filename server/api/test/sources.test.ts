@@ -1,3 +1,4 @@
+import { settleFolds } from "./fixtures/fold-worker.js";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 
@@ -972,6 +973,7 @@ describe("sources", () => {
       // The reaper failing a sync's last attempt.
       await syncNow(source.id);
       const lost = await claimImport();
+      await settleFolds(t.deps.store);
       t.clock.advanceSeconds(600);
       const reaped = await whileSourceHeld(source.id, lost.id, () =>
         t.services.queue.expireLeases(t.clock.now()),

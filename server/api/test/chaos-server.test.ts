@@ -484,7 +484,8 @@ describe("the maintenance tick on several replicas at once", () => {
     expect(await maintenanceErrors()).toBe(errorsBefore);
 
     const rows = await sql(
-      "SELECT kind, status, attempt FROM grad_jobs ORDER BY kind",
+      // Folds of the seeded dataset are the fold worker's, not this test's.
+      "SELECT kind, status, attempt FROM grad_jobs WHERE kind <> 'dataset' ORDER BY kind",
     );
     expect(rows).toEqual([
       { kind: "import", status: "queued", attempt: 0 },

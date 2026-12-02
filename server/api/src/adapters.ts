@@ -226,7 +226,10 @@ export const claimableKinds = <K extends string>(
     return (
       kinds === undefined ||
       kinds.includes(kind) ||
-      (kind === "trainer" && kinds.includes("train"))
+      (kind === "trainer" && kinds.includes("train")) ||
+      // Dataset jobs read and write datasets only (no workspace secrets): the
+      // CPU pools that run imports run them.
+      (kind === "dataset" && kinds.includes("import"))
     );
   });
 

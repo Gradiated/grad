@@ -22,18 +22,14 @@
    }
   ]
  ],
- "deltas": [
+ "delta": [
   {
-   "file": "py_ingest_3.parquet",
-   "rows": 100
+   "file": "py_delta_0.parquet",
+   "rows": 69
   },
   {
-   "file": "py_ingest_4.parquet",
-   "rows": 100
-  },
-  {
-   "file": "py_ingest_5.parquet",
-   "rows": 100
+   "file": "py_delta_1.parquet",
+   "rows": 61
   }
  ]
 }

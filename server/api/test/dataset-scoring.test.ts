@@ -337,7 +337,7 @@ describe("POST /v1/datasets/{name}/score", () => {
   });
 
   it("runs validators and code scorers without any model endpoint", async () => {
-    h = await makeEvalHarness();
+    h = await makeEvalHarness({ foldWorker: false });
     const t = await makeTestApp();
     try {
       await seedDataset(t, "logs", [
@@ -386,7 +386,7 @@ describe("POST /v1/datasets/{name}/score", () => {
   });
 
   it("strips leading <think> blocks in exact_match and deterministic validators unless expected_output contains <think>", async () => {
-    h = await makeEvalHarness();
+    h = await makeEvalHarness({ foldWorker: false });
     const t = await makeTestApp();
     try {
       await seedDataset(t, "cot", [

@@ -22,6 +22,7 @@ const caps = (n: number): QueueLimits["maxRunning"] => ({
   trainer: n,
   import: n,
   eval: n,
+  dataset: n,
 });
 
 describe("fair claims (store)", () => {

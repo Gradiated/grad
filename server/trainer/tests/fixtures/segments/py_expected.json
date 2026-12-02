@@ -239,24 +239,115 @@
 }
 },
 {
-"id": "r14",
+"id": "r15",
 "messages": [
 {
 "role": "user",
-"content": "q303"
+"content": "q588"
 },
 {
 "role": "assistant",
-"content": "a303"
+"content": "a588"
 }
 ],
-"timestamp": "2025-01-12T07:00:00Z",
+"timestamp": "2025-02-11T02:00:00Z",
 "scores": {
-"b": 0.79,
-"c": 0.141,
-"a": 0.034
+"b": 0.376,
+"a": 0.304
 },
-"expected_output": "ref 303"
+"expected_output": "fix 577",
+"metadata": {
+"env": "dev"
+}
+},
+{
+"id": "r54",
+"messages": [
+{
+"role": "user",
+"content": "q546"
+},
+{
+"role": "assistant",
+"content": "a546"
+}
+],
+"timestamp": "2025-02-16T04:00:00Z",
+"session_id": "s1",
+"scores": {
+"c": 0.836,
+"a": 0.95
+},
+"metadata": {
+"env": "dev",
+"tags": [
+"x"
+]
+}
+},
+{
+"id": "r52",
+"messages": [
+{
+"role": "user",
+"content": "q580"
+},
+{
+"role": "assistant",
+"content": "a580"
+}
+],
+"timestamp": "2025-09-10T03:00:00Z",
+"expected_output": "ref 580",
+"metadata": {
+"tags": [
+"x"
+]
+}
+},
+{
+"id": "r116",
+"messages": [
+{
+"role": "user",
+"content": "q538"
+},
+{
+"role": "assistant",
+"content": "a538"
+}
+],
+"timestamp": "2025-06-10T08:00:00Z",
+"scores": {
+"c": 0.387,
+"b": 0.286
+},
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r25",
+"messages": [
+{
+"role": "user",
+"content": "q595"
+},
+{
+"role": "assistant",
+"content": "a595"
+}
+],
+"timestamp": "2025-07-16T08:00:00Z",
+"session_id": "s4",
+"scores": {
+"c": 0.023,
+"a": 0.723,
+"b": 0.356
+},
+"metadata": {
+"env": "prod"
+}
 },
 {
 "id": "r95",
@@ -278,202 +369,104 @@
 }
 },
 {
-"id": "r38",
+"id": "r134",
 "messages": [
 {
 "role": "user",
-"content": "q308"
+"content": "q561"
 },
 {
 "role": "assistant",
-"content": "a308"
+"content": "a561"
 }
 ],
-"timestamp": "2025-07-11T09:00:00Z",
+"timestamp": "2025-07-18T09:00:00Z",
+"session_id": "s0",
 "scores": {
-"c": 0.569,
-"a": 0.444
+"c": 0.223,
+"b": 0.3
 },
-"expected_output": "ref 308",
-"metadata": {
-"env": "prod",
-"tags": [
-"x"
-]
-}
+"expected_output": "fix 227",
+"metadata": {}
 },
 {
-"id": "r92",
+"id": "r108",
 "messages": [
 {
 "role": "user",
-"content": "q322"
+"content": "q407"
 },
 {
 "role": "assistant",
-"content": "a322"
+"content": "a407"
 }
 ],
-"timestamp": "2025-02-12T05:00:00Z",
+"timestamp": "2025-05-17T09:00:00Z",
 "scores": {
-"a": 0.258,
-"b": 0.497
-},
-"expected_output": "ref 210"
-},
-{
-"id": "r27",
-"messages": [
-{
-"role": "user",
-"content": "q328"
-},
-{
-"role": "assistant",
-"content": "a328"
-}
-],
-"timestamp": "2025-04-19T08:00:00Z"
-},
-{
-"id": "r70",
-"messages": [
-{
-"role": "user",
-"content": "q348"
-},
-{
-"role": "assistant",
-"content": "a348"
-}
-],
-"timestamp": "2025-07-17T00:00:00Z",
-"session_id": "s3",
-"scores": {
-"a": 0.366
-},
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r148",
-"messages": [
-{
-"role": "user",
-"content": "q353"
-},
-{
-"role": "assistant",
-"content": "a353"
-}
-],
-"timestamp": "2025-06-18T04:00:00Z",
-"scores": {
-"c": 0.389
+"b": 0.419,
+"a": 0.632
 },
 "expected_output": {
-"k": 297
-},
-"metadata": {
-"tags": [
-"x",
-"y"
-]
+"k": 437
 }
 },
 {
-"id": "r44",
+"id": "r13",
 "messages": [
 {
 "role": "user",
-"content": "q358"
+"content": "q509"
 },
 {
 "role": "assistant",
-"content": "a358"
+"content": "a509"
 }
 ],
-"timestamp": "2025-03-15T01:00:00Z",
-"scores": {
-"b": 0.479,
-"a": 0.349
-},
-"metadata": {
-"tags": [
-"x",
-"y"
-]
-}
-},
-{
-"id": "r18",
-"messages": [
-{
-"role": "user",
-"content": "q359"
-},
-{
-"role": "assistant",
-"content": "a359"
-}
-],
-"timestamp": "2025-08-17T00:00:00Z",
-"scores": {
-"c": 0.226
-},
-"expected_output": {
-"k": 560
-},
-"metadata": {
-"env": "dev",
-"tags": [
-"x",
-"y"
-]
-}
-},
-{
-"id": "r143",
-"messages": [
-{
-"role": "user",
-"content": "q367"
-},
-{
-"role": "assistant",
-"content": "a367"
-}
-],
-"timestamp": "2025-05-15T01:00:00Z",
-"scores": {
-"c": 0.208,
-"a": 0.948
-},
-"expected_output": "ref 346",
+"timestamp": "2025-06-13T05:00:00Z",
+"expected_output": "ref 5",
 "metadata": {
 "env": "prod"
 }
 },
 {
-"id": "r99",
+"id": "r114",
 "messages": [
 {
 "role": "user",
-"content": "q380"
+"content": "q566"
 },
 {
 "role": "assistant",
-"content": "a380"
+"content": "a566"
 }
 ],
-"timestamp": "2025-04-12T01:00:00Z",
+"timestamp": "2025-08-19T01:00:00Z",
+"session_id": "s1",
 "scores": {
-"b": 0.05,
-"c": 0.18
+"c": 0.037,
+"a": 0.342
 },
-"expected_output": {
-"k": 242
+"expected_output": "ref 491",
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r76",
+"messages": [
+{
+"role": "user",
+"content": "q499"
+},
+{
+"role": "assistant",
+"content": "a499"
+}
+],
+"timestamp": "2025-01-14T05:00:00Z",
+"session_id": "s2",
+"scores": {
+"c": 0.763
 },
 "metadata": {
 "env": "prod"
@@ -501,65 +494,51 @@
 "expected_output": "fix 402"
 },
 {
-"id": "r149",
+"id": "r44",
 "messages": [
 {
 "role": "user",
-"content": "q398"
+"content": "q358"
 },
 {
 "role": "assistant",
-"content": "a398"
+"content": "a358"
 }
 ],
-"timestamp": "2025-05-19T04:00:00Z",
+"timestamp": "2025-03-15T01:00:00Z",
 "scores": {
-"c": 0.816
+"b": 0.479,
+"a": 0.349
 },
 "metadata": {
-"env": "dev"
+"tags": [
+"x",
+"y"
+]
 }
 },
 {
-"id": "r108",
+"id": "r121",
 "messages": [
 {
 "role": "user",
-"content": "q407"
+"content": "q553"
 },
 {
 "role": "assistant",
-"content": "a407"
+"content": "a553"
 }
 ],
-"timestamp": "2025-05-17T09:00:00Z",
+"timestamp": "2025-01-15T04:00:00Z",
 "scores": {
-"b": 0.419,
-"a": 0.632
-},
-"expected_output": {
-"k": 437
-}
-},
-{
-"id": "r76",
-"messages": [
-{
-"role": "user",
-"content": "q499"
-},
-{
-"role": "assistant",
-"content": "a499"
-}
-],
-"timestamp": "2025-01-14T05:00:00Z",
-"session_id": "s2",
-"scores": {
-"c": 0.763
+"b": 0.994,
+"c": 0.256
 },
 "metadata": {
-"env": "prod"
+"env": "prod",
+"tags": [
+"x"
+]
 }
 },
 {
@@ -581,6 +560,27 @@
 "expected_output": "fix 97",
 "metadata": {
 "env": "prod"
+}
+},
+{
+"id": "r70",
+"messages": [
+{
+"role": "user",
+"content": "q348"
+},
+{
+"role": "assistant",
+"content": "a348"
+}
+],
+"timestamp": "2025-07-17T00:00:00Z",
+"session_id": "s3",
+"scores": {
+"a": 0.366
+},
+"metadata": {
+"env": "dev"
 }
 },
 {
@@ -628,6 +628,171 @@
 }
 },
 {
+"id": "r74",
+"messages": [
+{
+"role": "user",
+"content": "q594"
+},
+{
+"role": "assistant",
+"content": "a594"
+}
+],
+"timestamp": "2025-05-16T08:00:00Z",
+"scores": {
+"b": 0.132
+},
+"expected_output": "ref 505"
+},
+{
+"id": "r9",
+"messages": [
+{
+"role": "user",
+"content": "q510"
+},
+{
+"role": "assistant",
+"content": "a510"
+}
+],
+"timestamp": "2025-05-13T08:00:00Z",
+"scores": {
+"a": 0.756,
+"c": 0.389
+},
+"expected_output": null,
+"metadata": {
+"env": "dev"
+}
+},
+{
+"id": "r99",
+"messages": [
+{
+"role": "user",
+"content": "q380"
+},
+{
+"role": "assistant",
+"content": "a380"
+}
+],
+"timestamp": "2025-04-12T01:00:00Z",
+"scores": {
+"b": 0.05,
+"c": 0.18
+},
+"expected_output": {
+"k": 242
+},
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r68",
+"messages": [
+{
+"role": "user",
+"content": "q550"
+},
+{
+"role": "assistant",
+"content": "a550"
+}
+],
+"timestamp": "2025-09-14T05:00:00Z",
+"scores": {
+"c": 0.754,
+"b": 0.724
+}
+},
+{
+"id": "r69",
+"messages": [
+{
+"role": "user",
+"content": "q597"
+},
+{
+"role": "assistant",
+"content": "a597"
+}
+],
+"timestamp": "2025-04-11T01:00:00Z",
+"scores": {
+"c": 0.046
+},
+"expected_output": "ref 597",
+"metadata": {
+"env": "prod",
+"tags": [
+"x",
+"y"
+]
+}
+},
+{
+"id": "r141",
+"messages": [
+{
+"role": "user",
+"content": "q542"
+},
+{
+"role": "assistant",
+"content": "a542"
+}
+],
+"timestamp": "2025-06-17T02:00:00Z",
+"session_id": "s4",
+"scores": {
+"c": 0.917
+},
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r55",
+"messages": [
+{
+"role": "user",
+"content": "q554"
+},
+{
+"role": "assistant",
+"content": "a554"
+}
+],
+"timestamp": "2025-09-16T04:00:00Z",
+"scores": {
+"c": 0.995
+}
+},
+{
+"id": "r14",
+"messages": [
+{
+"role": "user",
+"content": "q303"
+},
+{
+"role": "assistant",
+"content": "a303"
+}
+],
+"timestamp": "2025-01-12T07:00:00Z",
+"scores": {
+"b": 0.79,
+"c": 0.141,
+"a": 0.034
+},
+"expected_output": "ref 303"
+},
+{
 "id": "r21",
 "messages": [
 {
@@ -649,6 +814,27 @@
 }
 },
 {
+"id": "r113",
+"messages": [
+{
+"role": "user",
+"content": "q519"
+},
+{
+"role": "assistant",
+"content": "a519"
+}
+],
+"timestamp": "2025-07-11T01:00:00Z",
+"session_id": "s3",
+"scores": {
+"b": 0.64,
+"a": 0.862,
+"c": 0.654
+},
+"expected_output": "ref 344"
+},
+{
 "id": "r61",
 "messages": [
 {
@@ -664,6 +850,27 @@
 "scores": {
 "b": 0.701,
 "a": 0.366
+},
+"metadata": {
+"env": "dev"
+}
+},
+{
+"id": "r42",
+"messages": [
+{
+"role": "user",
+"content": "q574"
+},
+{
+"role": "assistant",
+"content": "a574"
+}
+],
+"timestamp": "2025-02-10T05:00:00Z",
+"scores": {
+"c": 0.292,
+"b": 0.136
 },
 "metadata": {
 "env": "dev"
@@ -695,6 +902,92 @@
 }
 },
 {
+"id": "r7",
+"messages": [
+{
+"role": "user",
+"content": "q575"
+},
+{
+"role": "assistant",
+"content": "a575"
+}
+],
+"timestamp": "2025-02-12T07:00:00Z",
+"scores": {
+"a": 0.155,
+"c": 0.606,
+"b": 0.26
+},
+"expected_output": {
+"k": 333
+}
+},
+{
+"id": "r149",
+"messages": [
+{
+"role": "user",
+"content": "q398"
+},
+{
+"role": "assistant",
+"content": "a398"
+}
+],
+"timestamp": "2025-05-19T04:00:00Z",
+"scores": {
+"c": 0.816
+},
+"metadata": {
+"env": "dev"
+}
+},
+{
+"id": "r64",
+"messages": [
+{
+"role": "user",
+"content": "q581"
+},
+{
+"role": "assistant",
+"content": "a581"
+}
+],
+"timestamp": "2025-03-14T08:00:00Z",
+"scores": {
+"b": 0.892,
+"c": 0.508,
+"a": 0.371
+},
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r146",
+"messages": [
+{
+"role": "user",
+"content": "q591"
+},
+{
+"role": "assistant",
+"content": "a591"
+}
+],
+"timestamp": "2025-07-15T08:00:00Z",
+"scores": {
+"a": 0.769,
+"b": 0.718
+},
+"expected_output": "ref 591",
+"metadata": {
+"env": "prod"
+}
+},
+{
 "id": "r4",
 "messages": [
 {
@@ -717,6 +1010,124 @@
 }
 },
 {
+"id": "r11",
+"messages": [
+{
+"role": "user",
+"content": "q506"
+},
+{
+"role": "assistant",
+"content": "a506"
+}
+],
+"timestamp": "2025-06-15T01:00:00Z",
+"scores": {
+"b": 0.738,
+"a": 0.969
+},
+"expected_output": "fix 318",
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r67",
+"messages": [
+{
+"role": "user",
+"content": "q572"
+},
+{
+"role": "assistant",
+"content": "a572"
+}
+],
+"timestamp": "2025-08-14T08:00:00Z",
+"scores": {
+"c": 0.028,
+"b": 0.734,
+"a": 0.523
+},
+"expected_output": "ref 502",
+"metadata": {
+"env": "dev"
+}
+},
+{
+"id": "r93",
+"messages": [
+{
+"role": "user",
+"content": "q584"
+},
+{
+"role": "assistant",
+"content": "a584"
+}
+],
+"timestamp": "2025-06-11T02:00:00Z",
+"scores": {
+"a": 0.91,
+"c": 0.555
+},
+"expected_output": "ref 584",
+"metadata": {
+"tags": [
+"x"
+]
+}
+},
+{
+"id": "r46",
+"messages": [
+{
+"role": "user",
+"content": "q589"
+},
+{
+"role": "assistant",
+"content": "a589"
+}
+],
+"timestamp": "2025-01-17T09:00:00Z",
+"scores": {
+"a": 0.313,
+"b": 0.525,
+"c": 0.633
+},
+"expected_output": "fix 350",
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r148",
+"messages": [
+{
+"role": "user",
+"content": "q353"
+},
+{
+"role": "assistant",
+"content": "a353"
+}
+],
+"timestamp": "2025-06-18T04:00:00Z",
+"scores": {
+"c": 0.389
+},
+"expected_output": {
+"k": 297
+},
+"metadata": {
+"tags": [
+"x",
+"y"
+]
+}
+},
+{
 "id": "r75",
 "messages": [
 {
@@ -736,6 +1147,47 @@
 "a": 0.79
 },
 "expected_output": "ref 482"
+},
+{
+"id": "r27",
+"messages": [
+{
+"role": "user",
+"content": "q328"
+},
+{
+"role": "assistant",
+"content": "a328"
+}
+],
+"timestamp": "2025-04-19T08:00:00Z"
+},
+{
+"id": "r18",
+"messages": [
+{
+"role": "user",
+"content": "q359"
+},
+{
+"role": "assistant",
+"content": "a359"
+}
+],
+"timestamp": "2025-08-17T00:00:00Z",
+"scores": {
+"c": 0.226
+},
+"expected_output": {
+"k": 560
+},
+"metadata": {
+"env": "dev",
+"tags": [
+"x",
+"y"
+]
+}
 },
 {
 "id": "r124",
@@ -764,6 +1216,151 @@
 }
 },
 {
+"id": "r85",
+"messages": [
+{
+"role": "user",
+"content": "q504"
+},
+{
+"role": "assistant",
+"content": "a504"
+}
+],
+"timestamp": "2025-02-11T06:00:00Z",
+"scores": {
+"a": 0.218,
+"c": 0.26
+},
+"expected_output": "ref 206"
+},
+{
+"id": "r82",
+"messages": [
+{
+"role": "user",
+"content": "q500"
+},
+{
+"role": "assistant",
+"content": "a500"
+}
+],
+"timestamp": "2025-07-10T06:00:00Z",
+"scores": {
+"c": 0.041,
+"a": 0.561
+},
+"metadata": {
+"env": "dev"
+}
+},
+{
+"id": "r92",
+"messages": [
+{
+"role": "user",
+"content": "q322"
+},
+{
+"role": "assistant",
+"content": "a322"
+}
+],
+"timestamp": "2025-02-12T05:00:00Z",
+"scores": {
+"a": 0.258,
+"b": 0.497
+},
+"expected_output": "ref 210"
+},
+{
+"id": "r97",
+"messages": [
+{
+"role": "user",
+"content": "q578"
+},
+{
+"role": "assistant",
+"content": "a578"
+}
+],
+"timestamp": "2025-07-15T05:00:00Z",
+"scores": {
+"c": 0.68,
+"b": 0.015
+},
+"expected_output": "ref 578",
+"metadata": {
+"env": "dev"
+}
+},
+{
+"id": "r38",
+"messages": [
+{
+"role": "user",
+"content": "q308"
+},
+{
+"role": "assistant",
+"content": "a308"
+}
+],
+"timestamp": "2025-07-11T09:00:00Z",
+"scores": {
+"c": 0.569,
+"a": 0.444
+},
+"expected_output": "ref 308",
+"metadata": {
+"env": "prod",
+"tags": [
+"x"
+]
+}
+},
+{
+"id": "r104",
+"messages": [
+{
+"role": "user",
+"content": "q501"
+},
+{
+"role": "assistant",
+"content": "a501"
+}
+],
+"timestamp": "2025-03-18T06:00:00Z",
+"scores": {
+"a": 0.245
+}
+},
+{
+"id": "r143",
+"messages": [
+{
+"role": "user",
+"content": "q367"
+},
+{
+"role": "assistant",
+"content": "a367"
+}
+],
+"timestamp": "2025-05-15T01:00:00Z",
+"scores": {
+"c": 0.208,
+"a": 0.948
+},
+"expected_output": "ref 346",
+"metadata": {
+"env": "prod"
+}
+},
+{
 "id": "r129",
 "messages": [
 {
@@ -786,6 +1383,47 @@
 "tags": [
 "x"
 ]
+}
+},
+{
+"id": "r40",
+"messages": [
+{
+"role": "user",
+"content": "q521"
+},
+{
+"role": "assistant",
+"content": "a521"
+}
+],
+"timestamp": "2025-04-13T02:00:00Z",
+"scores": {
+"b": 0.16
+},
+"expected_output": "ref 365",
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r16",
+"messages": [
+{
+"role": "user",
+"content": "q539"
+},
+{
+"role": "assistant",
+"content": "a539"
+}
+],
+"timestamp": "2025-09-13T02:00:00Z",
+"scores": {
+"a": 0.951
+},
+"metadata": {
+"env": "prod"
 }
 },
 {
@@ -850,125 +1488,6 @@
 }
 },
 {
-"id": "r82",
-"messages": [
-{
-"role": "user",
-"content": "q500"
-},
-{
-"role": "assistant",
-"content": "a500"
-}
-],
-"timestamp": "2025-07-10T06:00:00Z",
-"scores": {
-"c": 0.041,
-"a": 0.561
-},
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r104",
-"messages": [
-{
-"role": "user",
-"content": "q501"
-},
-{
-"role": "assistant",
-"content": "a501"
-}
-],
-"timestamp": "2025-03-18T06:00:00Z",
-"scores": {
-"a": 0.245
-}
-},
-{
-"id": "r85",
-"messages": [
-{
-"role": "user",
-"content": "q504"
-},
-{
-"role": "assistant",
-"content": "a504"
-}
-],
-"timestamp": "2025-02-11T06:00:00Z",
-"scores": {
-"a": 0.218,
-"c": 0.26
-},
-"expected_output": "ref 206"
-},
-{
-"id": "r11",
-"messages": [
-{
-"role": "user",
-"content": "q506"
-},
-{
-"role": "assistant",
-"content": "a506"
-}
-],
-"timestamp": "2025-06-15T01:00:00Z",
-"scores": {
-"b": 0.738,
-"a": 0.969
-},
-"expected_output": "fix 318",
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r13",
-"messages": [
-{
-"role": "user",
-"content": "q509"
-},
-{
-"role": "assistant",
-"content": "a509"
-}
-],
-"timestamp": "2025-06-13T05:00:00Z",
-"expected_output": "ref 5",
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r9",
-"messages": [
-{
-"role": "user",
-"content": "q510"
-},
-{
-"role": "assistant",
-"content": "a510"
-}
-],
-"timestamp": "2025-05-13T08:00:00Z",
-"scores": {
-"a": 0.756,
-"c": 0.389
-},
-"expected_output": null,
-"metadata": {
-"env": "dev"
-}
-},
-{
 "id": "r119",
 "messages": [
 {
@@ -994,48 +1513,6 @@
 }
 },
 {
-"id": "r113",
-"messages": [
-{
-"role": "user",
-"content": "q519"
-},
-{
-"role": "assistant",
-"content": "a519"
-}
-],
-"timestamp": "2025-07-11T01:00:00Z",
-"session_id": "s3",
-"scores": {
-"b": 0.64,
-"a": 0.862,
-"c": 0.654
-},
-"expected_output": "ref 344"
-},
-{
-"id": "r40",
-"messages": [
-{
-"role": "user",
-"content": "q521"
-},
-{
-"role": "assistant",
-"content": "a521"
-}
-],
-"timestamp": "2025-04-13T02:00:00Z",
-"scores": {
-"b": 0.16
-},
-"expected_output": "ref 365",
-"metadata": {
-"env": "prod"
-}
-},
-{
 "id": "r45",
 "messages": [
 {
@@ -1053,483 +1530,6 @@
 "b": 0.35
 },
 "expected_output": "ref 120"
-},
-{
-"id": "r116",
-"messages": [
-{
-"role": "user",
-"content": "q538"
-},
-{
-"role": "assistant",
-"content": "a538"
-}
-],
-"timestamp": "2025-06-10T08:00:00Z",
-"scores": {
-"c": 0.387,
-"b": 0.286
-},
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r16",
-"messages": [
-{
-"role": "user",
-"content": "q539"
-},
-{
-"role": "assistant",
-"content": "a539"
-}
-],
-"timestamp": "2025-09-13T02:00:00Z",
-"scores": {
-"a": 0.951
-},
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r141",
-"messages": [
-{
-"role": "user",
-"content": "q542"
-},
-{
-"role": "assistant",
-"content": "a542"
-}
-],
-"timestamp": "2025-06-17T02:00:00Z",
-"session_id": "s4",
-"scores": {
-"c": 0.917
-},
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r54",
-"messages": [
-{
-"role": "user",
-"content": "q546"
-},
-{
-"role": "assistant",
-"content": "a546"
-}
-],
-"timestamp": "2025-02-16T04:00:00Z",
-"session_id": "s1",
-"scores": {
-"c": 0.836,
-"a": 0.95
-},
-"metadata": {
-"env": "dev",
-"tags": [
-"x"
-]
-}
-},
-{
-"id": "r68",
-"messages": [
-{
-"role": "user",
-"content": "q550"
-},
-{
-"role": "assistant",
-"content": "a550"
-}
-],
-"timestamp": "2025-09-14T05:00:00Z",
-"scores": {
-"c": 0.754,
-"b": 0.724
-}
-},
-{
-"id": "r121",
-"messages": [
-{
-"role": "user",
-"content": "q553"
-},
-{
-"role": "assistant",
-"content": "a553"
-}
-],
-"timestamp": "2025-01-15T04:00:00Z",
-"scores": {
-"b": 0.994,
-"c": 0.256
-},
-"metadata": {
-"env": "prod",
-"tags": [
-"x"
-]
-}
-},
-{
-"id": "r55",
-"messages": [
-{
-"role": "user",
-"content": "q554"
-},
-{
-"role": "assistant",
-"content": "a554"
-}
-],
-"timestamp": "2025-09-16T04:00:00Z",
-"scores": {
-"c": 0.995
-}
-},
-{
-"id": "r134",
-"messages": [
-{
-"role": "user",
-"content": "q561"
-},
-{
-"role": "assistant",
-"content": "a561"
-}
-],
-"timestamp": "2025-07-18T09:00:00Z",
-"session_id": "s0",
-"scores": {
-"c": 0.223,
-"b": 0.3
-},
-"expected_output": "fix 227",
-"metadata": {}
-},
-{
-"id": "r114",
-"messages": [
-{
-"role": "user",
-"content": "q566"
-},
-{
-"role": "assistant",
-"content": "a566"
-}
-],
-"timestamp": "2025-08-19T01:00:00Z",
-"session_id": "s1",
-"scores": {
-"c": 0.037,
-"a": 0.342
-},
-"expected_output": "ref 491",
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r67",
-"messages": [
-{
-"role": "user",
-"content": "q572"
-},
-{
-"role": "assistant",
-"content": "a572"
-}
-],
-"timestamp": "2025-08-14T08:00:00Z",
-"scores": {
-"c": 0.028,
-"b": 0.734,
-"a": 0.523
-},
-"expected_output": "ref 502",
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r42",
-"messages": [
-{
-"role": "user",
-"content": "q574"
-},
-{
-"role": "assistant",
-"content": "a574"
-}
-],
-"timestamp": "2025-02-10T05:00:00Z",
-"scores": {
-"c": 0.292,
-"b": 0.136
-},
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r7",
-"messages": [
-{
-"role": "user",
-"content": "q575"
-},
-{
-"role": "assistant",
-"content": "a575"
-}
-],
-"timestamp": "2025-02-12T07:00:00Z",
-"scores": {
-"a": 0.155,
-"c": 0.606,
-"b": 0.26
-},
-"expected_output": {
-"k": 333
-}
-},
-{
-"id": "r97",
-"messages": [
-{
-"role": "user",
-"content": "q578"
-},
-{
-"role": "assistant",
-"content": "a578"
-}
-],
-"timestamp": "2025-07-15T05:00:00Z",
-"scores": {
-"c": 0.68,
-"b": 0.015
-},
-"expected_output": "ref 578",
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r52",
-"messages": [
-{
-"role": "user",
-"content": "q580"
-},
-{
-"role": "assistant",
-"content": "a580"
-}
-],
-"timestamp": "2025-09-10T03:00:00Z",
-"expected_output": "ref 580",
-"metadata": {
-"tags": [
-"x"
-]
-}
-},
-{
-"id": "r64",
-"messages": [
-{
-"role": "user",
-"content": "q581"
-},
-{
-"role": "assistant",
-"content": "a581"
-}
-],
-"timestamp": "2025-03-14T08:00:00Z",
-"scores": {
-"b": 0.892,
-"c": 0.508,
-"a": 0.371
-},
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r93",
-"messages": [
-{
-"role": "user",
-"content": "q584"
-},
-{
-"role": "assistant",
-"content": "a584"
-}
-],
-"timestamp": "2025-06-11T02:00:00Z",
-"scores": {
-"a": 0.91,
-"c": 0.555
-},
-"expected_output": "ref 584",
-"metadata": {
-"tags": [
-"x"
-]
-}
-},
-{
-"id": "r15",
-"messages": [
-{
-"role": "user",
-"content": "q588"
-},
-{
-"role": "assistant",
-"content": "a588"
-}
-],
-"timestamp": "2025-02-11T02:00:00Z",
-"scores": {
-"b": 0.376,
-"a": 0.304
-},
-"expected_output": "fix 577",
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r46",
-"messages": [
-{
-"role": "user",
-"content": "q589"
-},
-{
-"role": "assistant",
-"content": "a589"
-}
-],
-"timestamp": "2025-01-17T09:00:00Z",
-"scores": {
-"a": 0.313,
-"b": 0.525,
-"c": 0.633
-},
-"expected_output": "fix 350",
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r146",
-"messages": [
-{
-"role": "user",
-"content": "q591"
-},
-{
-"role": "assistant",
-"content": "a591"
-}
-],
-"timestamp": "2025-07-15T08:00:00Z",
-"scores": {
-"a": 0.769,
-"b": 0.718
-},
-"expected_output": "ref 591",
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r74",
-"messages": [
-{
-"role": "user",
-"content": "q594"
-},
-{
-"role": "assistant",
-"content": "a594"
-}
-],
-"timestamp": "2025-05-16T08:00:00Z",
-"scores": {
-"b": 0.132
-},
-"expected_output": "ref 505"
-},
-{
-"id": "r25",
-"messages": [
-{
-"role": "user",
-"content": "q595"
-},
-{
-"role": "assistant",
-"content": "a595"
-}
-],
-"timestamp": "2025-07-16T08:00:00Z",
-"session_id": "s4",
-"scores": {
-"c": 0.023,
-"a": 0.723,
-"b": 0.356
-},
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r69",
-"messages": [
-{
-"role": "user",
-"content": "q597"
-},
-{
-"role": "assistant",
-"content": "a597"
-}
-],
-"timestamp": "2025-04-11T01:00:00Z",
-"scores": {
-"c": 0.046
-},
-"expected_output": "ref 597",
-"metadata": {
-"env": "prod",
-"tags": [
-"x",
-"y"
-]
-}
 },
 {
 "id": "r98",
@@ -1745,135 +1745,70 @@
 "metadata": {}
 },
 {
-"id": "r137",
+"id": "r118",
 "messages": [
 {
 "role": "user",
-"content": "q302"
+"content": "q533"
 },
 {
 "role": "assistant",
-"content": "a302"
+"content": "a533"
 }
 ],
-"timestamp": "2025-03-13T02:00:00Z",
+"timestamp": "2025-08-10T05:00:00Z",
 "scores": {
-"c": 0.045
+"a": 0.519,
+"b": 0.553
 },
-"expected_output": {
-"k": 247
-},
-"metadata": {
-"env": "prod",
-"tags": [
-"x",
-"y"
-]
-}
+"expected_output": "ref 113"
 },
 {
-"id": "r115",
+"id": "r127",
 "messages": [
 {
 "role": "user",
-"content": "q337"
+"content": "q599"
 },
 {
 "role": "assistant",
-"content": "a337"
+"content": "a599"
 }
 ],
-"timestamp": "2025-02-17T01:00:00Z",
-"session_id": "s2",
-"expected_output": "ref 108"
-},
-{
-"id": "r102",
-"messages": [
-{
-"role": "user",
-"content": "q340"
-},
-{
-"role": "assistant",
-"content": "a340"
-}
-],
-"timestamp": "2025-07-11T06:00:00Z",
-"session_id": "s4",
+"timestamp": "2025-02-18T07:00:00Z",
 "scores": {
-"b": 0.688,
-"c": 0.598
+"c": 0.108,
+"b": 0.053,
+"a": 0.078
 },
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r36",
-"messages": [
-{
-"role": "user",
-"content": "q345"
-},
-{
-"role": "assistant",
-"content": "a345"
-}
-],
-"timestamp": "2025-08-18T09:00:00Z",
-"scores": {
-"b": 0.96,
-"c": 0.526
-}
-},
-{
-"id": "r10",
-"messages": [
-{
-"role": "user",
-"content": "q352"
-},
-{
-"role": "assistant",
-"content": "a352"
-}
-],
-"timestamp": "2025-02-13T01:00:00Z",
-"scores": {
-"b": 0.519
-},
-"expected_output": "fix 586",
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r84",
-"messages": [
-{
-"role": "user",
-"content": "q370"
-},
-{
-"role": "assistant",
-"content": "a370"
-}
-],
-"timestamp": "2025-03-16T08:00:00Z",
-"scores": {
-"a": 0.296,
-"c": 0.759,
-"b": 0.001
-},
-"expected_output": {
-"k": 508
-},
+"expected_output": "fix 195",
 "metadata": {
 "tags": [
 "x",
 "y"
 ]
+}
+},
+{
+"id": "r19",
+"messages": [
+{
+"role": "user",
+"content": "q429"
+},
+{
+"role": "assistant",
+"content": "a429"
+}
+],
+"timestamp": "2025-02-14T00:00:00Z",
+"scores": {
+"a": 0.985,
+"b": 0.544
+},
+"expected_output": "ref 429",
+"metadata": {
+"env": "prod"
 }
 },
 {
@@ -1895,6 +1830,41 @@
 "c": 0.029
 },
 "expected_output": "ref 371"
+},
+{
+"id": "r31",
+"messages": [
+{
+"role": "user",
+"content": "q565"
+},
+{
+"role": "assistant",
+"content": "a565"
+}
+],
+"timestamp": "2025-06-16T02:00:00Z"
+},
+{
+"id": "r8",
+"messages": [
+{
+"role": "user",
+"content": "q523"
+},
+{
+"role": "assistant",
+"content": "a523"
+}
+],
+"timestamp": "2025-01-10T04:00:00Z",
+"scores": {
+"a": 0.367,
+"b": 0.651
+},
+"metadata": {
+"env": "dev"
+}
 },
 {
 "id": "r138",
@@ -1924,69 +1894,6 @@
 }
 },
 {
-"id": "r145",
-"messages": [
-{
-"role": "user",
-"content": "q386"
-},
-{
-"role": "assistant",
-"content": "a386"
-}
-],
-"timestamp": "2025-03-17T01:00:00Z",
-"scores": {
-"b": 0.064,
-"c": 0.079,
-"a": 0.969
-},
-"expected_output": "ref 128",
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r0",
-"messages": [
-{
-"role": "user",
-"content": "q392"
-},
-{
-"role": "assistant",
-"content": "a392"
-}
-],
-"timestamp": "2025-03-19T09:00:00Z",
-"session_id": "s3",
-"scores": {
-"a": 0.37
-}
-},
-{
-"id": "r19",
-"messages": [
-{
-"role": "user",
-"content": "q429"
-},
-{
-"role": "assistant",
-"content": "a429"
-}
-],
-"timestamp": "2025-02-14T00:00:00Z",
-"scores": {
-"a": 0.985,
-"b": 0.544
-},
-"expected_output": "ref 429",
-"metadata": {
-"env": "prod"
-}
-},
-{
 "id": "r20",
 "messages": [
 {
@@ -2007,6 +1914,94 @@
 "expected_output": "fix 583",
 "metadata": {
 "env": "prod"
+}
+},
+{
+"id": "r78",
+"messages": [
+{
+"role": "user",
+"content": "q573"
+},
+{
+"role": "assistant",
+"content": "a573"
+}
+],
+"timestamp": "2025-01-12T06:00:00Z",
+"scores": {
+"c": 0.507
+},
+"expected_output": "ref 110",
+"metadata": {
+"tags": [
+"x",
+"y"
+]
+}
+},
+{
+"id": "r3",
+"messages": [
+{
+"role": "user",
+"content": "q564"
+},
+{
+"role": "assistant",
+"content": "a564"
+}
+],
+"timestamp": "2025-01-19T00:00:00Z",
+"session_id": "s1",
+"scores": {
+"c": 0.701
+},
+"expected_output": "ref 564",
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r125",
+"messages": [
+{
+"role": "user",
+"content": "q530"
+},
+{
+"role": "assistant",
+"content": "a530"
+}
+],
+"timestamp": "2025-08-17T06:00:00Z",
+"scores": {
+"a": 0.056
+},
+"expected_output": "ref 230",
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r105",
+"messages": [
+{
+"role": "user",
+"content": "q532"
+},
+{
+"role": "assistant",
+"content": "a532"
+}
+],
+"timestamp": "2025-05-10T08:00:00Z",
+"session_id": "s4",
+"scores": {
+"a": 0.34
+},
+"metadata": {
+"env": "dev"
 }
 },
 {
@@ -2031,6 +2026,92 @@
 "x"
 ]
 }
+},
+{
+"id": "r10",
+"messages": [
+{
+"role": "user",
+"content": "q352"
+},
+{
+"role": "assistant",
+"content": "a352"
+}
+],
+"timestamp": "2025-02-13T01:00:00Z",
+"scores": {
+"b": 0.519
+},
+"expected_output": "fix 586",
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r145",
+"messages": [
+{
+"role": "user",
+"content": "q386"
+},
+{
+"role": "assistant",
+"content": "a386"
+}
+],
+"timestamp": "2025-03-17T01:00:00Z",
+"scores": {
+"b": 0.064,
+"c": 0.079,
+"a": 0.969
+},
+"expected_output": "ref 128",
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r102",
+"messages": [
+{
+"role": "user",
+"content": "q340"
+},
+{
+"role": "assistant",
+"content": "a340"
+}
+],
+"timestamp": "2025-07-11T06:00:00Z",
+"session_id": "s4",
+"scores": {
+"b": 0.688,
+"c": 0.598
+},
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r128",
+"messages": [
+{
+"role": "user",
+"content": "q541"
+},
+{
+"role": "assistant",
+"content": "a541"
+}
+],
+"timestamp": "2025-05-11T07:00:00Z",
+"scores": {
+"a": 0.69,
+"b": 0.051,
+"c": 0.693
+},
+"expected_output": "fix 576"
 },
 {
 "id": "r112",
@@ -2094,6 +2175,28 @@
 }
 },
 {
+"id": "r140",
+"messages": [
+{
+"role": "user",
+"content": "q590"
+},
+{
+"role": "assistant",
+"content": "a590"
+}
+],
+"timestamp": "2025-04-13T02:00:00Z",
+"session_id": "s2",
+"scores": {
+"a": 0.436
+},
+"expected_output": "ref 590",
+"metadata": {
+"env": "dev"
+}
+},
+{
 "id": "r136",
 "messages": [
 {
@@ -2110,6 +2213,46 @@
 "b": 0.872
 },
 "expected_output": null,
+"metadata": {
+"env": "dev"
+}
+},
+{
+"id": "r130",
+"messages": [
+{
+"role": "user",
+"content": "q571"
+},
+{
+"role": "assistant",
+"content": "a571"
+}
+],
+"timestamp": "2025-02-14T07:00:00Z",
+"session_id": "s3",
+"scores": {
+"b": 0.004,
+"c": 0.379
+}
+},
+{
+"id": "r24",
+"messages": [
+{
+"role": "user",
+"content": "q526"
+},
+{
+"role": "assistant",
+"content": "a526"
+}
+],
+"timestamp": "2025-07-17T04:00:00Z",
+"session_id": "s1",
+"scores": {
+"c": 0.262
+},
 "metadata": {
 "env": "dev"
 }
@@ -2136,6 +2279,66 @@
 }
 },
 {
+"id": "r6",
+"messages": [
+{
+"role": "user",
+"content": "q534"
+},
+{
+"role": "assistant",
+"content": "a534"
+}
+],
+"timestamp": "2025-07-19T08:00:00Z",
+"scores": {
+"a": 0.16
+},
+"expected_output": {
+"k": 237
+},
+"metadata": {
+"env": "dev"
+}
+},
+{
+"id": "r30",
+"messages": [
+{
+"role": "user",
+"content": "q579"
+},
+{
+"role": "assistant",
+"content": "a579"
+}
+],
+"timestamp": "2025-03-17T06:00:00Z",
+"scores": {
+"a": 0.06,
+"b": 0.738
+},
+"expected_output": "ref 579"
+},
+{
+"id": "r0",
+"messages": [
+{
+"role": "user",
+"content": "q392"
+},
+{
+"role": "assistant",
+"content": "a392"
+}
+],
+"timestamp": "2025-03-19T09:00:00Z",
+"session_id": "s3",
+"scores": {
+"a": 0.37
+}
+},
+{
 "id": "r51",
 "messages": [
 {
@@ -2156,6 +2359,41 @@
 "metadata": {
 "env": "prod"
 }
+},
+{
+"id": "r120",
+"messages": [
+{
+"role": "user",
+"content": "q567"
+},
+{
+"role": "assistant",
+"content": "a567"
+}
+],
+"timestamp": "2025-08-13T03:00:00Z",
+"scores": {
+"b": 0.899,
+"c": 0.382
+},
+"expected_output": "ref 480"
+},
+{
+"id": "r115",
+"messages": [
+{
+"role": "user",
+"content": "q337"
+},
+{
+"role": "assistant",
+"content": "a337"
+}
+],
+"timestamp": "2025-02-17T01:00:00Z",
+"session_id": "s2",
+"expected_output": "ref 108"
 },
 {
 "id": "r32",
@@ -2201,83 +2439,24 @@
 }
 },
 {
-"id": "r91",
+"id": "r34",
 "messages": [
 {
 "role": "user",
-"content": "q458"
+"content": "q517"
 },
 {
 "role": "assistant",
-"content": "a458"
+"content": "a517"
 }
 ],
 "timestamp": "2025-01-13T00:00:00Z",
-"session_id": "s1",
 "scores": {
-"c": 0.565
-}
-},
-{
-"id": "r12",
-"messages": [
-{
-"role": "user",
-"content": "q465"
-},
-{
-"role": "assistant",
-"content": "a465"
-}
-],
-"timestamp": "2025-02-11T01:00:00Z",
-"scores": {
-"a": 0.742,
-"b": 0.22
-}
-},
-{
-"id": "r57",
-"messages": [
-{
-"role": "user",
-"content": "q459"
-},
-{
-"role": "assistant",
-"content": "a459"
-}
-],
-"timestamp": "2025-08-14T05:00:00Z",
-"scores": {
-"a": 0.984,
-"c": 0.981
-},
-"expected_output": "ref 459",
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r23",
-"messages": [
-{
-"role": "user",
-"content": "q486"
-},
-{
-"role": "assistant",
-"content": "a486"
-}
-],
-"timestamp": "2025-01-15T02:00:00Z",
-"scores": {
-"a": 0.614,
-"c": 0.591,
-"b": 0.575
+"b": 0.903,
+"a": 0.924
 },
 "metadata": {
-"env": "prod"
+"env": "dev"
 }
 },
 {
@@ -2301,256 +2480,22 @@
 "expected_output": "ref 514"
 },
 {
-"id": "r34",
+"id": "r91",
 "messages": [
 {
 "role": "user",
-"content": "q517"
+"content": "q458"
 },
 {
 "role": "assistant",
-"content": "a517"
+"content": "a458"
 }
 ],
 "timestamp": "2025-01-13T00:00:00Z",
-"scores": {
-"b": 0.903,
-"a": 0.924
-},
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r8",
-"messages": [
-{
-"role": "user",
-"content": "q523"
-},
-{
-"role": "assistant",
-"content": "a523"
-}
-],
-"timestamp": "2025-01-10T04:00:00Z",
-"scores": {
-"a": 0.367,
-"b": 0.651
-},
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r5",
-"messages": [
-{
-"role": "user",
-"content": "q525"
-},
-{
-"role": "assistant",
-"content": "a525"
-}
-],
-"timestamp": "2025-02-16T09:00:00Z",
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r24",
-"messages": [
-{
-"role": "user",
-"content": "q526"
-},
-{
-"role": "assistant",
-"content": "a526"
-}
-],
-"timestamp": "2025-07-17T04:00:00Z",
 "session_id": "s1",
 "scores": {
-"c": 0.262
-},
-"metadata": {
-"env": "dev"
+"c": 0.565
 }
-},
-{
-"id": "r53",
-"messages": [
-{
-"role": "user",
-"content": "q529"
-},
-{
-"role": "assistant",
-"content": "a529"
-}
-],
-"timestamp": "2025-04-15T00:00:00Z",
-"scores": {
-"a": 0.711,
-"b": 0.261,
-"c": 0.917
-},
-"expected_output": null,
-"metadata": {
-"tags": [
-"x",
-"y"
-]
-}
-},
-{
-"id": "r125",
-"messages": [
-{
-"role": "user",
-"content": "q530"
-},
-{
-"role": "assistant",
-"content": "a530"
-}
-],
-"timestamp": "2025-08-17T06:00:00Z",
-"scores": {
-"a": 0.056
-},
-"expected_output": "ref 230",
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r105",
-"messages": [
-{
-"role": "user",
-"content": "q532"
-},
-{
-"role": "assistant",
-"content": "a532"
-}
-],
-"timestamp": "2025-05-10T08:00:00Z",
-"session_id": "s4",
-"scores": {
-"a": 0.34
-},
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r118",
-"messages": [
-{
-"role": "user",
-"content": "q533"
-},
-{
-"role": "assistant",
-"content": "a533"
-}
-],
-"timestamp": "2025-08-10T05:00:00Z",
-"scores": {
-"a": 0.519,
-"b": 0.553
-},
-"expected_output": "ref 113"
-},
-{
-"id": "r6",
-"messages": [
-{
-"role": "user",
-"content": "q534"
-},
-{
-"role": "assistant",
-"content": "a534"
-}
-],
-"timestamp": "2025-07-19T08:00:00Z",
-"scores": {
-"a": 0.16
-},
-"expected_output": {
-"k": 237
-},
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r122",
-"messages": [
-{
-"role": "user",
-"content": "q537"
-},
-{
-"role": "assistant",
-"content": "a537"
-}
-],
-"timestamp": "2025-02-11T01:00:00Z",
-"session_id": "s2",
-"scores": {
-"a": 0.523,
-"c": 0.533
-},
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r128",
-"messages": [
-{
-"role": "user",
-"content": "q541"
-},
-{
-"role": "assistant",
-"content": "a541"
-}
-],
-"timestamp": "2025-05-11T07:00:00Z",
-"scores": {
-"a": 0.69,
-"b": 0.051,
-"c": 0.693
-},
-"expected_output": "fix 576"
-},
-{
-"id": "r126",
-"messages": [
-{
-"role": "user",
-"content": "q548"
-},
-{
-"role": "assistant",
-"content": "a548"
-}
-],
-"timestamp": "2025-05-12T06:00:00Z",
-"session_id": "s3",
-"scores": {
-"c": 0.516,
-"a": 0.496
-},
-"expected_output": "ref 548"
 },
 {
 "id": "r17",
@@ -2592,123 +2537,6 @@
 "metadata": {}
 },
 {
-"id": "r3",
-"messages": [
-{
-"role": "user",
-"content": "q564"
-},
-{
-"role": "assistant",
-"content": "a564"
-}
-],
-"timestamp": "2025-01-19T00:00:00Z",
-"session_id": "s1",
-"scores": {
-"c": 0.701
-},
-"expected_output": "ref 564",
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r31",
-"messages": [
-{
-"role": "user",
-"content": "q565"
-},
-{
-"role": "assistant",
-"content": "a565"
-}
-],
-"timestamp": "2025-06-16T02:00:00Z"
-},
-{
-"id": "r120",
-"messages": [
-{
-"role": "user",
-"content": "q567"
-},
-{
-"role": "assistant",
-"content": "a567"
-}
-],
-"timestamp": "2025-08-13T03:00:00Z",
-"scores": {
-"b": 0.899,
-"c": 0.382
-},
-"expected_output": "ref 480"
-},
-{
-"id": "r130",
-"messages": [
-{
-"role": "user",
-"content": "q571"
-},
-{
-"role": "assistant",
-"content": "a571"
-}
-],
-"timestamp": "2025-02-14T07:00:00Z",
-"session_id": "s3",
-"scores": {
-"b": 0.004,
-"c": 0.379
-}
-},
-{
-"id": "r78",
-"messages": [
-{
-"role": "user",
-"content": "q573"
-},
-{
-"role": "assistant",
-"content": "a573"
-}
-],
-"timestamp": "2025-01-12T06:00:00Z",
-"scores": {
-"c": 0.507
-},
-"expected_output": "ref 110",
-"metadata": {
-"tags": [
-"x",
-"y"
-]
-}
-},
-{
-"id": "r30",
-"messages": [
-{
-"role": "user",
-"content": "q579"
-},
-{
-"role": "assistant",
-"content": "a579"
-}
-],
-"timestamp": "2025-03-17T06:00:00Z",
-"scores": {
-"a": 0.06,
-"b": 0.738
-},
-"expected_output": "ref 579"
-},
-{
 "id": "r81",
 "messages": [
 {
@@ -2729,46 +2557,218 @@
 "expected_output": "ref 582"
 },
 {
-"id": "r140",
+"id": "r12",
 "messages": [
 {
 "role": "user",
-"content": "q590"
+"content": "q465"
 },
 {
 "role": "assistant",
-"content": "a590"
+"content": "a465"
 }
 ],
-"timestamp": "2025-04-13T02:00:00Z",
-"session_id": "s2",
+"timestamp": "2025-02-11T01:00:00Z",
 "scores": {
-"a": 0.436
+"a": 0.742,
+"b": 0.22
+}
 },
-"expected_output": "ref 590",
+{
+"id": "r126",
+"messages": [
+{
+"role": "user",
+"content": "q548"
+},
+{
+"role": "assistant",
+"content": "a548"
+}
+],
+"timestamp": "2025-05-12T06:00:00Z",
+"session_id": "s3",
+"scores": {
+"c": 0.516,
+"a": 0.496
+},
+"expected_output": "ref 548"
+},
+{
+"id": "r137",
+"messages": [
+{
+"role": "user",
+"content": "q302"
+},
+{
+"role": "assistant",
+"content": "a302"
+}
+],
+"timestamp": "2025-03-13T02:00:00Z",
+"scores": {
+"c": 0.045
+},
+"expected_output": {
+"k": 247
+},
+"metadata": {
+"env": "prod",
+"tags": [
+"x",
+"y"
+]
+}
+},
+{
+"id": "r36",
+"messages": [
+{
+"role": "user",
+"content": "q345"
+},
+{
+"role": "assistant",
+"content": "a345"
+}
+],
+"timestamp": "2025-08-18T09:00:00Z",
+"scores": {
+"b": 0.96,
+"c": 0.526
+}
+},
+{
+"id": "r57",
+"messages": [
+{
+"role": "user",
+"content": "q459"
+},
+{
+"role": "assistant",
+"content": "a459"
+}
+],
+"timestamp": "2025-08-14T05:00:00Z",
+"scores": {
+"a": 0.984,
+"c": 0.981
+},
+"expected_output": "ref 459",
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r5",
+"messages": [
+{
+"role": "user",
+"content": "q525"
+},
+{
+"role": "assistant",
+"content": "a525"
+}
+],
+"timestamp": "2025-02-16T09:00:00Z",
 "metadata": {
 "env": "dev"
 }
 },
 {
-"id": "r127",
+"id": "r23",
 "messages": [
 {
 "role": "user",
-"content": "q599"
+"content": "q486"
 },
 {
 "role": "assistant",
-"content": "a599"
+"content": "a486"
 }
 ],
-"timestamp": "2025-02-18T07:00:00Z",
+"timestamp": "2025-01-15T02:00:00Z",
 "scores": {
-"c": 0.108,
-"b": 0.053,
-"a": 0.078
+"a": 0.614,
+"c": 0.591,
+"b": 0.575
 },
-"expected_output": "fix 195",
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r53",
+"messages": [
+{
+"role": "user",
+"content": "q529"
+},
+{
+"role": "assistant",
+"content": "a529"
+}
+],
+"timestamp": "2025-04-15T00:00:00Z",
+"scores": {
+"a": 0.711,
+"b": 0.261,
+"c": 0.917
+},
+"expected_output": null,
+"metadata": {
+"tags": [
+"x",
+"y"
+]
+}
+},
+{
+"id": "r122",
+"messages": [
+{
+"role": "user",
+"content": "q537"
+},
+{
+"role": "assistant",
+"content": "a537"
+}
+],
+"timestamp": "2025-02-11T01:00:00Z",
+"session_id": "s2",
+"scores": {
+"a": 0.523,
+"c": 0.533
+},
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r84",
+"messages": [
+{
+"role": "user",
+"content": "q370"
+},
+{
+"role": "assistant",
+"content": "a370"
+}
+],
+"timestamp": "2025-03-16T08:00:00Z",
+"scores": {
+"a": 0.296,
+"c": 0.759,
+"b": 0.001
+},
+"expected_output": {
+"k": 508
+},
 "metadata": {
 "tags": [
 "x",

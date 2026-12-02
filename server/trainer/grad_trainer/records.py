@@ -1,11 +1,12 @@
 """The grad dataset record: its fields, value coercion shared by every parser, and the merge
 that applies score updates.
 
-Records are immutable dataset parts. A source sync appends trace records and *score-update*
-records (``metadata.score_update = true``: an ``id``, ``scores`` and/or ``expected_output``,
-no content). ``merge_records`` folds a dataset's parts, in order, into one record per id:
-later content replaces earlier content, later scores win per name, and an update for a trace
-that never arrives is dropped. The worker applies it before a recipe sees the records.
+Records are immutable dataset parts (Parquet segments, ``segments.py``). A source sync appends
+trace records and *score-update* records (``metadata.score_update = true``: an ``id``,
+``scores`` and/or ``expected_output``, no content). A version reads merged, one record per id
+(docs/DATASET_STORAGE.md): later content replaces earlier content, later scores win per name,
+and an update for a trace that never arrives is dropped. ``MergedDataset`` is a job's version
+merged on disk; ``merge_records`` is the same rule over records in memory.
 
 A source with score filters (``has_feedback``, ``min_score``) can't judge a trace when it syncs
 it, because feedback arrives later. It writes the rule on the record (``metadata.score_filter``)
@@ -14,11 +15,16 @@ and the merge keeps the record only once its merged scores pass (``passes_score_
 
 from __future__ import annotations
 
-import gzip
+import bisect
 import json
-from dataclasses import dataclass
+import shutil
+from itertools import accumulate
 from pathlib import Path
-from typing import IO, Any, Iterable, Iterator, Sequence, overload
+from typing import Any, Callable, Iterable, Iterator, Sequence, overload
+
+import pyarrow.parquet as pq
+
+from . import dataset_sql, segments
 
 MAX_DEPTH = 8
 SCORE_UPDATE = "score_update"
@@ -202,149 +208,139 @@ def coerce_scores(raw: Any) -> dict[str, float]:
     return out
 
 
-def _apply(target: dict[str, Any], patch: dict[str, Any]) -> None:
-    if patch.get("scores"):
-        target["scores"] = {**(target.get("scores") or {}), **patch["scores"]}
-    if patch.get("expected_output") is not None:
-        target["expected_output"] = patch["expected_output"]
-
-
 def is_reset(record: dict[str, Any]) -> bool:
     meta = record.get("metadata")
     return isinstance(meta, dict) and meta.get(DATASET_RESET) is True
 
 
 def merge_records(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Fold dataset parts (in order) into one record per ``id``; see the module docstring.
-    Records without an id pass through unchanged; a reset marker (a full source sync) drops
-    everything before it."""
-    out: list[dict[str, Any]] = []
-    by_id: dict[str, dict[str, Any]] = {}
-    position: dict[str, int] = {}
-    pending: dict[str, dict[str, Any]] = {}  # updates that arrived before their trace
-    for rec in records:
-        if is_reset(rec):
-            out, by_id, position, pending = [], {}, {}, {}
-            continue
+    """Fold records (in arrival order) into one record per ``id``, the way a dataset version
+    reads (``segments.merge_rows``, docs/DATASET_STORAGE.md): per-field last write wins, an
+    update for an id that never arrives is dropped, a reset marker drops everything before it,
+    and a record with a score filter shows once its merged scores pass. Records without an id
+    pass through."""
+    items = list(records)
+    start = max((i + 1 for i, r in enumerate(items) if is_reset(r)), default=0)
+    rows, anonymous = [], set()
+    for i, rec in enumerate(items[start:]):
         rid = rec.get("id")
         if not isinstance(rid, str) or not rid:
-            out.append(rec)
-            continue
-        if is_score_update(rec):
-            if rid in by_id:
-                _apply(by_id[rid], rec)
-            else:
-                _apply(pending.setdefault(rid, {}), rec)
-            continue
-        new = dict(rec)
-        if rid in by_id:
-            old = by_id[rid]
-            new["scores"] = {**(old.get("scores") or {}), **(rec.get("scores") or {})}
-            if not new["scores"]:
-                del new["scores"]
-            if new.get("expected_output") is None and old.get("expected_output") is not None:
-                new["expected_output"] = old["expected_output"]
-            out[position[rid]] = new  # keep first-seen order
-        else:
-            position[rid] = len(out)
-            out.append(new)
-        by_id[rid] = new
-        if rid in pending:
-            _apply(new, pending.pop(rid))
-    return [_admitted(r) for r in out if passes_score_filter(r)]
+            rid = f"\x00{i}"
+            anonymous.add(rid)
+            rec = {**rec, "id": rid}
+        rows.append(segments.record_to_row(rec, i))
+    out = []
+    for row in segments.merge_rows(rows):
+        record = segments.row_to_record(row, admitted=True)
+        if row["id"] in anonymous:
+            del record["id"]
+        out.append(record)
+    return out
 
 
 def passes_score_filter(record: dict[str, Any]) -> bool:
-    """A merged record's ``metadata.score_filter``: ``has_feedback`` (a score or a correction),
-    ``min_score`` as a number (at least one score, every score at least it) or as
-    ``{name: number}`` (each named score present and at least it). No rule passes."""
+    """A merged record's ``metadata.score_filter`` (``segments.passes_score_filter``)."""
     meta = record.get("metadata")
     rule = meta.get(SCORE_FILTER) if isinstance(meta, dict) else None
-    if not isinstance(rule, dict):
-        return True
-    scores = {k: v for k, v in (record.get("scores") or {}).items() if isinstance(v, (int, float))}
-    if rule.get("has_feedback") is True and not scores and record.get("expected_output") is None:
-        return False
-    minimum = rule.get("min_score")
-    if isinstance(minimum, (int, float)) and not isinstance(minimum, bool):
-        return bool(scores) and all(v >= minimum for v in scores.values())
-    if isinstance(minimum, dict):
-        return all(name in scores and scores[name] >= floor for name, floor in minimum.items())
-    return True
-
-
-def _admitted(record: dict[str, Any]) -> dict[str, Any]:
-    meta = record.get("metadata")
-    if not isinstance(meta, dict) or SCORE_FILTER not in meta:
-        return record
-    return {**record, "metadata": {k: v for k, v in meta.items() if k != SCORE_FILTER}}
+    return segments.passes_score_filter(
+        {
+            "score_filter": None if rule is None else json.dumps(rule),
+            "scores": record.get("scores"),
+            "expected_output": None if record.get("expected_output") is None else json.dumps(record["expected_output"]),
+        }
+    )
 
 
 # -- on-disk merged dataset -------------------------------------------------------------------
 
-_LINE = "_grad_line"  # a head's (offset, length) in the plain JSONL file: its latest content
 _SPLIT_KEYS = ("id", "session_id", "group_id")
-_FLAGS = (SCORE_UPDATE, DATASET_RESET, SCORE_FILTER)
-
-
-@dataclass(frozen=True)
-class _ExpectedAt:
-    """A head's ``expected_output`` that lives in the content line at this offset."""
-
-    offset: int
-    length: int
-
-
-def _head(rec: dict[str, Any], offset: int, length: int) -> dict[str, Any]:
-    """What ``merge_records`` and the split read of a record, without its content."""
-    head: dict[str, Any] = {k: rec[k] for k in _SPLIT_KEYS if k in rec}
-    if "scores" in rec:
-        head["scores"] = rec["scores"]
-    expected = rec.get("expected_output")
-    if is_score_update(rec):
-        head["expected_output"] = expected  # a correction: small, kept inline
-    elif expected is not None:
-        head["expected_output"] = _ExpectedAt(offset, length)
-    meta = rec.get("metadata")
-    if isinstance(meta, dict) and any(k in meta for k in _FLAGS):
-        head["metadata"] = {k: meta[k] for k in _FLAGS if k in meta}
-    head[_LINE] = (offset, length)
-    return head
 
 
 class MergedDataset(Sequence[dict[str, Any]]):
-    """A downloaded dataset version's merged records (``merge_records``), read from disk.
+    """A dataset version's merged records in a local Parquet file, read a row group at a time.
 
-    One pass writes the gzip JSONL parts out as plain JSONL and keeps a small head per record
-    (its id and split keys, scores, score-filter flags and line offset), about a tenth of the
-    record. ``merge_records`` folds the heads, so the merge is exactly the in-memory one, and a
-    record is parsed from its line only when a recipe reads it: a recipe that encodes records as
-    it iterates (SFT) never holds the raw dataset in memory.
+    ``from_plan`` downloads the version's segments (a job's read plan) and writes the merge
+    (``dataset_sql``) bucket by bucket into ``dataset.parquet``: memory is DuckDB's (bounded,
+    spilling to the job dir) and a batch, never the version. Only each record's split keys
+    (``heads``: id, session_id, group_id) stay in memory; a record is decoded from its row when
+    a recipe reads it, so a recipe that encodes records as it iterates (SFT) never holds the raw
+    dataset.
     """
 
-    def __init__(self, path: Path, heads: list[dict[str, Any]]) -> None:
+    def __init__(self, path: Path, heads: list[dict[str, Any]], index: Sequence[int] | None = None) -> None:
         self.path = path
         self.heads = heads
+        self._index = index
+        self._file = pq.ParquetFile(path)
+        self._starts = list(accumulate((self._file.metadata.row_group(g).num_rows for g in range(self._file.num_row_groups)), initial=0))
+        self._cached: tuple[int, list[dict[str, Any]]] | None = None
 
     @classmethod
-    def from_parts(cls, gz_path: Path, plain_path: Path) -> "MergedDataset":
-        """Index ``gz_path`` (concatenated gzip JSONL parts) into ``plain_path``. Raises
-        ``EOFError``/``zlib.error`` for a stream cut short and ``ValueError`` for a bad line."""
-        heads: list[dict[str, Any]] = []
-        offset = 0
-        with gzip.open(gz_path, "rb") as src, open(plain_path, "wb") as out:
-            for line in src:
-                out.write(line)
-                if line.strip():
-                    heads.append(_head(json.loads(line), offset, len(line)))
-                offset += len(line)
-        return cls(plain_path, merge_records(heads))
+    def from_plan(
+        cls, plan: dict[str, Any], workdir: Path, download: Callable[[str, Path], None]
+    ) -> "MergedDataset":
+        """Downloads the plan's segments into ``workdir`` and merges them into ``dataset.parquet``."""
+        local: dict[str, str] = {}
+        segs = workdir / "segments"
+        segs.mkdir(parents=True, exist_ok=True)
+        for i, ref in enumerate([*(plan.get("base") or []), *(plan.get("deltas") or [])]):
+            path = segs / f"{i}.parquet"
+            download(str(ref["url"]), path)
+            local[str(ref["url"])] = str(path)
+        wire = {
+            "bucket_bits": plan.get("bucket_bits") or 0,
+            "base": [{**f, "url": local[str(f["url"])]} for f in plan.get("base") or []],
+            "deltas": [{**d, "url": local[str(d["url"])]} for d in plan.get("deltas") or []],
+        }
+        out = workdir / "dataset.parquet"
+        con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"))
+        try:
+            columns = (*dataset_sql.MERGED_COLUMNS, "json_extract_string(payload, '$.group_id') AS group_id")
+            schema = None
+            writer: pq.ParquetWriter | None = None
+            heads: list[dict[str, Any]] = []
+            for batch in dataset_sql.iter_merged(con, dataset_sql.Plan.from_wire(wire), columns=columns):
+                if writer is None:
+                    schema = batch.schema
+                    writer = pq.ParquetWriter(out, schema, compression="zstd")
+                writer.write_batch(batch, row_group_size=_ROW_GROUP)
+                for rid, sid, gid in zip(*(batch.column(k).to_pylist() for k in _SPLIT_KEYS)):
+                    head = {"id": rid}
+                    if sid is not None:
+                        head["session_id"] = sid
+                    if gid is not None:
+                        head["group_id"] = gid
+                    heads.append(head)
+            if writer is None:
+                empty = con.execute(f"SELECT {', '.join(columns)} FROM ({dataset_sql._EMPTY})").to_arrow_table()
+                pq.write_table(empty, out)
+            else:
+                writer.close()
+        finally:
+            con.close()
+            shutil.rmtree(segs, ignore_errors=True)
+        return cls(out, heads)
 
     def select(self, indices: Iterable[int]) -> "MergedDataset":
-        return MergedDataset(self.path, [self.heads[i] for i in indices])
+        chosen = list(indices)
+        rows = [self._row_of(i) for i in chosen]
+        return MergedDataset(self.path, [self.heads[i] for i in chosen], rows)
 
     def __len__(self) -> int:
         return len(self.heads)
+
+    def _row_of(self, i: int) -> int:
+        return i if self._index is None else self._index[i]
+
+    def _group(self, group: int) -> list[dict[str, Any]]:
+        if self._cached is None or self._cached[0] != group:
+            self._cached = (group, self._file.read_row_group(group).to_pylist())
+        return self._cached[1]
+
+    def _record(self, row: int) -> dict[str, Any]:
+        group = bisect.bisect_right(self._starts, row) - 1
+        raw = self._group(group)[row - self._starts[group]]
+        return segments.row_to_record(raw, admitted=True)
 
     @overload
     def __getitem__(self, index: int) -> dict[str, Any]: ...
@@ -353,36 +349,17 @@ class MergedDataset(Sequence[dict[str, Any]]):
     def __getitem__(self, index: slice) -> list[dict[str, Any]]: ...
 
     def __getitem__(self, index: int | slice) -> dict[str, Any] | list[dict[str, Any]]:
-        heads = self.heads[index] if isinstance(index, slice) else [self.heads[index]]
-        with open(self.path, "rb") as fh:
-            records = [self._record(fh, h) for h in heads]
-        return records if isinstance(index, slice) else records[0]
+        if isinstance(index, slice):
+            return [self._record(self._row_of(i)) for i in range(*index.indices(len(self)))]
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        return self._record(self._row_of(index))
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
-        with open(self.path, "rb") as fh:
-            for head in self.heads:
-                yield self._record(fh, head)
+        for i in range(len(self)):
+            yield self._record(self._row_of(i))
 
-    @staticmethod
-    def _line(fh: IO[bytes], offset: int, length: int) -> dict[str, Any]:
-        fh.seek(offset)
-        return json.loads(fh.read(length))
 
-    def _record(self, fh: IO[bytes], head: dict[str, Any]) -> dict[str, Any]:
-        rec = self._line(fh, *head[_LINE])
-        if "scores" in head:
-            scores = head["scores"]
-            rec["scores"] = dict(scores) if isinstance(scores, dict) else scores
-        else:
-            rec.pop("scores", None)
-        if "expected_output" in head:
-            expected = head["expected_output"]
-            rec["expected_output"] = (
-                self._line(fh, expected.offset, expected.length)["expected_output"]
-                if isinstance(expected, _ExpectedAt)
-                else expected
-            )
-        meta = rec.get("metadata")
-        if isinstance(meta, dict) and SCORE_FILTER in meta:  # every merged record passed it
-            rec["metadata"] = {k: v for k, v in meta.items() if k != SCORE_FILTER}
-        return rec
+_ROW_GROUP = 8192

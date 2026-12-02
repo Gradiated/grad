@@ -26,7 +26,9 @@ from typing import Any, Iterator, Sequence
 
 import duckdb
 import pyarrow as pa
+import pyarrow.parquet as pq
 
+from . import segments
 from .segments import bucket_range
 
 # Columns of a merged row (the segment's, without seq/kind).
@@ -143,7 +145,8 @@ def _merge_delta_sql(plan: Plan, bucket: int) -> str:
     content = ", ".join(f"{c} := {c}" for c in _CONTENT)
     return f"""
     SELECT id, any_value(id_hash) AS id_hash,
-      arg_max(struct_pack({content}, rank := rank, frow := frow), {order}) FILTER (WHERE kind = 'record') AS c,
+      arg_max(struct_pack({content}, rank := rank, frow := frow, seq := seq), {order}) FILTER (WHERE kind = 'record') AS c,
+      max({order}) AS last_ord,
       list_reduce(list(scores ORDER BY {order}) FILTER (WHERE scores IS NOT NULL), (a, b) -> map_concat(a, b)) AS d_scores,
       arg_max(expected_output, {order}) FILTER (WHERE expected_output IS NOT NULL AND expected_output <> 'null') AS d_expected
     FROM ({_delta_rows(plan, bucket)}) GROUP BY id
@@ -215,7 +218,7 @@ def state_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) ->
     files = plan.base[bucket] if bucket < len(plan.base) else []
     cols = ", ".join(MERGED_COLUMNS)
     if not plan.deltas:
-        return f"SELECT {cols}, kind FROM ({_base_rows(files) if files else _EMPTY})"
+        return f"SELECT {cols}, kind, 0::BIGINT AS arrival FROM ({_base_rows(files) if files else _EMPTY})"
     con.execute(f"CREATE OR REPLACE TEMP TABLE grad_delta AS {_merge_delta_sql(plan, bucket)}")
     base = f"SELECT {cols}, kind FROM ({_base_rows(files) if files else _EMPTY})"
     picked = ", ".join(
@@ -230,9 +233,47 @@ def state_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) ->
       coalesce(d.d_expected, {b_expected},
         CASE WHEN d.c IS NOT NULL THEN struct_extract(d.c, 'expected_output') ELSE b.expected_output END)
         AS expected_output,
-      CASE WHEN d.c IS NOT NULL OR b.kind = 'record' THEN 'record' ELSE 'update' END AS kind
+      CASE WHEN d.c IS NOT NULL OR b.kind = 'record' THEN 'record' ELSE 'update' END AS kind,
+      -- A delta's order: each id at its latest content (or latest update), in arrival order.
+      CASE WHEN d.c IS NOT NULL
+        THEN struct_extract(d.c, 'rank') * 1099511627776 + struct_extract(d.c, 'seq')
+        ELSE d.last_ord END AS arrival
     FROM ({base}) b FULL OUTER JOIN grad_delta d ON d.id = b.id
     """
+
+
+def write_query(con: duckdb.DuckDBPyConnection, sql: str, path: Any, *, sorted_by_hash: bool, batch_rows: int = 65_536) -> int:
+    """Streams ``sql`` (the segment columns) into a segment at ``path`` with pyarrow's writer (zstd,
+    page index, bounded row groups), a batch at a time. Returns the rows written."""
+    meta = dict(segments.SCHEMA.metadata or {})
+    if sorted_by_hash:
+        meta[segments.SORTED_KEY.encode()] = b"id_hash"
+    schema = segments.SCHEMA.with_metadata(meta)
+    rows = 0
+    with pq.ParquetWriter(
+        path,
+        schema,
+        compression="zstd",
+        compression_level=segments.ZSTD_LEVEL,
+        write_statistics=True,
+        write_page_index=True,
+        data_page_size=segments.DATA_PAGE_BYTES,
+        use_dictionary=["kind", "source"],
+    ) as writer:
+        for batch in con.execute(sql).to_arrow_reader(batch_rows):
+            if batch.num_rows == 0:
+                continue
+            table = pa.Table.from_batches([batch]).select(list(segments.COLUMNS)).cast(schema)
+            for group in segments._row_groups(table):
+                writer.write_table(group, row_group_size=max(1, group.num_rows))
+            rows += batch.num_rows
+    return rows
+
+
+_SEGMENT_SELECT = (
+    "SELECT id, id_hash, {seq} AS seq, kind, ts, session_id, source, tags, scores, metadata,"
+    " score_filter, expected_output, payload FROM grad_state"
+)
 
 
 def write_base(
@@ -244,10 +285,10 @@ def write_base(
     buckets: Sequence[int] | None = None,
     max_rows: int = 4_000_000,
 ) -> dict[int, list[dict[str, Any]]]:
-    """Compacts ``plan`` into a base at ``bits`` (``>= plan.bits``): for each bucket, files of its
+    """Folds ``plan`` into base files at ``bits`` (``>= plan.bits``): for each bucket, files of its
     merged state sorted by ``(ts, id_hash)``, at most ``max_rows`` rows each, written by
     ``out(bucket, ordinal) -> path``. A new bucket reads only its parent bucket. Returns
-    ``{bucket: [{path, rows, records, min_ts, max_ts}]}``."""
+    ``{bucket: [{path, ordinal, rows, records, min_ts, max_ts}]}``."""
     if bits < plan.bits:
         raise ValueError("bucket bits never shrink")
     written: dict[int, list[dict[str, Any]]] = {}
@@ -255,30 +296,50 @@ def write_base(
         parent = bucket >> (bits - plan.bits)
         state = state_bucket_sql(con, plan, parent)
         con.execute(
-            f"CREATE OR REPLACE TEMP TABLE grad_state AS SELECT * FROM ({state}) WHERE {_hash_filter(bits, bucket)}"
-            " ORDER BY ts NULLS FIRST, id_hash"
+            f"CREATE OR REPLACE TEMP TABLE grad_state AS SELECT *, row_number() OVER (ORDER BY ts NULLS FIRST, id_hash) - 1 AS pos"
+            f" FROM ({state}) WHERE {_hash_filter(bits, bucket)}"
         )
         total = int(con.execute("SELECT count(*) FROM grad_state").fetchone()[0])  # type: ignore[index]
         files: list[dict[str, Any]] = []
         for ordinal, start in enumerate(range(0, total, max_rows)):
             path = out(bucket, ordinal)
-            con.execute(
-                "COPY (SELECT id, id_hash, 0::BIGINT AS seq, kind, ts, session_id, source, tags, scores, metadata,"
-                " score_filter, expected_output, payload FROM grad_state"
-                f" ORDER BY ts NULLS FIRST, id_hash LIMIT {max_rows} OFFSET {start})"
-                f" TO {_lit(str(path))} (FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL 3,"
-                " ROW_GROUP_SIZE 65536, KV_METADATA {'grad.format': 'grad.dataset/2'})"
+            window = f"pos >= {start} AND pos < {start + max_rows}"
+            write_query(
+                con,
+                _SEGMENT_SELECT.format(seq="0::BIGINT") + f" WHERE {window} ORDER BY pos",
+                path,
+                sorted_by_hash=False,
             )
             stats = con.execute(
                 f"SELECT count(*), count(*) FILTER (WHERE kind = 'record' AND {PASSES}),"
-                " epoch_us(min(ts)), epoch_us(max(ts))"
-                f" FROM (SELECT * FROM grad_state ORDER BY ts NULLS FIRST, id_hash LIMIT {max_rows} OFFSET {start})"
+                " epoch_us(min(ts) FILTER (WHERE kind = 'record')), epoch_us(max(ts) FILTER (WHERE kind = 'record'))"
+                f" FROM grad_state WHERE {window}"
             ).fetchone()
             assert stats is not None
-            files.append({"path": str(path), "rows": int(stats[0]), "records": int(stats[1]), "min_ts": stats[2], "max_ts": stats[3]})
+            files.append({"path": str(path), "ordinal": ordinal, "rows": int(stats[0]), "records": int(stats[1]), "min_ts": stats[2], "max_ts": stats[3]})
         written[bucket] = files
     con.execute("DROP TABLE IF EXISTS grad_state")
     return written
+
+
+def write_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, path: Any) -> dict[str, Any] | None:
+    """Bucket ``bucket``'s merged state of ``plan`` (no base: the delta's own) as one delta file in
+    arrival order (each id at its latest content), or None when it has no rows."""
+    state = state_bucket_sql(con, plan, bucket)
+    con.execute(f"CREATE OR REPLACE TEMP TABLE grad_state AS SELECT *, row_number() OVER (ORDER BY arrival, id_hash) - 1 AS pos FROM ({state})")
+    rows = int(con.execute("SELECT count(*) FROM grad_state").fetchone()[0])  # type: ignore[index]
+    if rows == 0:
+        con.execute("DROP TABLE grad_state")
+        return None
+    write_query(con, _SEGMENT_SELECT.format(seq="pos") + " ORDER BY pos", path, sorted_by_hash=False)
+    stats = con.execute(
+        f"SELECT count(*) FILTER (WHERE kind = 'record' AND {PASSES}),"
+        " epoch_us(min(ts) FILTER (WHERE kind = 'record')), epoch_us(max(ts) FILTER (WHERE kind = 'record'))"
+        " FROM grad_state"
+    ).fetchone()
+    assert stats is not None
+    con.execute("DROP TABLE grad_state")
+    return {"path": str(path), "bucket": bucket, "ordinal": 0, "rows": rows, "records": int(stats[0]), "min_ts": stats[1], "max_ts": stats[2]}
 
 
 def iter_merged(

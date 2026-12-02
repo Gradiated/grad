@@ -152,7 +152,6 @@ spec:
             - {name: GRAD_POLL_INTERVAL_S, value: {{ $d.pollIntervalSeconds | quote }}}
             - {name: GRAD_LEASE_SECONDS, value: {{ $d.leaseSeconds | quote }}}
             - {name: EVAL_CONCURRENCY, value: {{ $.Values.evals.concurrency | quote }}}
-            - {name: GRAD_EVAL_TMP_MAX_GB, value: {{ $.Values.evals.tmpSizeGb | quote }}}
             - name: GRAD_WORKER_ID
               valueFrom:
                 fieldRef:
@@ -204,7 +203,7 @@ spec:
             sizeLimit: {{ $w.shmSize | default $d.shmSize | default "2Gi" }}
         {{- end }}
         {{- if has "eval" $w.kinds }}
-        # The eval's dataset version; the worker stops at tmpSizeGb, under the limit.
+        # The eval worker's /tmp (datasets stream from storage; nothing large lands here).
         - name: eval-tmp
           emptyDir:
             sizeLimit: {{ add (int $.Values.evals.tmpSizeGb) 1 }}Gi

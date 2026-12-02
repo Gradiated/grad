@@ -32,7 +32,7 @@ import {
 import { renderMessages } from "../render.js";
 import { recordConversation } from "../records.js";
 import type { ObjectStore } from "../storage/types.js";
-import { decodeIntCursor, encodeCursor } from "../store/cursor.js";
+import { decodeCursor, encodeCursor } from "../store/cursor.js";
 import type {
   DatasetPart,
   DatasetVersion,
@@ -41,16 +41,22 @@ import type {
   ListFilter,
   PageRequest,
 } from "../store/types.js";
+import { visibleRecord } from "../segments/merge.js";
+import { createPlanReader, START, type PlanCursor } from "../segments/read.js";
+import type { DatasetJobService } from "./dataset-jobs.js";
 import { canonicalJson, compileFilter, viewName } from "./dataset-filter.js";
-import {
-  createPartLinesCache,
-  createVersionIndexCache,
-  readVersionPage,
-  storedPartLines,
-  type VersionIndex,
-} from "./dataset-pages.js";
+import { storeSegment, versionNotReady, versionPlan } from "./dataset-plan.js";
 import { writeRecordsPart } from "./dataset-records.js";
 import { stagingKey, type UploadService } from "./uploads.js";
+
+/**
+ * Whether a write waits (bounded) for its version's fold before returning:
+ * by default it does; a route frees its request's resources first and waits
+ * itself (`waitReadable`).
+ */
+export interface WaitOption {
+  wait?: boolean;
+}
 
 export interface ResolvedDatasetVersion {
   dataset: Dataset;
@@ -65,6 +71,8 @@ export interface DatasetService {
     idempotency?: IdempotencyInput,
   ): Promise<Created<Dataset>>;
   get(workspaceId: string, name: string): Promise<Dataset>;
+  /** The dataset for a reader (tests: after its pending head's fold). */
+  show(workspaceId: string, name: string): Promise<Dataset>;
   delete(workspaceId: string, name: string): Promise<void>;
   list(
     workspaceId: string,
@@ -80,6 +88,7 @@ export interface DatasetService {
     records: readonly DatasetRecord[],
     metadata?: Record<string, unknown>,
     idempotency?: IdempotencyInput,
+    options?: WaitOption,
   ): Promise<Created<Dataset>>;
   /**
    * Commits a staged JSONL / gzipped JSONL upload (`upload_id`) as one single
@@ -94,6 +103,7 @@ export interface DatasetService {
       metadata?: Record<string, unknown> | undefined;
     },
     idempotency?: IdempotencyInput,
+    options?: WaitOption,
   ): Promise<Created<Dataset>>;
   /** Pins `version` (default: current) of a dataset; throws 404 / 422. */
   resolve(
@@ -102,20 +112,27 @@ export interface DatasetService {
     version?: number,
   ): Promise<ResolvedDatasetVersion>;
   /**
-   * Replaces the head version's record_count (each part's own distinct
-   * records, summed) with its merged count, after records arrived whose ids
-   * may already be in the dataset.
+   * Queues the fold that makes a just-committed version readable; with
+   * `wait`, waits for it (GRAD_DATASET_PUSH_WAIT_SECONDS) and returns the
+   * dataset as it is then.
    */
-  settleCount(dataset: Dataset): Promise<Dataset>;
+  afterCommit<D extends Pick<Dataset, "id" | "workspace_id" | "version">>(
+    dataset: D,
+  ): Promise<D>;
   /**
-   * A version's records with later parts (score updates) merged in by id,
-   * a page at a time: memory is a page plus the parts it reads, never the
-   * version (a 1M-record version read whole took 1.9 GB of a 1 GiB pod).
+   * Waits (GRAD_DATASET_PUSH_WAIT_SECONDS, polling one row, holding nothing)
+   * for the dataset's current version to be readable; the dataset then.
+   */
+  waitReadable(dataset: Dataset): Promise<Dataset>;
+  /**
+   * A version's merged records (docs/DATASET_STORAGE.md), read bucket by
+   * bucket with range reads: memory is a bucket's delta heads and a chunk of
+   * rows, never the version.
    */
   records(version: DatasetVersion): AsyncGenerator<DatasetRecord>;
   /**
-   * Up to `max` of a version's merged records, every one when it has no more,
-   * else pages spread evenly over it; `total` counts them all.
+   * Up to `max` of a version's merged records (every one when it has no
+   * more); `total` counts them all.
    */
   sample(
     version: DatasetVersion,
@@ -130,6 +147,7 @@ export interface DatasetService {
     workspaceId: string,
     name: string,
     request: FilterDatasetRequest,
+    options?: WaitOption,
   ): Promise<{ dataset: Dataset; created: boolean }>;
   listRecords(
     workspaceId: string,
@@ -164,15 +182,39 @@ export interface DatasetService {
 }
 
 /**
- * Parts are gzip-compressed and content-addressed by their uncompressed
- * JSONL: `ws/<ws>/datasets/<dataset>/<sha256>.jsonl.gz`.
+ * Parts are Parquet segments content-addressed by their records:
+ * `ws/<ws>/datasets/<dataset>/<sha256>.parquet`.
  */
 export const datasetPartKey = (
   workspaceId: string,
   datasetId: string,
   sha256: string,
 ): string =>
-  `ws/${encodeURIComponent(workspaceId)}/datasets/${datasetId}/${sha256}.jsonl.gz`;
+  `ws/${encodeURIComponent(workspaceId)}/datasets/${datasetId}/${sha256}.parquet`;
+
+/** How long a read of a small dataset waits for a pending head's fold (seconds). */
+const readWaitMs = (): number =>
+  Number(process.env.GRAD_DATASET_READ_WAIT_SECONDS ?? 10) * 1000;
+
+/** How long a push waits for its version to be readable (seconds). */
+const pushWaitMs = (): number =>
+  Number(process.env.GRAD_DATASET_PUSH_WAIT_SECONDS ?? 30) * 1000;
+
+const encodePlanCursor = (c: PlanCursor): string =>
+  encodeCursor([c.bucket, c.phase, c.file, c.row]);
+
+const decodePlanCursor = (cursor: string | undefined): PlanCursor => {
+  const decoded = cursor
+    ? decodeCursor(cursor, ["int", "int", "int", "bigint"] as const)
+    : null;
+  if (!decoded) return START;
+  const [bucket, phase, file, row] = decoded;
+  if (bucket < 0 || (phase !== 0 && phase !== 1) || file < 0 || row < 0) {
+    throw invalid("invalid_cursor", "The pagination cursor is malformed.");
+  }
+
+  return { bucket, phase, file, row };
+};
 
 /**
  * Ids for the records of one push that have none: a hash of the whole batch
@@ -319,25 +361,45 @@ const loadStagedPushRecords = async (
   return records;
 };
 
-/** Records per page when a version is read through (`records`, `sample`). */
-const RECORDS_PAGE = 5000;
 /** Records per part a filtered view writes. */
 const FILTER_PART_RECORDS = 20_000;
 
 export const createDatasetService = (
   deps: AppDependencies,
-  collaborators: { uploads: UploadService },
+  collaborators: { uploads: UploadService; datasetJobs: DatasetJobService },
 ): DatasetService => {
   const { store, storage } = deps;
-  const { uploads } = collaborators;
-  const indexes = createVersionIndexCache(storage);
-  const partLines = createPartLinesCache(storedPartLines(storage));
+  const { uploads, datasetJobs } = collaborators;
+  const reader = createPlanReader({ open: storeSegment(storage) });
 
   const get = async (workspaceId: string, name: string): Promise<Dataset> => {
     const dataset = await store.datasets.get(workspaceId, name);
     if (!dataset) throw notFound("dataset", name);
 
     return dataset;
+  };
+
+  /**
+   * `get` for readers of the latest version: a small dataset (no base yet:
+   * its folds take seconds) waits briefly for a pending head's fold, so a
+   * read right after an import or a sync sees it. A large one serves its
+   * last ready version at once.
+   */
+  const show = async (workspaceId: string, name: string): Promise<Dataset> => {
+    const dataset = await get(workspaceId, name);
+    if (dataset.ready_version >= dataset.version) return dataset;
+    const small =
+      deps.settings.waitForFolds ||
+      !(await store.datasets.getVersion(dataset.id, dataset.ready_version))
+        ?.base;
+    if (!small || !(await datasetJobs.requestFold(dataset))) return dataset;
+    await datasetJobs.waitReady(
+      dataset.id,
+      dataset.version,
+      deps.settings.waitForFolds ? pushWaitMs() : readWaitMs(),
+    );
+
+    return (await store.datasets.getById(workspaceId, dataset.id)) ?? dataset;
   };
 
   const writePart = (
@@ -351,38 +413,50 @@ export const createDatasetService = (
       records,
     );
 
-  const page = async (
-    version: DatasetVersion,
-    index: VersionIndex,
-    from: number,
-    limit: number,
-  ) => readVersionPage(partLines, version.parts, index, from, limit);
-
   async function* records(
     version: DatasetVersion,
   ): AsyncGenerator<DatasetRecord> {
-    const index = await indexes.get(version);
-    for (let from = 0; from < index.total; from += RECORDS_PAGE) {
-      yield* await page(version, index, from, RECORDS_PAGE);
+    for await (const { row } of reader.rows(versionPlan(version))) {
+      yield visibleRecord(row);
     }
   }
 
   const sample = async (version: DatasetVersion, max: number) => {
-    const index = await indexes.get(version);
-    if (index.total <= max) {
-      return {
-        records: await page(version, index, 0, index.total),
-        total: index.total,
-      };
-    }
-    const pages = Math.ceil(max / RECORDS_PAGE);
-    const stride = Math.floor(index.total / pages);
     const out: DatasetRecord[] = [];
-    for (let i = 0; i < pages; i += 1) {
-      out.push(...(await page(version, index, i * stride, RECORDS_PAGE)));
+    if (max > 0) {
+      for await (const record of records(version)) {
+        out.push(record);
+        if (out.length >= max) break;
+      }
     }
 
-    return { records: out.slice(0, max), total: index.total };
+    return { records: out, total: version.record_count };
+  };
+
+  /**
+   * Queues the fold that makes a dataset's new version readable; a small
+   * push then waits for it (bounded), so push-then-read still reads it.
+   */
+  const afterCommit = async <
+    D extends Pick<Dataset, "id" | "workspace_id" | "version">,
+  >(
+    dataset: D,
+  ): Promise<D> => {
+    await datasetJobs.requestFold(dataset);
+
+    return dataset;
+  };
+
+  const waitReadable = async (dataset: Dataset): Promise<Dataset> => {
+    if (dataset.version === 0 || dataset.ready_version >= dataset.version) {
+      return dataset;
+    }
+    await datasetJobs.waitReady(dataset.id, dataset.version, pushWaitMs());
+
+    return (
+      (await store.datasets.getById(dataset.workspace_id, dataset.id)) ??
+      dataset
+    );
   };
 
   const resolve = async (
@@ -390,8 +464,12 @@ export const createDatasetService = (
     name: string,
     version?: number,
   ): Promise<ResolvedDatasetVersion> => {
-    const dataset = await get(workspaceId, name);
-    const wanted = version ?? dataset.version;
+    const dataset =
+      version === undefined
+        ? await show(workspaceId, name)
+        : await get(workspaceId, name);
+    // The latest readable version unless one is asked for.
+    const wanted = version ?? dataset.ready_version;
     const row = await store.datasets.getVersion(dataset.id, wanted);
     if (!row) {
       throw invalid(
@@ -399,26 +477,9 @@ export const createDatasetService = (
         `Dataset '${name}' has no version ${wanted} (current version is ${dataset.version}).`,
       );
     }
+    if (row.state !== "ready") throw versionNotReady(row);
 
     return { dataset, version: row };
-  };
-
-  const settleCount = async (dataset: Dataset): Promise<Dataset> => {
-    const version = await store.datasets.getVersion(
-      dataset.id,
-      dataset.version,
-    );
-    if (!version) return dataset;
-    const { total } = await indexes.get(version);
-    if (total === dataset.record_count) return dataset;
-
-    return (
-      (await store.datasets.setRecordCount(
-        dataset.id,
-        dataset.version,
-        total,
-      )) ?? dataset
-    );
   };
 
   const listRecords: DatasetService["listRecords"] = async (
@@ -431,25 +492,15 @@ export const createDatasetService = (
       name,
       input.version,
     );
-    const offset = decodeIntCursor(input.cursor);
-
-    // One page without loading the version (dataset-pages.ts).
-    const index = await indexes.get(version);
-    const data = await readVersionPage(
-      partLines,
-      version.parts,
-      index,
-      offset,
-      input.limit,
-    );
-    const nextOffset = offset + data.length;
+    const cursor = decodePlanCursor(input.cursor);
+    const page = await reader.page(versionPlan(version), cursor, input.limit);
 
     return {
       dataset: dataset.name,
       version: version.version,
-      total: index.total,
-      data,
-      next_cursor: nextOffset < index.total ? encodeCursor([nextOffset]) : null,
+      total: version.record_count,
+      data: page.records,
+      next_cursor: page.next ? encodePlanCursor(page.next) : null,
     };
   };
 
@@ -529,6 +580,7 @@ export const createDatasetService = (
         },
       ),
     get,
+    show,
     delete: async (workspaceId, name) => {
       const result = await store.datasets.delete(workspaceId, name);
       if (result.status === "not_found") throw notFound("dataset", name);
@@ -552,7 +604,14 @@ export const createDatasetService = (
     },
     list: (workspaceId, { limit, cursor, ...filter }) =>
       store.datasets.list(workspaceId, { limit, cursor }, filter),
-    push: async (workspaceId, name, records, metadata, idempotency) => {
+    push: async (
+      workspaceId,
+      name,
+      records,
+      metadata,
+      idempotency,
+      options,
+    ) => {
       validateRecordsMedia(records);
 
       const dataset = await store.datasets.getOrCreate({
@@ -580,14 +639,14 @@ export const createDatasetService = (
             idempotency,
           });
           if (!appended) return get(workspaceId, name);
-          // Only caller-chosen ids can repeat ones the dataset holds.
-          return appended.version > 1 && records.some((r) => r.id)
-            ? settleCount(appended)
-            : appended;
+          // The caller waits (a route, after freeing its body) or this does.
+          await datasetJobs.requestFold(appended);
+
+          return options?.wait === false ? appended : waitReadable(appended);
         },
       );
     },
-    pushStaged: async (workspaceId, name, input, idempotency) => {
+    pushStaged: async (workspaceId, name, input, idempotency, options) => {
       const findExistingPush = async (key: string) => {
         const existing = await store.datasets.get(workspaceId, name);
         return existing
@@ -629,18 +688,19 @@ export const createDatasetService = (
           await storage.delete(staged.key).catch(() => undefined);
 
           if (!appended) return get(workspaceId, name);
+          // The caller waits (a route, after freeing its body) or this does.
+          await datasetJobs.requestFold(appended);
 
-          return appended.version > 1 && records.some((r) => r.id)
-            ? settleCount(appended)
-            : appended;
+          return options?.wait === false ? appended : waitReadable(appended);
         },
       );
     },
     resolve,
-    settleCount,
+    afterCommit,
+    waitReadable,
     records,
     sample,
-    filter: async (workspaceId, name, request) => {
+    filter: async (workspaceId, name, request, options) => {
       const { version: wanted, name: given, ...filter } = request;
       const source = await resolve(workspaceId, name, wanted);
       const target =
@@ -695,7 +755,14 @@ export const createDatasetService = (
       if (!dataset)
         return { dataset: await get(workspaceId, target), created: false };
 
-      return { dataset, created: true };
+      if (parts.length === 0) return { dataset, created: true };
+      await datasetJobs.requestFold(dataset);
+
+      return {
+        dataset:
+          options?.wait === false ? dataset : await waitReadable(dataset),
+        created: true,
+      };
     },
     listRecords,
     render,

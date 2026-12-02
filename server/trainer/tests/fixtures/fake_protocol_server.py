@@ -2,17 +2,29 @@
 
 from __future__ import annotations
 
-import gzip
+import io
 
 import json
 import re
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable
 
+from grad_trainer import segments
+
 PROTOCOL = "grad.trainer-protocol/1"
+
+
+def segment_bytes(records: list[dict[str, Any]]) -> bytes:
+    """``records`` (each with an id) as one grad.dataset/2 Parquet segment."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "s.parquet"
+        segments.encode_records(records, path)
+        return path.read_bytes()
 JOB_RE = re.compile(r"^/v1/trainer-jobs/([^/]+)/([a-z-]+)$")
 
 
@@ -148,12 +160,22 @@ class FakeProtocolServer:
     def bodies(self, action: str) -> list[Any]:
         return [r.json() for r in self.calls(action) if r.method == "POST"]
 
+    def serve_dataset(self, parts: list[list[dict[str, Any]]], url: str = "/v1/trainer-jobs/run_1/dataset") -> None:
+        """Serves a read plan at ``url`` whose deltas are ``parts`` as Parquet segments (as
+        grad-server does: the plan from the API, the segments from storage)."""
+        deltas = []
+        for i, records in enumerate(parts):
+            blob = segment_bytes(records)
+            self.blobs[f"/blobs/seg-{i}"] = blob
+            deltas.append({"url": f"/blobs/seg-{i}", "bytes": len(blob), "rows": len(records)})
+        plan = {"format": "grad.dataset/2", "version": 1, "record_count": 0, "bucket_bits": 0, "base": [], "deltas": deltas}
+        self.blobs[url] = json.dumps(plan).encode()
+
     def parts(self) -> list[list[dict[str, Any]]]:
         """The records of each registered part, read back from its upload."""
         out = []
         for body in self.bodies("parts"):
-            lines = gzip.decompress(self.uploads[body["upload_id"]]).decode().splitlines()
-            out.append([json.loads(line) for line in lines])
+            out.append(segments.read_records(io.BytesIO(self.uploads[body["upload_id"]])))
         return out
 
     # -- routing -------------------------------------------------------------------

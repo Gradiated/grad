@@ -1,12 +1,10 @@
 import { createHash } from "node:crypto";
-import { gunzipSync, gzipSync } from "node:zlib";
 
-import type { DatasetRecord } from "../../src/contracts.js";
-import {
-  countRecords,
-  encodeRecordsJsonl,
-} from "../../src/services/dataset-records.js";
-import { isScoreUpdate } from "../../src/services/record-merge.js";
+import type { DatasetReadPlan, DatasetRecord } from "../../src/contracts.js";
+import { visibleRecord } from "../../src/segments/merge.js";
+import { createPlanReader, planFromWire } from "../../src/segments/read.js";
+import { encodePart } from "../../src/services/dataset-records.js";
+import { createWorkerClient } from "../../src/worker/client.js";
 
 import { TRAINER_KEY, type TestApp } from "./app.js";
 
@@ -108,7 +106,8 @@ export class FakeWorker {
 
   /**
    * Writes `records` as part `seq` of the import attempt the way the trainer
-   * does: a gzip JSONL part PUT to storage, then registered with /parts.
+   * does: a Parquet segment PUT to storage, then registered with /parts.
+   * Records without an id get one from (job, attempt, seq, index).
    */
   records = async (
     job: Pick<ClaimedJob, "id" | "attempt">,
@@ -116,22 +115,29 @@ export class FakeWorker {
     records: Array<Record<string, unknown>>,
     ref: { worker_id: string; attempt: number } = this.ref(job),
   ) => {
-    const jsonl = encodeRecordsJsonl(records as DatasetRecord[]);
-    const uploadId = await this.upload(job, "records", gzipSync(jsonl), ref);
-    const scores = new Set<string>();
-    for (const r of records as DatasetRecord[]) {
-      Object.keys(r.scores ?? {}).forEach((k) => scores.add(k));
-    }
+    const withIds = (records as DatasetRecord[]).map((r, i) =>
+      r.id
+        ? r
+        : {
+            ...r,
+            id: `rec_${sha256Hex(`${job.id}:${ref.attempt}:${seq}:${i}`).slice(0, 16)}`,
+          },
+    );
+    const { bytes, part } = encodePart(withIds);
+    const uploadId = await this.upload(job, "records", bytes, ref);
 
     return this.call<{ staged: boolean }>(`/v1/trainer-jobs/${job.id}/parts`, {
       ...ref,
       seq,
       upload_id: uploadId,
-      sha256: sha256Hex(jsonl),
-      ...countRecords(records as DatasetRecord[]),
-      records: records.length,
-      score_updates: (records as DatasetRecord[]).filter(isScoreUpdate).length,
-      detected_scores: [...scores].sort(),
+      sha256: part.sha256,
+      count: part.count,
+      resets: part.resets,
+      records: part.rows,
+      score_updates: part.updates,
+      detected_scores: part.score_names,
+      min_ts: part.min_ts,
+      max_ts: part.max_ts,
     });
   };
 
@@ -209,6 +215,7 @@ export class FakeWorker {
     });
   };
 
+  /** The job's dataset version, read and merged like the eval worker does. */
   downloadDataset = async (
     job: ClaimedJob,
   ): Promise<Array<Record<string, unknown>>> => {
@@ -217,15 +224,19 @@ export class FakeWorker {
     });
     if (res.status !== 200)
       throw new Error(`dataset download failed ${res.status}`);
-    // gzip-compressed JSONL: the stored parts, back to back.
-    const text = gunzipSync(Buffer.from(await res.arrayBuffer())).toString(
-      "utf8",
-    );
+    const plan = (await res.json()) as DatasetReadPlan;
+    const client = createWorkerClient({
+      serverUrl: "http://unused.test",
+      apiKey: "unused",
+      workerId: this.workerId,
+    });
+    const reader = createPlanReader({ open: client.segment });
+    const out: Array<Record<string, unknown>> = [];
+    for await (const { row } of reader.rows(planFromWire(plan, job.id))) {
+      out.push(visibleRecord(row) as Record<string, unknown>);
+    }
 
-    return text
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    return out;
   };
 }
 

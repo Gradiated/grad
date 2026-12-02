@@ -2,9 +2,10 @@ import type { DatasetRecord } from "../contracts.js";
 import { rowToRecord, type SegmentRow } from "./format.js";
 
 /**
- * The merge of a dataset version's rows into one record per id
- * (docs/DATASET_STORAGE.md, "Records and the merge rule"): per-field last
- * write wins, in ingestion order.
+ * The merge rule (docs/DATASET_STORAGE.md, "Records and the merge rule"):
+ * per-field last write wins, in ingestion order. Only the worker's fold job
+ * merges ingest parts (`grad_trainer/dataset_sql.py`); readers use these
+ * helpers to overlay a version's delta on its base.
  *
  * - content (payload, timestamp, metadata, score filter, ...): the latest
  *   `record` row;
@@ -14,9 +15,8 @@ import { rowToRecord, type SegmentRow } from "./format.js";
  * - an id with only `update` rows is pending: kept, never shown;
  * - a record with a score filter shows only once its merged scores pass.
  *
- * Every field is a "latest" over an ordered input, so merging a merged run of
- * rows with later rows equals merging all of them: compaction composes.
- * `grad_trainer/dataset_sql.py` is the same rule in SQL.
+ * Every field is a "latest" over an ordered input, so a merged delta over a
+ * merged base equals the merge of all their rows.
  */
 export interface Facts {
   scores: Record<string, number> | null;
@@ -94,36 +94,3 @@ export const passesScoreFilter = (row: SegmentRow): boolean => {
 /** A merged, visible row as its wire record. */
 export const visibleRecord = (row: SegmentRow): DatasetRecord =>
   rowToRecord(row, { admitted: true });
-
-/**
- * Merges rows given in ingestion order (tests and small in-memory inputs):
- * one row per id with content, in the order of each id's latest content,
- * score filters applied. Pending ids are dropped.
- */
-export const mergeRows = (rows: Iterable<SegmentRow>): SegmentRow[] => {
-  const state = new Map<
-    string,
-    { content: SegmentRow | null; at: number; facts: Facts }
-  >();
-  let at = 0;
-  for (const row of rows) {
-    at += 1;
-    const entry = state.get(row.id) ?? {
-      content: null,
-      at: 0,
-      facts: emptyFacts(),
-    };
-    applyRow(entry.facts, row);
-    if (row.kind === "record") {
-      entry.content = row;
-      entry.at = at;
-    }
-    state.set(row.id, entry);
-  }
-
-  return [...state.values()]
-    .filter((e) => e.content !== null)
-    .sort((a, b) => a.at - b.at)
-    .map((e) => mergedRow(e.content as SegmentRow, e.facts))
-    .filter(passesScoreFilter);
-};

@@ -301,6 +301,7 @@ const UNCAPPED: QueueCaps = {
   import: 1e9,
   eval: 1e9,
   trainer: 1e9,
+  dataset: 1e9,
 };
 
 /** A worker may run train job `j` (alias): its recipe and GPU memory fit. */
