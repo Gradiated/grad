@@ -34,7 +34,11 @@ import type {
   WorkerListEvalOutputsRequestSchema,
   WorkerListEvalOutputsResponseSchema,
 } from "../../contracts/trainer-jobs.js";
-import { consoleUrlField, type AppDependencies } from "../../deps.js";
+import {
+  consolePath,
+  consoleUrlField,
+  type AppDependencies,
+} from "../../deps.js";
 import {
   conflict,
   errorMessage,
@@ -384,7 +388,7 @@ export const createEvalService = (
     created_at: record.created_at,
     updated_at: record.updated_at,
     completed_at: record.finished_at,
-    ...consoleUrlField(deps.settings.consoleUrl, `/evals/${record.id}`),
+    ...consoleUrlField(deps.settings.consoleUrl, consolePath.eval(record.id)),
   });
 
   /**

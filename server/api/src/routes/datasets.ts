@@ -20,7 +20,9 @@ import {
   ScoreDatasetRequestSchema,
   SlugSchema,
   UploadTicketSchema,
+  type Dataset,
 } from "../contracts.js";
+import { consolePath, consoleUrlField } from "../deps.js";
 import { idempotencyOf, replayAware } from "../idempotency.js";
 import { invalid } from "../errors.js";
 import { MAX_ENV_BUNDLE_BYTES } from "../services/environment-archive.js";
@@ -40,8 +42,13 @@ const NameParamSchema = z.object({ name: SlugSchema });
 export const registerDatasetRoutes = (
   app: OpenAPIHono<AppEnv>,
   services: Services,
+  consoleUrl: string | null = null,
 ): void => {
   const tags = ["Datasets"];
+  const linked = (d: Dataset): Dataset => ({
+    ...d,
+    ...consoleUrlField(consoleUrl, consolePath.dataset(d.name)),
+  });
 
   app.openapi(
     createRoute({
@@ -56,14 +63,14 @@ export const registerDatasetRoutes = (
         ...defaultErrors,
       },
     }),
-    async (c) =>
-      c.json(
-        await services.datasets.list(
-          workspaceOf(c, "datasets:read"),
-          c.req.valid("query"),
-        ),
-        200,
-      ),
+    async (c) => {
+      const page = await services.datasets.list(
+        workspaceOf(c, "datasets:read"),
+        c.req.valid("query"),
+      );
+
+      return c.json({ ...page, data: page.data.map(linked) }, 200);
+    },
   );
 
   app.openapi(
@@ -107,9 +114,11 @@ export const registerDatasetRoutes = (
     }),
     async (c) =>
       c.json(
-        await services.datasets.get(
-          workspaceOf(c, "datasets:read"),
-          c.req.valid("param").name,
+        linked(
+          await services.datasets.get(
+            workspaceOf(c, "datasets:read"),
+            c.req.valid("param").name,
+          ),
         ),
         200,
       ),

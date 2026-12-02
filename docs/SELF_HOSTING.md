@@ -105,7 +105,7 @@ Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror i
 | `METRICS_WORKSPACE_LABEL` | `false` | Emit per-workspace `grad_workspace_jobs{workspace}` gauge (use only with small workspace counts). |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | none (tracing off) | Enable OpenTelemetry OTLP/HTTP tracing (supports standard `OTEL_*` env vars). |
 | `UI_ENABLED` | `true` (`false` with `AUTH_MODE=cloud`) | Serve the built-in Web UI at `/`. |
-| `GRAD_CONSOLE_URL` | none | Optional base URL used to populate `console_url` links on API responses (and `GET /v1/whoami`). `grad ui` and `grad <resource> view` use it only on Gradiated Cloud; on a self-hosted server they open grad's own Web UI. |
+| `GRAD_CONSOLE_URL` | none | Optional base URL used to populate `console_url` links on API responses (runs, trainers, evals, datasets, artifacts, checkpoints, `GET /v1/whoami`). `grad ui` and `grad <resource> view` open those links only on Gradiated Cloud; on a self-hosted server they open grad's own Web UI. |
 | `GRAD_CORS_ORIGINS` | none (CORS off) | Comma-separated allowed browser origins for `/v1` (bearer tokens only). |
 | `GRAD_SECRETS_KMS_KEY_ID` | none | AWS KMS key ID/ARN/alias for envelope-encrypting integration credentials ([CLOUD_MODE.md](CLOUD_MODE.md#secrets-on-kms)). |
 | `UI_DIR` | the image's `/app/ui` | Override path to built Web UI static assets. |

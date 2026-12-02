@@ -3354,8 +3354,19 @@ fn browser_shim(sb: &Sandbox) -> PathBuf {
     browser
 }
 
+/// The console link the fake server returns: deliberately unlike grad's own UI
+/// paths, so tests prove the CLI opens the server's link and builds none.
+fn fake_console(tail: &str) -> String {
+    format!("https://console.example/x/{}?ws=1", tail)
+}
+
 /// A server for `grad ui` and `grad <resource> view`: `cloud` picks the whoami mode.
+/// Resources carry `console_url` either way; only Cloud may use it.
 fn view_api(cloud: bool) -> MockServer {
+    let linked = |mut v: Value, tail: &str| {
+        v["console_url"] = json!(fake_console(tail));
+        v
+    };
     MockServer::start(move |r| match (r.method.as_str(), r.path()) {
         ("GET", "/v1/whoami") => Reply::json(
             200,
@@ -3363,10 +3374,13 @@ fn view_api(cloud: bool) -> MockServer {
                 "workspace_id": "ws_cli", "workspace_name": null, "auth_kind": "api_key",
                 "deployment_mode": if cloud { "cloud" } else { "self-hosted" },
                 "capabilities": {"inference_evals": true},
-                "console_url": if cloud { json!("https://console.example.com/training") } else { Value::Null },
+                "console_url": if cloud { json!(fake_console("home")) } else { Value::Null },
             }),
         ),
-        ("GET", "/v1/runs/run_1") => Reply::json(200, run_obj("run_1", "support-sft", "completed")),
+        ("GET", "/v1/runs/run_1") => Reply::json(
+            200,
+            linked(run_obj("run_1", "support-sft", "completed"), "r/run_1"),
+        ),
         ("GET", "/v1/runs/run_missing") => {
             Reply::problem(404, "run_not_found", "Run 'run_missing' not found.")
         }
@@ -3375,32 +3389,47 @@ fn view_api(cloud: bool) -> MockServer {
         }
         ("GET", "/v1/runs") if r.query().contains("support-sft") => Reply::json(
             200,
-            json!({"data": [run_obj("run_2", "support-sft", "completed"), run_obj("run_1", "support-sft", "completed")], "next_cursor": null}),
+            json!({"data": [
+                linked(run_obj("run_2", "support-sft", "completed"), "r/run_2"),
+                linked(run_obj("run_1", "support-sft", "completed"), "r/run_1")
+            ], "next_cursor": null}),
         ),
         ("GET", "/v1/runs") => Reply::json(200, json!({"data": [], "next_cursor": null})),
         ("GET", "/v1/trainers") => Reply::json(
             200,
-            json!({"data": [trainer_obj("trn_7", "grpo-math", "ready")], "next_cursor": null}),
+            json!({"data": [linked(trainer_obj("trn_7", "grpo-math", "ready"), "t/trn_7")], "next_cursor": null}),
         ),
-        ("GET", "/v1/trainers/trn_7") => {
-            Reply::json(200, trainer_obj("trn_7", "grpo-math", "ready"))
-        }
+        ("GET", "/v1/trainers/trn_7") => Reply::json(
+            200,
+            linked(trainer_obj("trn_7", "grpo-math", "ready"), "t/trn_7"),
+        ),
         ("GET", "/v1/datasets/support-prod") => Reply::json(
             200,
-            json!({"name": "support-prod", "version": 3, "record_count": 4820}),
+            linked(
+                json!({"name": "support-prod", "version": 3, "record_count": 4820}),
+                "d/support-prod",
+            ),
         ),
         ("GET", "/v1/evals/eval_1") => Reply::json(
             200,
-            json!({"id": "eval_1", "name": "sql", "status": "completed", "models": ["a"]}),
+            linked(
+                json!({"id": "eval_1", "name": "sql", "status": "completed", "models": ["a"]}),
+                "e/eval_1",
+            ),
         ),
         ("GET", "/v1/evals") => Reply::json(
             200,
             json!({"data": [{"id": "eval_1", "name": "sql", "status": "completed", "models": ["a"]}], "next_cursor": null}),
         ),
-        ("GET", "/v1/artifacts/support-router%40latest") => Reply::json(200, artifact_obj()),
+        ("GET", "/v1/artifacts/support-router%40latest") => {
+            Reply::json(200, linked(artifact_obj(), "a/art_1"))
+        }
         ("GET", "/v1/checkpoints/ckpt_1") => Reply::json(
             200,
-            json!({"id": "ckpt_1", "run_id": "run_1", "step": 10, "format": "peft_lora", "size_bytes": 10}),
+            linked(
+                json!({"id": "ckpt_1", "run_id": "run_1", "step": 10, "format": "peft_lora", "size_bytes": 10}),
+                "c/ckpt_1",
+            ),
         ),
         _ => Reply::problem(404, "not_found", "no route"),
     })
@@ -3408,7 +3437,7 @@ fn view_api(cloud: bool) -> MockServer {
 
 #[cfg(unix)]
 #[test]
-fn ui_and_view_open_cloud_console_pages_without_a_key() {
+fn ui_and_view_open_exactly_the_cloud_console_links_the_server_returns() {
     let sb = Sandbox::new("view-cloud");
     let browser = browser_shim(&sb);
     let srv = view_api(true);
@@ -3417,37 +3446,31 @@ fn ui_and_view_open_cloud_console_pages_without_a_key() {
         c.env("BROWSER", &browser);
         c
     };
-    let console = "https://console.example.com/training";
-    for (args, path) in [
-        (vec!["ui"], "/runs"),
-        (vec!["runs", "view", "run_1"], "/runs/run_1"),
-        (vec!["run", "view", "support-sft"], "/runs/run_2"),
-        (vec!["run", "view", "grpo-math"], "/trainers/trn_7"),
-        (
-            vec!["datasets", "view", "support-prod"],
-            "/datasets/support-prod",
-        ),
-        (vec!["eval", "view", "sql"], "/evals/eval_1"),
-        (vec!["evals", "view", "eval_1"], "/evals/eval_1"),
-        (
-            vec!["artifact", "view", "support-router@latest"],
-            "/artifacts/art_1",
-        ),
-        (
-            vec!["checkpoints", "view", "ckpt_1"],
-            "/artifacts?checkpoint=ckpt_1",
-        ),
+    for (args, tail) in [
+        (vec!["ui"], "home"),
+        (vec!["runs", "view", "run_1"], "r/run_1"),
+        (vec!["run", "view", "support-sft"], "r/run_2"),
+        (vec!["run", "view", "grpo-math"], "t/trn_7"),
+        (vec!["datasets", "view", "support-prod"], "d/support-prod"),
+        (vec!["eval", "view", "sql"], "e/eval_1"),
+        (vec!["evals", "view", "eval_1"], "e/eval_1"),
+        (vec!["artifact", "view", "support-router@latest"], "a/art_1"),
+        (vec!["checkpoints", "view", "ckpt_1"], "c/ckpt_1"),
     ] {
         let mut a = args.clone();
         a.push("--json");
         let r = run(grad(), &a);
         expect(&r, 0);
-        let url = format!("{}{}", console, path);
+        let url = fake_console(tail);
         assert_eq!(r.json()["data"]["url"], url, "{:?}", args);
         assert_eq!(r.json()["data"]["mode"], "cloud");
         assert_eq!(r.json()["data"]["opened"], true);
         let opened = std::fs::read_to_string(sb.path("opened.txt")).unwrap();
-        assert_eq!(opened, url, "{:?}: no key in a Cloud URL", args);
+        assert_eq!(
+            opened, url,
+            "{:?}: the server's link, untouched, no key",
+            args
+        );
         assert!(!r.stdout.contains("grad_cli_test") && !r.stderr.contains("grad_cli_test"));
     }
 
@@ -3455,18 +3478,25 @@ fn ui_and_view_open_cloud_console_pages_without_a_key() {
     std::fs::remove_file(sb.path("opened.txt")).unwrap();
     let r = run(grad(), &["runs", "view", "run_1", "--no-open"]);
     expect(&r, 0);
-    assert_eq!(r.stdout.trim(), format!("{}/runs/run_1", console));
+    assert_eq!(r.stdout.trim(), fake_console("r/run_1"));
     assert!(!sb.path("opened.txt").exists());
 
-    // A Cloud server that doesn't report its console says so.
+    // A Cloud server that doesn't return console links says so.
     let old = MockServer::start(|r| match r.path() {
         "/v1/whoami" => Reply::json(
             200,
             json!({"workspace_id": "ws", "workspace_name": null, "auth_kind": "api_key",
                    "deployment_mode": "cloud", "capabilities": {"inference_evals": false}}),
         ),
+        "/v1/runs/run_1" => Reply::json(200, run_obj("run_1", "support-sft", "completed")),
         _ => Reply::problem(404, "not_found", "no route"),
     });
+    let r = run(
+        sb.grad(Some(&old.url)),
+        &["runs", "view", "run_1", "--json"],
+    );
+    expect(&r, 1);
+    assert_eq!(r.err_json()["error"]["code"], "console_url_unavailable");
     let r = run(sb.grad(Some(&old.url)), &["ui", "--json"]);
     expect(&r, 1);
     assert_eq!(r.err_json()["error"]["code"], "console_url_unavailable");

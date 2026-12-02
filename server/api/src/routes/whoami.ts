@@ -3,7 +3,7 @@ import { createRoute, type OpenAPIHono } from "@hono/zod-openapi";
 import type { AuthKind, AuthPrincipal } from "../adapters.js";
 import { isCloudMode } from "../cloud/gateway.js";
 import { WhoamiResponseSchema } from "../contracts.js";
-import type { AppDependencies } from "../deps.js";
+import { consolePath, consoleUrlField, type AppDependencies } from "../deps.js";
 import { defaultErrors, jsonResponse, type AppEnv } from "./helpers.js";
 
 const resolveAuthKind = (principal: AuthPrincipal): AuthKind => {
@@ -50,7 +50,9 @@ export const registerWhoamiRoutes = (
           capabilities: {
             inference_evals: deps.inferenceConfigured,
           },
-          console_url: deps.settings.consoleUrl,
+          console_url:
+            consoleUrlField(deps.settings.consoleUrl, consolePath.runs())
+              .console_url ?? null,
         },
         200,
       );

@@ -317,6 +317,7 @@ class Dataset(APIObject):
     metadata: dict[str, Any] = field(default_factory=dict)
     created_at: str | None = None
     updated_at: str | None = None
+    console_url: str | None = None
 
     _repr_fields = ("name", "version", "record_count")
 
@@ -993,6 +994,7 @@ class Artifact(APIObject):
     """Where it came from: ``source`` is ``run`` (with ``run_id``), ``upload`` (``uploader``) or ``import`` (``uri``, ``hf://owner/name@<commit>``)."""
     eval_report: EvalReport | None = None
     created_at: str | None = None
+    console_url: str | None = None
 
     _repr_fields = ("id", "format", "base_model", "size_bytes")
     _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {

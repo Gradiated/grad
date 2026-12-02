@@ -61,6 +61,8 @@ export interface Artifact {
   evalReport: EvalReport | null;
   /** When it was released. */
   createdAt: string;
+  /** Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise. */
+  consoleUrl?: string | null | undefined;
 }
 
 export interface ArtifactDownloadUrl {
@@ -420,6 +422,8 @@ export interface Dataset {
   metadata: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
+  /** Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise. */
+  consoleUrl?: string | null | undefined;
 }
 
 export interface DatasetRecord {
@@ -2620,6 +2624,6 @@ export interface WhoamiResponse {
   authKind: string;
   deploymentMode: DeploymentMode;
   capabilities: WhoamiCapabilities;
-  /** Base URL of the web console's training pages (GRAD_CONSOLE_URL), or null when unset. Resource pages sit under it as in grad's own web UI: `/runs/{id}`, `/trainers/{id}`, `/datasets/{name}`, `/evals/{id}`, `/artifacts/{id}`. `grad <resource> view` opens these on Gradiated Cloud. */
+  /** The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud. */
   consoleUrl?: string | null | undefined;
 }

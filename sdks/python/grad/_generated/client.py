@@ -56,6 +56,7 @@ Artifact = TypedDict(
         "provenance": "ArtifactProvenance",
         "eval_report": "EvalReport | None",
         "created_at": "str",
+        "console_url": "NotRequired[str | None]",
     },
 )
 
@@ -447,6 +448,7 @@ Dataset = TypedDict(
         "metadata": "dict[str, Any]",
         "created_at": "str",
         "updated_at": "str",
+        "console_url": "NotRequired[str | None]",
     },
 )
 
@@ -2914,7 +2916,7 @@ WaitTrainerOpsResponse = TypedDict(
 
 SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ApiKey": frozenset({"created_at", "id", "name", "prefix", "revoked_at", "scopes", "workspace_id"}),
-    "Artifact": frozenset({"base_model", "checkpoint_id", "created_at", "eval_report", "format", "id", "manifest", "name", "provenance", "recipe_kind", "run_id", "sha256", "size_bytes", "version", "workspace_id"}),
+    "Artifact": frozenset({"base_model", "checkpoint_id", "console_url", "created_at", "eval_report", "format", "id", "manifest", "name", "provenance", "recipe_kind", "run_id", "sha256", "size_bytes", "version", "workspace_id"}),
     "ArtifactDownloadUrl": frozenset({"expires_at", "filename", "sha256", "size_bytes", "url"}),
     "ArtifactImport": frozenset({"artifact_id", "attempt", "base_model", "created_at", "error", "error_code", "format", "id", "name", "source", "status", "updated_at", "workspace_id"}),
     "ArtifactProvenance": frozenset({"run_id", "source", "trainer_id", "uploader", "uri"}),
@@ -2945,7 +2947,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateUploadRequest": frozenset({"filename", "purpose", "sha256", "size_bytes"}),
     "CreatedApiKey": frozenset({"key", "secret"}),
     "CrossEntropyLoss": frozenset({"scale", "type"}),
-    "Dataset": frozenset({"created_at", "id", "metadata", "name", "record_count", "updated_at", "version", "workspace_id"}),
+    "Dataset": frozenset({"console_url", "created_at", "id", "metadata", "name", "record_count", "updated_at", "version", "workspace_id"}),
     "DatasetFilter": frozenset({"created_after", "created_before", "ids", "metadata", "scores"}),
     "DatasetRecord": frozenset({"chosen", "completion", "expected_output", "group_id", "id", "input", "messages", "metadata", "metrics", "negatives", "output", "positive", "prompt", "query", "questions", "rejected", "role", "schema", "scores", "session_id", "source", "state", "timestamp", "tools"}),
     "DatasetRecordsPage": frozenset({"data", "dataset", "next_cursor", "total", "version"}),

@@ -337,20 +337,19 @@ key (`grad integrations update NAME`) resumes it.")]
         action: SourcesCmd,
     },
 
-    /// Open the web UI's runs page in a browser (Cloud: the console)
+    /// Open the web UI in a browser
     #[command(after_help = "\
 Examples:
-  grad ui                         # runs page of this profile's server
+  grad ui                         # the runs page
   grad --profile local ui         # the stack from `grad local up`
-  grad ui --no-open               # print the URL (without the key)
-  grad runs view support-sft      # one run's page (also datasets, evals,
-                                  # artifacts and checkpoints: `grad <resource> view`)
+  grad ui --no-open               # print the URL
+  grad runs view support-sft      # one run (also datasets, evals, artifacts
+                                  # and checkpoints: `grad <resource> view`)
 
-On Gradiated Cloud the console opens, signed in by your browser's console
-session; no key goes in the URL. On a local or self-hosted server, grad's own
-web UI opens with this profile's key handed over once in the URL fragment,
-which browsers never send to the server; the page keeps it in that tab's
-sessionStorage only. BROWSER overrides the browser command.")]
+On Gradiated Cloud this opens the console, signed in by your browser's console
+session. On a local or self-hosted server it opens grad's own web UI, signed in
+with this profile's key: it goes once in the URL fragment, which browsers never
+send to the server, and is never printed. BROWSER overrides the browser command.")]
     Ui(UiArgs),
 
     /// Diagnose config, credentials, server reachability, Docker, hardware and SDK parity
@@ -486,15 +485,15 @@ pub enum DatasetsCmd {
         /// Dataset name
         name: String,
     },
-    /// Open the dataset's page in the web UI (Cloud: the console)
+    /// Open this dataset in the web UI
     #[command(after_help = "\
 Examples:
   grad datasets view support-prod
   grad dataset view support-prod --no-open   # print the URL
 
-Opens Gradiated Cloud's console when this profile is signed in to Cloud (your
-browser's console session signs you in; no key goes in the URL), else grad's own
-web UI with this profile's key handed over once in the URL fragment.")]
+On Gradiated Cloud this opens the console page the server links to (its
+`console_url`), signed in by your browser's console session. On a local or
+self-hosted server it opens grad's own web UI, signed in with this profile's key.")]
     View {
         /// Dataset name
         name: String,
@@ -972,16 +971,16 @@ Examples:
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(0..=200))]
         ops: Option<u32>,
     },
-    /// Open a run's or interactive trainer's page in the web UI (Cloud: the console)
+    /// Open this run in the web UI
     #[command(after_help = "\
 Examples:
   grad runs view support-sft
   grad run view trn_7c2e4a91b03d5f6e8a1c2b3d
   grad runs view run_01J9X --no-open    # print the URL
 
-Opens Gradiated Cloud's console when this profile is signed in to Cloud (your
-browser's console session signs you in; no key goes in the URL), else grad's own
-web UI with this profile's key handed over once in the URL fragment.")]
+On Gradiated Cloud this opens the console page the server links to (its
+`console_url`), signed in by your browser's console session. On a local or
+self-hosted server it opens grad's own web UI, signed in with this profile's key.")]
     View {
         /// Run (`run_...`) or interactive trainer (`trn_...`) id or name (a shared name opens the newest)
         run: String,
@@ -1098,14 +1097,14 @@ pub enum CheckpointsCmd {
         /// Checkpoint id
         checkpoint: String,
     },
-    /// Open the checkpoint on the web UI's artifacts page (Cloud: the console)
+    /// Open this checkpoint in the web UI
     #[command(after_help = "\
 Examples:
   grad checkpoints view ckpt_3f9c0a1b2c3d4e5f60718293
 
-Opens Gradiated Cloud's console when this profile is signed in to Cloud (your
-browser's console session signs you in; no key goes in the URL), else grad's own
-web UI with this profile's key handed over once in the URL fragment.")]
+On Gradiated Cloud this opens the console page the server links to (its
+`console_url`), signed in by your browser's console session. On a local or
+self-hosted server it opens grad's own web UI, signed in with this profile's key.")]
     View {
         /// Checkpoint id
         checkpoint: String,
@@ -1416,15 +1415,15 @@ pub enum EvalsCmd {
         #[arg(long)]
         by_scorer: bool,
     },
-    /// Open an eval's page in the web UI (Cloud: the console)
+    /// Open this eval in the web UI
     #[command(after_help = "\
 Examples:
   grad evals view sql-baseline
   grad eval view eval_01J9X --no-open   # print the URL
 
-Opens Gradiated Cloud's console when this profile is signed in to Cloud (your
-browser's console session signs you in; no key goes in the URL), else grad's own
-web UI with this profile's key handed over once in the URL fragment.")]
+On Gradiated Cloud this opens the console page the server links to (its
+`console_url`), signed in by your browser's console session. On a local or
+self-hosted server it opens grad's own web UI, signed in with this profile's key.")]
     View {
         /// Eval id or name (the newest eval with that name)
         id: String,
@@ -1512,7 +1511,7 @@ pub enum LegacyEvalCmd {
         #[arg(long)]
         by_scorer: bool,
     },
-    /// Open an eval's page in the web UI (same as `grad evals view`)
+    /// Open this eval in the web UI
     View {
         /// Eval id or name (the newest eval with that name)
         id: String,
@@ -1631,15 +1630,15 @@ pub enum ArtifactsCmd {
         /// Artifact reference
         reference: String,
     },
-    /// Open an artifact's page in the web UI (Cloud: the console)
+    /// Open this artifact in the web UI
     #[command(after_help = "\
 Examples:
   grad artifacts view support-sft@latest
   grad artifact view support-sft@3 --no-open   # print the URL
 
-Opens Gradiated Cloud's console when this profile is signed in to Cloud (your
-browser's console session signs you in; no key goes in the URL), else grad's own
-web UI with this profile's key handed over once in the URL fragment.")]
+On Gradiated Cloud this opens the console page the server links to (its
+`console_url`), signed in by your browser's console session. On a local or
+self-hosted server it opens grad's own web UI, signed in with this profile's key.")]
     View {
         /// Artifact reference (id, NAME@VERSION or NAME@latest)
         reference: String,

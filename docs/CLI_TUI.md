@@ -135,9 +135,7 @@ Every group also answers to its singular, so `grad run view support-sft` and `gr
 
 Where it opens depends on the server (`grad whoami` shows its `mode`):
 
-- **Gradiated Cloud:** the console page, under the `console_url` that `GET /v1/whoami` returns (for example `https://console.gradiated.com/training/runs/run_...`). Your browser's console session signs you in; the URL carries no key.
-- **Local or self-hosted:** grad's own web UI at the API's base URL (for example `http://127.0.0.1:18787/runs/run_...`). The profile's API key is handed over once in a `#key=` URL fragment, which browsers never send to the server; the page moves it into that tab's `sessionStorage` and clears it from the address bar. The CLI never prints the key.
-
-Both use the same paths: `/runs`, `/runs/{id}`, `/trainers/{id}`, `/datasets/{name}`, `/evals/{id}`, `/artifacts/{id}` and `/artifacts?checkpoint={id}`.
+- **Gradiated Cloud:** exactly the `console_url` the server returns: the resource's own (on the run, trainer, dataset, eval, artifact or checkpoint), or, for `grad ui`, the runs page from `GET /v1/whoami`. The CLI builds no console path itself. The console's paths are defined in one place, grad-server's console link helper (`consolePath` in `server/api/src/deps.ts`, under `GRAD_CONSOLE_URL`). If the console's routes change, that helper changes and the CLI doesn't. Your browser's console session signs you in; the URL carries no key.
+- **Local or self-hosted:** grad's own web UI at the API's base URL, which ships with grad: `/runs`, `/runs/{id}`, `/trainers/{id}`, `/datasets/{name}`, `/evals/{id}`, `/artifacts/{id}` and `/artifacts?checkpoint={id}` (for example `http://127.0.0.1:18787/runs/run_...`). The profile's API key is handed over once in a `#key=` URL fragment, which browsers never send to the server; the page moves it into that tab's `sessionStorage` and clears it from the address bar. The CLI never prints the key.
 
 `--no-open` prints the URL (never with the key) instead of opening a browser, and `--json` prints `{"url": ..., "mode": "cloud" | "self-hosted", "opened": true | false}`. `BROWSER` overrides the browser command.

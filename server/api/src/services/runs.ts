@@ -34,7 +34,7 @@ import type {
   ReportProgressRequestSchema,
   WorkerUploadRequestSchema,
 } from "../contracts/trainer-jobs.js";
-import { consoleUrlField, type AppDependencies } from "../deps.js";
+import { consolePath, consoleUrlField, type AppDependencies } from "../deps.js";
 import {
   ApiError,
   conflict,
@@ -226,7 +226,7 @@ const formatPublicRun = (
   created_at: run.created_at,
   updated_at: run.updated_at,
   finished_at: run.finished_at,
-  ...consoleUrlField(consoleUrl, `/runs/${run.id}`),
+  ...consoleUrlField(consoleUrl, consolePath.run(run.id)),
 });
 
 /** The error of a run stopped for lack of workspace balance (stopped_balance). */

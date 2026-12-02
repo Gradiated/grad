@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { parseServerEnvironment } from "../src/environment.js";
 import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
-import { qaRecords, seedDataset } from "./fixtures/evals.js";
+import { qaRecords, seedArtifact, seedDataset } from "./fixtures/evals.js";
 import {
   createSftRun,
   FakeWorker,
@@ -585,7 +585,7 @@ describe("Phase 9 Wave 1B wire features", () => {
     });
   });
 
-  it("populates console_url on runs and evals when configured and validates GRAD_CONSOLE_URL", async () => {
+  it("populates console_url on runs, evals, datasets, artifacts and whoami when configured and validates GRAD_CONSOLE_URL", async () => {
     t = await makeTestApp({
       inferenceConfigured: true,
       settings: {
@@ -617,6 +617,40 @@ describe("Phase 9 Wave 1B wire features", () => {
     expect(ev.body.console_url).toBe(
       `https://console.gradiated.com/evals/${ev.body.id}`,
     );
+
+    const dataset = await app.json<{ console_url?: string | null }>(
+      "/v1/datasets/ds-console",
+    );
+    expect(dataset.body.console_url).toBe(
+      "https://console.gradiated.com/datasets/ds-console",
+    );
+    const datasets = await app.json<{
+      data: { name: string; console_url?: string | null }[];
+    }>("/v1/datasets");
+    expect(
+      datasets.body.data.find((d) => d.name === "ds-console")?.console_url,
+    ).toBe("https://console.gradiated.com/datasets/ds-console");
+
+    const released = await seedArtifact(app, "console-art");
+    const artifact = await app.json<{
+      id: string;
+      console_url?: string | null;
+    }>("/v1/artifacts/console-art%40latest");
+    expect(artifact.body.id).toBe(released.id);
+    expect(artifact.body.console_url).toBe(
+      `https://console.gradiated.com/artifacts/${encodeURIComponent(released.id)}`,
+    );
+    const artifacts = await app.json<{
+      data: { id: string; console_url?: string | null }[];
+    }>("/v1/artifacts");
+    expect(
+      artifacts.body.data.find((a) => a.id === released.id)?.console_url,
+    ).toBe(artifact.body.console_url);
+
+    const whoami = await app.json<{ console_url?: string | null }>(
+      "/v1/whoami",
+    );
+    expect(whoami.body.console_url).toBe("https://console.gradiated.com/runs");
 
     // Env parser trims trailing slashes and rejects non-http(s) URLs
     const parsed = parseServerEnvironment({

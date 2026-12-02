@@ -558,7 +558,7 @@ describe("GET /v1/whoami and Cloud-safe 501 inference_unavailable errors", () =>
       auth_kind: "api_key",
       deployment_mode: "cloud",
       capabilities: { inference_evals: false },
-      console_url: "https://console.example.com/training",
+      console_url: "https://console.example.com/training/runs",
     });
 
     await t.json("/v1/datasets/cloud-prompts/records", {

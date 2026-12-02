@@ -161,6 +161,9 @@ pub struct Artifact {
     pub eval_report: Option<EvalReport>,
     /// When it was released.
     pub created_at: String,
+    /// Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console_url: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `ArtifactDownloadUrl`.
@@ -503,6 +506,9 @@ pub struct Dataset {
     pub metadata: BTreeMap<String, Value>,
     pub created_at: String,
     pub updated_at: String,
+    /// Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console_url: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `DatasetRecord`.
@@ -3520,7 +3526,7 @@ pub struct WhoamiResponse {
     pub auth_kind: String,
     pub deployment_mode: DeploymentMode,
     pub capabilities: WhoamiCapabilities,
-    /// Base URL of the web console's training pages (GRAD_CONSOLE_URL), or null when unset. Resource pages sit under it as in grad's own web UI: `/runs/{id}`, `/trainers/{id}`, `/datasets/{name}`, `/evals/{id}`, `/artifacts/{id}`. `grad <resource> view` opens these on Gradiated Cloud.
+    /// The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console_url: Option<String>,
 }
