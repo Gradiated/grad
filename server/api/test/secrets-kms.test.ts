@@ -73,13 +73,16 @@ describe("secrets on AWS KMS (envelope encryption)", () => {
     const local = await makeTestApp({
       secrets: createSecretsCipher({ key: localKey }),
     });
-    expect(
-      (
-        await local.json("/v1/secrets", {
-          body: { name: "hf-token", value: "hf_secret_1" },
-        })
-      ).status,
-    ).toBe(200);
+    const created = await local.json("/v1/integrations", {
+      body: {
+        provider: "huggingface",
+        name: "hf-token",
+        credentials: { token: "hf_secret_1" },
+      },
+    });
+    expect(created.status).toBe(201);
+    const id = String(created.body.id);
+    const hfUse = { use: "HF import", url: "https://huggingface.co" };
     expect(await local.services.secrets.reseal()).toBe(0);
 
     const cloud = await makeTestApp({
@@ -89,21 +92,18 @@ describe("secrets on AWS KMS (envelope encryption)", () => {
     try {
       // Still readable before the move (the local key is an old key now).
       expect(
-        await cloud.services.secrets.reveal("ws_a", "hf-token", {
-          url: "https://huggingface.co",
-          use: "HF import",
-        }),
+        (await cloud.services.integrations.credentials("ws_a", id, hfUse))
+          ?.value,
       ).toBe("hf_secret_1");
       expect((await cloud.services.maintenance.tick()).resealedSecrets).toBe(1);
       expect(
-        (await cloud.deps.store.secrets.getSealed("ws_a", "hf-token"))?.keyId,
+        (await cloud.deps.store.secrets.getSealed("ws_a", `integration:${id}`))
+          ?.keyId,
       ).toBe("kms:alias/grad-secrets");
       expect(await cloud.services.secrets.reseal()).toBe(0);
       expect(
-        await cloud.services.secrets.reveal("ws_a", "hf-token", {
-          url: "https://huggingface.co",
-          use: "HF import",
-        }),
+        (await cloud.services.integrations.credentials("ws_a", id, hfUse))
+          ?.value,
       ).toBe("hf_secret_1");
     } finally {
       await cloud.close();

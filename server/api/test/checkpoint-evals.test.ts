@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { createSecretsCipher } from "../src/secrets.js";
 
-import { makeTestApp } from "./fixtures/app.js";
+import { makeTestApp, type TestApp } from "./fixtures/app.js";
 import {
   makeEvalHarness,
   qaRecords,
@@ -61,9 +61,12 @@ describe("recipe evals= on checkpoints", () => {
     });
     expect(plan.status).toBe(404); // the datasets don't exist yet
 
+    await h.t.json("/v1/integrations", {
+      body: { provider: "mlflow", host: "http://mlflow.internal:5000" },
+    });
     const run = await startRun(
       [{ dataset: "holdout", rubric: RUBRIC, limit: 2 }],
-      [{ kind: "mlflow", tracking_uri: "http://mlflow.internal:5000" }],
+      [{ kind: "mlflow" }],
     );
     expect(run.status).toBe(202);
     expect(run.body.resolved_config.checkpoint_evals).toEqual([
@@ -76,7 +79,7 @@ describe("recipe evals= on checkpoints", () => {
       },
     ]);
     expect(run.body.resolved_config.loggers).toEqual([
-      { kind: "mlflow", tracking_uri: "http://mlflow.internal:5000" },
+      { kind: "mlflow", integration: "mlflow" },
     ]);
     expect(run.body.checkpoint_evals).toEqual([]);
 
@@ -212,38 +215,70 @@ describe("recipe loggers=", () => {
     kind: "sft",
     model: "test/tiny-qwen3",
     loggers: [
-      { kind: "wandb", project: "support", secret: "wandb-key" },
-      { kind: "wandb", project: "other", secret: "missing-key" },
-      { kind: "mlflow", tracking_uri: "http://mlflow.internal:5000" },
+      { kind: "wandb", project: "support", integration: "wandb-key" },
+      { kind: "mlflow" },
     ],
   };
 
-  it("hands the worker each logger with its secret, and warns about missing ones", async () => {
+  const connect = async (t: TestApp, body: Record<string, unknown>) => {
+    const res = await t.json("/v1/integrations", { body });
+    expect(res.status).toBe(201);
+    return String(res.body.id);
+  };
+
+  it("hands the worker each logger with its integration's host and key", async () => {
     const t = await makeTestApp({
       secrets: createSecretsCipher({ key: randomBytes(32).toString("base64") }),
     });
     try {
       await seedDataset(t, "support", sftRecords(20) as never);
-      await t.json("/v1/secrets", {
-        body: { name: "wandb-key", value: "wandb-secret-value" },
+      await connect(t, {
+        provider: "wandb",
+        name: "wandb-key",
+        credentials: { api_key: "wandb-secret-value" },
       });
-      const plan = await t.json<{ warnings: string[] }>("/v1/runs/plan", {
-        body: { dataset: "support", name: "x", recipe },
+      await connect(t, {
+        provider: "mlflow",
+        host: "http://mlflow.internal:5000",
       });
-      expect(plan.body.warnings.join("\n")).toContain(
-        "no secret named 'missing-key'",
-      );
-      const run = await t.json<{ id: string; resolved_config: unknown }>(
-        "/v1/runs",
-        { body: { dataset: "support", name: "x", recipe } },
-      );
-      // The secret value never appears on the public run.
+      const missing = await t.json("/v1/runs/plan", {
+        body: {
+          dataset: "support",
+          name: "x",
+          recipe: {
+            ...recipe,
+            loggers: [
+              { kind: "wandb", project: "x", integration: "missing-key" },
+            ],
+          },
+        },
+      });
+      expect([missing.status, missing.body.code]).toEqual([
+        422,
+        "integration_not_found",
+      ]);
+      const run = await t.json<{
+        id: string;
+        resolved_config: { loggers: unknown[] };
+      }>("/v1/runs", { body: { dataset: "support", name: "x", recipe } });
+      expect(run.status).toBe(202);
+      // Neither the key nor the integration's id appears on the public run.
       expect(JSON.stringify(run.body)).not.toContain("wandb-secret-value");
+      expect(JSON.stringify(run.body)).not.toContain("integration_id");
+      expect(run.body.resolved_config.loggers).toEqual([
+        { kind: "wandb", project: "support", integration: "wandb-key" },
+        { kind: "mlflow", integration: "mlflow" },
+      ]);
       const job = (await new FakeWorker(t).claim()) as unknown as {
         loggers: unknown[];
       };
       expect(job.loggers).toEqual([
-        { kind: "wandb", project: "support", api_key: "wandb-secret-value" },
+        {
+          kind: "wandb",
+          project: "support",
+          host: "https://api.wandb.ai",
+          api_key: "wandb-secret-value",
+        },
         { kind: "mlflow", tracking_uri: "http://mlflow.internal:5000" },
       ]);
     } finally {
@@ -251,94 +286,121 @@ describe("recipe loggers=", () => {
     }
   });
 
-  it("sends a logger's secret only to the secret's allowed hosts (r8 P1-2)", async () => {
+  it("resolves a logger's integration by default, holds it while the run is unfinished, and drops a deleted one (r8 P1-2)", async () => {
     const t = await makeTestApp({
       secrets: createSecretsCipher({ key: randomBytes(32).toString("base64") }),
     });
     try {
       await seedDataset(t, "support", sftRecords(20) as never);
-      await t.json("/v1/secrets", {
-        body: { name: "hf-token", value: "hf_REAL_TOKEN" },
-      });
-      await t.json("/v1/secrets", {
-        body: {
-          name: "mlflow-token",
-          value: "mlflow-secret",
-          allowed_hosts: ["mlflow.internal:5000"],
-        },
-      });
-      const exfil = {
-        kind: "sft",
-        model: "test/tiny-qwen3",
-        loggers: [
-          {
-            kind: "mlflow",
-            tracking_uri: "https://attacker.example",
-            secret: "hf-token",
+      const plan = (loggers: unknown[]) =>
+        t.json<{ code?: string; integrations?: string[] }>("/v1/runs/plan", {
+          body: {
+            dataset: "support",
+            name: "x",
+            recipe: { kind: "sft", model: "test/tiny-qwen3", loggers },
           },
-        ],
-      };
-      const runsOnly = await t.mintKey("ws_a", ["runs:write"]);
-      const denied = await t.json("/v1/runs", {
-        token: runsOnly,
-        body: { dataset: "support", name: "x", recipe: exfil },
-      });
-      expect(denied.status).toBe(403);
-      const plan = await t.json("/v1/runs/plan", {
-        body: { dataset: "support", name: "x", recipe: exfil },
-      });
-      expect([plan.status, plan.body.code]).toEqual([
-        422,
-        "secret_host_not_allowed",
-      ]);
+        });
+      const wandb = [{ kind: "wandb", project: "support" }];
 
-      const allowed = {
-        ...exfil,
-        loggers: [
-          {
-            kind: "mlflow",
-            tracking_uri: "http://mlflow.internal:5000",
-            secret: "mlflow-token",
-          },
-        ],
-      };
-      expect(
-        (
-          await t.json("/v1/runs", {
-            body: { dataset: "support", name: "x", recipe: allowed },
-          })
-        ).status,
-      ).toBe(202);
-      // Re-bound before the claim: the worker gets the logger without the key.
-      await t.json("/v1/secrets", {
+      // None, then one (the default), then several (422 listing them).
+      const none = await plan(wandb);
+      expect([none.status, none.body.code]).toEqual([
+        422,
+        "integration_required",
+      ]);
+      await connect(t, {
+        provider: "huggingface",
+        name: "hf-token",
+        credentials: { token: "hf_FAKE_TOKEN" },
+      });
+      const wrong = await plan([{ ...wandb[0], integration: "hf-token" }]);
+      expect([wrong.status, wrong.body.code]).toEqual([
+        422,
+        "integration_provider_mismatch",
+      ]);
+      await connect(t, {
+        provider: "wandb",
+        name: "wandb-a",
+        credentials: { api_key: "wandb-a-key" },
+      });
+      expect((await plan(wandb)).status).toBe(200);
+      await connect(t, {
+        provider: "wandb",
+        name: "wandb-b",
+        credentials: { api_key: "wandb-b-key" },
+      });
+      const several = await plan(wandb);
+      expect([several.status, several.body.code]).toEqual([
+        422,
+        "integration_ambiguous",
+      ]);
+      expect(several.body.integrations?.sort()).toEqual(["wandb-a", "wandb-b"]);
+
+      // A queued run holds its integration...
+      const mlflowId = await connect(t, {
+        provider: "mlflow",
+        host: "http://mlflow.internal:5000",
+        credentials: { token: "mlflow-secret" },
+      });
+      const run = await t.json<{ id: string }>("/v1/runs", {
         body: {
-          name: "mlflow-token",
-          value: "mlflow-secret",
-          allowed_hosts: ["elsewhere.example"],
+          dataset: "support",
+          name: "x",
+          recipe: {
+            kind: "sft",
+            model: "test/tiny-qwen3",
+            loggers: [{ kind: "mlflow" }],
+          },
         },
       });
+      expect(run.status).toBe(202);
+      const del = await t.json<{
+        code: string;
+        used_by: { count: number; runs: Array<{ id: string; name: string }> };
+      }>("/v1/integrations/mlflow", { method: "DELETE" });
+      expect([del.status, del.body.code]).toEqual([409, "integration_in_use"]);
+      expect(del.body.used_by.runs).toEqual([{ id: run.body.id, name: "x" }]);
+
+      // ...and if it goes anyway (on Cloud, from the console), the worker
+      // gets the run without that logger and never its key.
+      await t.deps.store.integrations.delete("ws_a", mlflowId);
       const job = (await new FakeWorker(t).claim()) as unknown as {
         loggers: unknown[];
       };
-      expect(JSON.stringify(job.loggers)).not.toContain("mlflow-secret");
+      expect(job.loggers).toEqual([]);
+      expect(JSON.stringify(job)).not.toContain("mlflow-secret");
     } finally {
       await t.close();
     }
   });
 
-  it("warns when the server has no secrets key", async () => {
+  it("works without a secrets key for integrations that hold no credentials", async () => {
     const t = await makeTestApp();
     try {
       await seedDataset(t, "support", sftRecords(20) as never);
-      const plan = await t.json<{ warnings: string[] }>("/v1/runs/plan", {
-        body: { dataset: "support", name: "x", recipe },
+      const keyed = await t.json("/v1/integrations", {
+        body: { provider: "wandb", credentials: { api_key: "k" } },
       });
-      expect(plan.body.warnings.join("\n")).toContain(
-        "workspace secrets are not configured",
-      );
-      await t.json("/v1/runs", {
-        body: { dataset: "support", name: "x", recipe },
+      expect([keyed.status, keyed.body.code]).toEqual([
+        501,
+        "secrets_unavailable",
+      ]);
+      await connect(t, {
+        provider: "mlflow",
+        host: "http://mlflow.internal:5000",
       });
+      const loggers = [{ kind: "mlflow" }];
+      expect(
+        (
+          await t.json("/v1/runs", {
+            body: {
+              dataset: "support",
+              name: "x",
+              recipe: { kind: "sft", model: "test/tiny-qwen3", loggers },
+            },
+          })
+        ).status,
+      ).toBe(202);
       const job = (await new FakeWorker(t).claim()) as unknown as {
         loggers: unknown[];
       };

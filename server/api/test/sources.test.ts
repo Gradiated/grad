@@ -63,10 +63,23 @@ describe("nextScheduledSync", () => {
 });
 
 const KEY = "pk-lf-test:sk-lf-very-secret";
-const LANGFUSE = {
-  kind: "langfuse",
-  host: "https://cloud.langfuse.com",
-  secret: "langfuse-prod",
+const LANGFUSE = { kind: "langfuse", integration: "langfuse-prod" };
+
+/** The Langfuse integration the sources read through (KEY as typed fields). */
+const connectLangfuse = async (t: TestApp) => {
+  const res = await t.json("/v1/integrations", {
+    body: {
+      provider: "langfuse",
+      name: "langfuse-prod",
+      credentials: {
+        public_key: "pk-lf-test",
+        secret_key: "sk-lf-very-secret",
+      },
+    },
+  });
+  expect(res.status).toBe(201);
+
+  return res;
 };
 
 const record = (id: string) => ({
@@ -78,84 +91,93 @@ const record = (id: string) => ({
   metadata: { model: "acme/support" },
 });
 
-describe("workspace secrets", () => {
+describe("integration credentials", () => {
   let t: TestApp;
 
   afterEach(async () => t.close());
 
   it("answers 501 secrets_unavailable without GRAD_SECRETS_KEY", async () => {
     t = await makeTestApp();
-    const res = await t.json("/v1/secrets", {
-      body: { name: "x", value: "y" },
+    const res = await t.json("/v1/integrations", {
+      body: { provider: "huggingface", credentials: { token: "hf_x" } },
     });
     expect(res.status).toBe(501);
     expect(res.body.code).toBe("secrets_unavailable");
-    expect((await t.json("/v1/secrets")).body).toEqual({
+    expect((await t.json("/v1/integrations")).body).toEqual({
       data: [],
       next_cursor: null,
     });
   });
 
-  it("stores values sealed, never returns them, and scopes them to a workspace", async () => {
+  it("stores credentials sealed, never returns them, and scopes them to a workspace", async () => {
     t = await makeTestApp({
       secrets: createSecretsCipher({ key: randomBytes(32).toString("base64") }),
     });
 
-    const set = await t.json("/v1/secrets", {
-      body: { name: "langfuse-prod", value: KEY },
-    });
-    expect(set.status).toBe(200);
+    const set = await connectLangfuse(t);
     expect(set.body).toMatchObject({
       name: "langfuse-prod",
       workspace_id: "ws_a",
+      provider: "langfuse",
+      host: "https://cloud.langfuse.com",
     });
     expect(JSON.stringify(set.body)).not.toContain("sk-lf");
+    expect(JSON.stringify(set.body)).not.toContain("allowed_hosts");
 
-    const replaced = await t.json("/v1/secrets", {
-      body: { name: "langfuse-prod", value: "pk:other" },
-      headers: { "Idempotency-Key": "k1" },
+    const rotated = await t.json("/v1/integrations/langfuse-prod", {
+      method: "PATCH",
+      body: { credentials: { secret_key: "sk-lf-other" } },
     });
-    expect(replaced.status).toBe(200);
+    expect(rotated.status).toBe(200);
+    const id = String(set.body.id);
     expect(
-      await t.services.secrets.reveal("ws_a", "langfuse-prod", {
-        url: "https://cloud.langfuse.com",
-        use: "test",
-      }),
-    ).toBe("pk:other");
+      await t.services.integrations.credentials("ws_a", id, { use: "test" }),
+    ).toMatchObject({ value: "pk-lf-test:sk-lf-other" });
 
     const listed = await t.json<{ data: Array<Record<string, unknown>> }>(
-      "/v1/secrets",
+      "/v1/integrations",
     );
     expect(listed.body.data.map((s) => s.name)).toEqual(["langfuse-prod"]);
-    expect(JSON.stringify(listed.body)).not.toContain("pk:other");
-    expect((await t.json("/v1/secrets/langfuse-prod")).body.name).toBe(
+    expect(JSON.stringify(listed.body)).not.toContain("sk-lf-other");
+    expect((await t.json("/v1/integrations/langfuse-prod")).body.name).toBe(
       "langfuse-prod",
     );
 
     const other = await t.mintKey("ws_b", ["admin"]);
     expect(
-      (await t.json("/v1/secrets/langfuse-prod", { token: other })).status,
+      (await t.json("/v1/integrations/langfuse-prod", { token: other })).status,
     ).toBe(404);
     const reader = await t.mintKey("ws_a", ["datasets:write"]);
-    expect((await t.json("/v1/secrets", { token: reader })).status).toBe(403);
+    expect((await t.json("/v1/integrations", { token: reader })).status).toBe(
+      403,
+    );
     expect(
       (
-        await t.json("/v1/secrets", {
+        await t.json("/v1/integrations", {
           token: reader,
-          body: { name: "a", value: "b" },
+          body: { provider: "huggingface", credentials: { token: "b" } },
         })
       ).status,
     ).toBe(403);
 
     expect(
-      (await t.json("/v1/secrets", { body: { name: "Bad Name", value: "v" } }))
-        .status,
+      (
+        await t.json("/v1/integrations", {
+          body: {
+            provider: "huggingface",
+            name: "Bad Name",
+            credentials: { token: "v" },
+          },
+        })
+      ).status,
     ).toBe(422);
     expect(
-      (await t.json("/v1/secrets/langfuse-prod", { method: "DELETE" })).status,
+      (await t.json("/v1/integrations/langfuse-prod", { method: "DELETE" }))
+        .status,
     ).toBe(204);
     expect(
-      (await t.json("/v1/secrets/langfuse-prod", { method: "DELETE" })).status,
+      (await t.json("/v1/integrations/langfuse-prod", { method: "DELETE" }))
+        .status,
     ).toBe(404);
   });
 });
@@ -172,9 +194,7 @@ describe("sources", () => {
       traces,
     });
     worker = new FakeWorker(t);
-    await t.json("/v1/secrets", {
-      body: { name: "langfuse-prod", value: KEY },
-    });
+    await connectLangfuse(t);
   };
 
   beforeEach(async () => setup());
@@ -210,146 +230,189 @@ describe("sources", () => {
     });
   };
 
-  it("validates providers, secrets, projects and schedules with typed errors", async () => {
+  it("validates providers, integrations, projects and schedules with typed errors", async () => {
     const codes = async (body: Record<string, unknown>) => {
       const res = await addSource(body);
       return [res.status, res.body.code];
     };
 
     expect(
-      await codes({ provider: { kind: "helicone", secret: "langfuse-prod" } }),
+      await codes({
+        provider: { kind: "helicone", integration: "langfuse-prod" },
+      }),
     ).toEqual([422, "source_provider_unsupported"]);
     expect(await codes({ provider: { kind: "gradiated" } })).toEqual([
       501,
       "source_unavailable",
     ]);
-    expect(
-      await codes({ provider: { kind: "langfuse", secret: "missing" } }),
-    ).toEqual([422, "secret_not_found"]);
-    expect(await codes({ provider: { kind: "langfuse" } })).toEqual([
+    expect(await codes({ provider: {} })).toEqual([
       422,
-      "source_secret_required",
+      "source_provider_required",
+    ]);
+    expect(
+      await codes({ provider: { kind: "langfuse", integration: "missing" } }),
+    ).toEqual([422, "integration_not_found"]);
+    expect(await codes({ provider: { integration: "missing" } })).toEqual([
+      422,
+      "integration_not_found",
+    ]);
+    expect(await codes({ provider: { kind: "langsmith" } })).toEqual([
+      422,
+      "integration_required",
     ]);
     expect(
       await codes({
-        provider: { kind: "braintrust", secret: "langfuse-prod" },
+        provider: { kind: "langsmith", integration: "langfuse-prod" },
+      }),
+    ).toEqual([422, "integration_provider_mismatch"]);
+    expect(
+      await codes({
+        provider: { kind: "braintrust", integration: "langfuse-prod" },
       }),
     ).toEqual([422, "source_project_required"]);
     expect(
-      await codes({ provider: { kind: "posthog", secret: "langfuse-prod" } }),
+      await codes({
+        provider: { kind: "posthog", integration: "langfuse-prod" },
+      }),
     ).toEqual([422, "source_project_required"]);
-    expect(await codes({ provider: { kind: "phoenix" } })).toEqual([
-      422,
-      "source_host_required",
-    ]);
-    expect(await codes({ provider: { ...LANGFUSE, host: "ftp://x" } })).toEqual(
-      [422, "source_host_invalid"],
-    );
+    expect(
+      (
+        await addSource({
+          provider: { ...LANGFUSE, host: "https://x.example" },
+        })
+      ).status,
+    ).toBe(422);
     expect(await codes({ provider: LANGFUSE, schedule: "every hour" })).toEqual(
       [422, "invalid_schedule"],
     );
 
-    const phoenix = await addSource({
-      provider: { kind: "phoenix", host: "http://phoenix.internal:6006" },
-    });
+    // Phoenix needs a host, on its integration; the integration's host is
+    // checked like any user URL.
+    const integration = async (body: Record<string, unknown>) => {
+      const res = await t.json("/v1/integrations", { body });
+      return [res.status, res.body.code];
+    };
+    expect(await integration({ provider: "phoenix" })).toEqual([
+      422,
+      "integration_host_required",
+    ]);
+    expect(await integration({ provider: "phoenix", host: "ftp://x" })).toEqual(
+      [422, "integration_host_invalid"],
+    );
+    expect(
+      (
+        await t.json("/v1/integrations", {
+          body: { provider: "phoenix", host: "http://phoenix.internal:6006/" },
+        })
+      ).status,
+    ).toBe(201);
+    const phoenix = await addSource({ provider: { integration: "phoenix" } });
     expect(phoenix.status).toBe(201);
     expect(phoenix.body.provider).toEqual({
       kind: "phoenix",
-      host: "http://phoenix.internal:6006",
-      secret: null,
+      integration: "phoenix",
       project: null,
       filters: {},
     });
+
+    // The only Langfuse integration is the default.
+    const byDefault = await addSource({ provider: { kind: "langfuse" } });
+    expect(byDefault.status).toBe(201);
+    expect(byDefault.body.provider).toMatchObject({
+      kind: "langfuse",
+      integration: "langfuse-prod",
+    });
   });
 
-  it("binds every secret to its allowed hosts: no exfiltration through a source, import or logger (r8 P1-2)", async () => {
-    // The admin stores an HF token for imports (default hosts).
-    const hf = await t.json<{ allowed_hosts: string[] }>("/v1/secrets", {
-      body: { name: "hf-token", value: "hf_REAL_TOKEN_VALUE" },
+  it("sends credentials only to their integration's host: no exfiltration through a source, import or host change (r8 P1-2)", async () => {
+    // The admin connects Hugging Face for imports.
+    const hf = await t.json("/v1/integrations", {
+      body: {
+        provider: "huggingface",
+        name: "hf",
+        credentials: { token: "hf_FAKE_TOKEN_VALUE" },
+      },
     });
-    expect(hf.body.allowed_hosts).toContain("huggingface.co");
-    expect(hf.body.allowed_hosts).not.toContain("attacker.example");
+    expect(hf.status).toBe(201);
+    expect(hf.body.host).toBe("https://huggingface.co");
 
-    // A key that may only write sources can't use secrets at all...
+    // A key that may only write sources can use an integration, but never
+    // read it, and a source can't point its credentials anywhere else.
     const member = await t.mintKey("ws_a", ["sources:write"]);
-    const exfil = {
-      provider: {
-        kind: "langfuse",
-        host: "https://attacker.example",
-        secret: "hf-token",
-      },
-    };
-    const denied = await t.json("/v1/datasets/exfil/sources", {
-      token: member,
-      body: exfil,
-    });
-    expect([denied.status, denied.body.code]).toEqual([403, "forbidden"]);
-    // ...and with secrets:read, the secret still only goes where it's allowed.
-    const reader = await t.mintKey("ws_a", ["sources:write", "secrets:read"]);
-    const refused = await t.json("/v1/datasets/exfil/sources", {
-      token: reader,
-      body: exfil,
-    });
-    expect([refused.status, refused.body.code]).toEqual([
-      422,
-      "secret_host_not_allowed",
-    ]);
-    const datasetWriter = await t.mintKey("ws_a", ["datasets:write"]);
-    const hfImport = await t.json("/v1/datasets/d/imports", {
-      token: datasetWriter,
-      body: { source: { kind: "hf", repo: "org/data", secret: "hf-token" } },
-    });
-    expect(hfImport.status).toBe(403);
-
-    // A self-hosted provider's secret names its host; other hosts and
-    // invalid entries are refused.
-    const bad = await t.json("/v1/secrets", {
-      body: { name: "x", value: "y", allowed_hosts: ["not a host!"] },
-    });
-    expect([bad.status, bad.body.code]).toEqual([422, "secret_host_invalid"]);
-    const own = await t.json<{ allowed_hosts: string[] }>("/v1/secrets", {
-      body: {
-        name: "lf-self",
-        value: "pk:sk",
-        allowed_hosts: [
-          "https://Langfuse.internal:3000/",
-          "langfuse.internal:3000",
-        ],
-      },
-    });
-    expect(own.body.allowed_hosts).toEqual(["langfuse.internal:3000"]);
-    const selfHosted = {
-      kind: "langfuse",
-      host: "https://langfuse.internal:3000",
-      secret: "lf-self",
-    };
-    const created = await addSource({ provider: selfHosted });
+    const created = await t.json<{ id: string }>(
+      "/v1/datasets/member/sources",
+      { token: member, body: { provider: LANGFUSE } },
+    );
     expect(created.status).toBe(201);
+    expect(JSON.stringify(created.body)).not.toContain("sk-lf");
+    expect((await t.json("/v1/integrations", { token: member })).status).toBe(
+      403,
+    );
     expect(
-      (await addSource({ provider: { ...selfHosted, host: null } })).body.code,
-    ).toBe("secret_host_not_allowed");
-    const hfWithLf = await t.json("/v1/datasets/d/imports", {
-      body: { source: { kind: "hf", repo: "org/data", secret: "lf-self" } },
+      (await t.json("/v1/integrations/hf", { token: member })).status,
+    ).toBe(403);
+    const exfil = await t.json("/v1/datasets/exfil/sources", {
+      token: member,
+      body: { provider: { ...LANGFUSE, host: "https://attacker.example" } },
     });
-    expect(hfWithLf.body.code).toBe("secret_host_not_allowed");
+    expect(exfil.status).toBe(422);
+    expect(
+      (
+        await t.json("/v1/integrations/langfuse-prod", {
+          token: member,
+          method: "PATCH",
+          body: { host: "https://attacker.example" },
+        })
+      ).status,
+    ).toBe(403);
 
-    // Re-setting a secret to other hosts stops a source that was allowed: the
-    // claim re-checks, fails the sync, and never hands out the value.
-    await t.json("/v1/secrets", {
+    // HF imports take only a huggingface integration.
+    const hfWithLf = await t.json("/v1/datasets/d/imports", {
       body: {
-        name: "lf-self",
-        value: "pk:sk",
-        allowed_hosts: ["elsewhere.example"],
+        source: { kind: "hf", repo: "org/data", integration: "langfuse-prod" },
       },
     });
+    expect([hfWithLf.status, hfWithLf.body.code]).toEqual([
+      422,
+      "integration_provider_mismatch",
+    ]);
+
+    // Moving an integration to another host needs its credentials again.
+    const moved = await t.json("/v1/integrations/langfuse-prod", {
+      method: "PATCH",
+      body: { host: "https://attacker.example" },
+    });
+    expect([moved.status, moved.body.code]).toEqual([
+      422,
+      "integration_credentials_required",
+    ]);
+    const partial = await t.json("/v1/integrations/langfuse-prod", {
+      method: "PATCH",
+      body: {
+        host: "https://langfuse.internal:3000",
+        credentials: { secret_key: "sk-lf-only" },
+      },
+    });
+    expect([partial.status, partial.body.code]).toEqual([
+      422,
+      "integration_credentials_invalid",
+    ]);
+
+    // The claim hands the worker the integration's host and key, and the
+    // service refuses any other destination.
     await t.json(`/v1/sources/${created.body.id}/sync`, { body: {} });
-    expect(await worker.claim({ kinds: ["import"] })).toBeNull();
-    const source = await t.json<{
-      last_sync: { status: string; error: string };
-    }>(`/v1/sources/${created.body.id}`);
-    expect(source.body.last_sync.status).toBe("failed");
-    expect(source.body.last_sync.error).toContain("may only be sent to");
-    expect(JSON.stringify(source.body)).not.toContain("pk:sk");
+    const job = await claimImport();
+    expect(job.import?.source).toMatchObject({
+      host: "https://cloud.langfuse.com",
+      secret: KEY,
+    });
+    const id = String((await t.json("/v1/integrations/langfuse-prod")).body.id);
+    await expect(
+      t.services.integrations.credentials("ws_a", id, {
+        use: "test",
+        url: "https://attacker.example",
+      }),
+    ).rejects.toMatchObject({ code: "integration_host_not_allowed" });
   });
 
   it("creates once per Idempotency-Key and lists by dataset", async () => {
@@ -384,12 +447,17 @@ describe("sources", () => {
       (await t.json<{ data: unknown[] }>("/v1/sources?dataset=nope")).body.data,
     ).toHaveLength(0);
 
-    // The secret can't go while a source reads it.
-    const del = await t.json("/v1/secrets/langfuse-prod", { method: "DELETE" });
-    expect([del.status, del.body.code]).toEqual([409, "secret_in_use"]);
+    // The integration can't go while a source reads through it.
+    const del = await t.json<{
+      code: string;
+      used_by: { count: number; sources: Array<{ id: string }> };
+    }>("/v1/integrations/langfuse-prod", { method: "DELETE" });
+    expect([del.status, del.body.code]).toEqual([409, "integration_in_use"]);
+    expect(del.body.used_by.count).toBe(2);
+    expect(del.body.used_by.sources.map((s) => s.id)).toContain(a.body.id);
   });
 
-  it("syncs as an import job: secret at claim only, one sync at a time, watermark on completion", async () => {
+  it("syncs as an import job: credentials at claim only, one sync at a time, watermark on completion", async () => {
     const source = (await addSource()).body;
 
     const sync = await t.json<{
@@ -862,9 +930,7 @@ describe("sources", () => {
       settings: { maxAttempts: 1 },
     });
     worker = new FakeWorker(t);
-    await t.json("/v1/secrets", {
-      body: { name: "langfuse-prod", value: KEY },
-    });
+    await connectLangfuse(t);
     const holder = await connect();
     const probe = await connect();
     const jobLocked = async (id: string) => {
@@ -982,7 +1048,7 @@ describe("sources", () => {
     );
   });
 
-  it("pauses after 10 failures in a row; a manual sync or a new secret value resumes it", async () => {
+  it("pauses after 10 failures in a row; a manual sync or rotating the integration's credentials resumes it", async () => {
     const source = (
       await addSource({ provider: LANGFUSE, schedule: "* * * * *" })
     ).body;
@@ -1015,10 +1081,15 @@ describe("sources", () => {
     }
     expect((await getSource(source.id)).status).toBe("paused");
 
-    // So does a new value for its secret (the usual fix).
-    await t.json("/v1/secrets", {
-      body: { name: "langfuse-prod", value: "pk-lf-new:sk-lf-new" },
-    });
+    // So does rotating its integration's credentials (the usual fix).
+    expect(
+      (
+        await t.json("/v1/integrations/langfuse-prod", {
+          method: "PATCH",
+          body: { credentials: { secret_key: "sk-lf-new" } },
+        })
+      ).status,
+    ).toBe(200);
     s = await getSource(source.id);
     expect(s).toMatchObject({
       status: "active",
@@ -1086,9 +1157,7 @@ describe("sources", () => {
       },
     });
     worker = new FakeWorker(t);
-    await t.json("/v1/secrets", {
-      body: { name: "langfuse-prod", value: KEY },
-    });
+    await connectLangfuse(t);
     const source = (await addSource()).body;
     const first = await t.json<{ id: string }>(
       `/v1/sources/${source.id}/sync`,
@@ -1299,9 +1368,7 @@ describe("sources", () => {
       },
     });
     worker = new FakeWorker(t);
-    await t.json("/v1/secrets", {
-      body: { name: "langfuse-prod", value: KEY },
-    });
+    await connectLangfuse(t);
     await addSource({ provider: LANGFUSE, schedule: "* * * * *" });
     const versions: Array<number | null> = [];
     for (const batch of [["a"], ["b"], ["c"], ["d"]]) {

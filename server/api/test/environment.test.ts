@@ -332,6 +332,29 @@ describe("buildDependencies", () => {
           GRAD_CLOUD_TRACES_ENABLED: "true",
         }).warnings.join(" "),
       ).toMatch(/GRAD_CLOUD_TRACES_ENABLED=true needs CLOUD_INTERNAL_API_URL/);
+
+      // Integrations in the main API need its address and the service token.
+      expect(() =>
+        parseServerEnvironment({
+          ...unaddressed,
+          GRAD_CLOUD_INTEGRATIONS: "true",
+        }),
+      ).toThrow(/GRAD_CLOUD_INTEGRATIONS requires CLOUD_INTERNAL_API_URL/);
+      for (const [flag, cloudIntegrations] of [
+        [undefined, false],
+        ["true", true],
+      ] as const) {
+        const deps = await buildDependencies(
+          parseServerEnvironment({
+            ...cloudEnv,
+            ...(flag ? { GRAD_CLOUD_INTEGRATIONS: flag } : {}),
+          }),
+        );
+        expect(
+          deps.integrations !== null && deps.integrations !== undefined,
+        ).toBe(cloudIntegrations);
+        await deps.store.close();
+      }
     } finally {
       process.env = saved;
     }

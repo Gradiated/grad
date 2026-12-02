@@ -30,9 +30,9 @@ import {
 describe("migration 0026: workspace secrets become integrations", () => {
   const schema = freshSchemaName();
   const url = postgresUrl();
-  const cipher: SecretsCipher = createSecretsCipher({
+  const cipher = createSecretsCipher({
     key: randomBytes(32).toString("base64"),
-  });
+  }) as SecretsCipher;
   const notices: string[] = [];
   let client: pg.Client;
   let store: Store;
