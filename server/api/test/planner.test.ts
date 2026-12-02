@@ -513,6 +513,20 @@ describe("planRun", () => {
     );
     expect(ungrouped.resolved_config.split.train_records % 4).toBe(0);
     expect(ungrouped.estimated_tokens).toBeGreaterThan(0);
+
+    // Larger Qwen3 backbones (4B and 8B) are enabled for router runs with calibrated LRs.
+    const r4b = plan(
+      { kind: "router", model: "qwen/qwen3-4b", batch_size: 128 },
+      rows,
+    );
+    expect(r4b.resolved_config.model).toBe("qwen/qwen3-4b");
+    expect(r4b.resolved_config.lr).toBeCloseTo(4e-4, 8);
+    const r8b = plan(
+      { kind: "router", model: "qwen/qwen3-8b", batch_size: 128 },
+      rows,
+    );
+    expect(r8b.resolved_config.model).toBe("qwen/qwen3-8b");
+    expect(r8b.resolved_config.lr).toBeCloseTo(3e-4, 8);
   });
 
   it("keeps multi-turn conversations intact under by_session for router splits", () => {

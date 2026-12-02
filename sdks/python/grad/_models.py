@@ -627,6 +627,8 @@ def _interruption(value: Any, client: Any) -> Any:
 class RouterParetoSummary(APIObject):
     """Router quality vs. cost on the held-out report fold, against the fallback model."""
 
+    policy: str | None = None
+    lambda_: float | None = None
     target_max_drop: float = 0.0
     routed_quality: float | None = None
     quality_drop: float | None = None
@@ -637,7 +639,8 @@ class RouterParetoSummary(APIObject):
     threshold: float | None = None
     temperature: float = 1.0
 
-    _repr_fields = ("quality_drop", "quality_drop_ci95", "offload_rate", "cost_savings_pct", "ece")
+    _aliases = {"lambda_": "lambda"}
+    _repr_fields = ("policy", "lambda_", "quality_drop", "quality_drop_ci95", "offload_rate", "cost_savings_pct", "ece")
 
 
 def _pareto(value: Any, client: Any) -> Any:
@@ -672,11 +675,27 @@ class EvalReport(APIObject):
     candidates: list[str] | None = None
     fallback_model: str | None = None
     fallback_quality: float | None = None
+    eval_examples: int | None = None
+    selection_examples: int | None = None
+    routes_any_traffic: bool | None = None
+    selection_eval_loss: float | None = None
+    heldout_eval_loss: float | None = None
     pareto_summary: RouterParetoSummary | None = None
+    candidate_breakdown: AttrDict | None = None
+    baselines: AttrDict | None = None
+    pareto_curve: list[AttrDict] | None = None
+    truncation_stats: AttrDict | None = None
     heads: AttrDict | None = None
 
     _repr_fields = ("metric_name", "selected_step", "eval_loss", "preference_accuracy", "eval_kl", "recall_at_10", "pareto_summary")
-    _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {"pareto_summary": _pareto, "heads": _attrdict}
+    _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {
+        "pareto_summary": _pareto,
+        "candidate_breakdown": _attrdict,
+        "baselines": _attrdict,
+        "pareto_curve": lambda value, _: [AttrDict(x) for x in value] if isinstance(value, list) else value,
+        "truncation_stats": _attrdict,
+        "heads": _attrdict,
+    }
 
     @property
     def metric(self) -> float | None:
