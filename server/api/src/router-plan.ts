@@ -18,6 +18,7 @@ const hashFraction = (key: string, seed: number): number =>
 
 interface GroupState {
   key: string;
+  sessionIds: Set<string>;
   obs: Map<string, number[]>;
   costs: Map<string, number[]>;
   tokens: number;
@@ -105,15 +106,24 @@ const collectSideGroups = (
 
     if (labelled) {
       const key = groupKeyOf(record);
-      if (!groups.has(key)) {
+      let group = groups.get(key);
+      if (!group) {
         const obs = new Map<string, number[]>();
         for (const m of candidates) obs.set(m, []);
-        groups.set(key, {
+        group = {
           key,
+          sessionIds: new Set(),
           obs,
           costs: new Map(),
           tokens: promptTokens(prompt, charDiv4Options),
-        });
+        };
+        groups.set(key, group);
+      }
+      if (
+        typeof record.session_id === "string" &&
+        record.session_id.length > 0
+      ) {
+        group.sessionIds.add(record.session_id);
       }
       continue;
     }
@@ -130,11 +140,15 @@ const collectSideGroups = (
     if (!group) {
       group = {
         key,
+        sessionIds: new Set(),
         obs: new Map(),
         costs: new Map(),
         tokens: promptTokens(prompt, charDiv4Options),
       };
       groups.set(key, group);
+    }
+    if (typeof record.session_id === "string" && record.session_id.length > 0) {
+      group.sessionIds.add(record.session_id);
     }
 
     if (!hasNumericCost) missingCostRecords += 1;
@@ -212,6 +226,7 @@ export const analyzeRouterPlan = (input: {
   allRecords: readonly DatasetRecord[];
   trainRecords: readonly DatasetRecord[];
   evalRecords: readonly DatasetRecord[];
+  splitStrategy?: "by_session" | "by_group" | "random";
   splitSeed: number;
   maxSeqLen: number;
   renderOptions: RenderOptions;
@@ -223,6 +238,7 @@ export const analyzeRouterPlan = (input: {
     allRecords,
     trainRecords,
     evalRecords,
+    splitStrategy = "by_session",
     splitSeed,
     maxSeqLen,
     renderOptions,
@@ -320,7 +336,13 @@ export const analyzeRouterPlan = (input: {
   let rawSelectionGroups = 0;
   let rawHeldoutGroups = 0;
   for (const g of evalSide.groups) {
-    if (hashFraction(g.key, splitSeed + 1) < 0.5) rawSelectionGroups += 1;
+    const sessionId =
+      g.sessionIds.size === 1
+        ? (g.sessionIds.values().next().value as string)
+        : null;
+    const foldKey =
+      splitStrategy === "by_session" && sessionId !== null ? sessionId : g.key;
+    if (hashFraction(foldKey, splitSeed + 1) < 0.5) rawSelectionGroups += 1;
     else rawHeldoutGroups += 1;
   }
   if (rawSelectionGroups === 0 && rawHeldoutGroups > 0) {

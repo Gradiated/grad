@@ -12,6 +12,7 @@ PolicyKind: TypeAlias = Literal["utility", "threshold"]
 RouterRow: TypeAlias = tuple[Mapping[str, float], Mapping[str, float]] | Mapping[str, Any]
 
 _NEVER = math.inf
+_UNSET: Any = object()
 
 
 def _sigmoid(x: float) -> float:
@@ -427,18 +428,29 @@ class RouterPolicy:
         self,
         probs: Mapping[str, float],
         *,
-        lambda_: float | None = None,
-        threshold: float | None = None,
+        lambda_: float | None = _UNSET,
+        threshold: float | None = _UNSET,
         costs: Mapping[str, float] | None = None,
     ) -> str:
-        """Choose the target model for one prompt given calibrated probabilities."""
-        if lambda_ is not None and threshold is not None:
+        """Choose the target model for one prompt given calibrated probabilities.
+
+        Passing ``lambda_=None`` or ``threshold=None`` explicitly selects never-offload
+        (always return ``fallback_model``), matching :meth:`choose_lambda`. Omit both
+        to use the policy's configured operating point.
+        """
+        has_lam = lambda_ is not _UNSET
+        has_th = threshold is not _UNSET
+        if has_lam and has_th:
             raise ValueError("Pass at most one of lambda_ or threshold.")
 
-        if threshold is not None:
+        if has_th:
+            if threshold is None:
+                return self.fallback_model
             return _route_threshold(probs, self.route_order, self.fallback_model, float(threshold))
 
-        if lambda_ is not None:
+        if has_lam:
+            if lambda_ is None:
+                return self.fallback_model
             lam = _validate_non_negative_finite(lambda_, "lambda_")
             eff_costs = self._require_complete_costs(costs)
             return _route_utility(probs, self.route_order, self.fallback_model, eff_costs, lam)
@@ -462,8 +474,8 @@ class RouterPolicy:
         self,
         rows: Sequence[RouterRow],
         *,
-        lambda_: float | None = None,
-        threshold: float | None = None,
+        lambda_: float | None = _UNSET,
+        threshold: float | None = _UNSET,
         costs: Mapping[str, float] | None = None,
     ) -> dict[str, Any]:
         """Evaluate routing metrics across rows of ``(probs, scores)`` or ``{'probs': ..., 'scores': ...}``."""

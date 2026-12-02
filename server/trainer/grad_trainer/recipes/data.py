@@ -247,3 +247,32 @@ def prompt_key(rec: dict[str, Any]) -> str:
 def with_prompt_groups(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """Give every record a ``group_id`` (its prompt key), so a split keeps prompt groups whole."""
     return [rec if rec.get("group_id") is not None else {**rec, "group_id": prompt_key(rec)} for rec in records]
+
+
+def prepare_router_records(records: Sequence[dict[str, Any]], strategy: str) -> list[dict[str, Any]]:
+    """Assign prompt ``group_id``s and, under ``by_session``, normalize ``session_id`` per group.
+
+    A prompt group must never be torn across train/eval. When every record in a prompt group
+    that carries a non-empty ``session_id`` agrees on the same one (e.g. a multi-turn
+    conversation id), all rows in that group share that ``session_id`` so the conversation stays
+    on one side of the split. When a prompt group has no ``session_id`` or distinct per-row
+    ``session_id``s (e.g. per-response ids), its ``session_id`` falls back to ``group_id``.
+
+    Matches ``splitForRecipe("router", ...)`` in ``server/api/src/planner.ts``.
+    """
+    grouped = with_prompt_groups(records)
+    if strategy != "by_session":
+        return grouped
+    group_sessions: dict[str, set[str]] = {}
+    for rec in grouped:
+        gid = str(rec["group_id"])
+        sid = rec.get("session_id")
+        if isinstance(sid, str) and sid:
+            group_sessions.setdefault(gid, set()).add(sid)
+    out: list[dict[str, Any]] = []
+    for rec in grouped:
+        gid = str(rec["group_id"])
+        sids = group_sessions.get(gid)
+        canonical_sid = next(iter(sids)) if sids and len(sids) == 1 else gid
+        out.append(rec if rec.get("session_id") == canonical_sid else {**rec, "session_id": canonical_sid})
+    return out

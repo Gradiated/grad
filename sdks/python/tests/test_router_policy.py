@@ -280,6 +280,36 @@ class RouterPolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 RouterPolicy.from_config(bad_json)
 
+    def test_explicit_none_lambda_or_threshold_means_never_offload(self) -> None:
+        policy = RouterPolicy.from_config(
+            {
+                "candidates": ["cheap", "strong"],
+                "fallback_model": "strong",
+                "route_order": ["cheap"],
+                "pricing": {"cheap": 0.001, "strong": 0.02},
+                "policy": "utility",
+                "lambda": 50.0,
+            }
+        )
+        rows = [
+            ({"cheap": 0.99, "strong": 0.95}, {"cheap": 1.0, "strong": 1.0}),
+            ({"cheap": 0.90, "strong": 0.95}, {"cheap": 0.0, "strong": 1.0}),
+        ]
+        # Default (omitted) uses configured lambda=50.0 and offloads to cheap
+        self.assertEqual(policy.route(rows[0][0]), "cheap")
+        self.assertGreater(policy.evaluate(rows)["offload_rate"], 0.0)
+
+        # Explicit lambda_=None (e.g. returned by choose_lambda when unsafe) must NEVER offload
+        self.assertEqual(policy.route(rows[0][0], lambda_=None), "strong")
+        ev_lam_none = policy.evaluate(rows, lambda_=None)
+        self.assertEqual(ev_lam_none["offload_rate"], 0.0)
+        self.assertEqual(ev_lam_none["routed_shares"], {"cheap": 0.0, "strong": 1.0})
+
+        # Explicit threshold=None must also NEVER offload
+        self.assertEqual(policy.route(rows[0][0], threshold=None), "strong")
+        ev_th_none = policy.evaluate(rows, threshold=None)
+        self.assertEqual(ev_th_none["offload_rate"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

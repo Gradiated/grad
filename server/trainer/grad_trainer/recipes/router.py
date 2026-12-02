@@ -39,7 +39,7 @@ from ..splits import two_folds
 from ..trainer import EvalResult
 from .base import RecipeRunner
 from .classifier import PooledLMTask
-from .data import prompt_key, prompt_messages, record_id, with_prompt_groups
+from .data import prepare_router_records, prompt_key, prompt_messages, record_id
 
 NEVER = math.inf
 MIN_CANDIDATE_CALIBRATION_SAMPLES = 20
@@ -95,7 +95,13 @@ def collect_groups(
         if not observed:
             unscored += 1
             continue
-        group = groups.setdefault(prompt_key(rec), {"key": prompt_key(rec), "prompt": prompt, "obs": {}, "cost": {}})
+        group = groups.setdefault(
+            prompt_key(rec),
+            {"key": prompt_key(rec), "session_ids": set(), "prompt": prompt, "obs": {}, "cost": {}},
+        )
+        raw_sid = rec.get("session_id")
+        if isinstance(raw_sid, str) and raw_sid:
+            group["session_ids"].add(raw_sid)
         for m, v in observed.items():
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0.0 <= v <= 1.0:
                 raise RecipeDataError(
@@ -108,9 +114,11 @@ def collect_groups(
 
     out = []
     for group in groups.values():
+        sids = group["session_ids"]
         out.append(
             {
                 "key": group["key"],
+                "session_id": next(iter(sids)) if len(sids) == 1 else None,
                 "prompt": group["prompt"],
                 "scores": {m: sum(v) / len(v) for m, v in group["obs"].items()},
                 "costs": {m: sum(v) / len(v) for m, v in group["cost"].items()},
@@ -620,7 +628,10 @@ class RouterTask(PooledLMTask):
 
         self._raw_token_lengths: list[int] = []
         self.train = [self._encode(g) for g in train_groups]
-        keys = [g["key"] for g in eval_groups]
+        keys = [
+            str(g["session_id"]) if (spec.split.strategy == "by_session" and g.get("session_id")) else g["key"]
+            for g in eval_groups
+        ]
         select, report = two_folds([self._encode(g) for g in eval_groups], keys, spec.split.seed)
         self.select_fold, self.report_fold = select, report
         self.build_backbone(torch.nn.Linear(self.hidden_size, len(candidates)))
@@ -949,11 +960,10 @@ class RouterRunner(RecipeRunner):
     kind = "router"
 
     def split_strategy(self, spec: TrainSpec) -> str:
-        return "by_group" if spec.split.strategy == "by_session" else spec.split.strategy
+        return spec.split.strategy
 
     def prepare_records(self, spec: TrainSpec, records: Sequence[dict[str, Any]]) -> Sequence[dict[str, Any]]:
-        # Responses to the same prompt from different models must land on the same side.
-        return with_prompt_groups(records)
+        return prepare_router_records(records, spec.split.strategy)
 
     def build_task(self, spec, train, held_out, workdir, base):  # type: ignore[no-untyped-def]
         return RouterTask(spec, train, held_out, workdir)

@@ -7,7 +7,12 @@ import {
   type PlanRunRequest,
 } from "../src/contracts.js";
 import { ApiError } from "../src/errors.js";
-import { formatUsd, planRun, splitRecords } from "../src/planner.js";
+import {
+  formatUsd,
+  planRun,
+  splitForRecipe,
+  splitRecords,
+} from "../src/planner.js";
 import { renderMessages } from "../src/render.js";
 import {
   assessRecipeUsability,
@@ -508,6 +513,69 @@ describe("planRun", () => {
     );
     expect(ungrouped.resolved_config.split.train_records % 4).toBe(0);
     expect(ungrouped.estimated_tokens).toBeGreaterThan(0);
+  });
+
+  it("keeps multi-turn conversations intact under by_session for router splits", () => {
+    const models = ["qwen/qwen3-1.7b", "qwen/qwen3-8b"];
+    // 20 conversations x 3 turns x 2 models = 120 rows; every turn shares session_id.
+    const rows: DatasetRecord[] = [];
+    for (let s = 0; s < 20; s += 1) {
+      for (let t = 0; t < 3; t += 1) {
+        for (const [j, m] of models.entries()) {
+          rows.push({
+            id: `s${s}-t${t}-m${j}`,
+            session_id: `conv-${s}`,
+            group_id: `s${s}-t${t}`,
+            messages: [
+              { role: "user", content: `Conversation ${s}, turn ${t}` },
+              { role: "assistant", content: `Reply from ${m}` },
+            ],
+            metadata: { model: m },
+            scores: { ok: j },
+          });
+        }
+      }
+    }
+
+    const bySession = splitForRecipe("router", rows, {
+      strategy: "by_session",
+      eval_fraction: 0.3,
+      seed: 42,
+    });
+    const trainSessions = new Set(bySession.train.map((r) => r.session_id));
+    const evalSessions = new Set(bySession.eval.map((r) => r.session_id));
+    expect(trainSessions.size).toBeGreaterThan(0);
+    expect(evalSessions.size).toBeGreaterThan(0);
+    for (const sid of evalSessions) {
+      expect(trainSessions.has(sid)).toBe(false);
+    }
+    // Every conversation has 3 turns x 2 models = 6 rows.
+    expect(bySession.train.length % 6).toBe(0);
+    expect(bySession.eval.length % 6).toBe(0);
+
+    // Explicitly opting into by_group splits turns independently while keeping prompt groups intact.
+    const byGroup = splitForRecipe("router", rows, {
+      strategy: "by_group",
+      eval_fraction: 0.3,
+      seed: 42,
+    });
+    expect(byGroup.train.length % 2).toBe(0);
+    expect(byGroup.eval.length % 2).toBe(0);
+    const groupTrainSessions = new Set(byGroup.train.map((r) => r.session_id));
+    const groupEvalSessions = new Set(byGroup.eval.map((r) => r.session_id));
+    expect(
+      [...groupEvalSessions].some((sid) => groupTrainSessions.has(sid)),
+    ).toBe(true);
+
+    // Planner summary counts selection/heldout folds at the session granularity (multiples of 3 turns).
+    const planned = plan({ kind: "router" }, rows, {
+      split: { strategy: "by_session", eval_fraction: 0.3, seed: 42 },
+    });
+    const splitCounts = planned.router_summary?.split_counts;
+    expect(splitCounts).toBeDefined();
+    expect(splitCounts!.train_groups % 3).toBe(0);
+    expect(splitCounts!.selection_groups % 3).toBe(0);
+    expect(splitCounts!.heldout_groups % 3).toBe(0);
   });
 
   it("estimates chat tokens with exact ChatML framing and the trainer's 8,192-token cut", () => {
