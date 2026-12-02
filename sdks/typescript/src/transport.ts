@@ -4,7 +4,14 @@
  * that stop at the response headers for streams, SSE parsing, request ids,
  * and the camelCase <-> wire key codec. Browser-safe: no Node imports. */
 
-import type { IntegrationUsage } from "./generated/models.js";
+/** The problem's `used_by` (the same shape as the generated `IntegrationUsage`; this runtime
+ * imports nothing generated, so it builds against any spec). */
+export interface ProblemUsedBy {
+  count: number;
+  sources: Array<{ id: string; dataset: string }>;
+  imports: Array<{ id: string }>;
+  runs: Array<{ id: string; name: string }>;
+}
 
 export const SDK_VERSION = "0.2.0-alpha.12";
 
@@ -100,9 +107,9 @@ export class APIError extends GradError {
   }
 
   /** 409 `integration_in_use`: what still uses the integration (the problem's `used_by`). */
-  get usedBy(): IntegrationUsage | undefined {
+  get usedBy(): ProblemUsedBy | undefined {
     const value = problemField(this.body, "used_by");
-    return value && typeof value === "object" ? (value as IntegrationUsage) : undefined;
+    return value && typeof value === "object" ? (value as ProblemUsedBy) : undefined;
   }
 
   /** 422 `integration_ambiguous`: the integrations to choose from (pass one as `integration`). */
