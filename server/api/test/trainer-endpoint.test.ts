@@ -898,4 +898,46 @@ describe("Server-side OpenAI + Anthropic trainer endpoint", () => {
     expect(trajsRes.body.data[0]!.metrics.template_resets).toBe(1);
     expect(trajsRes.body.data[0]!.metrics.resets).toBe(1);
   });
+
+  it("respects x-forwarded-proto and x-forwarded-host when minting endpoint URLs behind TLS ingress", async () => {
+    const { trainerId } = await startTrainer();
+
+    const res = await t.json<{
+      openai_base_url: string;
+      anthropic_base_url: string;
+    }>(`/v1/trainers/${trainerId}/endpoint-tokens`, {
+      method: "POST",
+      headers: {
+        "x-forwarded-proto": "https, http",
+        "x-forwarded-host": "api.example.com",
+      },
+      body: { ttl_s: 300 },
+    });
+    expect(res.status).toBe(201);
+    expect(res.body.openai_base_url).toBe(
+      `https://api.example.com/v1/trainers/${trainerId}/openai/v1`,
+    );
+    expect(res.body.anthropic_base_url).toBe(
+      `https://api.example.com/v1/trainers/${trainerId}/anthropic`,
+    );
+
+    // Rejects malformed forwarded headers and falls back safely to request URL.
+    const bad = await t.json<{ openai_base_url: string }>(
+      `/v1/trainers/${trainerId}/endpoint-tokens`,
+      {
+        method: "POST",
+        headers: {
+          "x-forwarded-proto": "javascript",
+          "x-forwarded-host": "evil.com/path",
+        },
+        body: { ttl_s: 300 },
+      },
+    );
+    expect(bad.status).toBe(201);
+    expect(bad.body.openai_base_url).toMatch(
+      new RegExp(`^https?://[^/]+/v1/trainers/${trainerId}/openai/v1$`),
+    );
+    expect(bad.body.openai_base_url).not.toContain("evil.com");
+    expect(bad.body.openai_base_url).not.toContain("javascript");
+  });
 });

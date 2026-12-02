@@ -69,14 +69,25 @@ def _unpack_rows(rows: Sequence[RouterRow]) -> list[tuple[dict[str, float], dict
     return out
 
 
+def _validate_prob(value: Any, model: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Probability for {model!r} must be a finite number, got {value!r}.")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"Probability for {model!r} must be a finite number, got {value!r}.")
+    return fval
+
+
 def _route_threshold(
     probs: Mapping[str, float],
     order: Sequence[str],
     fallback: str,
     threshold: float,
 ) -> str:
+    if isinstance(threshold, bool) or math.isnan(float(threshold)) or float(threshold) == -math.inf:
+        raise ValueError(f"threshold must be a finite number (or +inf for never offload), got {threshold!r}.")
     for model in order:
-        if probs[model] >= threshold:
+        if _validate_prob(probs[model], model) >= threshold:
             return model
     return fallback
 
@@ -91,11 +102,12 @@ def _route_utility(
     if lam is None:
         return fallback
     pool = [*order, fallback]
+    validated = {m: _validate_prob(probs[m], m) for m in pool}
     order_idx = {m: i for i, m in enumerate(order)}
     return max(
         pool,
         key=lambda m: (
-            probs[m] - lam * costs[m],
+            validated[m] - lam * costs[m],
             -costs[m],
             1 if m == fallback else 0,
             -order_idx.get(m, len(order)),

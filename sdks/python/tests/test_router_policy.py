@@ -247,6 +247,18 @@ class RouterPolicyTests(unittest.TestCase):
             policy.route({"ultra_cheap": 0.5, "near_strong": 0.5, "strong": 0.5}, lambda_=1.0, threshold=0.5)
         with self.assertRaises(ValueError):
             policy.route({"ultra_cheap": 0.5, "near_strong": 0.5, "strong": 0.5}, lambda_=-1.0)
+        for bad_prob in (float("nan"), float("inf"), float("-inf"), True):
+            with self.assertRaises(ValueError):
+                policy.route({"ultra_cheap": bad_prob, "near_strong": 0.5, "strong": 0.9}, lambda_=5.0)
+        with self.assertRaises(ValueError):
+            policy.route({"ultra_cheap": 0.5, "near_strong": 0.5, "strong": 0.9}, threshold=float("nan"))
+
+        # Non-iterable APIObject subclasses raise TypeError instead of KeyError(0).
+        from grad._models import Run
+
+        run_obj = Run.from_api({"id": "run_1", "name": "x", "status": "queued"})
+        with self.assertRaises(TypeError):
+            list(run_obj)  # type: ignore[call-overload]
         with self.assertRaises(ValueError):
             policy.route({"ultra_cheap": 0.5, "near_strong": 0.5, "strong": 0.5}, costs={"ultra_cheap": 1.0})
         with self.assertRaises(ValueError):
