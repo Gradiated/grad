@@ -25,6 +25,7 @@ import type {
   CreateDatasetRequest,
   CreateEnvironmentRequest,
   CreateImportRequest,
+  CreateIntegrationRequest,
   CreateSourceRequest,
   CreateTrainerEndpointTokenRequest,
   CreateTrainerRequest,
@@ -41,6 +42,7 @@ import type {
   ForwardBackwardRequest,
   ForwardRequest,
   ImportJob,
+  Integration,
   LogTrainerMetricsRequest,
   MediaObject,
   MetricsPage,
@@ -64,8 +66,6 @@ import type {
   SampleRequest,
   SaveStateRequest,
   ScoreDatasetRequest,
-  Secret,
-  SetSecretRequest,
   Snapshot,
   SnapshotRequest,
   SnapshotSampleRequest,
@@ -80,6 +80,7 @@ import type {
   TrainerRenderRequest,
   TrainerSessionsResponse,
   UpdateCheckpointRequest,
+  UpdateIntegrationRequest,
   UpdateSourceRequest,
   UploadMediaRequest,
   UploadTicket,
@@ -110,6 +111,7 @@ export const CODEC: CodecTable = {
   "CreateArtifactImportRequest": { o: [["source", "source", "ArtifactImportSource"], ["baseModel", "base_model", 0]] },
   "CreateEnvironmentRequest": { o: [["uploadId", "upload_id", 0], ["bundleTarGzB64", "bundle_tar_gz_b64", 0], ["defaultSpec", "default_spec", 0]] },
   "CreateImportRequest": { o: [["source", "source", "ImportSource"]] },
+  "CreateIntegrationRequest": { o: [["credentials", "credentials", "IntegrationCredentials"]] },
   "CreateSourceRequest": { o: [["sampleRate", "sample_rate", 0], ["maxRecordsPerSync", "max_records_per_sync", 0], ["maxRecordsPerDay", "max_records_per_day", 0], ["versionInterval", "version_interval", 0]] },
   "CreateTrainerEndpointTokenRequest": { o: [["snapshotSeq", "snapshot_seq", 0], ["ttlS", "ttl_s", 0], ["preserveThinking", "preserve_thinking", 0]] },
   "CreateTrainerRequest": { o: [["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["adapter", "adapter", "TrainerAdapter"], ["maxCostUsd", "max_cost_usd", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["autosaveEvery", "autosave_every", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0], ["totalSteps", "total_steps", 0]] },
@@ -141,9 +143,11 @@ export const CODEC: CodecTable = {
   "HfColumnMapping": { o: [["expectedOutput", "expected_output", 0], ["groupId", "group_id", 0], ["sessionId", "session_id", 0]] },
   "ImportJob": { o: [["workspaceId", "workspace_id", 0], ["importedCount", "imported_count", 0], ["droppedCount", "dropped_count", 0], ["detectedScores", "detected_scores", 0], ["dropReasons", "drop_reasons", 0], ["datasetVersion", "dataset_version", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "ImportSource": { u: { o: { o: [["uploadId", "upload_id", 0], ["columns", "columns", "HfColumnMapping"], ["metadataColumns", "metadata_columns", 0], ["keepExtraMetadata", "keep_extra_metadata", 0]] } } },
+  "Integration": { o: [["workspaceId", "workspace_id", 0], ["lastError", "last_error", 0], ["lastCheckedAt", "last_checked_at", 0], ["usedBy", "used_by", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
+  "IntegrationCredentials": { o: [["publicKey", "public_key", 0], ["secretKey", "secret_key", 0], ["apiKey", "api_key", 0], ["personalApiKey", "personal_api_key", 0]] },
   "KtoLoss": { o: [["desirableWeight", "desirable_weight", 0], ["undesirableWeight", "undesirable_weight", 0]] },
   "LogEvent": { o: [["runId", "run_id", 0]] },
-  "LoggerSpec": { u: { o: { o: [["runName", "run_name", 0], ["trackingUri", "tracking_uri", 0]] } } },
+  "LoggerSpec": { u: { o: { o: [["runName", "run_name", 0]] } } },
   "LossSpec": { u: { o: { o: [["topK", "top_k", 0], ["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0]] } } },
   "MediaItem": { o: [["mediaId", "media_id", 0]] },
   "MediaObject": { o: [["sizeBytes", "size_bytes", 0], ["createdAt", "created_at", 0]] },
@@ -191,8 +195,6 @@ export const CODEC: CodecTable = {
   "SampledAssistantMessage": { o: [["reasoningContent", "reasoning_content", 0], ["toolCalls", "tool_calls", 0]] },
   "SaveStateRequest": { o: [["ttlS", "ttl_s", 0]] },
   "SaveStateResult": { o: [["checkpoint", "checkpoint", { o: [["expiresAt", "expires_at", 0]] }]] },
-  "Secret": { o: [["workspaceId", "workspace_id", 0], ["allowedHosts", "allowed_hosts", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
-  "SetSecretRequest": { o: [["allowedHosts", "allowed_hosts", 0]] },
   "Snapshot": { o: [["trainerId", "trainer_id", 0], ["createdAt", "created_at", 0], ["lastSampleAt", "last_sample_at", 0], ["releasedAt", "released_at", 0]] },
   "SnapshotSampleRequest": { o: [["prompts", "prompts", { a: "SamplePrompt" }], ["numSamples", "num_samples", 0], ["maxTokens", "max_tokens", 0], ["topP", "top_p", 0], ["topK", "top_k", 0], ["topLogprobs", "top_logprobs", 0], ["promptLogprobs", "prompt_logprobs", 0], ["requestKey", "request_key", 0], ["deadlineS", "deadline_s", 0]] },
   "Source": { o: [["workspaceId", "workspace_id", 0], ["sampleRate", "sample_rate", 0], ["maxRecordsPerSync", "max_records_per_sync", 0], ["maxRecordsPerDay", "max_records_per_day", 0], ["recordsToday", "records_today", 0], ["versionInterval", "version_interval", 0], ["pendingRecords", "pending_records", 0], ["nextSyncAt", "next_sync_at", 0], ["pausedReason", "paused_reason", 0], ["lastError", "last_error", 0], ["lastErrorAt", "last_error_at", 0], ["consecutiveFailures", "consecutive_failures", 0], ["pendingFull", "pending_full", 0], ["lastSyncedAt", "last_synced_at", 0], ["lastSync", "last_sync", "SourceSync"], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
@@ -217,6 +219,7 @@ export const CODEC: CodecTable = {
   "TrajectoryInput": { o: [["messages", "messages", { a: "ChatMessage" }]] },
   "TrajectoryOutput": { o: [["turns", "turns", { a: "ChatMessage" }]] },
   "UpdateCheckpointRequest": { o: [["ttlS", "ttl_s", 0]] },
+  "UpdateIntegrationRequest": { o: [["credentials", "credentials", "IntegrationCredentials"]] },
   "UpdateSourceRequest": { o: [["sampleRate", "sample_rate", 0], ["maxRecordsPerSync", "max_records_per_sync", 0], ["maxRecordsPerDay", "max_records_per_day", 0], ["versionInterval", "version_interval", 0]] },
   "UploadTicket": { o: [["uploadId", "upload_id", 0], ["expiresAt", "expires_at", 0]] },
   "UsageGroup": { o: [["costUsd", "cost_usd", 0]] },
@@ -413,6 +416,19 @@ export type ListImportsResponse = {
   nextCursor: string | null;
 };
 
+export interface ListIntegrationsParams {
+  /** Page size (default 50). Values above 200 are clamped to 200. */
+  limit?: number | undefined;
+  cursor?: string | undefined;
+  provider?: "langfuse" | "langsmith" | "braintrust" | "posthog" | "phoenix" | "huggingface" | "wandb" | "mlflow" | undefined;
+}
+
+export type ListIntegrationsResponse = {
+  data: Array<Integration>;
+  /** Pass back as `cursor` for the next page; null on the last page (every list endpoint). */
+  nextCursor: string | null;
+};
+
 export interface ListRunCheckpointsParams {
   /** Page size (default 50). Values above 200 are clamped to 200. */
   limit?: number | undefined;
@@ -452,18 +468,6 @@ export interface ListRunsParams {
 
 export type ListRunsResponse = {
   data: Array<Run>;
-  /** Pass back as `cursor` for the next page; null on the last page (every list endpoint). */
-  nextCursor: string | null;
-};
-
-export interface ListSecretsParams {
-  /** Page size (default 50). Values above 200 are clamped to 200. */
-  limit?: number | undefined;
-  cursor?: string | undefined;
-}
-
-export type ListSecretsResponse = {
-  data: Array<Secret>;
   /** Pass back as `cursor` for the next page; null on the last page (every list endpoint). */
   nextCursor: string | null;
 };
@@ -565,6 +569,8 @@ export const LIST_EVAL_RESULTS_LIMIT_MAX = 200;
 export const LIST_EVALS_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listImports` (the server clamps larger values). */
 export const LIST_IMPORTS_LIMIT_MAX = 200;
+/** Largest `limit` accepted by `listIntegrations` (the server clamps larger values). */
+export const LIST_INTEGRATIONS_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listRunCheckpoints` (the server clamps larger values). */
 export const LIST_RUN_CHECKPOINTS_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listRunEvents` (the server clamps larger values). */
@@ -575,8 +581,6 @@ export const LIST_RUN_METRICS_LIMIT_MAX = 5000;
 export const LIST_RUN_METRICS_MAX_POINTS_MAX = 5000;
 /** Largest `limit` accepted by `listRuns` (the server clamps larger values). */
 export const LIST_RUNS_LIMIT_MAX = 200;
-/** Largest `limit` accepted by `listSecrets` (the server clamps larger values). */
-export const LIST_SECRETS_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listSources` (the server clamps larger values). */
 export const LIST_SOURCES_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listTrainerOps` (the server clamps larger values). */
@@ -727,6 +731,16 @@ export class ApiClient {
   }
 
   /**
+   * Connect a provider (credentials are write-only)
+   *
+   * `POST /v1/integrations`
+   */
+  async createIntegration(body: CreateIntegrationRequest, options?: RequestOptions): Promise<Integration> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/integrations`, json: convertKeys(CODEC, "CreateIntegrationRequest", body, "encode"), idempotent: true }, options);
+    return convertKeys(CODEC, "Integration", data, "decode") as Integration;
+  }
+
+  /**
    * Create and enqueue a training run (pins the dataset version)
    *
    * `POST /v1/runs`
@@ -786,12 +800,12 @@ export class ApiClient {
   }
 
   /**
-   * Delete a secret (409 while a source uses it)
+   * Delete an integration (409 integration_in_use, with `used_by`, while anything uses it)
    *
-   * `DELETE /v1/secrets/{name}`
+   * `DELETE /v1/integrations/{name}`
    */
-  async deleteSecret(name: string, options?: RequestOptions): Promise<void> {
-    await this.transport.json({ method: "DELETE", path: `/v1/secrets/${encodePathParam(name, "name")}` }, options);
+  async deleteIntegration(name: string, options?: RequestOptions): Promise<void> {
+    await this.transport.json({ method: "DELETE", path: `/v1/integrations/${encodePathParam(name, "name")}` }, options);
   }
 
   /**
@@ -923,6 +937,16 @@ export class ApiClient {
   }
 
   /**
+   * Get an integration (never its credentials)
+   *
+   * `GET /v1/integrations/{name}`
+   */
+  async getIntegration(name: string, options?: RequestOptions): Promise<Integration> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/integrations/${encodePathParam(name, "name")}` }, options);
+    return convertKeys(CODEC, "Integration", data, "decode") as Integration;
+  }
+
+  /**
    * Get metadata for an uploaded media blob
    *
    * `GET /v1/media/{id}`
@@ -940,16 +964,6 @@ export class ApiClient {
   async getRun(id: string, options?: RequestOptions): Promise<Run> {
     const data = await this.transport.json({ method: "GET", path: `/v1/runs/${encodePathParam(id, "id")}` }, options);
     return convertKeys(CODEC, "Run", data, "decode") as Run;
-  }
-
-  /**
-   * Get a secret's metadata (never the value)
-   *
-   * `GET /v1/secrets/{name}`
-   */
-  async getSecret(name: string, options?: RequestOptions): Promise<Secret> {
-    const data = await this.transport.json({ method: "GET", path: `/v1/secrets/${encodePathParam(name, "name")}` }, options);
-    return convertKeys(CODEC, "Secret", data, "decode") as Secret;
   }
 
   /**
@@ -1123,6 +1137,16 @@ export class ApiClient {
   }
 
   /**
+   * List integrations
+   *
+   * `GET /v1/integrations`
+   */
+  async listIntegrations(params?: ListIntegrationsParams, options?: RequestOptions): Promise<ListIntegrationsResponse> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/integrations`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["provider", params?.provider]] }, options);
+    return convertKeys(CODEC, { o: [["data", "data", { a: "Integration" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListIntegrationsResponse;
+  }
+
+  /**
    * List unexpired checkpoints of a run (best and final never expire)
    *
    * `GET /v1/runs/{id}/checkpoints`
@@ -1167,16 +1191,6 @@ export class ApiClient {
   async listRuns(params?: ListRunsParams, options?: RequestOptions): Promise<ListRunsResponse> {
     const data = await this.transport.json({ method: "GET", path: `/v1/runs`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["status", params?.status], ["q", params?.q]] }, options);
     return convertKeys(CODEC, { o: [["data", "data", { a: "Run" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListRunsResponse;
-  }
-
-  /**
-   * List workspace secrets (names and metadata only)
-   *
-   * `GET /v1/secrets`
-   */
-  async listSecrets(params?: ListSecretsParams, options?: RequestOptions): Promise<ListSecretsResponse> {
-    const data = await this.transport.json({ method: "GET", path: `/v1/secrets`, query: [["limit", params?.limit], ["cursor", params?.cursor]] }, options);
-    return convertKeys(CODEC, { o: [["data", "data", { a: "Secret" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListSecretsResponse;
   }
 
   /**
@@ -1370,16 +1384,6 @@ export class ApiClient {
   }
 
   /**
-   * Create or replace a workspace secret (the value is write-only)
-   *
-   * `POST /v1/secrets`
-   */
-  async setSecret(body: SetSecretRequest, options?: RequestOptions): Promise<Secret> {
-    const data = await this.transport.json({ method: "POST", path: `/v1/secrets`, json: convertKeys(CODEC, "SetSecretRequest", body, "encode"), idempotent: true }, options);
-    return convertKeys(CODEC, "Secret", data, "decode") as Secret;
-  }
-
-  /**
    * Stream incremental token deltas of a sample op as Server-Sent Events (Server-Sent Events; one connection, resume with `lastEventId`)
    */
   streamTrainerOp(id: string, opId: string, options?: SSEOptions): AsyncGenerator<ServerSentEvent, void, undefined> {
@@ -1394,6 +1398,16 @@ export class ApiClient {
   async syncSource(id: string, body?: SyncSourceRequest, options?: RequestOptions): Promise<ImportJob> {
     const data = await this.transport.json({ method: "POST", path: `/v1/sources/${encodePathParam(id, "id")}/sync`, json: body, idempotent: true }, options);
     return convertKeys(CODEC, "ImportJob", data, "decode") as ImportJob;
+  }
+
+  /**
+   * Test the connection: one cheap authenticated call to the provider; updates status
+   *
+   * `POST /v1/integrations/{name}/test`
+   */
+  async testIntegration(name: string, options?: RequestOptions): Promise<Integration> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/integrations/${encodePathParam(name, "name")}/test`, idempotent: true }, options);
+    return convertKeys(CODEC, "Integration", data, "decode") as Integration;
   }
 
   /**
@@ -1484,6 +1498,16 @@ export class ApiClient {
   async updateCheckpoint(id: string, body: UpdateCheckpointRequest, options?: RequestOptions): Promise<Checkpoint> {
     const data = await this.transport.json({ method: "PATCH", path: `/v1/checkpoints/${encodePathParam(id, "id")}`, json: convertKeys(CODEC, "UpdateCheckpointRequest", body, "encode") }, options);
     return convertKeys(CODEC, "Checkpoint", data, "decode") as Checkpoint;
+  }
+
+  /**
+   * Rotate credentials or change the host (resumes paused sources that use it)
+   *
+   * `PATCH /v1/integrations/{name}`
+   */
+  async updateIntegration(name: string, body: UpdateIntegrationRequest, options?: RequestOptions): Promise<Integration> {
+    const data = await this.transport.json({ method: "PATCH", path: `/v1/integrations/${encodePathParam(name, "name")}`, json: convertKeys(CODEC, "UpdateIntegrationRequest", body, "encode") }, options);
+    return convertKeys(CODEC, "Integration", data, "decode") as Integration;
   }
 
   /**

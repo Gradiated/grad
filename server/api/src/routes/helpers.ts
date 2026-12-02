@@ -73,10 +73,12 @@ const problemBody = (
   title: string,
   detail: string,
   requestId: string,
+  extra?: Record<string, unknown>,
 ) => {
   metrics.httpErrors.inc({ code: CODE_RE.test(code) ? code : "other" });
 
   return {
+    ...extra,
     type: `https://gradiated.com/problems/${code}`,
     title,
     status,
@@ -116,9 +118,10 @@ export const problemResponse = (
   code: string,
   title: string,
   detail: string,
+  extra?: Record<string, unknown>,
 ): Response =>
   new Response(
-    JSON.stringify(problemBody(status, code, title, detail, requestId)),
+    JSON.stringify(problemBody(status, code, title, detail, requestId, extra)),
     {
       status,
       headers: {
@@ -150,6 +153,7 @@ export const errorResponse = (
       error.code,
       error.title,
       error.detail,
+      error.extra,
     );
     if (error.retryAfterS !== undefined) {
       res.headers.set("Retry-After", String(error.retryAfterS));

@@ -25,21 +25,21 @@ type APIKeyScope string
 
 // Values of APIKeyScope.
 const (
-	APIKeyScopeAdmin            APIKeyScope = "admin"
-	APIKeyScopeDatasetsRead     APIKeyScope = "datasets:read"
-	APIKeyScopeDatasetsWrite    APIKeyScope = "datasets:write"
-	APIKeyScopeRunsRead         APIKeyScope = "runs:read"
-	APIKeyScopeRunsWrite        APIKeyScope = "runs:write"
-	APIKeyScopeArtifactsRead    APIKeyScope = "artifacts:read"
-	APIKeyScopeArtifactsWrite   APIKeyScope = "artifacts:write"
-	APIKeyScopeArtifactsPin     APIKeyScope = "artifacts:pin"
-	APIKeyScopeSecretsRead      APIKeyScope = "secrets:read"
-	APIKeyScopeSecretsWrite     APIKeyScope = "secrets:write"
-	APIKeyScopeSourcesRead      APIKeyScope = "sources:read"
-	APIKeyScopeSourcesWrite     APIKeyScope = "sources:write"
-	APIKeyScopeDeploymentsWrite APIKeyScope = "deployments:write"
-	APIKeyScopeFeedbackWrite    APIKeyScope = "feedback:write"
-	APIKeyScopeEnvServe         APIKeyScope = "env:serve"
+	APIKeyScopeAdmin             APIKeyScope = "admin"
+	APIKeyScopeDatasetsRead      APIKeyScope = "datasets:read"
+	APIKeyScopeDatasetsWrite     APIKeyScope = "datasets:write"
+	APIKeyScopeRunsRead          APIKeyScope = "runs:read"
+	APIKeyScopeRunsWrite         APIKeyScope = "runs:write"
+	APIKeyScopeArtifactsRead     APIKeyScope = "artifacts:read"
+	APIKeyScopeArtifactsWrite    APIKeyScope = "artifacts:write"
+	APIKeyScopeArtifactsPin      APIKeyScope = "artifacts:pin"
+	APIKeyScopeIntegrationsRead  APIKeyScope = "integrations:read"
+	APIKeyScopeIntegrationsWrite APIKeyScope = "integrations:write"
+	APIKeyScopeSourcesRead       APIKeyScope = "sources:read"
+	APIKeyScopeSourcesWrite      APIKeyScope = "sources:write"
+	APIKeyScopeDeploymentsWrite  APIKeyScope = "deployments:write"
+	APIKeyScopeFeedbackWrite     APIKeyScope = "feedback:write"
+	APIKeyScopeEnvServe          APIKeyScope = "env:serve"
 )
 
 // AdapterSpec is a union of object shapes; set the fields of exactly one variant.
@@ -146,8 +146,8 @@ type ArtifactImportSource struct {
 	Repo     *string `json:"repo,omitempty"`
 	// Revision Branch, tag or commit (default main). The import pins the commit it resolves.
 	Revision *string `json:"revision,omitempty"`
-	// Secret Name of a workspace secret holding a Hugging Face token, for gated or private repos.
-	Secret *string `json:"secret,omitempty"`
+	// Integration A huggingface integration whose token reads gated or private repos. Default: the workspace's only huggingface integration; with none, public access.
+	Integration *string `json:"integration,omitempty"`
 }
 
 // ArtifactImportSourceKind is an enumeration of allowed values.
@@ -166,6 +166,8 @@ type ArtifactImportSourceType struct {
 	Repo     *string                      `json:"repo"`
 	// Revision HF imports: the requested revision, then the pinned commit once imported.
 	Revision *string `json:"revision"`
+	// Integration HF imports: the huggingface integration used, if any.
+	Integration *string `json:"integration"`
 }
 
 // ArtifactImportSourceTypeKind is an enumeration of allowed values.
@@ -569,6 +571,16 @@ const (
 	CreateImportRequestConnectorBraintrust       CreateImportRequestConnector = "braintrust"
 	CreateImportRequestConnectorLangsmith        CreateImportRequestConnector = "langsmith"
 )
+
+// CreateIntegrationRequest is generated from the OpenAPI schema.
+type CreateIntegrationRequest struct {
+	Provider IntegrationProvider `json:"provider"`
+	// Name Unique per workspace; how sources, imports and loggers refer to it. Default: the provider (`langfuse`), then `langfuse-2`, `langfuse-3`, ...
+	Name *string `json:"name,omitempty"`
+	// Host The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com, https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co, https://api.wandb.ai. Required for phoenix (your Phoenix Cloud space URL or self-hosted Phoenix) and mlflow (the tracking URI). Credentials are only ever sent to this host.
+	Host        *string                 `json:"host,omitempty"`
+	Credentials *IntegrationCredentials `json:"credentials,omitempty"`
+}
 
 // CreateSourceRequest is generated from the OpenAPI schema.
 type CreateSourceRequest struct {
@@ -1652,9 +1664,9 @@ type ImportSource struct {
 	// KeepExtraMetadata Preserve all unmapped Hugging Face columns in each record's `metadata` object.
 	KeepExtraMetadata *bool `json:"keep_extra_metadata,omitempty"`
 	Limit             *int  `json:"limit,omitempty"`
-	// Secret Name of a workspace secret holding a Hugging Face token, for gated or private datasets. The worker receives the token at claim time.
-	Secret    *string                `json:"secret,omitempty"`
-	Benchmark *ImportSourceBenchmark `json:"benchmark,omitempty"`
+	// Integration A huggingface integration whose token reads gated or private datasets. Default: the workspace's only huggingface integration; with none, public access.
+	Integration *string                `json:"integration,omitempty"`
+	Benchmark   *ImportSourceBenchmark `json:"benchmark,omitempty"`
 }
 
 // ImportSourceBenchmark is an enumeration of allowed values.
@@ -1737,6 +1749,93 @@ type ImportanceSamplingLossType string
 const (
 	ImportanceSamplingLossTypeImportanceSampling ImportanceSamplingLossType = "importance_sampling"
 )
+
+// Integration A connection to a provider (Langfuse, Hugging Face, W&B, ...), used by sources, HF imports and training loggers. Its credentials are write-only.
+type Integration struct {
+	// ID Integration id (`int_` and 24 hex characters).
+	ID          string              `json:"id"`
+	WorkspaceID string              `json:"workspace_id"`
+	Name        string              `json:"name"`
+	Provider    IntegrationProvider `json:"provider"`
+	// Host Where its credentials go: the provider's base URL.
+	Host   string            `json:"host"`
+	Status IntegrationStatus `json:"status"`
+	// LastError Why the last connection test failed (null otherwise).
+	LastError *string `json:"last_error"`
+	// LastCheckedAt When the connection was last tested.
+	LastCheckedAt *string          `json:"last_checked_at"`
+	UsedBy        IntegrationUsage `json:"used_by"`
+	CreatedAt     string           `json:"created_at"`
+	UpdatedAt     string           `json:"updated_at"`
+}
+
+// IntegrationCredentials Write-only: stored encrypted and never returned. Each provider takes its own fields: langfuse `public_key` + `secret_key`; langsmith, braintrust and wandb `api_key`; posthog `personal_api_key`; phoenix `api_key` (optional); huggingface `token`; mlflow `token` (optional). Any other field is 422 integration_credentials_invalid.
+type IntegrationCredentials struct {
+	// PublicKey Langfuse public key (`pk-lf-...`).
+	PublicKey *string `json:"public_key,omitempty"`
+	// SecretKey Langfuse secret key (`sk-lf-...`).
+	SecretKey *string `json:"secret_key,omitempty"`
+	// APIKey LangSmith, Braintrust or W&B API key; Phoenix API key (optional).
+	APIKey *string `json:"api_key,omitempty"`
+	// PersonalAPIKey PostHog personal API key (`phx_...`).
+	PersonalAPIKey *string `json:"personal_api_key,omitempty"`
+	// Token Hugging Face access token; MLflow tracking-server bearer token (optional).
+	Token *string `json:"token,omitempty"`
+}
+
+// IntegrationProvider is an enumeration of allowed values.
+type IntegrationProvider string
+
+// Values of IntegrationProvider.
+const (
+	IntegrationProviderLangfuse    IntegrationProvider = "langfuse"
+	IntegrationProviderLangsmith   IntegrationProvider = "langsmith"
+	IntegrationProviderBraintrust  IntegrationProvider = "braintrust"
+	IntegrationProviderPosthog     IntegrationProvider = "posthog"
+	IntegrationProviderPhoenix     IntegrationProvider = "phoenix"
+	IntegrationProviderHuggingface IntegrationProvider = "huggingface"
+	IntegrationProviderWandb       IntegrationProvider = "wandb"
+	IntegrationProviderMlflow      IntegrationProvider = "mlflow"
+)
+
+// IntegrationStatus `ok`: the last connection test passed. `failing`: it failed (`last_error` says why). `untested`: never tested since it was created or changed.
+type IntegrationStatus string
+
+// Values of IntegrationStatus.
+const (
+	IntegrationStatusOk       IntegrationStatus = "ok"
+	IntegrationStatusFailing  IntegrationStatus = "failing"
+	IntegrationStatusUntested IntegrationStatus = "untested"
+)
+
+// IntegrationUsage is generated from the OpenAPI schema.
+type IntegrationUsage struct {
+	// Count Everything that uses the integration: sources, plus imports and runs that have not finished. At most 100 of each kind are listed.
+	Count int `json:"count"`
+	// Sources Sources syncing through it.
+	Sources []IntegrationUsageSourcesItem `json:"sources"`
+	// Imports Queued or running HF imports.
+	Imports []IntegrationUsageImportsItem `json:"imports"`
+	// Runs Queued or running runs logging through it.
+	Runs []IntegrationUsageRunsItem `json:"runs"`
+}
+
+// IntegrationUsageImportsItem is generated from the OpenAPI schema.
+type IntegrationUsageImportsItem struct {
+	ID string `json:"id"`
+}
+
+// IntegrationUsageRunsItem is generated from the OpenAPI schema.
+type IntegrationUsageRunsItem struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// IntegrationUsageSourcesItem is generated from the OpenAPI schema.
+type IntegrationUsageSourcesItem struct {
+	ID      string `json:"id"`
+	Dataset string `json:"dataset"`
+}
 
 // InterruptionReason Why an attempt ended without a result: lease_lost (the worker was lost: it stopped heartbeating after a crash, kill or network failure), compute_reclaimed (the GPU was reclaimed; the worker saved a checkpoint when it had time and handed the run back), worker_error (the worker hit an unexpected error and handed the run back), oom (CUDA out of memory).
 type InterruptionReason string
@@ -1994,6 +2093,36 @@ type ListImportsResponse struct {
 	NextCursor *string `json:"next_cursor"`
 }
 
+// ListIntegrationsParams holds the query and header parameters of ListIntegrations.
+type ListIntegrationsParams struct {
+	// Limit Page size (default 50). Values above 200 are clamped to 200.
+	Limit    *int
+	Cursor   *string
+	Provider *ListIntegrationsParamsProvider
+}
+
+// ListIntegrationsParamsProvider is an enumeration of allowed values.
+type ListIntegrationsParamsProvider string
+
+// Values of ListIntegrationsParamsProvider.
+const (
+	ListIntegrationsParamsProviderLangfuse    ListIntegrationsParamsProvider = "langfuse"
+	ListIntegrationsParamsProviderLangsmith   ListIntegrationsParamsProvider = "langsmith"
+	ListIntegrationsParamsProviderBraintrust  ListIntegrationsParamsProvider = "braintrust"
+	ListIntegrationsParamsProviderPosthog     ListIntegrationsParamsProvider = "posthog"
+	ListIntegrationsParamsProviderPhoenix     ListIntegrationsParamsProvider = "phoenix"
+	ListIntegrationsParamsProviderHuggingface ListIntegrationsParamsProvider = "huggingface"
+	ListIntegrationsParamsProviderWandb       ListIntegrationsParamsProvider = "wandb"
+	ListIntegrationsParamsProviderMlflow      ListIntegrationsParamsProvider = "mlflow"
+)
+
+// ListIntegrationsResponse is generated from the OpenAPI schema.
+type ListIntegrationsResponse struct {
+	Data []Integration `json:"data"`
+	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+	NextCursor *string `json:"next_cursor"`
+}
+
 // ListRunCheckpointsParams holds the query and header parameters of ListRunCheckpoints.
 type ListRunCheckpointsParams struct {
 	// Limit Page size (default 50). Values above 200 are clamped to 200.
@@ -2039,20 +2168,6 @@ type ListRunsParams struct {
 // ListRunsResponse is generated from the OpenAPI schema.
 type ListRunsResponse struct {
 	Data []Run `json:"data"`
-	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
-	NextCursor *string `json:"next_cursor"`
-}
-
-// ListSecretsParams holds the query and header parameters of ListSecrets.
-type ListSecretsParams struct {
-	// Limit Page size (default 50). Values above 200 are clamped to 200.
-	Limit  *int
-	Cursor *string
-}
-
-// ListSecretsResponse is generated from the OpenAPI schema.
-type ListSecretsResponse struct {
-	Data []Secret `json:"data"`
 	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
 	NextCursor *string `json:"next_cursor"`
 }
@@ -2183,14 +2298,11 @@ type LoggerSpec struct {
 	Kind    LoggerSpecKind `json:"kind"`
 	Project *string        `json:"project,omitempty"`
 	Entity  *string        `json:"entity,omitempty"`
-	// Host W&B server (default https://api.wandb.ai).
-	Host *string `json:"host,omitempty"`
-	// Secret Workspace secret holding the W&B API key.
-	Secret *string `json:"secret,omitempty"`
+	// Integration The wandb integration (API key and host). Default: the workspace's only wandb integration.
+	Integration *string `json:"integration,omitempty"`
 	// RunName Tracker run name (default: the grad run name).
-	RunName     *string `json:"run_name,omitempty"`
-	TrackingURI *string `json:"tracking_uri,omitempty"`
-	Experiment  *string `json:"experiment,omitempty"`
+	RunName    *string `json:"run_name,omitempty"`
+	Experiment *string `json:"experiment,omitempty"`
 }
 
 // LoggerSpecKind is an enumeration of allowed values.
@@ -3738,27 +3850,6 @@ type ScoreDatasetRequest struct {
 	Limit *int    `json:"limit,omitempty"`
 }
 
-// Secret A workspace secret's metadata. The value is never returned.
-type Secret struct {
-	// Name Lowercase letters, digits, '.', '_' and '-'; unique per workspace.
-	Name        string `json:"name"`
-	WorkspaceID string `json:"workspace_id"`
-	// AllowedHosts The hosts this secret may be sent to.
-	AllowedHosts []string `json:"allowed_hosts"`
-	CreatedAt    string   `json:"created_at"`
-	UpdatedAt    string   `json:"updated_at"`
-}
-
-// SetSecretRequest is generated from the OpenAPI schema.
-type SetSecretRequest struct {
-	// Name Lowercase letters, digits, '.', '_' and '-'; unique per workspace.
-	Name string `json:"name"`
-	// Value Write-only: stored encrypted and never returned by any endpoint.
-	Value string `json:"value"`
-	// AllowedHosts Hosts (`host[:port]`, or URLs) this secret may be sent to: a source's host, huggingface.co for HF imports, a logger's host. Default: the public hosts of the supported providers (cloud.langfuse.com, us.cloud.langfuse.com, api.smith.langchain.com, eu.api.smith.langchain.com, api.braintrust.dev, us.posthog.com, eu.posthog.com, app.phoenix.arize.com, huggingface.co, api.wandb.ai). A secret for a self-hosted tool must name its host. Replacing a secret replaces its hosts.
-	AllowedHosts []string `json:"allowed_hosts,omitzero"`
-}
-
 // SimpoLoss Simple Preference Optimization over paired chosen/rejected datums (`[chosen_0, rejected_0, ...]`). Uses length-normalized average log-probs `avg_lp = sum(w * lp) / sum(w)` with per-pair loss `-log_sigmoid(beta * (avg_lp_chosen - avg_lp_rejected) - gamma)`. Reads `weights` (or chat datums).
 type SimpoLoss struct {
 	Type SimpoLossType `json:"type"`
@@ -3874,7 +3965,7 @@ type Source struct {
 	PendingRecords int `json:"pending_records"`
 	// NextSyncAt When the schedule fires next (null without a schedule or while paused). After a failed sync the schedule backs off: twice its interval per consecutive failure, at most an hour.
 	NextSyncAt *string `json:"next_sync_at"`
-	// Status `paused` after 10 consecutive failed syncs: the schedule stops firing. A manual sync, or setting a new value for the source's secret, resumes it.
+	// Status `paused` after 10 consecutive failed syncs: the schedule stops firing. A manual sync, or rotating its integration's credentials, resumes it.
 	Status SourceStatus `json:"status"`
 	// PausedReason Why the source is paused (null while active).
 	PausedReason *string `json:"paused_reason"`
@@ -3898,10 +3989,8 @@ type Source struct {
 type SourceProvider struct {
 	// Kind One of langfuse, langsmith, braintrust, posthog, phoenix, gradiated; anything else is 422 source_provider_unsupported.
 	Kind string `json:"kind"`
-	// Host The provider's API host (https). Optional for providers with one public host; not used by 'gradiated'.
-	Host *string `json:"host,omitempty"`
-	// Secret Name of the workspace secret holding the provider key. Not used by 'gradiated'.
-	Secret *string `json:"secret,omitempty"`
+	// Integration Name of the integration to read through (its host and credentials). Optional when the workspace has exactly one integration of this provider; with several, 422 integration_ambiguous lists them. Not used by 'gradiated'.
+	Integration *string `json:"integration,omitempty"`
 	// Project The provider project to read. Required for braintrust (project id or name) and posthog (numeric project id); optional elsewhere (LangSmith project, Phoenix project).
 	Project *string `json:"project,omitempty"`
 	// Filters Which traces to sync; a trace must match every key. Values are a string or a list (any of which matches) unless noted: `tags` (list: every tag), `environment`, `model`, `version`, `release`, `name` (trace name or route), `user_id`, `session_id`, `metadata` (`{key: value}`, each equal), `from`/`to` (ISO 8601: the trace started in [from, to)), `has_feedback` (true: a score or a correction) and `min_score` (a number every score must reach, or `{name: number}`). Score filters are judged on the merged dataset, so feedback that arrives later still counts. LangSmith also takes `filter` (a LangSmith filter expression, AND-ed); gradiated takes `models`, `tasks` and `versions`. Any other key is 422 source_filter_unsupported. The response holds the effective filters (single values as lists).
@@ -3910,10 +3999,10 @@ type SourceProvider struct {
 
 // SourceProviderType is generated from the OpenAPI schema.
 type SourceProviderType struct {
-	Kind    SourceProviderTypeKind `json:"kind"`
-	Host    *string                `json:"host"`
-	Secret  *string                `json:"secret"`
-	Project *string                `json:"project"`
+	Kind SourceProviderTypeKind `json:"kind"`
+	// Integration The integration it reads through (null for 'gradiated').
+	Integration *string `json:"integration"`
+	Project     *string `json:"project"`
 	// Filters The effective filters: validated, with single values as lists.
 	Filters map[string]any `json:"filters"`
 }
@@ -3931,7 +4020,7 @@ const (
 	SourceProviderTypeKindGradiated  SourceProviderTypeKind = "gradiated"
 )
 
-// SourceStatus `paused` after 10 consecutive failed syncs: the schedule stops firing. A manual sync, or setting a new value for the source's secret, resumes it.
+// SourceStatus `paused` after 10 consecutive failed syncs: the schedule stops firing. A manual sync, or rotating its integration's credentials, resumes it.
 type SourceStatus string
 
 // Values of SourceStatus.
@@ -4661,6 +4750,13 @@ type UpdateCheckpointRequest struct {
 	TTLS *int `json:"ttl_s,omitempty"`
 	// Metadata Replacement user metadata JSON object (at most 16 KiB serialized UTF-8).
 	Metadata map[string]any `json:"metadata,omitempty"`
+}
+
+// UpdateIntegrationRequest Changes the host or rotates credentials; the status returns to `untested`. Credential fields left out keep their value (send only `secret_key` to rotate a Langfuse secret key). Rotating resumes every paused source that uses the integration.
+type UpdateIntegrationRequest struct {
+	// Host The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com, https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co, https://api.wandb.ai. Required for phoenix (your Phoenix Cloud space URL or self-hosted Phoenix) and mlflow (the tracking URI). Credentials are only ever sent to this host. Null resets it to the provider's public host. Changing the host of an integration that holds credentials needs every credential again, in this request.
+	Host        *string                 `json:"host,omitempty"`
+	Credentials *IntegrationCredentials `json:"credentials,omitempty"`
 }
 
 // UpdateSourceRequest Fields left out keep their value. Changes apply from the next sync; traces already synced stay (a full sync rebuilds the dataset with the new settings).

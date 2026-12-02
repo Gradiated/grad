@@ -143,7 +143,7 @@ export const TrainerJobSchema = z
       .nullable(),
     loggers: z.array(z.record(z.string(), z.unknown())).optional().openapi({
       description:
-        "Train jobs: the run's recipe.loggers with each workspace secret resolved to `api_key`. A logger whose secret is missing is left out (the plan warned).",
+        "Train jobs: the run's recipe.loggers with each integration resolved: `host` (W&B) or `tracking_uri` (MLflow), and its key as `api_key`. A logger whose integration was deleted or can't be read is left out.",
     }),
     eval: z
       .object({

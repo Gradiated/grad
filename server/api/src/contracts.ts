@@ -4,6 +4,7 @@ export * from "./contracts/datasets.js";
 export * from "./contracts/environments.js";
 export * from "./contracts/eval-report.js";
 export * from "./contracts/evals.js";
+export * from "./contracts/integrations.js";
 export * from "./contracts/keys.js";
 export * from "./contracts/media.js";
 export * from "./contracts/runs.js";

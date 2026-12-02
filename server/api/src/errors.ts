@@ -25,6 +25,8 @@ export class ApiError extends Error {
     readonly detail: string,
     /** Seconds for a Retry-After header (429s a client should simply retry). */
     readonly retryAfterS?: number,
+    /** Extra problem fields (`used_by`, `integrations`). */
+    readonly extra?: Record<string, unknown>,
   ) {
     super(detail);
     this.name = "ApiError";

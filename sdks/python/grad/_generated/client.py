@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from .._transport import Transport
 
-__all__ = ["GeneratedApiClient", "GradApiError", "LIST_API_KEYS_LIMIT_MAX", "LIST_ARTIFACTS_LIMIT_MAX", "LIST_ARTIFACT_IMPORTS_LIMIT_MAX", "LIST_DATASETS_LIMIT_MAX", "LIST_DATASET_RECORDS_LIMIT_MAX", "LIST_ENVIRONMENTS_LIMIT_MAX", "LIST_EVALS_LIMIT_MAX", "LIST_EVAL_FAILURES_LIMIT_MAX", "LIST_EVAL_OUTPUTS_LIMIT_MAX", "LIST_EVAL_RESULTS_LIMIT_MAX", "LIST_IMPORTS_LIMIT_MAX", "LIST_RUNS_LIMIT_MAX", "LIST_RUN_CHECKPOINTS_LIMIT_MAX", "LIST_RUN_EVENTS_LIMIT_MAX", "LIST_RUN_METRICS_LIMIT_MAX", "LIST_RUN_METRICS_MAX_POINTS_MAX", "LIST_SECRETS_LIMIT_MAX", "LIST_SOURCES_LIMIT_MAX", "LIST_TRAINERS_LIMIT_MAX", "LIST_TRAINER_OPS_LIMIT_MAX", "LIST_USAGE_LIMIT_MAX", "OPERATIONS", "SCHEMA_ENUMS", "SCHEMA_FIELDS"]
+__all__ = ["GeneratedApiClient", "GradApiError", "LIST_API_KEYS_LIMIT_MAX", "LIST_ARTIFACTS_LIMIT_MAX", "LIST_ARTIFACT_IMPORTS_LIMIT_MAX", "LIST_DATASETS_LIMIT_MAX", "LIST_DATASET_RECORDS_LIMIT_MAX", "LIST_ENVIRONMENTS_LIMIT_MAX", "LIST_EVALS_LIMIT_MAX", "LIST_EVAL_FAILURES_LIMIT_MAX", "LIST_EVAL_OUTPUTS_LIMIT_MAX", "LIST_EVAL_RESULTS_LIMIT_MAX", "LIST_IMPORTS_LIMIT_MAX", "LIST_INTEGRATIONS_LIMIT_MAX", "LIST_RUNS_LIMIT_MAX", "LIST_RUN_CHECKPOINTS_LIMIT_MAX", "LIST_RUN_EVENTS_LIMIT_MAX", "LIST_RUN_METRICS_LIMIT_MAX", "LIST_RUN_METRICS_MAX_POINTS_MAX", "LIST_SOURCES_LIMIT_MAX", "LIST_TRAINERS_LIMIT_MAX", "LIST_TRAINER_OPS_LIMIT_MAX", "LIST_USAGE_LIMIT_MAX", "OPERATIONS", "SCHEMA_ENUMS", "SCHEMA_FIELDS"]
 
 AdapterSpec: TypeAlias = "dict[str, Any]"
 
@@ -36,7 +36,7 @@ ApiKey = TypedDict(
     },
 )
 
-ApiKeyScope: TypeAlias = "Literal['admin', 'datasets:read', 'datasets:write', 'runs:read', 'runs:write', 'artifacts:read', 'artifacts:write', 'artifacts:pin', 'secrets:read', 'secrets:write', 'sources:read', 'sources:write', 'deployments:write', 'feedback:write', 'env:serve']"
+ApiKeyScope: TypeAlias = "Literal['admin', 'datasets:read', 'datasets:write', 'runs:read', 'runs:write', 'artifacts:read', 'artifacts:write', 'artifacts:pin', 'integrations:read', 'integrations:write', 'sources:read', 'sources:write', 'deployments:write', 'feedback:write', 'env:serve']"
 
 Artifact = TypedDict(
     "Artifact",
@@ -356,6 +356,16 @@ CreateImportRequest = TypedDict(
     {
         "source": "ImportSource",
         "connector": "NotRequired[Literal['auto', 'grad_trajectories', 'openai_chat', 'gradiated', 'otel', 'langfuse', 'posthog', 'braintrust', 'langsmith']]",
+    },
+)
+
+CreateIntegrationRequest = TypedDict(
+    "CreateIntegrationRequest",
+    {
+        "provider": "IntegrationProvider",
+        "name": "NotRequired[str]",
+        "host": "NotRequired[str]",
+        "credentials": "NotRequired[IntegrationCredentials]",
     },
 )
 
@@ -908,6 +918,48 @@ ImportanceSamplingLoss = TypedDict(
     },
 )
 
+Integration = TypedDict(
+    "Integration",
+    {
+        "id": "str",
+        "workspace_id": "str",
+        "name": "str",
+        "provider": "IntegrationProvider",
+        "host": "str",
+        "status": "IntegrationStatus",
+        "last_error": "str | None",
+        "last_checked_at": "str | None",
+        "used_by": "IntegrationUsage",
+        "created_at": "str",
+        "updated_at": "str",
+    },
+)
+
+IntegrationCredentials = TypedDict(
+    "IntegrationCredentials",
+    {
+        "public_key": "NotRequired[str]",
+        "secret_key": "NotRequired[str]",
+        "api_key": "NotRequired[str]",
+        "personal_api_key": "NotRequired[str]",
+        "token": "NotRequired[str]",
+    },
+)
+
+IntegrationProvider: TypeAlias = "Literal['langfuse', 'langsmith', 'braintrust', 'posthog', 'phoenix', 'huggingface', 'wandb', 'mlflow']"
+
+IntegrationStatus: TypeAlias = "Literal['ok', 'failing', 'untested']"
+
+IntegrationUsage = TypedDict(
+    "IntegrationUsage",
+    {
+        "count": "int",
+        "sources": "list[dict[str, Any]]",
+        "imports": "list[dict[str, Any]]",
+        "runs": "list[dict[str, Any]]",
+    },
+)
+
 InterruptionReason: TypeAlias = "Literal['lease_lost', 'compute_reclaimed', 'worker_error', 'oom']"
 
 JobKind: TypeAlias = "Literal['train', 'import', 'eval', 'trainer']"
@@ -1298,6 +1350,8 @@ Problem = TypedDict(
         "detail": "str",
         "code": "str",
         "request_id": "str",
+        "used_by": "NotRequired[IntegrationUsage]",
+        "integrations": "NotRequired[list[str]]",
     },
 )
 
@@ -1782,26 +1836,6 @@ ScoreDatasetRequest = TypedDict(
     },
 )
 
-Secret = TypedDict(
-    "Secret",
-    {
-        "name": "str",
-        "workspace_id": "str",
-        "allowed_hosts": "list[str]",
-        "created_at": "str",
-        "updated_at": "str",
-    },
-)
-
-SetSecretRequest = TypedDict(
-    "SetSecretRequest",
-    {
-        "name": "str",
-        "value": "str",
-        "allowed_hosts": "NotRequired[list[str]]",
-    },
-)
-
 SimpoLoss = TypedDict(
     "SimpoLoss",
     {
@@ -1911,8 +1945,7 @@ SourceProvider = TypedDict(
     "SourceProvider",
     {
         "kind": "str",
-        "host": "NotRequired[str | None]",
-        "secret": "NotRequired[str | None]",
+        "integration": "NotRequired[str]",
         "project": "NotRequired[str | None]",
         "filters": "NotRequired[dict[str, Any]]",
     },
@@ -2567,6 +2600,14 @@ UpdateCheckpointRequest = TypedDict(
     },
 )
 
+UpdateIntegrationRequest = TypedDict(
+    "UpdateIntegrationRequest",
+    {
+        "host": "NotRequired[str | None]",
+        "credentials": "NotRequired[IntegrationCredentials]",
+    },
+)
+
 UpdateSourceRequest = TypedDict(
     "UpdateSourceRequest",
     {
@@ -2800,6 +2841,14 @@ ListImportsResponse = TypedDict(
     },
 )
 
+ListIntegrationsResponse = TypedDict(
+    "ListIntegrationsResponse",
+    {
+        "data": "list[Integration]",
+        "next_cursor": "str | None",
+    },
+)
+
 ListRunCheckpointsResponse = TypedDict(
     "ListRunCheckpointsResponse",
     {
@@ -2812,14 +2861,6 @@ ListRunsResponse = TypedDict(
     "ListRunsResponse",
     {
         "data": "list[Run]",
-        "next_cursor": "str | None",
-    },
-)
-
-ListSecretsResponse = TypedDict(
-    "ListSecretsResponse",
-    {
-        "data": "list[Secret]",
         "next_cursor": "str | None",
     },
 )
@@ -2896,6 +2937,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateDatasetRequest": frozenset({"metadata", "name"}),
     "CreateEnvironmentRequest": frozenset({"bundle_tar_gz_b64", "default_spec", "format", "name", "upload_id", "version"}),
     "CreateImportRequest": frozenset({"connector", "source"}),
+    "CreateIntegrationRequest": frozenset({"credentials", "host", "name", "provider"}),
     "CreateSourceRequest": frozenset({"max_records_per_day", "max_records_per_sync", "provider", "sample_rate", "schedule", "version_interval"}),
     "CreateTrainerEndpointTokenRequest": frozenset({"preserve_thinking", "snapshot_seq", "thinking", "ttl_s"}),
     "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "checkpoint_ttl_s", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "mode", "model", "name", "snapshot_ttl_s", "total_steps"}),
@@ -2931,6 +2973,9 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "HfColumnMapping": frozenset({"answer", "chosen", "completion", "expected_output", "group_id", "id", "input", "label", "messages", "negatives", "output", "positive", "prompt", "query", "rejected", "scores", "session_id", "system", "tools"}),
     "ImportJob": frozenset({"attempt", "connector", "created_at", "dataset", "dataset_version", "detected_scores", "drop_reasons", "dropped_count", "error", "id", "imported_count", "source", "status", "updated_at", "workspace_id"}),
     "ImportanceSamplingLoss": frozenset({"scale", "type"}),
+    "Integration": frozenset({"created_at", "host", "id", "last_checked_at", "last_error", "name", "provider", "status", "updated_at", "used_by", "workspace_id"}),
+    "IntegrationCredentials": frozenset({"api_key", "personal_api_key", "public_key", "secret_key", "token"}),
+    "IntegrationUsage": frozenset({"count", "imports", "runs", "sources"}),
     "KlAnchorLoss": frozenset({"beta", "mode", "scale", "type"}),
     "KtoLoss": frozenset({"beta", "desirable_weight", "scale", "type", "undesirable_weight"}),
     "LinearLoss": frozenset({"scale", "type"}),
@@ -2963,7 +3008,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PostTrainerEvalScoresRequest": frozenset({"attempt", "calls", "scores", "worker_id"}),
     "PostTrainerEvalScoresResponse": frozenset({"accepted", "should_stop"}),
     "PpoLoss": frozenset({"clip_high", "clip_low", "scale", "type"}),
-    "Problem": frozenset({"code", "detail", "request_id", "status", "title", "type"}),
+    "Problem": frozenset({"code", "detail", "integrations", "request_id", "status", "title", "type", "used_by"}),
     "PromoteCheckpointRequest": frozenset({"name"}),
     "PushDatasetRequest": frozenset({"format", "metadata", "records", "upload_id"}),
     "RecipeEval": frozenset({"dataset", "limit", "name", "rubric", "version"}),
@@ -2998,8 +3043,6 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "SaveStateRequest": frozenset({"metadata", "name", "seq", "ttl_s"}),
     "SaveStateResult": frozenset({"checkpoint", "type"}),
     "ScoreDatasetRequest": frozenset({"limit", "name", "rubric", "version"}),
-    "Secret": frozenset({"allowed_hosts", "created_at", "name", "updated_at", "workspace_id"}),
-    "SetSecretRequest": frozenset({"allowed_hosts", "name", "value"}),
     "SimpoLoss": frozenset({"beta", "gamma", "scale", "type"}),
     "Snapshot": frozenset({"created_at", "last_sample_at", "released_at", "seq", "status", "step", "trainer_id"}),
     "SnapshotRequest": frozenset({"seq"}),
@@ -3008,7 +3051,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "Source": frozenset({"consecutive_failures", "created_at", "dataset", "id", "last_error", "last_error_at", "last_sync", "last_synced_at", "max_records_per_day", "max_records_per_sync", "next_sync_at", "paused_reason", "pending_full", "pending_records", "provider", "records_today", "sample_rate", "schedule", "status", "updated_at", "version_interval", "workspace_id"}),
     "SourcePageRequest": frozenset({"attempt", "cursor", "worker_id"}),
     "SourcePageResponse": frozenset({"cursor", "has_more", "records"}),
-    "SourceProvider": frozenset({"filters", "host", "kind", "project", "secret"}),
+    "SourceProvider": frozenset({"filters", "integration", "kind", "project"}),
     "SourceSync": frozenset({"created_at", "dataset_version", "error", "finished_at", "full", "import_id", "status"}),
     "SplitSpec": frozenset({"eval_fraction", "seed", "strategy"}),
     "StableReinforceLoss": frozenset({"clip_high", "clip_low", "kl_coef", "scale", "type"}),
@@ -3061,6 +3104,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrajectoryInput": frozenset({"features", "media", "messages", "payload", "tools"}),
     "TrajectoryOutput": frozenset({"payload", "turns"}),
     "UpdateCheckpointRequest": frozenset({"metadata", "ttl_s"}),
+    "UpdateIntegrationRequest": frozenset({"credentials", "host"}),
     "UpdateSourceRequest": frozenset({"filters", "max_records_per_day", "max_records_per_sync", "sample_rate", "schedule", "version_interval"}),
     "UploadMediaRequest": frozenset({"data", "kind", "mime"}),
     "UploadTicket": frozenset({"expires_at", "headers", "method", "upload_id", "url"}),
@@ -3077,7 +3121,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
 """Property names of every object schema (for client-side typo checks)."""
 
 SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
-    "ApiKeyScope": ("admin", "datasets:read", "datasets:write", "runs:read", "runs:write", "artifacts:read", "artifacts:write", "artifacts:pin", "secrets:read", "secrets:write", "sources:read", "sources:write", "deployments:write", "feedback:write", "env:serve",),
+    "ApiKeyScope": ("admin", "datasets:read", "datasets:write", "runs:read", "runs:write", "artifacts:read", "artifacts:write", "artifacts:pin", "integrations:read", "integrations:write", "sources:read", "sources:write", "deployments:write", "feedback:write", "env:serve",),
     "ArtifactFormat": ("peft_lora", "merged_safetensors", "prefix_kv", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle", "reference",),
     "ArtifactImportStatus": ("queued", "running", "completed", "failed",),
     "CheckpointFormat": ("peft_lora", "merged_safetensors", "prefix_kv", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle", "reference", "trainer_state",),
@@ -3088,6 +3132,8 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "EvalStatus": ("queued", "running", "awaiting_outputs", "awaiting_scores", "completed", "failed", "cancelled",),
     "ImportStatus": ("queued", "running", "completed", "failed",),
     "ImportableArtifactFormat": ("peft_lora", "merged_safetensors", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle",),
+    "IntegrationProvider": ("langfuse", "langsmith", "braintrust", "posthog", "phoenix", "huggingface", "wandb", "mlflow",),
+    "IntegrationStatus": ("ok", "failing", "untested",),
     "InterruptionReason": ("lease_lost", "compute_reclaimed", "worker_error", "oom",),
     "JobKind": ("train", "import", "eval", "trainer",),
     "MediaKind": ("image", "audio",),
@@ -3123,13 +3169,14 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "create_dataset_source": ("POST", "/v1/datasets/{name}/sources"),
     "create_environment": ("POST", "/v1/environments"),
     "create_eval": ("POST", "/v1/evals"),
+    "create_integration": ("POST", "/v1/integrations"),
     "create_run": ("POST", "/v1/runs"),
     "create_trainer": ("POST", "/v1/trainers"),
     "create_trainer_endpoint_token": ("POST", "/v1/trainers/{id}/endpoint-tokens"),
     "create_upload": ("POST", "/v1/uploads"),
     "delete_dataset": ("DELETE", "/v1/datasets/{name}"),
     "delete_environment": ("DELETE", "/v1/environments/{id}"),
-    "delete_secret": ("DELETE", "/v1/secrets/{name}"),
+    "delete_integration": ("DELETE", "/v1/integrations/{name}"),
     "delete_source": ("DELETE", "/v1/sources/{id}"),
     "delete_trainer_session": ("DELETE", "/v1/trainers/{id}/sessions/{session_id}"),
     "download_artifact": ("GET", "/v1/artifacts/{id}/download"),
@@ -3143,9 +3190,9 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "get_environment": ("GET", "/v1/environments/{id}"),
     "get_eval": ("GET", "/v1/evals/{id}"),
     "get_import": ("GET", "/v1/imports/{id}"),
+    "get_integration": ("GET", "/v1/integrations/{name}"),
     "get_media": ("GET", "/v1/media/{id}"),
     "get_run": ("GET", "/v1/runs/{id}"),
-    "get_secret": ("GET", "/v1/secrets/{name}"),
     "get_source": ("GET", "/v1/sources/{id}"),
     "get_trainer": ("GET", "/v1/trainers/{id}"),
     "get_trainer_op": ("GET", "/v1/trainers/{id}/ops/{op_id}"),
@@ -3163,11 +3210,11 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "list_eval_results": ("GET", "/v1/evals/{id}/results"),
     "list_evals": ("GET", "/v1/evals"),
     "list_imports": ("GET", "/v1/imports"),
+    "list_integrations": ("GET", "/v1/integrations"),
     "list_run_checkpoints": ("GET", "/v1/runs/{id}/checkpoints"),
     "list_run_events": ("GET", "/v1/runs/{id}/events"),
     "list_run_metrics": ("GET", "/v1/runs/{id}/metrics"),
     "list_runs": ("GET", "/v1/runs"),
-    "list_secrets": ("GET", "/v1/secrets"),
     "list_sources": ("GET", "/v1/sources"),
     "list_trainer_ops": ("GET", "/v1/trainers/{id}/ops"),
     "list_trainer_session_trajectories": ("GET", "/v1/trainers/{id}/sessions"),
@@ -3187,9 +3234,9 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "revoke_api_key": ("DELETE", "/v1/keys/{id}"),
     "sample_trainer_snapshot": ("POST", "/v1/trainers/{id}/snapshots/{seq}/sample"),
     "score_dataset": ("POST", "/v1/datasets/{name}/score"),
-    "set_secret": ("POST", "/v1/secrets"),
     "stream_trainer_op": ("GET", "/v1/trainers/{id}/ops/{op_id}/stream"),
     "sync_source": ("POST", "/v1/sources/{id}/sync"),
+    "test_integration": ("POST", "/v1/integrations/{name}/test"),
     "trainer_export": ("POST", "/v1/trainers/{id}/export"),
     "trainer_forward": ("POST", "/v1/trainers/{id}/forward"),
     "trainer_forward_backward": ("POST", "/v1/trainers/{id}/forward_backward"),
@@ -3199,6 +3246,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "trainer_save_state": ("POST", "/v1/trainers/{id}/save_state"),
     "trainer_snapshot": ("POST", "/v1/trainers/{id}/snapshot"),
     "update_checkpoint": ("PATCH", "/v1/checkpoints/{id}"),
+    "update_integration": ("PATCH", "/v1/integrations/{name}"),
     "update_source": ("PATCH", "/v1/sources/{id}"),
     "upload_media": ("POST", "/v1/media"),
     "wait_trainer_ops": ("POST", "/v1/trainers/{id}/ops/wait"),
@@ -3218,12 +3266,12 @@ LIST_EVAL_OUTPUTS_LIMIT_MAX = 200
 LIST_EVAL_RESULTS_LIMIT_MAX = 200
 LIST_EVALS_LIMIT_MAX = 200
 LIST_IMPORTS_LIMIT_MAX = 200
+LIST_INTEGRATIONS_LIMIT_MAX = 200
 LIST_RUN_CHECKPOINTS_LIMIT_MAX = 200
 LIST_RUN_EVENTS_LIMIT_MAX = 5000
 LIST_RUN_METRICS_LIMIT_MAX = 5000
 LIST_RUN_METRICS_MAX_POINTS_MAX = 5000
 LIST_RUNS_LIMIT_MAX = 200
-LIST_SECRETS_LIMIT_MAX = 200
 LIST_SOURCES_LIMIT_MAX = 200
 LIST_TRAINER_OPS_LIMIT_MAX = 200
 LIST_TRAINERS_LIMIT_MAX = 200
@@ -3288,6 +3336,10 @@ class GeneratedApiClient:
         """Queue an evaluation across models on a pinned dataset version (executed by the server)."""
         return cast("EvalRun", self._t.request("POST", "/v1/evals", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
+    def create_integration(self, body: CreateIntegrationRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Integration:
+        """Connect a provider (credentials are write-only)."""
+        return cast("Integration", self._t.request("POST", "/v1/integrations", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
     def create_run(self, body: PlanRunRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Run:
         """Create and enqueue a training run (pins the dataset version)."""
         return cast("Run", self._t.request("POST", "/v1/runs", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
@@ -3312,9 +3364,9 @@ class GeneratedApiClient:
         """Soft-delete a registered environment."""
         return cast("DeleteEnvironmentResponse", self._t.request("DELETE", f"/v1/environments/{quote_path_param(id, 'id')}", timeout=timeout))
 
-    def delete_secret(self, name: str, *, timeout: float | None = None) -> Any:
-        """Delete a secret (409 while a source uses it)."""
-        return self._t.request("DELETE", f"/v1/secrets/{quote_path_param(name, 'name')}", timeout=timeout)
+    def delete_integration(self, name: str, *, timeout: float | None = None) -> Any:
+        """Delete an integration (409 integration_in_use, with `used_by`, while anything uses it)."""
+        return self._t.request("DELETE", f"/v1/integrations/{quote_path_param(name, 'name')}", timeout=timeout)
 
     def delete_source(self, id: str, *, timeout: float | None = None) -> Any:
         """Remove a source (its dataset and versions stay)."""
@@ -3368,6 +3420,10 @@ class GeneratedApiClient:
         """Get a dataset import job."""
         return cast("ImportJob", self._t.request("GET", f"/v1/imports/{quote_path_param(id, 'id')}", timeout=timeout))
 
+    def get_integration(self, name: str, *, timeout: float | None = None) -> Integration:
+        """Get an integration (never its credentials)."""
+        return cast("Integration", self._t.request("GET", f"/v1/integrations/{quote_path_param(name, 'name')}", timeout=timeout))
+
     def get_media(self, id: str, *, timeout: float | None = None) -> MediaObject:
         """Get metadata for an uploaded media blob."""
         return cast("MediaObject", self._t.request("GET", f"/v1/media/{quote_path_param(id, 'id')}", timeout=timeout))
@@ -3375,10 +3431,6 @@ class GeneratedApiClient:
     def get_run(self, id: str, *, timeout: float | None = None) -> Run:
         """Get a training run."""
         return cast("Run", self._t.request("GET", f"/v1/runs/{quote_path_param(id, 'id')}", timeout=timeout))
-
-    def get_secret(self, name: str, *, timeout: float | None = None) -> Secret:
-        """Get a secret's metadata (never the value)."""
-        return cast("Secret", self._t.request("GET", f"/v1/secrets/{quote_path_param(name, 'name')}", timeout=timeout))
 
     def get_source(self, id: str, *, timeout: float | None = None) -> Source:
         """Get a source and its latest sync."""
@@ -3448,6 +3500,10 @@ class GeneratedApiClient:
         """List dataset import jobs (newest first)."""
         return cast("ListImportsResponse", self._t.request("GET", "/v1/imports", query={"limit": limit, "cursor": cursor, "status": status, "dataset": dataset}, timeout=timeout))
 
+    def list_integrations(self, *, limit: int | None = None, cursor: str | None = None, provider: Literal['langfuse', 'langsmith', 'braintrust', 'posthog', 'phoenix', 'huggingface', 'wandb', 'mlflow'] | None = None, timeout: float | None = None) -> ListIntegrationsResponse:
+        """List integrations."""
+        return cast("ListIntegrationsResponse", self._t.request("GET", "/v1/integrations", query={"limit": limit, "cursor": cursor, "provider": provider}, timeout=timeout))
+
     def list_run_checkpoints(self, id: str, *, limit: int | None = None, cursor: str | None = None, timeout: float | None = None) -> ListRunCheckpointsResponse:
         """List unexpired checkpoints of a run (best and final never expire)."""
         return cast("ListRunCheckpointsResponse", self._t.request("GET", f"/v1/runs/{quote_path_param(id, 'id')}/checkpoints", query={"limit": limit, "cursor": cursor}, timeout=timeout))
@@ -3468,10 +3524,6 @@ class GeneratedApiClient:
     def list_runs(self, *, limit: int | None = None, cursor: str | None = None, status: str | None = None, q: str | None = None, timeout: float | None = None) -> ListRunsResponse:
         """List training runs (newest first)."""
         return cast("ListRunsResponse", self._t.request("GET", "/v1/runs", query={"limit": limit, "cursor": cursor, "status": status, "q": q}, timeout=timeout))
-
-    def list_secrets(self, *, limit: int | None = None, cursor: str | None = None, timeout: float | None = None) -> ListSecretsResponse:
-        """List workspace secrets (names and metadata only)."""
-        return cast("ListSecretsResponse", self._t.request("GET", "/v1/secrets", query={"limit": limit, "cursor": cursor}, timeout=timeout))
 
     def list_sources(self, *, limit: int | None = None, cursor: str | None = None, dataset: str | None = None, timeout: float | None = None) -> ListSourcesResponse:
         """List sources (newest first), optionally for one dataset."""
@@ -3549,10 +3601,6 @@ class GeneratedApiClient:
         """Score a dataset's records with a rubric (async; the scores become the next version)."""
         return cast("EvalRun", self._t.request("POST", f"/v1/datasets/{quote_path_param(name, 'name')}/score", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
-    def set_secret(self, body: SetSecretRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Secret:
-        """Create or replace a workspace secret (the value is write-only)."""
-        return cast("Secret", self._t.request("POST", "/v1/secrets", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
-
     def stream_trainer_op(self, id: str, op_id: str, *, timeout: float | None = None) -> Any:
         """Stream incremental token deltas of a sample op as Server-Sent Events."""
         return self._t.request("GET", f"/v1/trainers/{quote_path_param(id, 'id')}/ops/{quote_path_param(op_id, 'op_id')}/stream", timeout=timeout)
@@ -3565,6 +3613,10 @@ class GeneratedApiClient:
     def sync_source(self, id: str, body: SyncSourceRequest | Mapping[str, Any] | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> ImportJob:
         """Sync now: queue an import of new traces and scores (returns the running one if a sync is in progress)."""
         return cast("ImportJob", self._t.request("POST", f"/v1/sources/{quote_path_param(id, 'id')}/sync", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def test_integration(self, name: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> Integration:
+        """Test the connection: one cheap authenticated call to the provider; updates status."""
+        return cast("Integration", self._t.request("POST", f"/v1/integrations/{quote_path_param(name, 'name')}/test", headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def trainer_export(self, id: str, body: TrainerExportRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
         """Release the current adapter as a peft_lora artifact."""
@@ -3601,6 +3653,10 @@ class GeneratedApiClient:
     def update_checkpoint(self, id: str, body: UpdateCheckpointRequest | Mapping[str, Any], *, timeout: float | None = None) -> Checkpoint:
         """Update an active checkpoint's TTL and/or user metadata."""
         return cast("Checkpoint", self._t.request("PATCH", f"/v1/checkpoints/{quote_path_param(id, 'id')}", json_body=body, timeout=timeout))
+
+    def update_integration(self, name: str, body: UpdateIntegrationRequest | Mapping[str, Any], *, timeout: float | None = None) -> Integration:
+        """Rotate credentials or change the host (resumes paused sources that use it)."""
+        return cast("Integration", self._t.request("PATCH", f"/v1/integrations/{quote_path_param(name, 'name')}", json_body=body, timeout=timeout))
 
     def update_source(self, id: str, body: UpdateSourceRequest | Mapping[str, Any], *, timeout: float | None = None) -> Source:
         """Change a source's filters, sampling, record caps or schedule (from its next sync)."""
