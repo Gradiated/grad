@@ -59,7 +59,8 @@ if ! command -v node >/dev/null || [[ "$(node --version)" != v22* ]]; then
   curl -fsSL https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.xz -o "$TMPDIR/node.tar.xz"
   sudo mkdir -p /usr/local/node && sudo tar -xJf "$TMPDIR/node.tar.xz" -C /usr/local/node --strip-components=1
 fi
-command -v pnpm >/dev/null || sudo env PATH="$PATH" corepack enable pnpm
+# The pnpm mise.toml pins (a newer one refuses esbuild's build script).
+PNPM=(env COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm@10.34.5)
 command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 command -v aws >/dev/null || uv tool install -q awscli
 
@@ -72,7 +73,7 @@ case "$COMMIT" in
 esac
 SHA=$(git -C "$SRC" rev-parse --short HEAD)
 log "grad $SHA"
-(cd "$SRC/server/api" && pnpm install --frozen-lockfile --silent)
+(cd "$SRC/server/api" && "${PNPM[@]}" install --frozen-lockfile --silent)
 if [ ! -x "$DATA_DIR/venv/bin/python" ]; then uv venv -q -p 3.13 "$DATA_DIR/venv"; fi
 uv pip install -q -p "$DATA_DIR/venv/bin/python" -r "$SRC/server/trainer/requirements-cpu.lock"
 PY="$DATA_DIR/venv/bin/python"
