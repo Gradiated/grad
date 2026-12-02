@@ -6,25 +6,29 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 [Semantic Versioning](https://semver.org/); until 1.0, a minor release may break the API.
 
 ## Unreleased
+Cloud mode always keeps integrations in the main API, and integration statuses take the main API's vocabulary. One additive migration (0027) renames the stored statuses.
+
+- **Integration `status` is `pending`, `active` or `failing` (breaking).** `untested` becomes `pending`, and `ok` becomes `active`. This covers the API, all four SDKs, the CLI and the web UI. Migration 0027 rewrites grad's stored values and keeps the old ones valid while the previous release still runs.
+- **Cloud mode (`AUTH_MODE=cloud`) always uses the main API's integrations.** `GRAD_CLOUD_INTEGRATIONS` and the boot-time move of grad's own integrations are gone. On Cloud, grad ignores rows in its `grad_integrations` table and logs `N local integrations are ignored in Cloud mode` once at boot. Without `CLOUD_INTERNAL_API_URL` and `CLOUD_SERVICE_TOKEN`, integrations answer `503 integrations_unavailable`.
+- **`allowed_hosts` is gone from the Cloud contract**, in records, creates and patches. A credential only ever goes to its integration's `host`. Integration ids are opaque: `int_…` self-hosted, UUIDs on Cloud.
 
 ## [0.2.0-alpha.15] - 2026-12-02
-Gradiated Cloud integrations follow the main API's contract (record versions, 409 `integration_changed`, https-only hosts, complete credential sets). Zero new database migrations. On the switch to `GRAD_CLOUD_INTEGRATIONS`, an integration the main API can't take (incomplete credentials or a plain-http host) is logged as `integration not moved to Cloud` and stays in grad's database with what it has: reconnect it in the console, then delete grad's copy.
+Gradiated Cloud integrations follow the main API's contract (record versions, 409 `integration_changed`, https-only hosts, complete credential sets). Zero new database migrations.
 
-- **Cloud integrations follow the main API's contract.** Everything below is inert while `GRAD_CLOUD_INTEGRATIONS` is off, except https-only hosts: in Cloud mode (`blockPrivateUrls`), an integration host must be https whichever side stores it, both when it's set and when a credential is sent.
+- **Cloud integrations follow the main API's contract.** In Cloud mode (`blockPrivateUrls`), an integration host must be https whichever side stores it, both when it's set and when a credential is sent.
   - Updates send back the record `version` they were based on. A change in between is `409 integration_changed`: grad re-probes a connection test up to three times and returns the conflict for an update.
   - Host changes always carry credentials, and test results carry `last_checked_at`.
   - Integration hosts must be https on Cloud, both on input and at send time.
-  - The move to Cloud reports, and doesn't move, an integration with incomplete credentials or a plain-http host.
 
 ## [0.2.0-alpha.14] - 2026-12-02
-Integrations replace workspace secrets across the API, SDKs, CLI and web UI. One additive migration (0026) turns referenced secrets into integrations; a secret's credentials carry over only to hosts it was allowed to reach. Roll forward only: a release before 0026 can't read integration credentials set after it. Gradiated Cloud keeps grad's own store until `GRAD_CLOUD_INTEGRATIONS` is switched on (see docs/CLOUD_MODE.md, Integrations: not a rolling update).
+Integrations replace workspace secrets across the API, SDKs, CLI and web UI. One additive migration (0026) turns referenced secrets into integrations; a secret's credentials carry over only to hosts it was allowed to reach. Roll forward only: a release before 0026 can't read integration credentials set after it.
 
 - **Integrations replace workspace secrets (breaking):**
-  - Added `/v1/integrations` (create, list, get, update, delete, test): account-level connections to Langfuse, LangSmith, Braintrust, PostHog, Phoenix, Hugging Face, W&B and MLflow with typed, write-only credentials (Langfuse `public_key` + `secret_key`, never `PK:SK`), a server-derived host binding, a connection `status` (`ok`, `failing`, `untested`) and `used_by`. Deleting one in use is `409 integration_in_use` with `used_by`.
+  - Added `/v1/integrations` (create, list, get, update, delete, test): account-level connections to Langfuse, LangSmith, Braintrust, PostHog, Phoenix, Hugging Face, W&B and MLflow with typed, write-only credentials (Langfuse `public_key` + `secret_key`, never `PK:SK`), a server-derived host binding, a connection `status` and `used_by`. Deleting one in use is `409 integration_in_use` with `used_by`.
   - Sources, Hugging Face dataset and artifact imports, and W&B/MLflow loggers take `integration` instead of `secret`; it may be left out when the workspace has exactly one integration of that provider (`422 integration_ambiguous` lists several). Source providers and loggers lose `host`, `secret` and `tracking_uri` (they live on the integration). Rotating an integration's credentials resumes its paused sources.
   - Removed `/v1/secrets`, `grad secrets`, the SDKs' `secrets` resources (`SecretRef`, `SecretLike`, `secretName`) and `allowed_hosts`. The `secrets:read`/`secrets:write` scopes are now `integrations:read`/`integrations:write`.
   - CLI: `grad integrations add|list|get|test|update|rm` (hidden prompts, stdin or `--from-env` with each provider's own variables; `add` tests the connection) and `grad sources add DATASET --from INTEGRATION`.
-  - The migration turns every referenced workspace secret into an integration and rewrites the references; unreferenced secrets are reported, not guessed. On Gradiated Cloud (`GRAD_CLOUD_INTEGRATIONS=true`), integrations live in the main API and grad keeps no credentials.
+  - The migration turns every referenced workspace secret into an integration and rewrites the references; unreferenced secrets are reported, not guessed. On Gradiated Cloud, integrations live in the main API and grad keeps no credentials.
   - The web UI's Settings page manages integrations (test, rotate, delete while unused) instead of secrets.
 
 ## [0.2.0-alpha.13] - 2026-12-02

@@ -94,9 +94,9 @@ class LangfuseSyncLiveTests(_SourcesLive):
             host=str(self.stack.info["langfuse_url"]),
             credentials={"public_key": public, "secret_key": private},
         )
-        self.assertEqual((integration.name, integration.status), ("langfuse-prod", "untested"))
+        self.assertEqual((integration.name, integration.status), ("langfuse-prod", "pending"))
         # The connection test authenticates against the fake Langfuse.
-        self.assertEqual(integration.test().status, "ok")
+        self.assertEqual(integration.test().status, "active")
         self.assertNotIn(private, json.dumps([i.raw for i in client.integrations.list()]))
 
         self.control("traces", [_trace(1, 90), _trace(2, 80), _trace(3, 70)])

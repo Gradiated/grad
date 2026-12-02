@@ -25,12 +25,12 @@ def problem(status: int, code: str, detail: str = "nope", **extra: object) -> di
 
 class IntegrationsTests(unittest.TestCase):
     def test_create_test_rotate_list_delete(self) -> None:
-        untested = {**INTEGRATION, "status": "untested", "last_error": None, "last_checked_at": None}
+        pending = {**INTEGRATION, "status": "pending", "last_error": None, "last_checked_at": None}
         client, sender, _ = make_client(
             {
-                "POST /v1/integrations": json_reply(untested, 201),
-                "POST /v1/integrations/langfuse-prod/test": json_reply({**INTEGRATION, "status": "ok", "last_error": None}),
-                "PATCH /v1/integrations/langfuse-prod": json_reply(untested),
+                "POST /v1/integrations": json_reply(pending, 201),
+                "POST /v1/integrations/langfuse-prod/test": json_reply({**INTEGRATION, "status": "active", "last_error": None}),
+                "PATCH /v1/integrations/langfuse-prod": json_reply(pending),
                 "GET /v1/integrations/langfuse-prod": json_reply(INTEGRATION),
                 "GET /v1/integrations": json_reply({"data": [INTEGRATION], "next_cursor": None}),
                 "DELETE /v1/integrations/langfuse-prod": json_reply(None, 204),
@@ -43,7 +43,7 @@ class IntegrationsTests(unittest.TestCase):
             credentials={"public_key": "pk-lf-fake", "secret_key": "sk-lf-fake"},
         )
         self.assertIsInstance(lf, grad.Integration)
-        self.assertEqual((str(lf), lf.provider, lf.status), ("langfuse-prod", "langfuse", "untested"))
+        self.assertEqual((str(lf), lf.provider, lf.status), ("langfuse-prod", "langfuse", "pending"))
         self.assertEqual(
             sender.sent[-1].json,
             {"provider": "langfuse", "name": "langfuse-prod", "host": "https://cloud.langfuse.com", "credentials": {"public_key": "pk-lf-fake", "secret_key": "sk-lf-fake"}},
@@ -51,17 +51,17 @@ class IntegrationsTests(unittest.TestCase):
         self.assertNotIn("sk-lf-fake", json.dumps(lf.raw) + repr(lf))
 
         self.assertIs(lf.test(), lf)
-        self.assertEqual(lf.status, "ok")
+        self.assertEqual(lf.status, "active")
         # Rotation sends only the fields given; the rest keep their value server-side.
         client.integrations.update("langfuse-prod", credentials={"secret_key": "sk-lf-new"})
         self.assertEqual(sender.sent[-1].json, {"credentials": {"secret_key": "sk-lf-new"}})
         self.assertIs(lf.update(host=None), lf)
         self.assertEqual(sender.sent[-1].json, {"host": None})
-        self.assertEqual(lf.status, "untested")
+        self.assertEqual(lf.status, "pending")
 
         got = client.integrations.get(lf)
         self.assertEqual((got.used_by.count, got.used_by.sources[0]["dataset"], got.last_error), (2, "support-prod", "langfuse: 401 Unauthorized"))
-        self.assertEqual(client.integrations.test("langfuse-prod").status, "ok")
+        self.assertEqual(client.integrations.test("langfuse-prod").status, "active")
         self.assertIs(lf.refresh(), lf)
         self.assertEqual([i.name for i in client.integrations.list(provider="langfuse")], ["langfuse-prod"])
         self.assertEqual(sender.sent[-1].query, {"provider": ["langfuse"]})

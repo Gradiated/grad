@@ -189,7 +189,7 @@ describe("Settings page", () => {
           name: parsed.name ?? parsed.provider,
           provider: parsed.provider,
           host: "https://cloud.langfuse.com",
-          status: "untested",
+          status: "pending",
           last_error: null,
           last_checked_at: null,
           used_by: { count: 0, sources: [], imports: [], runs: [] },
@@ -201,12 +201,12 @@ describe("Settings page", () => {
       },
       "POST /v1/integrations/:name/test": ({ url }: { url: URL }) => {
         const item = store.find((i) => i.name === byName(url, -2)) as Record<string, unknown>;
-        Object.assign(item, { status: "ok", last_error: null, last_checked_at: new Date().toISOString() });
+        Object.assign(item, { status: "active", last_error: null, last_checked_at: new Date().toISOString() });
         return json(item);
       },
       "PATCH /v1/integrations/:name": ({ url }: { url: URL }) => {
         const item = store.find((i) => i.name === byName(url)) as Record<string, unknown>;
-        Object.assign(item, { status: "untested" });
+        Object.assign(item, { status: "pending" });
         return json(item);
       },
       "DELETE /v1/integrations/:name": ({ url }: { url: URL }) => {

@@ -27,7 +27,7 @@ import {
  * 0026: workspace secrets that sources, HF imports and run loggers reference
  * become integrations, and the references point at them.
  */
-describe("migration 0026: workspace secrets become integrations", () => {
+describe("migrations 0026 and 0027: workspace secrets become integrations", () => {
   const schema = freshSchemaName();
   const url = postgresUrl();
   const cipher = createSecretsCipher({
@@ -243,7 +243,7 @@ describe("migration 0026: workspace secrets become integrations", () => {
       c.on("notice", (n) => notices.push(n.message ?? "")),
     );
     try {
-      expect(await migrate(after, { schema })).toEqual(["0026"]);
+      expect(await migrate(after, { schema })).toEqual(["0026", "0027"]);
     } finally {
       await after.end();
     }
@@ -281,20 +281,20 @@ describe("migration 0026: workspace secrets become integrations", () => {
     expect(
       a.map((i) => [i.name, i.provider, i.host, i.secret_name, i.status]),
     ).toEqual([
-      ["hf", "huggingface", "https://huggingface.co", "hf", "untested"],
+      ["hf", "huggingface", "https://huggingface.co", "hf", "pending"],
       [
         "langfuse-prod",
         "langfuse",
         "https://cloud.langfuse.com",
         "langfuse-prod",
-        "untested",
+        "pending",
       ],
       [
         "langfuse-prod-2",
         "langfuse",
         "https://lf.example.com",
         "langfuse-prod",
-        "untested",
+        "pending",
       ],
       [
         "langfuse-prod-3",
@@ -310,17 +310,17 @@ describe("migration 0026: workspace secrets become integrations", () => {
         null,
         "failing",
       ],
-      ["mlflow", "mlflow", "https://mlflow.example.com", null, "untested"],
-      ["phoenix", "phoenix", "https://phoenix.example.com", null, "untested"],
-      ["shared", "huggingface", "https://huggingface.co", "shared", "untested"],
+      ["mlflow", "mlflow", "https://mlflow.example.com", null, "pending"],
+      ["phoenix", "phoenix", "https://phoenix.example.com", null, "pending"],
+      ["shared", "huggingface", "https://huggingface.co", "shared", "pending"],
       [
         "shared-langsmith",
         "langsmith",
         "https://api.smith.langchain.com",
         "shared",
-        "untested",
+        "pending",
       ],
-      ["wandb-key", "wandb", "https://api.wandb.ai", "wandb-key", "untested"],
+      ["wandb-key", "wandb", "https://api.wandb.ai", "wandb-key", "pending"],
     ]);
     expect(a.every((i) => /^int_[0-9a-f]{24}$/.test(i.id))).toBe(true);
     expect(a.find((i) => i.name === "missing-secret")?.last_error).toMatch(
@@ -497,5 +497,71 @@ describe("migration 0026: workspace secrets become integrations", () => {
       ["key_1", ["integrations:read", "runs:read"]],
       ["key_2", ["integrations:read", "integrations:write"]],
     ]);
+  });
+});
+
+/** 0027: statuses take the main API's vocabulary, and the old ones still fit. */
+describe("migration 0027: integration statuses", () => {
+  it("renames untested to pending and ok to active, keeping failing", async () => {
+    const schema = freshSchemaName();
+    const url = postgresUrl();
+    const all = await loadMigrations();
+    const dir = await mkdtemp(path.join(tmpdir(), "grad-0027-"));
+    for (const m of all.filter((m) => m.version < "0027")) {
+      await copyFile(
+        path.join(defaultMigrationsDir(), m.name),
+        path.join(dir, m.name),
+      );
+    }
+    const pool = new pg.Pool({ connectionString: url, max: 1 });
+    try {
+      await migrate(pool, { schema, dir });
+      for (const [id, status] of [
+        ["int_1", "untested"],
+        ["int_2", "ok"],
+        ["int_3", "failing"],
+      ]) {
+        await pool.query(
+          `INSERT INTO "${schema}".grad_integrations (id, workspace_id, name, provider, host, status, created_at, updated_at)
+           VALUES ($1, 'ws', $1, 'wandb', 'https://api.wandb.ai', $2, now(), now())`,
+          [id, status],
+        );
+      }
+      expect(await migrate(pool, { schema })).toEqual(["0027"]);
+      const rows = await pool.query<{ id: string; status: string }>(
+        `SELECT id, status FROM "${schema}".grad_integrations ORDER BY id`,
+      );
+      expect(rows.rows.map((r) => [r.id, r.status])).toEqual([
+        ["int_1", "pending"],
+        ["int_2", "active"],
+        ["int_3", "failing"],
+      ]);
+      // The release still serving during the upgrade may write the old
+      // values; new rows default to pending.
+      await pool.query(
+        `INSERT INTO "${schema}".grad_integrations (id, workspace_id, name, provider, host, status, created_at, updated_at)
+         VALUES ('int_4', 'ws', 'old', 'wandb', 'https://api.wandb.ai', 'ok', now(), now())`,
+      );
+      await pool.query(
+        `INSERT INTO "${schema}".grad_integrations (id, workspace_id, name, provider, host, created_at, updated_at)
+         VALUES ('int_5', 'ws', 'new', 'wandb', 'https://api.wandb.ai', now(), now())`,
+      );
+      expect(
+        (
+          await pool.query<{ status: string }>(
+            `SELECT status FROM "${schema}".grad_integrations WHERE id = 'int_5'`,
+          )
+        ).rows[0]?.status,
+      ).toBe("pending");
+      await expect(
+        pool.query(
+          `UPDATE "${schema}".grad_integrations SET status = 'bogus' WHERE id = 'int_1'`,
+        ),
+      ).rejects.toThrow(/grad_integrations_status_check/);
+    } finally {
+      await pool.end();
+      await dropSchema(url, schema);
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

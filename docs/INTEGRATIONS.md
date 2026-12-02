@@ -80,7 +80,7 @@ The server stores a stable integration id with each source, import and logger, s
 
 ## Status, rotation and paused sources
 
-Each integration has a `status`: `ok` or `failing` after a connection test (`last_error`, `last_checked_at`), or `untested` after it was created or changed. `test` makes one cheap authenticated call to the provider.
+Each integration has a `status`: `pending` until it is verified (after it was created or changed), then `active` or `failing` after a connection test (`last_error`, `last_checked_at`). `test` makes one cheap authenticated call to the provider.
 
 A source pauses after 10 failed syncs in a row. Rotating the integration's credentials (`grad integrations update NAME`) resumes every paused source that uses it; `grad sources sync ID` resumes one source. If an integration a source uses is gone, the source pauses with "integration deleted".
 

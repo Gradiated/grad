@@ -82,7 +82,7 @@ _, err := run.Download(ctx, "./sql-helper", grad.Extract())
   	Provider:    "langfuse",
   	Credentials: grad.Credentials{PublicKey: os.Getenv("LANGFUSE_PUBLIC_KEY"), SecretKey: os.Getenv("LANGFUSE_SECRET_KEY")},
   })
-  err = lf.Test(ctx) // lf.Status: "ok" or "failing" (lf.LastError)
+  err = lf.Test(ctx) // lf.Status: "active" or "failing" (lf.LastError)
   src, err := dataset.AddSource(ctx, grad.SourceParams{
   	Integration: lf, // optional when it's the workspace's only Langfuse integration
   	Filters:     map[string]any{"tags": []string{"prod"}, "has_feedback": true},

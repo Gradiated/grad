@@ -25,8 +25,7 @@ const RecordSchema = z.object({
   name: z.string().min(1),
   provider: z.enum(INTEGRATION_PROVIDERS),
   host: z.string().min(1),
-  allowed_hosts: z.array(z.string()),
-  status: z.enum(["ok", "failing", "untested"]),
+  status: z.enum(["pending", "active", "failing"]),
   last_error: z.string().nullable(),
   last_checked_at: z.string().nullable(),
   created_at: z.string(),
@@ -95,9 +94,9 @@ const unexpectedBody = (what: string): ApiError => {
  *
  *   GET    {base}/api/internal/v1/training/workspaces/{ws}/integrations?provider=&name=&cursor=&limit=
  *   GET    …/integrations/{id}
- *   POST   …/integrations                {id?, name, provider, host, allowed_hosts, credentials}
- *          (a complete credential set; allowed_hosts is ignored, the main API derives it)
- *   PATCH  …/integrations/{id}           {version, host?, allowed_hosts?, credentials?, status?, last_error?, last_checked_at?}
+ *   POST   …/integrations                {name, provider, host, credentials}
+ *          (a complete credential set; the main API assigns the id, a UUID)
+ *   PATCH  …/integrations/{id}           {version, host?, credentials?, status?, last_error?, last_checked_at?}
  *          (version: the record's the change is based on; 409 integration_changed when the
  *          host or credentials changed since. A host change carries credentials; an ok or
  *          failing status carries last_checked_at, and an older result is ignored.)
@@ -186,9 +185,6 @@ export const createCloudIntegrations = (options: {
   const patchBody = (patch: IntegrationPatch) => ({
     version: patch.version,
     ...(patch.host !== undefined ? { host: patch.host } : {}),
-    ...(patch.allowedHosts !== undefined
-      ? { allowed_hosts: patch.allowedHosts }
-      : {}),
     ...(patch.credentials !== undefined
       ? { credentials: patch.credentials }
       : {}),
@@ -221,11 +217,9 @@ export const createCloudIntegrations = (options: {
 
     create: async (workspaceId, input) => {
       const res = await call("POST", workspaceId, "", {
-        ...(input.id !== undefined ? { id: input.id } : {}),
         name: input.name,
         provider: input.provider,
         host: input.host,
-        allowed_hosts: input.allowedHosts,
         credentials: input.credentials,
       });
       if (res.status === 409) {
@@ -283,5 +277,27 @@ export const createCloudIntegrations = (options: {
         credentials: credentials as Credentials,
       };
     },
+  };
+};
+
+/**
+ * Cloud mode without the main API's address or token: every call is 503
+ * integrations_unavailable (grad's own table is never used on Cloud).
+ */
+export const createUnconfiguredCloudIntegrations = (): IntegrationsAdapter => {
+  const fail = (): never => {
+    throw integrationsUnavailable(
+      "CLOUD_INTERNAL_API_URL and CLOUD_SERVICE_TOKEN are not set",
+    );
+  };
+
+  return {
+    list: async () => fail(),
+    get: async () => fail(),
+    getByName: async () => fail(),
+    create: async () => fail(),
+    update: async () => fail(),
+    delete: async () => fail(),
+    resolve: async () => fail(),
   };
 };

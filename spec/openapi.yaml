@@ -6894,7 +6894,7 @@ components:
         id:
           type: string
           minLength: 1
-          description: Integration id (`int_` and 24 hex characters).
+          description: "Opaque id: `int_…` on a self-hosted server, a UUID on Gradiated Cloud. Never parse it."
         workspace_id:
           type: string
           minLength: 1
@@ -6958,11 +6958,11 @@ components:
     IntegrationStatus:
       type: string
       enum:
-        - ok
+        - pending
+        - active
         - failing
-        - untested
-      description: "`ok`: the last connection test passed. `failing`: it failed (`last_error` says why). `untested`: never
-        tested since it was created or changed."
+      description: "`pending`: not verified yet (created or changed since its last connection test). `active`: the last
+        connection test passed. `failing`: it failed (`last_error` says why)."
     CreateIntegrationRequest:
       type: object
       properties:
@@ -7034,7 +7034,7 @@ components:
         credentials:
           $ref: "#/components/schemas/IntegrationCredentials"
       additionalProperties: false
-      description: Changes the host or rotates credentials; the status returns to `untested`. Credential fields left out keep
+      description: Changes the host or rotates credentials; the status returns to `pending`. Credential fields left out keep
         their value (send only `secret_key` to rotate a Langfuse secret key). Rotating resumes every paused source that
         uses the integration.
     Source:
@@ -15263,7 +15263,7 @@ paths:
               $ref: "#/components/schemas/CreateIntegrationRequest"
       responses:
         "201":
-          description: The new integration (untested).
+          description: The new integration (pending).
           content:
             application/json:
               schema:

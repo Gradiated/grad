@@ -96,7 +96,7 @@ describe("integrations API", () => {
       name: "langfuse",
       provider: "langfuse",
       host: "https://cloud.langfuse.com",
-      status: "untested",
+      status: "pending",
       last_error: null,
       last_checked_at: null,
       workspace_id: WORKSPACE_A,
@@ -315,7 +315,7 @@ describe("integrations API", () => {
       );
       expect(tested.status).toBe(200);
       expect(tested.body).toMatchObject({
-        status: "ok",
+        status: "active",
         last_error: null,
         last_checked_at: t.clock.now().toISOString(),
       });
@@ -422,7 +422,7 @@ describe("integrations API", () => {
     });
     expect(rotated.status).toBe(200);
     expect(rotated.body).toMatchObject({
-      status: "untested",
+      status: "pending",
       last_error: null,
     });
     const resolved = await t.services.integrations.credentials(
@@ -520,7 +520,7 @@ describe("integrations API", () => {
 
   it("keeps a secret two migrated integrations share until neither uses it", async () => {
     t = await appWithSecrets();
-    await t.services.secrets.put(WORKSPACE_A, "shared", "hf_fake", []);
+    await t.services.secrets.put(WORKSPACE_A, "shared", "hf_fake");
     for (const id of ["int_a", "int_b"]) {
       await t.deps.store.integrations.create({
         id,

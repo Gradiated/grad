@@ -773,7 +773,7 @@ impl UsageLedger<'_> {
 }
 
 impl Integrations<'_> {
-    /// Connect a provider. The integration starts `untested`; [`Self::test`] checks it.
+    /// Connect a provider. The integration starts `pending`; [`Self::test`] checks it.
     pub async fn create(&self, req: &CreateIntegration) -> Result<Integration> {
         if req.provider.is_empty() {
             return Err(Error::InvalidInput(

@@ -398,7 +398,7 @@ fn describe_usage(u: &IntegrationUsage) -> String {
 
 fn print_test(out: &Out, i: &Integration) {
     match i.status.as_str() {
-        "ok" => out.line(format!("✓ Connection test passed ({})", i.host)),
+        "active" => out.line(format!("✓ Connection test passed ({})", i.host)),
         _ => out.warn(format!(
             "connection test failed for {}: {} (fix it with `grad integrations update {}`)",
             i.name,
@@ -568,7 +568,7 @@ pub async fn integrations(ctx: &Ctx, action: IntegrationsCmd) -> CliResult {
         IntegrationsCmd::Test { name } => {
             let c = ctx.client().await?;
             let i = c.integrations().test(&name).await?;
-            if i.status == "ok" {
+            if i.status == "active" {
                 out.line(format!("✓ {}: connection test passed ({})", i.name, i.host));
                 return out.done(&i);
             }

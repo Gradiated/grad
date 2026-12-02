@@ -948,7 +948,7 @@ IntegrationCredentials = TypedDict(
 
 IntegrationProvider: TypeAlias = "Literal['langfuse', 'langsmith', 'braintrust', 'posthog', 'phoenix', 'huggingface', 'wandb', 'mlflow']"
 
-IntegrationStatus: TypeAlias = "Literal['ok', 'failing', 'untested']"
+IntegrationStatus: TypeAlias = "Literal['pending', 'active', 'failing']"
 
 IntegrationUsage = TypedDict(
     "IntegrationUsage",
@@ -3133,7 +3133,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "ImportStatus": ("queued", "running", "completed", "failed",),
     "ImportableArtifactFormat": ("peft_lora", "merged_safetensors", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle",),
     "IntegrationProvider": ("langfuse", "langsmith", "braintrust", "posthog", "phoenix", "huggingface", "wandb", "mlflow",),
-    "IntegrationStatus": ("ok", "failing", "untested",),
+    "IntegrationStatus": ("pending", "active", "failing",),
     "InterruptionReason": ("lease_lost", "compute_reclaimed", "worker_error", "oom",),
     "JobKind": ("train", "import", "eval", "trainer",),
     "MediaKind": ("image", "audio",),
