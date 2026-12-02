@@ -487,10 +487,21 @@ fn live_self_hosted_quickstart() {
         o.stdout
     );
 
-    // recipe evals and loggers in a run file: the plan pins the eval's dataset version.
+    // recipe evals and loggers in a run file: the plan pins the eval's dataset version,
+    // and the logger its integration (connected from MLflow's own env vars; its
+    // connection test fails, which only warns).
+    let o = grad(
+        &home,
+        &["integrations", "add", "mlflow", "--from-env"],
+        &[
+            ("MLFLOW_TRACKING_URI", "http://127.0.0.1:9"),
+            ("MLFLOW_TRACKING_TOKEN", "fake-mlflow-token"),
+        ],
+    );
+    ok(&o);
     std::fs::write(
         home.dir.join("tracked.yaml"),
-        "dataset: support-prod\nname: tracked\nrecipe: sft\nmodel: test/tiny-qwen3\nevals:\n  - dataset: support-prod\n    limit: 5\nloggers:\n  - kind: mlflow\n    tracking_uri: http://127.0.0.1:9\n",
+        "dataset: support-prod\nname: tracked\nrecipe: sft\nmodel: test/tiny-qwen3\nevals:\n  - dataset: support-prod\n    limit: 5\nloggers:\n  - kind: mlflow\n    experiment: tracked\n",
     )
     .unwrap();
     let o = grad(
@@ -503,6 +514,9 @@ fn live_self_hosted_quickstart() {
     let pinned = &plan["data"]["resolved_config"]["checkpoint_evals"][0];
     assert_eq!(pinned["dataset"], "support-prod", "{}", o.stdout);
     assert_eq!(pinned["limit"], 5, "{}", o.stdout);
+    let logger = &plan["data"]["resolved_config"]["loggers"][0];
+    assert_eq!(logger["integration"], "mlflow", "{}", o.stdout);
+    assert!(logger.get("integration_id").is_none(), "{}", o.stdout);
 
     // A built-in benchmark import is queued with its pinned source.
     let o = grad(

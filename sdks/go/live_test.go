@@ -354,12 +354,19 @@ func TestLiveSelfHosted(t *testing.T) {
 		rec := []grad.Trajectory{grad.TrajectoryFromMessages([]grad.Message{{Role: "user", Content: "Reset?"}, {Role: "assistant", Content: "Settings."}})}
 		must(client.Datasets.Push(ctx, "go-holdout", rec))(t)
 		must(client.Datasets.Push(ctx, "go-train", rec))(t)
+		// A logger names its integration (a fake key: plans never call W&B).
+		must(client.Integrations.Create(ctx, grad.IntegrationParams{Provider: "wandb", Name: "wandb-key",
+			Credentials: grad.Credentials{APIKey: "fake-wandb-key"}}))(t)
+		defer func() { _ = client.Integrations.Delete(ctx, "wandb-key") }()
 		plan := must(client.Runs.Plan(ctx, grad.RunParams{Dataset: grad.DatasetName("go-train"), Name: "tracked",
 			Recipe: grad.SFTRecipe{Common: grad.Common{Model: "test/tiny-qwen3", Evals: []grad.CheckpointEval{{Dataset: grad.DatasetName("go-holdout")}},
 				Loggers: []grad.Logger{grad.WandB("p", "wandb-key", "")}}}}))(t)
 		evals := plan.ResolvedConfig.CheckpointEvals
-		if len(evals) != 1 || evals[0].Dataset != "go-holdout" || evals[0].DatasetVersion != 1 || !strings.Contains(strings.Join(plan.Warnings, "\n"), "wandb-key") {
+		if len(evals) != 1 || evals[0].Dataset != "go-holdout" || evals[0].DatasetVersion != 1 {
 			t.Fatalf("plan %+v %v", evals, plan.Warnings)
+		}
+		if loggers := plan.ResolvedConfig.Loggers; len(loggers) != 1 || loggers[0].Integration == nil || *loggers[0].Integration != "wandb-key" {
+			t.Fatalf("loggers %+v", loggers)
 		}
 	})
 
