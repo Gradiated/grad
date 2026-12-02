@@ -310,6 +310,67 @@ class RouterPolicyTests(unittest.TestCase):
         ev_th_none = policy.evaluate(rows, threshold=None)
         self.assertEqual(ev_th_none["offload_rate"], 0.0)
 
+    def test_eval_report_and_trainer_usage_fields(self) -> None:
+        from grad._models import EvalReport
+        from grad.trainers import Trainer
+
+        report = EvalReport.from_api(
+            {
+                "metric_name": "eval_loss",
+                "selected_step": 12,
+                "eval_loss": 0.31,
+                "selection_eval_loss": 0.35,
+                "heldout_eval_loss": 0.31,
+                "eval_examples": 40,
+                "selection_examples": 35,
+                "routes_any_traffic": True,
+                "candidates": ["a", "b"],
+                "fallback_model": "b",
+                "fallback_quality": 0.9,
+                "pareto_summary": {
+                    "policy": "utility",
+                    "lambda": 12.5,
+                    "target_max_drop": 0.02,
+                    "routed_quality": 0.91,
+                    "quality_drop": -0.01,
+                    "offload_rate": 0.7,
+                    "cost_savings_pct": 0.62,
+                    "ece": 0.05,
+                    "temperature": 1.1,
+                },
+                "candidate_breakdown": {"a": {"routed_share": 0.7}, "b": {"routed_share": 0.3}},
+                "baselines": {"fallback": {"quality": 0.9}, "oracle": {"quality": 0.95}},
+                "pareto_curve": [{"lambda": 12.5, "cost_savings_pct": 0.62, "quality_drop": -0.01}],
+                "truncation_stats": {"truncated_prompts": 0, "total_prompts": 100},
+            }
+        )
+        self.assertIsNotNone(report.pareto_summary)
+        self.assertEqual(report.pareto_summary.policy, "utility")
+        self.assertAlmostEqual(report.pareto_summary.lambda_, 12.5)
+        self.assertEqual(report.eval_examples, 40)
+        self.assertEqual(report.selection_examples, 35)
+        self.assertTrue(report.routes_any_traffic)
+        self.assertAlmostEqual(report.selection_eval_loss, 0.35)
+        self.assertAlmostEqual(report.heldout_eval_loss, 0.31)
+        self.assertAlmostEqual(report.candidate_breakdown["a"]["routed_share"], 0.7)
+        self.assertAlmostEqual(report.baselines.oracle.quality, 0.95)
+        self.assertEqual(len(report.pareto_curve), 1)
+        self.assertAlmostEqual(report.pareto_curve[0].lambda_, 12.5) if hasattr(report.pareto_curve[0], "lambda_") else self.assertAlmostEqual(report.pareto_curve[0]["lambda"], 12.5)
+        self.assertEqual(report.truncation_stats.truncated_prompts, 0)
+
+        trainer = Trainer.from_api(
+            {
+                "id": "trn_1",
+                "model": "qwen/qwen3-4b",
+                "usage": {"tokens": 123456, "cost_usd": 0.42},
+            }
+        )
+        self.assertAlmostEqual(trainer.cost_usd, 0.42)
+        self.assertEqual(trainer.tokens_processed, 123456)
+        empty_trainer = Trainer.from_api({"id": "trn_2", "model": "qwen/qwen3-4b"})
+        self.assertEqual(empty_trainer.cost_usd, 0.0)
+        self.assertEqual(empty_trainer.tokens_processed, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

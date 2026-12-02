@@ -1479,6 +1479,20 @@ class Trainer(APIObject):
         "logged_metrics": lambda value, _: [AttrDict(x) for x in value] if isinstance(value, list) else [],
     }
 
+    @property
+    def cost_usd(self) -> float:
+        """Total USD billed on this trainer so far (from the last server snapshot of ``usage``)."""
+        raw_usage = self.raw.get("usage") if isinstance(self.raw, Mapping) else None
+        raw_cost = raw_usage.get("cost_usd") if isinstance(raw_usage, Mapping) else None
+        return float(raw_cost) if isinstance(raw_cost, (int, float)) else 0.0
+
+    @property
+    def tokens_processed(self) -> int:
+        """Total tokens billed on this trainer so far (from the last server snapshot of ``usage``)."""
+        raw_usage = self.raw.get("usage") if isinstance(self.raw, Mapping) else None
+        raw_tokens = raw_usage.get("tokens") if isinstance(raw_usage, Mapping) else None
+        return int(raw_tokens) if isinstance(raw_tokens, (int, float)) else 0
+
     def __post_init__(self) -> None:
         self._send_lock = threading.RLock()
         self._poll_lock = threading.Lock()
