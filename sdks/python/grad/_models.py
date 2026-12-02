@@ -352,9 +352,17 @@ class Dataset(APIObject):
         preview: RenderPreview = self._need_client().datasets.render(self.name, **kwargs)
         return preview
 
-    def records(self, *, version: int | None = None, limit: int | None = None) -> Iterator[dict[str, Any]]:
+    def records(
+        self,
+        *,
+        version: int | None = None,
+        limit: int | None = None,
+        max_records: int | None = None,
+    ) -> Iterator[AttrDict]:
         """Iterate the records of a version (the latest by default), scores merged in."""
-        records: Iterator[dict[str, Any]] = self._need_client().datasets.records(self.name, version=version, limit=limit)
+        records: Iterator[AttrDict] = self._need_client().datasets.records(
+            self.name, version=version, limit=limit, max_records=max_records
+        )
         return records
 
     def score(self, rubric: Any, **kwargs: Any) -> DatasetScoring:

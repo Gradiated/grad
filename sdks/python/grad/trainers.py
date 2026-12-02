@@ -613,6 +613,21 @@ class SaveStateResult(APIObject):
     _repr_fields = ("checkpoint",)
     _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {"checkpoint": _checkpoint}
 
+    @property
+    def id(self) -> str:
+        """The saved checkpoint's id (shorthand for ``checkpoint.id``, matching :class:`ExportResult`)."""
+        return self.checkpoint.id
+
+    @property
+    def checkpoint_id(self) -> str:
+        """The saved checkpoint's id (shorthand for ``checkpoint.id``)."""
+        return self.checkpoint.id
+
+    @property
+    def step(self) -> int:
+        """The optimizer step of the saved checkpoint (shorthand for ``checkpoint.step``)."""
+        return self.checkpoint.step
+
 
 @dataclass(kw_only=True, repr=False, eq=False)
 class ExportResult(APIObject):
@@ -1222,6 +1237,7 @@ class Snapshot:
         prompt_logprobs: bool = False,
         stop: Sequence[str | int] | None = None,
         seed: int | None = None,
+        thinking: Any = None,
         request_key: str | None = None,
         deadline_s: int = SAMPLE_DEADLINE_S,
         timeout: float | None = None,
@@ -1240,6 +1256,7 @@ class Snapshot:
             top_k=top_k,
             top_logprobs=top_logprobs,
             prompt_logprobs=prompt_logprobs,
+            thinking=thinking,
             stream=True,
         )
         body["request_key"] = request_key or uuid.uuid4().hex
@@ -1583,14 +1600,17 @@ class Trainer(APIObject):
 
     def log_metrics(
         self,
-        step: int,
         metrics: Mapping[str, float],
         *,
+        step: int | None = None,
         timestamp: str | None = None,
     ) -> AttrDict:
-        """Log client-side scalar metrics (e.g. ``mean_reward``, ``mean_turns``) for ``step``."""
-        if isinstance(step, bool) or not isinstance(step, int) or step < 0:
-            raise ValueError(f"step must be a non-negative integer, got {step!r}.")
+        """Log client-side scalar metrics (e.g. ``{"mean_reward": 0.8}``) at ``step`` (defaults to ``self.step``)."""
+        eff_step = self.step if step is None else step
+        if isinstance(eff_step, bool) or not isinstance(eff_step, int) or eff_step < 0:
+            raise ValueError(f"step must be a non-negative integer, got {eff_step!r}.")
+        if not isinstance(metrics, Mapping):
+            raise TypeError(f"metrics must be a mapping of str -> float, got {type(metrics).__name__}.")
         clean: dict[str, float] = {}
         for key, value in metrics.items():
             if not isinstance(key, str) or not key.strip():
@@ -1600,7 +1620,7 @@ class Trainer(APIObject):
             clean[key] = float(value)
         if not clean:
             raise ValueError("metrics must contain at least one finite scalar metric.")
-        body: dict[str, Any] = {"step": step, "metrics": clean}
+        body: dict[str, Any] = {"step": eff_step, "metrics": clean}
         if timestamp is not None:
             body["timestamp"] = timestamp
         return AttrDict(self._need_client().wire.log_trainer_metrics(self.id, body))
@@ -1628,7 +1648,7 @@ class Trainer(APIObject):
             return
         step = self._upcoming_step()
         try:
-            self.log_metrics(step, clean)
+            self.log_metrics(clean, step=step)
         except Exception as exc:
             warnings.warn(
                 f"Failed to auto-log batch metrics for trainer {self.id} at step {step}: {exc}",
@@ -1769,7 +1789,7 @@ class Trainer(APIObject):
         if log:
             to_log: dict[str, float] = {"loss": fb_res.loss, **(metrics or {})}
             try:
-                self.log_metrics(opt_res.step, to_log)
+                self.log_metrics(to_log, step=opt_res.step)
             except Exception as exc:
                 warnings.warn(
                     f"Failed to log metrics for trainer {self.id} at step {opt_res.step}: {exc}",
@@ -1809,7 +1829,7 @@ class Trainer(APIObject):
         if log:
             to_log: dict[str, float] = {"loss": fb_res.loss, **(metrics or {})}
             try:
-                await asyncio.to_thread(self.log_metrics, opt_res.step, to_log)
+                await asyncio.to_thread(self.log_metrics, to_log, step=opt_res.step)
             except Exception as exc:
                 warnings.warn(
                     f"Failed to log metrics for trainer {self.id} at step {opt_res.step}: {exc}",
@@ -1882,6 +1902,7 @@ class Trainer(APIObject):
         stop: Sequence[str | int] | None = None,
         seed: int | None = None,
         weights: Any = None,
+        thinking: Any = None,
         timeout: float | None = None,
     ) -> SampleStream:
         """Stream token-by-token deltas from this trainer (returns a :class:`SampleStream`)."""
@@ -1897,6 +1918,7 @@ class Trainer(APIObject):
             top_logprobs=top_logprobs,
             prompt_logprobs=prompt_logprobs,
             weights=weights,
+            thinking=thinking,
             stream=True,
         )
         fut = self._submit("sample", body, self._sample_decoder(body))
@@ -2692,6 +2714,7 @@ class SamplingClient:
         stop: Sequence[str | int] | None = None,
         seed: int | None = None,
         weights: Any = None,
+        thinking: Any = None,
         timeout: float | None = None,
     ) -> SampleStream:
         """Stream token-by-token deltas from this sampling session (supports hot-swap ``weights``)."""
@@ -2707,6 +2730,7 @@ class SamplingClient:
             stop=stop,
             seed=seed,
             weights=weights,
+            thinking=thinking,
             timeout=timeout,
         )
 

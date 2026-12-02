@@ -184,8 +184,9 @@ def _check_run_params(max_turns: int | None, max_concurrency: int, timeout_s: fl
 def _eval_tasks(client: Grad, dataset: str, version: int | None, limit: int | None) -> list[tuple[Task, dict[str, Any]]]:
     """The eval's tasks and their records: every record of the pinned version in order
     (``task_id`` falls back to ``task_<i+1>``, as the eval planner's does)."""
-    out = []
-    for i, record in enumerate(client.datasets.records(dataset, version=version)):
+    out: list[tuple[Task, dict[str, Any]]] = []
+    max_records = limit if limit is not None and limit >= 0 else None
+    for i, record in enumerate(client.datasets.records(dataset, version=version, max_records=max_records)):
         if limit is not None and i >= limit:
             break
         task = Task.from_dict(record, id=None if record.get("id") is not None else f"task_{i + 1}")
