@@ -111,7 +111,7 @@ const routes = (extra: Record<string, unknown> = {}) => ({
         id: "src_1",
         workspace_id: "ws_e2e",
         dataset: "support",
-        provider: { kind: "langfuse", host: "https://lf", secret: "lf", project: "prod-traces", filters: {} },
+        provider: { kind: "langfuse", integration: "langfuse", project: "prod-traces", filters: {} },
         schedule: "1h",
         next_sync_at: null,
         last_synced_at: "2026-11-27T13:00:00Z",

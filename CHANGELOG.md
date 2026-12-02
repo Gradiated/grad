@@ -7,6 +7,14 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **Integrations replace workspace secrets (breaking):**
+  - Added `/v1/integrations` (create, list, get, update, delete, test): account-level connections to Langfuse, LangSmith, Braintrust, PostHog, Phoenix, Hugging Face, W&B and MLflow with typed, write-only credentials (Langfuse `public_key` + `secret_key`, never `PK:SK`), a server-derived host binding, a connection `status` (`ok`, `failing`, `untested`) and `used_by`. Deleting one in use is `409 integration_in_use` with `used_by`.
+  - Sources, Hugging Face dataset and artifact imports, and W&B/MLflow loggers take `integration` instead of `secret`; it may be left out when the workspace has exactly one integration of that provider (`422 integration_ambiguous` lists several). Source providers and loggers lose `host`, `secret` and `tracking_uri` (they live on the integration). Rotating an integration's credentials resumes its paused sources.
+  - Removed `/v1/secrets`, `grad secrets`, the SDKs' `secrets` resources (`SecretRef`, `SecretLike`, `secretName`) and `allowed_hosts`. The `secrets:read`/`secrets:write` scopes are now `integrations:read`/`integrations:write`.
+  - CLI: `grad integrations add|list|get|test|update|rm` (hidden prompts, stdin or `--from-env` with each provider's own variables; `add` tests the connection) and `grad sources add DATASET --from INTEGRATION`.
+  - The migration turns every referenced workspace secret into an integration and rewrites the references; unreferenced secrets are reported, not guessed. On Gradiated Cloud (`GRAD_CLOUD_INTEGRATIONS=true`), integrations live in the main API and grad keeps no credentials.
+  - The web UI's Settings page manages integrations (test, rotate, delete while unused) instead of secrets.
+
 ## [0.2.0-alpha.12] - 2026-12-01
 Server-managed GRPO recipe, server-side OpenAI/Anthropic trainer & snapshot endpoints, Qwen3 multi-turn prefix reuse, cross-process OAuth refresh locking, cost-aware router utility calibration, unified `grad runs` CLI & portal UI, and dataset/RL correctness fixes. Zero new database migrations.
 

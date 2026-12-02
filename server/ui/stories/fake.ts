@@ -552,7 +552,7 @@ const SOURCE: Wire = {
   id: "src_1d3f5b7a9c2e48600a2c4e6b",
   workspace_id: "ws_demo",
   dataset: "support-prod",
-  provider: { kind: "langfuse", host: "https://cloud.langfuse.com", secret: "langfuse-prod", project: "support-bot", filters: { tags: ["prod"] } },
+  provider: { kind: "langfuse", integration: "langfuse", project: "support-bot", filters: { tags: ["prod"] } },
   schedule: "*/30 * * * *",
   next_sync_at: iso(NOW + 21 * 60_000),
   last_synced_at: iso(NOW - 9 * 60_000),
@@ -564,7 +564,7 @@ const SOURCE: Wire = {
 const FAILING_SOURCE: Wire = {
   ...SOURCE,
   id: "src_6b8d0f2a4c1e37599d1f3b5a",
-  provider: { kind: "posthog", host: "https://eu.posthog.com", secret: "posthog-key", project: "support-staging", filters: {} },
+  provider: { kind: "posthog", integration: "posthog", project: "support-staging", filters: {} },
   schedule: null,
   next_sync_at: null,
   last_sync: {
@@ -572,7 +572,7 @@ const FAILING_SOURCE: Wire = {
     status: "failed",
     full: false,
     dataset_version: null,
-    error: "401 from PostHog: the personal API key was revoked. Store a new key with grad secrets set posthog-key.",
+    error: "401 from PostHog: the personal API key was revoked. Rotate it with grad integrations update posthog.",
     created_at: iso(NOW - 3_600_000),
     finished_at: iso(NOW - 3_590_000),
   },
@@ -941,25 +941,45 @@ export const ENVIRONMENTS: Wire[] = [
   },
 ];
 
-export const SECRETS: Wire[] = [
+const UNUSED: Wire = { count: 0, sources: [], imports: [], runs: [] };
+
+export const INTEGRATIONS: Wire[] = [
   {
-    name: "hf_token",
+    id: "int_0a1b2c3d4e5f60718293a4b5",
     workspace_id: "ws_demo",
-    allowed_hosts: ["huggingface.co"],
-    created_at: iso(NOW - 7 * 86_400_000),
-    updated_at: iso(NOW - 2 * 86_400_000),
-  },
-  {
-    name: "langfuse_prod",
-    workspace_id: "ws_demo",
-    allowed_hosts: ["cloud.langfuse.com", "us.cloud.langfuse.com"],
+    name: "langfuse",
+    provider: "langfuse",
+    host: "https://cloud.langfuse.com",
+    status: "ok",
+    last_error: null,
+    last_checked_at: iso(NOW - 6 * 3_600_000),
+    used_by: { count: 1, sources: [{ id: "src_1d3f5b7a9c2e48600a2c4e6b", dataset: "support-prod" }], imports: [], runs: [] },
     created_at: iso(NOW - 14 * 86_400_000),
     updated_at: iso(NOW - 6 * 3_600_000),
   },
   {
-    name: "wandb_key",
+    id: "int_1b2c3d4e5f60718293a4b5c6",
     workspace_id: "ws_demo",
-    allowed_hosts: ["api.wandb.ai"],
+    name: "posthog",
+    provider: "posthog",
+    host: "https://eu.posthog.com",
+    status: "failing",
+    last_error: "401 from PostHog: the personal API key was revoked.",
+    last_checked_at: iso(NOW - 3_600_000),
+    used_by: { count: 1, sources: [{ id: "src_6b8d0f2a4c1e37599d1f3b5a", dataset: "support-prod" }], imports: [], runs: [] },
+    created_at: iso(NOW - 7 * 86_400_000),
+    updated_at: iso(NOW - 2 * 86_400_000),
+  },
+  {
+    id: "int_2c3d4e5f60718293a4b5c6d7",
+    workspace_id: "ws_demo",
+    name: "hf",
+    provider: "huggingface",
+    host: "https://huggingface.co",
+    status: "untested",
+    last_error: null,
+    last_checked_at: null,
+    used_by: UNUSED,
     created_at: iso(NOW - 3 * 86_400_000),
     updated_at: iso(NOW - 3 * 86_400_000),
   },
@@ -970,7 +990,7 @@ export const WHOAMI: Wire = {
   workspace_name: "Demo Workspace",
   deployment_mode: "self-hosted",
   auth_kind: "api_key",
-  capabilities: ["runs", "trainers", "evals", "environments", "secrets"],
+  capabilities: ["runs", "trainers", "evals", "environments", "integrations"],
 };
 
 export const TRAINERS = {
@@ -1101,9 +1121,11 @@ export const workspace = (over: Routes = {}): Routes => {
     },
     "PATCH /v1/checkpoints/:id": (url) => json({ ...(checkpoints as { data: Wire[] }).data[0], id: url.pathname.split("/").pop(), expires_at: null, metadata: { updated: true } }),
     "POST /v1/trainers": () => json(trainer({ id: "trn_playground_demo", name: "playground-a", mode: "sample", status: "ready", created_at: iso(Date.now()) })),
-    "GET /v1/secrets": { data: SECRETS, next_cursor: null },
-    "POST /v1/secrets": () => json({ name: "new_secret", workspace_id: "ws_demo", allowed_hosts: ["huggingface.co"], created_at: iso(Date.now()), updated_at: iso(Date.now()) }, 201),
-    "DELETE /v1/secrets/:name": () => new Response(null, { status: 204 }),
+    "GET /v1/integrations": { data: INTEGRATIONS, next_cursor: null },
+    "POST /v1/integrations": () => json({ ...INTEGRATIONS[2], id: "int_3d4e5f60718293a4b5c6d7e8", name: "wandb", provider: "wandb", host: "https://api.wandb.ai", created_at: iso(Date.now()), updated_at: iso(Date.now()) }, 201),
+    "PATCH /v1/integrations/:name": (url) => json({ ...(INTEGRATIONS.find((i) => i.name === url.pathname.split("/").pop()) ?? INTEGRATIONS[0]), status: "untested", updated_at: iso(Date.now()) }),
+    "POST /v1/integrations/:name/test": (url) => json({ ...(INTEGRATIONS.find((i) => i.name === url.pathname.split("/")[3]) ?? INTEGRATIONS[0]), status: "ok", last_error: null, last_checked_at: iso(Date.now()) }),
+    "DELETE /v1/integrations/:name": () => new Response(null, { status: 204 }),
     "GET /v1/whoami": WHOAMI,
     "GET /health/ready": { status: "ready" },
     ...over,

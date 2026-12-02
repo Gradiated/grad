@@ -136,5 +136,5 @@ spec:
           annotations:
             runbook_url: {{ $runbook }}#gradsourcepaused
             summary: "{{ "{{" }} $value {{ "}}" }} {{ "{{" }} $labels.provider {{ "}}" }} source(s) paused after repeated failed syncs."
-            description: "`grad sources list` shows the error; fix the provider key (`grad secrets set NAME` resumes its sources) or run `grad sources sync ID`."
+            description: "`grad sources list` shows the error; rotate its integration's key (`grad integrations update NAME` resumes its sources) or run `grad sources sync ID`."
 {{- end }}

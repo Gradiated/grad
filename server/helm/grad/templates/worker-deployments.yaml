@@ -141,7 +141,7 @@ spec:
         {{- end }}
         {{- if has "eval" $w.kinds }}
         # Evals, dataset.score() and router labelling: calls the inference and
-        # judge endpoints and posts the outputs to the API (no GPU; eval jobs carry no workspace secrets).
+        # judge endpoints and posts the outputs to the API (no GPU; eval jobs carry no integration credentials).
         - name: grad-eval-worker
           image: "{{ $.Values.api.image.repository }}:{{ $.Values.api.image.tag }}"
           imagePullPolicy: {{ $.Values.api.image.pullPolicy }}

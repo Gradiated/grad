@@ -20,8 +20,9 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `GRAD_CLOUD_GATEWAY_TOKEN` | eval workers | Service credential for the inference gateway (provided to eval workers only). |
 | `INTERNAL_PORT` | workspace hooks, pins | ClusterIP-only internal listener port (Helm: `api.internalPort`, Service `<fullname>-internal`). Serves Cloud internal routes and/or lease-token minting. |
 | `GRAD_WORKSPACE_PURGE_DELAY_SECONDS` | | Grace period before purging a deleted workspace (default 7 days). |
+| `GRAD_CLOUD_INTEGRATIONS` | integrations | Default `false` (grad stores integrations itself). Set `true` once the product serves its integration routes: integrations then live in the main API ([Integrations](#integrations)). |
 | `GRAD_CORS_ORIGINS` | the console | Comma-separated allowed browser origins on `/v1` (`https://host[:port]`; `http` for localhost only). Off by default. |
-| `GRAD_SECRETS_KMS_KEY_ID` | secrets | AWS KMS key ID, ARN, or alias for envelope-encrypting workspace secrets (uses AWS credential chain / Pod Identity; `AWS_ENDPOINT_URL_KMS` overrides endpoint). |
+| `GRAD_SECRETS_KMS_KEY_ID` | secrets | AWS KMS key ID, ARN, or alias for envelope-encrypting integration credentials stored by grad (uses AWS credential chain / Pod Identity; `AWS_ENDPOINT_URL_KMS` overrides endpoint). |
 
 Plain `http://` Cloud URLs are permitted only for loopback and in-cluster Services (`*.svc`, `*.svc.cluster.local`); all other URLs must use `https://`. In Helm, configure these under `cloud.*` and store credentials in the `grad` Secret (`cloud-auth-database-url`, `cloud-service-token`, `cloud-gateway-token`).
 
@@ -107,11 +108,35 @@ With `GRAD_CLOUD_GATEWAY_URL` set, eval workers send completions to `{GRAD_CLOUD
 
 | Route | Scope | Behavior |
 | --- | --- | --- |
+| `GET /internal/v1/workspaces/{ws}/integrations/{id}/usage`, `POST …/rotated` | `integrations:usage`, `integrations:rotated` | Integration integrity on Cloud ([Integrations](#integrations)). |
 | `GET /internal/v1/workspaces/{ws}/artifacts/{id}` | `artifacts:read` (or `artifacts:pin`) | Resolves a released artifact for serving: returns `{artifact, object, download_url, expires_at}` (15-min presigned GET), verifying the stored bundle's full-object SHA-256 on every call (`409 artifact_not_servable` for `reference` bundles, `409 artifact_checksum_mismatch` on mismatch). |
+
+## Integrations
+
+With `GRAD_CLOUD_INTEGRATIONS=true` (and `CLOUD_INTERNAL_API_URL`, `CLOUD_SERVICE_TOKEN`), integrations live in the main Gradiated API, next to the workspace, encrypted with its KMS key; grad's database holds none of their credentials. The public `/v1/integrations` API is unchanged: grad proxies it to the main API (the console calls the main API directly). Sources, imports and loggers store the integration's stable id.
+
+grad calls the main API with its service token under `/api/internal/v1/training/workspaces/{ws}/integrations`:
+
+| Route | Use |
+| --- | --- |
+| `GET …/integrations?provider=&name=&cursor=&limit=`, `GET …/integrations/{id}` | list and look up |
+| `POST …/integrations`, `PATCH …/integrations/{id}`, `DELETE …/integrations/{id}` | proxied writes; `PATCH` also records test results (`status`, `last_error`, `last_checked_at`) |
+| `POST …/integrations/{id}/resolve` | the credentials, host and allowed hosts, fetched for one use (a sync, an import claim, a train job) and never stored or cached |
+
+grad still checks the allowed hosts at the moment it sends a credential, and runs connection tests itself (the provider clients live there). A resolve that fails because the main API is unreachable is transient: the sync doesn't count toward a source's 10-failure pause. An integration the main API no longer has pauses its sources with "integration deleted".
+
+The main API calls grad's internal listener for integrity across the two databases:
+
+| Route | Scope | Behavior |
+| --- | --- | --- |
+| `GET /internal/v1/workspaces/{ws}/integrations/{id}/usage` | `integrations:usage` | `{used_by}`: the sources, unfinished imports and unfinished runs using it. The main API answers a delete with `409` and this list while it isn't empty. |
+| `POST /internal/v1/workspaces/{ws}/integrations/{id}/rotated` | `integrations:rotated` | Resumes the paused sources that use it (after its credentials change); returns `{resumed}`. Idempotent. |
+
+On the switch, grad moves the integrations its own migration created (from workspace secrets) to the main API, keeping their ids, and drops them from its database.
 
 ## Secrets on KMS
 
-With `GRAD_SECRETS_KMS_KEY_ID`, each workspace secret is envelope-encrypted (AES-256-GCM) under a unique KMS data key (`GenerateDataKey` with encryption context `{grad_workspace, grad_secret}`).
+With `GRAD_SECRETS_KMS_KEY_ID`, each integration's credentials are envelope-encrypted (AES-256-GCM) under a unique KMS data key (`GenerateDataKey` with encryption context `{grad_workspace, grad_secret}`).
 
 - **Key rotation:** KMS automatic rotation works transparently. To migrate to a different KMS key, update `GRAD_SECRETS_KMS_KEY_ID` — background maintenance re-wraps data keys with `ReEncrypt` without re-encrypting ciphertext.
 - **Migrating from `GRAD_SECRETS_KEY`:** keep the local key in `GRAD_SECRETS_KEYS_OLD` while setting `GRAD_SECRETS_KMS_KEY_ID`. Existing secrets stay readable and re-seal onto KMS automatically; remove `GRAD_SECRETS_KEYS_OLD` once no rows reference a local key ID.
