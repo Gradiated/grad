@@ -27,9 +27,21 @@ export interface IntegrationRecord {
   last_checked_at: string | null;
   created_at: string;
   updated_at: string;
+  /**
+   * Cloud: the main API's opaque version of the record, which changes with
+   * its host or credentials. Unset in grad's own store.
+   */
+  version?: string | undefined;
 }
 
 export interface IntegrationPatch {
+  /**
+   * The version of the record the change is based on (from the get or
+   * resolve it was read from). Cloud requires it: when the host or
+   * credentials changed since, the update fails with 409
+   * integration_changed and writes nothing.
+   */
+  version?: string | undefined;
   host?: string;
   allowedHosts?: string[];
   /** The full set (replaces the stored one); {} clears them. */
@@ -68,6 +80,7 @@ export interface IntegrationsAdapter {
       credentials: Credentials;
     },
   ): Promise<IntegrationRecord>;
+  /** 409 integration_changed (Cloud) when `patch.version` is stale. */
   update(
     workspaceId: string,
     id: string,

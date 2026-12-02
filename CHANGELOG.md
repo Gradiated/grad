@@ -7,6 +7,12 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **Cloud integrations follow the main API's contract** (no change while `GRAD_CLOUD_INTEGRATIONS` is off):
+  - Updates send back the record `version` they were based on. A change in between is `409 integration_changed`: grad re-probes a connection test up to three times and returns the conflict for an update.
+  - Host changes always carry credentials, and test results carry `last_checked_at`.
+  - Integration hosts must be https on Cloud, both on input and at send time.
+  - The move to Cloud reports, and doesn't move, an integration with incomplete credentials or a plain-http host.
+
 ## [0.2.0-alpha.14] - 2026-12-02
 Integrations replace workspace secrets across the API, SDKs, CLI and web UI. One additive migration (0026) turns referenced secrets into integrations; a secret's credentials carry over only to hosts it was allowed to reach. Roll forward only: a release before 0026 can't read integration credentials set after it. Gradiated Cloud keeps grad's own store until `GRAD_CLOUD_INTEGRATIONS` is switched on (see docs/CLOUD_MODE.md, Integrations: not a rolling update).
 

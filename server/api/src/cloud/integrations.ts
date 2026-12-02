@@ -31,6 +31,8 @@ const RecordSchema = z.object({
   last_checked_at: z.string().nullable(),
   created_at: z.string(),
   updated_at: z.string(),
+  /** Opaque; changes whenever the host or credentials do. */
+  version: z.string().min(1),
 });
 
 const PageSchema = z.object({
@@ -70,6 +72,16 @@ const upstreamError = (what: string, res: CloudResponse): ApiError => {
   );
 };
 
+/**
+ * 409: the host or credentials changed since the record the update was
+ * based on; nothing was written. Re-read and retry.
+ */
+export const integrationChanged = (): ApiError =>
+  conflict(
+    "integration_changed",
+    "The integration changed (its host or credentials) while this request ran; nothing was written. Retry.",
+  );
+
 const unexpectedBody = (what: string): ApiError => {
   log("warn", "cloud integrations: unexpected body", { what });
   return integrationsUnavailable(`${what} returned an unexpected body`);
@@ -84,7 +96,11 @@ const unexpectedBody = (what: string): ApiError => {
  *   GET    {base}/api/internal/v1/training/workspaces/{ws}/integrations?provider=&name=&cursor=&limit=
  *   GET    …/integrations/{id}
  *   POST   …/integrations                {id?, name, provider, host, allowed_hosts, credentials}
- *   PATCH  …/integrations/{id}           {host?, allowed_hosts?, credentials?, status?, last_error?, last_checked_at?}
+ *          (a complete credential set; allowed_hosts is ignored, the main API derives it)
+ *   PATCH  …/integrations/{id}           {version, host?, allowed_hosts?, credentials?, status?, last_error?, last_checked_at?}
+ *          (version: the record's the change is based on; 409 integration_changed when the
+ *          host or credentials changed since. A host change carries credentials; an ok or
+ *          failing status carries last_checked_at, and an older result is ignored.)
  *   DELETE …/integrations/{id}
  *   POST   …/integrations/{id}/resolve   {use} -> the record plus `credentials`
  */
@@ -168,6 +184,7 @@ export const createCloudIntegrations = (options: {
   };
 
   const patchBody = (patch: IntegrationPatch) => ({
+    version: patch.version,
     ...(patch.host !== undefined ? { host: patch.host } : {}),
     ...(patch.allowedHosts !== undefined
       ? { allowed_hosts: patch.allowedHosts }
@@ -222,12 +239,21 @@ export const createCloudIntegrations = (options: {
       return record(workspaceId, "integration create", res);
     },
 
-    update: async (workspaceId, integrationId, patch) =>
-      maybe(
+    update: async (workspaceId, integrationId, patch) => {
+      if (patch.version === undefined) {
+        // A programming error, not the main API's: every Cloud read has one.
+        throw new Error("Cloud integration updates need the record's version.");
+      }
+      const res = await call(
+        "PATCH",
         workspaceId,
-        "integration update",
-        await call("PATCH", workspaceId, id(integrationId), patchBody(patch)),
-      ),
+        id(integrationId),
+        patchBody(patch),
+      );
+      if (res.status === 409) throw integrationChanged();
+
+      return maybe(workspaceId, "integration update", res);
+    },
 
     delete: async (workspaceId, integrationId) => {
       const res = await call("DELETE", workspaceId, id(integrationId));

@@ -158,7 +158,8 @@ export const isBlockedHostname = (
 /**
  * Validates a user-supplied external endpoint URL (source host, run logger):
  * must be http(s), carry no embedded credentials, and not target blocked
- * metadata/link-local addresses (or private/loopback networks in Cloud mode).
+ * metadata/link-local addresses (or, in Cloud mode, private/loopback networks
+ * or plain http).
  */
 export const assertSafeExternalUrl = (
   raw: string,
@@ -177,6 +178,10 @@ export const assertSafeExternalUrl = (
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw invalid(code, `${label} must be an http(s) URL, got '${raw}'.`);
+  }
+  // Cloud (blockPrivate): credentials never travel in plaintext.
+  if (options.blockPrivate && url.protocol !== "https:") {
+    throw invalid(code, `${label} must be an https URL, got '${raw}'.`);
   }
   if (url.username || url.password) {
     throw invalid(
