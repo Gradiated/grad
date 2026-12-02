@@ -133,7 +133,7 @@ const decrypt = (
 export const secretsUnavailable = () =>
   unavailable(
     "secrets_unavailable",
-    "Workspace secrets are not configured on this server: set GRAD_SECRETS_KEY to 32 random bytes in base64 (openssl rand -base64 32). The compose file and Helm chart generate one.",
+    "Integration credentials can't be stored on this server: set GRAD_SECRETS_KEY to 32 random bytes in base64 (openssl rand -base64 32). The compose file and Helm chart generate one.",
   );
 
 /**

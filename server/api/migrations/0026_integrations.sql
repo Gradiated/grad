@@ -100,15 +100,16 @@ BEGIN
     SELECT * FROM integration_refs
      ORDER BY workspace_id, secret_name NULLS LAST, provider, host
   LOOP
-    base := left(COALESCE(ref.secret_name, ref.provider), 56);
+    base := left(COALESCE(ref.secret_name, ref.provider), 52);
     candidate := base;
     n := 1;
     WHILE EXISTS (SELECT 1 FROM grad_integrations
                    WHERE workspace_id = ref.workspace_id AND name = candidate) LOOP
       n := n + 1;
+      -- A secret used for two providers: 'shared', 'shared-langsmith'.
       candidate := CASE WHEN n = 2 AND ref.secret_name IS NOT NULL
-                          AND left(base || '-' || ref.provider, 64) <> base
-                        THEN left(base || '-' || ref.provider, 64)
+                          AND position(ref.provider IN base) = 0
+                        THEN base || '-' || ref.provider
                         ELSE base || '-' || n END;
     END LOOP;
     found_secret := ref.secret_name IS NULL OR EXISTS (
@@ -210,9 +211,8 @@ BEGIN
   END LOOP;
 END $$;
 
-DROP INDEX IF EXISTS grad_sources_secret_idx;
-ALTER TABLE grad_sources DROP COLUMN secret_name;
-ALTER TABLE grad_sources DROP COLUMN host;
+-- grad_sources.host and secret_name are no longer read; the release still
+-- serving during the upgrade does, so a later release drops them.
 
 CREATE INDEX grad_sources_integration_idx
   ON grad_sources (workspace_id, integration_id) WHERE integration_id IS NOT NULL;
