@@ -337,6 +337,7 @@ export const routerObservations = (
       .map(([k, v]): [string, number] => [k.trim().toLowerCase(), v])
       .filter(([k]) => (options.candidates ? true : looksLikeModelId(k)));
   }
+  const hadObservedBeforeFilter = observed.length > 0;
   if (options.candidates) {
     observed = observed.filter(([k]) => options.candidates?.includes(k));
   }
@@ -351,8 +352,11 @@ export const routerObservations = (
   if (observed.length === 0) {
     return {
       models: [],
-      reason:
-        options.rubric !== undefined
+      reason: hadObservedBeforeFilter
+        ? typeof model === "string" && model.trim()
+          ? `metadata.model '${model.trim().toLowerCase()}' is not in recipe.models`
+          : "record has no scores for any model in recipe.models"
+        : options.rubric !== undefined
           ? `record has no '${options.rubric}' score for a candidate model`
           : "record has no per-model scores (scores keyed by model id, or metadata.model plus a score)",
     };

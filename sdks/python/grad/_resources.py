@@ -243,12 +243,10 @@ class Datasets(_Resource):
         timeout: float | None = None,
         idempotency_key: str | None = None,
     ) -> Dataset:
+        all_chunks = [first_chunk, second_chunk, *rest_chunks]
         with tempfile.TemporaryFile() as raw_fh:
             with gzip.GzipFile(fileobj=raw_fh, mode="wb") as gz_fh:
-                for chunk in (first_chunk, second_chunk):
-                    for rec in chunk:
-                        gz_fh.write((json.dumps(rec, separators=(",", ":"), default=str) + "\n").encode("utf-8"))
-                for chunk in rest_chunks:
+                for chunk in all_chunks:
                     for rec in chunk:
                         gz_fh.write((json.dumps(rec, separators=(",", ":"), default=str) + "\n").encode("utf-8"))
             size_bytes = raw_fh.tell()
@@ -278,10 +276,26 @@ class Datasets(_Resource):
         commit_body: dict[str, Any] = {"upload_id": ticket["upload_id"], "format": "jsonl.gz"}
         if metadata is not None:
             commit_body["metadata"] = dict(metadata)
-        return Dataset.from_api(
-            self._wire.push_dataset_records(name, commit_body, idempotency_key=idempotency_key, timeout=timeout),
-            self._client,
-        )
+        try:
+            return Dataset.from_api(
+                self._wire.push_dataset_records(name, commit_body, idempotency_key=idempotency_key, timeout=timeout),
+                self._client,
+            )
+        except ValidationError as exc:
+            if exc.code != "unknown_field" or "upload_id" not in str(exc):
+                raise
+            # Older servers (< 0.2.0-alpha.12) do not accept staged upload_id commits;
+            # fall back to sequential chunked records push.
+            last_resp: Any = None
+            for idx, chunk in enumerate(all_chunks):
+                chunk_body: dict[str, Any] = {"records": chunk}
+                if metadata is not None and idx == len(all_chunks) - 1:
+                    chunk_body["metadata"] = dict(metadata)
+                chunk_idem = f"{idempotency_key}:chunk:{idx}" if idempotency_key else None
+                last_resp = self._wire.push_dataset_records(
+                    name, chunk_body, idempotency_key=chunk_idem, timeout=timeout
+                )
+            return Dataset.from_api(last_resp, self._client)
 
     def import_file(self, name: str, path: str | os.PathLike[str], *, connector: str = "auto", format: str = "auto") -> ImportJob:
         """Upload a local file and start a server-side import job (``.wait()`` on the result)."""

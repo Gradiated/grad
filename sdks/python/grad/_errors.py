@@ -524,8 +524,16 @@ def error_from_response(
     request_id = headers.get("x-request-id") or problem.get("request_id")
     request_id = str(request_id) if request_id else None
     if status == 404 and "code" not in problem and urllib.parse.urlsplit(url).hostname == "api.gradiated.com":
-        # Gradiated Cloud doesn't route grad's /v1 API yet: its bare 404 isn't a missing resource.
-        code, title, detail = "cloud_training_unavailable", "Cloud training unavailable", CLOUD_TRAINING_UNAVAILABLE
+        path = urllib.parse.urlsplit(url).path
+        if path in ("/v1/whoami", "/v1/evals/plan", "/v1/evals"):
+            code, title, detail = (
+                "endpoint_not_found",
+                "Endpoint not supported",
+                f"This server does not support {path} yet; upgrade grad-server or check the API version.",
+            )
+        else:
+            # Bare 404 on api.gradiated.com when the /v1 training API isn't routed on this host.
+            code, title, detail = "cloud_training_unavailable", "Cloud training unavailable", CLOUD_TRAINING_UNAVAILABLE
 
     cls = _CODE_CLASSES.get(code) or _STATUS_CLASSES.get(status)
     if cls is None:

@@ -441,6 +441,63 @@ class ActionableHintsAndReprTests(unittest.TestCase):
         self.assertNotIn("secret prompt text", repr(pd))
         self.assertIn("SelfDistiller(student='trn_demo'", repr(sd))
 
+    def test_cloud_bare_404_whoami_and_sample_thinking_and_push_fallback(self) -> None:
+        from unittest import mock
+        from grad._errors import ValidationError, error_from_response
+        from grad.trainers import _sample_body
+
+        # 1. Bare 404 on api.gradiated.com/v1/whoami should report endpoint_not_found, not cloud_training_unavailable
+        err = error_from_response(
+            status=404,
+            body=b"Not Found",
+            headers={},
+            method="GET",
+            url="https://api.gradiated.com/v1/whoami",
+        )
+        self.assertEqual(err.code, "endpoint_not_found")
+        self.assertIn("/v1/whoami", str(err))
+
+        # 2. _sample_body propagates top-level thinking kwarg to chat prompts
+        body_off = _sample_body([[{"role": "user", "content": "hi"}]], 8, 1, 0.0, 1.0, None, None, thinking=False)
+        self.assertEqual(body_off["prompts"][0]["thinking"], "off")
+        body_on = _sample_body([[{"role": "user", "content": "hi"}]], 8, 1, 0.0, 1.0, None, None, thinking=True)
+        self.assertEqual(body_on["prompts"][0]["thinking"], "on")
+        body_str = _sample_body([[{"role": "user", "content": "hi"}]], 8, 1, 0.0, 1.0, None, None, thinking="auto")
+        self.assertEqual(body_str["prompts"][0]["thinking"], "auto")
+
+        # 3. Datasets.push falls back to sequential chunks when server rejects upload_id with 422 unknown_field
+        wire = mock.Mock()
+        wire.create_upload.return_value = {"upload_id": "up_1", "url": "https://upload.example/put", "method": "PUT", "headers": {}}
+        pushed_bodies: list[dict] = []
+
+        def fake_push(name: str, body: dict, **kwargs: object) -> dict:
+            pushed_bodies.append(body)
+            if "upload_id" in body:
+                raise ValidationError(
+                    status=422,
+                    code="unknown_field",
+                    title="Validation error",
+                    detail="body: unknown fields 'upload_id', 'format'",
+                    request_id=None,
+                    method="POST",
+                    url="https://api.gradiated.com/v1/datasets/legacy-ds/records",
+                )
+            return {"id": "ds_1", "name": name, "version": len(pushed_bodies) - 1, "record_count": 3}
+
+        wire.push_dataset_records.side_effect = fake_push
+        transport = mock.Mock(timeout=30.0)
+        client = mock.Mock(_transport=transport, wire=wire)
+        from grad._resources import Datasets
+
+        ds_res = Datasets(client)
+        recs = [{"messages": [{"role": "user", "content": f"q{i}"}]} for i in range(3)]
+        ds = ds_res.push("legacy-ds", recs, chunk_size=1, metadata={"env": "test"}, idempotency_key="ik1")
+        self.assertEqual(ds.name, "legacy-ds")
+        self.assertEqual(len(pushed_bodies), 4)  # 1 failed upload_id + 3 sequential chunks
+        self.assertIn("upload_id", pushed_bodies[0])
+        self.assertEqual(len(pushed_bodies[1]["records"]), 1)
+        self.assertEqual(pushed_bodies[3]["metadata"], {"env": "test"})
+
 
 if __name__ == "__main__":
     unittest.main()

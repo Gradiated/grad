@@ -1584,6 +1584,8 @@ class ModelEvalSummary:
     p95_latency_ms: float
     total_input_tokens: int
     total_output_tokens: int
+    total_cost_usd: float | None = None
+    error_samples: tuple[str, ...] = ()
 
 
 @dataclass
@@ -1632,6 +1634,15 @@ class ByoEvalReport:
             lines.append("")
             lines.append("Metrics:")
             lines.extend(metric_lines)
+        error_lines: list[str] = []
+        for summary in self.models.values():
+            if summary.error_samples:
+                joined = "; ".join(summary.error_samples)
+                error_lines.append(f"  {summary.model}: {joined}")
+        if error_lines:
+            lines.append("")
+            lines.append("Errors:")
+            lines.extend(error_lines)
         return "\n".join(lines)
 
     def save_jsonl(self, path: str | os.PathLike[str]) -> Path:
@@ -1659,6 +1670,8 @@ class ByoEvalReport:
                     "p95_latency_ms": s.p95_latency_ms,
                     "total_input_tokens": s.total_input_tokens,
                     "total_output_tokens": s.total_output_tokens,
+                    "total_cost_usd": s.total_cost_usd,
+                    "error_samples": list(s.error_samples),
                 }
                 for name, s in self.models.items()
             },
@@ -1706,6 +1719,37 @@ def _coerce_fn_result(result: Any, rollout: RolloutSession) -> Trajectory:
     return rollout.finish(0.0, finish_reason="error", error="Eval callback returned without calling rollout.finish(...).")
 
 
+def _task_session_id_of(task: Any) -> str | None:
+    raw = task.get("session_id") if isinstance(task, Mapping) else getattr(task, "session_id", None)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _estimate_trajectory_cost_usd(
+    model_name: str | None,
+    metrics: Mapping[str, Any],
+    pricing: Mapping[str, float | Mapping[str, float]] | None,
+) -> float | None:
+    if not pricing or not model_name:
+        return None
+    spec = pricing.get(model_name)
+    if spec is None:
+        return None
+    if isinstance(spec, (int, float)) and not isinstance(spec, bool):
+        return float(spec)
+    if isinstance(spec, Mapping):
+        in_rate = spec.get("prompt", spec.get("input"))
+        out_rate = spec.get("completion", spec.get("output"))
+        if in_rate is None and out_rate is None:
+            return None
+        in_toks = float(metrics.get("input_tokens", 0.0) or 0.0)
+        out_toks = float(metrics.get("output_tokens", 0.0) or 0.0)
+        cost = (in_toks * float(in_rate or 0.0) + out_toks * float(out_rate or 0.0)) / 1_000_000.0
+        return round(cost, 8)
+    return None
+
+
 def run_byo_eval(
     tasks: Sequence[Any],
     fn: Callable[[Any, RolloutSession], Any],
@@ -1717,10 +1761,17 @@ def run_byo_eval(
     max_concurrency: int = 4,
     timeout_s: float | None = None,
     retries: int = 0,
+    score_name: str | None = None,
+    pricing: Mapping[str, float | Mapping[str, float]] | None = None,
     upload_dataset: str | None = None,
     client: Grad | None = None,
 ) -> ByoEvalReport:
-    """Run a local BYO eval callback ``fn(task, rollout)`` across tasks and models in parallel."""
+    """Run a local BYO eval callback ``fn(task, rollout)`` across tasks and models in parallel.
+
+    Pass ``score_name`` (e.g. ``"pass"``) to mirror ``reward`` into ``scores[score_name]`` and
+    ``pricing`` (per-model USD per 1M input/output tokens, or flat USD per request) to populate
+    ``metrics.cost_usd`` so uploaded trajectories feed directly into :class:`RouterRecipe`.
+    """
     if max_concurrency < 1:
         raise ValueError(f"max_concurrency must be >= 1, got {max_concurrency!r}.")
     if retries < 0:
@@ -1733,6 +1784,26 @@ def run_byo_eval(
         for task_idx, task in enumerate(tasks):
             work_items.append((seq, model_name, task_idx, task))
             seq += 1
+
+    def _finalize_traj(traj: Trajectory, task: Any, task_id: str, task_idx: int, model_name: str | None) -> Trajectory:
+        traj.task_id = task_id
+        traj.task_index = task_idx
+        task_sid = _task_session_id_of(task)
+        if task_sid is not None:
+            traj.session_id = task_sid
+        if model_name and "model" not in traj.metadata:
+            traj.metadata["model"] = model_name
+        if score_name and not traj.failed and score_name not in traj.scores and traj.reward is not None:
+            traj.scores[score_name] = float(traj.reward)
+        if pricing and "cost_usd" not in traj.metrics:
+            est_cost = _estimate_trajectory_cost_usd(
+                str(traj.metadata.get("model") or model_name or ""),
+                traj.metrics,
+                pricing,
+            )
+            if est_cost is not None:
+                traj.metrics["cost_usd"] = est_cost
+        return traj
 
     def _run_one(model_name: str | None, task_idx: int, task: Any) -> Trajectory:
         task_id = _task_id_of(task, task_idx)
@@ -1753,11 +1824,7 @@ def run_byo_eval(
                     else:
                         raw = _invoke_eval_fn(fn, task, rollout)
                     traj = _coerce_fn_result(raw, rollout)
-                    traj.task_id = task_id
-                    traj.task_index = task_idx
-                    if model_name and "model" not in traj.metadata:
-                        traj.metadata["model"] = model_name
-                    return traj
+                    return _finalize_traj(traj, task, task_id, task_idx, model_name)
                 except FuturesTimeoutError as exc:
                     last_exc = exc
                     if attempt == retries:
@@ -1767,8 +1834,7 @@ def run_byo_eval(
                             error=f"Task timed out after {timeout_s}s",
                             model=model_name,
                         )
-                        traj.task_index = task_idx
-                        return traj
+                        return _finalize_traj(traj, task, task_id, task_idx, model_name)
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc
                     if attempt == retries:
@@ -1778,8 +1844,7 @@ def run_byo_eval(
                             error=_redact_secrets(f"{type(exc).__name__}: {exc}"),
                             model=model_name,
                         )
-                        traj.task_index = task_idx
-                        return traj
+                        return _finalize_traj(traj, task, task_id, task_idx, model_name)
         # Unreachable, kept for strict mypy exhaustiveness
         raise RuntimeError(f"Task {task_id} failed: {last_exc}")  # pragma: no cover
 
@@ -1817,6 +1882,15 @@ def run_byo_eval(
             for k, v in t.scores.items():
                 metric_buckets.setdefault(k, []).append(float(v))
         metric_avgs = {k: sum(vals) / len(vals) for k, vals in metric_buckets.items() if vals}
+        costs = [float(t.metrics["cost_usd"]) for t in group if isinstance(t.metrics.get("cost_usd"), (int, float))]
+        total_cost = round(sum(costs), 8) if costs else None
+        seen_errs: list[str] = []
+        for t in group:
+            err_msg = t.error or (t.metadata.get("error") if isinstance(t.metadata, Mapping) else None)
+            if t.failed and isinstance(err_msg, str) and err_msg and err_msg not in seen_errs:
+                seen_errs.append(err_msg)
+                if len(seen_errs) >= 3:
+                    break
         summaries[model_label] = ModelEvalSummary(
             model=model_label,
             total=total,
@@ -1829,6 +1903,8 @@ def run_byo_eval(
             p95_latency_ms=_percentile(latencies, 0.95),
             total_input_tokens=in_toks,
             total_output_tokens=out_toks,
+            total_cost_usd=total_cost,
+            error_samples=tuple(seen_errs),
         )
 
     report = ByoEvalReport(models=summaries, trajectories=trajectories, pass_threshold=pass_threshold)

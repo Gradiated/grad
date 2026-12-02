@@ -271,8 +271,8 @@ class GRPOKL(PPO):
             return pg
         return pg + (values["w"] * (self.kl_coef * self._k3(logprobs, values["ref_lp"]))).sum()
 
-    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
-        base = super().stats(logprobs, values)
+    def stats(self, logprobs: Any, values: dict[str, Any], *, entropy: Any = None) -> Stats:
+        base = super().stats(logprobs, values, entropy=entropy)
         k3 = self._k3(logprobs.detach(), values["ref_lp"]).double()
         return {**base, "kl_ref": ("mean", k3.sum())}
 
@@ -722,7 +722,7 @@ class KLAnchor(CrossEntropy):
         kl = self._kl(logprobs, values["ref_lp"])
         return (values["w"] * (-logprobs + self.beta * kl)).sum()
 
-    def stats(self, logprobs: Any, values: dict[str, Any]) -> Stats:
+    def stats(self, logprobs: Any, values: dict[str, Any], *, entropy: Any = None) -> Stats:
         lp = logprobs.detach()
         ref = values["ref_lp"]
         kl = self._kl(lp, ref).double()
