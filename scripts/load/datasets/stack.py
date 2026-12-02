@@ -78,6 +78,8 @@ class Stack:
         self.tag = f"{os.getpid()}"
         self.log_dir = log_dir or Path(tempfile.mkdtemp(prefix="gradds-logs-"))
         self.log_dir.mkdir(parents=True, exist_ok=True)
+        if data_dir:
+            data_dir.mkdir(parents=True, exist_ok=True)
         self.scratch = Path(tempfile.mkdtemp(prefix="gradds-", dir=str(data_dir) if data_dir else None))
         self.procs: dict[str, list[subprocess.Popen[bytes]]] = {"api": [], "worker": []}
         self.containers: dict[str, str] = {}
