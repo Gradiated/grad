@@ -658,8 +658,8 @@ def _integration_slug(integration: Any) -> str:
 
 
 class Integrations(_Resource):
-    """Connections to providers (Langfuse, LangSmith, Braintrust, PostHog, Phoenix, Hugging Face,
-    W&B, MLflow) that sources, HF imports and training loggers use. Credentials are write-only."""
+    """Connections to providers (Langfuse, LangSmith, Braintrust, PostHog, Hugging Face, W&B,
+    MLflow) that sources, HF imports and training loggers use. Credentials are write-only."""
 
     def create(
         self,
@@ -670,9 +670,9 @@ class Integrations(_Resource):
         credentials: Mapping[str, Any] | None = None,
     ) -> Integration:
         """Connect a provider. ``credentials``: Langfuse ``public_key`` + ``secret_key``; LangSmith,
-        Braintrust and W&B ``api_key``; PostHog ``personal_api_key``; Phoenix ``api_key``
-        (optional); Hugging Face ``token``; MLflow ``token`` (optional). ``host`` defaults to the
-        provider's public host (required for Phoenix and MLflow); ``name`` to the provider
+        Braintrust and W&B ``api_key``; PostHog ``personal_api_key``; Hugging Face ``token``;
+        MLflow ``token`` (optional). ``host`` defaults to the provider's public host (required
+        for MLflow); ``name`` to the provider
         (``langfuse``, then ``langfuse-2``, ...). It starts ``pending``: call ``.test()``."""
         body: dict[str, Any] = {"provider": provider}
         if name is not None:

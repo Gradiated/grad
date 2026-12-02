@@ -9,7 +9,7 @@ import type {
   ImportJob,
   TrainerJob,
   UploadTicket,
-  SourceProviderKind,
+  StoredSourceProvider,
 } from "../contracts.js";
 import type {
   CompleteJobRequestSchema,
@@ -98,7 +98,7 @@ const MAX_DROP_REASONS = 101;
 export interface SyncPayload {
   kind: "provider";
   source_id: string;
-  provider: SourceProviderKind;
+  provider: StoredSourceProvider;
   full: boolean;
   /** Started by the schedule: its version may wait for version_interval. */
   scheduled?: boolean;

@@ -1,7 +1,7 @@
 import type { Clock } from "../../clock.js";
 import type {
-  IntegrationProvider,
   IntegrationStatus,
+  StoredIntegrationProvider,
 } from "../../contracts.js";
 import { conflict } from "../../errors.js";
 import type { IntegrationRepository, IntegrationRow } from "../types.js";
@@ -21,7 +21,7 @@ const toIntegration = (r: Row): IntegrationRow => ({
   id: String(r.id),
   workspace_id: String(r.workspace_id),
   name: String(r.name),
-  provider: String(r.provider) as IntegrationProvider,
+  provider: String(r.provider) as StoredIntegrationProvider,
   host: String(r.host),
   secret_name: sn(r.secret_name),
   status: statusOf(r.status),

@@ -275,13 +275,12 @@ fn providers_serialise_names_projects_and_filters() {
         SourceProvider::langfuse(),
         SourceProvider::langsmith(),
         SourceProvider::posthog(),
-        SourceProvider::phoenix(),
         SourceProvider::gradiated(),
     ]
     .map(|p| p.kind);
     assert_eq!(
         names,
-        ["langfuse", "langsmith", "posthog", "phoenix", "gradiated"]
+        ["langfuse", "langsmith", "posthog", "gradiated"]
     );
     assert_eq!(
         serde_json::to_value(SourceProvider::langsmith().integration("ls")).unwrap(),

@@ -14,12 +14,11 @@ export interface CreateIntegrationOptions extends RequestOptions {
   provider: IntegrationProvider;
   /** Unique per workspace (default: the provider, then `langfuse-2`, ...). */
   name?: string;
-  /** The provider's base URL (default: its public host; required for phoenix and mlflow). */
+  /** The provider's base URL (default: its public host; required for mlflow). */
   host?: string;
   /**
    * Write-only, never returned. Langfuse `publicKey` + `secretKey`; LangSmith, Braintrust and W&B
-   * `apiKey`; PostHog `personalApiKey`; Phoenix `apiKey` (optional); Hugging Face `token`; MLflow
-   * `token` (optional).
+   * `apiKey`; PostHog `personalApiKey`; Hugging Face `token`; MLflow `token` (optional).
    */
   credentials?: IntegrationCredentials;
 }

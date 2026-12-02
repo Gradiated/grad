@@ -35,7 +35,6 @@ __all__ = [
     "Gradiated",
     "Langfuse",
     "LangSmith",
-    "Phoenix",
     "PostHog",
     "SourceProvider",
 ]
@@ -115,13 +114,6 @@ class PostHog(SourceProvider):
 
 
 @dataclass(frozen=True, kw_only=True)
-class Phoenix(SourceProvider):
-    """Arize Phoenix (OpenInference) spans and annotations."""
-
-    kind: ClassVar[str] = "phoenix"
-
-
-@dataclass(frozen=True, kw_only=True)
 class Gradiated(SourceProvider):
     """Gradiated Cloud gateway traces and feedback (Cloud only; no integration).
 
@@ -163,7 +155,7 @@ def provider_body(
         if body.get("integration") is not None:
             body["integration"] = integration_name(body["integration"])
     elif provider is not None:
-        raise TypeError("provider must be one of grad.sources.Langfuse/LangSmith/Braintrust/PostHog/Phoenix/Gradiated, or a mapping with 'kind'.")
+        raise TypeError("provider must be one of grad.sources.Langfuse/LangSmith/Braintrust/PostHog/Gradiated, or a mapping with 'kind'.")
     name = integration_name(integration)
     if name is not None:
         body["integration"] = name

@@ -11,7 +11,7 @@ from typing import Any
 from unittest import mock
 
 from fixtures.provider_server import FakeProviderServer
-from fixtures.providers import BraintrustFixture, LangfuseFixture, LangSmithFixture, PhoenixFixture, PostHogFixture
+from fixtures.providers import BraintrustFixture, LangfuseFixture, LangSmithFixture, PostHogFixture
 from fixtures.providers.base import NOW, iso
 
 from grad_trainer.errors import SourceAPIChangedError, SourceAuthError, SourceUnavailableError
@@ -22,7 +22,6 @@ from grad_trainer.providers.gradiated import GradiatedProvider
 from grad_trainer.providers.http import EgressPolicy, _PinnedHTTPSConnection
 from grad_trainer.providers.langfuse import LangfuseProvider
 from grad_trainer.providers.langsmith import LangSmithProvider
-from grad_trainer.providers.phoenix import PhoenixProvider
 from grad_trainer.providers.posthog import PostHogProvider
 from grad_trainer.records import merge_records
 
@@ -236,36 +235,6 @@ class PostHogQuirks(Served):
             self.sync(self.provider(fx, server))
 
 
-class PhoenixQuirks(Served):
-    def test_label_only_annotations_and_fallback_io(self) -> None:
-        p = PhoenixProvider()
-        self.assertIsNone(p.to_score_update({"span_id": "s", "name": "n", "result": {"label": "good", "score": None}}))
-        span = {"context": {"span_id": "s1"}, "attributes": {"input": {"value": "q?"}, "output": {"value": '{"content": "a"}'}, "metadata": "not json"}}
-        rec = p.to_record(span)
-        self.assertEqual([m["content"] for m in rec["messages"]], ["q?", "a"])
-        self.assertEqual(p.auth_headers(""), {})
-
-    def test_single_value_filters_become_attribute_pairs(self) -> None:
-        fx, server = self.serve(PhoenixFixture(), traces=3)
-        records, _ = self.sync(self.provider(fx, server, filters={"user_id": "user-7", "session_id": ["sess-1", "sess-2"]}))
-        self.assertEqual(sorted(r["id"] for r in records), ["tr-1", "tr-2"])
-        spans = next(r for r in server.requests if r.path.endswith("/spans"))
-        self.assertEqual(spans.query["attribute"], ['user.id:"user-7"'], "two sessions can't be one AND-ed pair")
-
-    def test_needs_a_host(self) -> None:
-        with self.assertRaisesRegex(SourceUnavailableError, "needs a host"):
-            PhoenixProvider().fetch_traces(None, None)
-
-    def test_annotations_are_paged_per_span_page(self) -> None:
-        fx, server = self.serve(PhoenixFixture())
-        for n in range(3):
-            fx.add_score("tr-1", f"a{n}", 0.5, NOW - timedelta(minutes=30))
-        with mock.patch("grad_trainer.providers.phoenix.ANNOTATIONS_LIMIT", 2):
-            records, _ = self.sync(self.provider(fx, server))
-        merged = {r["id"]: r for r in merge_records(records)}
-        self.assertEqual(merged["tr-1"]["scores"], {"a0": 0.5, "a1": 0.5, "a2": 0.5})
-
-
 class GradiatedQuirks(unittest.TestCase):
     def test_self_hosted_has_no_gradiated_source(self) -> None:
         with self.assertRaisesRegex(SourceUnavailableError, "only available on Gradiated Cloud"):
@@ -285,7 +254,7 @@ class RegistryAndTlsTests(unittest.TestCase):
     def test_unknown_provider(self) -> None:
         with self.assertRaisesRegex(SourceUnavailableError, "Unknown source provider 'helicone'"):
             build_provider({"provider": "helicone"})
-        self.assertEqual(list(PROVIDERS)[-1], "phoenix")
+        self.assertEqual(list(PROVIDERS)[-1], "langfuse")
 
     def test_https_connects_to_the_vetted_ip_with_sni(self) -> None:
         conn = _PinnedHTTPSConnection("api.example.com", 443, "93.184.216.34", 5)

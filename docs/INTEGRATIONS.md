@@ -1,8 +1,8 @@
 # Integrations and sources
 
-An **integration** is a workspace's connection to a provider: Langfuse, LangSmith, Braintrust, PostHog, Arize Phoenix, Hugging Face, Weights & Biases or MLflow. You connect a provider once, then use the integration for:
+An **integration** is a workspace's connection to a provider: Langfuse, LangSmith, Braintrust, PostHog, Hugging Face, Weights & Biases or MLflow. You connect a provider once, then use the integration for:
 
-- **trace sources** (Langfuse, LangSmith, Braintrust, PostHog, Phoenix): an integration plus one dataset, filters, a schedule and sampling. One integration can feed many datasets.
+- **trace sources** (Langfuse, LangSmith, Braintrust, PostHog): an integration plus one dataset, filters, a schedule and sampling. One integration can feed many datasets.
 - **Hugging Face imports** of private or gated datasets and artifacts.
 - **training loggers** (W&B, MLflow).
 
@@ -61,7 +61,6 @@ Over HTTP: `POST /v1/integrations`, `GET /v1/integrations`, `GET|PATCH|DELETE /v
 | `langsmith` | `apiKey` | `https://api.smith.langchain.com` | `LANGSMITH_API_KEY`, `LANGSMITH_ENDPOINT` |
 | `braintrust` | `apiKey` | `https://api.braintrust.dev` | `BRAINTRUST_API_KEY` |
 | `posthog` | `personalApiKey` | `https://us.posthog.com` | `POSTHOG_PERSONAL_API_KEY`, `POSTHOG_HOST` |
-| `phoenix` | `apiKey` (optional) | required: your Phoenix Cloud space or self-hosted URL | `PHOENIX_API_KEY` |
 | `huggingface` | `token` | `https://huggingface.co` (fixed) | `HF_TOKEN` |
 | `wandb` | `apiKey` | `https://api.wandb.ai` | `WANDB_API_KEY` |
 | `mlflow` | `token` (optional) | required: the tracking URI | `MLFLOW_TRACKING_URI`, `MLFLOW_TRACKING_TOKEN` |
@@ -89,6 +88,10 @@ Changing the host of an integration that holds credentials needs every credentia
 ## Deleting
 
 `DELETE /v1/integrations/{name}` answers `409 integration_in_use` while anything uses it. The problem body's `used_by` lists the sources (with their datasets), the unfinished imports and the unfinished runs that log through it. Every `Integration` also carries `used_by`.
+
+## Removed providers
+
+Arize Phoenix is no longer supported. Creating a `phoenix` integration is a `422` (an unknown provider), and so is a `phoenix` source (`422 source_provider_removed`). A self-hosted server that still holds Phoenix integrations or sources from an earlier release keeps them readable so you can remove them: the integration reads back `failing`, and testing or updating it is `422 integration_provider_removed`. The source reads back `paused` with a `paused_reason` that says Phoenix support was removed, and syncing or updating it is `422 source_provider_removed`. Remove the sources (`grad sources rm ID`; their datasets and versions stay), then the integration (`grad integrations rm NAME`).
 
 ## Permissions
 

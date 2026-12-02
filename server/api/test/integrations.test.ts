@@ -153,10 +153,10 @@ describe("integrations API", () => {
       422,
       "integration_credentials_invalid",
     ]);
-    expect(await codes({ provider: "phoenix" })).toEqual([
-      422,
-      "integration_host_required",
-    ]);
+    // Arize Phoenix was dropped: an unknown provider like any other.
+    expect(
+      await codes({ provider: "phoenix", host: "https://phoenix.example.com" }),
+    ).toEqual([422, "validation_error"]);
     expect(await codes({ provider: "mlflow" })).toEqual([
       422,
       "integration_host_required",
@@ -189,13 +189,13 @@ describe("integrations API", () => {
       }),
     ).toEqual([422, "unknown_field"]);
 
-    // Optional credentials: a Phoenix or MLflow server without auth.
-    const phoenix = await create(t, {
-      provider: "phoenix",
+    // Optional credentials: an MLflow server without auth.
+    const mlflow = await create(t, {
+      provider: "mlflow",
       host: `${provider.url}/`,
     });
-    expect(phoenix.status).toBe(201);
-    expect(phoenix.body.host).toBe(provider.url);
+    expect(mlflow.status).toBe(201);
+    expect(mlflow.body.host).toBe(provider.url);
     const hf = await create(t, {
       provider: "huggingface",
       host: "https://huggingface.co",
@@ -279,16 +279,6 @@ describe("integrations API", () => {
         header: (h) => expect(h.authorization).toBe("Bearer phx_fake"),
       },
       {
-        body: { provider: "phoenix", credentials: { api_key: "px-fake" } },
-        path: "/v1/projects?limit=1",
-        header: (h) => expect(h.authorization).toBe("Bearer px-fake"),
-      },
-      {
-        body: { provider: "phoenix", name: "phoenix-open" },
-        path: "/v1/projects?limit=1",
-        header: (h) => expect(h.authorization).toBeUndefined(),
-      },
-      {
         body: { provider: "wandb", credentials: { api_key: "wb-fake" } },
         path: "/graphql",
         header: (h) =>
@@ -300,6 +290,11 @@ describe("integrations API", () => {
         body: { provider: "mlflow", credentials: { token: "ml-fake" } },
         path: "/api/2.0/mlflow/experiments/search?max_results=1",
         header: (h) => expect(h.authorization).toBe("Bearer ml-fake"),
+      },
+      {
+        body: { provider: "mlflow", name: "mlflow-open" },
+        path: "/api/2.0/mlflow/experiments/search?max_results=1",
+        header: (h) => expect(h.authorization).toBeUndefined(),
       },
     ];
 

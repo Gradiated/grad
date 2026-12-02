@@ -242,7 +242,6 @@ func TestProviderBodies(t *testing.T) {
 	}{
 		{grad.LangSmithSource{Project: "support"}, map[string]any{"kind": "langsmith", "project": "support"}},
 		{grad.PostHogSource{Project: "123"}, map[string]any{"kind": "posthog", "project": "123"}},
-		{grad.PhoenixSource{}, map[string]any{"kind": "phoenix"}},
 		{grad.LangfuseSource{}, map[string]any{"kind": "langfuse"}},
 		{grad.GradiatedSource{Tasks: []string{"t"}, Versions: []string{"v1"}, Filters: map[string]any{"trainable_only": true}},
 			map[string]any{"kind": "gradiated", "filters": map[string]any{"tasks": []any{"t"}, "versions": []any{"v1"}, "trainable_only": true}}},

@@ -62,21 +62,6 @@
       "has_feedback",
       "min_score"
     ],
-    "phoenix": [
-      "tags",
-      "environment",
-      "model",
-      "version",
-      "release",
-      "name",
-      "user_id",
-      "session_id",
-      "metadata",
-      "from",
-      "to",
-      "has_feedback",
-      "min_score"
-    ],
     "gradiated": [
       "tags",
       "environment",

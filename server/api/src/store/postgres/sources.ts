@@ -1,5 +1,5 @@
 import type { Clock } from "../../clock.js";
-import type { SourceProviderKind } from "../../contracts.js";
+import type { StoredSourceProvider } from "../../contracts.js";
 import { newId } from "../../ids.js";
 import type {
   SealedSecretRow,
@@ -135,7 +135,7 @@ const toSource = (r: Row): SourceRecord => ({
   workspace_id: String(r.workspace_id),
   dataset_id: String(r.dataset_id),
   dataset: String(r.dataset),
-  provider: String(r.provider) as SourceProviderKind,
+  provider: String(r.provider) as StoredSourceProvider,
   integration_id: sn(r.integration_id),
   integration_name: sn(r.integration_name),
   project: sn(r.project),

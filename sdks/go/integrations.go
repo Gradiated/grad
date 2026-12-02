@@ -11,7 +11,7 @@ import (
 
 type (
 	// IntegrationProvider is a tool a workspace can connect: "langfuse", "langsmith",
-	// "braintrust", "posthog", "phoenix", "huggingface", "wandb" or "mlflow".
+	// "braintrust", "posthog", "huggingface", "wandb" or "mlflow".
 	IntegrationProvider = generated.IntegrationProvider
 	// IntegrationStatus is "pending" (not verified yet), "active" (the last test passed) or
 	// "failing" (LastError says why).
@@ -23,7 +23,7 @@ type (
 
 // Credentials are an integration's write-only keys; set the fields the provider takes:
 // Langfuse PublicKey and SecretKey; LangSmith, Braintrust and W&B APIKey; PostHog
-// PersonalAPIKey; Phoenix APIKey (optional); Hugging Face Token; MLflow Token (optional).
+// PersonalAPIKey; Hugging Face Token; MLflow Token (optional).
 type Credentials struct {
 	PublicKey, SecretKey, APIKey, PersonalAPIKey, Token string
 }
@@ -47,8 +47,8 @@ type IntegrationParams struct {
 	Provider IntegrationProvider
 	// Name is unique per workspace (default: the provider, then "langfuse-2", ...).
 	Name string
-	// Host is the provider's base URL (default: its public host). Required for Phoenix (the
-	// space or server URL) and MLflow (the tracking URI).
+	// Host is the provider's base URL (default: its public host). Required for MLflow (the
+	// tracking URI).
 	Host        string
 	Credentials Credentials
 }

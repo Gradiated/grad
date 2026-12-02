@@ -102,17 +102,6 @@ const PROVIDERS: &[Provider] = &[
         host_required: false,
     },
     Provider {
-        name: "phoenix",
-        fields: &[field(
-            "api_key",
-            "Phoenix API key",
-            false,
-            "PHOENIX_API_KEY",
-        )],
-        host_env: &[],
-        host_required: true,
-    },
-    Provider {
         name: "huggingface",
         fields: &[field("token", "Hugging Face token", true, "HF_TOKEN")],
         host_env: &[],
@@ -674,6 +663,7 @@ mod tests {
         assert_eq!(provider("HF").unwrap().name, "huggingface");
         assert_eq!(provider(" Langfuse ").unwrap().name, "langfuse");
         assert!(provider("datadog").is_err());
+        assert!(provider("phoenix").is_err(), "Arize Phoenix was dropped");
     }
 
     #[test]
@@ -691,9 +681,7 @@ mod tests {
             [("public_key", true), ("secret_key", true)]
         );
         assert_eq!(fields("posthog"), [("personal_api_key", true)]);
-        assert_eq!(fields("phoenix"), [("api_key", false)]);
         assert_eq!(fields("mlflow"), [("token", false)]);
-        assert!(provider("phoenix").unwrap().host_required);
         assert!(provider("mlflow").unwrap().host_required);
     }
 }

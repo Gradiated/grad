@@ -100,7 +100,6 @@ describe("sources", () => {
     expect(sources.braintrust({ integration: bt, project: "support-bot" })).toEqual({ kind: "braintrust", integration: "bt", project: "support-bot" });
     expect(sources.langsmith({ integration: "ls" })).toEqual({ kind: "langsmith", integration: "ls" });
     expect(sources.posthog({ project: "123", filters: { event: "$ai_generation" } }).filters).toEqual({ event: "$ai_generation" });
-    expect(sources.phoenix()).toEqual({ kind: "phoenix" });
     expect(sources.langfuse()).toEqual({ kind: "langfuse" });
     expect(sources.gradiated({ models: ["a/m"], tasks: ["t"], versions: ["v1"], filters: { trainable_only: true } })).toEqual({
       kind: "gradiated",

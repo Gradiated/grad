@@ -108,12 +108,6 @@ export const PROVIDERS: Record<IntegrationProvider, ProviderSpec> = {
   langsmith: { label: "LangSmith", defaultHost: "https://api.smith.langchain.com", fields: [{ key: "apiKey", label: "API key", placeholder: "lsv2_..." }] },
   braintrust: { label: "Braintrust", defaultHost: "https://api.braintrust.dev", fields: [{ key: "apiKey", label: "API key", placeholder: "sk-..." }] },
   posthog: { label: "PostHog", defaultHost: "https://us.posthog.com", fields: [{ key: "personalApiKey", label: "Personal API key", placeholder: "phx_..." }] },
-  phoenix: {
-    label: "Arize Phoenix",
-    defaultHost: null,
-    hostLabel: "Phoenix URL (Phoenix Cloud space or self-hosted)",
-    fields: [{ key: "apiKey", label: "API key", placeholder: "Phoenix API key", optional: true }],
-  },
   huggingface: { label: "Hugging Face", defaultHost: "https://huggingface.co", fixedHost: true, fields: [{ key: "token", label: "Access token", placeholder: "hf_..." }] },
   wandb: { label: "Weights & Biases", defaultHost: "https://api.wandb.ai", fields: [{ key: "apiKey", label: "API key", placeholder: "W&B API key" }] },
   mlflow: {
@@ -389,9 +383,12 @@ const IntegrationsSection = () => {
                             {testing === i.name && <span className="spinner" />}
                             Test
                           </button>
-                          <button type="button" className="btn sm" onClick={() => setEditing({ mode: "rotate", integration: i })}>
-                            Rotate
-                          </button>
+                          {/* A provider grad dropped (a stored Arize Phoenix one) can only be deleted. */}
+                          {i.provider in PROVIDERS && (
+                            <button type="button" className="btn sm" onClick={() => setEditing({ mode: "rotate", integration: i })}>
+                              Rotate
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn sm danger ghost"
@@ -414,7 +411,7 @@ const IntegrationsSection = () => {
 
         {showTable && !list.loading && !err && list.items.length === 0 && (
           <Empty title="No integrations" icon={<IconKey />}>
-            Connect Langfuse, LangSmith, Braintrust, PostHog, Phoenix, Hugging Face, W&amp;B or MLflow to use it for trace sources, Hugging Face imports and training loggers.
+            Connect Langfuse, LangSmith, Braintrust, PostHog, Hugging Face, W&amp;B or MLflow to use it for trace sources, Hugging Face imports and training loggers.
           </Empty>
         )}
 

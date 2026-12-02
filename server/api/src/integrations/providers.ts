@@ -1,7 +1,10 @@
-import type {
-  CredentialField,
-  Credentials,
-  IntegrationProvider,
+import {
+  isRemovedProvider,
+  providerRemovedMessage,
+  type CredentialField,
+  type Credentials,
+  type IntegrationProvider,
+  type StoredIntegrationProvider,
 } from "../contracts.js";
 import { invalid } from "../errors.js";
 import { assertSafeExternalUrl } from "../secret-hosts.js";
@@ -10,7 +13,7 @@ import { assertSafeExternalUrl } from "../secret-hosts.js";
 interface ProviderSpec {
   /** Credential fields, in the order a prompt asks for them. */
   fields: readonly CredentialField[];
-  /** Fields that may be left out (Phoenix and MLflow servers without auth). */
+  /** Fields that may be left out (MLflow servers without auth). */
   optional: readonly CredentialField[];
   /** The public host; null: the integration must name one. */
   defaultHost: string | null;
@@ -41,7 +44,6 @@ export const PROVIDER_SPECS: Readonly<
     optional: [],
     defaultHost: "https://us.posthog.com",
   },
-  phoenix: { fields: ["api_key"], optional: ["api_key"], defaultHost: null },
   huggingface: {
     fields: ["token"],
     optional: [],
@@ -56,6 +58,21 @@ export const PROVIDER_SPECS: Readonly<
   mlflow: { fields: ["token"], optional: ["token"], defaultHost: null },
 };
 
+/**
+ * The provider of an integration grad can use; 422
+ * integration_provider_removed for one of a provider it dropped.
+ */
+export const supportedProvider = (record: {
+  name: string;
+  provider: StoredIntegrationProvider;
+}): IntegrationProvider => {
+  if (!isRemovedProvider(record.provider)) return record.provider;
+  throw invalid(
+    "integration_provider_removed",
+    `${providerRemovedMessage(record.provider)} Integration '${record.name}' can't be used or changed; remove it with 'grad integrations rm ${record.name}' (after removing the sources that use it).`,
+  );
+};
+
 /** The integration's base URL: normalised `host`, else the provider's public one. */
 export const integrationHost = (
   provider: IntegrationProvider,
@@ -67,9 +84,7 @@ export const integrationHost = (
     if (spec.defaultHost) return spec.defaultHost;
     throw invalid(
       "integration_host_required",
-      provider === "phoenix"
-        ? "A phoenix integration needs a host: your Phoenix Cloud space URL (https://app.phoenix.arize.com/s/SPACE) or your self-hosted Phoenix URL."
-        : "An mlflow integration needs a host: the tracking URI of your MLflow server.",
+      "An mlflow integration needs a host: the tracking URI of your MLflow server.",
     );
   }
   const value = host.trim().replace(/\/+$/, "");
@@ -207,8 +222,6 @@ export const probeRequest = (
       return get("/v1/project?limit=1", bearer(credentials.api_key));
     case "posthog":
       return get("/api/users/@me/", bearer(credentials.personal_api_key));
-    case "phoenix":
-      return get("/v1/projects?limit=1", bearer(credentials.api_key));
     case "huggingface":
       return get("/api/whoami-v2", bearer(credentials.token));
     case "wandb":

@@ -360,8 +360,8 @@ pub struct Integration {
     pub workspace_id: String,
     /// Unique per workspace; how sources, imports and loggers refer to it.
     pub name: String,
-    /// `langfuse`, `langsmith`, `braintrust`, `posthog`, `phoenix`, `huggingface`, `wandb`
-    /// or `mlflow`.
+    /// `langfuse`, `langsmith`, `braintrust`, `posthog`, `huggingface`, `wandb` or
+    /// `mlflow`.
     pub provider: String,
     /// Where its credentials go: the provider's base URL.
     pub host: String,
@@ -458,8 +458,8 @@ impl IntegrationName for &String {
 
 /// An integration's write-only keys; set the fields the provider takes: Langfuse
 /// `public_key` and `secret_key`; LangSmith, Braintrust and W&B `api_key`; PostHog
-/// `personal_api_key`; Phoenix `api_key` (optional); Hugging Face `token`; MLflow `token`
-/// (optional). `Debug` never prints them.
+/// `personal_api_key`; Hugging Face `token`; MLflow `token` (optional). `Debug` never
+/// prints them.
 #[derive(Clone, Default, PartialEq, Serialize)]
 pub struct Credentials {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -484,7 +484,7 @@ impl Credentials {
         }
     }
 
-    /// LangSmith, Braintrust, W&B or Phoenix: an API key.
+    /// LangSmith, Braintrust or W&B: an API key.
     pub fn api_key(key: impl Into<String>) -> Self {
         Credentials {
             api_key: Some(key.into()),
@@ -537,8 +537,8 @@ pub struct CreateIntegration {
     /// Default: the provider (`langfuse`), then `langfuse-2`, ...
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// The provider's base URL (default: its public host). Required for Phoenix (the space
-    /// or server URL) and MLflow (the tracking URI).
+    /// The provider's base URL (default: its public host). Required for MLflow (the tracking
+    /// URI).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -607,7 +607,7 @@ impl IntegrationUpdate {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SourceProvider {
-    /// `langfuse`, `langsmith`, `braintrust`, `posthog`, `phoenix` or `gradiated`; empty
+    /// `langfuse`, `langsmith`, `braintrust`, `posthog` or `gradiated`; empty
     /// with an `integration` (its provider).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub kind: String,
@@ -658,11 +658,6 @@ impl SourceProvider {
     /// PostHog LLM analytics events and survey feedback (needs `project`).
     pub fn posthog() -> Self {
         Self::new("posthog")
-    }
-
-    /// Arize Phoenix spans and annotations.
-    pub fn phoenix() -> Self {
-        Self::new("phoenix")
     }
 
     /// Gradiated Cloud gateway traces and feedback (Cloud only; no integration).

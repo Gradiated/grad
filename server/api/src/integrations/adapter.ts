@@ -2,6 +2,7 @@ import type {
   Credentials,
   IntegrationProvider,
   IntegrationStatus,
+  StoredIntegrationProvider,
 } from "../contracts.js";
 import { newId } from "../ids.js";
 import type { SecretService } from "../services/secrets.js";
@@ -13,14 +14,14 @@ import type {
   Store,
 } from "../store/types.js";
 import { log } from "../telemetry/log.js";
-import { credentialsOf, wireValue } from "./providers.js";
+import { credentialsOf, supportedProvider, wireValue } from "./providers.js";
 
 /** An integration as its store keeps it (never with credentials). */
 export interface IntegrationRecord {
   id: string;
   workspace_id: string;
   name: string;
-  provider: IntegrationProvider;
+  provider: StoredIntegrationProvider;
   host: string;
   status: IntegrationStatus;
   last_error: string | null;
@@ -199,7 +200,7 @@ export const createLocalIntegrations = (deps: {
           secretName = await store(
             workspaceId,
             id,
-            row.provider,
+            supportedProvider(row),
             patch.credentials,
           );
           if (previous !== secretName) await release(workspaceId, id, previous);
@@ -239,7 +240,7 @@ export const createLocalIntegrations = (deps: {
 
       return {
         record: toRecord(row),
-        credentials: credentialsOf(row.provider, value),
+        credentials: credentialsOf(supportedProvider(row), value),
       };
     },
   };

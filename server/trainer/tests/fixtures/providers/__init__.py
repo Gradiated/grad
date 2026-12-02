@@ -4,7 +4,6 @@ from .braintrust import BraintrustFixture
 from .gradiated import GradiatedFixture
 from .langfuse import LangfuseFixture
 from .langsmith import LangSmithFixture
-from .phoenix import PhoenixFixture
 from .posthog import PostHogFixture
 
-FIXTURES = [LangfuseFixture, LangSmithFixture, BraintrustFixture, PostHogFixture, PhoenixFixture, GradiatedFixture]
+FIXTURES = [LangfuseFixture, LangSmithFixture, BraintrustFixture, PostHogFixture, GradiatedFixture]

@@ -13,7 +13,6 @@ from .braintrust import BraintrustProvider
 from .gradiated import GradiatedProvider
 from .langfuse import LangfuseProvider
 from .langsmith import LangSmithProvider
-from .phoenix import PhoenixProvider
 from .posthog import PostHogProvider
 from .sync import SyncEngine, SyncResult
 
@@ -24,7 +23,6 @@ PROVIDERS: dict[str, type[Provider]] = {
     "langsmith": LangSmithProvider,
     "braintrust": BraintrustProvider,
     "langfuse": LangfuseProvider,
-    "phoenix": PhoenixProvider,
 }
 
 

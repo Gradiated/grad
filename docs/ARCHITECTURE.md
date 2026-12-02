@@ -36,7 +36,7 @@ flowchart TB
 Workers never connect to Postgres or hold S3 credentials — they poll `grad-server` over HTTP with scoped worker tokens (`static`, Kubernetes projected `TokenReview`, or short-lived `lease` tokens) and transfer bytes via presigned URLs.
 
 - **GPU trainer workers (`grad-trainer`):** execute managed recipes (`sft`, `dpo`, `router`, `decision`, `cartridge`, `embedding`, `distill`, `reward`) and interactive [Trainer sessions](TRAINER_API.md) (LoRA training + colocated vLLM/HF sampling).
-- **CPU import workers (`grad-trainer` with `import` kind):** ingest local files, Hugging Face datasets/benchmarks, external artifact uploads/imports, and scheduled observability source syncs (Langfuse, LangSmith, Braintrust, PostHog, Phoenix). Isolating imports on a separate pool keeps integration credentials off GPU pods.
+- **CPU import workers (`grad-trainer` with `import` kind):** ingest local files, Hugging Face datasets/benchmarks, external artifact uploads/imports, and scheduled observability source syncs (Langfuse, LangSmith, Braintrust, PostHog). Isolating imports on a separate pool keeps integration credentials off GPU pods.
 - **Eval workers (`grad-eval-worker`):** run single-turn evals, dataset scoring, router labeling, and distillation teacher calls against OpenAI-compatible inference/judge endpoints (`GRAD_INFERENCE_BASE_URL`, `GRAD_JUDGE_BASE_URL`). API deploys never interrupt in-flight evals.
 - **Fair queue & GPU matching:** claims are fair across workspaces (fewest running jobs first, bounded by per-workspace running and queued caps). GPU workers prioritize runs that require their GPU memory tier before claiming smaller runs.
 
