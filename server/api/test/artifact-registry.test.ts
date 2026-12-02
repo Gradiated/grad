@@ -472,16 +472,19 @@ describe("artifact registry: layout, provenance, uploads, imports, pins", () => 
       const res = await createImport(body);
       expect(res.body.code, code).toBe(code);
     }
-    // The HF token secret needs secrets:read too.
+    // An HF import names a huggingface integration the workspace has.
     const writer = await t.mintKey(WORKSPACE_A, ["artifacts:write"]);
-    const secret = await createImport(
+    const missing = await createImport(
       {
-        source: { kind: "hf", repo: "a/b", secret: "hf-token" },
+        source: { kind: "hf", repo: "a/b", integration: "hf-token" },
         base_model: "test/tiny-qwen3",
       },
       writer,
     );
-    expect(secret.status).toBe(403);
+    expect([missing.status, missing.body.code]).toEqual([
+      422,
+      "integration_not_found",
+    ]);
     expect((await t.json("/v1/artifact-imports/imp_nope")).status).toBe(404);
   });
 });

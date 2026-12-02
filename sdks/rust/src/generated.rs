@@ -122,8 +122,8 @@ string_enum! {
         ArtifactsRead => "artifacts:read",
         ArtifactsWrite => "artifacts:write",
         ArtifactsPin => "artifacts:pin",
-        SecretsRead => "secrets:read",
-        SecretsWrite => "secrets:write",
+        IntegrationsRead => "integrations:read",
+        IntegrationsWrite => "integrations:write",
         SourcesRead => "sources:read",
         SourcesWrite => "sources:write",
         DeploymentsWrite => "deployments:write",
@@ -225,9 +225,9 @@ pub struct ArtifactImportSource {
     /// Branch, tag or commit (default main). The import pins the commit it resolves.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
-    /// Name of a workspace secret holding a Hugging Face token, for gated or private repos.
+    /// A huggingface integration whose token reads gated or private repos. Default: the workspace's only huggingface integration; with none, public access.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub secret: Option<String>,
+    pub integration: Option<String>,
 }
 
 string_enum! {
@@ -247,6 +247,8 @@ pub struct ArtifactImportSourceType {
     pub repo: Option<String>,
     /// HF imports: the requested revision, then the pinned commit once imported.
     pub revision: Option<String>,
+    /// HF imports: the huggingface integration used, if any.
+    pub integration: Option<String>,
 }
 
 string_enum! {
@@ -1417,9 +1419,9 @@ pub struct ImportSource {
     pub keep_extra_metadata: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<i64>,
-    /// Name of a workspace secret holding a Hugging Face token, for gated or private datasets. The worker receives the token at claim time.
+    /// A huggingface integration whose token reads gated or private datasets. Default: the workspace's only huggingface integration; with none, public access.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub secret: Option<String>,
+    pub integration: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub benchmark: Option<ImportSourceBenchmark>,
 }
@@ -1504,24 +1506,19 @@ pub struct LoggerSpec {
     pub project: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entity: Option<String>,
-    /// W&B server (default https://api.wandb.ai).
+    /// The wandb integration (API key and host). Default: the workspace's only wandb integration.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
-    /// Workspace secret holding the W&B API key.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub secret: Option<String>,
+    pub integration: Option<String>,
     /// Tracker run name (default: the grad run name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tracking_uri: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub experiment: Option<String>,
 }
 
 impl LoggerSpec {
     /// Every property name in the schema.
-    pub const FIELDS: &'static [&'static str] = &["kind", "project", "entity", "host", "secret", "run_name", "tracking_uri", "experiment"];
+    pub const FIELDS: &'static [&'static str] = &["kind", "project", "entity", "integration", "run_name", "experiment"];
 }
 
 string_enum! {
@@ -3547,6 +3544,8 @@ pub const LIST_EVAL_RESULTS_LIMIT_MAX: u32 = 200;
 pub const LIST_EVALS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_imports` (the server clamps larger values).
 pub const LIST_IMPORTS_LIMIT_MAX: u32 = 200;
+/// Largest `limit` accepted by `list_integrations` (the server clamps larger values).
+pub const LIST_INTEGRATIONS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_run_checkpoints` (the server clamps larger values).
 pub const LIST_RUN_CHECKPOINTS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_run_events` (the server clamps larger values).
@@ -3557,8 +3556,6 @@ pub const LIST_RUN_METRICS_LIMIT_MAX: u32 = 5000;
 pub const LIST_RUN_METRICS_MAX_POINTS_MAX: u32 = 5000;
 /// Largest `limit` accepted by `list_runs` (the server clamps larger values).
 pub const LIST_RUNS_LIMIT_MAX: u32 = 200;
-/// Largest `limit` accepted by `list_secrets` (the server clamps larger values).
-pub const LIST_SECRETS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_sources` (the server clamps larger values).
 pub const LIST_SOURCES_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_trainer_ops` (the server clamps larger values).

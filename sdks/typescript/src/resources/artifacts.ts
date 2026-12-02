@@ -12,6 +12,7 @@ import { ArtifactImportFailedError, GradUsageError } from "../errors.js";
 import { Paginator } from "../pagination.js";
 import { Pending } from "../pending.js";
 import { pollUntil, type WaitOptions } from "../polling.js";
+import { integrationName, type IntegrationLike } from "./integrations.js";
 
 export type ArtifactRef = string | { id: string } | { name: string; version: string };
 
@@ -36,8 +37,8 @@ export interface ArtifactFromHfOptions extends Omit<ArtifactUploadOptions, "name
   name?: string;
   /** Branch, tag or commit (or `hf://owner/name@revision`); the import pins the commit. */
   revision?: string;
-  /** Workspace secret holding an HF token (gated or private repos). */
-  secret?: string;
+  /** A Hugging Face integration whose token reads gated or private repos (default: the workspace's only one). */
+  integration?: IntegrationLike;
 }
 
 export interface DownloadOptions extends StreamOptions {
@@ -147,7 +148,7 @@ const uploadArtifact = async (core: Core, path: string, options: ArtifactUploadO
 };
 
 const importHf = (core: Core, uri: string, options: ArtifactFromHfOptions): Promise<ArtifactImport> => {
-  const { base, format = "peft_lora", name, revision, secret, ...request } = options;
+  const { base, format = "peft_lora", name, revision, integration, ...request } = options;
   const parsed = parseHfUri(uri, revision);
   return createImport(
     core,
@@ -156,7 +157,7 @@ const importHf = (core: Core, uri: string, options: ArtifactFromHfOptions): Prom
         kind: "hf",
         repo: parsed.repo,
         ...(parsed.revision !== undefined ? { revision: parsed.revision } : {}),
-        ...(secret !== undefined ? { secret } : {}),
+        ...(integration !== undefined ? { integration: integrationName(integration) } : {}),
       },
       baseModel: base,
       format,

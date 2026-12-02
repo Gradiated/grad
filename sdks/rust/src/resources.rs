@@ -135,7 +135,7 @@ resource!(Runs);
 resource!(Checkpoints);
 resource!(Artifacts);
 resource!(Evals);
-resource!(Secrets);
+resource!(Integrations);
 resource!(UsageLedger);
 resource!(Sources);
 resource!(Trainers);
@@ -267,6 +267,7 @@ impl Models<'_> {
             method: "GET".into(),
             url: format!("{}/v1/base-models", self.c.base_url()),
             retry_after: None,
+            problem: None,
         })))
     }
 }
@@ -723,8 +724,9 @@ impl Datasets<'_> {
     }
 
     /// Import a Hugging Face dataset (pulled by the trainer worker). For a
-    /// gated or private dataset set `source.secret` to a workspace secret's
-    /// name: the worker gets the token, never this process.
+    /// gated or private dataset set `source.integration` to a huggingface
+    /// integration (default: the workspace's only one; with none, public access):
+    /// the worker gets the token, never this process.
     pub async fn from_hf(
         &self,
         name: &str,
@@ -770,64 +772,88 @@ impl UsageLedger<'_> {
     }
 }
 
-impl Secrets<'_> {
-    /// Create or replace a secret. The value is encrypted at rest and never returned.
-    /// The server sends it only to the public provider hosts; see [`Self::set_with_hosts`].
-    pub async fn set(&self, name: &str, value: &str) -> Result<SecretRef> {
-        self.put(name, value, None).await
-    }
-
-    /// [`Self::set`] for a self-hosted tool: `allowed_hosts` are the only hosts the
-    /// server sends the value to (a source's host, huggingface.co for HF imports, a
-    /// logger's host).
-    pub async fn set_with_hosts(
-        &self,
-        name: &str,
-        value: &str,
-        allowed_hosts: &[&str],
-    ) -> Result<SecretRef> {
-        self.put(name, value, Some(allowed_hosts)).await
-    }
-
-    async fn put(&self, name: &str, value: &str, hosts: Option<&[&str]>) -> Result<SecretRef> {
-        check_path_param("secret name", name)?;
-        if value.is_empty() {
+impl Integrations<'_> {
+    /// Connect a provider. The integration starts `untested`; [`Self::test`] checks it.
+    pub async fn create(&self, req: &CreateIntegration) -> Result<Integration> {
+        if req.provider.is_empty() {
             return Err(Error::InvalidInput(
-                "a secret value must not be empty".into(),
+                "an integration needs a provider (for example \"langfuse\")".into(),
             ));
         }
-        let mut body = json!({ "name": name, "value": value });
-        if let Some(hosts) = hosts {
-            body["allowed_hosts"] = json!(hosts);
-        }
-        get(self.c, Req::post("/v1/secrets").json(body)).await
+        get(self.c, Req::post("/v1/integrations").json(body(req)?)).await
     }
 
-    /// A reference to pass as a secret (checks that it exists; no value).
-    pub async fn get(&self, name: &str) -> Result<SecretRef> {
-        check_path_param("secret name", name)?;
-        get(self.c, Req::get(format!("/v1/secrets/{}", seg(name)))).await
+    pub async fn get(&self, name: impl IntegrationName) -> Result<Integration> {
+        let name = name.integration_name();
+        check_path_param("integration name", &name)?;
+        get(self.c, Req::get(format!("/v1/integrations/{}", seg(&name)))).await
     }
 
-    pub async fn list(&self, p: &ListParams) -> Result<Page<SecretRef>> {
-        get(self.c, Req::get("/v1/secrets").query(p.query())).await
+    /// One page of integrations, optionally of one provider.
+    pub async fn list(&self, provider: Option<&str>, p: &ListParams) -> Result<Page<Integration>> {
+        get(
+            self.c,
+            Req::get("/v1/integrations")
+                .query(p.query())
+                .opt_param("provider", provider),
+        )
+        .await
     }
 
-    pub async fn list_all(&self) -> Result<Vec<SecretRef>> {
-        collect_all(self.c, "/v1/secrets", LIST_SECRETS_LIMIT_MAX, vec![]).await
+    pub async fn list_all(&self, provider: Option<&str>) -> Result<Vec<Integration>> {
+        let extra = provider
+            .map(|p| vec![("provider".to_string(), p.to_string())])
+            .unwrap_or_default();
+        collect_all(
+            self.c,
+            "/v1/integrations",
+            LIST_INTEGRATIONS_LIMIT_MAX,
+            extra,
+        )
+        .await
     }
 
-    /// Delete a secret ([`Error::Conflict`] while a source uses it).
-    pub async fn delete(&self, secret: impl SecretName) -> Result<()> {
-        let name = secret.secret_name();
-        check_path_param("secret name", &name)?;
-        let req = Req::new(Method::DELETE, format!("/v1/secrets/{}", seg(&name)));
+    /// Rotate credentials (fields left out keep their value) or change the host. Every
+    /// paused source using the integration resumes.
+    pub async fn update(
+        &self,
+        name: impl IntegrationName,
+        change: &IntegrationUpdate,
+    ) -> Result<Integration> {
+        let name = name.integration_name();
+        check_path_param("integration name", &name)?;
+        get(
+            self.c,
+            Req::new(Method::PATCH, format!("/v1/integrations/{}", seg(&name))).json(body(change)?),
+        )
+        .await
+    }
+
+    /// Delete an integration; while anything uses it the server answers
+    /// [`Error::Conflict`] `integration_in_use` ([`Error::used_by`] lists what).
+    pub async fn delete(&self, name: impl IntegrationName) -> Result<()> {
+        let name = name.integration_name();
+        check_path_param("integration name", &name)?;
+        let req = Req::new(Method::DELETE, format!("/v1/integrations/{}", seg(&name)));
         self.c.t().send(&req).await.map(drop)
+    }
+
+    /// One cheap authenticated call to the provider: the integration with its new
+    /// `status` (`ok` or `failing`) and `last_error`.
+    pub async fn test(&self, name: impl IntegrationName) -> Result<Integration> {
+        let name = name.integration_name();
+        check_path_param("integration name", &name)?;
+        get(
+            self.c,
+            Req::post(format!("/v1/integrations/{}/test", seg(&name))),
+        )
+        .await
     }
 }
 
 impl Sources<'_> {
-    /// Connect `provider` to `dataset`. A source feeds exactly one dataset; a
+    /// Connect `provider` (an integration, a kind, or both; see [`SourceProvider`]) to
+    /// `dataset`. A source feeds exactly one dataset; a
     /// dataset can have several sources, and deleting it deletes them.
     /// `schedule` is a five-field UTC cron (at most once a minute); without one
     /// the source syncs only on request.
@@ -854,6 +880,11 @@ impl Sources<'_> {
         opts: &SourceOptions,
     ) -> Result<Source> {
         check_path_param("dataset name", dataset)?;
+        if provider.kind.is_empty() && provider.integration.is_none() {
+            return Err(Error::InvalidInput(
+                "a source needs an integration (SourceProvider::from_integration) or a kind (SourceProvider::langfuse())".into(),
+            ));
+        }
         let mut b = body(opts)?;
         b["provider"] = body(provider)?;
         get(
@@ -1054,8 +1085,9 @@ pub struct ArtifactHfOptions {
     pub name: Option<String>,
     /// Branch, tag or commit (or pass `hf://owner/name@revision`).
     pub revision: Option<String>,
-    /// Workspace secret holding an HF token (gated or private repos).
-    pub secret: Option<String>,
+    /// The huggingface integration whose token reads gated or private repos (default: the
+    /// workspace's only one; with none, public access).
+    pub integration: Option<String>,
     pub idempotency_key: Option<String>,
 }
 
@@ -1646,7 +1678,7 @@ impl Artifacts<'_> {
                     kind: ArtifactImportSourceKind::Hf,
                     repo: Some(repo),
                     revision,
-                    secret: opts.secret.clone(),
+                    integration: opts.integration.clone(),
                     ..Default::default()
                 },
                 base_model: opts.base.clone(),

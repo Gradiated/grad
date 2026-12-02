@@ -7,7 +7,7 @@
 //! are public on Docker Hub (`docker.io/gradiated/*`) and
 //! pulled without a login; their tag defaults to
 //! [`DEFAULT_IMAGE_TAG`] (`--image-tag` overrides it). The first `up`
-//! generates an admin key, a trainer key, the workspace-secrets key and the
+//! generates an admin key, a trainer key, the credentials-encryption key and the
 //! key of the stack's S3 store (SeaweedFS) and stores them in the `local`
 //! profile; the server only ever sees the admin key's SHA-256.
 
@@ -610,7 +610,7 @@ fn new_key(prefix: &str) -> String {
 struct LocalKeys {
     admin: String,
     trainer: String,
-    /// GRAD_SECRETS_KEY: 32 random bytes, base64 (encrypts workspace secrets).
+    /// GRAD_SECRETS_KEY: 32 random bytes, base64 (encrypts integration credentials).
     secrets: String,
     /// GRAD_S3_ACCESS_KEY / GRAD_S3_SECRET_KEY: the S3 store's only identity.
     s3_access: String,

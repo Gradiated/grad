@@ -28,7 +28,6 @@ import {
   jsonBody,
   jsonResponse,
   optionalJson,
-  requireSecretUse,
   workspaceOf,
   type AppEnv,
 } from "./helpers.js";
@@ -139,10 +138,6 @@ export const registerRunRoutes = (
     async (c) => {
       const workspaceId = workspaceOf(c, "runs:read");
       const body = c.req.valid("json");
-      requireSecretUse(
-        c,
-        (body.recipe.loggers ?? []).map((logger) => logger.secret),
-      );
 
       return c.json(await services.runs.plan(workspaceId, body), 200);
     },
@@ -164,10 +159,6 @@ export const registerRunRoutes = (
     async (c) => {
       const workspaceId = workspaceOf(c, "runs:write");
       const body = c.req.valid("json");
-      requireSecretUse(
-        c,
-        (body.recipe.loggers ?? []).map((logger) => logger.secret),
-      );
       const created = await services.runs.create(
         workspaceId,
         body,

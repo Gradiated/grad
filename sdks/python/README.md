@@ -34,6 +34,28 @@ To extract a SHA-256-verified PEFT directory (`adapter_config.json` + `adapter_m
 
 Bring externally trained weights into `grad` with `client.artifacts.upload("./my-lora", base="qwen/qwen3-8b").wait()` or `client.artifacts.from_hf("hf://acme/support-lora@main", base="qwen/qwen3-8b").wait()`. Invalid weights fail with `grad.ArtifactImportFailedError` (`code="invalid_artifact"`, status `422`) naming the offending file.
 
+## Integrations and sources
+
+Connect a provider once as an integration, then sync its traces into datasets (or use it for HF imports and training loggers). Credentials are write-only:
+
+```python
+import os
+
+lf = client.integrations.create(
+    "langfuse",
+    credentials={"public_key": os.environ["LANGFUSE_PUBLIC_KEY"], "secret_key": os.environ["LANGFUSE_SECRET_KEY"]},
+)
+lf.test()  # lf.status: "ok" or "failing"
+
+dataset = client.datasets.get("support-prod")
+dataset.add_source(integration=lf, filters={"tags": ["prod"], "has_feedback": True}, schedule="*/15 * * * *")
+
+# Rotating credentials resumes every paused source that uses the integration.
+client.integrations.update("langfuse", credentials={"secret_key": os.environ["LANGFUSE_SECRET_KEY"]})
+```
+
+`integration=` is optional when the workspace has exactly one integration of that provider. Deleting an integration that is in use raises `ConflictError` whose `used_by` lists the sources, imports and runs.
+
 ## Following a run
 
 `run.wait()` blocks until the run completes and renders a live progress bar on stderr in interactive terminals (and an in-place sparkline widget in Jupyter). Pass `progress=False` or set `GRAD_NO_PROGRESS=1` to disable it.
@@ -139,8 +161,8 @@ All exceptions inherit from `grad.GradError`. HTTP errors subclass `grad.GradAPI
 | Exception | When |
 | --- | --- |
 | `AuthenticationError` / `PermissionDeniedError` | 401 / 403 |
-| `NotFoundError` / `ConflictError` | 404 / 409 |
-| `ValidationError` | 422 (includes per-field `errors`) |
+| `NotFoundError` / `ConflictError` | 404 / 409 (`used_by` for `integration_in_use`) |
+| `ValidationError` | 422 (includes per-field `errors`; `integrations` for `integration_ambiguous`) |
 | `RateLimitError` / `QueueLimitError` | 429 (`QueueLimitError` fails immediately without retry) |
 | `FeatureUnavailableError` / `InferenceUnavailableError` | 501 (or unavailable inference endpoint) |
 | `ServerError` | 5xx |

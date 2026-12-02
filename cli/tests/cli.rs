@@ -535,8 +535,10 @@ fn help_documents_exit_codes_and_every_command_has_help() {
         vec!["keys", "create"],
         vec!["artifacts", "upload"],
         vec!["artifacts", "import"],
-        vec!["secrets"],
+        vec!["integrations"],
+        vec!["integrations", "add"],
         vec!["sources"],
+        vec!["sources", "add"],
         vec!["ui"],
     ] {
         let mut args = cmd.clone();
@@ -650,6 +652,7 @@ fn usage_errors_exit_2_and_json_mode_wraps_them() {
     assert!(r.stderr.contains("decision-model"), "{}", r.stderr);
     for cut in [
         &["secrets", "set", "x"][..],
+        &["integrations", "add", "langfuse", "--secret-key", "x"],
         &["env", "serve", "m:e"],
         &["rollback", "x"],
     ] {
@@ -1853,13 +1856,13 @@ fn datasets_commands() {
     expect(&r, 2);
 }
 
-// ---------------------------------------------------------------- secrets & sources
+// ---------------------------------------------------------------- integrations & sources
 
 fn source_obj() -> Value {
     json!({
         "id": "src_01J9X", "workspace_id": "ws", "dataset": "support-prod",
-        "provider": {"kind": "langfuse", "host": "https://cloud.langfuse.com",
-                     "secret": "langfuse-prod", "project": null, "filters": {}},
+        "provider": {"kind": "langfuse", "integration": "langfuse",
+                     "project": null, "filters": {}},
         "schedule": "*/15 * * * *", "next_sync_at": "2026-11-27T12:15:00.000Z",
         "last_synced_at": "2026-11-27T12:00:41.000Z",
         "last_sync": {"import_id": "imp_7c1d", "status": "completed", "full": false,
@@ -1872,25 +1875,66 @@ fn source_obj() -> Value {
 fn sources_api() -> MockServer {
     let polls = Arc::new(AtomicUsize::new(0));
     MockServer::start(move |r| {
-        let secret = json!({"name": "langfuse-prod", "workspace_id": "ws",
-                            "allowed_hosts": ["cloud.langfuse.com"],
-                            "created_at": "2026-11-27T11:00:00.000Z", "updated_at": "2026-11-27T11:00:00.000Z"});
+        let integration = |name: &str, status: &str| {
+            json!({"id": "int_0123456789abcdef01234567", "workspace_id": "ws", "name": name,
+                   "provider": if name.starts_with("hf") { "huggingface" } else { "langfuse" },
+                   "host": "https://cloud.langfuse.com", "status": status,
+                   "last_error": if status == "failing" { json!("langfuse: 401 Unauthorized") } else { Value::Null },
+                   "last_checked_at": if status == "untested" { Value::Null } else { json!("2026-11-27T11:05:00.000Z") },
+                   "used_by": {"count": 0, "sources": [], "imports": [], "runs": []},
+                   "created_at": "2026-11-27T11:00:00.000Z", "updated_at": "2026-11-27T11:00:00.000Z"})
+        };
         let job = |status: &str| {
             json!({"id": "imp_7c1d", "dataset": "support-prod", "status": status,
                                         "connector": "auto", "imported_count": 4, "dropped_count": 0,
                                         "dataset_version": 3, "source": {"kind": "provider"}})
         };
         match (r.method.as_str(), r.path()) {
-            ("POST", "/v1/secrets") => Reply::json(200, secret),
-            ("GET", "/v1/secrets/langfuse-prod") => Reply::json(200, secret),
-            ("GET", "/v1/secrets") => {
-                Reply::json(200, json!({"data": [secret], "next_cursor": null}))
+            ("POST", "/v1/integrations") => {
+                let name = r.json()["name"].as_str().unwrap_or("langfuse").to_string();
+                Reply::json(201, integration(&name, "untested"))
             }
-            ("DELETE", "/v1/secrets/langfuse-prod") => Reply::bytes(204, vec![], vec![]),
-            ("DELETE", "/v1/secrets/used") => Reply::problem(
+            ("POST", "/v1/integrations/langfuse/test") => {
+                Reply::json(200, integration("langfuse", "ok"))
+            }
+            ("POST", "/v1/integrations/bad/test") => {
+                Reply::json(200, integration("bad", "failing"))
+            }
+            ("GET", "/v1/integrations/langfuse") => {
+                Reply::json(200, integration("langfuse", "ok"))
+            }
+            ("GET", "/v1/integrations/hf") => Reply::json(200, integration("hf", "ok")),
+            ("PATCH", "/v1/integrations/langfuse") | ("PATCH", "/v1/integrations/hf") => {
+                let name = r.path().trim_start_matches("/v1/integrations/").to_string();
+                Reply::json(200, integration(&name, "untested"))
+            }
+            ("GET", "/v1/integrations") => Reply::json(
+                200,
+                json!({"data": [integration("langfuse", "ok"), integration("bad", "failing")],
+                       "next_cursor": null}),
+            ),
+            ("DELETE", "/v1/integrations/langfuse") => Reply::bytes(204, vec![], vec![]),
+            ("DELETE", "/v1/integrations/used") => Reply::problem(
                 409,
-                "secret_in_use",
-                "Secret 'used' is used by source src_1.",
+                "integration_in_use",
+                "Integration 'used' is used by source src_01J9X; remove it first.",
+            ),
+            ("GET", "/v1/integrations/used") => {
+                let mut i = integration("used", "ok");
+                i["used_by"] = json!({"count": 2,
+                    "sources": [{"id": "src_01J9X", "dataset": "support-prod"}],
+                    "imports": [], "runs": [{"id": "run_1", "name": "support-sft"}]});
+                Reply::json(200, i)
+            }
+            ("POST", "/v1/datasets/ambiguous/sources") => Reply::problem(
+                422,
+                "integration_ambiguous",
+                "Several langfuse integrations: langfuse, langfuse-eu. Pass one as integration.",
+            ),
+            ("POST", "/v1/datasets/none/sources") => Reply::problem(
+                422,
+                "integration_required",
+                "No langfuse integration in this workspace: connect one with 'grad integrations add langfuse'.",
             ),
             ("POST", "/v1/datasets/support-prod/sources") => Reply::json(201, source_obj()),
             ("POST", "/v1/datasets/manual/sources") => {
@@ -2004,107 +2048,358 @@ fn sources_show_and_update_print_the_effective_filters() {
     assert!(r.stderr.contains("no filter 'tag'"), "{}", r.stderr);
 }
 
-#[test]
-fn secrets_get_shows_metadata_only() {
-    let srv = sources_api();
-    let sb = Sandbox::new("secrets-get");
-    let u = Some(srv.url.as_str());
-    let r = run(sb.grad(u), &["secrets", "get", "langfuse-prod"]);
-    expect(&r, 0);
-    assert!(r.stdout.contains("langfuse-prod"), "{}", r.stdout);
-    assert!(r.stdout.contains("cloud.langfuse.com"), "{}", r.stdout);
-    let r = run(sb.grad(u), &["secrets", "get", "langfuse-prod", "--json"]);
-    expect(&r, 0);
-    assert_eq!(
-        r.json()["data"]["allowed_hosts"],
-        json!(["cloud.langfuse.com"])
-    );
-    assert!(r.json()["data"].get("value").is_none());
+/// `grad integrations add`, run with a clean environment and these variables.
+fn with_env(mut c: Command, vars: &[(&str, &str)]) -> Command {
+    for k in [
+        "LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY",
+        "LANGFUSE_HOST",
+        "LANGFUSE_BASE_URL",
+        "HF_TOKEN",
+        "MLFLOW_TRACKING_URI",
+        "MLFLOW_TRACKING_TOKEN",
+    ] {
+        c.env_remove(k);
+    }
+    for (k, v) in vars {
+        c.env(k, v);
+    }
+    c
 }
 
 #[test]
-fn secrets_set_reads_stdin_and_never_prints_the_value() {
+fn integrations_add_from_env_then_sources_add_from_it() {
     let srv = sources_api();
-    let sb = Sandbox::new("secrets");
+    let sb = Sandbox::new("integrations-env");
     let u = Some(srv.url.as_str());
-    let value = "pk-lf-123:sk-lf-very-secret";
+    let env = [
+        ("LANGFUSE_PUBLIC_KEY", "pk-lf-fake"),
+        ("LANGFUSE_SECRET_KEY", "sk-lf-fake-value"),
+    ];
 
-    for json_mode in [false, true] {
-        let mut args = vec!["secrets", "set", "langfuse-prod"];
-        if json_mode {
-            args.push("--json");
-        }
-        let r = run_stdin(sb.grad(u), &args, &format!("{}\n", value));
-        expect(&r, 0);
-        assert!(
-            !r.stdout.contains("sk-lf") && !r.stderr.contains("sk-lf"),
-            "{}{}",
-            r.stdout,
-            r.stderr
-        );
-        let sent = srv.last("POST", "/v1/secrets").unwrap().json();
-        assert_eq!(
-            sent,
-            json!({"name": "langfuse-prod", "value": value}),
-            "one trailing newline is trimmed"
-        );
-        if json_mode {
-            assert_eq!(r.json()["data"]["name"], "langfuse-prod");
-        } else {
-            assert!(
-                r.stdout.contains("Saved secret langfuse-prod"),
-                "{}",
-                r.stdout
-            );
-        }
-    }
+    let r = run(
+        with_env(sb.grad(u), &env),
+        &["integrations", "add", "langfuse", "--from-env"],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("POST", "/v1/integrations").unwrap().json(),
+        json!({"provider": "langfuse",
+               "credentials": {"public_key": "pk-lf-fake", "secret_key": "sk-lf-fake-value"}})
+    );
+    assert_eq!(srv.count("POST", "/v1/integrations/langfuse/test"), 1);
+    assert!(
+        r.stdout.contains("Connected langfuse as langfuse"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("Connection test passed"), "{}", r.stdout);
+    assert!(
+        r.stdout
+            .contains("grad sources add DATASET --from langfuse"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        !r.stdout.contains("sk-lf-fake") && !r.stderr.contains("sk-lf-fake"),
+        "credentials are never printed: {}{}",
+        r.stdout,
+        r.stderr
+    );
 
-    // A self-hosted tool's secret names the hosts it may be sent to.
+    // The host comes from the provider's own variable; --host wins over it.
+    let r = run(
+        with_env(
+            sb.grad(u),
+            &[
+                env[0],
+                env[1],
+                ("LANGFUSE_BASE_URL", "https://langfuse.internal"),
+            ],
+        ),
+        &[
+            "integrations",
+            "add",
+            "langfuse",
+            "--from-env",
+            "--name",
+            "lf-self",
+            "--json",
+        ],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("POST", "/v1/integrations").unwrap().json()["host"],
+        "https://langfuse.internal"
+    );
+    assert_eq!(r.json()["data"]["name"], "lf-self");
+
+    let r = run(
+        sb.grad(u),
+        &["sources", "add", "support-prod", "--from", "langfuse"],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("POST", "/v1/datasets/support-prod/sources")
+            .unwrap()
+            .json(),
+        json!({"provider": {"integration": "langfuse"}})
+    );
+    assert!(
+        r.stdout.contains("Created source src_01J9X"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("via langfuse"), "{}", r.stdout);
+
+    // A missing variable is named, and nothing is sent.
+    let before = srv.count("POST", "/v1/integrations");
+    let r = run(
+        with_env(sb.grad(u), &[env[0]]),
+        &["integrations", "add", "langfuse", "--from-env"],
+    );
+    expect(&r, 2);
+    assert!(
+        r.stderr.contains("LANGFUSE_SECRET_KEY is not set"),
+        "{}",
+        r.stderr
+    );
+    let r = run(
+        with_env(sb.grad(u), &[]),
+        &["integrations", "add", "mlflow", "--from-env"],
+    );
+    expect(&r, 2);
+    assert!(r.stderr.contains("--host"), "{}", r.stderr);
+    assert_eq!(srv.count("POST", "/v1/integrations"), before);
+
+    // MLflow: the tracking URI is the host; its token is optional.
+    let r = run(
+        with_env(
+            sb.grad(u),
+            &[("MLFLOW_TRACKING_URI", "https://mlflow.internal")],
+        ),
+        &[
+            "integrations",
+            "add",
+            "mlflow",
+            "--from-env",
+            "--name",
+            "mlflow",
+        ],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("POST", "/v1/integrations").unwrap().json(),
+        json!({"provider": "mlflow", "name": "mlflow", "host": "https://mlflow.internal"})
+    );
+}
+
+#[test]
+fn integrations_add_reads_stdin_and_reports_a_failing_test() {
+    let srv = sources_api();
+    let sb = Sandbox::new("integrations-stdin");
+    let u = Some(srv.url.as_str());
+
+    // One-field provider: the bare token.
     let r = run_stdin(
         sb.grad(u),
         &[
-            "secrets",
-            "set",
-            "langfuse-prod",
-            "--allowed-host",
-            "langfuse.internal:3000",
-            "--allowed-host",
-            "lf2.internal",
+            "integrations",
+            "add",
+            "hf",
+            "--name",
+            "hf",
+            "--credentials-stdin",
         ],
-        value,
+        "hf_fake_token\n",
     );
     expect(&r, 0);
     assert_eq!(
-        srv.last("POST", "/v1/secrets").unwrap().json()["allowed_hosts"],
-        json!(["langfuse.internal:3000", "lf2.internal"])
+        srv.last("POST", "/v1/integrations").unwrap().json(),
+        json!({"provider": "huggingface", "name": "hf", "credentials": {"token": "hf_fake_token"}})
     );
 
-    let before = srv.count("POST", "/v1/secrets");
-    let r = run_stdin(sb.grad(u), &["secrets", "set", "empty"], "\n");
-    expect(&r, 2);
-    assert!(r.stderr.contains("no value"), "{}", r.stderr);
+    // A JSON object; the test fails, the integration stays and the exit code is 0.
     let r = run_stdin(
         sb.grad(u),
-        &["secrets", "set", "big"],
-        &"x".repeat(17 * 1024),
+        &[
+            "integrations",
+            "add",
+            "langfuse",
+            "--name",
+            "bad",
+            "--credentials-stdin",
+        ],
+        r#"{"public_key": "pk-lf-fake", "secret_key": "sk-lf-fake"}"#,
     );
-    expect(&r, 2);
+    expect(&r, 0);
     assert_eq!(
-        srv.count("POST", "/v1/secrets"),
-        before,
-        "nothing sent for bad values"
+        srv.last("POST", "/v1/integrations").unwrap().json()["credentials"],
+        json!({"public_key": "pk-lf-fake", "secret_key": "sk-lf-fake"})
     );
+    assert!(
+        r.stderr
+            .contains("connection test failed for bad: langfuse: 401 Unauthorized"),
+        "{}",
+        r.stderr
+    );
+    assert!(!r.stderr.contains("sk-lf-fake"), "{}", r.stderr);
 
-    let r = run(sb.grad(u), &["secrets", "list"]);
+    // Langfuse needs both keys; a field of another provider is refused.
+    let before = srv.count("POST", "/v1/integrations");
+    for (stdin, want) in [
+        ("pk-lf-fake", "several credentials"),
+        (r#"{"public_key": "pk"}"#, "needs secret_key"),
+        (r#"{"api_key": "x"}"#, "not 'api_key'"),
+        ("", "nothing on stdin"),
+    ] {
+        let r = run_stdin(
+            sb.grad(u),
+            &["integrations", "add", "langfuse", "--credentials-stdin"],
+            stdin,
+        );
+        expect(&r, 2);
+        assert!(r.stderr.contains(want), "{}: {}", want, r.stderr);
+    }
+    // No terminal and no credential source: nothing to prompt with.
+    let r = run(sb.grad(u), &["integrations", "add", "huggingface"]);
+    expect(&r, 2);
+    assert!(r.stderr.contains("--from-env (HF_TOKEN)"), "{}", r.stderr);
+    let r = run(sb.grad(u), &["integrations", "add", "datadog"]);
+    expect(&r, 2);
+    assert!(r.stderr.contains("unknown provider"), "{}", r.stderr);
+    assert_eq!(srv.count("POST", "/v1/integrations"), before);
+}
+
+#[test]
+fn integrations_list_get_test_update_and_rm() {
+    let srv = sources_api();
+    let sb = Sandbox::new("integrations");
+    let u = Some(srv.url.as_str());
+
+    let r = run(sb.grad(u), &["integrations", "list"]);
     expect(&r, 0);
-    assert!(r.stdout.contains("langfuse-prod"));
-    assert!(r.stdout.contains("cloud.langfuse.com"), "{}", r.stdout);
-    let r = run(sb.grad(u), &["secrets", "delete", "langfuse-prod"]);
+    for want in ["NAME", "langfuse", "https://cloud.langfuse.com", "failing"] {
+        assert!(r.stdout.contains(want), "{}: {}", want, r.stdout);
+    }
+    assert!(
+        r.stdout
+            .contains("! bad is failing: langfuse: 401 Unauthorized"),
+        "{}",
+        r.stdout
+    );
+    let r = run(sb.grad(u), &["integrations", "list", "--provider", "hf"]);
     expect(&r, 0);
-    assert_eq!(srv.count("DELETE", "/v1/secrets/langfuse-prod"), 1);
-    let r = run(sb.grad(u), &["secrets", "delete", "used", "--json"]);
+    assert!(srv
+        .last("GET", "/v1/integrations")
+        .unwrap()
+        .query()
+        .contains("provider=huggingface"));
+
+    let r = run(sb.grad(u), &["integrations", "get", "used"]);
+    expect(&r, 0);
+    assert!(
+        r.stdout
+            .contains("sources src_01J9X (support-prod); runs support-sft (run_1)"),
+        "{}",
+        r.stdout
+    );
+    let r = run(sb.grad(u), &["integrations", "get", "langfuse", "--json"]);
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["status"], "ok");
+    assert!(r.json()["data"].get("credentials").is_none());
+    assert!(r.json()["data"].get("allowed_hosts").is_none());
+
+    let r = run(sb.grad(u), &["integrations", "test", "langfuse"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("connection test passed"), "{}", r.stdout);
+    let r = run(sb.grad(u), &["integrations", "test", "bad", "--json"]);
+    expect(&r, 1);
+    assert_eq!(r.err_json()["error"]["code"], "integration_failing");
+    assert_eq!(r.err_json()["error"]["details"]["status"], "failing");
+
+    // Rotation sends only the fields given.
+    let r = run_stdin(
+        sb.grad(u),
+        &["integrations", "update", "langfuse", "--credentials-stdin"],
+        r#"{"secret_key": "sk-lf-rotated"}"#,
+    );
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("PATCH", "/v1/integrations/langfuse")
+            .unwrap()
+            .json(),
+        json!({"credentials": {"secret_key": "sk-lf-rotated"}})
+    );
+    assert!(
+        r.stdout.contains("its paused sources resume"),
+        "{}",
+        r.stdout
+    );
+    let r = run(
+        with_env(sb.grad(u), &[("LANGFUSE_SECRET_KEY", "sk-lf-env")]),
+        &["integrations", "update", "langfuse", "--from-env"],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("PATCH", "/v1/integrations/langfuse")
+            .unwrap()
+            .json(),
+        json!({"credentials": {"secret_key": "sk-lf-env"}})
+    );
+    let r = run_stdin(
+        sb.grad(u),
+        &["integrations", "update", "hf", "--credentials-stdin"],
+        "hf_rotated\n",
+    );
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("PATCH", "/v1/integrations/hf").unwrap().json(),
+        json!({"credentials": {"token": "hf_rotated"}})
+    );
+    let r = run(
+        sb.grad(u),
+        &[
+            "integrations",
+            "update",
+            "langfuse",
+            "--host",
+            "https://eu.cloud.langfuse.com",
+        ],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("PATCH", "/v1/integrations/langfuse")
+            .unwrap()
+            .json(),
+        json!({"host": "https://eu.cloud.langfuse.com"})
+    );
+    let patches = srv.count("PATCH", "/v1/integrations/langfuse");
+    let r = run(sb.grad(u), &["integrations", "update", "langfuse"]);
+    expect(&r, 2);
+    assert!(r.stderr.contains("nothing to change"), "{}", r.stderr);
+    assert_eq!(srv.count("PATCH", "/v1/integrations/langfuse"), patches);
+
+    let r = run(sb.grad(u), &["integrations", "rm", "langfuse"]);
+    expect(&r, 0);
+    assert_eq!(srv.count("DELETE", "/v1/integrations/langfuse"), 1);
+    let r = run(sb.grad(u), &["integrations", "rm", "used"]);
     expect(&r, 5);
-    assert_eq!(r.err_json()["error"]["code"], "secret_in_use");
+    assert!(
+        r.stderr
+            .contains("used is used by: sources src_01J9X (support-prod)"),
+        "{}",
+        r.stderr
+    );
+    let r = run(sb.grad(u), &["integrations", "delete", "used", "--json"]);
+    expect(&r, 5);
+    let err = r.err_json();
+    assert_eq!(err["error"]["code"], "integration_in_use");
+    assert_eq!(err["error"]["details"]["used_by"]["count"], 2);
+    assert_eq!(
+        err["error"]["details"]["used_by"]["sources"][0]["id"],
+        "src_01J9X"
+    );
 }
 
 fn usage_row(kind: &str, ref_id: &str, name: Option<&str>, tokens: u64) -> Value {
@@ -2384,19 +2679,15 @@ fn sources_add_list_sync_and_remove() {
         &[
             "sources",
             "add",
-            "Langfuse",
-            "--dataset",
             "support-prod",
-            "--host",
-            "https://cloud.langfuse.com",
-            "--secret",
-            "langfuse-prod",
+            "--from",
+            "langfuse",
             "--schedule",
             "*/15 * * * *",
             "--filter",
             "tags=[\"prod\"]",
             "--filter",
-            "environment=production",
+            "has_feedback=true",
         ],
     );
     expect(&r, 0);
@@ -2410,20 +2701,18 @@ fn sources_add_list_sync_and_remove() {
         srv.last("POST", "/v1/datasets/support-prod/sources")
             .unwrap()
             .json(),
-        json!({"provider": {"kind": "langfuse", "host": "https://cloud.langfuse.com", "secret": "langfuse-prod",
-                            "filters": {"tags": ["prod"], "environment": "production"}},
+        json!({"provider": {"integration": "langfuse",
+                            "filters": {"tags": ["prod"], "has_feedback": true}},
                "schedule": "*/15 * * * *"})
     );
     let r = run(
         sb.grad(u),
         &[
             "sources",
-            "add",
-            "braintrust",
-            "--dataset",
+            "create",
             "manual",
-            "--secret",
-            "bt",
+            "--provider",
+            "Braintrust",
             "--project",
             "support-bot",
         ],
@@ -2438,24 +2727,34 @@ fn sources_add_list_sync_and_remove() {
         srv.last("POST", "/v1/datasets/manual/sources")
             .unwrap()
             .json(),
-        json!({"provider": {"kind": "braintrust", "secret": "bt", "project": "support-bot"}})
+        json!({"provider": {"kind": "braintrust", "project": "support-bot"}})
     );
     let r = run(
         sb.grad(u),
-        &["sources", "add", "gradiated", "--dataset", "self-hosted"],
+        &["sources", "add", "self-hosted", "--provider", "gradiated"],
     );
     expect(&r, 6);
     assert!(r.stderr.contains("Gradiated Cloud"), "{}", r.stderr);
+    // Default resolution: the server's message says what to do.
+    let r = run(
+        sb.grad(u),
+        &["sources", "add", "ambiguous", "--provider", "langfuse"],
+    );
+    expect(&r, 5);
+    assert!(r.stderr.contains("langfuse, langfuse-eu"), "{}", r.stderr);
+    let r = run(
+        sb.grad(u),
+        &["sources", "add", "none", "--provider", "langfuse", "--json"],
+    );
+    expect(&r, 5);
+    assert_eq!(r.err_json()["error"]["code"], "integration_required");
+    let r = run(sb.grad(u), &["sources", "add", "d"]);
+    expect(&r, 2);
+    assert!(r.stderr.contains("--from NAME"), "{}", r.stderr);
     let r = run(
         sb.grad(u),
         &[
-            "sources",
-            "add",
-            "langfuse",
-            "--dataset",
-            "d",
-            "--filter",
-            "nokey",
+            "sources", "add", "d", "--from", "langfuse", "--filter", "nokey",
         ],
     );
     expect(&r, 2);
@@ -2533,14 +2832,14 @@ fn sources_add_list_sync_and_remove() {
 }
 
 #[test]
-fn hf_import_with_a_secret_sends_its_name() {
+fn hf_import_with_an_integration_sends_its_name() {
     let srv = MockServer::start(|_| {
         Reply::json(
             202,
             json!({"id": "imp_1", "dataset": "gated", "status": "queued"}),
         )
     });
-    let sb = Sandbox::new("hf-secret");
+    let sb = Sandbox::new("hf-integration");
     let r = run(
         sb.grad(Some(&srv.url)),
         &[
@@ -2550,8 +2849,8 @@ fn hf_import_with_a_secret_sends_its_name() {
             "org/gated",
             "--name",
             "gated",
-            "--secret",
-            "hf-token",
+            "--integration",
+            "hf",
             "--no-wait",
         ],
     );
@@ -2560,7 +2859,8 @@ fn hf_import_with_a_secret_sends_its_name() {
         .last("POST", "/v1/datasets/gated/imports")
         .unwrap()
         .json();
-    assert_eq!(body["source"]["secret"], "hf-token");
+    assert_eq!(body["source"]["integration"], "hf");
+    assert!(body["source"].get("secret").is_none());
 }
 
 // ---------------------------------------------------------------- artifacts & serving
@@ -3813,6 +4113,8 @@ fn parity_requests_match_the_shared_fixture() {
         ];
         if r.method == "GET" && lists.contains(&r.path()) {
             Reply::json(200, json!({"data": [], "next_cursor": null}))
+        } else if r.path().starts_with("/v1/integrations/") && r.path().ends_with("/test") {
+            Reply::json(200, json!({"name": "x", "status": "ok"}))
         } else {
             Reply::json(200, json!({"id": "x", "name": "x", "status": "queued"}))
         }
@@ -3899,8 +4201,8 @@ fn parity_requests_match_the_shared_fixture() {
                 s("format"),
                 "--name".into(),
                 s("name"),
-                "--secret".into(),
-                body["source"]["secret"].as_str().unwrap().into(),
+                "--integration".into(),
+                body["source"]["integration"].as_str().unwrap().into(),
                 "--no-wait".into(),
             ],
             p if p.ends_with("/download-url") => vec![
@@ -3971,13 +4273,41 @@ fn parity_requests_match_the_shared_fixture() {
                 }
                 a
             }
-            "/v1/secrets" => {
-                let mut a = vec!["secrets".into(), "set".into(), s("name")];
-                for host in body["allowed_hosts"].as_array().into_iter().flatten() {
-                    a.push("--allowed-host".into());
-                    a.push(host.as_str().unwrap().into());
+            "/v1/integrations" => {
+                let mut a: Vec<String> = vec!["integrations".into(), "add".into(), s("provider")];
+                for key in ["name", "host"] {
+                    if let Some(v) = body[key].as_str() {
+                        a.push(format!("--{}", key));
+                        a.push(v.into());
+                    }
+                }
+                if body.get("credentials").is_some() {
+                    a.push("--credentials-stdin".into());
                 }
                 a
+            }
+            p if p.starts_with("/v1/integrations/") && p.ends_with("/test") => vec![
+                "integrations".into(),
+                "test".into(),
+                p.trim_start_matches("/v1/integrations/")
+                    .trim_end_matches("/test")
+                    .into(),
+            ],
+            p if p.starts_with("/v1/integrations/") => {
+                let name = p.trim_start_matches("/v1/integrations/").to_string();
+                if case["method"] == "DELETE" {
+                    vec!["integrations".into(), "rm".into(), name]
+                } else {
+                    let mut a: Vec<String> = vec!["integrations".into(), "update".into(), name];
+                    if let Some(h) = body["host"].as_str() {
+                        a.push("--host".into());
+                        a.push(h.into());
+                    }
+                    if body.get("credentials").is_some() {
+                        a.push("--credentials-stdin".into());
+                    }
+                    a
+                }
             }
             "/v1/usage" | "/v1/usage/summary" => {
                 let (mut a, flags): (Vec<String>, &[(&str, &str)]) = if path == "/v1/usage" {
@@ -4028,15 +4358,13 @@ fn parity_requests_match_the_shared_fixture() {
                 let mut a: Vec<String> = vec![
                     "sources".into(),
                     "add".into(),
-                    field("kind").unwrap(),
-                    "--dataset".into(),
                     p.trim_start_matches("/v1/datasets/")
                         .trim_end_matches("/sources")
                         .into(),
                 ];
                 for (flag, key) in [
-                    ("--host", "host"),
-                    ("--secret", "secret"),
+                    ("--provider", "kind"),
+                    ("--from", "integration"),
                     ("--project", "project"),
                 ] {
                     if let Some(v) = field(key) {
@@ -4092,9 +4420,9 @@ fn parity_requests_match_the_shared_fixture() {
             args.push(k.into());
         }
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        // `grad secrets set` reads the value from stdin, with a trailing newline.
-        let stdin = body["value"]
-            .as_str()
+        // `grad integrations add|update --credentials-stdin` reads a JSON object.
+        let stdin = body
+            .get("credentials")
             .map(|v| format!("{}\n", v))
             .unwrap_or_default();
         let r = run_stdin(sb.grad(Some(&srv.url)), &argv, &stdin);
@@ -5112,7 +5440,7 @@ fn standardized_verbs_commands_and_aliases() {
             json!({
                 "id": "src_1",
                 "dataset": "support-prod",
-                "provider": {"kind": "langfuse", "host": "https://cloud.langfuse.com", "secret": "lf"},
+                "provider": {"kind": "langfuse", "integration": "lf"},
                 "schedule": null,
                 "status": "active",
                 "consecutive_failures": 0,
@@ -5129,7 +5457,7 @@ fn standardized_verbs_commands_and_aliases() {
             json!({
                 "id": "src_1",
                 "dataset": "support-prod",
-                "provider": {"kind": "langfuse", "host": "https://cloud.langfuse.com", "secret": "lf"},
+                "provider": {"kind": "langfuse", "integration": "lf"},
                 "schedule": null,
                 "status": "active",
                 "consecutive_failures": 0,
@@ -5393,15 +5721,7 @@ fn standardized_verbs_commands_and_aliases() {
     expect(
         &run(
             sb.grad(u),
-            &[
-                "sources",
-                "create",
-                "langfuse",
-                "--dataset",
-                "support-prod",
-                "--secret",
-                "lf",
-            ],
+            &["sources", "create", "support-prod", "--from", "lf"],
         ),
         0,
     );
@@ -5941,7 +6261,7 @@ fn datasets_delete_and_s3_403_has_no_bogus_scope_hint() {
 }
 
 #[test]
-fn cli_polish_render_usage_help_models_secrets_and_hf_config_hint() {
+fn cli_polish_render_usage_help_models_integrations_and_hf_config_hint() {
     let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
         ("POST", "/v1/datasets/demo/render") => Reply::json(
             200,
@@ -6003,21 +6323,19 @@ fn cli_polish_render_usage_help_models_secrets_and_hf_config_hint() {
                 }]
             }),
         ),
-        ("GET", "/v1/secrets") => Reply::json(
+        ("GET", "/v1/integrations") => Reply::json(
             200,
             json!({
                 "data": [{
-                    "name": "provider-key",
-                    "allowed_hosts": [
-                        "api.openai.com",
-                        "api.anthropic.com",
-                        "cloud.langfuse.com",
-                        "api.braintrust.dev",
-                        "api.smith.langchain.com",
-                        "huggingface.co",
-                        "us.posthog.com",
-                        "eu.posthog.com"
-                    ],
+                    "id": "int_0123456789abcdef01234567",
+                    "workspace_id": "ws_1",
+                    "name": "hf",
+                    "provider": "huggingface",
+                    "host": "https://huggingface.co",
+                    "status": "untested",
+                    "last_error": null,
+                    "last_checked_at": null,
+                    "used_by": {"count": 0, "sources": [], "imports": [], "runs": []},
                     "created_at": "2026-12-01T10:00:00Z",
                     "updated_at": "2026-12-01T10:00:00Z"
                 }],
@@ -6109,16 +6427,17 @@ fn cli_polish_render_usage_help_models_secrets_and_hf_config_hint() {
     assert!(r.stdout.contains("sft=1e-4"), "{}", r.stdout);
     assert!(r.stdout.contains("rl=2e-5"), "{}", r.stdout);
 
-    // 5. `grad secrets list` wraps allowed_hosts cleanly across lines (no 220-char line).
-    let r = run(sb.grad(u), &["secrets", "list"]);
+    // 5. `grad integrations list`: name, provider, host and status; no secret names or allowed hosts.
+    let r = run(sb.grad(u), &["integrations", "list"]);
     expect(&r, 0);
+    for want in ["hf", "huggingface", "https://huggingface.co", "untested"] {
+        assert!(r.stdout.contains(want), "{}: {}", want, r.stdout);
+    }
     assert!(
-        r.stdout.lines().all(|line| line.chars().count() < 120),
-        "expected wrapped lines:\n{}",
+        !r.stdout.to_lowercase().contains("allowed") && !r.stdout.contains("secret"),
+        "{}",
         r.stdout
     );
-    assert!(r.stdout.contains("api.openai.com"), "{}", r.stdout);
-    assert!(r.stdout.contains("eu.posthog.com"), "{}", r.stdout);
 
     // 6. `grad datasets import hf` missing config surfaces `--config <name>` hint.
     let r = run(

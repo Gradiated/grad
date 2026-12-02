@@ -1,8 +1,9 @@
-"""Secrets and observability sources: request shapes, typed results, and errors."""
+"""Integrations and observability sources: request shapes, typed results, and errors."""
 
 from __future__ import annotations
 
 import datetime
+import json
 import unittest
 
 from _fakes import fixture, json_reply, make_client
@@ -12,81 +13,124 @@ from grad import sources
 
 PARITY = fixture("sdk-parity.json")
 SOURCE = PARITY["responses"]["source"]
-SECRET = PARITY["responses"]["secret"]
+INTEGRATION = PARITY["responses"]["integration"]
 DATASET = {"id": "ds_1", "workspace_id": "ws", "name": "support-prod", "version": 2, "record_count": 10, "metadata": {}}
 JOB = {"id": "imp_7c1d", "dataset": "support-prod", "status": "queued", "source": {"kind": "provider", "source_id": "src_01J9X", "full": False}}
 PROBLEM = {"type": "https://gradiated.com/problems/x", "title": "t", "status": 0, "detail": "d", "code": "x", "request_id": "req_1"}
 
 
-def problem(status: int, code: str, detail: str = "nope") -> dict[str, object]:
-    return {**PROBLEM, "status": status, "code": code, "detail": detail}
+def problem(status: int, code: str, detail: str = "nope", **extra: object) -> dict[str, object]:
+    return {**PROBLEM, "status": status, "code": code, "detail": detail, **extra}
 
 
-class SecretsTests(unittest.TestCase):
-    def test_set_get_list_delete(self) -> None:
+class IntegrationsTests(unittest.TestCase):
+    def test_create_test_rotate_list_delete(self) -> None:
+        untested = {**INTEGRATION, "status": "untested", "last_error": None, "last_checked_at": None}
         client, sender, _ = make_client(
             {
-                "POST /v1/secrets": json_reply(SECRET),
-                "GET /v1/secrets/langfuse-prod": json_reply(SECRET),
-                "GET /v1/secrets": json_reply({"data": [SECRET], "next_cursor": None}),
-                "DELETE /v1/secrets/langfuse-prod": json_reply(None, 204),
+                "POST /v1/integrations": json_reply(untested, 201),
+                "POST /v1/integrations/langfuse-prod/test": json_reply({**INTEGRATION, "status": "ok", "last_error": None}),
+                "PATCH /v1/integrations/langfuse-prod": json_reply(untested),
+                "GET /v1/integrations/langfuse-prod": json_reply(INTEGRATION),
+                "GET /v1/integrations": json_reply({"data": [INTEGRATION], "next_cursor": None}),
+                "DELETE /v1/integrations/langfuse-prod": json_reply(None, 204),
             }
         )
-        ref = client.secrets.set("langfuse-prod", "pk:sk")
-        self.assertIsInstance(ref, grad.SecretRef)
-        self.assertEqual((ref.name, str(ref)), ("langfuse-prod", "langfuse-prod"))
-        self.assertNotIn("value", ref.raw)
-        self.assertEqual(client.secrets.get("langfuse-prod").name, "langfuse-prod")
-        self.assertEqual([s.name for s in client.secrets.list()], ["langfuse-prod"])
-        client.secrets.delete(ref)
-        self.assertEqual(sender.sent[-1].method, "DELETE")
-        with self.assertRaises(ValueError):
-            client.secrets.set("Bad Name", "v")
-        with self.assertRaises(ValueError):
-            client.secrets.set("ok", "")
-        with self.assertRaises(TypeError):
-            client.secrets.set("ok", "v", allowed_hosts="langfuse.internal")  # type: ignore[arg-type]
+        lf = client.integrations.create(
+            "langfuse",
+            name="langfuse-prod",
+            host="https://cloud.langfuse.com",
+            credentials={"public_key": "pk-lf-fake", "secret_key": "sk-lf-fake"},
+        )
+        self.assertIsInstance(lf, grad.Integration)
+        self.assertEqual((str(lf), lf.provider, lf.status), ("langfuse-prod", "langfuse", "untested"))
+        self.assertEqual(
+            sender.sent[-1].json,
+            {"provider": "langfuse", "name": "langfuse-prod", "host": "https://cloud.langfuse.com", "credentials": {"public_key": "pk-lf-fake", "secret_key": "sk-lf-fake"}},
+        )
+        self.assertNotIn("sk-lf-fake", json.dumps(lf.raw) + repr(lf))
 
-    def test_typed_errors(self) -> None:
-        client, _, _ = make_client(
+        self.assertIs(lf.test(), lf)
+        self.assertEqual(lf.status, "ok")
+        # Rotation sends only the fields given; the rest keep their value server-side.
+        client.integrations.update("langfuse-prod", credentials={"secret_key": "sk-lf-new"})
+        self.assertEqual(sender.sent[-1].json, {"credentials": {"secret_key": "sk-lf-new"}})
+        self.assertIs(lf.update(host=None), lf)
+        self.assertEqual(sender.sent[-1].json, {"host": None})
+        self.assertEqual(lf.status, "untested")
+
+        got = client.integrations.get(lf)
+        self.assertEqual((got.used_by.count, got.used_by.sources[0]["dataset"], got.last_error), (2, "support-prod", "langfuse: 401 Unauthorized"))
+        self.assertEqual(client.integrations.test("langfuse-prod").status, "ok")
+        self.assertIs(lf.refresh(), lf)
+        self.assertEqual([i.name for i in client.integrations.list(provider="langfuse")], ["langfuse-prod"])
+        self.assertEqual(sender.sent[-1].query, {"provider": ["langfuse"]})
+        lf.delete()
+        client.integrations.delete("langfuse-prod")
+        self.assertEqual((sender.sent[-1].method, sender.sent[-1].path), ("DELETE", "/v1/integrations/langfuse-prod"))
+
+        with self.assertRaises(ValueError):
+            client.integrations.create("langfuse", name="Bad Name")
+        with self.assertRaises(ValueError):
+            client.integrations.create("langfuse", credentials={"value": "pk:sk"})
+        with self.assertRaises(ValueError):
+            client.integrations.update("x", credentials={"api_key": ""})
+        with self.assertRaises(TypeError):
+            client.integrations.create("langfuse", credentials="pk:sk")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            client.integrations.delete(42)
+
+    def test_delete_in_use_is_409_with_used_by(self) -> None:
+        client, _, _ = make_client({"DELETE /v1/integrations/used": json_reply(problem(409, "integration_in_use", used_by=INTEGRATION["used_by"]), 409)})
+        with self.assertRaises(grad.ConflictError) as raised:
+            client.integrations.delete("used")
+        self.assertEqual(raised.exception.code, "integration_in_use")
+        used_by = raised.exception.used_by or {}
+        self.assertEqual((used_by["count"], [s["id"] for s in used_by["sources"]]), (2, ["src_01J9X"]))
+        self.assertIsNone(raised.exception.integrations)
+
+    def test_default_resolution_is_the_servers(self) -> None:
+        client, sender, _ = make_client(
             {
-                "POST /v1/secrets": json_reply(problem(501, "secrets_unavailable", "set GRAD_SECRETS_KEY"), 501),
-                "DELETE /v1/secrets/used": json_reply(problem(409, "secret_in_use"), 409),
-                "GET /v1/secrets/missing": json_reply(problem(404, "secret_not_found"), 404),
+                "POST /v1/datasets/one/sources": json_reply(SOURCE, 201),
+                "POST /v1/datasets/several/sources": json_reply(problem(422, "integration_ambiguous", integrations=["langfuse", "langfuse-2"]), 422),
+                "POST /v1/datasets/none/sources": json_reply(problem(422, "integration_required"), 422),
             }
         )
-        with self.assertRaises(grad.FeatureUnavailableError) as raised:
-            client.secrets.set("x", "y")
-        self.assertEqual(raised.exception.code, "secrets_unavailable")
-        with self.assertRaises(grad.ConflictError):
-            client.secrets.delete("used")
-        with self.assertRaises(grad.NotFoundError):
-            client.secrets.get("missing")
+        client.sources.create("one", sources.Langfuse())
+        self.assertEqual(sender.sent[-1].json, {"provider": {"kind": "langfuse"}})
+        with self.assertRaises(grad.ValidationError) as several:
+            client.sources.create("several", sources.Langfuse())
+        self.assertEqual((several.exception.code, several.exception.integrations), ("integration_ambiguous", ["langfuse", "langfuse-2"]))
+        self.assertIsNone(several.exception.used_by)
+        with self.assertRaises(grad.ValidationError) as none:
+            client.sources.create("none", sources.Langfuse())
+        self.assertEqual(none.exception.code, "integration_required")
 
 
 class SourcesTests(unittest.TestCase):
-    def test_providers_serialise_secret_refs_and_filters(self) -> None:
-        ref = grad.SecretRef.from_api(SECRET)
+    def test_providers_serialise_integrations_and_filters(self) -> None:
+        ref = grad.Integration.from_api(INTEGRATION)
         self.assertEqual(
-            sources.Braintrust(host="https://api.braintrust.dev", secret=ref, project="support-bot").to_api(),
-            {"kind": "braintrust", "host": "https://api.braintrust.dev", "secret": "langfuse-prod", "project": "support-bot"},
+            sources.Braintrust(integration=ref, project="support-bot").to_api(),
+            {"kind": "braintrust", "integration": "langfuse-prod", "project": "support-bot"},
         )
-        self.assertEqual(sources.LangSmith(secret="ls").to_api(), {"kind": "langsmith", "secret": "ls"})
-        self.assertEqual(sources.PostHog(secret="ph", filters={"event": "$ai_generation"}).to_api()["filters"], {"event": "$ai_generation"})
-        self.assertEqual(sources.Phoenix(host="http://phoenix:6006").to_api(), {"kind": "phoenix", "host": "http://phoenix:6006"})
+        self.assertEqual(sources.LangSmith(integration="ls").to_api(), {"kind": "langsmith", "integration": "ls"})
+        self.assertEqual(sources.PostHog(filters={"event": "$ai_generation"}).to_api()["filters"], {"event": "$ai_generation"})
+        self.assertEqual(sources.Phoenix().to_api(), {"kind": "phoenix"})
         self.assertEqual(
             sources.Gradiated(models=("a/m",), tasks=("support",), versions=("v1",), filters={"trainable_only": True}).to_api(),
             {"kind": "gradiated", "filters": {"trainable_only": True, "models": ["a/m"], "tasks": ["support"], "versions": ["v1"]}},
         )
         self.assertEqual(sources.Gradiated().to_api(), {"kind": "gradiated"})
         with self.assertRaises(TypeError):
-            sources.Langfuse(secret=42).to_api()
+            sources.Langfuse(integration=42).to_api()
 
-    def test_add_source_sync_and_remove_through_the_dataset(self) -> None:
+    def test_add_source_from_an_integration_sync_and_remove_through_the_dataset(self) -> None:
         client, sender, _ = make_client(
             {
                 "GET /v1/datasets/support-prod": json_reply(DATASET),
-                "GET /v1/secrets/langfuse-prod": json_reply(SECRET),
+                "GET /v1/integrations/langfuse-prod": json_reply(INTEGRATION),
                 "POST /v1/datasets/support-prod/sources": json_reply(SOURCE, 201),
                 "POST /v1/sources/src_01J9X/sync": json_reply(JOB, 202),
                 "GET /v1/sources/src_01J9X": json_reply(SOURCE),
@@ -95,16 +139,18 @@ class SourcesTests(unittest.TestCase):
             }
         )
         dataset = client.datasets.get("support-prod")
-        source = dataset.add_source(
-            provider=sources.Langfuse(host="https://cloud.langfuse.com", secret=client.secrets.get("langfuse-prod")),
-            schedule="*/15 * * * *",
-        )
+        source = dataset.add_source(integration="langfuse-prod", filters={"tags": ["prod"], "has_feedback": True}, schedule="*/15 * * * *")
         self.assertIsInstance(source, grad.Source)
-        self.assertEqual((source.kind, source.provider.host, source.dataset), ("langfuse", "https://cloud.langfuse.com", "support-prod"))
+        self.assertEqual((source.kind, source.provider.integration, source.dataset), ("langfuse", "langfuse-prod", "support-prod"))
         self.assertEqual(
             sender.sent[-1].json,
-            {"provider": {"kind": "langfuse", "host": "https://cloud.langfuse.com", "secret": "langfuse-prod"}, "schedule": "*/15 * * * *"},
+            {"provider": {"integration": "langfuse-prod", "filters": {"tags": ["prod"], "has_feedback": True}}, "schedule": "*/15 * * * *"},
         )
+        # An Integration object works too.
+        dataset.add_source(integration=client.integrations.get("langfuse-prod"), project="p")
+        self.assertEqual(sender.sent[-1].json, {"provider": {"integration": "langfuse-prod", "project": "p"}})
+        with self.assertRaises(TypeError):
+            dataset.add_source()
 
         job = source.sync()
         self.assertIsInstance(job, grad.ImportJob)
@@ -132,8 +178,13 @@ class SourcesTests(unittest.TestCase):
                 "PATCH /v1/sources/bad": json_reply(problem(422, "source_filter_unsupported", "no filter 'tag'"), 422),
             }
         )
-        source = client.sources.create("support-prod", sources.Langfuse(secret="lf", filters={"tags": ["prod"]}), sample_rate=0.1, max_records_per_sync=500)
-        self.assertEqual(sender.sent[-1].json, {"provider": {"kind": "langfuse", "secret": "lf", "filters": {"tags": ["prod"]}}, "sample_rate": 0.1, "max_records_per_sync": 500})
+        source = client.sources.create(
+            "support-prod", sources.Langfuse(integration="lf", filters={"tags": ["prod"]}), filters={"min_score": 0.5}, sample_rate=0.1, max_records_per_sync=500
+        )
+        self.assertEqual(
+            sender.sent[-1].json,
+            {"provider": {"kind": "langfuse", "integration": "lf", "filters": {"tags": ["prod"], "min_score": 0.5}}, "sample_rate": 0.1, "max_records_per_sync": 500},
+        )
         self.assertEqual((source.filters, source.sample_rate, source.max_records_per_day, source.records_today), ({"environment": ["production"]}, 0.1, 100000, 4200))
         self.assertIn("filters={'environment': ['production']}", repr(source))
         self.assertIs(source.update(max_records_per_day=None, schedule="*/5 * * * *"), source)
@@ -158,15 +209,15 @@ class SourcesTests(unittest.TestCase):
             }
         )
         with self.assertRaises(grad.ValidationError) as raised:
-            client.sources.create("d", {"kind": "helicone", "secret": grad.SecretRef.from_api(SECRET)})
+            client.sources.create("d", {"kind": "helicone", "integration": grad.Integration.from_api(INTEGRATION)})
         self.assertEqual(raised.exception.code, "source_provider_unsupported")
-        self.assertEqual(sender.sent[-1].json, {"provider": {"kind": "helicone", "secret": "langfuse-prod"}})
+        self.assertEqual(sender.sent[-1].json, {"provider": {"kind": "helicone", "integration": "langfuse-prod"}})
         with self.assertRaises(grad.FeatureUnavailableError):
             client.sources.create("c", sources.Gradiated())
         with self.assertRaises(TypeError):
             client.sources.create("d", "langfuse")
 
-    def test_from_hf_sends_the_secret_name_only(self) -> None:
+    def test_from_hf_sends_the_integration_name_only(self) -> None:
         job = {**JOB, "source": {"kind": "hf"}, "status": "queued"}
         client, sender, _ = make_client(
             {
@@ -174,10 +225,10 @@ class SourcesTests(unittest.TestCase):
                 "GET /v1/datasets/gated": json_reply({**DATASET, "name": "gated"}),
             }
         )
-        client.datasets.from_hf("org/gated", prompt="q", name="gated", secret=grad.SecretRef.from_api({"name": "hf-token"}), wait=False)
-        self.assertEqual(sender.sent[0].json["source"]["secret"], "hf-token")
-        client.datasets.from_hf("org/gated", prompt="q", name="gated", secret="hf-token", wait=False)
-        self.assertEqual(sender.sent[-2].json["source"]["secret"], "hf-token")
+        client.datasets.from_hf("org/gated", prompt="q", name="gated", integration=grad.Integration.from_api({"name": "hf"}), wait=False)
+        self.assertEqual(sender.sent[0].json["source"]["integration"], "hf")
+        client.datasets.from_hf("org/gated", prompt="q", name="gated", wait=False)
+        self.assertNotIn("integration", sender.sent[-2].json["source"])
 
 
 class UsageTests(unittest.TestCase):

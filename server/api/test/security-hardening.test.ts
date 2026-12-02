@@ -14,10 +14,10 @@ import { ApiError } from "../src/errors.js";
 import { errorResponse } from "../src/routes/helpers.js";
 import { createInternalApp } from "../src/routes/internal.js";
 import {
-  assertSafeExternalUrl,
-  assertSecretHost,
-  normaliseAllowedHosts,
-} from "../src/secret-hosts.js";
+  allowedHostsOf,
+  integrationHost,
+} from "../src/integrations/providers.js";
+import { assertSafeExternalUrl } from "../src/secret-hosts.js";
 import { createSecretsCipher } from "../src/secrets.js";
 import { decodeCursor, encodeCursor } from "../src/store/cursor.js";
 import { redactSecrets } from "../src/telemetry/log.js";
@@ -114,39 +114,45 @@ describe("URL & SSRF validation (secret-hosts)", () => {
     }
   });
 
-  it("hardens secret allowed_hosts and assertSecretHost against scheme, credential, and IP tricks", () => {
+  it("hardens integration hosts against scheme, credential, and IP tricks; credentials go to that host only", () => {
+    const local = { blockPrivate: false };
     for (const bad of [
-      "ftp://cloud.langfuse.com",
-      "https://user:pass@cloud.langfuse.com",
-      "cloud.langfuse.com#fragment",
-      "169.254.169.254",
-      "metadata.google.internal",
-      "[::ffff:169.254.169.254]",
+      "ftp://phoenix.example.com",
+      "https://user:pass@phoenix.example.com",
+      "phoenix.example.com",
+      "http://169.254.169.254",
+      "http://metadata.google.internal",
+      "http://[::ffff:169.254.169.254]",
     ]) {
-      expect(() => normaliseAllowedHosts([bad]), bad).toThrow(ApiError);
+      expect(() => integrationHost("phoenix", bad, local), bad).toThrow(
+        ApiError,
+      );
     }
-    // Self-hosted/local mode allows loopback allowed_hosts (live tests, local Langfuse);
+    // Self-hosted/local mode allows loopback hosts (live tests, local Langfuse);
     // Cloud mode (blockPrivate: true) rejects them.
-    expect(normaliseAllowedHosts(["http://127.0.0.1:41637"])).toEqual([
-      "127.0.0.1:41637",
-    ]);
-    for (const cloudBad of ["127.0.0.1:8788", "localhost", "10.0.0.5"]) {
+    expect(integrationHost("langfuse", "http://127.0.0.1:41637/", local)).toBe(
+      "http://127.0.0.1:41637",
+    );
+    for (const cloudBad of [
+      "http://127.0.0.1:8788",
+      "http://localhost",
+      "http://10.0.0.5",
+    ]) {
       expect(
-        () => normaliseAllowedHosts([cloudBad], { blockPrivate: true }),
+        () => integrationHost("mlflow", cloudBad, { blockPrivate: true }),
         cloudBad,
       ).toThrow(ApiError);
     }
-
-    const secret = { name: "lf", allowed_hosts: ["cloud.langfuse.com"] };
+    // The HF Hub's host is fixed; a provider's public host is the default.
     expect(() =>
-      assertSecretHost(secret, "ftp://cloud.langfuse.com", "source"),
+      integrationHost("huggingface", "https://hf.attacker.example", local),
     ).toThrow(ApiError);
-    expect(() =>
-      assertSecretHost(secret, "https://evil:pw@cloud.langfuse.com", "source"),
-    ).toThrow(ApiError);
-    expect(() =>
-      assertSecretHost(secret, "https://cloud.langfuse.com", "source"),
-    ).not.toThrow();
+    expect(integrationHost("langfuse", undefined, local)).toBe(
+      "https://cloud.langfuse.com",
+    );
+    expect(allowedHostsOf("https://Langfuse.Internal:3000")).toEqual([
+      "langfuse.internal:3000",
+    ]);
   });
 });
 
@@ -251,7 +257,7 @@ describe("HTTP security hardening, SSRF routes, headers, IDOR & NUL-byte safety"
     expect(internalRes.headers.get("cache-control")).toBe("no-store");
   });
 
-  it("blocks SSRF URLs on sources and run loggers, and closes the /v1/runs/plan secret oracle", async () => {
+  it("blocks SSRF URLs on integration hosts, and /v1/runs/plan reveals no credentials or hosts", async () => {
     t = await makeTestApp({
       secrets: createSecretsCipher({ key: randomBytes(32).toString("base64") }),
       settings: { blockPrivateUrls: true },
@@ -259,59 +265,43 @@ describe("HTTP security hardening, SSRF routes, headers, IDOR & NUL-byte safety"
     await t.json("/v1/datasets/s/records", {
       body: { records: sftRecords(20) },
     });
-    await t.json("/v1/secrets", {
-      body: {
-        name: "internal-mlflow",
-        value: "secret-val",
-        allowed_hosts: ["mlflow.internal:5000"],
-      },
-    });
 
-    // Sources: metadata / loopback / private IP / embedded creds refused.
+    // Integration hosts (sources, loggers): arbitrary schemes, metadata,
+    // loopback, private IPs and embedded credentials are refused.
     for (const host of [
+      "file:///etc/passwd",
+      "sqlite:///tmp/mlflow.db",
       "http://169.254.169.254/latest/meta-data/",
       "http://[::ffff:169.254.169.254]/",
       "http://127.0.0.1:8788",
       "http://metadata.google.internal/",
-      "https://user:pass@phoenix.internal:6006",
+      "https://user:pass@phoenix.example.com:6006",
     ]) {
-      const res = await t.json("/v1/datasets/s/sources", {
-        body: { provider: { kind: "phoenix", host } },
-      });
-      expect([res.status, res.body.code], host).toEqual([
-        422,
-        "source_host_invalid",
-      ]);
+      for (const provider of ["phoenix", "mlflow"]) {
+        const res = await t.json("/v1/integrations", {
+          body: { provider, host },
+        });
+        expect([res.status, res.body.code], `${provider} ${host}`).toEqual([
+          422,
+          "integration_host_invalid",
+        ]);
+      }
     }
 
-    // Run loggers: arbitrary schemes (file://, sqlite://) and SSRF targets refused.
-    for (const trackingUri of [
-      "file:///etc/passwd",
-      "sqlite:///tmp/mlflow.db",
-      "http://169.254.169.254/latest/meta-data/",
-      "http://[::ffff:169.254.169.254]",
-      "http://127.0.0.1:5000",
-    ]) {
-      const res = await t.json("/v1/runs/plan", {
-        body: {
-          dataset: "s",
-          name: "ssrf",
-          recipe: {
-            kind: "sft",
-            model: "test/tiny-qwen3",
-            loggers: [{ kind: "mlflow", tracking_uri: trackingUri }],
-          },
-        },
-      });
-      expect([res.status, res.body.code], trackingUri).toEqual([
-        422,
-        "logger_url_invalid",
-      ]);
-    }
-
-    // A runs:read caller without secrets:read cannot use /v1/runs/plan to probe secrets or allowed_hosts.
+    // A runs:read caller can plan with a logger, but the plan names the
+    // integration only: never its host, id or credentials.
+    const mlflow = await t.json("/v1/integrations", {
+      body: {
+        provider: "mlflow",
+        host: "https://mlflow.example.com:5000",
+        credentials: { token: "mlflow-fake-token" },
+      },
+    });
+    expect(mlflow.status).toBe(201);
     const reader = await t.mintKey("ws_a", ["runs:read"]);
-    const probe = await t.json("/v1/runs/plan", {
+    const probe = await t.json<{
+      resolved_config: { loggers: unknown[] };
+    }>("/v1/runs/plan", {
       token: reader,
       body: {
         dataset: "s",
@@ -319,18 +309,20 @@ describe("HTTP security hardening, SSRF routes, headers, IDOR & NUL-byte safety"
         recipe: {
           kind: "sft",
           model: "test/tiny-qwen3",
-          loggers: [
-            {
-              kind: "mlflow",
-              tracking_uri: "https://attacker.example",
-              secret: "internal-mlflow",
-            },
-          ],
+          loggers: [{ kind: "mlflow" }],
         },
       },
     });
-    expect([probe.status, probe.body.code]).toEqual([403, "forbidden"]);
-    expect(JSON.stringify(probe.body)).not.toContain("mlflow.internal");
+    expect(probe.status).toBe(200);
+    expect(probe.body.resolved_config.loggers).toEqual([
+      { kind: "mlflow", integration: "mlflow" },
+    ]);
+    expect(JSON.stringify(probe.body)).not.toContain("mlflow.example.com");
+    expect(JSON.stringify(probe.body)).not.toContain("mlflow-fake-token");
+    expect(JSON.stringify(probe.body)).not.toContain("integration_id");
+    expect((await t.json("/v1/integrations", { token: reader })).status).toBe(
+      403,
+    );
   });
 
   it("turns tampered cursors and NUL bytes into clean 422 Problem responses, never 500", async () => {

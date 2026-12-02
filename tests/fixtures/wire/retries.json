@@ -1,5 +1,5 @@
 {
-  "description": "Retry policy every SDK replays through its public API with max_retries=2 (the default). GET is datasets.list (first page), POST is datasets.create('d') (it carries an Idempotency-Key), DELETE is secrets.delete('s'). `responses` are served in order; a 2xx gets the operation's success body. `expect.attempts` is the number of HTTP requests, `expect.error` the typed error class (null: the call succeeds), `expect.sleeps_ms` the waits between attempts when they are fixed by Retry-After (omitted: jittered backoff). Every attempt of the POST must carry the same non-empty Idempotency-Key.",
+  "description": "Retry policy every SDK replays through its public API with max_retries=2 (the default). GET is datasets.list (first page), POST is datasets.create('d') (it carries an Idempotency-Key), DELETE is integrations.delete('s'). `responses` are served in order; a 2xx gets the operation's success body. `expect.attempts` is the number of HTTP requests, `expect.error` the typed error class (null: the call succeeds), `expect.sleeps_ms` the waits between attempts when they are fixed by Retry-After (omitted: jittered backoff). Every attempt of the POST must carry the same non-empty Idempotency-Key.",
   "cases": [
     {
       "name": "GET retries a 503 and succeeds",

@@ -27,7 +27,7 @@ Manage the stack with `grad local status`, `grad local logs [SERVICE] [--follow]
 
 - **Try-it-out mode (`--dev-models`):** registers `test/tiny-qwen3`, `test/tiny-qwen3-teacher`, `test/tiny-bert`, and `test/tiny-judge` alongside a local CPU `grad-dev-inference` endpoint so you can run training, evals, and artifact downloads end to end in seconds without a GPU. Export `GRAD_INFERENCE_BASE_URL` before `grad local up --dev-models` to override it with your own endpoint.
 - **Port collisions:** all host ports bind to `127.0.0.1` only. Busy default ports automatically shift to a free port in `18790–18809` and update your `local` profile (`grad local status` prints the active URLs).
-- **Local observability sources:** to sync from a local provider (such as Langfuse on port 3000), pass `--host http://host.docker.internal:3000` and start with `GRAD_SOURCES_EGRESS_ALLOW=172.16.0.0/12 grad local up`.
+- **Local observability sources:** to sync from a local provider (such as Langfuse on port 3000), create its integration with `--host http://host.docker.internal:3000` and start with `GRAD_SOURCES_EGRESS_ALLOW=172.16.0.0/12 grad local up`.
 - **Custom compose & resource caps:** pass `--file` (or `GRAD_COMPOSE_FILE`) to layer overrides; tune container memory with `GRAD_SERVER_MEMORY`, `GRAD_TRAINER_MEMORY`, `GRAD_TRAINER_GPU_MEMORY`, `GRAD_TRAINER_SHM_SIZE` (default `2g` for vLLM LoRA hot-sync), `GRAD_POSTGRES_MEMORY`, `GRAD_S3_MEMORY`, `GRAD_VALKEY_MEMORY`, and `GRAD_EVAL_WORKER_MEMORY`.
 
 ### Images
@@ -55,7 +55,7 @@ Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror i
 
 - **Loopback local defaults:** `grad local up` binds all exposed ports strictly to `127.0.0.1`, keeps Postgres internal, enables `AUTH_MODE=api_key`, and generates random credentials.
 - **Credential file hygiene:** `grad login` and `grad local up` write `$XDG_CONFIG_HOME/gradiated/config.json` with mode `0600` in a `0700` directory; `grad doctor` warns if permissions loosen.
-- **Unprivileged containers & isolated pools:** all images run non-root. In Helm, `workers.import` isolates workspace secrets and source syncs from GPU pods, `NetworkPolicy` restricts ingress/egress, and `INTERNAL_PORT` separates internal routes from public traffic.
+- **Unprivileged containers & isolated pools:** all images run non-root. In Helm, `workers.import` isolates integration credentials and source syncs from GPU pods, `NetworkPolicy` restricts ingress/egress, and `INTERNAL_PORT` separates internal routes from public traffic.
 - **No remote media fetches (SSRF protection):** multimodal inputs accept only inline base64 data URIs or workspace-scoped `POST /v1/media` uploads; `http(s)://` and `file://` URLs are rejected (`422 invalid_media_uri`).
 
 ## Server configuration
@@ -85,7 +85,7 @@ Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror i
 | `GRAD_EXTRA_MODELS_JSON` | none | JSON array adding or overriding catalog models and prices. |
 | `GRAD_JUDGE_MODELS_JSON` | none | JSON array of additional judge models with prices (required for external judge models). |
 | `DEFAULT_WORKSPACE_ID` | `local` | Default workspace ID for the bootstrap admin key and `AUTH_MODE=none` (Helm sets `default`). |
-| `GRAD_SECRETS_KEY` / `GRAD_SECRETS_KEYS_OLD` | none | Base64 32-byte key(s) encrypting workspace secrets at rest (keep old keys in `_OLD` during rotation). |
+| `GRAD_SECRETS_KEY` / `GRAD_SECRETS_KEYS_OLD` | none | Base64 32-byte key(s) encrypting integration credentials at rest (keep old keys in `_OLD` during rotation). Without it (or `GRAD_SECRETS_KMS_KEY_ID`), the integration endpoints answer `501`. See [INTEGRATIONS.md](INTEGRATIONS.md). |
 | `MAX_ATTEMPTS` | `10` | Max failed/lost attempts before a job fails permanently. |
 | `MAX_PREEMPTIONS` | `20` | Max consecutive preemptions without progress (checkpoint/outputs) before failing. |
 | `GRAD_MAX_RUNNING_PER_WORKSPACE_TRAIN`, `GRAD_MAX_RUNNING_PER_WORKSPACE_IMPORT`, `GRAD_MAX_RUNNING_PER_WORKSPACE_EVAL`, `GRAD_MAX_RUNNING_PER_WORKSPACE_TRAINER` | `8` each | Max concurrent running jobs per workspace for each kind (parked trainers do not count). |
@@ -107,7 +107,7 @@ Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror i
 | `UI_ENABLED` | `true` (`false` with `AUTH_MODE=cloud`) | Serve the built-in Web UI at `/`. |
 | `GRAD_CONSOLE_URL` | none | Optional base URL used to populate `console_url` links on API responses. |
 | `GRAD_CORS_ORIGINS` | none (CORS off) | Comma-separated allowed browser origins for `/v1` (bearer tokens only). |
-| `GRAD_SECRETS_KMS_KEY_ID` | none | AWS KMS key ID/ARN/alias for envelope-encrypting workspace secrets ([CLOUD_MODE.md](CLOUD_MODE.md#secrets-on-kms)). |
+| `GRAD_SECRETS_KMS_KEY_ID` | none | AWS KMS key ID/ARN/alias for envelope-encrypting integration credentials ([CLOUD_MODE.md](CLOUD_MODE.md#secrets-on-kms)). |
 | `UI_DIR` | the image's `/app/ui` | Override path to built Web UI static assets. |
 
 ### Queue fairness
@@ -302,7 +302,7 @@ Object storage requests are failing repeatedly. Check bucket health, IRSA/Pod Id
 No API replica finished a maintenance tick for 5 min (affecting lease expiry, retention, and KEDA gauges). Usually caused by Postgres issues ([GradDatabaseErrors](#graddatabaseerrors)); otherwise roll API pods one at a time.
 
 #### GradSourcePaused
-A trace source paused after 10 consecutive sync failures. Run `grad sources list` to view the error, update credentials with `grad secrets set NAME` (which auto-resumes), or trigger `grad sources sync ID`.
+A trace source paused after 10 consecutive sync failures. Run `grad sources list` to view the error, rotate its integration's credentials with `grad integrations update NAME` (which resumes every source using it), or trigger `grad sources sync ID`.
 
 ## Backup and restore
 

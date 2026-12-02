@@ -21,6 +21,7 @@ import { createEvalRepository } from "./evals.js";
 import { createJobRepository } from "./jobs.js";
 import { createMediaRepository } from "./media.js";
 import { createImportJobRepository, createRunRepository } from "./runs.js";
+import { createIntegrationRepository } from "./integrations.js";
 import { createSecretRepository, createSourceRepository } from "./sources.js";
 import { createTelemetryRepository } from "./telemetry.js";
 import { postgresConnection } from "./tls.js";
@@ -118,6 +119,7 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
     evals: createEvalRepository(db, clock, workers, notify),
     usage: createUsageRepository(db, clock),
     secrets: createSecretRepository(db, clock),
+    integrations: createIntegrationRepository(db, clock),
     sources: createSourceRepository(db, clock),
     workerTokens: createWorkerTokenRepository(db, clock, cache),
     workspaces: createWorkspaceRepository(db, cache),

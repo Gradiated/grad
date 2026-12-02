@@ -13,7 +13,9 @@ import {
   type MetricsPage,
   type PlanRunRequest,
   type InterruptionReason,
+  type LoggerSpec,
   type PlanRunResponse,
+  type ResolvedRunConfig,
   type RecipeKind,
   type Run,
   type RunCounts,
@@ -44,7 +46,6 @@ import {
   workspaceInactive,
 } from "../errors.js";
 import { createOnce, type Created } from "../idempotency.js";
-import { loggerUrl } from "../secret-hosts.js";
 import { log } from "../telemetry/log.js";
 import { decodeIntCursor, encodeCursor } from "../store/cursor.js";
 import type {
@@ -92,7 +93,7 @@ import {
 import { holdBlob, toPublicArtifact } from "./artifacts.js";
 import { toPublicCheckpoint, type CheckpointService } from "./checkpoints.js";
 import { createRunPlanner } from "./run-plan.js";
-import type { SecretService } from "./secrets.js";
+import type { IntegrationService } from "./integrations.js";
 import {
   artifactKey,
   jobBlobKey,
@@ -168,6 +169,20 @@ const billableTokens = (run: RunRecord, tokens: number): number => {
   return Math.max(0, Math.min(tokens, capTokens - run.billed_tokens));
 };
 
+/** A run's config as the API shows it: loggers name their integration, not its id. */
+export const publicConfig = (config: ResolvedRunConfig): ResolvedRunConfig =>
+  config.loggers
+    ? {
+        ...config,
+        loggers: config.loggers.map((logger) => {
+          const { integration_id: _id, ...rest } = logger as LoggerSpec & {
+            integration_id?: string;
+          };
+          return rest;
+        }),
+      }
+    : config;
+
 const formatPublicRun = (
   run: RunRecord,
   compute: RunCompute = NO_COMPUTE,
@@ -181,7 +196,7 @@ const formatPublicRun = (
   dataset_version: run.dataset_version,
   recipe_kind: run.recipe_kind,
   status: run.status,
-  resolved_config: run.resolved_config,
+  resolved_config: publicConfig(run.resolved_config),
   max_cost_usd: run.max_cost_usd,
   price_per_million_tokens: run.price_per_million_tokens,
   tokens_processed: run.billed_tokens + run.attempt_tokens,
@@ -334,13 +349,13 @@ export const createRunLifecycle = (
     usage: UsageService;
     evals: EvalService;
     checkpoints: CheckpointService;
-    secrets: SecretService;
+    integrations: IntegrationService;
   },
 ): RunLifecycle => {
   const { store, storage, clock, settings } = deps;
-  const { datasets, uploads, usage, evals, checkpoints, secrets } =
+  const { datasets, uploads, usage, evals, checkpoints, integrations } =
     collaborators;
-  const planFor = createRunPlanner(deps, { datasets, evals });
+  const planFor = createRunPlanner(deps, { datasets, evals, integrations });
   const toPublicRun = (run: RunRecord, compute: RunCompute = NO_COMPUTE): Run =>
     formatPublicRun(run, compute, settings.consoleUrl);
 
@@ -638,33 +653,36 @@ export const createRunLifecycle = (
   };
 
   /**
-   * The secret a logger names, or null when it can't be read (the plan
-   * warned) or may no longer be sent to the logger's host (re-set since).
-   * A failure to open it (KMS, the database) fails the claim instead.
+   * recipe.loggers as the worker takes them: the integration's host (W&B
+   * `host`, MLflow `tracking_uri`) and key (`api_key`). A logger whose
+   * integration was deleted or can't be read is left out (a tracker never
+   * fails a run); an outage of the store fails the claim instead.
    */
-  const loggerSecret = (
-    workspaceId: string,
-    name: string,
-    url: string,
-  ): Promise<string | null> =>
-    secrets.reveal(workspaceId, name, { url, use: "logger" }).catch((error) => {
-      if (isTransient(error)) throw error;
-      return null;
-    });
-
-  /** recipe.loggers with their secrets as `api_key`, for the worker only. */
   const resolveLoggers = async (
     run: RunRecord,
   ): Promise<Array<Record<string, unknown>>> => {
     const out: Array<Record<string, unknown>> = [];
     for (const spec of run.resolved_config.loggers ?? []) {
-      const { secret, ...logger } = spec;
-      if (secret === undefined) {
-        out.push(logger);
-        continue;
-      }
-      const key = await loggerSecret(run.workspace_id, secret, loggerUrl(spec));
-      if (key !== null) out.push({ ...logger, api_key: key });
+      const {
+        integration: _name,
+        integration_id: id,
+        ...logger
+      } = spec as LoggerSpec & { integration_id?: string };
+      if (id === undefined) continue;
+      const resolved = await integrations
+        .credentials(run.workspace_id, id, { use: `${spec.kind} logger` })
+        .catch((error: unknown) => {
+          if (isTransient(error)) throw error;
+          return null;
+        });
+      if (!resolved) continue;
+      out.push({
+        ...logger,
+        ...(spec.kind === "wandb"
+          ? { host: resolved.record.host }
+          : { tracking_uri: resolved.record.host }),
+        ...(resolved.value !== null ? { api_key: resolved.value } : {}),
+      });
     }
 
     return out;
@@ -786,8 +804,11 @@ export const createRunLifecycle = (
   return {
     handler,
 
-    plan: async (workspaceId, request) =>
-      (await planFor(workspaceId, request)).plan,
+    plan: async (workspaceId, request) => {
+      const { plan } = await planFor(workspaceId, request);
+
+      return { ...plan, resolved_config: publicConfig(plan.resolved_config) };
+    },
 
     create: (workspaceId, request, idempotency) =>
       createOnce(

@@ -22,7 +22,9 @@ Provider (base.py)                      SyncEngine (sync.py)          HttpClient
 `PROVIDERS` in `__init__.py` is a plain dict; its order is the file auto-detection order.
 `import_runner.run` turns a source job (`{"kind": "provider", "provider", "host", "secret",
 "project", "watermark", "full"}`) into `SyncEngine(build_provider(source)).run(...)` and returns
-the new watermark in the `ImportSummary`.
+the new watermark in the `ImportSummary`. `host` and `secret` come from the source's integration,
+resolved by the server at claim time (Langfuse's `secret` is `PUBLIC_KEY:SECRET_KEY`, built from
+the integration's two fields); users never see that format.
 
 ## Adding a provider
 

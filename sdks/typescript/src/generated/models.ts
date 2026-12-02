@@ -31,9 +31,9 @@ export interface ApiKey {
 }
 
 /** `x:write` implies `x:read`; `admin` implies every workspace scope. `artifacts:pin`, `deployments:write`, `feedback:write` and `env:serve` are Gradiated Cloud or compatibility scopes: grad-server accepts them on a key but none of its public endpoints checks them. */
-export type ApiKeyScope = "admin" | "datasets:read" | "datasets:write" | "runs:read" | "runs:write" | "artifacts:read" | "artifacts:write" | "artifacts:pin" | "secrets:read" | "secrets:write" | "sources:read" | "sources:write" | "deployments:write" | "feedback:write" | "env:serve";
+export type ApiKeyScope = "admin" | "datasets:read" | "datasets:write" | "runs:read" | "runs:write" | "artifacts:read" | "artifacts:write" | "artifacts:pin" | "integrations:read" | "integrations:write" | "sources:read" | "sources:write" | "deployments:write" | "feedback:write" | "env:serve";
 
-export const ApiKeyScopeValues = ["admin", "datasets:read", "datasets:write", "runs:read", "runs:write", "artifacts:read", "artifacts:write", "artifacts:pin", "secrets:read", "secrets:write", "sources:read", "sources:write", "deployments:write", "feedback:write", "env:serve"] as const;
+export const ApiKeyScopeValues = ["admin", "datasets:read", "datasets:write", "runs:read", "runs:write", "artifacts:read", "artifacts:write", "artifacts:pin", "integrations:read", "integrations:write", "sources:read", "sources:write", "deployments:write", "feedback:write", "env:serve"] as const;
 
 export interface Artifact {
   /** Artifact id: `name@version`. */
@@ -89,6 +89,8 @@ export interface ArtifactImport {
     repo: string | null;
     /** HF imports: the requested revision, then the pinned commit once imported. */
     revision: string | null;
+    /** HF imports: the huggingface integration used, if any. */
+    integration: string | null;
   };
   /** The artifact (name@version) once the import completed. */
   artifactId: string | null;
@@ -110,8 +112,8 @@ export type ArtifactImportSource = {
   repo: string;
   /** Branch, tag or commit (default main). The import pins the commit it resolves. */
   revision?: string | undefined;
-  /** Name of a workspace secret holding a Hugging Face token, for gated or private repos. */
-  secret?: string | undefined;
+  /** A huggingface integration whose token reads gated or private repos. Default: the workspace's only huggingface integration; with none, public access. */
+  integration?: string | undefined;
 };
 
 export type ArtifactImportStatus = "queued" | "running" | "completed" | "failed";
@@ -322,6 +324,15 @@ export interface CreateEnvironmentRequest {
 export interface CreateImportRequest {
   source: ImportSource;
   connector?: "auto" | "grad_trajectories" | "openai_chat" | "gradiated" | "otel" | "langfuse" | "posthog" | "braintrust" | "langsmith" | undefined;
+}
+
+export interface CreateIntegrationRequest {
+  provider: IntegrationProvider;
+  /** Unique per workspace; how sources, imports and loggers refer to it. Default: the provider (`langfuse`), then `langfuse-2`, `langfuse-3`, ... */
+  name?: string | undefined;
+  /** The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com, https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co, https://api.wandb.ai. Required for phoenix (your Phoenix Cloud space URL or self-hosted Phoenix) and mlflow (the tracking URI). Credentials are only ever sent to this host. */
+  host?: string | undefined;
+  credentials?: IntegrationCredentials | undefined;
 }
 
 export interface CreateSourceRequest {
@@ -979,8 +990,8 @@ export type ImportSource = {
   /** Preserve all unmapped Hugging Face columns in each record's `metadata` object. */
   keepExtraMetadata?: boolean | undefined;
   limit?: number | undefined;
-  /** Name of a workspace secret holding a Hugging Face token, for gated or private datasets. The worker receives the token at claim time. */
-  secret?: string | undefined;
+  /** A huggingface integration whose token reads gated or private datasets. Default: the workspace's only huggingface integration; with none, public access. */
+  integration?: string | undefined;
 } | {
   kind: "benchmark";
   /** A built-in benchmark, imported from Hugging Face at a pinned revision with fixed prompts; evals on the dataset default to its answer check. */
@@ -1002,6 +1013,67 @@ export interface ImportanceSamplingLoss {
   type: "importance_sampling";
   /** Default `1 / sum(weights)` of this call. */
   scale?: number | undefined;
+}
+
+/** A connection to a provider (Langfuse, Hugging Face, W&B, ...), used by sources, HF imports and training loggers. Its credentials are write-only. */
+export interface Integration {
+  /** Integration id (`int_` and 24 hex characters). */
+  id: string;
+  workspaceId: string;
+  name: string;
+  provider: IntegrationProvider;
+  /** Where its credentials go: the provider's base URL. */
+  host: string;
+  status: IntegrationStatus;
+  /** Why the last connection test failed (null otherwise). */
+  lastError: string | null;
+  /** When the connection was last tested. */
+  lastCheckedAt: string | null;
+  usedBy: IntegrationUsage;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Write-only: stored encrypted and never returned. Each provider takes its own fields: langfuse `public_key` + `secret_key`; langsmith, braintrust and wandb `api_key`; posthog `personal_api_key`; phoenix `api_key` (optional); huggingface `token`; mlflow `token` (optional). Any other field is 422 integration_credentials_invalid. */
+export interface IntegrationCredentials {
+  /** Langfuse public key (`pk-lf-...`). */
+  publicKey?: string | undefined;
+  /** Langfuse secret key (`sk-lf-...`). */
+  secretKey?: string | undefined;
+  /** LangSmith, Braintrust or W&B API key; Phoenix API key (optional). */
+  apiKey?: string | undefined;
+  /** PostHog personal API key (`phx_...`). */
+  personalApiKey?: string | undefined;
+  /** Hugging Face access token; MLflow tracking-server bearer token (optional). */
+  token?: string | undefined;
+}
+
+export type IntegrationProvider = "langfuse" | "langsmith" | "braintrust" | "posthog" | "phoenix" | "huggingface" | "wandb" | "mlflow";
+
+export const IntegrationProviderValues = ["langfuse", "langsmith", "braintrust", "posthog", "phoenix", "huggingface", "wandb", "mlflow"] as const;
+
+/** `ok`: the last connection test passed. `failing`: it failed (`last_error` says why). `untested`: never tested since it was created or changed. */
+export type IntegrationStatus = "ok" | "failing" | "untested";
+
+export const IntegrationStatusValues = ["ok", "failing", "untested"] as const;
+
+export interface IntegrationUsage {
+  /** Everything that uses the integration: sources, plus imports and runs that have not finished. At most 100 of each kind are listed. */
+  count: number;
+  /** Sources syncing through it. */
+  sources: Array<{
+    id: string;
+    dataset: string;
+  }>;
+  /** Queued or running HF imports. */
+  imports: Array<{
+    id: string;
+  }>;
+  /** Queued or running runs logging through it. */
+  runs: Array<{
+    id: string;
+    name: string;
+  }>;
 }
 
 /** Why an attempt ended without a result: lease_lost (the worker was lost: it stopped heartbeating after a crash, kill or network failure), compute_reclaimed (the GPU was reclaimed; the worker saved a checkpoint when it had time and handed the run back), worker_error (the worker hit an unexpected error and handed the run back), oom (CUDA out of memory). */
@@ -1056,18 +1128,15 @@ export type LoggerSpec = {
   kind: "wandb";
   project: string;
   entity?: string | undefined;
-  /** W&B server (default https://api.wandb.ai). */
-  host?: string | undefined;
-  /** Workspace secret holding the W&B API key. */
-  secret: string;
+  /** The wandb integration (API key and host). Default: the workspace's only wandb integration. */
+  integration?: string | undefined;
   /** Tracker run name (default: the grad run name). */
   runName?: string | undefined;
 } | {
   kind: "mlflow";
-  trackingUri: string;
   experiment?: string | undefined;
-  /** Workspace secret holding a bearer token for the tracking server, if it needs one. */
-  secret?: string | undefined;
+  /** The mlflow integration (tracking URI and optional token). Default: the workspace's only mlflow integration. */
+  integration?: string | undefined;
   /** Tracker run name (default: the grad run name). */
   runName?: string | undefined;
 };
@@ -1911,26 +1980,6 @@ export interface ScoreDatasetRequest {
   limit?: number | undefined;
 }
 
-/** A workspace secret's metadata. The value is never returned. */
-export interface Secret {
-  /** Lowercase letters, digits, '.', '_' and '-'; unique per workspace. */
-  name: string;
-  workspaceId: string;
-  /** The hosts this secret may be sent to. */
-  allowedHosts: Array<string>;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface SetSecretRequest {
-  /** Lowercase letters, digits, '.', '_' and '-'; unique per workspace. */
-  name: string;
-  /** Write-only: stored encrypted and never returned by any endpoint. */
-  value: string;
-  /** Hosts (`host[:port]`, or URLs) this secret may be sent to: a source's host, huggingface.co for HF imports, a logger's host. Default: the public hosts of the supported providers (cloud.langfuse.com, us.cloud.langfuse.com, api.smith.langchain.com, eu.api.smith.langchain.com, api.braintrust.dev, us.posthog.com, eu.posthog.com, app.phoenix.arize.com, huggingface.co, api.wandb.ai). A secret for a self-hosted tool must name its host. Replacing a secret replaces its hosts. */
-  allowedHosts?: Array<string> | undefined;
-}
-
 /** Simple Preference Optimization over paired chosen/rejected datums (`[chosen_0, rejected_0, ...]`). Uses length-normalized average log-probs `avg_lp = sum(w * lp) / sum(w)` with per-pair loss `-log_sigmoid(beta * (avg_lp_chosen - avg_lp_rejected) - gamma)`. Reads `weights` (or chat datums). */
 export interface SimpoLoss {
   type: "simpo";
@@ -2004,8 +2053,8 @@ export interface Source {
   dataset: string;
   provider: {
     kind: "langfuse" | "langsmith" | "braintrust" | "posthog" | "phoenix" | "gradiated";
-    host: string | null;
-    secret: string | null;
+    /** The integration it reads through (null for 'gradiated'). */
+    integration: string | null;
     project: string | null;
     /** The effective filters: validated, with single values as lists. */
     filters: Record<string, unknown>;
@@ -2026,7 +2075,7 @@ export interface Source {
   pendingRecords: number;
   /** When the schedule fires next (null without a schedule or while paused). After a failed sync the schedule backs off: twice its interval per consecutive failure, at most an hour. */
   nextSyncAt: string | null;
-  /** `paused` after 10 consecutive failed syncs: the schedule stops firing. A manual sync, or setting a new value for the source's secret, resumes it. */
+  /** `paused` after 10 consecutive failed syncs: the schedule stops firing. A manual sync, or rotating its integration's credentials, resumes it. */
   status: "active" | "paused";
   /** Why the source is paused (null while active). */
   pausedReason: string | null;
@@ -2047,12 +2096,10 @@ export interface Source {
 }
 
 export interface SourceProvider {
-  /** One of langfuse, langsmith, braintrust, posthog, phoenix, gradiated; anything else is 422 source_provider_unsupported. */
-  kind: string;
-  /** The provider's API host (https). Optional for providers with one public host; not used by 'gradiated'. */
-  host?: string | null | undefined;
-  /** Name of the workspace secret holding the provider key. Not used by 'gradiated'. */
-  secret?: string | null | undefined;
+  /** One of langfuse, langsmith, braintrust, posthog, phoenix, gradiated; anything else is 422 source_provider_unsupported. Optional with `integration` (the integration's provider); one of the two is required. */
+  kind?: string | undefined;
+  /** Name of the integration to read through (its host and credentials). Optional when the workspace has exactly one integration of this provider; with several, 422 integration_ambiguous lists them. Not used by 'gradiated'. */
+  integration?: string | undefined;
   /** The provider project to read. Required for braintrust (project id or name) and posthog (numeric project id); optional elsewhere (LangSmith project, Phoenix project). */
   project?: string | null | undefined;
   /** Which traces to sync; a trace must match every key. Values are a string or a list (any of which matches) unless noted: `tags` (list: every tag), `environment`, `model`, `version`, `release`, `name` (trace name or route), `user_id`, `session_id`, `metadata` (`{key: value}`, each equal), `from`/`to` (ISO 8601: the trace started in [from, to)), `has_feedback` (true: a score or a correction) and `min_score` (a number every score must reach, or `{name: number}`). Score filters are judged on the merged dataset, so feedback that arrives later still counts. LangSmith also takes `filter` (a LangSmith filter expression, AND-ed); gradiated takes `models`, `tasks` and `versions`. Any other key is 422 source_filter_unsupported. The response holds the effective filters (single values as lists). */
@@ -2413,6 +2460,13 @@ export interface UpdateCheckpointRequest {
   ttlS?: number | null | undefined;
   /** Replacement user metadata JSON object (at most 16 KiB serialized UTF-8). */
   metadata?: Record<string, unknown> | undefined;
+}
+
+/** Changes the host or rotates credentials; the status returns to `untested`. Credential fields left out keep their value (send only `secret_key` to rotate a Langfuse secret key). Rotating resumes every paused source that uses the integration. */
+export interface UpdateIntegrationRequest {
+  /** The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com, https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co, https://api.wandb.ai. Required for phoenix (your Phoenix Cloud space URL or self-hosted Phoenix) and mlflow (the tracking URI). Credentials are only ever sent to this host. Null resets it to the provider's public host. Changing the host of an integration that holds credentials needs every credential again, in this request. */
+  host?: string | null | undefined;
+  credentials?: IntegrationCredentials | undefined;
 }
 
 /** Fields left out keep their value. Changes apply from the next sync; traces already synced stay (a full sync rebuilds the dataset with the new settings). */

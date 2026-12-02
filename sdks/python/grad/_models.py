@@ -380,11 +380,31 @@ class Dataset(APIObject):
         ``filter(lambda t: ...)`` run locally (see ``client.datasets.filter``)."""
         view: Dataset = self._need_client().datasets.filter(self, fn, **kwargs)
         return view
-    def add_source(self, provider: Any, *, schedule: str | None = None, idempotency_key: str | None = None, **limits: Any) -> Source:
-        """Connect an observability provider (``grad.sources.Langfuse(...)``, ...).
+    def add_source(
+        self,
+        provider: Any = None,
+        *,
+        integration: Any = None,
+        project: str | None = None,
+        filters: Mapping[str, Any] | None = None,
+        schedule: str | None = None,
+        idempotency_key: str | None = None,
+        **limits: Any,
+    ) -> Source:
+        """Sync traces from an integration (``integration="langfuse"`` or an Integration), or by
+        provider (``grad.sources.Langfuse(...)``: the workspace's only integration of it).
         ``schedule`` is a five-field UTC cron; leave it out to sync only on request. ``limits``:
         ``sample_rate``, ``max_records_per_sync``, ``max_records_per_day``, ``version_interval``."""
-        source: Source = self._need_client().sources.create(self.name, provider, schedule=schedule, idempotency_key=idempotency_key, **limits)
+        source: Source = self._need_client().sources.create(
+            self.name,
+            provider,
+            integration=integration,
+            project=project,
+            filters=filters,
+            schedule=schedule,
+            idempotency_key=idempotency_key,
+            **limits,
+        )
         return source
 
     def sources(self) -> list[Source]:
@@ -394,19 +414,50 @@ class Dataset(APIObject):
 
 
 @dataclass(kw_only=True, repr=False, eq=False)
-class SecretRef(APIObject):
-    """A workspace secret: its name and metadata, never its value. Pass it as ``secret=``."""
+class Integration(APIObject):
+    """A connection to a provider (Langfuse, Hugging Face, W&B, ...) that sources, HF imports and
+    training loggers use. Credentials are write-only and never returned; ``status`` is the last
+    connection test's result (``ok``, ``failing`` with ``last_error``, or ``untested``), and
+    ``used_by`` what references it."""
 
     name: str
+    provider: str = ""
+    host: str = ""
+    id: str | None = None
     workspace_id: str | None = None
-    allowed_hosts: list[str] = field(default_factory=list)
+    status: str = "untested"
+    last_error: str | None = None
+    last_checked_at: str | None = None
+    used_by: AttrDict = field(default_factory=AttrDict)
     created_at: str | None = None
     updated_at: str | None = None
 
-    _repr_fields = ("name",)
+    _repr_fields = ("name", "provider", "host", "status")
+    _converters = {"used_by": _attrdict}
 
     def __str__(self) -> str:
         return self.name
+
+    def test(self) -> Integration:
+        """Test the connection (one cheap authenticated call to the provider); updates ``status``
+        in place and returns ``self``."""
+        self._update_from(self._need_client().integrations.test(self.name))
+        return self
+
+    def update(self, **changes: Any) -> Integration:
+        """Rotate credentials or change the host (see ``client.integrations.update``); updates
+        ``self`` and returns it. Paused sources that use it resume."""
+        self._update_from(self._need_client().integrations.update(self.name, **changes))
+        return self
+
+    def refresh(self) -> Integration:
+        """Reload from the server (in place) and return ``self``."""
+        self._update_from(self._need_client().integrations.get(self.name))
+        return self
+
+    def delete(self) -> None:
+        """Delete it (409 :class:`grad.ConflictError` with ``used_by`` while anything uses it)."""
+        self._need_client().integrations.delete(self.name)
 
 
 @dataclass(kw_only=True, repr=False, eq=False)
@@ -416,7 +467,7 @@ class Source(APIObject):
     A source feeds exactly one dataset; a dataset can have several sources. Deleting the dataset
     deletes its sources. A source starts at most one sync a minute. ``status`` is ``"paused"``
     after 10 failed syncs in a row (``paused_reason`` says why, ``last_error`` holds the last
-    error); ``sync()`` or a new value for its secret resumes it.
+    error); ``sync()`` or rotating its integration's credentials resumes it.
     """
 
     id: str

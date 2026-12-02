@@ -202,7 +202,7 @@ Eight managed recipes ship with calibrated defaults (learning rate, batch size, 
 
 Every managed run includes:
 
-- **Versioned datasets from any source:** push records, import `.jsonl`/`.json`/`.parquet` (auto-detecting OpenAI, OTel, Langfuse, PostHog, Braintrust, and LangSmith exports), sync live observability providers via `grad sources`, or pull directly from Hugging Face (`client.datasets.from_hf`).
+- **Versioned datasets from any source:** push records, import `.jsonl`/`.json`/`.parquet` (auto-detecting OpenAI, OTel, Langfuse, PostHog, Braintrust, and LangSmith exports), sync live observability providers through an integration (`grad integrations add langfuse --from-env`, then `grad sources add DATASET --from langfuse`), or pull directly from Hugging Face (`client.datasets.from_hf`).
 - **Upfront cost & hard caps:** `runs.plan` (`grad runs plan` / `grad train --plan`) shows resolved settings, data warnings, token counts, and estimated cost before launch. `max_cost_usd` stops the run cleanly at the cap and preserves its checkpoint.
 - **Portable, verified weights:** LLM runs export SHA-256-verified PEFT LoRA directories (`adapter_config.json`, `adapter_model.safetensors`) or merged safetensors (`merge_on_export=True` on models up to ~2B).
 - **Automatic checkpointing & resume:** runs retain recent, best, and final checkpoints; continue any stopped run with `runs.resume`, or promote any checkpoint to an artifact with `grad checkpoints promote`.
@@ -343,9 +343,10 @@ On an interactive terminal, `grad train --wait` and `grad runs watch RUN` open a
 | [Environments & agent evals](docs/ENVIRONMENTS.md) | Tool environments, MCP, context compaction, `SnapshotProxy`, CI regression gates |
 | [Local BYO evals & GEPA](docs/BYO_EVALS.md) | 5-minute `RolloutProxy` / `createRolloutProxy` / `grad proxy`, BYOK + proxy-optional evals, GEPA prompt optimization |
 | [CLI terminal UI](docs/CLI_TUI.md) | Live run monitor, keybindings, plain/JSON modes, trainer inspection |
+| [Integrations & sources](docs/INTEGRATIONS.md) | Connect Langfuse, LangSmith, Braintrust, PostHog, Phoenix, Hugging Face, W&B and MLflow; trace sources, HF imports, loggers |
 | [Artifact formats](docs/ARTIFACT_FORMATS.md) | Bundle envelope, schemas, reference loaders, upload/import validation |
 | [Self-hosting](docs/SELF_HOSTING.md) | Docker Compose, Helm, server & eval config, worker auth, TLS, monitoring, runbooks |
-| [Cloud mode](docs/CLOUD_MODE.md) | Cloud auth, billing, gateway evals, KMS secrets, internal API |
+| [Cloud mode](docs/CLOUD_MODE.md) | Cloud auth, billing, gateway evals, integrations, KMS, internal API |
 | [Architecture](docs/ARCHITECTURE.md) | System components, scaling boundaries, failure modes and recovery |
 | [Prometheus metrics](docs/METRICS.md) | Generated server metrics reference |
 | [Cookbook](examples/README.md) | 8 runnable Python recipes with offline `--dry-run` mode |

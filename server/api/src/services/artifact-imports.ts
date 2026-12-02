@@ -12,7 +12,6 @@ import type { CompleteJobRequestSchema } from "../contracts/trainer-jobs.js";
 import type { AppDependencies } from "../deps.js";
 import { conflict, invalid, notFound } from "../errors.js";
 import { createOnce, type Created } from "../idempotency.js";
-import { HF_HOST } from "../secret-hosts.js";
 import type {
   ArtifactImportPayload,
   IdempotencyInput,
@@ -23,7 +22,8 @@ import type {
 } from "../store/types.js";
 import { leaseLost, RELEASE, fenceOf } from "./jobs.js";
 import { holdBlob, toPublicArtifact } from "./artifacts.js";
-import type { SecretService, SecretUse } from "./secrets.js";
+import { HF_USE } from "./imports.js";
+import type { IntegrationService } from "./integrations.js";
 import {
   artifactKey,
   stagingKey,
@@ -34,7 +34,6 @@ import {
 type CreateBody = z.infer<typeof CreateArtifactImportRequestSchema>;
 type CompleteBody = z.infer<typeof CompleteJobRequestSchema>;
 
-const HF_USE: SecretUse = { url: `https://${HF_HOST}`, use: "HF import" };
 const COMMIT_RE = /^[0-9a-f]{40}$/;
 
 /** An HF import's default name: the repo's name as a slug. */
@@ -63,6 +62,7 @@ export const toPublicArtifactImport = (
       upload_id: source.kind === "upload" ? source.upload_id : null,
       repo: source.kind === "hf" ? source.repo : null,
       revision: source.kind === "hf" ? source.revision : null,
+      integration: source.kind === "hf" ? source.integration : null,
     },
     artifact_id: artifact.artifact_id,
     error: job.error,
@@ -110,11 +110,11 @@ export const createArtifactImportService = (
   deps: AppDependencies,
   collaborators: {
     uploads: UploadService;
-    secrets: SecretService;
+    integrations: IntegrationService;
   },
 ): ArtifactImportService => {
   const { store, catalog, clock, settings } = deps;
-  const { uploads, secrets } = collaborators;
+  const { uploads, integrations } = collaborators;
 
   const load = async (workspaceId: string, id: string) => {
     const job = await store.imports.get(workspaceId, id);
@@ -161,9 +161,12 @@ export const createArtifactImportService = (
             idempotency,
           };
           if (body.source.kind === "hf") {
-            if (body.source.secret !== undefined) {
-              await secrets.require(workspaceId, body.source.secret, HF_USE);
-            }
+            const integration = await integrations.pick(
+              workspaceId,
+              "huggingface",
+              body.source.integration,
+              { required: false, use: "HF import" },
+            );
             const created = await store.imports.createArtifactImport({
               ...common,
               uploadKey: null,
@@ -175,7 +178,8 @@ export const createArtifactImportService = (
                   kind: "hf",
                   repo: body.source.repo,
                   revision: body.source.revision ?? null,
-                  secret: body.source.secret ?? null,
+                  integration: integration?.name ?? null,
+                  integration_id: integration?.id ?? null,
                 },
                 provenance: {
                   source: "import",
@@ -256,6 +260,21 @@ export const createArtifactImportService = (
     claim: async (job) => {
       const artifact = job.artifact as ArtifactImportPayload;
       const { source } = artifact;
+      const token = async (integrationId: string) => {
+        const resolved = await integrations.credentials(
+          job.workspace_id,
+          integrationId,
+          HF_USE,
+        );
+        if (!resolved) {
+          throw conflict(
+            "integration_deleted",
+            "The import's huggingface integration was deleted.",
+          );
+        }
+
+        return resolved.value;
+      };
       const claimed =
         source.kind === "upload"
           ? {
@@ -268,14 +287,8 @@ export const createArtifactImportService = (
               kind: "hf",
               repo: source.repo,
               revision: source.revision,
-              ...(source.secret !== null
-                ? {
-                    token: await secrets.reveal(
-                      job.workspace_id,
-                      source.secret,
-                      HF_USE,
-                    ),
-                  }
+              ...(source.integration_id
+                ? { token: await token(source.integration_id) }
                 : {}),
             };
 

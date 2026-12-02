@@ -13,7 +13,7 @@ secrets:
   #   kubectl get secret <release>-grad -o jsonpath='{.data.admin-api-key}' | base64 -d
   # Keeping them needs Helm's lookup, so only `helm install/upgrade` can: Argo CD
   # and `helm template | kubectl apply` render without the cluster and would make
-  # new keys on every sync (workspace secrets sealed with the old secrets-key
+  # new keys on every sync (integration credentials sealed with the old secrets-key
   # become unreadable). There, use create: false and a Secret you manage.
   create: true
   # With create: false, the name of a Secret you manage (kubectl, External
@@ -23,7 +23,7 @@ secrets:
   #   trainer-api-key       workers.auth=static: one worker key for every pool (the API hashes it)
   #   trainer-keys-json     workers.auth=static: per-pool keys scoped by kind: [{"label","sha256","kinds"}]
   #                         (point each workers.<name>.apiKeySecretKey at its own key)
-  #   secrets-key           GRAD_SECRETS_KEY, 32 random bytes in base64 (workspace secrets)
+  #   secrets-key           GRAD_SECRETS_KEY, 32 random bytes in base64 (integration credentials)
   #   inference-api-key     key for evals.inferenceBaseUrl
   #   judge-api-key         key for evals.judgeBaseUrl
   #   cloud-service-token   Cloud: grad's bearer for the product's internal listener (billing, prices, eval versions, traces)
@@ -227,7 +227,7 @@ cloud:
   gatewayUrl: ""
   # Browser origins allowed on /v1 (the console), comma-separated.
   corsOrigins: ""
-  # An AWS KMS key: workspace secrets use envelope encryption under it.
+  # An AWS KMS key: integration credentials use envelope encryption under it.
   secretsKmsKeyId: ""
 
 models:
@@ -246,7 +246,7 @@ models:
   #  persistentVolumeClaim: {claimName: grad-models}  # ReadWriteMany across nodes
 
 # Workers pull jobs from the API and claim only their `kinds`. GPU `train`
-# (and `trainer`) workers never receive workspace secrets; imports and source syncs (which carry
+# (and `trainer`) workers never receive integration credentials; imports and source syncs (which carry
 # provider keys and HF tokens) run on the CPU `import` workers, which also run
 # `eval` jobs in a grad-server container beside the trainer.
 workerDefaults:

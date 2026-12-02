@@ -41,6 +41,9 @@ const ListEvalsLimitMax = 200
 // ListImportsLimitMax is the largest limit accepted by ListImports (the server clamps larger values).
 const ListImportsLimitMax = 200
 
+// ListIntegrationsLimitMax is the largest limit accepted by ListIntegrations (the server clamps larger values).
+const ListIntegrationsLimitMax = 200
+
 // ListRunCheckpointsLimitMax is the largest limit accepted by ListRunCheckpoints (the server clamps larger values).
 const ListRunCheckpointsLimitMax = 200
 
@@ -55,9 +58,6 @@ const ListRunMetricsMaxPointsMax = 5000
 
 // ListRunsLimitMax is the largest limit accepted by ListRuns (the server clamps larger values).
 const ListRunsLimitMax = 200
-
-// ListSecretsLimitMax is the largest limit accepted by ListSecrets (the server clamps larger values).
-const ListSecretsLimitMax = 200
 
 // ListSourcesLimitMax is the largest limit accepted by ListSources (the server clamps larger values).
 const ListSourcesLimitMax = 200
@@ -302,6 +302,21 @@ func (c *Client) CreateEval(ctx context.Context, body *PlanEvalRequest, opts ...
 	return &out, nil
 }
 
+// CreateIntegration calls POST /v1/integrations.
+//
+// Connect a provider (credentials are write-only).
+func (c *Client) CreateIntegration(ctx context.Context, body *CreateIntegrationRequest, opts ...RequestOption) (*Integration, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "CreateIntegration: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/integrations", Body: body, Idempotent: true}
+	var out Integration
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // CreateRun calls POST /v1/runs.
 //
 // Create and enqueue a training run (pins the dataset version).
@@ -391,15 +406,15 @@ func (c *Client) DeleteEnvironment(ctx context.Context, id string, opts ...Reque
 	return &out, nil
 }
 
-// DeleteSecret calls DELETE /v1/secrets/{name}.
+// DeleteIntegration calls DELETE /v1/integrations/{name}.
 //
-// Delete a secret (409 while a source uses it).
-func (c *Client) DeleteSecret(ctx context.Context, name string, opts ...RequestOption) error {
+// Delete an integration (409 integration_in_use, with `used_by`, while anything uses it).
+func (c *Client) DeleteIntegration(ctx context.Context, name string, opts ...RequestOption) error {
 	p0, err := EscapePathParam("name", name)
 	if err != nil {
 		return err
 	}
-	spec := RequestSpec{Method: "DELETE", Path: "/v1/secrets/" + p0}
+	spec := RequestSpec{Method: "DELETE", Path: "/v1/integrations/" + p0}
 	return c.T.DoJSON(ctx, spec, nil, opts...)
 }
 
@@ -616,6 +631,22 @@ func (c *Client) GetImport(ctx context.Context, id string, opts ...RequestOption
 	return &out, nil
 }
 
+// GetIntegration calls GET /v1/integrations/{name}.
+//
+// Get an integration (never its credentials).
+func (c *Client) GetIntegration(ctx context.Context, name string, opts ...RequestOption) (*Integration, error) {
+	p0, err := EscapePathParam("name", name)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/integrations/" + p0}
+	var out Integration
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // GetMedia calls GET /v1/media/{id}.
 //
 // Get metadata for an uploaded media blob.
@@ -642,22 +673,6 @@ func (c *Client) GetRun(ctx context.Context, id string, opts ...RequestOption) (
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/runs/" + p0}
 	var out Run
-	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// GetSecret calls GET /v1/secrets/{name}.
-//
-// Get a secret's metadata (never the value).
-func (c *Client) GetSecret(ctx context.Context, name string, opts ...RequestOption) (*Secret, error) {
-	p0, err := EscapePathParam("name", name)
-	if err != nil {
-		return nil, err
-	}
-	spec := RequestSpec{Method: "GET", Path: "/v1/secrets/" + p0}
-	var out Secret
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}
@@ -1076,6 +1091,30 @@ func (c *Client) ListImports(ctx context.Context, params *ListImportsParams, opt
 	return &out, nil
 }
 
+// ListIntegrations calls GET /v1/integrations.
+//
+// List integrations.
+func (c *Client) ListIntegrations(ctx context.Context, params *ListIntegrationsParams, opts ...RequestOption) (*ListIntegrationsResponse, error) {
+	q := url.Values{}
+	if params != nil {
+		if params.Limit != nil {
+			q.Add("limit", FormatScalar(*params.Limit))
+		}
+		if params.Cursor != nil {
+			q.Add("cursor", FormatScalar(*params.Cursor))
+		}
+		if params.Provider != nil {
+			q.Add("provider", FormatScalar(*params.Provider))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/integrations", Query: q}
+	var out ListIntegrationsResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ListRunCheckpoints calls GET /v1/runs/{id}/checkpoints.
 //
 // List unexpired checkpoints of a run (best and final never expire).
@@ -1197,27 +1236,6 @@ func (c *Client) ListRuns(ctx context.Context, params *ListRunsParams, opts ...R
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/runs", Query: q}
 	var out ListRunsResponse
-	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// ListSecrets calls GET /v1/secrets.
-//
-// List workspace secrets (names and metadata only).
-func (c *Client) ListSecrets(ctx context.Context, params *ListSecretsParams, opts ...RequestOption) (*ListSecretsResponse, error) {
-	q := url.Values{}
-	if params != nil {
-		if params.Limit != nil {
-			q.Add("limit", FormatScalar(*params.Limit))
-		}
-		if params.Cursor != nil {
-			q.Add("cursor", FormatScalar(*params.Cursor))
-		}
-	}
-	spec := RequestSpec{Method: "GET", Path: "/v1/secrets", Query: q}
-	var out ListSecretsResponse
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}
@@ -1612,21 +1630,6 @@ func (c *Client) ScoreDataset(ctx context.Context, name string, body *ScoreDatas
 	return &out, nil
 }
 
-// SetSecret calls POST /v1/secrets.
-//
-// Create or replace a workspace secret (the value is write-only).
-func (c *Client) SetSecret(ctx context.Context, body *SetSecretRequest, opts ...RequestOption) (*Secret, error) {
-	if body == nil {
-		return nil, &GradError{Code: "invalid_request", Message: "SetSecret: body is required"}
-	}
-	spec := RequestSpec{Method: "POST", Path: "/v1/secrets", Body: body, Idempotent: true}
-	var out Secret
-	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
 // StreamTrainerOp opens GET /v1/trainers/{id}/ops/{op_id}/stream as a Server-Sent Events stream (resume with WithLastEventID).
 func (c *Client) StreamTrainerOp(ctx context.Context, id string, opID string, opts ...RequestOption) (*SSEStream, error) {
 	p0, err := EscapePathParam("id", id)
@@ -1651,6 +1654,22 @@ func (c *Client) SyncSource(ctx context.Context, id string, body *SyncSourceRequ
 	}
 	spec := RequestSpec{Method: "POST", Path: "/v1/sources/" + p0 + "/sync", Body: body, Idempotent: true}
 	var out ImportJob
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TestIntegration calls POST /v1/integrations/{name}/test.
+//
+// Test the connection: one cheap authenticated call to the provider; updates status.
+func (c *Client) TestIntegration(ctx context.Context, name string, opts ...RequestOption) (*Integration, error) {
+	p0, err := EscapePathParam("name", name)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/integrations/" + p0 + "/test", Idempotent: true}
+	var out Integration
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}
@@ -1822,6 +1841,25 @@ func (c *Client) UpdateCheckpoint(ctx context.Context, id string, body *UpdateCh
 	}
 	spec := RequestSpec{Method: "PATCH", Path: "/v1/checkpoints/" + p0, Body: body}
 	var out Checkpoint
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UpdateIntegration calls PATCH /v1/integrations/{name}.
+//
+// Rotate credentials or change the host (resumes paused sources that use it).
+func (c *Client) UpdateIntegration(ctx context.Context, name string, body *UpdateIntegrationRequest, opts ...RequestOption) (*Integration, error) {
+	p0, err := EscapePathParam("name", name)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "UpdateIntegration: body is required"}
+	}
+	spec := RequestSpec{Method: "PATCH", Path: "/v1/integrations/" + p0, Body: body}
+	var out Integration
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

@@ -13,7 +13,7 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Default: Story = {
-  name: "Healthy / Secrets & Whoami",
+  name: "Healthy / Integrations & Whoami",
 };
 
 export const DegradedNotReady: Story = {
@@ -25,20 +25,20 @@ export const DegradedNotReady: Story = {
   },
 };
 
-export const SecretsUnavailable: Story = {
-  name: "Secrets Unavailable (501)",
+export const IntegrationsUnavailable: Story = {
+  name: "Integrations Unavailable (501)",
   args: {
     routes: workspace({
-      "GET /v1/secrets": () => problem(501, "secrets_unavailable", "GRAD_SECRETS_KEY is not configured."),
+      "GET /v1/integrations": () => problem(501, "not_implemented", "GRAD_SECRETS_KEY is not configured."),
     }),
   },
 };
 
-export const SecretsForbidden: Story = {
-  name: "Secrets Forbidden (403)",
+export const IntegrationsForbidden: Story = {
+  name: "Integrations Forbidden (403)",
   args: {
     routes: workspace({
-      "GET /v1/secrets": () => problem(403, "forbidden", "This endpoint requires the 'secrets:read' scope."),
+      "GET /v1/integrations": () => problem(403, "forbidden", "This endpoint requires the 'integrations:read' scope."),
     }),
   },
 };
@@ -52,9 +52,9 @@ export const LegacyServerNoWhoami: Story = {
   },
 };
 
-export const AddSecretModalOpen: Story = {
-  name: "Add Secret Modal",
+export const AddIntegrationModalOpen: Story = {
+  name: "Add Integration Modal",
   args: {
-    openButton: "Add secret",
+    openButton: "Add integration",
   },
 };

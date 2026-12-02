@@ -434,6 +434,7 @@ impl Transport {
             method: method.to_string(),
             url: Self::display_url(url),
             retry_after,
+            problem: obj.map(|o| Value::Object(o.clone())),
         };
         Error::from_status(body)
     }

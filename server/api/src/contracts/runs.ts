@@ -1,5 +1,6 @@
 import { z } from "@hono/zod-openapi";
 
+import { IntegrationRefSchema } from "./integrations.js";
 import {
   CheckpointMetadataSchema,
   CheckpointTtlSchema,
@@ -203,11 +204,9 @@ export const LoggerSpecSchema = z
         kind: z.literal("wandb"),
         project: z.string().min(1).max(128),
         entity: z.string().min(1).max(128).optional(),
-        host: z.string().url().optional().openapi({
-          description: "W&B server (default https://api.wandb.ai).",
-        }),
-        secret: SlugSchema.openapi({
-          description: "Workspace secret holding the W&B API key.",
+        integration: IntegrationRefSchema.optional().openapi({
+          description:
+            "The wandb integration (API key and host). Default: the workspace's only wandb integration.",
         }),
         ...LoggerCommon,
       })
@@ -215,11 +214,10 @@ export const LoggerSpecSchema = z
     z
       .object({
         kind: z.literal("mlflow"),
-        tracking_uri: z.string().url(),
         experiment: z.string().min(1).max(256).optional(),
-        secret: SlugSchema.optional().openapi({
+        integration: IntegrationRefSchema.optional().openapi({
           description:
-            "Workspace secret holding a bearer token for the tracking server, if it needs one.",
+            "The mlflow integration (tracking URI and optional token). Default: the workspace's only mlflow integration.",
         }),
         ...LoggerCommon,
       })

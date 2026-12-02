@@ -17,11 +17,7 @@ import { createEval, qaRecords, seedDataset } from "./fixtures/evals.js";
 import { PlanEvalRequestSchema } from "../src/contracts.js";
 import { ledgerOf, sql } from "./fixtures/postgres.js";
 
-const LANGFUSE = {
-  kind: "langfuse",
-  host: "https://cloud.langfuse.com",
-  secret: "langfuse-prod",
-};
+const LANGFUSE = { kind: "langfuse", integration: "langfuse-prod" };
 
 describe("Cloud workspace lifecycle on the internal listener", () => {
   let cloud: FakeCloudApi;
@@ -124,8 +120,12 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
 
   it("suspend stops runs resumable and refuses new jobs; reinstating resumes sources", async () => {
     await setup();
-    await t.json("/v1/secrets", {
-      body: { name: "langfuse-prod", value: "pk:sk" },
+    await t.json("/v1/integrations", {
+      body: {
+        provider: "langfuse",
+        name: "langfuse-prod",
+        credentials: { public_key: "pk", secret_key: "sk" },
+      },
     });
     const source = await t.json<{ id: string }>(
       "/v1/datasets/support-prod/sources",
@@ -195,8 +195,12 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
 
   it("delete cancels work, then purges rows and objects in passes; the usage ledger stays", async () => {
     await setup();
-    await t.json("/v1/secrets", {
-      body: { name: "langfuse-prod", value: "pk:sk" },
+    await t.json("/v1/integrations", {
+      body: {
+        provider: "langfuse",
+        name: "langfuse-prod",
+        credentials: { public_key: "pk", secret_key: "sk" },
+      },
     });
     const run = await createSftRun(t);
     const worker = new FakeWorker(t);
@@ -235,7 +239,14 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
     expect(state?.purged_at).not.toBeNull();
     expect((await t.json("/v1/runs")).body).toMatchObject({ data: [] });
     expect((await t.json("/v1/datasets")).body).toMatchObject({ data: [] });
-    expect((await t.json("/v1/secrets")).body).toMatchObject({ data: [] });
+    expect((await t.json("/v1/integrations")).body).toMatchObject({
+      data: [],
+    });
+    expect(
+      await sql("SELECT id FROM grad_secrets WHERE workspace_id = $1", [
+        WORKSPACE_A,
+      ]),
+    ).toEqual([]);
     for (const prefix of ["ws", "artifacts"]) {
       const keys = await t.deps.storage.listOlder(
         `${prefix}/${WORKSPACE_A}`,

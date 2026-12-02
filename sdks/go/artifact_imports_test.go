@@ -114,11 +114,11 @@ func TestArtifactFromHFParsesURIs(t *testing.T) {
 	ctx := context.Background()
 	f := newFake(t, map[string]route{"POST /v1/artifact-imports": jsonValue(202, artifactImport("queued", nil))})
 	c, _ := f.client()
-	if _, err := c.Artifacts.FromHF(ctx, "hf://acme/lora@main", grad.FromHFParams{Base: "test/tiny-qwen3", Secret: "hf-token"}); err != nil {
+	if _, err := c.Artifacts.FromHF(ctx, "hf://acme/lora@main", grad.FromHFParams{Base: "test/tiny-qwen3", Integration: grad.IntegrationName("hf")}); err != nil {
 		t.Fatal(err)
 	}
 	src := f.last("POST", "/v1/artifact-imports").JSON(t)["source"].(map[string]any)
-	if src["kind"] != "hf" || src["repo"] != "acme/lora" || src["revision"] != "main" || src["secret"] != "hf-token" {
+	if src["kind"] != "hf" || src["repo"] != "acme/lora" || src["revision"] != "main" || src["integration"] != "hf" {
 		t.Fatalf("source %v", src)
 	}
 	if _, err := c.Artifacts.FromHF(ctx, "acme/lora", grad.FromHFParams{}); err == nil {

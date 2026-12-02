@@ -97,6 +97,32 @@ export const Sha256HexSchema = z
   .string()
   .regex(/^[0-9a-f]{64}$/, "Must be a lowercase hex SHA-256 digest.");
 
+/** At most this many ids of each kind in `used_by`; `count` is the total. */
+export const MAX_USED_BY_IDS = 100;
+
+export const IntegrationUsageSchema = z
+  .object({
+    count: z
+      .number()
+      .int()
+      .min(0)
+      .openapi({
+        description: `Everything that uses the integration: sources, plus imports and runs that have not finished. At most ${MAX_USED_BY_IDS} of each kind are listed.`,
+      }),
+    sources: z
+      .array(z.object({ id: z.string().min(1), dataset: z.string().min(1) }))
+      .openapi({ description: "Sources syncing through it." }),
+    imports: z
+      .array(z.object({ id: z.string().min(1) }))
+      .openapi({ description: "Queued or running HF imports." }),
+    runs: z
+      .array(z.object({ id: z.string().min(1), name: z.string().min(1) }))
+      .openapi({ description: "Queued or running runs logging through it." }),
+  })
+  .openapi("IntegrationUsage");
+
+export type IntegrationUsage = z.infer<typeof IntegrationUsageSchema>;
+
 export const ProblemSchema = z
   .object({
     type: z.string().url(),
@@ -105,6 +131,12 @@ export const ProblemSchema = z
     detail: z.string().min(1).max(4000),
     code: z.string().min(1).max(80),
     request_id: z.string().min(1),
+    // 409 integration_in_use: what still uses the integration.
+    used_by: IntegrationUsageSchema.optional(),
+    integrations: z.array(z.string()).optional().openapi({
+      description:
+        "422 integration_ambiguous: the integrations to choose from (pass one as `integration`).",
+    }),
   })
   .openapi("Problem");
 

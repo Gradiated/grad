@@ -76,7 +76,8 @@ class Grad:
         self.evals = r.Evals(self)
         self.keys = r.Keys(self)
         self.media = r.Media(self)
-        self.secrets = r.Secrets(self)
+        self.integrations = r.Integrations(self)
+        """Connections to Langfuse, Hugging Face, W&B, ...: what sources, HF imports and loggers use."""
         self.sources = r.Sources(self)
         self.trainers = Trainers(self)
         self.usage = r.Usage(self)

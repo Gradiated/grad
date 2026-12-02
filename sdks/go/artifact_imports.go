@@ -59,8 +59,9 @@ type FromHFParams struct {
 	Name string
 	// Revision is a branch, tag or commit (or pass hf://owner/name@revision).
 	Revision string
-	// Secret names a workspace secret holding an HF token (gated or private repos).
-	Secret         string
+	// Integration is the huggingface integration whose token reads gated or private repos
+	// (default: the workspace's only one; with none, public access).
+	Integration    IntegrationLike
 	IdempotencyKey string
 }
 
@@ -276,7 +277,7 @@ func (s *ArtifactsService) FromHF(ctx context.Context, uri string, p FromHFParam
 		return nil, err
 	}
 	return s.create(ctx, &generated.CreateArtifactImportRequest{
-		Source:    generated.ArtifactImportSource{Kind: generated.ArtifactImportSourceKindHF, Repo: &repo, Revision: optString(rev), Secret: optString(p.Secret)},
+		Source:    generated.ArtifactImportSource{Kind: generated.ArtifactImportSourceKindHF, Repo: &repo, Revision: optString(rev), Integration: integrationRef(p.Integration)},
 		BaseModel: p.Base,
 		Format:    importFormat(p.Format),
 		Name:      optString(p.Name),

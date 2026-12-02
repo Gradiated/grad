@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import type { Secret } from "@sdk/generated/models.js";
+import type { Integration, IntegrationCredentials, IntegrationProvider, IntegrationUsage } from "@sdk/generated/models.js";
 
 import { IconKey, IconLogout, IconPlus, IconTrash } from "../components/icons.js";
-import { Banner, Card, Confirm, Empty, ErrorBanner, LoadMore, Segmented, SkeletonRows, useToast } from "../components/ui.js";
+import { Badge, Banner, Card, Confirm, Empty, ErrorBanner, LoadMore, Segmented, SkeletonRows, useToast } from "../components/ui.js";
 import { APIError, useApi, type Api } from "../lib/api.js";
 import { maskKey } from "../lib/auth.js";
 import { ago, dateTime, int } from "../lib/format.js";
@@ -74,20 +74,69 @@ export const fetchWhoami = async (api: Pick<Api, "baseURL" | "apiKey" | "fetch">
   }
 };
 
-export const SECRET_NAME_RE = /^[a-z0-9._-]+$/;
+export const INTEGRATION_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
-/** Splits comma- or newline-separated host entries and removes duplicates. */
-export const parseAllowedHosts = (raw: string): string[] => {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const part of raw.split(/[\s,]+/)) {
-    const trimmed = part.trim();
-    if (trimmed && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      out.push(trimmed);
-    }
+type CredentialKey = keyof IntegrationCredentials;
+
+interface CredentialField {
+  key: CredentialKey;
+  label: string;
+  placeholder: string;
+  optional?: boolean;
+}
+
+export interface ProviderSpec {
+  label: string;
+  /** The provider's public host; null when the host must be given. */
+  defaultHost: string | null;
+  /** Hugging Face always talks to huggingface.co. */
+  fixedHost?: boolean;
+  hostLabel?: string;
+  fields: CredentialField[];
+}
+
+/** Each provider's credential fields and host (spec/openapi.yaml IntegrationCredentials). */
+export const PROVIDERS: Record<IntegrationProvider, ProviderSpec> = {
+  langfuse: {
+    label: "Langfuse",
+    defaultHost: "https://cloud.langfuse.com",
+    fields: [
+      { key: "publicKey", label: "Public key", placeholder: "pk-lf-..." },
+      { key: "secretKey", label: "Secret key", placeholder: "sk-lf-..." },
+    ],
+  },
+  langsmith: { label: "LangSmith", defaultHost: "https://api.smith.langchain.com", fields: [{ key: "apiKey", label: "API key", placeholder: "lsv2_..." }] },
+  braintrust: { label: "Braintrust", defaultHost: "https://api.braintrust.dev", fields: [{ key: "apiKey", label: "API key", placeholder: "sk-..." }] },
+  posthog: { label: "PostHog", defaultHost: "https://us.posthog.com", fields: [{ key: "personalApiKey", label: "Personal API key", placeholder: "phx_..." }] },
+  phoenix: {
+    label: "Arize Phoenix",
+    defaultHost: null,
+    hostLabel: "Phoenix URL (Phoenix Cloud space or self-hosted)",
+    fields: [{ key: "apiKey", label: "API key", placeholder: "Phoenix API key", optional: true }],
+  },
+  huggingface: { label: "Hugging Face", defaultHost: "https://huggingface.co", fixedHost: true, fields: [{ key: "token", label: "Access token", placeholder: "hf_..." }] },
+  wandb: { label: "Weights & Biases", defaultHost: "https://api.wandb.ai", fields: [{ key: "apiKey", label: "API key", placeholder: "W&B API key" }] },
+  mlflow: {
+    label: "MLflow",
+    defaultHost: null,
+    hostLabel: "Tracking URI",
+    fields: [{ key: "token", label: "Bearer token", placeholder: "Tracking-server token", optional: true }],
+  },
+};
+
+const plural = (n: number, one: string) => `${int(n)} ${one}${n === 1 ? "" : "s"}`;
+
+/** "2 sources (support-prod, chat) · 1 run" — what still uses an integration. */
+export const describeUsage = (usage: IntegrationUsage): string => {
+  const parts: string[] = [];
+  if (usage.sources.length > 0) {
+    const datasets = [...new Set(usage.sources.map((s) => s.dataset))];
+    parts.push(`${plural(usage.sources.length, "source")} (${datasets.join(", ")})`);
   }
-  return out;
+  if (usage.imports.length > 0) parts.push(plural(usage.imports.length, "import"));
+  if (usage.runs.length > 0) parts.push(`${plural(usage.runs.length, "run")} (${usage.runs.map((r) => r.name).join(", ")})`);
+  if (parts.length === 0 && usage.count > 0) parts.push(plural(usage.count, "use"));
+  return parts.join(" · ");
 };
 
 export interface SettingsPageProps {
@@ -111,12 +160,12 @@ export const SettingsPage = ({ apiKey, onSignOut }: SettingsPageProps) => {
       <div className="page-header">
         <div>
           <h1 className="page-title">Settings</h1>
-          <div className="page-sub">Connection, appearance, workspace secrets, and system health.</div>
+          <div className="page-sub">Connection, appearance, integrations, and system health.</div>
         </div>
       </div>
 
       <ConnectionSection apiKey={apiKey} onSignOut={onSignOut} />
-      <SecretsSection />
+      <IntegrationsSection />
 
       <section id="settings-health" ref={healthRef} className="stack" aria-labelledby="settings-health-heading">
         <div className="section-head">
@@ -218,35 +267,51 @@ const ConnectionSection = ({ apiKey, onSignOut }: SettingsPageProps) => {
   );
 };
 
-const SecretsSection = () => {
+const STATUS_TONE: Record<Integration["status"], "green" | "red" | ""> = { ok: "green", failing: "red", untested: "" };
+
+const IntegrationsSection = () => {
   const { client } = useApi();
   const toast = useToast();
   const now = useNow();
-  const secrets = usePagedList(
+  const list = usePagedList(
     async (cursor, signal) => {
-      const page = await client.listSecrets({ limit: 100, cursor }, { signal });
-      return { data: page.data.map((s) => ({ ...s, id: s.name })), nextCursor: page.nextCursor };
+      const page = await client.listIntegrations({ limit: 100, cursor }, { signal });
+      return { data: page.data, nextCursor: page.nextCursor };
     },
     [],
   );
-  const [editing, setEditing] = useState<{ mode: "add" } | { mode: "edit"; secret: Secret } | null>(null);
-  const [deleting, setDeleting] = useState<Secret | null>(null);
+  const [editing, setEditing] = useState<{ mode: "add" } | { mode: "rotate"; integration: Integration } | null>(null);
+  const [deleting, setDeleting] = useState<Integration | null>(null);
+  const [testing, setTesting] = useState<string | null>(null);
 
-  const err = secrets.error;
-  const isUnavailable = err instanceof APIError && (err.status === 501 || err.code === "secrets_unavailable");
+  const err = list.error;
+  const isUnavailable = err instanceof APIError && err.status === 501;
   const isForbidden = err instanceof APIError && err.status === 403;
   const isNotFound = err instanceof APIError && err.status === 404;
   const showTable = !isUnavailable && !isForbidden && !isNotFound;
 
+  const test = async (integration: Integration) => {
+    setTesting(integration.name);
+    try {
+      const tested = await client.testIntegration(integration.name);
+      toast(tested.status === "ok" ? `${tested.name}: connection works` : `${tested.name}: connection failed`);
+    } catch (e) {
+      toast(`${integration.name}: ${e instanceof Error ? e.message : "test failed"}`);
+    } finally {
+      setTesting(null);
+      list.reload();
+    }
+  };
+
   return (
     <>
       <Card
-        title="Workspace secrets"
-        count={showTable && secrets.items.length > 0 ? int(secrets.items.length) : undefined}
+        title="Integrations"
+        count={showTable && list.items.length > 0 ? int(list.items.length) : undefined}
         actions={
           !isUnavailable && !isNotFound ? (
             <button type="button" className="btn sm primary" onClick={() => setEditing({ mode: "add" })}>
-              <IconPlus /> Add secret
+              <IconPlus /> Add integration
             </button>
           ) : undefined
         }
@@ -255,77 +320,86 @@ const SecretsSection = () => {
         {isUnavailable && (
           <div className="card-body">
             <Banner tone="info">
-              Workspace secrets are unavailable on this server. Configure <code>GRAD_SECRETS_KEY</code> on the server to enable encrypted secret storage.
+              Integrations are unavailable on this server. Configure <code>GRAD_SECRETS_KEY</code> on the server so it can store credentials encrypted.
             </Banner>
           </div>
         )}
         {isForbidden && (
           <div className="card-body">
             <Banner tone="info">
-              This key lacks <code>secrets:read</code>, so workspace secrets cannot be listed.
+              This key lacks <code>integrations:read</code>, so integrations cannot be listed.
             </Banner>
           </div>
         )}
         {isNotFound && (
           <div className="card-body">
-            <Banner tone="info">This server does not expose the workspace secrets API.</Banner>
+            <Banner tone="info">This server does not expose the integrations API.</Banner>
           </div>
         )}
         {showTable && err ? (
           <div className="card-body">
-            <ErrorBanner error={err} onRetry={secrets.reload} stale={secrets.items.length > 0} />
+            <ErrorBanner error={err} onRetry={list.reload} stale={list.items.length > 0} />
           </div>
         ) : null}
 
-        {showTable && (secrets.loading || secrets.items.length > 0) && (
+        {showTable && (list.loading || list.items.length > 0) && (
           <div className="table-wrap" tabIndex={0}>
             <table className="table">
               <thead>
                 <tr>
                   <th>Name</th>
-                  <th>Allowed hosts</th>
+                  <th>Status</th>
+                  <th>Used by</th>
                   <th className="right">Updated</th>
                   <th className="right">
                     <span className="sr-only">Actions</span>
                   </th>
                 </tr>
               </thead>
-              <tbody aria-busy={secrets.loading}>
-                {secrets.loading && <SkeletonRows rows={3} cols={4} />}
-                {secrets.items.map((s) => {
-                  const shown = s.allowedHosts.slice(0, 4);
-                  const extra = s.allowedHosts.length - shown.length;
+              <tbody aria-busy={list.loading}>
+                {list.loading && <SkeletonRows rows={3} cols={5} />}
+                {list.items.map((i) => {
+                  const usage = describeUsage(i.usedBy);
                   return (
-                    <tr key={s.name}>
+                    <tr key={i.id}>
                       <td>
                         <div className="cell-main">
-                          <span className="title mono">{s.name}</span>
-                          <span className="sub">write-only · value hidden</span>
+                          <span className="title mono">{i.name}</span>
+                          <span className="sub">
+                            {PROVIDERS[i.provider]?.label ?? i.provider} · <span className="mono">{i.host}</span>
+                          </span>
                         </div>
                       </td>
                       <td>
-                        {s.allowedHosts.length > 0 ? (
-                          <div className="chips" title={s.allowedHosts.join(", ")}>
-                            {shown.map((host) => (
-                              <span key={host} className="chip mono">
-                                {host}
-                              </span>
-                            ))}
-                            {extra > 0 && <span className="chip">+{int(extra)} more</span>}
-                          </div>
-                        ) : (
-                          <span className="faint small">none</span>
-                        )}
+                        <div className="cell-main">
+                          <Badge tone={STATUS_TONE[i.status]} status={i.status}>
+                            {i.status}
+                          </Badge>
+                          {i.lastError && <span className="sub error-text">{i.lastError}</span>}
+                          {i.lastCheckedAt && <span className="sub">checked {ago(i.lastCheckedAt, now)}</span>}
+                        </div>
                       </td>
-                      <td className="right muted" title={`Updated ${dateTime(s.updatedAt)} · Created ${dateTime(s.createdAt)}`}>
-                        {ago(s.updatedAt, now)}
+                      <td className="small">{usage || <span className="faint">unused</span>}</td>
+                      <td className="right muted" title={`Updated ${dateTime(i.updatedAt)} · Created ${dateTime(i.createdAt)}`}>
+                        {ago(i.updatedAt, now)}
                       </td>
                       <td className="right">
                         <div className="actions actions-nowrap" style={{ justifyContent: "flex-end" }}>
-                          <button type="button" className="btn sm" onClick={() => setEditing({ mode: "edit", secret: s })}>
-                            Update
+                          <button type="button" className="btn sm" disabled={testing === i.name} onClick={() => void test(i)}>
+                            {testing === i.name && <span className="spinner" />}
+                            Test
                           </button>
-                          <button type="button" className="btn sm danger ghost" aria-label={`Delete secret ${s.name}`} onClick={() => setDeleting(s)}>
+                          <button type="button" className="btn sm" onClick={() => setEditing({ mode: "rotate", integration: i })}>
+                            Rotate
+                          </button>
+                          <button
+                            type="button"
+                            className="btn sm danger ghost"
+                            aria-label={`Delete integration ${i.name}`}
+                            disabled={i.usedBy.count > 0}
+                            title={i.usedBy.count > 0 ? `In use by ${usage}; remove those first.` : undefined}
+                            onClick={() => setDeleting(i)}
+                          >
                             <IconTrash /> Delete
                           </button>
                         </div>
@@ -338,21 +412,21 @@ const SecretsSection = () => {
           </div>
         )}
 
-        {showTable && !secrets.loading && !err && secrets.items.length === 0 && (
-          <Empty title="No secrets stored" icon={<IconKey />}>
-            Add a write-only secret for trace sources, Hugging Face imports, or external loggers.
+        {showTable && !list.loading && !err && list.items.length === 0 && (
+          <Empty title="No integrations" icon={<IconKey />}>
+            Connect Langfuse, LangSmith, Braintrust, PostHog, Phoenix, Hugging Face, W&amp;B or MLflow to use it for trace sources, Hugging Face imports and training loggers.
           </Empty>
         )}
 
-        {showTable && <LoadMore list={secrets} label="Load older secrets" />}
+        {showTable && <LoadMore list={list} label="Load more integrations" />}
       </Card>
 
       {editing && (
-        <SecretDialog
-          existing={editing.mode === "edit" ? editing.secret : null}
+        <IntegrationDialog
+          existing={editing.mode === "rotate" ? editing.integration : null}
           onSaved={(saved) => {
-            toast(`${editing.mode === "edit" ? "Updated" : "Saved"} secret ${saved.name}`);
-            secrets.reload();
+            toast(editing.mode === "rotate" ? `Updated ${saved.name}` : `Connected ${saved.name}: ${saved.status === "ok" ? "connection works" : saved.status}`);
+            list.reload();
           }}
           onClose={() => setEditing(null)}
         />
@@ -361,17 +435,13 @@ const SecretsSection = () => {
       {deleting && (
         <Confirm
           danger
-          title={`Delete secret ${deleting.name}?`}
-          body={
-            <p>
-              Sources, imports, or loggers referencing <code>{deleting.name}</code> will fail until a secret with the same name is added again.
-            </p>
-          }
-          confirm="Delete secret"
+          title={`Delete integration ${deleting.name}?`}
+          body={<p>Its credentials are removed. Nothing uses it right now.</p>}
+          confirm="Delete integration"
           onConfirm={async () => {
-            await client.deleteSecret(deleting.name);
-            toast(`Deleted secret ${deleting.name}`);
-            secrets.reload();
+            await client.deleteIntegration(deleting.name);
+            toast(`Deleted integration ${deleting.name}`);
+            list.reload();
           }}
           onClose={() => setDeleting(null)}
         />
@@ -380,11 +450,12 @@ const SecretsSection = () => {
   );
 };
 
-const SecretDialog = ({ existing, onSaved, onClose }: { existing: Secret | null; onSaved: (secret: Secret) => void; onClose: () => void }) => {
+const IntegrationDialog = ({ existing, onSaved, onClose }: { existing: Integration | null; onSaved: (saved: Integration) => void; onClose: () => void }) => {
   const { client } = useApi();
-  const [name, setName] = useState(existing?.name ?? "");
-  const [value, setValue] = useState("");
-  const [hostsText, setHostsText] = useState(existing ? existing.allowedHosts.join("\n") : "");
+  const [provider, setProvider] = useState<IntegrationProvider>(existing?.provider ?? "langfuse");
+  const [name, setName] = useState("");
+  const [host, setHost] = useState(existing?.host ?? "");
+  const [values, setValues] = useState<Partial<Record<CredentialKey, string>>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -393,7 +464,7 @@ const SecretDialog = ({ existing, onSaved, onClose }: { existing: Secret | null;
 
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null;
-    dialogRef.current?.querySelector<HTMLElement>("input:not(:disabled)")?.focus();
+    dialogRef.current?.querySelector<HTMLElement>("select:not(:disabled), input:not(:disabled)")?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") closeRef.current();
     };
@@ -404,21 +475,43 @@ const SecretDialog = ({ existing, onSaved, onClose }: { existing: Secret | null;
     };
   }, []);
 
+  const spec = PROVIDERS[provider];
   const trimmedName = name.trim();
-  const nameValid = existing !== null || SECRET_NAME_RE.test(trimmedName);
-  const hosts = useMemo(() => parseAllowedHosts(hostsText), [hostsText]);
-  const canSave = !busy && trimmedName.length > 0 && nameValid && value.length > 0;
+  const trimmedHost = host.trim();
+  const nameValid = existing !== null || trimmedName === "" || INTEGRATION_NAME_RE.test(trimmedName);
+  const credentials: IntegrationCredentials = {};
+  for (const field of spec.fields) {
+    const v = values[field.key];
+    if (v) credentials[field.key] = v;
+  }
+  const hostChanged = existing !== null && trimmedHost !== existing.host;
+  const missingRequired = spec.fields.some((f) => !f.optional && !values[f.key]);
+  const hostMissing = spec.defaultHost === null && trimmedHost === "";
+  const canSave = existing
+    ? !busy && !hostMissing && (Object.keys(credentials).length > 0 || hostChanged)
+    : !busy && nameValid && !hostMissing && !missingRequired;
 
   const submit = async () => {
     if (!canSave) return;
     setBusy(true);
     setError(null);
     try {
-      const saved = await client.setSecret({
-        name: trimmedName,
-        value,
-        ...(hosts.length > 0 ? { allowedHosts: hosts } : {}),
-      });
+      let saved: Integration;
+      if (existing) {
+        saved = await client.updateIntegration(existing.name, {
+          ...(hostChanged ? { host: trimmedHost } : {}),
+          ...(Object.keys(credentials).length > 0 ? { credentials } : {}),
+        });
+      } else {
+        saved = await client.createIntegration({
+          provider,
+          ...(trimmedName ? { name: trimmedName } : {}),
+          ...(trimmedHost && !spec.fixedHost ? { host: trimmedHost } : {}),
+          ...(Object.keys(credentials).length > 0 ? { credentials } : {}),
+        });
+      }
+      // A new connection is tested at once, so its status is known.
+      saved = await client.testIntegration(saved.name).catch(() => saved);
       onSaved(saved);
       onClose();
     } catch (e) {
@@ -429,57 +522,83 @@ const SecretDialog = ({ existing, onSaved, onClose }: { existing: Secret | null;
 
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div ref={dialogRef} className="dialog dialog-wide" role="dialog" aria-modal="true" aria-labelledby="secret-dialog-title">
-        <h2 id="secret-dialog-title">{existing ? `Update secret ${existing.name}` : "Add workspace secret"}</h2>
+      <div ref={dialogRef} className="dialog dialog-wide" role="dialog" aria-modal="true" aria-labelledby="integration-dialog-title">
+        <h2 id="integration-dialog-title">{existing ? `Rotate ${existing.name}` : "Add integration"}</h2>
         <div className="small muted">
-          Secret values are encrypted at rest and never returned by any API endpoint.
+          Credentials are encrypted at rest, sent only to the integration&apos;s host, and never shown again.
+          {existing && " Leave a field blank to keep its current value."}
         </div>
 
         <div className="form">
           <label className="field">
-            <span>Name</span>
-            <input
-              className="input mono"
-              type="text"
-              placeholder="e.g. hf_token or langfuse_key"
-              value={name}
+            <span>Provider</span>
+            <select
+              className="input"
+              value={provider}
               disabled={existing !== null}
-              onChange={(e) => setName(e.target.value)}
-              autoComplete="off"
-              spellCheck={false}
-            />
-            {!existing && trimmedName.length > 0 && !nameValid && (
-              <span className="small error-text">Use lowercase letters, digits, '.', '_' and '-' only.</span>
-            )}
+              onChange={(e) => {
+                setProvider(e.target.value as IntegrationProvider);
+                setValues({});
+              }}
+            >
+              {(Object.keys(PROVIDERS) as IntegrationProvider[]).map((p) => (
+                <option key={p} value={p}>
+                  {PROVIDERS[p].label}
+                </option>
+              ))}
+            </select>
           </label>
 
-          <label className="field">
-            <span>Value</span>
-            <input
-              className="input mono"
-              type="password"
-              placeholder="Write-only secret value"
-              value={value}
-              onChange={(e) => setValue(e.target.value)}
-              autoComplete="new-password"
-              spellCheck={false}
-            />
-          </label>
+          {!existing && (
+            <label className="field">
+              <span>Name (optional)</span>
+              <input
+                className="input mono"
+                type="text"
+                placeholder={provider}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              {!nameValid && <span className="small error-text">Use lowercase letters, digits, &apos;.&apos;, &apos;_&apos; and &apos;-&apos; only.</span>}
+            </label>
+          )}
 
-          <label className="field">
-            <span>Allowed hosts (optional)</span>
-            <textarea
-              className="input textarea mono"
-              rows={3}
-              placeholder="huggingface.co&#10;api.wandb.ai"
-              value={hostsText}
-              onChange={(e) => setHostsText(e.target.value)}
-              spellCheck={false}
-            />
-            <span className="small muted">
-              One host per line or comma-separated. Leave blank to use the server&apos;s default public provider hosts.
-            </span>
-          </label>
+          {!spec.fixedHost && (
+            <label className="field">
+              <span>{spec.hostLabel ?? `Host${spec.defaultHost ? " (optional)" : ""}`}</span>
+              <input
+                className="input mono"
+                type="url"
+                placeholder={spec.defaultHost ?? "https://"}
+                value={host}
+                onChange={(e) => setHost(e.target.value)}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              {hostChanged && <span className="small muted">Changing the host needs every credential again.</span>}
+            </label>
+          )}
+
+          {spec.fields.map((field) => (
+            <label key={field.key} className="field">
+              <span>
+                {field.label}
+                {field.optional ? " (optional)" : ""}
+              </span>
+              <input
+                className="input mono"
+                type="password"
+                aria-label={field.label}
+                placeholder={field.placeholder}
+                value={values[field.key] ?? ""}
+                onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
+                autoComplete="new-password"
+                spellCheck={false}
+              />
+            </label>
+          ))}
         </div>
 
         <ErrorBanner error={error} />
@@ -490,7 +609,7 @@ const SecretDialog = ({ existing, onSaved, onClose }: { existing: Secret | null;
           </button>
           <button type="button" className="btn primary" onClick={() => void submit()} disabled={!canSave}>
             {busy && <span className="spinner" />}
-            {existing ? "Update secret" : "Save secret"}
+            {existing ? "Save and test" : "Connect and test"}
           </button>
         </div>
       </div>

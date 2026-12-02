@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/app.js";
-import { parseAllowedHosts, parseWhoami } from "../src/pages/settings.js";
-import { RUNS, SECRETS, TRAINERS, WHOAMI, fakeFetch, workspace, type Routes } from "../stories/fake.js";
+import { describeUsage, parseWhoami } from "../src/pages/settings.js";
+import { INTEGRATIONS, RUNS, TRAINERS, WHOAMI, fakeFetch, workspace, type Routes } from "../stories/fake.js";
 import { byText, click, fakeServer, json, mount, problem, type, waitFor, type Mounted } from "./helpers.js";
 
 vi.mock("uplot", () => ({
@@ -140,7 +140,7 @@ describe("Settings page", () => {
     expect(container.textContent).toContain("ws_demo");
     expect(container.textContent).toContain("self-hosted");
     expect(container.textContent).toContain("api_key");
-    expect(container.textContent).toContain("secrets");
+    expect(container.textContent).toContain("integrations");
     expect(container.textContent).toContain("grad_live…cdef");
     expect(container.textContent).toContain("System Health & Worker Pools");
     expect(container.textContent).toContain("Worker pools");
@@ -164,38 +164,53 @@ describe("Settings page", () => {
       "GET /v1/whoami": () => problem(404, "route_not_found"),
     });
     await waitFor(() => expect(container.textContent).toContain("Connection & Appearance"));
-    await waitFor(() => expect(container.textContent).toContain("hf_token"));
+    await waitFor(() => expect(container.textContent).toContain("posthog"));
     expect(container.textContent).toContain("No auth (local)");
     expect(container.textContent).not.toContain("Demo Workspace");
     expect(container.textContent).not.toContain("Capabilities");
   });
 
-  it("lists, adds, updates, and deletes workspace secrets with confirmation", async () => {
-    const store = SECRETS.map((s) => ({ ...s }));
+  it("lists, connects, tests, rotates and deletes integrations without showing credentials", async () => {
+    const store = INTEGRATIONS.map((i) => ({ ...i }) as Record<string, unknown>);
+    const byName = (url: URL, at = -1) => decodeURIComponent(url.pathname.split("/").at(at) ?? "");
     const srv = fakeServer({
+      "GET /health/ready": { status: "ready" },
       "GET /v1/runs": { data: [], next_cursor: null },
       "GET /v1/imports": { data: [], next_cursor: null },
       "GET /v1/evals": { data: [], next_cursor: null },
       "GET /v1/whoami": WHOAMI,
-      "GET /v1/secrets": () => json({ data: store, next_cursor: null }),
-      "POST /v1/secrets": ({ body }: { body: string | undefined }) => {
-        const parsed = JSON.parse(body ?? "{}") as { name: string; value: string; allowed_hosts?: string[] };
+      "GET /v1/integrations": () => json({ data: store, next_cursor: null }),
+      "POST /v1/integrations": ({ body }: { body: string | undefined }) => {
+        const parsed = JSON.parse(body ?? "{}") as { provider: string; name?: string };
         const nowIso = new Date().toISOString();
         const item = {
-          name: parsed.name,
+          id: "int_9f8e7d6c5b4a39281706f5e4",
           workspace_id: "ws_demo",
-          allowed_hosts: parsed.allowed_hosts ?? ["huggingface.co", "api.wandb.ai", "cloud.langfuse.com", "api.smith.langchain.com", "api.braintrust.dev"],
+          name: parsed.name ?? parsed.provider,
+          provider: parsed.provider,
+          host: "https://cloud.langfuse.com",
+          status: "untested",
+          last_error: null,
+          last_checked_at: null,
+          used_by: { count: 0, sources: [], imports: [], runs: [] },
           created_at: nowIso,
           updated_at: nowIso,
         };
-        const idx = store.findIndex((s) => s.name === parsed.name);
-        if (idx >= 0) store[idx] = item;
-        else store.unshift(item);
+        store.unshift(item);
         return json(item, 201);
       },
-      "DELETE /v1/secrets/:name": ({ url }: { url: URL }) => {
-        const name = decodeURIComponent(url.pathname.split("/").pop() ?? "");
-        const idx = store.findIndex((s) => s.name === name);
+      "POST /v1/integrations/:name/test": ({ url }: { url: URL }) => {
+        const item = store.find((i) => i.name === byName(url, -2)) as Record<string, unknown>;
+        Object.assign(item, { status: "ok", last_error: null, last_checked_at: new Date().toISOString() });
+        return json(item);
+      },
+      "PATCH /v1/integrations/:name": ({ url }: { url: URL }) => {
+        const item = store.find((i) => i.name === byName(url)) as Record<string, unknown>;
+        Object.assign(item, { status: "untested" });
+        return json(item);
+      },
+      "DELETE /v1/integrations/:name": ({ url }: { url: URL }) => {
+        const idx = store.findIndex((i) => i.name === byName(url));
         if (idx >= 0) store.splice(idx, 1);
         return new Response(null, { status: 204 });
       },
@@ -204,78 +219,105 @@ describe("Settings page", () => {
     history.replaceState(null, "", "/settings");
     app = await mount(<App baseURL="http://grad.test" fetch={srv.fetch} />);
     const { container } = app;
-    await waitFor(() => expect(container.textContent).toContain("hf_token"));
-    expect(container.textContent).toContain("huggingface.co");
-    expect(container.textContent).toContain("write-only · value hidden");
+    await waitFor(() => expect(container.textContent).toContain("posthog"));
+    expect(container.textContent).toContain("401 from PostHog: the personal API key was revoked.");
+    expect(container.textContent).toContain("1 source (support-prod)");
+    expect(container.textContent).not.toMatch(/allowed hosts/i);
 
-    // Add a new secret.
-    await click(byText(container, "button", "Add secret"));
+    // In use: delete is disabled and says what uses it.
+    const inUse = container.querySelector<HTMLButtonElement>('button[aria-label="Delete integration langfuse"]');
+    expect(inUse?.disabled).toBe(true);
+    expect(inUse?.title).toContain("1 source (support-prod)");
+
+    // Connect Langfuse: typed fields, then an automatic test.
+    await click(byText(container, "button", "Add integration"));
     await waitFor(() => expect(container.querySelector(".dialog")).toBeTruthy());
-    const nameInput = container.querySelector<HTMLInputElement>('.dialog input[type="text"]');
-    const valueInput = container.querySelector<HTMLInputElement>('.dialog input[type="password"]');
-    // Invalid name shows validation message.
-    await type(nameInput, "BAD NAME!");
-    expect(container.textContent).toContain("Use lowercase letters");
-    await type(nameInput, "demo_provider_key");
-    await type(valueInput, "demo-secret-0123456789");
-    await click(byText(container, ".dialog button", "Save secret"));
+    await type(container.querySelector<HTMLInputElement>('.dialog input[type="text"]'), "langfuse-prod");
+    await type(container.querySelector<HTMLInputElement>('.dialog input[aria-label="Public key"]'), "pk-lf-demo-0123");
+    await type(container.querySelector<HTMLInputElement>('.dialog input[aria-label="Secret key"]'), "sk-lf-demo-4567");
+    await click(byText(container, ".dialog button", "Connect and test"));
     await waitFor(() => expect(container.querySelector(".dialog")).toBeNull());
-    await waitFor(() => expect(container.textContent).toContain("demo_provider_key"));
-    // Secret value must never be displayed anywhere in the page.
-    expect(container.textContent).not.toContain("demo-secret-0123456789");
-    // Overflow chip when > 4 allowed hosts.
-    expect(container.textContent).toContain("+1 more");
+    await waitFor(() => expect(container.textContent).toContain("langfuse-prod"));
+    const created = srv.calls.find((c) => c.method === "POST" && c.path === "/v1/integrations");
+    expect(JSON.parse(created?.body ?? "{}")).toEqual({
+      provider: "langfuse",
+      name: "langfuse-prod",
+      credentials: { public_key: "pk-lf-demo-0123", secret_key: "sk-lf-demo-4567" },
+    });
+    expect(srv.calls.some((c) => c.method === "POST" && c.path === "/v1/integrations/langfuse-prod/test")).toBe(true);
+    expect(container.textContent).not.toContain("pk-lf-demo-0123");
+    expect(container.textContent).not.toContain("sk-lf-demo-4567");
 
-    // Update an existing secret.
-    const row = byText(container, "tbody tr", "hf_token") as HTMLElement;
-    await click(byText(row, "button", "Update"));
-    await waitFor(() => expect(container.querySelector(".dialog")?.textContent).toContain("Update secret hf_token"));
-    await type(container.querySelector<HTMLInputElement>('.dialog input[type="password"]'), "demo-rotated-0123456789");
-    await click(byText(container, ".dialog button", "Update secret"));
+    // Rotate only the PostHog key.
+    const row = byText(container, "tbody tr", "posthog") as HTMLElement;
+    await click(byText(row, "button", "Rotate"));
+    await waitFor(() => expect(container.querySelector(".dialog")?.textContent).toContain("Rotate posthog"));
+    await type(container.querySelector<HTMLInputElement>('.dialog input[aria-label="Personal API key"]'), "phx_demo_rotated");
+    await click(byText(container, ".dialog button", "Save and test"));
     await waitFor(() => expect(container.querySelector(".dialog")).toBeNull());
-    expect(container.textContent).not.toContain("demo-rotated-0123456789");
+    const patched = srv.calls.find((c) => c.method === "PATCH");
+    expect(patched?.path).toBe("/v1/integrations/posthog");
+    expect(JSON.parse(patched?.body ?? "{}")).toEqual({ credentials: { personal_api_key: "phx_demo_rotated" } });
+    expect(container.textContent).not.toContain("phx_demo_rotated");
 
-    // Delete a secret via confirmation modal.
-    const delBtn = container.querySelector('button[aria-label="Delete secret wandb_key"]');
-    await click(delBtn);
-    await waitFor(() => expect(container.querySelector(".dialog")?.textContent).toContain("Delete secret wandb_key?"));
-    await click(byText(container, ".dialog button", "Delete secret"));
+    // Test from the row.
+    const hfRow = byText(container, "tbody tr", "Hugging Face") as HTMLElement;
+    await click(byText(hfRow, "button", "Test"));
+    await waitFor(() => expect(container.querySelector(".toast")?.textContent).toBe("hf: connection works"));
+
+    // Delete an unused integration.
+    await click(container.querySelector('button[aria-label="Delete integration hf"]'));
+    await waitFor(() => expect(container.querySelector(".dialog")?.textContent).toContain("Delete integration hf?"));
+    await click(byText(container, ".dialog button", "Delete integration"));
     await waitFor(() => expect(container.querySelector(".dialog")).toBeNull());
-    await waitFor(() => expect(container.querySelector("table")?.textContent).not.toContain("wandb_key"));
-    expect(container.querySelector(".toast")?.textContent).toBe("Deleted secret wandb_key");
+    await waitFor(() => expect(container.querySelector(".toast")?.textContent).toBe("Deleted integration hf"));
   });
 
-  it("handles 501 secrets_unavailable and 403 forbidden gracefully with info banners", async () => {
+  it("requires a host for MLflow and hides it for Hugging Face", async () => {
+    const { container } = await bootWorkspace("/settings", { "GET /v1/integrations": { data: [], next_cursor: null } });
+    await waitFor(() => expect(container.textContent).toContain("No integrations"));
+    await click(byText(container, "button", "Add integration"));
+    const select = container.querySelector<HTMLSelectElement>(".dialog select") as HTMLSelectElement;
+    select.value = "mlflow";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    await waitFor(() => expect(container.querySelector(".dialog")?.textContent).toContain("Tracking URI"));
+    expect(byText(container, ".dialog button", "Connect and test")?.hasAttribute("disabled")).toBe(true);
+    select.value = "huggingface";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    await waitFor(() => expect(container.querySelector('.dialog input[type="url"]')).toBeNull());
+  });
+
+  it("handles 501 and 403 on integrations gracefully with info banners", async () => {
     const unavailable = await bootWorkspace("/settings", {
-      "GET /v1/secrets": () => problem(501, "secrets_unavailable", "GRAD_SECRETS_KEY is not configured."),
+      "GET /v1/integrations": () => problem(501, "not_implemented", "GRAD_SECRETS_KEY is not configured."),
     });
-    await waitFor(() => expect(unavailable.container.textContent).toContain("Workspace secrets are unavailable on this server"));
+    await waitFor(() => expect(unavailable.container.textContent).toContain("Integrations are unavailable on this server"));
     expect(unavailable.container.textContent).toContain("GRAD_SECRETS_KEY");
-    expect(byText(unavailable.container, "button", "Add secret")).toBeUndefined();
+    expect(byText(unavailable.container, "button", "Add integration")).toBeUndefined();
 
     app?.unmount();
     const forbidden = await bootWorkspace("/settings", {
-      "GET /v1/secrets": () => problem(403, "forbidden", "Requires secrets:read."),
+      "GET /v1/integrations": () => problem(403, "forbidden", "Requires integrations:read."),
     });
-    await waitFor(() => expect(forbidden.container.textContent).toContain("This key lacks secrets:read"));
+    await waitFor(() => expect(forbidden.container.textContent).toContain("This key lacks integrations:read"));
   });
 
-  it("shows empty secrets state when none are stored and surfaces write errors inside the dialog", async () => {
+  it("surfaces write errors inside the integration dialog", async () => {
     const { container } = await bootWorkspace("/settings", {
-      "GET /v1/secrets": { data: [], next_cursor: null },
-      "POST /v1/secrets": () => problem(403, "forbidden", "Requires secrets:write."),
+      "GET /v1/integrations": { data: [], next_cursor: null },
+      "POST /v1/integrations": () => problem(403, "forbidden", "Requires integrations:write."),
     });
-    await waitFor(() => expect(container.textContent).toContain("No secrets stored"));
-    await click(byText(container, "button", "Add secret"));
-    await type(container.querySelector<HTMLInputElement>('.dialog input[type="text"]'), "my_secret");
-    await type(container.querySelector<HTMLInputElement>('.dialog input[type="password"]'), "val");
-    await click(byText(container, ".dialog button", "Save secret"));
-    await waitFor(() => expect(container.querySelector(".dialog")?.textContent).toContain("Requires secrets:write."));
+    await waitFor(() => expect(container.textContent).toContain("No integrations"));
+    await click(byText(container, "button", "Add integration"));
+    await type(container.querySelector<HTMLInputElement>('.dialog input[aria-label="Public key"]'), "pk-lf-x");
+    await type(container.querySelector<HTMLInputElement>('.dialog input[aria-label="Secret key"]'), "sk-lf-x");
+    await click(byText(container, ".dialog button", "Connect and test"));
+    await waitFor(() => expect(container.querySelector(".dialog")?.textContent).toContain("Requires integrations:write."));
     await click(byText(container, ".dialog button", "Cancel"));
     await waitFor(() => expect(container.querySelector(".dialog")).toBeNull());
   });
 
-  it("parses whoami payloads (array & map capabilities) and allowed host lists", () => {
+  it("parses whoami payloads (array & map capabilities) and describes integration usage", () => {
     expect(parseWhoami(null)).toBeNull();
     expect(parseWhoami({})).toBeNull();
     expect(
@@ -293,10 +335,17 @@ describe("Settings page", () => {
       authKind: "oauth",
       capabilities: ["secrets", "max_gpus: 8", "region: us-east"],
     });
-    expect(parseAllowedHosts("huggingface.co, api.wandb.ai\nhuggingface.co  cloud.langfuse.com")).toEqual([
-      "huggingface.co",
-      "api.wandb.ai",
-      "cloud.langfuse.com",
-    ]);
+    expect(describeUsage({ count: 0, sources: [], imports: [], runs: [] })).toBe("");
+    expect(
+      describeUsage({
+        count: 4,
+        sources: [
+          { id: "src_1", dataset: "a" },
+          { id: "src_2", dataset: "a" },
+        ],
+        imports: [{ id: "imp_1" }],
+        runs: [{ id: "run_1", name: "sft-1" }],
+      }),
+    ).toBe("2 sources (a) · 1 import · 1 run (sft-1)");
   });
 });

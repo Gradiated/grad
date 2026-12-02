@@ -279,34 +279,40 @@ off-policy distill run's teacher answers)."
     )]
     Usage(UsageTop),
 
-    /// Store provider keys and tokens as write-only workspace secrets
+    /// Connect Langfuse, LangSmith, Hugging Face, W&B, ... (credentials are write-only)
     #[command(after_help = "\
 Examples:
-  grad secrets set langfuse-prod            # paste the value, then Ctrl-D
-  printf '%s' \"$LANGFUSE_KEYS\" | grad secrets set langfuse-prod
-  printf '%s' \"$KEYS\" | grad secrets set langfuse-self --allowed-host langfuse.internal:3000
-  grad secrets list
-  grad secrets delete langfuse-prod
+  grad integrations add langfuse --from-env     # LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY
+  grad integrations add huggingface             # prompts for the token (hidden)
+  grad integrations add mlflow --host https://mlflow.internal:5000
+  printf '%s' \"$WANDB_API_KEY\" | grad integrations add wandb --credentials-stdin
+  grad integrations list
+  grad integrations update langfuse --from-env  # rotate: resumes its paused sources
+  grad integrations rm langfuse
 
-Values are read from stdin, encrypted at rest and never returned. The server
-sends a secret only to its allowed hosts: by default the public provider hosts;
-a secret for a self-hosted tool names its host with --allowed-host.")]
-    Secrets {
+Providers: langfuse, langsmith, braintrust, posthog, phoenix, huggingface, wandb,
+mlflow. Sources (`grad sources add DATASET --from NAME`), HF imports and training
+loggers use an integration by name; with one integration of a provider, they
+use it by default. Credentials are encrypted at rest, never shown again, and
+only ever sent to the integration's host.")]
+    Integrations {
         #[command(subcommand)]
-        action: SecretsCmd,
+        action: IntegrationsCmd,
     },
 
     /// Sync traces and feedback from an observability tool into a dataset
     #[command(after_help = "\
 Examples:
-  grad sources create langfuse --dataset support-prod \\
-    --host https://cloud.langfuse.com --secret langfuse-prod --schedule \"*/15 * * * *\"
-  grad sources create gradiated --dataset support-prod --schedule \"0 * * * *\"
+  grad integrations add langfuse --from-env
+  grad sources add support-prod --from langfuse --schedule \"*/15 * * * *\"
+  grad sources add support-prod --provider gradiated --schedule \"0 * * * *\"
   grad sources list
   grad sources sync src_01J9X --wait
   grad sources sync src_01J9X --full     # rebuild the dataset as a new version
 
-Providers: langfuse, langsmith, braintrust, posthog, phoenix, gradiated (Cloud).
+--from names an integration (`grad integrations list`); --provider alone uses
+the workspace's only integration of that provider. Providers: langfuse,
+langsmith, braintrust, posthog, phoenix, gradiated (Cloud; no integration).
 braintrust and posthog need --project.
 
 A source feeds exactly one dataset; a dataset can have several sources.
@@ -314,8 +320,8 @@ Deleting the dataset deletes its sources. A source starts at most one sync a
 minute (schedules have minute resolution). A failed sync shows in the status
 and last error columns of `grad sources list` and backs the schedule off
 (twice the interval per failure, at most an hour); after 10 failures in a row
-the source is paused. `grad sources sync ID` or `grad secrets set NAME` (a new
-key) resumes it.")]
+the source is paused. `grad sources sync ID` or rotating its integration's
+key (`grad integrations update NAME`) resumes it.")]
     Sources {
         #[command(subcommand)]
         action: SourcesCmd,
@@ -605,9 +611,10 @@ expected_output, tools, query, positive, negatives, scores, label, id, group_id,
         /// Preserve all unmapped Hugging Face columns in record.metadata
         #[arg(long)]
         keep_extra_metadata: bool,
-        /// Workspace secret holding a Hugging Face token (gated or private datasets)
+        /// Hugging Face integration whose token reads gated or private datasets
+        /// (default: the workspace's only huggingface integration, else public access)
         #[arg(long, value_name = "NAME")]
-        secret: Option<String>,
+        integration: Option<String>,
         #[command(flatten)]
         wait: ImportWaitArgs,
     },
@@ -1585,7 +1592,7 @@ it, or continue training from it with --model NAME@VERSION.")]
     #[command(after_help = "\
 Examples:
   grad artifacts import hf://acme/support-lora --base qwen/qwen3-8b
-  grad artifacts import hf://acme/support-lora@v2 --base qwen/qwen3-8b --secret hf-token
+  grad artifacts import hf://acme/support-lora@v2 --base qwen/qwen3-8b --integration hf
 
 The same checks as `grad artifacts upload`; the artifact pins the commit the
 revision resolved to (its provenance uri).")]
@@ -1594,9 +1601,10 @@ revision resolved to (its provenance uri).")]
         uri: String,
         #[command(flatten)]
         import: ArtifactImportArgs,
-        /// Workspace secret holding an HF token (gated or private repos)
-        #[arg(long)]
-        secret: Option<String>,
+        /// Hugging Face integration whose token reads gated or private repos
+        /// (default: the workspace's only huggingface integration, else public access)
+        #[arg(long, value_name = "NAME")]
+        integration: Option<String>,
     },
     /// List artifact import jobs (newest first)
     #[command(name = "list-imports", alias = "imports")]
@@ -1663,7 +1671,7 @@ Examples:
   grad keys create --name inference-cd --scopes artifacts:read
 
 Scopes: admin, datasets:read, datasets:write, runs:read, runs:write,
-artifacts:read, artifacts:write, secrets:read, secrets:write,
+artifacts:read, artifacts:write, integrations:read, integrations:write,
 sources:read, sources:write")]
     Create {
         /// Key name
@@ -1681,62 +1689,120 @@ sources:read, sources:write")]
     },
 }
 
+/// Where `add` and `update` read credentials from (never argv).
+#[derive(Args, Debug, Clone, Default)]
+pub struct CredentialArgs {
+    /// Read the credentials from the provider's own environment variables
+    /// (LANGFUSE_PUBLIC_KEY/LANGFUSE_SECRET_KEY, HF_TOKEN, WANDB_API_KEY, ...)
+    #[arg(long, conflicts_with = "credentials_stdin")]
+    pub from_env: bool,
+    /// Read the credentials from stdin: a JSON object of fields
+    /// ({"public_key": "...", "secret_key": "..."}), or the bare key for a
+    /// provider with one credential
+    #[arg(long)]
+    pub credentials_stdin: bool,
+}
+
 #[derive(Subcommand, Debug)]
-pub enum SecretsCmd {
-    /// Create or replace a secret; the value is read from stdin
-    #[command(after_help = "Examples:
-  grad secrets set langfuse < langfuse-key.txt
-  printf '%s' \"$HF_TOKEN\" | grad secrets set hf-token --allowed-host huggingface.co")]
-    Set {
-        /// Secret name (lowercase letters, digits, '.', '_', '-')
-        name: String,
-        /// A host the server may send the secret to (repeatable; default: the
-        /// public provider hosts). Replacing a secret replaces its hosts.
-        #[arg(long = "allowed-host", value_name = "HOST")]
-        allowed_hosts: Vec<String>,
+pub enum IntegrationsCmd {
+    /// Connect a provider, then test the connection
+    #[command(
+        alias = "create",
+        after_help = "Without --from-env or --credentials-stdin, prompts for each credential
+(hidden input). Fields per provider:
+  langfuse     public key, secret key       LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, LANGFUSE_HOST or LANGFUSE_BASE_URL
+  langsmith    API key                      LANGSMITH_API_KEY, LANGSMITH_ENDPOINT
+  braintrust   API key                      BRAINTRUST_API_KEY
+  posthog      personal API key             POSTHOG_PERSONAL_API_KEY, POSTHOG_HOST
+  phoenix      API key (optional), --host   PHOENIX_API_KEY
+  huggingface  token                        HF_TOKEN
+  wandb        API key                      WANDB_API_KEY, WANDB_BASE_URL
+  mlflow       token (optional), --host     MLFLOW_TRACKING_TOKEN, MLFLOW_TRACKING_URI
+
+Examples:
+  grad integrations add langfuse --from-env
+  grad integrations add langfuse --name langfuse-eu --host https://cloud.langfuse.com
+  grad integrations add phoenix --host https://app.phoenix.arize.com/s/acme"
+    )]
+    Add {
+        /// langfuse, langsmith, braintrust, posthog, phoenix, huggingface, wandb or mlflow
+        provider: String,
+        /// Name sources, imports and loggers use (default: the provider, then PROVIDER-2, ...)
+        #[arg(long)]
+        name: Option<String>,
+        /// The provider's base URL (default: its public host; required for phoenix and mlflow)
+        #[arg(long)]
+        host: Option<String>,
+        #[command(flatten)]
+        credentials: CredentialArgs,
     },
-    /// Get a secret's metadata: name, allowed hosts, dates (never its value)
-    #[command(aliases = ["show", "inspect"])]
-    Get {
-        /// Secret name
-        name: String,
-    },
-    /// List secret names (values are never shown)
+    /// List integrations with their status and what uses them
     #[command(alias = "ls")]
     List {
+        /// Only this provider's integrations
+        #[arg(long)]
+        provider: Option<String>,
         #[command(flatten)]
         page: PageArgs,
     },
-    /// Delete a secret (fails while a source uses it)
-    #[command(aliases = ["remove", "rm"])]
-    Delete {
-        /// Secret name
+    /// Get an integration: host, status, last error and what uses it (never its credentials)
+    #[command(aliases = ["show", "inspect"])]
+    Get {
+        /// Integration name
+        name: String,
+    },
+    /// Test the connection: one authenticated call to the provider
+    Test {
+        /// Integration name
+        name: String,
+    },
+    /// Rotate credentials or change the host (resumes the paused sources that use it)
+    #[command(
+        after_help = "Credential fields left out keep their value. Without --host, --from-env
+or --credentials-stdin, prompts for each credential (empty keeps it).
+Changing the host needs every credential again.
+
+Examples:
+  grad integrations update langfuse --from-env
+  printf '%s' '{\"secret_key\": \"...\"}' | grad integrations update langfuse --credentials-stdin"
+    )]
+    Update {
+        /// Integration name
+        name: String,
+        /// New base URL
+        #[arg(long)]
+        host: Option<String>,
+        #[command(flatten)]
+        credentials: CredentialArgs,
+    },
+    /// Delete an integration (fails while a source, import or run uses it)
+    #[command(aliases = ["delete", "remove"])]
+    Rm {
+        /// Integration name
         name: String,
     },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum SourcesCmd {
-    /// Connect a provider to a dataset
+    /// Sync a dataset from an integration
     #[command(
-        alias = "add",
-        after_help = "Example:
-  grad secrets set langfuse < langfuse-key.txt
-  grad sources create langfuse --dataset support-prod --secret langfuse \\
-    --filter environment=production --schedule '*/15 * * * *'"
+        alias = "create",
+        after_help = "Examples:
+  grad sources add support-prod --from langfuse \\
+    --filter environment=production --filter has_feedback=true --schedule '*/15 * * * *'
+  grad sources add support-prod --provider gradiated --schedule '0 * * * *'"
     )]
-    Create {
-        /// langfuse, langsmith, braintrust, posthog, phoenix or gradiated
-        provider: String,
+    Add {
         /// Dataset to sync into (created if missing); a source feeds one dataset
-        #[arg(long)]
         dataset: String,
-        /// Provider API host (default: the provider's public host)
+        /// The integration to read through (`grad integrations list`)
+        #[arg(long = "from", value_name = "INTEGRATION")]
+        integration: Option<String>,
+        /// langfuse, langsmith, braintrust, posthog, phoenix or gradiated; without
+        /// --from, uses the workspace's only integration of this provider
         #[arg(long)]
-        host: Option<String>,
-        /// Workspace secret holding the provider key (`grad secrets set NAME`)
-        #[arg(long, value_name = "NAME")]
-        secret: Option<String>,
+        provider: Option<String>,
         /// Provider project (required for braintrust and posthog)
         #[arg(long)]
         project: Option<String>,
@@ -1861,8 +1927,8 @@ Examples:
   grad local up --build          # build images from a source checkout
   grad local up --dev-models     # tiny test models: train and eval end to end on a laptop in seconds
 
-First run generates an admin key, a trainer key and the workspace-secrets
-key and saves them in the 'local' profile, so the local server runs with
+First run generates an admin key, a trainer key and the key that encrypts
+integration credentials, and saves them in the 'local' profile, so the local server runs with
 authentication on.
 
 Ports: the API and web UI on 127.0.0.1:18787, Grafana on 18788 and Prometheus

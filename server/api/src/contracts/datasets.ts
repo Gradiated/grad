@@ -1,6 +1,7 @@
 import { z } from "@hono/zod-openapi";
 
 import { BENCHMARK_NAMES } from "../benchmarks.js";
+import { IntegrationRefSchema } from "./integrations.js";
 import {
   ChatMessageSchema,
   IsoTimestampSchema,
@@ -379,9 +380,9 @@ export const ImportSourceSchema = z
           "Preserve all unmapped Hugging Face columns in each record's `metadata` object.",
       }),
       limit: z.number().int().min(1).max(10_000_000).optional(),
-      secret: SlugSchema.optional().openapi({
+      integration: IntegrationRefSchema.optional().openapi({
         description:
-          "Name of a workspace secret holding a Hugging Face token, for gated or private datasets. The worker receives the token at claim time.",
+          "A huggingface integration whose token reads gated or private datasets. Default: the workspace's only huggingface integration; with none, public access.",
       }),
     }),
     z.strictObject({

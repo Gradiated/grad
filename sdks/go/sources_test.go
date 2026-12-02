@@ -2,6 +2,7 @@ package grad_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"reflect"
@@ -20,47 +21,143 @@ func noContent() route {
 	return func(w http.ResponseWriter, _ *http.Request, _ []byte) { w.WriteHeader(http.StatusNoContent) }
 }
 
-func TestSecrets(t *testing.T) {
+func problemWith(status int, code string, extra map[string]any) route {
+	return func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		body := map[string]any{"type": "about:blank", "title": "x", "status": status, "detail": code + " detail", "code": code, "request_id": "req_" + code}
+		for k, v := range extra {
+			body[k] = v
+		}
+		raw, _ := json.Marshal(body)
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(status)
+		_, _ = w.Write(raw)
+	}
+}
+
+func TestIntegrations(t *testing.T) {
 	ctx := context.Background()
-	secret := parityResponse(t, "secret")
+	integration := parityResponse(t, "integration")
+	usedBy := integration["used_by"]
 	f := newFake(t, map[string]route{
-		"POST /v1/secrets":                 jsonValue(200, secret),
-		"GET /v1/secrets/langfuse-prod":    jsonValue(200, secret),
-		"GET /v1/secrets":                  jsonValue(200, map[string]any{"data": []any{secret}, "next_cursor": nil}),
-		"DELETE /v1/secrets/langfuse-prod": noContent(),
-		"DELETE /v1/secrets/used":          problem(409, "secret_in_use"),
+		"POST /v1/integrations":                    jsonValue(201, integration),
+		"GET /v1/integrations/langfuse-prod":       jsonValue(200, integration),
+		"GET /v1/integrations":                     jsonValue(200, map[string]any{"data": []any{integration}, "next_cursor": nil}),
+		"PATCH /v1/integrations/langfuse-prod":     jsonValue(200, integration),
+		"POST /v1/integrations/langfuse-prod/test": jsonValue(200, integration),
+		"DELETE /v1/integrations/unused":           noContent(),
+		"DELETE /v1/integrations/langfuse-prod":    problemWith(409, "integration_in_use", map[string]any{"used_by": usedBy}),
 	})
 	c, _ := f.client()
 
-	ref, err := c.Secrets.Set(ctx, "langfuse-prod", "pk:sk")
-	if err != nil || ref.Name != "langfuse-prod" {
-		t.Fatalf("set: %v %+v", err, ref)
+	lf, err := c.Integrations.Create(ctx, grad.IntegrationParams{Provider: "langfuse", Name: "langfuse-prod", Host: "https://cloud.langfuse.com",
+		Credentials: grad.Credentials{PublicKey: "pk-lf-fake", SecretKey: "sk-lf-fake"}})
+	if err != nil || lf.Name != "langfuse-prod" || lf.Provider != "langfuse" {
+		t.Fatalf("create: %v %+v", err, lf)
 	}
-	if got := f.last("POST", "/v1/secrets").JSON(t); !reflect.DeepEqual(got, map[string]any{"name": "langfuse-prod", "value": "pk:sk"}) {
-		t.Fatalf("set body %v", got)
+	want := map[string]any{"provider": "langfuse", "name": "langfuse-prod", "host": "https://cloud.langfuse.com",
+		"credentials": map[string]any{"public_key": "pk-lf-fake", "secret_key": "sk-lf-fake"}}
+	if got := f.last("POST", "/v1/integrations").JSON(t); !reflect.DeepEqual(got, want) {
+		t.Fatalf("create body %v", got)
 	}
-	if _, err := c.Secrets.Set(ctx, "x", ""); err == nil {
-		t.Fatal("empty values must be refused")
+	if _, err := c.Integrations.Create(ctx, grad.IntegrationParams{Provider: "mlflow", Host: "https://mlflow.internal"}); err != nil {
+		t.Fatal(err)
 	}
-	if got, err := c.Secrets.Get(ctx, "langfuse-prod"); err != nil || got.Name != "langfuse-prod" {
-		t.Fatalf("get: %v", err)
+	if got := f.last("POST", "/v1/integrations").JSON(t); !reflect.DeepEqual(got, map[string]any{"provider": "mlflow", "host": "https://mlflow.internal"}) {
+		t.Fatalf("no credentials, no name: %v", got)
+	}
+	if _, err := c.Integrations.Create(ctx, grad.IntegrationParams{}); err == nil {
+		t.Fatal("a provider is required")
+	}
+
+	if err := lf.Test(ctx); err != nil || lf.Status != "failing" || lf.LastError == nil {
+		t.Fatalf("test: %v %+v", err, lf.Integration)
+	}
+	if f.count("POST", "/v1/integrations/langfuse-prod/test") != 1 {
+		t.Fatal("test call")
+	}
+
+	// Rotation sends only the fields given; a reset host is an explicit null.
+	if err := lf.Update(ctx, grad.IntegrationUpdate{Credentials: &grad.Credentials{SecretKey: "sk-lf-new"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.last("PATCH", "/v1/integrations/langfuse-prod").JSON(t); !reflect.DeepEqual(got, map[string]any{"credentials": map[string]any{"secret_key": "sk-lf-new"}}) {
+		t.Fatalf("rotate body %v", got)
+	}
+	reset := ""
+	if _, err := c.Integrations.Update(ctx, "langfuse-prod", grad.IntegrationUpdate{Host: &reset}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.last("PATCH", "/v1/integrations/langfuse-prod").JSON(t); !reflect.DeepEqual(got, map[string]any{"host": nil}) {
+		t.Fatalf("reset host body %v", got)
+	}
+
+	if err := lf.Refresh(ctx); err != nil {
+		t.Fatal(err)
 	}
 	var names []string
-	for s, err := range c.Secrets.List(ctx) {
+	for i, err := range c.Integrations.List(ctx, "langfuse") {
 		if err != nil {
 			t.Fatal(err)
 		}
-		names = append(names, s.Name)
+		names = append(names, i.Name)
 	}
-	if !reflect.DeepEqual(names, []string{"langfuse-prod"}) {
-		t.Fatalf("list %v", names)
+	if !reflect.DeepEqual(names, []string{"langfuse-prod"}) || f.last("GET", "/v1/integrations").Query != "provider=langfuse" {
+		t.Fatalf("list %v %q", names, f.last("GET", "/v1/integrations").Query)
 	}
-	if err := c.Secrets.Delete(ctx, ref); err != nil {
+	for range c.Integrations.List(ctx, "") {
+	}
+	if q := f.last("GET", "/v1/integrations").Query; q != "" {
+		t.Fatalf("unfiltered list query %q", q)
+	}
+
+	if err := c.Integrations.Delete(ctx, "unused"); err != nil {
 		t.Fatal(err)
 	}
+	err = lf.Delete(ctx)
 	var conflict *grad.ConflictError
-	if err := c.Secrets.Delete(ctx, grad.SecretName("used")); !errors.As(err, &conflict) {
+	if !errors.As(err, &conflict) || conflict.Code != "integration_in_use" {
 		t.Fatalf("delete in use: %v", err)
+	}
+	usage, ok := grad.IntegrationUsageOf(err)
+	if !ok || usage.Count != 2 || len(usage.Sources) != 1 || usage.Sources[0].Dataset != "support-prod" || usage.Runs[0].Name != "support-sft" {
+		t.Fatalf("used_by %+v", usage)
+	}
+	if _, ok := grad.IntegrationUsageOf(errors.New("other")); ok {
+		t.Fatal("no usage on other errors")
+	}
+}
+
+func TestIntegrationDefaultResolution(t *testing.T) {
+	ctx := context.Background()
+	f := newFake(t, map[string]route{
+		"POST /v1/datasets/one/sources":  jsonValue(201, parityResponse(t, "source")),
+		"POST /v1/datasets/many/sources": problemWith(422, "integration_ambiguous", map[string]any{"integrations": []string{"langfuse", "langfuse-2"}}),
+		"POST /v1/datasets/none/sources": problem(422, "integration_required"),
+	})
+	c, _ := f.client()
+
+	// One integration of the provider: nothing names it, the server picks it.
+	if _, err := c.Sources.Create(ctx, grad.DatasetName("one"), grad.SourceParams{Provider: grad.LangfuseSource{}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.last("POST", "/v1/datasets/one/sources").JSON(t); !reflect.DeepEqual(got, map[string]any{"provider": map[string]any{"kind": "langfuse"}}) {
+		t.Fatalf("default body %v", got)
+	}
+
+	// Several: a ValidationError that lists them.
+	_, err := c.Sources.Create(ctx, grad.DatasetName("many"), grad.SourceParams{Provider: grad.LangfuseSource{}})
+	var invalid *grad.ValidationError
+	if !errors.As(err, &invalid) || invalid.Code != "integration_ambiguous" {
+		t.Fatalf("ambiguous: %v", err)
+	}
+	if got := grad.IntegrationChoicesOf(err); !reflect.DeepEqual(got, []string{"langfuse", "langfuse-2"}) {
+		t.Fatalf("choices %v", got)
+	}
+
+	// None: integration_required.
+	_, err = c.Sources.Create(ctx, grad.DatasetName("none"), grad.SourceParams{Provider: grad.LangSmithSource{}})
+	if !errors.As(err, &invalid) || invalid.Code != "integration_required" || grad.IntegrationChoicesOf(err) != nil {
+		t.Fatalf("required: %v", err)
 	}
 }
 
@@ -87,13 +184,14 @@ func TestSourcesThroughTheDataset(t *testing.T) {
 		t.Fatal(err)
 	}
 	src, err := d.AddSource(ctx, grad.SourceParams{
-		Provider: grad.BraintrustSource{Host: "https://api.braintrust.dev", Secret: grad.SecretName("bt"), Project: "support-bot", Filters: map[string]any{"tag": "prod"}},
-		Schedule: "*/15 * * * *",
+		Integration: grad.IntegrationName("bt"),
+		Provider:    grad.BraintrustSource{Project: "support-bot", Filters: map[string]any{"tag": "prod"}},
+		Schedule:    "*/15 * * * *",
 	})
 	if err != nil || src.ID != "src_01J9X" {
 		t.Fatalf("add: %v", err)
 	}
-	want := map[string]any{"provider": map[string]any{"kind": "braintrust", "host": "https://api.braintrust.dev", "secret": "bt", "project": "support-bot", "filters": map[string]any{"tag": "prod"}}, "schedule": "*/15 * * * *"}
+	want := map[string]any{"provider": map[string]any{"kind": "braintrust", "integration": "bt", "project": "support-bot", "filters": map[string]any{"tag": "prod"}}, "schedule": "*/15 * * * *"}
 	if got := f.last("POST", "/v1/datasets/support-prod/sources").JSON(t); !reflect.DeepEqual(got, want) {
 		t.Fatalf("add body %v", got)
 	}
@@ -125,7 +223,7 @@ func TestSourcesThroughTheDataset(t *testing.T) {
 	}
 
 	if _, err := c.Sources.Create(ctx, grad.DatasetName("c"), grad.SourceParams{}); err == nil {
-		t.Fatal("a provider is required")
+		t.Fatal("an integration or a provider is required")
 	}
 	_, err = c.Sources.Create(ctx, grad.DatasetName("c"), grad.SourceParams{Provider: grad.GradiatedSource{}})
 	var apiErr *grad.APIError
@@ -142,9 +240,9 @@ func TestProviderBodies(t *testing.T) {
 		p    grad.SourceProvider
 		want map[string]any
 	}{
-		{grad.LangSmithSource{Secret: grad.SecretName("ls")}, map[string]any{"kind": "langsmith", "secret": "ls"}},
-		{grad.PostHogSource{Host: "https://us.posthog.com", Secret: grad.SecretName("ph"), Project: "123"}, map[string]any{"kind": "posthog", "host": "https://us.posthog.com", "secret": "ph", "project": "123"}},
-		{grad.PhoenixSource{Host: "http://phoenix:6006"}, map[string]any{"kind": "phoenix", "host": "http://phoenix:6006"}},
+		{grad.LangSmithSource{Project: "support"}, map[string]any{"kind": "langsmith", "project": "support"}},
+		{grad.PostHogSource{Project: "123"}, map[string]any{"kind": "posthog", "project": "123"}},
+		{grad.PhoenixSource{}, map[string]any{"kind": "phoenix"}},
 		{grad.LangfuseSource{}, map[string]any{"kind": "langfuse"}},
 		{grad.GradiatedSource{Tasks: []string{"t"}, Versions: []string{"v1"}, Filters: map[string]any{"trainable_only": true}},
 			map[string]any{"kind": "gradiated", "filters": map[string]any{"tasks": []any{"t"}, "versions": []any{"v1"}, "trainable_only": true}}},
@@ -158,7 +256,32 @@ func TestProviderBodies(t *testing.T) {
 	}
 }
 
-func TestFromHFSendsTheSecretName(t *testing.T) {
+func TestAddSourceWithIntegrationOnly(t *testing.T) {
+	ctx := context.Background()
+	f := newFake(t, map[string]route{
+		"POST /v1/integrations":       jsonValue(201, parityResponse(t, "integration")),
+		"POST /v1/datasets/d/sources": jsonValue(201, parityResponse(t, "source")),
+	})
+	c, _ := f.client()
+	lf, err := c.Integrations.Create(ctx, grad.IntegrationParams{Provider: "langfuse", Credentials: grad.Credentials{PublicKey: "pk-fake", SecretKey: "sk-fake"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := c.Sources.Create(ctx, grad.DatasetName("d"), grad.SourceParams{
+		Integration: lf,
+		Filters:     map[string]any{"tags": []string{"prod"}, "has_feedback": true},
+		Schedule:    "*/15 * * * *",
+	})
+	if err != nil || src.Provider.Integration == nil || *src.Provider.Integration != "langfuse-prod" {
+		t.Fatalf("add: %v", err)
+	}
+	want := map[string]any{"provider": map[string]any{"integration": "langfuse-prod", "filters": map[string]any{"tags": []any{"prod"}, "has_feedback": true}}, "schedule": "*/15 * * * *"}
+	if got := f.last("POST", "/v1/datasets/d/sources").JSON(t); !reflect.DeepEqual(got, want) {
+		t.Fatalf("body %v", got)
+	}
+}
+
+func TestFromHFSendsTheIntegration(t *testing.T) {
 	ctx := context.Background()
 	job := map[string]any{"id": "imp_1", "workspace_id": "ws", "dataset": "gated", "status": "queued", "source": map[string]any{}, "connector": "auto",
 		"attempt": 0, "imported_count": 0, "dropped_count": 0, "detected_scores": []any{}, "drop_reasons": []any{}, "dataset_version": nil, "error": nil, "created_at": "x", "updated_at": "x"}
@@ -169,12 +292,20 @@ func TestFromHFSendsTheSecretName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.ImportHF(ctx, "org/gated", grad.HFOptions{Prompt: "q", Secret: grad.SecretName("hf-token")}).Result(); err != nil {
+	if _, err := d.ImportHF(ctx, "org/gated", grad.HFOptions{Prompt: "q", Integration: grad.IntegrationName("hf")}).Result(); err != nil {
 		t.Fatal(err)
 	}
 	src := f.last("POST", "/v1/datasets/gated/imports").JSON(t)["source"].(map[string]any)
-	if src["secret"] != "hf-token" {
+	if src["integration"] != "hf" {
 		t.Fatalf("source %v", src)
+	}
+	// Without one, nothing is sent: the server uses the only huggingface integration, or
+	// public access.
+	if _, err := d.ImportHF(ctx, "org/public", grad.HFOptions{Prompt: "q"}).Result(); err != nil {
+		t.Fatal(err)
+	}
+	if src := f.last("POST", "/v1/datasets/gated/imports").JSON(t)["source"].(map[string]any); src["integration"] != nil {
+		t.Fatalf("default source %v", src)
 	}
 }
 

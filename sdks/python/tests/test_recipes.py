@@ -253,8 +253,8 @@ class RecipeTests(unittest.TestCase):
                 {"dataset": "raw"},
             ],
             loggers=[
-                grad.loggers.WandB("support", secret="wandb-key", entity="team"),
-                grad.loggers.MLflow("https://mlflow.internal", experiment="sft"),
+                grad.loggers.WandB("support", integration="wandb", entity="team"),
+                grad.loggers.MLflow(experiment="sft"),
             ],
         )
         spec = recipe.to_spec()
@@ -270,14 +270,14 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(
             spec["loggers"],
             [
-                {"kind": "wandb", "project": "support", "secret": "wandb-key", "entity": "team"},
-                {"kind": "mlflow", "tracking_uri": "https://mlflow.internal", "experiment": "sft"},
+                {"kind": "wandb", "project": "support", "integration": "wandb", "entity": "team"},
+                {"kind": "mlflow", "experiment": "sft"},
             ],
         )
         with self.assertRaises(ValueError):
             SFTRecipe(evals=[grad.EvalSpec("d", rubric=grad.Scorer("mine", fn=lambda t: 1.0))]).to_spec()
         with self.assertRaises(TypeError):
-            grad.loggers.WandB("p", secret=3)
+            grad.loggers.WandB("p", integration=3)
 
     def test_grpo_recipe_wire_fields(self) -> None:
         self.assertEqual(GRPORecipe().to_spec(), {"kind": "grpo"})
@@ -441,7 +441,7 @@ class SpecTests(unittest.TestCase):
         self.assertEqual(splits.ByGroup().to_dict(), {"strategy": "by_group"})
         self.assertEqual(grad.advantages.RLOO().kind, "rloo")
         self.assertEqual(grad.advantages.GroupMean().kind, "group_mean")
-        self.assertEqual(grad.loggers.MLflow("http://mlflow", experiment="e").options["experiment"], "e")
+        self.assertEqual(grad.loggers.MLflow(experiment="e").options["experiment"], "e")
 
     def test_unavailable_namespaces(self) -> None:
         for ns in (grad.mergers, grad.heads):

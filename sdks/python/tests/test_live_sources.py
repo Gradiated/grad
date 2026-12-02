@@ -3,7 +3,7 @@ fake Langfuse (tests/fixtures/fake-langfuse.ts) or the fake Cloud API (the ``gra
 
 Covers: add a source, sync, re-sync with no duplicates, incremental syncs and late scores, a
 failed sync resuming from the stored watermark, ``--full`` rebuilds, provider metadata in
-records, and the secret never reaching logs, API responses or the dataset.
+records, and the integration's credentials never reaching logs, API responses or the dataset.
 """
 
 from __future__ import annotations
@@ -86,21 +86,25 @@ class LangfuseSyncLiveTests(_SourcesLive):
     def test_sync_lifecycle(self) -> None:
         client = Grad()
         key = str(self.stack.info["langfuse_secret"])
-        # A self-hosted provider's secret names the host it may be sent to.
-        secret = client.secrets.set(
-            "langfuse-prod", key, allowed_hosts=[str(self.stack.info["langfuse_url"])]
+        public, private = key.split(":")
+        # A self-hosted Langfuse: the integration's host is where its keys go.
+        integration = client.integrations.create(
+            "langfuse",
+            name="langfuse-prod",
+            host=str(self.stack.info["langfuse_url"]),
+            credentials={"public_key": public, "secret_key": private},
         )
-        self.assertEqual(secret.name, "langfuse-prod")
-        self.assertNotIn(key, json.dumps([s.raw for s in client.secrets.list()]))
+        self.assertEqual((integration.name, integration.status), ("langfuse-prod", "untested"))
+        # The connection test authenticates against the fake Langfuse.
+        self.assertEqual(integration.test().status, "ok")
+        self.assertNotIn(private, json.dumps([i.raw for i in client.integrations.list()]))
 
         self.control("traces", [_trace(1, 90), _trace(2, 80), _trace(3, 70)])
         self.control("scores", [_score(1, 1, 1.0, 60)])
 
         dataset = client.datasets.create("support-prod")
-        source = dataset.add_source(
-            provider=sources.Langfuse(host=self.stack.info["langfuse_url"], secret=client.secrets.get("langfuse-prod")),
-        )
-        self.assertEqual((source.kind, source.provider.secret), ("langfuse", "langfuse-prod"))
+        source = dataset.add_source(integration=integration)
+        self.assertEqual((source.kind, source.provider.integration), ("langfuse", "langfuse-prod"))
 
         # First sync: every trace, its score and the provider metadata.
         first = source.sync().wait(timeout=120)
@@ -154,8 +158,7 @@ class LangfuseSyncLiveTests(_SourcesLive):
         self.assertEqual(sorted(self.records(client, "support-prod")), ["trace-1", "trace-3"])
         self.assertEqual(source.refresh().last_sync.full, True)
 
-        # The key never leaves the secret store: not in responses, records or logs.
-        public, private = key.split(":")
+        # The keys never leave the server's store: not in responses, records or logs.
         seen = json.dumps([source.raw, [s.raw for s in client.sources.list()], [j.raw for j in client.imports.list()], list(client.datasets.records("support-prod"))])
         log = self.stack.log_path.read_text(errors="replace")
         for text in (seen, log):
@@ -164,24 +167,26 @@ class LangfuseSyncLiveTests(_SourcesLive):
         requests = urllib.request.urlopen(f"{self.stack.info['langfuse_url']}/_control/requests", timeout=10)
         self.assertTrue(all(r["authorized"] for r in json.loads(requests.read()) if r["path"] != "/api/public/v3/scores"))
 
-        # The secret can't be deleted while the source uses it.
-        with self.assertRaises(grad.ConflictError):
-            client.secrets.delete("langfuse-prod")
+        # The integration can't be deleted while the source uses it.
+        with self.assertRaises(grad.ConflictError) as in_use:
+            integration.delete()
+        self.assertEqual([s["id"] for s in (in_use.exception.used_by or {}).get("sources", [])], [source.id])
         source.delete()
-        client.secrets.delete("langfuse-prod")
+        integration.delete()
 
     def test_filters_sampling_caps_and_update(self) -> None:
         client = Grad()
         url = str(self.stack.info["langfuse_url"])
-        client.secrets.set("langfuse-filtered", str(self.stack.info["langfuse_secret"]), allowed_hosts=[url])
+        public, private = str(self.stack.info["langfuse_secret"]).split(":")
+        client.integrations.create("langfuse", name="langfuse-filtered", host=url, credentials={"public_key": public, "secret_key": private})
         self.addCleanup(self.control, "reset", {})
         self.control("traces", [_trace(11, 90), _trace(12, 80, version="v42"), _trace(13, 70, version="v42"), _trace(14, 60, version="v42")])
         with self.assertRaises(grad.ValidationError) as bad:
-            client.sources.create("filtered", sources.Langfuse(host=url, secret="langfuse-filtered", filters={"tag": "prod"}))
+            client.sources.create("filtered", integration="langfuse-filtered", filters={"tag": "prod"})
         self.assertEqual(bad.exception.code, "source_filter_unsupported")
 
         source = client.datasets.create("filtered").add_source(
-            provider=sources.Langfuse(host=url, secret="langfuse-filtered", filters={"version": "v42", "tags": ["prod"]}),
+            provider=sources.Langfuse(integration="langfuse-filtered", filters={"version": "v42", "tags": ["prod"]}),
             max_records_per_sync=2,
         )
         self.assertEqual(source.filters, {"version": ["v42"], "tags": ["prod"]})
@@ -197,27 +202,27 @@ class LangfuseSyncLiveTests(_SourcesLive):
         self.assertEqual(source.sync(full=True).wait(timeout=120).status, "completed")
         self.assertEqual(sorted(self.records(client, "filtered")), ["trace-11"])
         source.delete()
-        client.secrets.delete("langfuse-filtered")
+        client.integrations.delete("langfuse-filtered")
 
     def test_typed_errors(self) -> None:
         client = Grad()
         with self.assertRaises(grad.ValidationError) as unsupported:
-            client.sources.create("errors", {"kind": "helicone", "secret": "x"})
+            client.sources.create("errors", {"kind": "helicone"})
         self.assertEqual(unsupported.exception.code, "source_provider_unsupported")
         with self.assertRaises(grad.FeatureUnavailableError) as cloud_only:
             client.sources.create("errors", sources.Gradiated())
         self.assertEqual(cloud_only.exception.code, "source_unavailable")
         with self.assertRaises(grad.ValidationError) as missing:
-            client.sources.create("errors", sources.Langfuse(secret="no-such-secret"))
-        self.assertEqual(missing.exception.code, "secret_not_found")
-        client.secrets.set("bt", "key")
+            client.sources.create("errors", integration="no-such-integration")
+        self.assertEqual(missing.exception.code, "integration_not_found")
+        client.integrations.create("braintrust", name="bt", credentials={"api_key": "fake-braintrust-key"})
         with self.assertRaises(grad.ValidationError) as project:
-            client.sources.create("errors", sources.Braintrust(secret="bt"))
+            client.sources.create("errors", sources.Braintrust(integration="bt"))
         self.assertEqual(project.exception.code, "source_project_required")
         with self.assertRaises(grad.ValidationError) as cron:
-            client.sources.create("errors", sources.Braintrust(secret="bt", project="p"), schedule="every hour")
+            client.sources.create("errors", sources.Braintrust(integration="bt", project="p"), schedule="every hour")
         self.assertEqual(cron.exception.code, "invalid_schedule")
-        scheduled = client.sources.create("errors", sources.Braintrust(secret="bt", project="p"), schedule="*/15 * * * *")
+        scheduled = client.sources.create("errors", sources.Braintrust(integration="bt", project="p"), schedule="*/15 * * * *")
         self.assertIsNotNone(scheduled.next_sync_at)
 
 

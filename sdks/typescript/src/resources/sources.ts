@@ -1,41 +1,16 @@
-import type {
-  Secret as SecretData,
-  Source as SourceData,
-  SourceProvider as SourceProviderData,
-} from "../generated/models.js";
+import type { Source as SourceData, SourceProvider as SourceProviderData } from "../generated/models.js";
 import type { RequestOptions } from "../transport.js";
 import type { Core } from "../core.js";
 import { GradUsageError } from "../errors.js";
 import { Paginator } from "../pagination.js";
 import { Pending } from "../pending.js";
 import { datasetName, ImportJob, type DatasetRef, type PendingImport } from "./datasets.js";
+import { integrationName, type IntegrationLike } from "./integrations.js";
 
-/** A workspace secret: its name and metadata, never its value. Pass it as `secret`. */
-export interface SecretRef extends SecretData {}
-export class SecretRef {
-  constructor(data: SecretData) {
-    Object.assign(this, data);
-  }
-
-  toString(): string {
-    return this.name;
-  }
-}
-
-/** A secret reference (`await grad.secrets.get(name)`) or a secret name. */
-export type SecretLike = SecretRef | { name: string } | string;
-
-export const secretName = (secret: SecretLike): string => {
-  const name = typeof secret === "string" ? secret : secret?.name;
-  if (typeof name !== "string" || name === "") {
-    throw new GradUsageError("secret must be a SecretRef from grad.secrets.get(...) or a secret name.", "invalid_secret");
-  }
-  return name;
-};
-
+/** What every provider factory takes; the host and credentials live on the integration. */
 export interface ProviderOptions {
-  host?: string;
-  secret?: SecretLike;
+  /** The integration to read through (default: the workspace's only one of this provider). */
+  integration?: IntegrationLike;
   project?: string;
   filters?: Record<string, unknown>;
 }
@@ -51,18 +26,18 @@ export type SourceProvider = SourceProviderData;
 
 const provider = (kind: string, options: ProviderOptions = {}): SourceProvider => ({
   kind,
-  ...(options.host !== undefined ? { host: options.host } : {}),
-  ...(options.secret !== undefined ? { secret: secretName(options.secret) } : {}),
+  ...(options.integration !== undefined ? { integration: integrationName(options.integration) } : {}),
   ...(options.project !== undefined ? { project: options.project } : {}),
   ...(options.filters !== undefined && Object.keys(options.filters).length > 0 ? { filters: options.filters } : {}),
 });
 
 /**
- * Observability providers a dataset can sync from:
- * `dataset.addSource({ provider: sources.langfuse({ host, secret }), schedule: "*\/15 * * * *" })`.
+ * Observability providers a dataset can sync from, when you pick by provider rather than by
+ * integration: `dataset.addSource({ provider: sources.langfuse({ filters }) })` uses the
+ * workspace's only Langfuse integration. Usually simpler: `dataset.addSource({ integration: "langfuse" })`.
  */
 export const sources = {
-  /** Langfuse traces and scores; the secret is `PUBLIC_KEY:SECRET_KEY`. */
+  /** Langfuse traces and scores. */
   langfuse: (options?: ProviderOptions): SourceProvider => provider("langfuse", options),
   /** LangSmith runs and feedback, including corrections. */
   langsmith: (options?: ProviderOptions): SourceProvider => provider("langsmith", options),
@@ -70,9 +45,9 @@ export const sources = {
   braintrust: (options?: ProviderOptions): SourceProvider => provider("braintrust", options),
   /** PostHog LLM events and survey feedback (`project` is the numeric project id). */
   posthog: (options?: ProviderOptions): SourceProvider => provider("posthog", options),
-  /** Arize Phoenix spans and annotations (`host` is required). */
+  /** Arize Phoenix spans and annotations. */
   phoenix: (options?: ProviderOptions): SourceProvider => provider("phoenix", options),
-  /** Gradiated Cloud gateway traces and feedback (Cloud only; no host or secret). */
+  /** Gradiated Cloud gateway traces and feedback (Cloud only; no integration). */
   gradiated: (options: GradiatedOptions = {}): SourceProvider => {
     const filters: Record<string, unknown> = { ...(options.filters ?? {}) };
     for (const key of ["models", "tasks", "versions"] as const) {
@@ -97,11 +72,20 @@ export interface SourceLimits {
 
 export interface AddSourceOptions extends RequestOptions, SourceLimits {
   /**
-   * The provider; its `filters` narrow what is synced (every provider takes `tags`,
-   * `environment`, `model`, `version`, `release`, `name`, `user_id`, `session_id`, `metadata`,
-   * `from`/`to`, `has_feedback` and `min_score`; other keys are a 422 ValidationError).
+   * The integration to sync from (an Integration or its name); its provider, host and credentials
+   * apply. Optional with `provider`, and when the workspace has one integration of that provider.
    */
-  provider: SourceProvider;
+  integration?: IntegrationLike;
+  /** A provider factory (`sources.langfuse({...})`), when picking by provider instead of `integration`. */
+  provider?: SourceProvider;
+  /** The provider project (required for Braintrust and PostHog). */
+  project?: string;
+  /**
+   * Which traces to sync (every provider takes `tags`, `environment`, `model`, `version`,
+   * `release`, `name`, `user_id`, `session_id`, `metadata`, `from`/`to`, `has_feedback` and
+   * `min_score`; other keys are a 422 ValidationError). Merged over `provider.filters`.
+   */
+  filters?: Record<string, unknown>;
   /** Five-field UTC cron (fires at most once a minute); leave it out to sync only on request. */
   schedule?: string;
 }
@@ -117,7 +101,7 @@ export interface UpdateSourceOptions extends RequestOptions, SourceLimits {
  * An observability provider synced into a dataset; each sync adds a dataset version. A source
  * feeds exactly one dataset; a dataset can have several sources, and deleting the dataset deletes
  * them. `status` is `"paused"` after 10 failed syncs in a row (`pausedReason`, `lastError` say
- * why); `sync()` or a new value for its secret resumes it.
+ * why); `sync()` or rotating its integration's credentials (`grad.integrations.update`) resumes it.
  */
 export interface Source extends SourceData {}
 export class Source {
@@ -180,11 +164,38 @@ const syncSource = async (core: Core, id: string, options: { full?: boolean } & 
 const defined = <T extends object>(fields: T): Partial<T> =>
   Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined)) as Partial<T>;
 
+/** The wire `provider` of `addSource` options: the factory's, with `integration`, `project` and `filters` merged in. */
+export const sourceProvider = (options: {
+  integration?: IntegrationLike | undefined;
+  provider?: SourceProvider | undefined;
+  project?: string | undefined;
+  filters?: Record<string, unknown> | undefined;
+}): SourceProvider => {
+  const { integration, provider: base, project, filters } = options;
+  if (integration === undefined && base === undefined) {
+    throw new GradUsageError(
+      "addSource needs an integration (its name or Integration object) or a provider (sources.langfuse(), ...).",
+      "invalid_source",
+    );
+  }
+  const merged = { ...(base?.filters ?? {}), ...(filters ?? {}) };
+  return {
+    ...(base ?? {}),
+    ...(integration !== undefined ? { integration: integrationName(integration) } : {}),
+    ...(project !== undefined ? { project } : {}),
+    ...(Object.keys(merged).length > 0 ? { filters: merged } : {}),
+  };
+};
+
 export const addSource = async (core: Core, dataset: DatasetRef, options: AddSourceOptions): Promise<Source> => {
-  const { provider: body, schedule, sampleRate, maxRecordsPerSync, maxRecordsPerDay, versionInterval, ...request } = options;
+  const { integration, provider, project, filters, schedule, sampleRate, maxRecordsPerSync, maxRecordsPerDay, versionInterval, ...request } =
+    options;
   const data = await core.api.createDatasetSource(
     datasetName(dataset),
-    { provider: body, ...defined({ schedule, sampleRate, maxRecordsPerSync, maxRecordsPerDay, versionInterval }) },
+    {
+      provider: sourceProvider({ integration, provider, project, filters }),
+      ...defined({ schedule, sampleRate, maxRecordsPerSync, maxRecordsPerDay, versionInterval }),
+    },
     request,
   );
   return new Source(core, data);
@@ -195,55 +206,6 @@ const updateSource = async (core: Core, id: string, options: UpdateSourceOptions
   return core.api.updateSource(id, defined({ filters, schedule, sampleRate, maxRecordsPerSync, maxRecordsPerDay, versionInterval }), request);
 };
 
-export class SecretsResource {
-  private readonly core: Core;
-
-  constructor(core: Core) {
-    this.core = core;
-  }
-
-  /**
-   * Creates or replaces a secret. The value is encrypted at rest and never returned.
-   * `allowedHosts` are the only hosts the server sends it to (a source's host,
-   * huggingface.co for HF imports, a logger's host); leave it out for the public
-   * provider hosts. A secret for a self-hosted tool must name its host.
-   */
-  async set(
-    name: string,
-    value: string,
-    options: { allowedHosts?: readonly string[] } & RequestOptions = {},
-  ): Promise<SecretRef> {
-    if (typeof value !== "string" || value === "") {
-      throw new GradUsageError("A secret value must be a non-empty string.", "invalid_secret");
-    }
-    const { allowedHosts, ...request } = options;
-    return new SecretRef(
-      await this.core.api.setSecret(
-        { name, value, ...(allowedHosts !== undefined ? { allowedHosts: [...allowedHosts] } : {}) },
-        request,
-      ),
-    );
-  }
-
-  /** A reference to pass as `secret` (checks that it exists; never the value). */
-  async get(name: string, options?: RequestOptions): Promise<SecretRef> {
-    return new SecretRef(await this.core.api.getSecret(name, options));
-  }
-
-  list(options: { limit?: number } & RequestOptions = {}): Paginator<SecretRef> {
-    const { limit, ...request } = options;
-    return new Paginator(async (cursor) => {
-      const page = await this.core.api.listSecrets({ ...(limit !== undefined ? { limit } : {}), ...(cursor ? { cursor } : {}) }, request);
-      return { data: page.data.map((s) => new SecretRef(s)), nextCursor: page.nextCursor };
-    }, request.signal);
-  }
-
-  /** Deletes a secret (409 ConflictError while a source uses it). */
-  async delete(secret: SecretLike, options?: RequestOptions): Promise<void> {
-    await this.core.api.deleteSecret(secretName(secret), options);
-  }
-}
-
 export class SourcesResource {
   private readonly core: Core;
 
@@ -252,8 +214,8 @@ export class SourcesResource {
   }
 
   /**
-   * Connects `provider` to `dataset` (see also `dataset.addSource`). A source feeds one dataset;
-   * a dataset can have several sources.
+   * Connects an integration (or a provider) to `dataset` (see also `dataset.addSource`). A source
+   * feeds one dataset; a dataset can have several sources, and one integration can feed many.
    */
   create(dataset: DatasetRef, options: AddSourceOptions): Promise<Source> {
     return addSource(this.core, dataset, options);

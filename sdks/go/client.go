@@ -44,7 +44,7 @@ type Client struct {
 	Artifacts    *ArtifactsService
 	Evals        *EvalsService
 	Keys         *KeysService
-	Secrets      *SecretsService
+	Integrations *IntegrationsService
 	Sources      *SourcesService
 	Usage        *UsageService
 	// Media uploads and fetches content-addressed multimodal payloads (`med_...`).
@@ -361,7 +361,7 @@ func NewClient(opts ...Option) *Client {
 	c.Artifacts = &ArtifactsService{c: c}
 	c.Evals = &EvalsService{c: c}
 	c.Keys = &KeysService{c: c}
-	c.Secrets = &SecretsService{c: c}
+	c.Integrations = &IntegrationsService{c: c}
 	c.Sources = &SourcesService{c: c}
 	c.Usage = &UsageService{c: c}
 	c.Media = &MediaService{c: c}

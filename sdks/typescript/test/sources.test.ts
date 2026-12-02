@@ -1,71 +1,119 @@
 import { describe, expect, it } from "vitest";
 
-import { ConflictError, GradUsageError, ImportJob, SecretRef, Source, sources, ValidationError } from "../src/index.js";
+import { ConflictError, GradUsageError, ImportJob, Integration, Source, sources, ValidationError } from "../src/index.js";
 import { FakeServer, json, makeGrad, wire } from "./helpers.js";
 
-const parity = wire<{ responses: { source: Record<string, unknown>; secret: Record<string, unknown> } }>("sdk-parity.json");
+const parity = wire<{ responses: { source: Record<string, unknown>; integration: Record<string, unknown> } }>("sdk-parity.json");
 const SOURCE = parity.responses.source;
-const SECRET = parity.responses.secret;
+const INTEGRATION = parity.responses.integration;
+const USED_BY = INTEGRATION.used_by;
 const DATASET = { id: "ds_1", workspace_id: "ws", name: "support-prod", version: 2, record_count: 10, metadata: {}, created_at: "x", updated_at: "x" };
 const JOB = { id: "imp_7c1d", workspace_id: "ws", dataset: "support-prod", status: "completed", source: { kind: "provider" }, connector: "auto", attempt: 1, imported_count: 3, dropped_count: 0, detected_scores: [], drop_reasons: [], dataset_version: 3, error: null, created_at: "x", updated_at: "x" };
-const problem = (status: number, code: string) => json({ type: "about:blank", title: "t", status, detail: "d", code, request_id: "req_1" }, status);
+const problem = (status: number, code: string, extra: Record<string, unknown> = {}) =>
+  json({ type: "about:blank", title: "t", status, detail: "d", code, request_id: "req_1", ...extra }, status);
 
-describe("secrets", () => {
-  it("sets, gets, lists and deletes without ever reading a value back", async () => {
+describe("integrations", () => {
+  it("creates, tests, rotates, lists and deletes without ever reading credentials back", async () => {
+    const untested = { ...INTEGRATION, status: "untested", last_error: null, last_checked_at: null };
     const server = new FakeServer()
-      .on("POST", "/v1/secrets", json(SECRET))
-      .on("GET", "/v1/secrets/langfuse-prod", json(SECRET))
-      .on("GET", "/v1/secrets", json({ data: [SECRET], next_cursor: null }))
-      .on("DELETE", "/v1/secrets/langfuse-prod", new Response(null, { status: 204 }));
+      .on("POST", "/v1/integrations", json(untested, 201))
+      .on("POST", "/v1/integrations/langfuse-prod/test", json({ ...INTEGRATION, status: "ok", last_error: null }))
+      .on("PATCH", "/v1/integrations/langfuse-prod", json(untested))
+      .on("GET", "/v1/integrations/langfuse-prod", json(INTEGRATION))
+      .on("GET", "/v1/integrations", json({ data: [INTEGRATION], next_cursor: null }))
+      .on("DELETE", "/v1/integrations/langfuse-prod", new Response(null, { status: 204 }));
     const { grad } = makeGrad(server);
 
-    const ref = await grad.secrets.set("langfuse-prod", "pk:sk");
-    expect(ref).toBeInstanceOf(SecretRef);
-    expect(String(ref)).toBe("langfuse-prod");
-    expect(JSON.parse(server.calls[0]?.body ?? "{}")).toEqual({ name: "langfuse-prod", value: "pk:sk" });
-    expect((await grad.secrets.get("langfuse-prod")).name).toBe("langfuse-prod");
-    expect((await grad.secrets.list().all()).map((s) => s.name)).toEqual(["langfuse-prod"]);
-    await grad.secrets.delete(ref);
+    const lf = await grad.integrations.create({
+      provider: "langfuse",
+      name: "langfuse-prod",
+      host: "https://cloud.langfuse.com",
+      credentials: { publicKey: "pk-lf-fake", secretKey: "sk-lf-fake" },
+    });
+    expect(lf).toBeInstanceOf(Integration);
+    expect([String(lf), lf.provider, lf.status]).toEqual(["langfuse-prod", "langfuse", "untested"]);
+    expect(server.lastBody("POST", "/v1/integrations")).toEqual({
+      provider: "langfuse",
+      name: "langfuse-prod",
+      host: "https://cloud.langfuse.com",
+      credentials: { public_key: "pk-lf-fake", secret_key: "sk-lf-fake" },
+    });
+    expect(JSON.stringify(lf)).not.toContain("sk-lf-fake");
+
+    expect(await lf.test()).toBe(lf);
+    expect(lf.status).toBe("ok");
+
+    // Rotation sends only the fields given; the rest keep their value server-side.
+    await grad.integrations.update("langfuse-prod", { credentials: { secretKey: "sk-lf-new" } });
+    expect(server.lastBody("PATCH", "/v1/integrations/langfuse-prod")).toEqual({ credentials: { secret_key: "sk-lf-new" } });
+    await lf.update({ host: null });
+    expect(server.lastBody("PATCH", "/v1/integrations/langfuse-prod")).toEqual({ host: null });
+    expect(lf.status).toBe("untested");
+
+    const got = await grad.integrations.get(lf);
+    expect([got.usedBy.count, got.usedBy.sources[0]?.dataset, got.lastError]).toEqual([2, "support-prod", "langfuse: 401 Unauthorized"]);
+    expect(await (await grad.integrations.test("langfuse-prod")).status).toBe("ok");
+    await lf.refresh();
+    expect((await grad.integrations.list({ provider: "langfuse" }).all()).map((i) => i.name)).toEqual(["langfuse-prod"]);
+    expect(server.calls.at(-1)?.url.searchParams.get("provider")).toBe("langfuse");
+
+    await lf.delete();
+    await grad.integrations.delete({ name: "langfuse-prod" });
     expect(server.calls.at(-1)?.method).toBe("DELETE");
-    await expect(grad.secrets.set("x", "")).rejects.toBeInstanceOf(GradUsageError);
-    await expect(grad.secrets.delete("")).rejects.toBeInstanceOf(GradUsageError);
+    await expect(grad.integrations.delete("")).rejects.toBeInstanceOf(GradUsageError);
+    await expect(grad.integrations.get({ name: "" })).rejects.toBeInstanceOf(GradUsageError);
   });
 
-  it("maps typed errors", async () => {
-    const server = new FakeServer()
-      .on("POST", "/v1/secrets", problem(501, "secrets_unavailable"))
-      .on("DELETE", "/v1/secrets/used", problem(409, "secret_in_use"));
+  it("surfaces 409 integration_in_use with what uses it", async () => {
+    const server = new FakeServer().on("DELETE", "/v1/integrations/used", problem(409, "integration_in_use", { used_by: USED_BY }));
     const { grad } = makeGrad(server, { maxRetries: 0 });
-    await expect(grad.secrets.set("x", "y")).rejects.toMatchObject({ status: 501, code: "secrets_unavailable" });
-    await expect(grad.secrets.delete("used")).rejects.toBeInstanceOf(ConflictError);
+    const error = await grad.integrations.delete("used").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ConflictError);
+    expect((error as ConflictError).code).toBe("integration_in_use");
+    expect((error as ConflictError).usedBy?.sources.map((s) => s.id)).toEqual(["src_01J9X"]);
+    expect((error as ConflictError).usedBy?.count).toBe(2);
+    expect((error as ConflictError).integrations).toBeUndefined();
+  });
+
+  it("leaves the default to the server: omits integration, and surfaces ambiguous and missing defaults", async () => {
+    const server = new FakeServer()
+      .on("POST", "/v1/datasets/one/sources", json(SOURCE, 201))
+      .on("POST", "/v1/datasets/several/sources", problem(422, "integration_ambiguous", { integrations: ["langfuse", "langfuse-2"] }))
+      .on("POST", "/v1/datasets/none/sources", problem(422, "integration_required"));
+    const { grad } = makeGrad(server, { maxRetries: 0 });
+
+    await grad.sources.create("one", { provider: sources.langfuse() });
+    expect(server.lastBody("POST", "/v1/datasets/one/sources")).toEqual({ provider: { kind: "langfuse" } });
+
+    const ambiguous = await grad.sources.create("several", { provider: sources.langfuse() }).catch((e: unknown) => e);
+    expect(ambiguous).toBeInstanceOf(ValidationError);
+    expect((ambiguous as ValidationError).integrations).toEqual(["langfuse", "langfuse-2"]);
+    expect((ambiguous as ValidationError).usedBy).toBeUndefined();
+
+    await expect(grad.sources.create("none", { provider: sources.langfuse() })).rejects.toMatchObject({ status: 422, code: "integration_required" });
   });
 });
 
 describe("sources", () => {
   it("builds every provider body", () => {
-    const ref = new SecretRef({ name: "bt" } as never);
-    expect(sources.braintrust({ host: "https://api.braintrust.dev", secret: ref, project: "support-bot" })).toEqual({
-      kind: "braintrust",
-      host: "https://api.braintrust.dev",
-      secret: "bt",
-      project: "support-bot",
-    });
-    expect(sources.langsmith({ secret: "ls" })).toEqual({ kind: "langsmith", secret: "ls" });
-    expect(sources.posthog({ secret: "ph", project: "123", filters: { event: "$ai_generation" } }).filters).toEqual({ event: "$ai_generation" });
-    expect(sources.phoenix({ host: "http://phoenix:6006" })).toEqual({ kind: "phoenix", host: "http://phoenix:6006" });
+    const bt = new Integration(undefined as never, { name: "bt" } as never);
+    expect(sources.braintrust({ integration: bt, project: "support-bot" })).toEqual({ kind: "braintrust", integration: "bt", project: "support-bot" });
+    expect(sources.langsmith({ integration: "ls" })).toEqual({ kind: "langsmith", integration: "ls" });
+    expect(sources.posthog({ project: "123", filters: { event: "$ai_generation" } }).filters).toEqual({ event: "$ai_generation" });
+    expect(sources.phoenix()).toEqual({ kind: "phoenix" });
     expect(sources.langfuse()).toEqual({ kind: "langfuse" });
     expect(sources.gradiated({ models: ["a/m"], tasks: ["t"], versions: ["v1"], filters: { trainable_only: true } })).toEqual({
       kind: "gradiated",
       filters: { trainable_only: true, models: ["a/m"], tasks: ["t"], versions: ["v1"] },
     });
     expect(sources.gradiated()).toEqual({ kind: "gradiated" });
-    expect(() => sources.langfuse({ secret: { name: "" } })).toThrow(GradUsageError);
+    expect(() => sources.langfuse({ integration: { name: "" } })).toThrow(GradUsageError);
   });
 
-  it("adds a source through the dataset, syncs, waits, lists and removes it", async () => {
+  it("adds a source from an integration through the dataset, syncs, waits, lists and removes it", async () => {
     const server = new FakeServer()
       .on("GET", "/v1/datasets/support-prod", json(DATASET))
-      .on("GET", "/v1/secrets/langfuse-prod", json(SECRET))
+      .on("GET", "/v1/integrations/langfuse-prod", json(INTEGRATION))
       .on("POST", "/v1/datasets/support-prod/sources", json(SOURCE, 201))
       .on("POST", "/v1/sources/src_01J9X/sync", json({ ...JOB, status: "queued" }, 202))
       .on("GET", "/v1/imports/imp_7c1d", json(JOB))
@@ -76,16 +124,21 @@ describe("sources", () => {
 
     const dataset = await grad.datasets.get("support-prod");
     const source = await dataset.addSource({
-      provider: sources.langfuse({ host: "https://cloud.langfuse.com", secret: await grad.secrets.get("langfuse-prod") }),
+      integration: "langfuse-prod",
+      filters: { tags: ["prod"], has_feedback: true },
       schedule: "*/15 * * * *",
     });
     expect(source).toBeInstanceOf(Source);
-    expect(source.provider.kind).toBe("langfuse");
+    expect([source.provider.kind, source.provider.integration]).toEqual(["langfuse", "langfuse-prod"]);
     expect(source.lastSync?.datasetVersion).toBe(3);
     expect(JSON.parse(server.calls.at(-1)?.body ?? "{}")).toEqual({
-      provider: { kind: "langfuse", host: "https://cloud.langfuse.com", secret: "langfuse-prod" },
+      provider: { integration: "langfuse-prod", filters: { tags: ["prod"], has_feedback: true } },
       schedule: "*/15 * * * *",
     });
+
+    // An Integration object works too.
+    await dataset.addSource({ integration: await grad.integrations.get("langfuse-prod"), project: "p" });
+    expect(server.lastBody("POST", "/v1/datasets/support-prod/sources")).toEqual({ provider: { integration: "langfuse-prod", project: "p" } });
 
     const job = await source.sync();
     expect(job).toBeInstanceOf(ImportJob);
@@ -104,19 +157,25 @@ describe("sources", () => {
     expect(server.calls.at(-1)?.method).toBe("DELETE");
   });
 
-  it("sends sampling and caps, shows the effective filters, and updates a source", async () => {
+  it("needs an integration or a provider", async () => {
+    const { grad } = makeGrad(new FakeServer());
+    await expect(grad.sources.create("d", {})).rejects.toBeInstanceOf(GradUsageError);
+  });
+
+  it("sends sampling and caps, merges filters, shows the effective filters, and updates a source", async () => {
     const server = new FakeServer()
       .on("POST", "/v1/datasets/support-prod/sources", json(SOURCE, 201))
       .on("PATCH", "/v1/sources/src_01J9X", json({ ...SOURCE, sample_rate: 0.5, schedule: null }))
       .on("PATCH", "/v1/sources/bad", problem(422, "source_filter_unsupported"));
     const { grad } = makeGrad(server, { maxRetries: 0 });
     const source = await grad.sources.create("support-prod", {
-      provider: sources.langfuse({ secret: "lf", filters: { tags: ["prod"] } }),
+      provider: sources.langfuse({ integration: "lf", filters: { tags: ["prod"] } }),
+      filters: { min_score: 0.5 },
       sampleRate: 0.1,
       maxRecordsPerSync: 500,
     });
     expect(JSON.parse(server.calls.at(-1)?.body ?? "{}")).toEqual({
-      provider: { kind: "langfuse", secret: "lf", filters: { tags: ["prod"] } },
+      provider: { kind: "langfuse", integration: "lf", filters: { tags: ["prod"], min_score: 0.5 } },
       sample_rate: 0.1,
       max_records_per_sync: 500,
     });
@@ -137,16 +196,18 @@ describe("sources", () => {
     await expect(grad.sources.create("c", { provider: sources.gradiated() })).rejects.toMatchObject({ status: 501, code: "source_unavailable" });
   });
 
-  it("sends only the secret's name for a gated Hugging Face import", async () => {
+  it("sends the integration's name for a gated Hugging Face import, and nothing by default", async () => {
     const server = new FakeServer()
       .on("POST", "/v1/datasets", json(DATASET, 201))
       .on("POST", "/v1/datasets/gated/imports", json({ ...JOB, dataset: "gated" }, 202))
       .on("GET", "/v1/imports/imp_7c1d", json(JOB))
       .on("GET", "/v1/datasets/gated", json({ ...DATASET, name: "gated" }));
     const { grad } = makeGrad(server);
-    await grad.datasets.fromHf("org/gated", { name: "gated", prompt: "q", secret: new SecretRef({ name: "hf-token" } as never) });
-    const post = server.calls.find((c) => c.url.pathname === "/v1/datasets/gated/imports");
-    expect(JSON.parse(post?.body ?? "{}").source.secret).toBe("hf-token");
+    const hf = new Integration(undefined as never, { name: "hf" } as never);
+    await grad.datasets.fromHf("org/gated", { name: "gated", prompt: "q", integration: hf });
+    expect(server.lastBody("POST", "/v1/datasets/gated/imports")).toMatchObject({ source: { integration: "hf" } });
+    await grad.datasets.fromHf("org/gated", { name: "gated", prompt: "q" });
+    expect(server.lastBody("POST", "/v1/datasets/gated/imports")).not.toHaveProperty("source.integration");
   });
 });
 

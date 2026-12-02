@@ -228,19 +228,19 @@ describe("source schedules on a tick", () => {
     });
     const keyB = await t.mintKey("ws_b", ["admin"]);
     const add = async (token: string | undefined, dataset: string) => {
-      await t.json("/v1/secrets", {
-        body: { name: "lf", value: "pk-lf-a:sk-lf-b" },
+      await t.json("/v1/integrations", {
+        body: {
+          provider: "langfuse",
+          name: "lf",
+          credentials: { public_key: "pk-lf-a", secret_key: "sk-lf-b" },
+        },
         ...(token ? { token } : {}),
       });
       const res = await t.json<{ id: string }>(
         `/v1/datasets/${dataset}/sources`,
         {
           body: {
-            provider: {
-              kind: "langfuse",
-              host: "https://cloud.langfuse.com",
-              secret: "lf",
-            },
+            provider: { kind: "langfuse", integration: "lf" },
             schedule: "*/5 * * * *",
           },
           ...(token ? { token } : {}),
@@ -286,8 +286,12 @@ describe("many sources due in one cron minute", () => {
     t = await makeTestApp({
       secrets: createSecretsCipher({ key: randomBytes(32).toString("base64") }),
     });
-    await t.json("/v1/secrets", {
-      body: { name: "lf", value: "pk-lf-a:sk-lf-b" },
+    await t.json("/v1/integrations", {
+      body: {
+        provider: "langfuse",
+        name: "lf",
+        credentials: { public_key: "pk-lf-a", secret_key: "sk-lf-b" },
+      },
     });
     const n = 130;
     for (let i = 0; i < n; i += 10) {
@@ -295,11 +299,7 @@ describe("many sources due in one cron minute", () => {
         Array.from({ length: 10 }, (_, j) =>
           t.json(`/v1/datasets/traces-${i + j}/sources`, {
             body: {
-              provider: {
-                kind: "langfuse",
-                host: "https://cloud.langfuse.com",
-                secret: "lf",
-              },
+              provider: { kind: "langfuse", integration: "lf" },
               schedule: "0 * * * *",
             },
           }),
@@ -360,15 +360,15 @@ describe("a replica killed after the commit: the client's retry", () => {
       await twice(`/v1/runs/${run.id}/cancel`, { body: {} }),
     );
 
-    await t.json("/v1/secrets", {
-      body: { name: "lf", value: "pk-lf-a:sk-lf-b" },
+    await t.json("/v1/integrations", {
+      body: {
+        provider: "langfuse",
+        name: "lf",
+        credentials: { public_key: "pk-lf-a", secret_key: "sk-lf-b" },
+      },
     });
     const sourceBody = {
-      provider: {
-        kind: "langfuse",
-        host: "https://cloud.langfuse.com",
-        secret: "lf",
-      },
+      provider: { kind: "langfuse", integration: "lf" },
     };
     const sources = await twice("/v1/datasets/traces/sources", {
       body: sourceBody,
@@ -387,8 +387,8 @@ describe("a replica killed after the commit: the client's retry", () => {
       await twice(`/v1/sources/${sourceId}`, { method: "DELETE" }),
     );
     record(
-      "delete secret",
-      await twice("/v1/secrets/lf", { method: "DELETE" }),
+      "delete integration",
+      await twice("/v1/integrations/lf", { method: "DELETE" }),
     );
     const key = await t.json<{ key: { id: string } }>("/v1/keys", {
       body: { name: "ci-key", scopes: ["runs:read"] },
@@ -405,7 +405,7 @@ describe("a replica killed after the commit: the client's retry", () => {
       "create source (same key)": [201, 201],
       "sync source": [202, 202],
       "delete source": [204, 404],
-      "delete secret": [204, 404],
+      "delete integration": [204, 404],
       "revoke key": [200, 200],
     });
   });
@@ -454,18 +454,18 @@ describe("the maintenance tick on several replicas at once", () => {
     const worker = new FakeWorker(first);
     const run = await createSftRun(first);
     expect((await worker.claim())?.id).toBe(run.id);
-    await first.json("/v1/secrets", {
-      body: { name: "lf", value: "pk-lf-a:sk-lf-b" },
+    await first.json("/v1/integrations", {
+      body: {
+        provider: "langfuse",
+        name: "lf",
+        credentials: { public_key: "pk-lf-a", secret_key: "sk-lf-b" },
+      },
     });
     const source = await first.json<{ id: string }>(
       "/v1/datasets/traces/sources",
       {
         body: {
-          provider: {
-            kind: "langfuse",
-            host: "https://cloud.langfuse.com",
-            secret: "lf",
-          },
+          provider: { kind: "langfuse", integration: "lf" },
           schedule: "*/5 * * * *",
         },
       },

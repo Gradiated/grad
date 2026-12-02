@@ -322,6 +322,19 @@ class GradAPIError(GradError):
         """Seconds the server asked to wait before retrying (``Retry-After``), if it said."""
         return parse_retry_after(self.headers.get("retry-after"))
 
+    @property
+    def used_by(self) -> dict[str, Any] | None:
+        """409 ``integration_in_use``: what still uses the integration (``count``, ``sources``,
+        ``imports``, ``runs``)."""
+        value = self.body.get("used_by") if isinstance(self.body, Mapping) else None
+        return dict(value) if isinstance(value, Mapping) else None
+
+    @property
+    def integrations(self) -> list[str] | None:
+        """422 ``integration_ambiguous``: the integrations to choose from (pass one as ``integration=``)."""
+        value = self.body.get("integrations") if isinstance(self.body, Mapping) else None
+        return [v for v in value if isinstance(v, str)] if isinstance(value, list) else None
+
 
 GradApiError = GradAPIError
 """Backwards-compatible alias of :class:`GradAPIError`."""

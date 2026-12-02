@@ -45,10 +45,15 @@ describe("Cloud roles", () => {
       "sources:read",
     ]);
     expect(
-      scopesFor("member", ["runs:read", "secrets:write", "admin", "bogus"]),
+      scopesFor("member", [
+        "runs:read",
+        "integrations:write",
+        "admin",
+        "bogus",
+      ]),
     ).toEqual(["runs:read"]);
-    expect(scopesFor("admin", ["secrets:write", "runs:read"])).toEqual([
-      "secrets:write",
+    expect(scopesFor("admin", ["integrations:write", "runs:read"])).toEqual([
+      "integrations:write",
       "runs:read",
     ]);
   });
@@ -101,7 +106,7 @@ describe("Cloud auth: the auth_principals_v1 view, console JWTs, worker keys", (
     await cloud.addKey("grad_member_1", {
       workspace_id: WS,
       role: "member",
-      scopes: ["runs:write", "secrets:write"],
+      scopes: ["runs:write", "integrations:write"],
     });
     const a = auth();
 
@@ -374,10 +379,10 @@ describe("Cloud auth: the auth_principals_v1 view, console JWTs, worker keys", (
         (await t.json("/v1/runs", { token: cloud.consoleToken(WS, "member") }))
           .status,
       ).toBe(200);
-      const secret = await t.json("/v1/secrets", {
+      const integrations = await t.json("/v1/integrations", {
         token: "grad_member_http",
       });
-      expect(secret.status).toBe(403);
+      expect(integrations.status).toBe(403);
       expect((await t.json("/v1/runs", { token: "grad_nope" })).status).toBe(
         401,
       );

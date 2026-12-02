@@ -73,10 +73,12 @@ const problemBody = (
   title: string,
   detail: string,
   requestId: string,
+  extra?: Record<string, unknown>,
 ) => {
   metrics.httpErrors.inc({ code: CODE_RE.test(code) ? code : "other" });
 
   return {
+    ...extra,
     type: `https://gradiated.com/problems/${code}`,
     title,
     status,
@@ -116,9 +118,10 @@ export const problemResponse = (
   code: string,
   title: string,
   detail: string,
+  extra?: Record<string, unknown>,
 ): Response =>
   new Response(
-    JSON.stringify(problemBody(status, code, title, detail, requestId)),
+    JSON.stringify(problemBody(status, code, title, detail, requestId, extra)),
     {
       status,
       headers: {
@@ -150,6 +153,7 @@ export const errorResponse = (
       error.code,
       error.title,
       error.detail,
+      error.extra,
     );
     if (error.retryAfterS !== undefined) {
       res.headers.set("Retry-After", String(error.retryAfterS));
@@ -313,25 +317,6 @@ export const requireScope = (
   }
 
   return principal;
-};
-
-/**
- * A request that names workspace secrets (a source's key, an HF token, a run
- * logger's key) makes the server send their plaintext somewhere, so it needs
- * `secrets:read` (or admin) on top of the endpoint's own scope. Where the
- * value may go is bound separately, by the secret's allowed_hosts.
- */
-export const requireSecretUse = (
-  c: Context<AppEnv>,
-  names: ReadonlyArray<string | null | undefined>,
-): void => {
-  const named = names.filter((n): n is string => typeof n === "string");
-  if (named.length === 0 || hasScope(c.get("principal"), "secrets:read")) {
-    return;
-  }
-  throw insufficientScope(
-    `Using workspace secret '${named[0]}' needs the 'secrets:read' scope (or admin) as well.`,
-  );
 };
 
 /** Workspace id of a workspace-scoped caller (after a scope check). */

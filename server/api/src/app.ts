@@ -24,7 +24,7 @@ import {
 import { registerKeyRoutes } from "./routes/keys.js";
 import { registerMediaRoutes } from "./routes/media.js";
 import { registerRunRoutes } from "./routes/runs.js";
-import { registerSecretRoutes } from "./routes/secrets.js";
+import { registerIntegrationRoutes } from "./routes/integrations.js";
 import { registerSourceRoutes } from "./routes/sources.js";
 import { registerTrainerJobRoutes } from "./routes/trainer-jobs.js";
 import {
@@ -410,7 +410,7 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
   registerArtifactRoutes(app, services);
   registerUsageRoutes(app, services);
   registerEvalRoutes(app, services);
-  registerSecretRoutes(app, services);
+  registerIntegrationRoutes(app, services);
   registerSourceRoutes(app, services);
   registerMediaRoutes(app, services);
   registerTrainerRoutes(app, deps, services);

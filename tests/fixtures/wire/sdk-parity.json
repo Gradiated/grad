@@ -259,7 +259,7 @@
           "kind": "hf",
           "repo": "acme/support-lora",
           "revision": "v2",
-          "secret": "hf-token"
+          "integration": "hf"
         },
         "base_model": "test/tiny-qwen3",
         "format": "peft_lora",
@@ -338,27 +338,54 @@
       }
     },
     {
-      "case": "set_secret",
+      "case": "create_integration",
       "method": "POST",
-      "path": "/v1/secrets",
+      "path": "/v1/integrations",
       "idempotency_key": null,
       "body": {
+        "provider": "langfuse",
         "name": "langfuse-prod",
-        "value": "pk-lf-1:sk-lf-2"
+        "credentials": {
+          "public_key": "pk-lf-1",
+          "secret_key": "sk-lf-2"
+        }
       }
     },
     {
-      "case": "set_secret_hosts",
+      "case": "create_integration_host",
       "method": "POST",
-      "path": "/v1/secrets",
+      "path": "/v1/integrations",
       "idempotency_key": null,
       "body": {
-        "name": "langfuse-self",
-        "value": "pk-lf-1:sk-lf-2",
-        "allowed_hosts": [
-          "langfuse.internal:3000"
-        ]
+        "provider": "mlflow",
+        "name": "mlflow-internal",
+        "host": "https://mlflow.internal"
       }
+    },
+    {
+      "case": "update_integration",
+      "method": "PATCH",
+      "path": "/v1/integrations/langfuse-prod",
+      "idempotency_key": null,
+      "body": {
+        "credentials": {
+          "secret_key": "sk-lf-3"
+        }
+      }
+    },
+    {
+      "case": "test_integration",
+      "method": "POST",
+      "path": "/v1/integrations/langfuse-prod/test",
+      "idempotency_key": null,
+      "body": null
+    },
+    {
+      "case": "delete_integration",
+      "method": "DELETE",
+      "path": "/v1/integrations/langfuse-old",
+      "idempotency_key": null,
+      "body": null
     },
     {
       "case": "add_source",
@@ -367,9 +394,7 @@
       "idempotency_key": "parity-source-key",
       "body": {
         "provider": {
-          "kind": "langfuse",
-          "host": "https://cloud.langfuse.com",
-          "secret": "langfuse-prod"
+          "integration": "langfuse-prod"
         },
         "schedule": "*/15 * * * *"
       }
@@ -399,7 +424,6 @@
       "body": {
         "provider": {
           "kind": "langfuse",
-          "secret": "langfuse-prod",
           "filters": {
             "environment": [
               "production"
@@ -507,11 +531,10 @@
             {
               "kind": "wandb",
               "project": "support",
-              "secret": "wandb-key"
+              "integration": "wandb"
             },
             {
               "kind": "mlflow",
-              "tracking_uri": "https://mlflow.internal",
               "experiment": "sft"
             }
           ]
@@ -881,8 +904,7 @@
       "dataset": "support-prod",
       "provider": {
         "kind": "langfuse",
-        "host": "https://cloud.langfuse.com",
-        "secret": "langfuse-prod",
+        "integration": "langfuse-prod",
         "project": null,
         "filters": {
           "environment": [
@@ -899,7 +921,7 @@
       "pending_records": 120,
       "next_sync_at": null,
       "status": "paused",
-      "paused_reason": "10 syncs in a row failed. Fix the cause (often the provider key: 'grad secrets set NAME' resumes the source), or run 'grad sources sync src_01J9X' to resume it.",
+      "paused_reason": "10 syncs in a row failed. Fix the cause (often the provider key: 'grad integrations update NAME' resumes the source), or run 'grad sources sync src_01J9X' to resume it.",
       "last_error": "langfuse: 401 Unauthorized (auth failed for ***)",
       "last_error_at": "2026-11-27T14:00:03.000Z",
       "consecutive_failures": 10,
@@ -917,14 +939,33 @@
       "created_at": "2026-11-27T11:00:00.000Z",
       "updated_at": "2026-11-27T12:00:41.000Z"
     },
-    "secret": {
-      "name": "langfuse-prod",
+    "integration": {
+      "id": "int_0123456789abcdef01234567",
       "workspace_id": "ws_e2e",
-      "allowed_hosts": [
-        "cloud.langfuse.com"
-      ],
+      "name": "langfuse-prod",
+      "provider": "langfuse",
+      "host": "https://cloud.langfuse.com",
+      "status": "failing",
+      "last_error": "langfuse: 401 Unauthorized",
+      "last_checked_at": "2026-11-27T11:05:00.000Z",
+      "used_by": {
+        "count": 2,
+        "sources": [
+          {
+            "id": "src_01J9X",
+            "dataset": "support-prod"
+          }
+        ],
+        "imports": [],
+        "runs": [
+          {
+            "id": "run_015437ae0c01e09a573e4811",
+            "name": "support-sft"
+          }
+        ]
+      },
       "created_at": "2026-11-27T11:00:00.000Z",
-      "updated_at": "2026-11-27T11:00:00.000Z"
+      "updated_at": "2026-11-27T11:05:00.000Z"
     },
     "usage_page": {
       "data": [
@@ -1585,7 +1626,7 @@
     "scoring.scored_dataset_version": 2,
     "source.id": "src_01J9X",
     "source.provider.kind": "langfuse",
-    "source.provider.secret": "langfuse-prod",
+    "source.provider.integration": "langfuse-prod",
     "source.schedule": "*/15 * * * *",
     "source.sample_rate": 0.1,
     "source.max_records_per_day": 100000,
@@ -1596,8 +1637,12 @@
     "source.status": "paused",
     "source.consecutive_failures": 10,
     "source.last_error": "langfuse: 401 Unauthorized (auth failed for ***)",
-    "secret.name": "langfuse-prod",
-    "secret.allowed_hosts[0]": "cloud.langfuse.com",
+    "integration.name": "langfuse-prod",
+    "integration.provider": "langfuse",
+    "integration.host": "https://cloud.langfuse.com",
+    "integration.status": "failing",
+    "integration.used_by.count": 2,
+    "integration.used_by.sources[0].dataset": "support-prod",
     "usage[0].kind": "training",
     "usage[0].tokens_through": 84,
     "usage[0].cost_usd": 8.4e-05,

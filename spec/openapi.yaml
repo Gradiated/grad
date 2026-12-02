@@ -142,6 +142,13 @@ components:
         request_id:
           type: string
           minLength: 1
+        used_by:
+          $ref: "#/components/schemas/IntegrationUsage"
+        integrations:
+          type: array
+          items:
+            type: string
+          description: "422 integration_ambiguous: the integrations to choose from (pass one as `integration`)."
       required:
         - type
         - title
@@ -149,6 +156,60 @@ components:
         - detail
         - code
         - request_id
+    IntegrationUsage:
+      type: object
+      properties:
+        count:
+          type: integer
+          minimum: 0
+          description: "Everything that uses the integration: sources, plus imports and runs that have not finished. At most 100
+            of each kind are listed."
+        sources:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+                minLength: 1
+              dataset:
+                type: string
+                minLength: 1
+            required:
+              - id
+              - dataset
+          description: Sources syncing through it.
+        imports:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+                minLength: 1
+            required:
+              - id
+          description: Queued or running HF imports.
+        runs:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+                minLength: 1
+              name:
+                type: string
+                minLength: 1
+            required:
+              - id
+              - name
+          description: Queued or running runs logging through it.
+      required:
+        - count
+        - sources
+        - imports
+        - runs
     WhoamiResponse:
       type: object
       properties:
@@ -254,8 +315,8 @@ components:
         - artifacts:read
         - artifacts:write
         - artifacts:pin
-        - secrets:read
-        - secrets:write
+        - integrations:read
+        - integrations:write
         - sources:read
         - sources:write
         - deployments:write
@@ -1420,13 +1481,14 @@ components:
               type: integer
               minimum: 1
               maximum: 10000000
-            secret:
+            integration:
               type: string
               minLength: 1
               maxLength: 64
               pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
-              description: Name of a workspace secret holding a Hugging Face token, for gated or private datasets. The worker receives
-                the token at claim time.
+              description: "A huggingface integration whose token reads gated or private datasets. Default: the workspace's only
+                huggingface integration; with none, public access."
+              example: langfuse
           required:
             - kind
             - repo
@@ -2159,16 +2221,13 @@ components:
               type: string
               minLength: 1
               maxLength: 128
-            host:
-              type: string
-              format: uri
-              description: W&B server (default https://api.wandb.ai).
-            secret:
+            integration:
               type: string
               minLength: 1
               maxLength: 64
               pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
-              description: Workspace secret holding the W&B API key.
+              description: "The wandb integration (API key and host). Default: the workspace's only wandb integration."
+              example: langfuse
             run_name:
               type: string
               minLength: 1
@@ -2177,7 +2236,6 @@ components:
           required:
             - kind
             - project
-            - secret
           additionalProperties: false
         - type: object
           properties:
@@ -2185,19 +2243,18 @@ components:
               type: string
               enum:
                 - mlflow
-            tracking_uri:
-              type: string
-              format: uri
             experiment:
               type: string
               minLength: 1
               maxLength: 256
-            secret:
+            integration:
               type: string
               minLength: 1
               maxLength: 64
               pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
-              description: Workspace secret holding a bearer token for the tracking server, if it needs one.
+              description: "The mlflow integration (tracking URI and optional token). Default: the workspace's only mlflow
+                integration."
+              example: langfuse
             run_name:
               type: string
               minLength: 1
@@ -2205,7 +2262,6 @@ components:
               description: "Tracker run name (default: the grad run name)."
           required:
             - kind
-            - tracking_uri
           additionalProperties: false
     PlanCostBreakdown:
       type: object
@@ -4618,8 +4674,8 @@ components:
           items:
             type: object
             additionalProperties: {}
-          description: "Train jobs: the run's recipe.loggers with each workspace secret resolved to `api_key`. A logger whose
-            secret is missing is left out (the plan warned)."
+          description: "Train jobs: the run's recipe.loggers with each integration resolved: `host` (W&B) or `tracking_uri`
+            (MLflow), and its key as `api_key`. A logger whose integration was deleted or can't be read is left out."
         eval:
           type:
             - object
@@ -5655,11 +5711,17 @@ components:
                 - string
                 - "null"
               description: "HF imports: the requested revision, then the pinned commit once imported."
+            integration:
+              type:
+                - string
+                - "null"
+              description: "HF imports: the huggingface integration used, if any."
           required:
             - kind
             - upload_id
             - repo
             - revision
+            - integration
         artifact_id:
           type:
             - string
@@ -6177,12 +6239,14 @@ components:
               maxLength: 128
               pattern: ^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._/-]*$
               description: Branch, tag or commit (default main). The import pins the commit it resolves.
-            secret:
+            integration:
               type: string
               minLength: 1
               maxLength: 64
               pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
-              description: Name of a workspace secret holding a Hugging Face token, for gated or private repos.
+              description: "A huggingface integration whose token reads gated or private repos. Default: the workspace's only
+                huggingface integration; with none, public access."
+              example: langfuse
           required:
             - kind
             - repo
@@ -6824,23 +6888,42 @@ components:
         - sample_scores
         - judge_model
         - record
-    Secret:
+    Integration:
       type: object
       properties:
+        id:
+          type: string
+          minLength: 1
+          description: Integration id (`int_` and 24 hex characters).
+        workspace_id:
+          type: string
+          minLength: 1
         name:
           type: string
           minLength: 1
           maxLength: 64
           pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
-          description: Lowercase letters, digits, '.', '_' and '-'; unique per workspace.
-        workspace_id:
+        provider:
+          $ref: "#/components/schemas/IntegrationProvider"
+        host:
           type: string
           minLength: 1
-        allowed_hosts:
-          type: array
-          items:
-            type: string
-          description: The hosts this secret may be sent to.
+          description: "Where its credentials go: the provider's base URL."
+        status:
+          $ref: "#/components/schemas/IntegrationStatus"
+        last_error:
+          type:
+            - string
+            - "null"
+          description: Why the last connection test failed (null otherwise).
+        last_checked_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: When the connection was last tested.
+        used_by:
+          $ref: "#/components/schemas/IntegrationUsage"
         created_at:
           type: string
           format: date-time
@@ -6848,43 +6931,112 @@ components:
           type: string
           format: date-time
       required:
-        - name
+        - id
         - workspace_id
-        - allowed_hosts
+        - name
+        - provider
+        - host
+        - status
+        - last_error
+        - last_checked_at
+        - used_by
         - created_at
         - updated_at
-      description: A workspace secret's metadata. The value is never returned.
-    SetSecretRequest:
+      description: A connection to a provider (Langfuse, Hugging Face, W&B, ...), used by sources, HF imports and training
+        loggers. Its credentials are write-only.
+    IntegrationProvider:
+      type: string
+      enum:
+        - langfuse
+        - langsmith
+        - braintrust
+        - posthog
+        - phoenix
+        - huggingface
+        - wandb
+        - mlflow
+    IntegrationStatus:
+      type: string
+      enum:
+        - ok
+        - failing
+        - untested
+      description: "`ok`: the last connection test passed. `failing`: it failed (`last_error` says why). `untested`: never
+        tested since it was created or changed."
+    CreateIntegrationRequest:
       type: object
       properties:
+        provider:
+          $ref: "#/components/schemas/IntegrationProvider"
         name:
           type: string
           minLength: 1
           maxLength: 64
           pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
-          description: Lowercase letters, digits, '.', '_' and '-'; unique per workspace.
-        value:
+          description: "Unique per workspace; how sources, imports and loggers refer to it. Default: the provider (`langfuse`),
+            then `langfuse-2`, `langfuse-3`, ..."
+          example: langfuse-prod
+        host:
+          type: string
+          maxLength: 2048
+          description: "The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com,
+            https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co,
+            https://api.wandb.ai. Required for phoenix (your Phoenix Cloud space URL or self-hosted Phoenix) and mlflow
+            (the tracking URI). Credentials are only ever sent to this host."
+          example: https://cloud.langfuse.com
+        credentials:
+          $ref: "#/components/schemas/IntegrationCredentials"
+      required:
+        - provider
+      additionalProperties: false
+    IntegrationCredentials:
+      type: object
+      properties:
+        public_key:
           type: string
           minLength: 1
-          description: "Write-only: stored encrypted and never returned by any endpoint."
-        allowed_hosts:
-          type: array
-          items:
-            type: string
-            minLength: 1
-            maxLength: 260
-          maxItems: 32
-          description: "Hosts (`host[:port]`, or URLs) this secret may be sent to: a source's host, huggingface.co for HF imports,
-            a logger's host. Default: the public hosts of the supported providers (cloud.langfuse.com,
-            us.cloud.langfuse.com, api.smith.langchain.com, eu.api.smith.langchain.com, api.braintrust.dev,
-            us.posthog.com, eu.posthog.com, app.phoenix.arize.com, huggingface.co, api.wandb.ai). A secret for a
-            self-hosted tool must name its host. Replacing a secret replaces its hosts."
-          example:
-            - langfuse.internal.example.com
-      required:
-        - name
-        - value
+          description: Langfuse public key (`pk-lf-...`).
+        secret_key:
+          type: string
+          minLength: 1
+          description: Langfuse secret key (`sk-lf-...`).
+        api_key:
+          type: string
+          minLength: 1
+          description: LangSmith, Braintrust or W&B API key; Phoenix API key (optional).
+        personal_api_key:
+          type: string
+          minLength: 1
+          description: PostHog personal API key (`phx_...`).
+        token:
+          type: string
+          minLength: 1
+          description: Hugging Face access token; MLflow tracking-server bearer token (optional).
       additionalProperties: false
+      description: "Write-only: stored encrypted and never returned. Each provider takes its own fields: langfuse `public_key`
+        + `secret_key`; langsmith, braintrust and wandb `api_key`; posthog `personal_api_key`; phoenix `api_key`
+        (optional); huggingface `token`; mlflow `token` (optional). Any other field is 422
+        integration_credentials_invalid."
+    UpdateIntegrationRequest:
+      type: object
+      properties:
+        host:
+          type:
+            - string
+            - "null"
+          maxLength: 2048
+          description: "The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com,
+            https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co,
+            https://api.wandb.ai. Required for phoenix (your Phoenix Cloud space URL or self-hosted Phoenix) and mlflow
+            (the tracking URI). Credentials are only ever sent to this host. Null resets it to the provider's public
+            host. Changing the host of an integration that holds credentials needs every credential again, in this
+            request."
+        credentials:
+          $ref: "#/components/schemas/IntegrationCredentials"
+      additionalProperties: false
+      description: Changes the host or rotates credentials; the status returns to `untested`. Credential fields left out keep
+        their value (send only `secret_key` to rotate a Langfuse secret key). Rotating resumes every paused source that
+        uses the integration.
     Source:
       type: object
       properties:
@@ -6913,14 +7065,11 @@ components:
                 - posthog
                 - phoenix
                 - gradiated
-            host:
+            integration:
               type:
                 - string
                 - "null"
-            secret:
-              type:
-                - string
-                - "null"
+              description: The integration it reads through (null for 'gradiated').
             project:
               type:
                 - string
@@ -6931,8 +7080,7 @@ components:
               description: "The effective filters: validated, with single values as lists."
           required:
             - kind
-            - host
-            - secret
+            - integration
             - project
             - filters
         schedule:
@@ -6977,8 +7125,8 @@ components:
           enum:
             - active
             - paused
-          description: "`paused` after 10 consecutive failed syncs: the schedule stops firing. A manual sync, or setting a new
-            value for the source's secret, resumes it."
+          description: "`paused` after 10 consecutive failed syncs: the schedule stops firing. A manual sync, or rotating its
+            integration's credentials, resumes it."
         paused_reason:
           type:
             - string
@@ -7140,23 +7288,18 @@ components:
           minLength: 1
           maxLength: 40
           description: One of langfuse, langsmith, braintrust, posthog, phoenix, gradiated; anything else is 422
-            source_provider_unsupported.
+            source_provider_unsupported. Optional with `integration` (the integration's provider); one of the two is
+            required.
           example: langfuse
-        host:
-          type:
-            - string
-            - "null"
-          maxLength: 2048
-          format: uri
-          description: The provider's API host (https). Optional for providers with one public host; not used by 'gradiated'.
-        secret:
-          type:
-            - string
-            - "null"
+        integration:
+          type: string
           minLength: 1
           maxLength: 64
           pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
-          description: Name of the workspace secret holding the provider key. Not used by 'gradiated'.
+          description: Name of the integration to read through (its host and credentials). Optional when the workspace has exactly
+            one integration of this provider; with several, 422 integration_ambiguous lists them. Not used by
+            'gradiated'.
+          example: langfuse
         project:
           type:
             - string
@@ -7181,8 +7324,6 @@ components:
               - prod
             environment: production
             min_score: 0.5
-      required:
-        - kind
       additionalProperties: false
     UpdateSourceRequest:
       type: object
@@ -15106,12 +15247,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
-  /v1/secrets:
+  /v1/integrations:
     post:
-      operationId: setSecret
-      summary: Create or replace a workspace secret (the value is write-only)
+      operationId: createIntegration
+      summary: Connect a provider (credentials are write-only)
       tags: &a7
-        - Secrets
+        - Integrations
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
@@ -15119,14 +15260,14 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/SetSecretRequest"
+              $ref: "#/components/schemas/CreateIntegrationRequest"
       responses:
-        "200":
-          description: The secret's metadata (never the value).
+        "201":
+          description: The new integration (untested).
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Secret"
+                $ref: "#/components/schemas/Integration"
         "400":
           description: Malformed request.
           content:
@@ -15182,8 +15323,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
     get:
-      operationId: listSecrets
-      summary: List workspace secrets (names and metadata only)
+      operationId: listIntegrations
+      summary: List integrations
       tags: *a7
       parameters:
         - schema:
@@ -15203,9 +15344,23 @@ paths:
           required: false
           name: cursor
           in: query
+        - schema:
+            type: string
+            enum:
+              - langfuse
+              - langsmith
+              - braintrust
+              - posthog
+              - phoenix
+              - huggingface
+              - wandb
+              - mlflow
+          required: false
+          name: provider
+          in: query
       responses:
         "200":
-          description: Secrets.
+          description: Integrations.
           content:
             application/json:
               schema:
@@ -15214,7 +15369,7 @@ paths:
                   data:
                     type: array
                     items:
-                      $ref: "#/components/schemas/Secret"
+                      $ref: "#/components/schemas/Integration"
                   next_cursor:
                     type:
                       - string
@@ -15271,10 +15426,10 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
-  /v1/secrets/{name}:
+  /v1/integrations/{name}:
     get:
-      operationId: getSecret
-      summary: Get a secret's metadata (never the value)
+      operationId: getIntegration
+      summary: Get an integration (never its credentials)
       tags: *a7
       parameters:
         - schema:
@@ -15282,18 +15437,16 @@ paths:
             minLength: 1
             maxLength: 64
             pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
-            description: Lowercase letters, digits, '.', '_' and '-'; unique per workspace.
           required: true
-          description: Lowercase letters, digits, '.', '_' and '-'; unique per workspace.
           name: name
           in: path
       responses:
         "200":
-          description: Secret metadata.
+          description: The integration.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Secret"
+                $ref: "#/components/schemas/Integration"
         "400":
           description: Malformed request.
           content:
@@ -15342,9 +15495,9 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
-    delete:
-      operationId: deleteSecret
-      summary: Delete a secret (409 while a source uses it)
+    patch:
+      operationId: updateIntegration
+      summary: Rotate credentials or change the host (resumes paused sources that use it)
       tags: *a7
       parameters:
         - schema:
@@ -15352,9 +15505,87 @@ paths:
             minLength: 1
             maxLength: 64
             pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
-            description: Lowercase letters, digits, '.', '_' and '-'; unique per workspace.
           required: true
-          description: Lowercase letters, digits, '.', '_' and '-'; unique per workspace.
+          name: name
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateIntegrationRequest"
+      responses:
+        "200":
+          description: The updated integration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Integration"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "501":
+          description: Capability not configured on this server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    delete:
+      operationId: deleteIntegration
+      summary: Delete an integration (409 integration_in_use, with `used_by`, while anything uses it)
+      tags: *a7
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+            pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
+          required: true
           name: name
           in: path
       responses:
@@ -15398,6 +15629,82 @@ paths:
                 $ref: "#/components/schemas/Problem"
         "500":
           description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/integrations/{name}/test:
+    post:
+      operationId: testIntegration
+      summary: "Test the connection: one cheap authenticated call to the provider; updates status"
+      tags: *a7
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+            pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
+          required: true
+          name: name
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: The integration with the test's status (`ok` or `failing`, and `last_error`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Integration"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "501":
+          description: Capability not configured on this server.
           content:
             application/problem+json:
               schema:

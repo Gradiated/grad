@@ -7,22 +7,19 @@ import { isArtifactRef } from "../continued-training.js";
 import {
   PlanEvalRequestSchema,
   type CheckpointEvalSpec,
+  type LoggerSpec,
   type PlanRunRequest,
   type PlanRunResponse,
 } from "../contracts.js";
 import type { AppDependencies } from "../deps.js";
 import { invalid, unavailable } from "../errors.js";
 import { planRun } from "../planner.js";
-import {
-  assertSafeExternalUrl,
-  assertSecretHost,
-  loggerUrl,
-} from "../secret-hosts.js";
 import type { RunRecord } from "../store/types.js";
 import { toPublicArtifact } from "./artifacts.js";
 import type { DatasetService } from "./datasets.js";
 import { assertNonEmptyPlan, planEvalRequest } from "./evals/planner.js";
 import type { EvalService } from "./evals/service.js";
+import type { IntegrationService } from "./integrations.js";
 import { labelingEvalRequest, toLabelingPlan } from "./router-labels.js";
 
 /**
@@ -58,10 +55,14 @@ const PLAN_SAMPLE_RECORDS = 100_000;
 
 export const createRunPlanner = (
   deps: AppDependencies,
-  collaborators: { datasets: DatasetService; evals: EvalService },
+  collaborators: {
+    datasets: DatasetService;
+    evals: EvalService;
+    integrations: IntegrationService;
+  },
 ) => {
   const { store, catalog, clock } = deps;
-  const { datasets, evals } = collaborators;
+  const { datasets, evals, integrations } = collaborators;
 
   const planFor = async (workspaceId: string, request: PlanRunRequest) => {
     const resolved = await datasets.resolve(workspaceId, request.dataset);
@@ -107,8 +108,7 @@ export const createRunPlanner = (
     const cpuOnly = await cpuOnlyWarning(plan);
     if (cpuOnly) plan.warnings.push(cpuOnly);
     if (request.recipe.loggers) {
-      plan.resolved_config.loggers = request.recipe.loggers;
-      plan.warnings.push(...(await loggerWarnings(workspaceId, request)));
+      plan.resolved_config.loggers = await resolveLoggers(workspaceId, request);
     }
 
     return { plan, dataset: resolved.dataset, labelRequest };
@@ -211,41 +211,31 @@ export const createRunPlanner = (
   };
 
   /**
-   * Plan warnings for loggers whose secret this server can't read; 422
-   * secret_host_not_allowed for a secret that may not go to the logger's host.
+   * recipe.loggers with their integration pinned: the one each names, else
+   * the workspace's only one of its kind (422 with none or several).
    */
-  const loggerWarnings = async (
+  const resolveLoggers = async (
     workspaceId: string,
     request: PlanRunRequest,
-  ): Promise<string[]> => {
-    const warnings: string[] = [];
+  ) => {
+    const out: Array<LoggerSpec & { integration_id: string }> = [];
     for (const logger of request.recipe.loggers ?? []) {
-      const url = loggerUrl(logger);
-      const urlOptions = { blockPrivate: deps.settings.blockPrivateUrls };
-      assertSafeExternalUrl(
-        url,
-        "logger_url_invalid",
-        `Logger '${logger.kind}' URL`,
-        urlOptions,
+      const integration = await integrations.pick(
+        workspaceId,
+        logger.kind,
+        logger.integration,
+        { required: true, use: `${logger.kind} logger` },
       );
-      if (logger.secret === undefined) continue;
-      const secret = deps.secrets
-        ? await store.secrets.get(workspaceId, logger.secret)
-        : null;
-      if (!deps.secrets) {
-        warnings.push(
-          `Logger '${logger.kind}' needs secret '${logger.secret}', but workspace secrets are not configured (GRAD_SECRETS_KEY); the run trains without it.`,
-        );
-      } else if (!secret) {
-        warnings.push(
-          `Logger '${logger.kind}': no secret named '${logger.secret}' (store it with 'grad secrets set ${logger.secret}'); the run trains without it.`,
-        );
-      } else {
-        assertSecretHost(secret, url, `${logger.kind} logger`, urlOptions);
+      if (integration) {
+        out.push({
+          ...logger,
+          integration: integration.name,
+          integration_id: integration.id,
+        });
       }
     }
 
-    return warnings;
+    return out;
   };
 
   return planFor;

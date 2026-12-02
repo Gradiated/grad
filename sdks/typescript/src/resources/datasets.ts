@@ -18,7 +18,8 @@ import { Pending } from "../pending.js";
 import { pollUntil, type WaitOptions } from "../polling.js";
 import { toRubric, type RubricInput } from "../rubrics.js";
 import { DatasetScoring, type PendingScoring } from "./evals.js";
-import { addSource, secretName, type AddSourceOptions, type SecretLike, type Source } from "./sources.js";
+import { integrationName, type IntegrationLike } from "./integrations.js";
+import { addSource, type AddSourceOptions, type Source } from "./sources.js";
 
 export type DatasetRef = string | { name: string };
 export const datasetName = (ref: DatasetRef): string => (typeof ref === "string" ? ref : ref.name);
@@ -54,8 +55,11 @@ export interface FromHfOptions extends WaitOptions {
   metadataColumns?: Record<string, string>;
   /** Preserve all unmapped HF columns in each record's `metadata`. */
   keepExtraMetadata?: boolean;
-  /** Workspace secret with a Hugging Face token, for gated or private datasets. */
-  secret?: SecretLike;
+  /**
+   * A Hugging Face integration whose token reads gated or private datasets (default: the
+   * workspace's only one; with none, public access).
+   */
+  integration?: IntegrationLike;
 }
 
 export interface PushOptions extends RequestOptions {
@@ -181,7 +185,7 @@ export class Dataset {
     }, request.signal);
   }
 
-  /** Connects an observability provider: `dataset.addSource({ provider: sources.langfuse({...}) })`. */
+  /** Syncs traces from an integration: `dataset.addSource({ integration: "langfuse", schedule: "*\/15 * * * *" })`. */
   addSource(options: AddSourceOptions): Promise<Source> {
     return addSource(this.#core, this.name, options);
   }
@@ -437,7 +441,7 @@ const importHf = async (core: Core, name: string, repo: string, options: Omit<Fr
       ...(Object.keys(columns).length > 0 ? { columns } : {}),
       ...(options.metadataColumns && Object.keys(options.metadataColumns).length > 0 ? { metadataColumns: options.metadataColumns } : {}),
       ...(options.keepExtraMetadata ? { keepExtraMetadata: true } : {}),
-      ...(options.secret !== undefined ? { secret: secretName(options.secret) } : {}),
+      ...(options.integration !== undefined ? { integration: integrationName(options.integration) } : {}),
     },
     ...(options.connector !== undefined ? { connector: options.connector } : {}),
   });

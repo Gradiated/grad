@@ -183,16 +183,17 @@ type CheckpointEval struct {
 // Logger is an experiment tracker; build one with WandB or MLflow.
 type Logger = generated.LoggerSpec
 
-// WandB streams metrics to Weights & Biases; secret names the workspace
-// secret holding the API key. entity may be empty.
-func WandB(project, secret, entity string) Logger {
-	return Logger{Kind: generated.LoggerSpecKind("wandb"), Project: &project, Secret: &secret, Entity: optString(entity)}
+// WandB streams metrics to Weights & Biases through a wandb integration (its API key and
+// host); integration "" uses the workspace's only one. entity may be empty.
+func WandB(project, integration, entity string) Logger {
+	return Logger{Kind: generated.LoggerSpecKind("wandb"), Project: &project, Integration: optString(integration), Entity: optString(entity)}
 }
 
-// MLflow streams metrics to an MLflow tracking server; secret (optional)
-// names a workspace secret with a bearer token.
-func MLflow(trackingURI, experiment, secret string) Logger {
-	return Logger{Kind: generated.LoggerSpecKind("mlflow"), TrackingURI: &trackingURI, Experiment: optString(experiment), Secret: optString(secret)}
+// MLflow streams metrics to an MLflow tracking server through an mlflow integration (its
+// tracking URI and optional token); integration "" uses the workspace's only one.
+// experiment may be empty.
+func MLflow(experiment, integration string) Logger {
+	return Logger{Kind: generated.LoggerSpecKind("mlflow"), Experiment: optString(experiment), Integration: optString(integration)}
 }
 
 func (e CheckpointEval) wire() (generated.RecipeEval, error) {

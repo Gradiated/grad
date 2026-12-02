@@ -129,11 +129,11 @@ describe("recipes", () => {
     const spec = await recipes
       .sft({
         evals: [{ name: "gsm8k-200", recordCount: 200 }, { dataset: { name: "holdout" }, rubric: new Judge({ name: "ok", model: "j/m" }), version: 2 }],
-        loggers: [loggers.mlflow({ trackingUri: "http://m", secret: "tok" })],
+        loggers: [loggers.mlflow({ integration: "mlflow" })],
       })
       .toSpec();
     expect(spec.evals).toEqual([{ dataset: "gsm8k-200" }, { dataset: "holdout", version: 2, rubric: [{ name: "ok", kind: "judge", model: "j/m" }] }]);
-    expect(spec.loggers).toEqual([{ kind: "mlflow", trackingUri: "http://m", secret: "tok" }]);
+    expect(spec.loggers).toEqual([{ kind: "mlflow", integration: "mlflow" }]);
     expect(() => recipes.sft({ evals: [{ dataset: "d", rubric: new Scorer("mine", { fn: () => 1 }) }] })).toThrow(GradUsageError);
   });
 

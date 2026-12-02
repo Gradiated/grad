@@ -8,103 +8,15 @@ import (
 	"github.com/Gradiated/grad/sdks/go/generated"
 )
 
-// SecretRef is a workspace secret's name and metadata, never its value. Pass it as Secret.
-type SecretRef struct {
-	generated.Secret
-}
-
-func (s *SecretRef) secretName() string {
-	if s == nil {
-		return ""
-	}
-	return s.Name
-}
-
-// SecretName refers to a workspace secret by name.
-type SecretName string
-
-func (n SecretName) secretName() string { return string(n) }
-
-// SecretLike is a *SecretRef (from client.Secrets.Get) or a SecretName.
-type SecretLike interface{ secretName() string }
-
-var errNoSecretValue = errors.New("grad: a secret value must be a non-empty string")
-
-// SecretsService stores provider keys and Hugging Face tokens. Values are write-only.
-type SecretsService struct{ c *Client }
-
-// Set creates or replaces a secret. The value is encrypted at rest and never returned.
-// allowedHosts are the only hosts the server sends it to (a source's host,
-// huggingface.co for HF imports, a logger's host); leave them out for the public
-// provider hosts. A secret for a self-hosted tool must name its host.
-func (s *SecretsService) Set(ctx context.Context, name, value string, allowedHosts ...string) (*SecretRef, error) {
-	if value == "" {
-		return nil, errNoSecretValue
-	}
-	api, err := s.c.api()
-	if err != nil {
-		return nil, err
-	}
-	secret, err := api.SetSecret(ctx, &generated.SetSecretRequest{Name: name, Value: value, AllowedHosts: allowedHosts})
-	if err != nil {
-		return nil, err
-	}
-	return &SecretRef{Secret: *secret}, nil
-}
-
-// Get returns a reference to pass as Secret (it checks that the secret exists).
-func (s *SecretsService) Get(ctx context.Context, name string) (*SecretRef, error) {
-	api, err := s.c.api()
-	if err != nil {
-		return nil, err
-	}
-	secret, err := api.GetSecret(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	return &SecretRef{Secret: *secret}, nil
-}
-
-// List iterates over secret names and metadata, newest first.
-func (s *SecretsService) List(ctx context.Context) iter.Seq2[*SecretRef, error] {
-	return paginate(ctx, func(ctx context.Context, cursor *string) ([]*SecretRef, *string, error) {
-		api, err := s.c.api()
-		if err != nil {
-			return nil, nil, err
-		}
-		page, err := api.ListSecrets(ctx, &generated.ListSecretsParams{Cursor: cursor})
-		if err != nil {
-			return nil, nil, err
-		}
-		out := make([]*SecretRef, len(page.Data))
-		for i := range page.Data {
-			out[i] = &SecretRef{Secret: page.Data[i]}
-		}
-		return out, page.NextCursor, nil
-	})
-}
-
-// Delete deletes a secret (*ConflictError while a source uses it).
-func (s *SecretsService) Delete(ctx context.Context, secret SecretLike) error {
-	api, err := s.c.api()
-	if err != nil {
-		return err
-	}
-	return api.DeleteSecret(ctx, secret.secretName())
-}
-
 // SourceProvider is an observability provider a dataset can sync from:
 // LangfuseSource, LangSmithSource, BraintrustSource, PostHogSource, PhoenixSource or GradiatedSource.
 type SourceProvider interface {
 	wire() generated.SourceProvider
 }
 
-// ProviderConfig is what every provider but gradiated takes.
+// ProviderConfig is what every provider but gradiated takes. The host and credentials live on
+// the integration (SourceParams.Integration).
 type ProviderConfig struct {
-	// Host is the provider API host (optional where the provider has one public host).
-	Host string
-	// Secret is the workspace secret holding the provider key.
-	Secret SecretLike
 	// Project is required for Braintrust (id or name) and PostHog (numeric id).
 	Project string
 	// Filters narrow what is synced. Every provider takes tags, environment, model, version,
@@ -114,10 +26,7 @@ type ProviderConfig struct {
 }
 
 func (p ProviderConfig) wire(kind string) generated.SourceProvider {
-	out := generated.SourceProvider{Kind: kind, Host: optString(p.Host), Project: optString(p.Project)}
-	if p.Secret != nil {
-		out.Secret = optString(p.Secret.secretName())
-	}
+	out := generated.SourceProvider{Kind: optString(kind), Project: optString(p.Project)}
 	if len(p.Filters) > 0 {
 		out.Filters = p.Filters
 	}
@@ -125,7 +34,7 @@ func (p ProviderConfig) wire(kind string) generated.SourceProvider {
 }
 
 type (
-	// LangfuseSource syncs Langfuse traces and scores; the secret is PUBLIC_KEY:SECRET_KEY.
+	// LangfuseSource syncs Langfuse traces and scores.
 	LangfuseSource ProviderConfig
 	// LangSmithSource syncs LangSmith runs and feedback, including corrections.
 	LangSmithSource ProviderConfig
@@ -133,7 +42,7 @@ type (
 	BraintrustSource ProviderConfig
 	// PostHogSource syncs PostHog LLM events and survey feedback.
 	PostHogSource ProviderConfig
-	// PhoenixSource syncs Arize Phoenix spans and annotations (Host is required).
+	// PhoenixSource syncs Arize Phoenix spans and annotations.
 	PhoenixSource ProviderConfig
 )
 
@@ -164,9 +73,18 @@ func (p GradiatedSource) wire() generated.SourceProvider {
 	return ProviderConfig{Filters: filters}.wire("gradiated")
 }
 
-// SourceParams configures a new source.
+// SourceParams configures a new source: an Integration, a Provider, or both.
 type SourceParams struct {
+	// Integration is the integration to read through (its host and credentials); its
+	// provider is the source's kind. Optional with a Provider when the workspace has exactly
+	// one integration of that provider (several: a *ValidationError integration_ambiguous,
+	// see IntegrationChoicesOf).
+	Integration IntegrationLike
+	// Provider is LangfuseSource{...}, GradiatedSource{...}, ...; optional with an Integration.
 	Provider SourceProvider
+	// Project and Filters, when set, override the Provider's (see ProviderConfig).
+	Project string
+	Filters map[string]any
 	// Schedule is a five-field UTC cron; empty syncs only on request.
 	Schedule string
 	// SampleRate in (0, 1] keeps that share of traces, chosen by a hash of the trace id (0: all).
@@ -236,7 +154,7 @@ func optPositive[T int | float64](v T) *T {
 // Source is an observability provider synced into a dataset; each sync adds a dataset version.
 // A source feeds exactly one dataset; a dataset can have several sources, and deleting the
 // dataset deletes them. Status is "paused" after 10 failed syncs in a row (PausedReason and
-// LastError say why); Sync or a new value for its secret resumes it.
+// LastError say why); Sync, or rotating its integration's credentials, resumes it.
 type Source struct {
 	generated.Source
 	c *Client
@@ -286,7 +204,7 @@ func (s *Source) Update(ctx context.Context, u SourceUpdate) error {
 	return nil
 }
 
-// AddSource connects an observability provider to this dataset.
+// AddSource connects an observability provider to this dataset through an integration.
 func (d *Dataset) AddSource(ctx context.Context, p SourceParams) (*Source, error) {
 	return d.c.Sources.Create(ctx, d, p)
 }
@@ -299,12 +217,29 @@ func (d *Dataset) Sources(ctx context.Context) iter.Seq2[*Source, error] {
 // SourcesService manages observability sources.
 type SourcesService struct{ c *Client }
 
-var errNoProvider = errors.New("grad: SourceParams.Provider is required (for example grad.LangfuseSource{...})")
+var errNoProvider = errors.New("grad: SourceParams needs an Integration (grad.IntegrationName(\"langfuse\")) or a Provider (grad.LangfuseSource{...})")
 
-// Create connects p.Provider to dataset (created if missing). A source feeds exactly one
-// dataset; a dataset can have several sources.
+func (p SourceParams) provider() generated.SourceProvider {
+	var out generated.SourceProvider
+	if p.Provider != nil {
+		out = p.Provider.wire()
+	}
+	if name := integrationRef(p.Integration); name != nil {
+		out.Integration = name
+	}
+	if p.Project != "" {
+		out.Project = &p.Project
+	}
+	if len(p.Filters) > 0 {
+		out.Filters = p.Filters
+	}
+	return out
+}
+
+// Create connects a provider to dataset (created if missing) through an integration. A
+// source feeds exactly one dataset; a dataset can have several sources.
 func (s *SourcesService) Create(ctx context.Context, dataset DatasetRef, p SourceParams) (*Source, error) {
-	if p.Provider == nil {
+	if p.Provider == nil && integrationRef(p.Integration) == nil {
 		return nil, errNoProvider
 	}
 	api, err := s.c.api()
@@ -313,7 +248,7 @@ func (s *SourcesService) Create(ctx context.Context, dataset DatasetRef, p Sourc
 	}
 	src, err := api.CreateDatasetSource(ctx, dataset.datasetName(),
 		&generated.CreateSourceRequest{
-			Provider:          p.Provider.wire(),
+			Provider:          p.provider(),
 			Schedule:          optString(p.Schedule),
 			SampleRate:        optPositive(p.SampleRate),
 			MaxRecordsPerSync: optPositive(p.MaxRecordsPerSync),

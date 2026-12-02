@@ -477,8 +477,9 @@ type HFOptions struct {
 	Tools, Query, Positive, Negatives, Scores, Label, ID, GroupID, SessionID                      string
 	// Connector forces a trace connector (default auto).
 	Connector string
-	// Secret holds a Hugging Face token for gated or private datasets.
-	Secret SecretLike
+	// Integration is the huggingface integration whose token reads gated or private datasets
+	// (default: the workspace's only one; with none, public access).
+	Integration IntegrationLike
 }
 
 func (o HFOptions) source(repo string) generated.ImportSource {
@@ -507,9 +508,7 @@ func (o HFOptions) source(repo string) generated.ImportSource {
 	if cols != (generated.HFColumnMapping{}) {
 		src.Columns = &cols
 	}
-	if o.Secret != nil {
-		src.Secret = optString(o.Secret.secretName())
-	}
+	src.Integration = integrationRef(o.Integration)
 	return src
 }
 

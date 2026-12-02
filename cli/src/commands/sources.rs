@@ -1,155 +1,13 @@
-//! `grad secrets` and `grad sources`.
+//! `grad sources`.
 
 use grad_sdk::{Client, Source, SourceOptions, SourceProvider, SourceUpdate, WaitOptions};
 use serde_json::{json, Value};
-use std::io::{IsTerminal, Read};
 use std::time::Duration;
 
 use super::data::print_import;
 use super::{more_hint, on_interrupt, page, Ctx};
-use crate::cli::{SecretsCmd, SourceLimitArgs, SourcesCmd};
+use crate::cli::{SourceLimitArgs, SourcesCmd};
 use crate::output::{when, CliError, CliResult};
-
-/// Secret values are small (the server caps them at 16 KiB).
-const MAX_SECRET_BYTES: u64 = 16 * 1024;
-
-/// The value piped on stdin with one trailing newline removed, or a no-echo
-/// prompt in a terminal. Never printed.
-fn read_secret(name: &str) -> CliResult<String> {
-    let stdin = std::io::stdin();
-    let value = if stdin.is_terminal() {
-        rpassword::prompt_password(format!("Value for secret {}: ", name)).map_err(|e| {
-            CliError::general("io_error", format!("could not read the value: {}", e))
-        })?
-    } else {
-        let mut raw = String::new();
-        stdin
-            .lock()
-            .take(MAX_SECRET_BYTES + 2)
-            .read_to_string(&mut raw)
-            .map_err(|e| CliError::general("io_error", format!("could not read stdin: {}", e)))?;
-        strip_one_newline(raw)
-    };
-    if value.is_empty() {
-        return Err(CliError::usage(format!(
-            "no value for secret '{}': pipe it on stdin, e.g. printf '%s' \"$VALUE\" | grad secrets set {}",
-            name, name
-        )));
-    }
-    if value.len() as u64 > MAX_SECRET_BYTES {
-        return Err(CliError::usage(format!(
-            "secret values are limited to {} bytes",
-            MAX_SECRET_BYTES
-        )));
-    }
-    Ok(value)
-}
-
-fn strip_one_newline(mut s: String) -> String {
-    if s.ends_with('\n') {
-        s.pop();
-        if s.ends_with('\r') {
-            s.pop();
-        }
-    }
-    s
-}
-
-fn wrap_hosts(hosts: &[String], max_width: usize) -> Vec<String> {
-    if hosts.is_empty() {
-        return vec!["-".into()];
-    }
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for host in hosts {
-        if current.is_empty() {
-            current.push_str(host);
-        } else if current.len() + 2 + host.len() <= max_width {
-            current.push_str(", ");
-            current.push_str(host);
-        } else {
-            lines.push(current);
-            current = host.clone();
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
-}
-
-pub async fn secrets(ctx: &Ctx, action: SecretsCmd) -> CliResult {
-    let out = &ctx.out;
-    match action {
-        SecretsCmd::Set {
-            name,
-            allowed_hosts,
-        } => {
-            let value = read_secret(&name)?;
-            let c = ctx.client().await?;
-            let s = if allowed_hosts.is_empty() {
-                c.secrets().set(&name, &value).await?
-            } else {
-                let hosts: Vec<&str> = allowed_hosts.iter().map(String::as_str).collect();
-                c.secrets().set_with_hosts(&name, &value, &hosts).await?
-            };
-            out.line(format!("✓ Saved secret {}", s.name));
-            out.line(format!(
-                "  Use it with: grad sources create PROVIDER --secret {} ...",
-                s.name
-            ));
-            out.done(&s)
-        }
-        SecretsCmd::Get { name } => {
-            let c = ctx.client().await?;
-            let s = c.secrets().get(name.as_str()).await?;
-            out.kv(&[
-                ("name", s.name.clone()),
-                ("allowed hosts", s.allowed_hosts.join(", ")),
-                ("created", when(&s.created_at)),
-                ("updated", when(&s.updated_at)),
-            ]);
-            out.done(&s)
-        }
-        SecretsCmd::List { page: p } => {
-            let c = ctx.client().await?;
-            let res = c.secrets().list(&page(&p)).await?;
-            let mut rows: Vec<Vec<String>> = Vec::new();
-            for s in &res.data {
-                let wrapped = wrap_hosts(&s.allowed_hosts, 56);
-                let created = when(&s.created_at);
-                let updated = when(&s.updated_at);
-                for (idx, chunk) in wrapped.into_iter().enumerate() {
-                    if idx == 0 {
-                        rows.push(vec![
-                            s.name.clone(),
-                            chunk,
-                            created.clone(),
-                            updated.clone(),
-                        ]);
-                    } else {
-                        rows.push(vec![String::new(), chunk, String::new(), String::new()]);
-                    }
-                }
-            }
-            out.table(&["name", "allowed hosts", "created", "updated"], rows);
-            more_hint(
-                out,
-                "/v1/secrets",
-                &p,
-                res.data.len(),
-                res.next_cursor.as_deref(),
-            )?;
-            out.done(&res)
-        }
-        SecretsCmd::Delete { name } => {
-            let c = ctx.client().await?;
-            c.secrets().delete(name.as_str()).await?;
-            out.line(format!("✓ Deleted secret {}", name));
-            out.done(&json!({ "name": name, "deleted": true }))
-        }
-    }
-}
 
 /// `KEY=VALUE`: VALUE is parsed as JSON when it is valid JSON, else kept as a string.
 fn parse_filter(spec: &str) -> CliResult<(String, Value)> {
@@ -197,9 +55,9 @@ fn cap(n: Option<u64>) -> Option<Option<u64>> {
 }
 
 fn describe(s: &Source) -> String {
-    let mut parts = vec![s.provider.kind.clone()];
-    if let Some(h) = &s.provider.host {
-        parts.push(h.clone());
+    let mut parts = vec![s.provider.kind.to_string()];
+    if let Some(i) = &s.provider.integration {
+        parts.push(format!("via {}", i));
     }
     if let Some(p) = &s.provider.project {
         parts.push(format!("project {}", p));
@@ -239,11 +97,10 @@ fn last_sync(s: &Source) -> String {
 pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
     let out = &ctx.out;
     match action {
-        SourcesCmd::Create {
-            provider,
+        SourcesCmd::Add {
             dataset,
-            host,
-            secret,
+            integration,
+            provider,
             project,
             schedule,
             filters,
@@ -256,9 +113,17 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
                 },
             idempotency_key,
         } => {
-            let mut p = SourceProvider::new(provider.trim().to_ascii_lowercase());
-            p.host = host;
-            p.secret = secret;
+            if integration.is_none() && provider.is_none() {
+                return Err(CliError::usage(
+                    "name the integration to sync from with --from NAME (`grad integrations list`), or a provider with --provider",
+                ));
+            }
+            let mut p = SourceProvider::new(
+                provider
+                    .map(|k| k.trim().to_ascii_lowercase())
+                    .unwrap_or_default(),
+            );
+            p.integration = integration;
             p.project = project;
             p.filters = parse_filters(&filters)?;
             let opts = SourceOptions {
@@ -499,14 +364,6 @@ async fn wait_sync(ctx: &Ctx, c: &Client, job_id: &str, timeout: u64) -> CliResu
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn one_trailing_newline_is_stripped() {
-        assert_eq!(strip_one_newline("pk:sk\n".into()), "pk:sk");
-        assert_eq!(strip_one_newline("pk:sk\r\n".into()), "pk:sk");
-        assert_eq!(strip_one_newline("a\n\n".into()), "a\n");
-        assert_eq!(strip_one_newline("a".into()), "a");
-    }
 
     #[test]
     fn filters_parse_json_or_strings() {

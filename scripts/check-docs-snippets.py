@@ -169,9 +169,6 @@ for _name, _model in {"SFTRecipe": "test/tiny-qwen3", "DPORecipe": "test/tiny-qw
     _cls.__init__ = _init
 """
 HOSTS = ("https://api.gradiated.com", "https://grad.internal.example")
-# The server's default secret hosts, plus the fake Langfuse (a secret only goes to its allowed hosts).
-PUBLIC_SECRET_HOSTS = ["cloud.langfuse.com", "us.cloud.langfuse.com", "api.smith.langchain.com", "api.braintrust.dev", "us.posthog.com",
-                       "eu.posthog.com", "app.phoenix.arize.com", "huggingface.co", "api.wandb.ai"]
 
 CHAT = [
     {"session_id": f"s{i}", "messages": [{"role": "user", "content": f"Count active users from day {i}."},
@@ -233,9 +230,10 @@ DATED_REFS = re.compile(r"\b([a-z0-9][a-z0-9-]*)@(20\d\d-\d\d-\d\d-\d+)")
 RUN_IDS = re.compile(r"\brun_01[0-9A-Z]+\b")
 RUN_NAMES = re.compile(r"\bgrad runs (?:logs|wait|inspect|checkpoints) ([a-z][a-z0-9-]+)")
 KEY_IDS = re.compile(r"\bkey_[0-9a-f]{16,}\b")
-# Sources: every provider key is the harness's fake Langfuse key, every Langfuse host the fake Langfuse,
-# and the docs' placeholder source id a source seeded on first use.
-SECRET_REFS = re.compile(r"""secrets\.get\(["']([a-z0-9._-]+)|--secret[ =]([a-z0-9._-]+)""")
+# Sources: every Langfuse integration holds the harness's fake Langfuse keys and points at the fake
+# Langfuse, and the docs' placeholder source id a source seeded on first use.
+INTEGRATION_REFS = re.compile(
+    r"""integrations\.get\(["']([a-z0-9._-]+)|\bintegration[=:]\s*["']([a-z0-9._-]+)|--from[ =]([a-z0-9._-]+)""")
 SOURCE_IDS = re.compile(r"\bsrc_01[0-9A-Z]+\b")
 LANGFUSE_HOSTS = ("https://us.cloud.langfuse.com", "https://cloud.langfuse.com")
 # Integration pages filter a dataset a source synced: support-prod also gets these traces
@@ -317,7 +315,9 @@ class Runner:
 
         self.client = Grad(api_key=api_key, base_url=base_url)
         self.langfuse_url = (info or {}).get("langfuse_url")
-        self.provider_key = (info or {}).get("langfuse_secret") or "pk-lf-docs:sk-lf-docs"
+        # The fake Langfuse's key pair (the harness reports it as PUBLIC:SECRET).
+        public_key, _, secret_key = ((info or {}).get("langfuse_secret") or "pk-lf-docs:sk-lf-docs").partition(":")
+        self.langfuse_keys = {"public_key": public_key, "secret_key": secret_key}
         self.source_id: str | None = None
         # --local trains real tiny adapters like --cloud does.
         self.base_url, self.cloud, self.local, self.work, self.timeout = base_url, cloud or local, local, work, timeout
@@ -326,6 +326,9 @@ class Runner:
         self.env = {
             **os.environ, "GRADIATED_BASE_URL": base_url, "GRADIATED_API_KEY": api_key, "XDG_CONFIG_HOME": str(work / ".config"),
             "PYTHONPATH": str(REPO / "sdks" / "python"), "MY_ADMIN_KEY": api_key, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+            # What `grad integrations add langfuse --from-env` reads.
+            "LANGFUSE_PUBLIC_KEY": public_key, "LANGFUSE_SECRET_KEY": secret_key,
+            **({"LANGFUSE_HOST": self.langfuse_url} if self.langfuse_url else {}),
         }
         for name, text in FILES.items():
             (work / name).write_text(text)
@@ -357,9 +360,6 @@ class Runner:
         if self.langfuse_url:
             for host in LANGFUSE_HOSTS:
                 code = code.replace(host, self.langfuse_url)
-            # Secrets go only to their allowed hosts: the fake Langfuse is one.
-            hosts = "".join(f" --allowed-host {h}" for h in [self.langfuse_url, *PUBLIC_SECRET_HOSTS])
-            code = re.sub(r"(grad secrets set [a-z0-9._-]+)", lambda m: m.group(1) + hosts, code)
         if self.source_id:
             code = SOURCE_IDS.sub(self.source_id, code)
         for name in {m[0] for m in DATED_REFS.findall(code)}:  # the k-th oldest dated ref -> the k-th oldest seed version
@@ -439,15 +439,11 @@ class Runner:
         for name in set(RUN_NAMES.findall(code)):
             if name in ARTIFACTS:
                 self.artifact(name)
-        for m in SECRET_REFS.finditer(code):
-            self.secret(next(g for g in m.groups() if g))
+        for m in INTEGRATION_REFS.finditer(code):
+            self.integration(next(g for g in m.groups() if g))
         if SOURCE_IDS.search(code) and not self.source_id:
-            from grad import sources
-
             self.dataset("support-prod")
-            self.secret("langfuse-prod")
-            host = self.langfuse_url or LANGFUSE_HOSTS[-1]
-            self.source_id = self.client.sources.create("support-prod", sources.Langfuse(host=host, secret="langfuse-prod")).id
+            self.source_id = self.add_source("support-prod")
 
     def cwd(self, n: int) -> Path:
         """A fresh directory per block (downloads never collide), with the shared files linked in."""
@@ -460,8 +456,6 @@ class Runner:
 
     def sync(self, name: str) -> None:
         """Fill dataset `name` through a real source sync from the fake Langfuse (once)."""
-        from grad import sources
-
         if name in self.synced or not self.langfuse_url:
             return
         import urllib.request
@@ -471,19 +465,31 @@ class Runner:
                                          headers={"Content-Type": "application/json"}, method="POST")
             urllib.request.urlopen(req, timeout=30).close()
         self.dataset(name)
-        self.secret("langfuse-prod")
-        source = self.client.sources.create(name, sources.Langfuse(host=self.langfuse_url, secret="langfuse-prod"))
-        source.sync().wait(timeout=300)
+        self.client.sources.get(self.add_source(name)).sync().wait(timeout=300)
         self.synced.add(name)
 
-    def secret(self, name: str) -> None:
-        from grad import NotFoundError
+    def http(self):
+        import httpx
 
-        try:
-            self.client.secrets.get(name)
-        except NotFoundError:
-            hosts = [self.langfuse_url, *PUBLIC_SECRET_HOSTS] if self.langfuse_url else None
-            self.client.secrets.set(name, self.provider_key, allowed_hosts=hosts)
+        return httpx.Client(base_url=self.base_url, headers={"Authorization": f"Bearer {self.env['GRADIATED_API_KEY']}"}, timeout=60)
+
+    def integration(self, name: str) -> None:
+        """A Langfuse integration `name` holding the fake Langfuse's keys (other providers aren't seeded)."""
+        if not name.startswith("langfuse"):
+            return
+        with self.http() as http:
+            if http.get(f"/v1/integrations/{name}").status_code == 404:
+                body = {"provider": "langfuse", "name": name, "credentials": self.langfuse_keys,
+                        **({"host": self.langfuse_url} if self.langfuse_url else {})}
+                http.post("/v1/integrations", json=body).raise_for_status()
+
+    def add_source(self, dataset: str) -> str:
+        """A Langfuse source on `dataset` through the `langfuse` integration; returns its id."""
+        self.integration("langfuse")
+        with self.http() as http:
+            res = http.post(f"/v1/datasets/{dataset}/sources", json={"provider": {"integration": "langfuse"}})
+            res.raise_for_status()
+            return res.json()["id"]
 
     def helm(self, block: dict, n: int) -> tuple[bool, str]:
         """`helm template` the chart with the page's first values block plus this one (an overlay)."""
@@ -533,9 +539,7 @@ class Runner:
             code = re.sub(r"^grad login$", 'grad login --api-key "$GRADIATED_API_KEY"', code, flags=re.M)
             cmd = ["bash", "-euo", "pipefail", "-c", code]
         try:
-            # `grad secrets set NAME` reads the value from stdin.
-            stdin = {"input": self.provider_key + "\n"} if "grad secrets set" in code else {"stdin": subprocess.DEVNULL}
-            p = subprocess.run(cmd, cwd=self.cwd(n), env=env, capture_output=True, text=True, timeout=self.timeout, **stdin)
+            p = subprocess.run(cmd, cwd=self.cwd(n), env=env, capture_output=True, text=True, timeout=self.timeout, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             return False, f"timed out after {self.timeout}s"
         return p.returncode == 0, (p.stderr or p.stdout).strip()[-1500:]
@@ -856,7 +860,7 @@ def skip_reason(b: dict, args: argparse.Namespace) -> str | None:
 # The API reference's examples that must succeed on a fresh harness stack.
 API_EXAMPLES_MUST_SUCCEED = {
     "createApiKey", "createDataset", "pushDatasetRecords", "scoreDataset", "filterDataset", "renderDataset",
-    "planRun", "createRun", "setSecret", "createDatasetSource", "updateSource",
+    "planRun", "createRun", "createIntegration", "createDatasetSource", "updateSource",
 }
 
 
@@ -910,7 +914,7 @@ def api_examples_check(examples_path: Path, base_url: str, api_key: str, capture
         def fill(match: re.Match[str]) -> str:
             name = match.group(1)
             if name == "name":
-                return "langfuse" if path.startswith("/v1/secrets") else "support-prod"
+                return "langfuse" if path.startswith("/v1/integrations") else "support-prod"
             if name == "holder":
                 return "deploy:support-v3"
             kind = next((k for prefix, k in API_ID_KINDS.items() if path.startswith(prefix + "/")), "obj")

@@ -10,7 +10,7 @@ from _fakes import Reply, fixture, json_reply, make_client
 import grad
 
 CASES = fixture("retries.json")["cases"]
-ROUTES = {"GET": "GET /v1/datasets", "POST": "POST /v1/datasets", "DELETE": "DELETE /v1/secrets/s"}
+ROUTES = {"GET": "GET /v1/datasets", "POST": "POST /v1/datasets", "DELETE": "DELETE /v1/integrations/s"}
 SUCCESS = {"GET": {"data": [], "next_cursor": None}, "POST": fixture("dataset.json"), "DELETE": None}
 
 
@@ -29,7 +29,7 @@ class RetryConformance(unittest.TestCase):
                 call = {
                     "GET": lambda: client.datasets.list().data,
                     "POST": lambda: client.datasets.create("d"),
-                    "DELETE": lambda: client.secrets.delete("s"),
+                    "DELETE": lambda: client.integrations.delete("s"),
                 }[method]
                 if expect["error"] is None:
                     call()

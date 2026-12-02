@@ -94,8 +94,16 @@ export { DatasetScoring, Eval, EvalFailures, EvalsResource, type PendingScoring,
 export { KeysResource, MediaResource, ModelsResource, UsageResource } from "./resources/misc.js";
 export type { BaseModel, UsageBound, UsageListOptions, UsagePeriod } from "./resources/misc.js";
 export {
-  SecretRef,
-  SecretsResource,
+  Integration,
+  IntegrationsResource,
+  integrationName,
+  type CreateIntegrationOptions,
+  type IntegrationCredentials,
+  type IntegrationLike,
+  type IntegrationProvider,
+  type UpdateIntegrationOptions,
+} from "./resources/integrations.js";
+export {
   Source,
   SourcesResource,
   sources,
@@ -104,7 +112,6 @@ export {
   type UpdateSourceOptions,
   type GradiatedOptions,
   type ProviderOptions,
-  type SecretLike,
   type SourceProvider,
 } from "./resources/sources.js";
 export {
@@ -215,6 +222,8 @@ export type {
   CheckpointEvent,
   CompletedEvent,
   GpuInfo,
+  IntegrationStatus,
+  IntegrationUsage,
   InterruptionReason,
   LogEvent,
   MediaItem,

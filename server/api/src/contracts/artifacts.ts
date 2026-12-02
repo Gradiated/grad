@@ -1,5 +1,6 @@
 import { z } from "@hono/zod-openapi";
 
+import { IntegrationRefSchema } from "./integrations.js";
 import {
   IsoTimestampSchema,
   ModelIdSchema,
@@ -61,9 +62,9 @@ export const ArtifactImportSourceSchema = z
         description:
           "Branch, tag or commit (default main). The import pins the commit it resolves.",
       }),
-      secret: SlugSchema.optional().openapi({
+      integration: IntegrationRefSchema.optional().openapi({
         description:
-          "Name of a workspace secret holding a Hugging Face token, for gated or private repos.",
+          "A huggingface integration whose token reads gated or private repos. Default: the workspace's only huggingface integration; with none, public access.",
       }),
     }),
   ])
@@ -103,6 +104,9 @@ export const ArtifactImportSchema = z
       revision: z.string().nullable().openapi({
         description:
           "HF imports: the requested revision, then the pinned commit once imported.",
+      }),
+      integration: z.string().nullable().openapi({
+        description: "HF imports: the huggingface integration used, if any.",
       }),
     }),
     artifact_id: z.string().nullable().openapi({

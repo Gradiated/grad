@@ -54,7 +54,7 @@ export const cloudRequest = async (
   fetchFn: typeof fetch,
   url: string,
   init: {
-    method?: "GET" | "POST";
+    method?: "GET" | "POST" | "PATCH" | "DELETE";
     token?: string | undefined;
     body?: unknown;
     headers?: Record<string, string>;

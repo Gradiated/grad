@@ -2,6 +2,7 @@ import type { AdapterSpec, LoggerSpec, LossSpec, OptimizerSpec, PoolingSpec, Rec
 import { isNodeRuntime } from "./core.js";
 import { GradUsageError } from "./errors.js";
 import { toRubric, type RubricInput } from "./rubrics.js";
+import { integrationName, type IntegrationLike } from "./resources/integrations.js";
 
 /** A catalog model id, or an Artifact (`name@version`) to keep training its adapter (SFT and DPO). */
 export type ModelRef = string | { name: string; version: string };
@@ -154,7 +155,7 @@ export interface CommonRecipeOptions {
   evalEvery?: number | "auto";
   /** Extra evals on each checkpoint: a dataset (or its name), or `{ dataset, rubric?, limit?, name?, version? }`. */
   evals?: Array<string | { name: string; recordCount: number } | CheckpointEvalOptions>;
-  /** Experiment trackers: `[loggers.wandb({ project, secret })]` or `[loggers.mlflow({ trackingUri })]`. */
+  /** Experiment trackers: `[loggers.wandb({ project })]` or `[loggers.mlflow({ experiment })]`. */
   loggers?: LoggerSpec[];
 }
 
@@ -183,12 +184,21 @@ const checkpointEval = (item: NonNullable<CommonRecipeOptions["evals"]>[number])
   return out;
 };
 
-/** Experiment trackers for recipe `loggers`; keys come from workspace secrets. A failing tracker never fails the run. */
+/**
+ * Experiment trackers for recipe `loggers`; the host and key come from an integration (default:
+ * the workspace's only one of that provider). A failing tracker never fails the run.
+ */
 export const loggers = {
-  /** Weights & Biases: `secret` names the workspace secret holding the API key. */
-  wandb: (options: { project: string; secret: string; entity?: string; runName?: string; host?: string }): LoggerSpec => ({ kind: "wandb", ...options }),
-  /** MLflow: `secret` names a workspace secret with a bearer token, if the server needs one. */
-  mlflow: (options: { trackingUri: string; experiment?: string; secret?: string; runName?: string }): LoggerSpec => ({ kind: "mlflow", ...options }),
+  /** Weights & Biases, through a `wandb` integration (its API key and host). */
+  wandb: (options: { project: string; entity?: string; integration?: IntegrationLike; runName?: string }): LoggerSpec => {
+    const { integration, ...rest } = options;
+    return { kind: "wandb", ...rest, ...(integration !== undefined ? { integration: integrationName(integration) } : {}) };
+  },
+  /** MLflow, through an `mlflow` integration (its tracking URI and optional token). */
+  mlflow: (options: { experiment?: string; integration?: IntegrationLike; runName?: string } = {}): LoggerSpec => {
+    const { integration, ...rest } = options;
+    return { kind: "mlflow", ...rest, ...(integration !== undefined ? { integration: integrationName(integration) } : {}) };
+  },
 };
 
 const COMMON_KEYS = [

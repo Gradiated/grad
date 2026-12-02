@@ -42,7 +42,8 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "sdks" / "python" / "tests"))
 from _stack import Stack  # noqa: E402
 
-SECRET = "pk-lf-load:sk-lf-load-0123456789"
+# The fake Langfuse accepts any key pair; these are placeholders.
+LANGFUSE_KEYS = {"public_key": "pk-lf-load", "secret_key": "sk-lf-load-0123456789"}
 WORDS = ("invoice billing refund account export month download plan seat upgrade card receipt "
          "tax address team admin usage limit quota error retry support ticket order").split()
 
@@ -262,11 +263,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         cpu0 = {"api": proc_stats(server_pid)[0], "worker": proc_stats(worker_pid)[0]}
 
         fake = FakeLangfuse(args.rate, args.duration, args.score_every, tuple(args.score_delay))
-        api.call("/v1/secrets", {"name": "lf-load", "value": SECRET, "allowed_hosts": [fake.url]})
+        api.call("/v1/integrations", {"provider": "langfuse", "name": "lf-load", "host": fake.url, "credentials": LANGFUSE_KEYS})
         source = api.call(
             "/v1/datasets/load/sources",
             {
-                "provider": {"kind": "langfuse", "host": fake.url, "secret": "lf-load"},
+                "provider": {"integration": "lf-load"},
                 "schedule": None if args.manual_every else "* * * * *",
                 "version_interval": args.version_interval,
             },

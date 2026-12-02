@@ -487,10 +487,21 @@ fn live_self_hosted_quickstart() {
         o.stdout
     );
 
-    // recipe evals and loggers in a run file: the plan pins the eval's dataset version.
+    // recipe evals and loggers in a run file: the plan pins the eval's dataset version,
+    // and the logger its integration (connected from MLflow's own env vars; its
+    // connection test fails, which only warns).
+    let o = grad(
+        &home,
+        &["integrations", "add", "mlflow", "--from-env"],
+        &[
+            ("MLFLOW_TRACKING_URI", "http://127.0.0.1:9"),
+            ("MLFLOW_TRACKING_TOKEN", "fake-mlflow-token"),
+        ],
+    );
+    ok(&o);
     std::fs::write(
         home.dir.join("tracked.yaml"),
-        "dataset: support-prod\nname: tracked\nrecipe: sft\nmodel: test/tiny-qwen3\nevals:\n  - dataset: support-prod\n    limit: 5\nloggers:\n  - kind: mlflow\n    tracking_uri: http://127.0.0.1:9\n",
+        "dataset: support-prod\nname: tracked\nrecipe: sft\nmodel: test/tiny-qwen3\nevals:\n  - dataset: support-prod\n    limit: 5\nloggers:\n  - kind: mlflow\n    experiment: tracked\n",
     )
     .unwrap();
     let o = grad(
@@ -503,6 +514,9 @@ fn live_self_hosted_quickstart() {
     let pinned = &plan["data"]["resolved_config"]["checkpoint_evals"][0];
     assert_eq!(pinned["dataset"], "support-prod", "{}", o.stdout);
     assert_eq!(pinned["limit"], 5, "{}", o.stdout);
+    let logger = &plan["data"]["resolved_config"]["loggers"][0];
+    assert_eq!(logger["integration"], "mlflow", "{}", o.stdout);
+    assert!(logger.get("integration_id").is_none(), "{}", o.stdout);
 
     // A built-in benchmark import is queued with its pinned source.
     let o = grad(
@@ -554,6 +568,42 @@ fn live_self_hosted_quickstart() {
     );
     assert_eq!(o.code, 3, "{}", o.stderr);
     ok(&grad(&home, &["--api-key", &secret, "runs", "list"], &[]));
+
+    // grad integrations add --from-env, then a source through it. The fake keys
+    // point at this server, so the connection test fails (reported, exit 0).
+    let env = [
+        ("LANGFUSE_PUBLIC_KEY", "pk-lf-live-fake"),
+        ("LANGFUSE_SECRET_KEY", "sk-lf-live-fake"),
+        ("LANGFUSE_HOST", url.as_str()),
+    ];
+    let o = grad(
+        &home,
+        &["--json", "integrations", "add", "langfuse", "--from-env"],
+        &env,
+    );
+    ok(&o);
+    assert_eq!(o.json()["data"]["name"], "langfuse");
+    assert_eq!(o.json()["data"]["status"], "failing", "{}", o.stdout);
+    assert!(!o.stdout.contains("sk-lf-live-fake"), "{}", o.stdout);
+    let o = grad(
+        &home,
+        &[
+            "--json",
+            "sources",
+            "add",
+            "live-traces",
+            "--from",
+            "langfuse",
+        ],
+        &[],
+    );
+    ok(&o);
+    let source = o.json()["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(o.json()["data"]["provider"]["integration"], "langfuse");
+    let o = grad(&home, &["--json", "integrations", "rm", "langfuse"], &[]);
+    assert_eq!(o.code, 5, "{}", o.stderr);
+    ok(&grad(&home, &["sources", "rm", &source], &[]));
+    ok(&grad(&home, &["integrations", "rm", "langfuse"], &[]));
 }
 
 /// Run `grad` on a pseudo-terminal (util-linux `script`, 100x30), typing

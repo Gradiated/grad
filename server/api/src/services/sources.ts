@@ -12,6 +12,7 @@ import {
 import { CronError, parseCron } from "../cron.js";
 import type { AppDependencies } from "../deps.js";
 import {
+  ApiError,
   conflict,
   errorMessage,
   invalid,
@@ -20,10 +21,6 @@ import {
   unavailable,
 } from "../errors.js";
 import { createOnce, type Created } from "../idempotency.js";
-import {
-  assertSafeExternalUrl,
-  PROVIDER_DEFAULT_HOSTS,
-} from "../secret-hosts.js";
 import type {
   IdempotencyInput,
   ImportJobRecord,
@@ -40,7 +37,7 @@ import {
   toPublicImport,
   type SyncPayload,
 } from "./imports.js";
-import type { SecretService } from "./secrets.js";
+import type { IntegrationService } from "./integrations.js";
 import { cloudFilters, effectiveFilters } from "./source-filters.js";
 import { leased } from "./jobs.js";
 
@@ -186,7 +183,7 @@ export interface SourceService {
   /** Enqueues due scheduled syncs (SKIP LOCKED: safe on every replica). */
   tick(now: Date): Promise<number>;
 
-  /** The claim-time source of a sync job: provider config, secret, watermark. */
+  /** The claim-time source of a sync job: provider config, credentials, watermark. */
   claimPayload(job: ImportJobRecord): Promise<Record<string, unknown>>;
   /**
    * In the import's completion transaction: advance the watermark, clear the
@@ -207,7 +204,7 @@ export interface SourceService {
    * A sync ended failed: record the error, back the schedule off, pause the
    * source after PAUSE_AFTER_FAILURES in a row, else queue a pending full sync.
    */
-  failSync(job: ImportJobRecord): Promise<void>;
+  failSync(job: ImportJobRecord, reason?: SyncFailure): Promise<void>;
   /** The gradiated provider's next page for the job this worker holds (Cloud only). */
   pullTracesFor(
     principal: AuthPrincipal,
@@ -215,6 +212,24 @@ export interface SourceService {
     input: { worker_id: string; attempt: number; cursor: string | null },
   ): Promise<TracesPage>;
 }
+
+/** Why a sync failed, when it isn't the provider's doing. */
+export type SyncFailure = "integration_deleted" | "integrations_unavailable";
+
+/** The sync's failure reason from its claim error, if it is one of those. */
+export const syncFailureOf = (error: unknown): SyncFailure | undefined =>
+  error instanceof ApiError &&
+  (error.code === "integration_deleted" ||
+    error.code === "integrations_unavailable")
+    ? error.code
+    : undefined;
+
+/** The source's integration is gone: the sync fails and the source pauses. */
+const integrationDeleted = (source: SourceRecord) =>
+  conflict(
+    "integration_deleted",
+    `The integration '${source.integration_name ?? source.integration_id}' this source reads through was deleted.`,
+  );
 
 const sourceUnavailable = () =>
   unavailable(
@@ -224,14 +239,10 @@ const sourceUnavailable = () =>
 
 export const createSourceService = (
   deps: AppDependencies,
-  collaborators: { secrets: SecretService },
+  collaborators: { integrations: IntegrationService },
 ): SourceService => {
   const { store, clock, settings } = deps;
-  const { secrets } = collaborators;
-
-  /** The host a source's requests go to: its own, else the provider's public one. */
-  const sourceUrl = (kind: SourceProviderKind, host: string | null) =>
-    host ?? PROVIDER_DEFAULT_HOSTS[kind] ?? "";
+  const { integrations } = collaborators;
 
   const lastSync = async (
     source: SourceRecord,
@@ -249,8 +260,7 @@ export const createSourceService = (
       dataset: source.dataset,
       provider: {
         kind: source.provider,
-        host: source.host,
-        secret: source.secret_name,
+        integration: source.integration_name,
         project: source.project,
         filters: source.filters,
       },
@@ -416,15 +426,29 @@ export const createSourceService = (
   const resume = (source: SourceRecord) =>
     resumeSource(store, clock.now(), source);
 
+  /**
+   * The source's provider and integration: `integration` names one (its
+   * provider is the kind), else the kind's only integration.
+   */
   const validateProvider = async (
     workspaceId: string,
     provider: CreateSourceBody["provider"],
   ) => {
-    const kind = provider.kind.trim().toLowerCase();
+    let kind = provider.kind?.trim().toLowerCase();
+    if (kind === undefined) {
+      if (provider.integration === undefined) {
+        throw invalid(
+          "source_provider_required",
+          "A source needs an integration (or a provider kind with exactly one integration of it).",
+        );
+      }
+      kind = (await integrations.byName(workspaceId, provider.integration))
+        .provider;
+    }
     if (!(SOURCE_PROVIDERS as readonly string[]).includes(kind)) {
       throw invalid(
         "source_provider_unsupported",
-        `grad can't sync from '${provider.kind}'. Supported providers: ${SOURCE_PROVIDERS.join(", ")}. For other tools, export traces to a file and import it, or push records with dataset.push().`,
+        `grad can't sync from '${kind}'. Supported providers: ${SOURCE_PROVIDERS.join(", ")}. For other tools, export traces to a file and import it, or push records with dataset.push().`,
       );
     }
 
@@ -434,26 +458,14 @@ export const createSourceService = (
     );
     if (kind === "gradiated") {
       if (!deps.traces) throw sourceUnavailable();
+      if (provider.integration !== undefined) {
+        throw invalid(
+          "source_integration_unsupported",
+          "The 'gradiated' source reads this workspace's gateway traces and takes no integration.",
+        );
+      }
 
-      return {
-        kind: kind as SourceProviderKind,
-        host: null,
-        secret: null,
-        filters,
-      };
-    }
-
-    const host = provider.host ?? null;
-    if (host !== null) {
-      assertSafeExternalUrl(host, "source_host_invalid", "The source host", {
-        blockPrivate: deps.settings.blockPrivateUrls,
-      });
-    }
-    if (kind === "phoenix" && host === null) {
-      throw invalid(
-        "source_host_required",
-        "The phoenix source needs a host: your Phoenix Cloud space URL or your self-hosted Phoenix URL.",
-      );
+      return { kind: kind as SourceProviderKind, integration: null, filters };
     }
 
     if ((kind === "braintrust" || kind === "posthog") && !provider.project) {
@@ -465,21 +477,14 @@ export const createSourceService = (
       );
     }
 
-    const secret = provider.secret ?? null;
-    if (secret === null && kind !== "phoenix") {
-      throw invalid(
-        "source_secret_required",
-        `The ${kind} source needs a secret holding its API key: store it with 'grad secrets set NAME' and pass secret=NAME.`,
-      );
-    }
-    if (secret !== null) {
-      await secrets.require(workspaceId, secret, {
-        url: sourceUrl(kind as SourceProviderKind, host),
-        use: `${kind} source`,
-      });
-    }
+    const integration = await integrations.pick(
+      workspaceId,
+      kind as Exclude<SourceProviderKind, "gradiated">,
+      provider.integration,
+      { required: true, use: `${kind} source` },
+    );
 
-    return { kind: kind as SourceProviderKind, host, secret, filters };
+    return { kind: kind as SourceProviderKind, integration, filters };
   };
 
   const firstRun = (schedule: string | null | undefined) => {
@@ -521,8 +526,8 @@ export const createSourceService = (
             workspaceId,
             datasetId: dataset.id,
             provider: provider.kind,
-            host: provider.host,
-            secretName: provider.secret,
+            integrationId: provider.integration?.id ?? null,
+            integrationName: provider.integration?.name ?? null,
             project: body.provider.project ?? null,
             filters: provider.filters,
             sampleRate: body.sample_rate ?? 1,
@@ -649,26 +654,30 @@ export const createSourceService = (
         );
       }
 
-      const secret = source.secret_name
-        ? await secrets
-            .reveal(source.workspace_id, source.secret_name, {
-              url: sourceUrl(source.provider, source.host),
-              use: `${source.provider} source`,
-            })
-            .catch((error: unknown) => {
-              if (isTransient(error)) throw error;
-              throw conflict(
-                "secret_unreadable",
-                `The source's secret '${source.secret_name}' can't be read: ${errorMessage(error)}`,
-              );
-            })
-        : null;
+      let host: string | null = null;
+      let secret: string | null = null;
+      if (source.integration_id !== null) {
+        const resolved = await integrations
+          .credentials(source.workspace_id, source.integration_id, {
+            use: `${source.provider} source`,
+          })
+          .catch((error: unknown) => {
+            if (isTransient(error)) throw error;
+            throw conflict(
+              "integration_unreadable",
+              `The source's integration '${source.integration_name ?? source.integration_id}' can't be read: ${errorMessage(error)}`,
+            );
+          });
+        if (!resolved) throw integrationDeleted(source);
+        host = resolved.record.host;
+        secret = resolved.value;
+      }
 
       return {
         kind: "provider",
         source_id: source.id,
         provider: source.provider,
-        host: source.host,
+        host,
         secret,
         project: source.project,
         filters: source.filters,
@@ -727,7 +736,7 @@ export const createSourceService = (
       await enqueuePendingFull(updated);
     },
 
-    failSync: async (job) => {
+    failSync: async (job, reason) => {
       const payload = syncPayloadOf(job);
       await store.transaction(async () => {
         const source = await store.sources.lock(
@@ -736,6 +745,32 @@ export const createSourceService = (
         );
         if (!source || source.sync_job_id !== job.id) return;
         const now = clock.now();
+        if (reason === "integrations_unavailable") {
+          // The main API was down: not the source's fault, not counted.
+          await store.sources.update(source.id, {
+            last_error: (job.error ?? "Integrations were unavailable.").slice(
+              0,
+              MAX_ERROR_LENGTH,
+            ),
+            last_error_at: now.toISOString(),
+          });
+          await enqueuePendingFull(source);
+          return;
+        }
+        if (reason === "integration_deleted") {
+          await commitWaiting(source);
+          const name = source.integration_name ?? source.integration_id;
+          await store.sources.update(source.id, {
+            consecutive_failures: source.consecutive_failures + 1,
+            last_error: `Integration '${name}' was deleted.`,
+            last_error_at: now.toISOString(),
+            status: "paused",
+            paused_reason: `Integration deleted: '${name}' no longer exists. Remove this source and add it again with another integration.`,
+            next_sync_at: null,
+            pending_full: false,
+          });
+          return;
+        }
         const failures = source.consecutive_failures + 1;
         const paused = failures >= PAUSE_AFTER_FAILURES;
         if (paused) await commitWaiting(source);
@@ -750,7 +785,7 @@ export const createSourceService = (
           ...(paused
             ? {
                 status: "paused" as const,
-                paused_reason: `${failures} syncs in a row failed. Fix the cause (often the provider key: 'grad secrets set NAME' resumes the source), or run 'grad sources sync ${source.id}' to resume it.`,
+                paused_reason: `${failures} syncs in a row failed. Fix the cause (often the provider key: rotating it with 'grad integrations update ${source.integration_name ?? "NAME"}' resumes the source), or run 'grad sources sync ${source.id}' to resume it.`,
                 next_sync_at: null,
                 pending_full: false,
               }

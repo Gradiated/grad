@@ -12,6 +12,7 @@ import { createEvalModelResolver } from "./cloud/gateway.js";
 import { createJwtVerifier } from "./cloud/jwt.js";
 import { createKmsKeyWrapper } from "./cloud/kms.js";
 import { createCloudPrices, pricedCatalog } from "./cloud/prices.js";
+import { createCloudIntegrations } from "./cloud/integrations.js";
 import { createCloudTracesAdapter } from "./cloud/traces.js";
 import { createEphemeralRuntime } from "./cache/index.js";
 import { createModelCatalog } from "./catalog.js";
@@ -173,6 +174,12 @@ export const buildDependencies = async (
             serviceToken: env.CLOUD_SERVICE_TOKEN,
           })
         : null,
+    integrations: env.GRAD_CLOUD_INTEGRATIONS
+      ? createCloudIntegrations({
+          internalApiBaseUrl: env.CLOUD_INTERNAL_API_URL as string,
+          serviceToken: env.CLOUD_SERVICE_TOKEN as string,
+        })
+      : null,
     settings: resolveSettings({
       maxAttempts: env.MAX_ATTEMPTS,
       maxPreemptions: env.MAX_PREEMPTIONS,

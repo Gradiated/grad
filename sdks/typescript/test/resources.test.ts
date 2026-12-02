@@ -539,10 +539,10 @@ describe("artifacts", () => {
       .on("POST", "/v1/artifact-imports", json({ ...IMPORT, source: { kind: "hf", upload_id: null, repo: "acme/lora", revision: "main" } }, 202))
       .on("GET", `/v1/artifacts/${encodeURIComponent(artifactFixture.id)}`, json(artifactFixture));
     const { grad } = makeGrad(server);
-    const job = await grad.artifacts.fromHf("hf://acme/lora@main", { base: "test/tiny-qwen3", secret: "hf-token" });
+    const job = await grad.artifacts.fromHf("hf://acme/lora@main", { base: "test/tiny-qwen3", integration: "hf" });
     expect(job.source.repo).toBe("acme/lora");
     expect(server.lastBody("POST", "/v1/artifact-imports")).toEqual({
-      source: { kind: "hf", repo: "acme/lora", revision: "main", secret: "hf-token" },
+      source: { kind: "hf", repo: "acme/lora", revision: "main", integration: "hf" },
       base_model: "test/tiny-qwen3",
       format: "peft_lora",
     });

@@ -24,7 +24,6 @@ import {
   notImplementedError,
   optionalJson,
   requireScope,
-  requireSecretUse,
   workspaceOf,
   type AppEnv,
 } from "./helpers.js";
@@ -55,7 +54,6 @@ export const registerSourceRoutes = (
     async (c) => {
       const workspaceId = workspaceOf(c, "sources:write");
       const body = c.req.valid("json");
-      requireSecretUse(c, [body.provider.secret]);
       const created = await services.sources.create(
         workspaceId,
         c.req.valid("param").name,

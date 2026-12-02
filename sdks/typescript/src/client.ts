@@ -38,7 +38,8 @@ import { EnvironmentsResource } from "./resources/environments.js";
 import { EvalsResource } from "./resources/evals.js";
 import { KeysResource, MediaResource, ModelsResource, UsageResource } from "./resources/misc.js";
 import { CheckpointsResource, RunsResource } from "./resources/runs.js";
-import { SecretsResource, SourcesResource } from "./resources/sources.js";
+import { IntegrationsResource } from "./resources/integrations.js";
+import { SourcesResource } from "./resources/sources.js";
 import { SamplingClient, TrainersResource, type OpenSamplerParams } from "./resources/trainers.js";
 
 export interface GradOptions {
@@ -505,7 +506,8 @@ export class Grad {
   readonly environments: EnvironmentsResource;
   readonly keys: KeysResource;
   readonly media: MediaResource;
-  readonly secrets: SecretsResource;
+  /** Connections to Langfuse, Hugging Face, W&B, ...: what sources, HF imports and loggers use. */
+  readonly integrations: IntegrationsResource;
   readonly sources: SourcesResource;
   readonly usage: UsageResource;
   /** Trainers: a LoRA on one GPU that you drive op by op (custom training loops). */
@@ -540,7 +542,7 @@ export class Grad {
     this.evals = new EvalsResource(this.#core);
     this.keys = new KeysResource(this.#core);
     this.media = new MediaResource(this.#core);
-    this.secrets = new SecretsResource(this.#core);
+    this.integrations = new IntegrationsResource(this.#core);
     this.sources = new SourcesResource(this.#core);
     this.usage = new UsageResource(this.#core);
     this.trainers = new TrainersResource(this.#core);

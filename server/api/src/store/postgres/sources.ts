@@ -1,8 +1,9 @@
 import type { Clock } from "../../clock.js";
-import type { Secret, SourceProviderKind } from "../../contracts.js";
+import type { SourceProviderKind } from "../../contracts.js";
 import { newId } from "../../ids.js";
 import type {
   SealedSecretRow,
+  Secret,
   SecretRepository,
   SourceRecord,
   SourceRepository,
@@ -117,21 +118,6 @@ export const createSecretRepository = (
         ],
       )
     ).length > 0,
-  list: async (workspaceId, page) => {
-    const params = new Params();
-    const result = await listNewest(db, {
-      table: `(SELECT ${SECRET_COLUMNS} FROM grad_secrets) secrets`,
-      where: `workspace_id = ${params.add(workspaceId)}`,
-      params,
-      page,
-      map: toSecret,
-    });
-
-    return {
-      data: result.data.map(publicSecret),
-      next_cursor: result.next_cursor,
-    };
-  },
   delete: async (workspaceId, name) =>
     (
       await db.query(
@@ -150,8 +136,8 @@ const toSource = (r: Row): SourceRecord => ({
   dataset_id: String(r.dataset_id),
   dataset: String(r.dataset),
   provider: String(r.provider) as SourceProviderKind,
-  host: sn(r.host),
-  secret_name: sn(r.secret_name),
+  integration_id: sn(r.integration_id),
+  integration_name: sn(r.integration_name),
   project: sn(r.project),
   filters: (r.filters as Record<string, unknown> | null) ?? {},
   sample_rate: Number(r.sample_rate ?? 1),
@@ -228,7 +214,7 @@ export const createSourceRepository = (
       const id = newId("src");
       await db.query(
         `INSERT INTO grad_sources
-           (id, workspace_id, dataset_id, provider, host, secret_name, project, filters,
+           (id, workspace_id, dataset_id, provider, integration_id, integration_name, project, filters,
             schedule, next_sync_at, idempotency_key, request_hash, created_at, updated_at,
             sample_rate, max_records_per_sync, max_records_per_day, version_interval)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::timestamptz, $11, $12,
@@ -238,8 +224,8 @@ export const createSourceRepository = (
           input.workspaceId,
           input.datasetId,
           input.provider,
-          input.host,
-          input.secretName,
+          input.integrationId,
+          input.integrationName,
           input.project,
           JSON.stringify(input.filters),
           input.schedule,
@@ -322,11 +308,11 @@ export const createSourceRepository = (
 
       return first(await select("id = $1", [id]));
     },
-    usingSecret: async (workspaceId, secretName) =>
+    usingIntegration: async (workspaceId, integrationId) =>
       (
         await db.query<{ id: string }>(
-          "SELECT id FROM grad_sources WHERE workspace_id = $1 AND secret_name = $2 ORDER BY id",
-          [workspaceId, secretName],
+          "SELECT id FROM grad_sources WHERE workspace_id = $1 AND integration_id = $2 ORDER BY id",
+          [workspaceId, integrationId],
         )
       ).map((r) => r.id),
   };

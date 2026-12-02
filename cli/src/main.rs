@@ -37,7 +37,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Checkpoints { action } => train::checkpoints(ctx, action).await,
         Command::Keys { action } => auth::keys(ctx, action).await,
         Command::Usage(a) => usage::usage(ctx, a).await,
-        Command::Secrets { action } => sources::secrets(ctx, action).await,
+        Command::Integrations { action } => integrations::integrations(ctx, action).await,
         Command::Sources { action } => sources::sources(ctx, action).await,
         Command::Ui(a) => ui::ui(ctx, a).await,
         Command::Doctor => doctor::doctor(ctx).await,

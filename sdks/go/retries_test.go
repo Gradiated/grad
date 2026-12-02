@@ -31,7 +31,7 @@ func TestRetryConformance(t *testing.T) {
 	if err := json.Unmarshal(wire(t, "retries.json"), &fixture); err != nil {
 		t.Fatal(err)
 	}
-	paths := map[string]string{"GET": "/v1/datasets", "POST": "/v1/datasets", "DELETE": "/v1/secrets/s"}
+	paths := map[string]string{"GET": "/v1/datasets", "POST": "/v1/datasets", "DELETE": "/v1/integrations/s"}
 	success := map[string][]byte{"GET": []byte(`{"data":[],"next_cursor":null}`), "POST": wire(t, "dataset.json")}
 	for _, c := range fixture.Cases {
 		t.Run(c.Name, func(t *testing.T) {
@@ -65,7 +65,7 @@ func TestRetryConformance(t *testing.T) {
 			case "POST":
 				_, err = client.Datasets.Create(ctx, "d")
 			case "DELETE":
-				err = client.Secrets.Delete(ctx, grad.SecretName("s"))
+				err = client.Integrations.Delete(ctx, "s")
 			}
 			if c.Expect.Error == nil {
 				if err != nil {

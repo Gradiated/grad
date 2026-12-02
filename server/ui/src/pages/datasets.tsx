@@ -269,7 +269,7 @@ const Sources = ({ name, onSynced }: { name: string; onSynced: () => void }) => 
         <div key={s.id} className="item">
           <span className="chip">{s.provider.kind}</span>
           <div style={{ minWidth: 0 }}>
-            <div className="item-name truncate">{s.provider.project ?? s.provider.host ?? s.id}</div>
+            <div className="item-name truncate">{s.provider.project ?? s.provider.integration ?? s.id}</div>
             <div className="item-sub">
               {s.schedule ? <span className="mono">{s.schedule}</span> : "manual"} · {s.lastSyncedAt ? `synced ${ago(s.lastSyncedAt, now)}` : "never synced"}
               {s.nextSyncAt && ` · next ${ago(s.nextSyncAt, now)}`}

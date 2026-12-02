@@ -131,7 +131,7 @@ class SelfHostedLiveTests(_LiveCase):
         # The SDK README's Python blocks, run as written (the quickstart uses the dev model).
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
         blocks = re.findall(r"```python\n(.*?)```", readme, flags=re.S)
-        self.assertEqual(len(blocks), 5)
+        self.assertEqual(len(blocks), 6)
         cwd = os.getcwd()
         os.chdir(self.tmp)
         self.addCleanup(os.chdir, cwd)
@@ -142,16 +142,18 @@ class SelfHostedLiveTests(_LiveCase):
             exec(compile(code, "README.md", "exec"), scope)
         self.assertIn("Estimate", out.getvalue())
         self.assertIn("completed sql-helper@", out.getvalue())
+        # The integrations block needs Langfuse keys: test_live_sources.py covers it.
+        compile(blocks[1], "README.md", "exec")
         # The events block follows the finished run: its stored events, then `completed`.
         with contextlib.redirect_stdout(io.StringIO()) as events_out:
-            exec(compile(blocks[1], "README.md", "exec"), scope)
+            exec(compile(blocks[2], "README.md", "exec"), scope)
         self.assertIn("queued", events_out.getvalue())
         self.assertIn("completed", events_out.getvalue().splitlines()[-1])
         # The continued-training block needs a PEFT artifact (the torch worker): it is
         # exercised by CloudTorchLiveTests.test_continued_training_and_caller_idempotency_key.
-        compile(blocks[2], "README.md", "exec")
+        compile(blocks[3], "README.md", "exec")
         # The Trainer blocks need the torch worker: test_live_trainers.py runs them.
-        for block in blocks[3:]:
+        for block in blocks[4:]:
             compile(block, "README.md", "exec")
         self.assertTrue((self.tmp / "sql-helper-bundle.grad.tar.gz").is_file())
 
@@ -280,23 +282,23 @@ class SelfHostedLiveTests(_LiveCase):
 
         mlflow_host, wandb_host = tracker("mlflow", mlflow), tracker("wandb", wandb)
         client = Grad()
-        client.secrets.set("wandb-key", "wandb-live-0123456789", allowed_hosts=[wandb_host])
-        client.secrets.set("mlflow-token", "mlflow-live-0123456789", allowed_hosts=[mlflow_host])
+        wandb_integration = client.integrations.create("wandb", name="wandb-live", host=f"http://{wandb_host}", credentials={"api_key": "wandb-live-0123456789"})
+        client.integrations.create("mlflow", name="mlflow-live", host=f"http://{mlflow_host}", credentials={"token": "mlflow-live-0123456789"})
         dataset = client.datasets.push("sql-sft-tracked", SQL_RECORDS * 10)
         holdout = client.datasets.push("sql-holdout-tracked", SQL_RECORDS)
         recipe = SFTRecipe(
             model=LLM,
             evals=[grad.EvalSpec(holdout, rubric=validators.Regex("SELECT"))],
             loggers=[
-                grad.loggers.MLflow(f"http://{mlflow_host}", experiment="sql", secret=client.secrets.get("mlflow-token")),
-                grad.loggers.WandB("sql-helper", secret=client.secrets.get("wandb-key"), host=f"http://{wandb_host}", run_name="tracked"),
+                grad.loggers.MLflow(experiment="sql", integration="mlflow-live"),
+                grad.loggers.WandB("sql-helper", integration=wandb_integration, run_name="tracked"),
             ],
         )
         run = client.runs.create(dataset=dataset, name="sql-tracked", recipe=recipe).wait(timeout=240)
         self.assertEqual(run.status, "completed", run.error)
         self.assertEqual(run.resolved_config["checkpoint_evals"][0]["dataset"], "sql-holdout-tracked")
-        # The secret names are in the run's config; their values never are.
-        self.assertEqual([lg.get("secret") for lg in run.resolved_config["loggers"]], ["mlflow-token", "wandb-key"])
+        # The integration names are in the run's config; their credentials never are.
+        self.assertEqual([lg.get("integration") for lg in run.resolved_config["loggers"]], ["mlflow-live", "wandb-live"])
         self.assertNotIn("live-0123456789", json.dumps(run.resolved_config))
         # The reference worker's checkpoints can't be served, so each checkpoint eval is recorded as failed.
         self.assertTrue(run.checkpoint_evals)
