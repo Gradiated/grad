@@ -10,8 +10,10 @@ import type {
   IntegrationRow,
   Page,
   PageRequest,
+  Store,
 } from "../store/types.js";
-import { allowedHostsOf, credentialsOf, wireValue } from "./providers.js";
+import { log } from "../telemetry/log.js";
+import { credentialsOf, wireValue } from "./providers.js";
 
 /** An integration as its store keeps it (never with credentials). */
 export interface IntegrationRecord {
@@ -20,8 +22,6 @@ export interface IntegrationRecord {
   name: string;
   provider: IntegrationProvider;
   host: string;
-  /** Where its credentials may be sent (`host[:port]`), derived from `host`. */
-  allowed_hosts: string[];
   status: IntegrationStatus;
   last_error: string | null;
   last_checked_at: string | null;
@@ -43,7 +43,6 @@ export interface IntegrationPatch {
    */
   version?: string | undefined;
   host?: string;
-  allowedHosts?: string[];
   /** The full set (replaces the stored one); {} clears them. */
   credentials?: Credentials;
   status?: IntegrationStatus;
@@ -71,12 +70,9 @@ export interface IntegrationsAdapter {
   create(
     workspaceId: string,
     input: {
-      /** Only the one-time move to Cloud keeps an existing id. */
-      id?: string | undefined;
       name: string;
       provider: IntegrationProvider;
       host: string;
-      allowedHosts: string[];
       credentials: Credentials;
     },
   ): Promise<IntegrationRecord>;
@@ -101,7 +97,6 @@ const toRecord = (row: IntegrationRow): IntegrationRecord => ({
   name: row.name,
   provider: row.provider,
   host: row.host,
-  allowed_hosts: allowedHostsOf(row.host),
   status: row.status,
   last_error: row.last_error,
   last_checked_at: row.last_checked_at,
@@ -128,13 +123,13 @@ export const createLocalIntegrations = (deps: {
     workspaceId: string,
     id: string,
     provider: IntegrationProvider,
-    host: string,
     credentials: Credentials,
   ): Promise<string | null> => {
     const value = wireValue(provider, credentials);
     if (value === null) return null;
     const name = secretNameOf(id);
-    await secrets.put(workspaceId, name, value, allowedHostsOf(host));
+    // Where it may go is the integration's host, checked at send time.
+    await secrets.put(workspaceId, name, value);
 
     return name;
   };
@@ -174,12 +169,11 @@ export const createLocalIntegrations = (deps: {
 
     create: (workspaceId, input) =>
       deps.transaction(async () => {
-        const id = input.id ?? newId("int");
+        const id = newId("int");
         const secretName = await store(
           workspaceId,
           id,
           input.provider,
-          input.host,
           input.credentials,
         );
 
@@ -199,7 +193,6 @@ export const createLocalIntegrations = (deps: {
       deps.transaction(async () => {
         const row = await repo.get(workspaceId, id);
         if (!row) return null;
-        const host = patch.host ?? row.host;
         let secretName: string | null | undefined;
         if (patch.credentials !== undefined) {
           const previous = row.secret_name;
@@ -207,7 +200,6 @@ export const createLocalIntegrations = (deps: {
             workspaceId,
             id,
             row.provider,
-            host,
             patch.credentials,
           );
           if (previous !== secretName) await release(workspaceId, id, previous);
@@ -251,4 +243,22 @@ export const createLocalIntegrations = (deps: {
       };
     },
   };
+};
+
+/**
+ * Cloud: rows in grad's own integrations table (made by migration 0026 from
+ * old workspace secrets) are never used. Logs how many, once at boot: a
+ * count only, never names or credentials.
+ */
+export const reportIgnoredLocalIntegrations = async (
+  store: Pick<Store, "integrations">,
+): Promise<number> => {
+  const count = await store.integrations.countAll();
+  if (count > 0) {
+    log("warn", `${count} local integrations are ignored in Cloud mode`, {
+      count,
+    });
+  }
+
+  return count;
 };

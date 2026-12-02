@@ -14,11 +14,11 @@ const problem = (status: number, code: string, extra: Record<string, unknown> = 
 
 describe("integrations", () => {
   it("creates, tests, rotates, lists and deletes without ever reading credentials back", async () => {
-    const untested = { ...INTEGRATION, status: "untested", last_error: null, last_checked_at: null };
+    const pending = { ...INTEGRATION, status: "pending", last_error: null, last_checked_at: null };
     const server = new FakeServer()
-      .on("POST", "/v1/integrations", json(untested, 201))
-      .on("POST", "/v1/integrations/langfuse-prod/test", json({ ...INTEGRATION, status: "ok", last_error: null }))
-      .on("PATCH", "/v1/integrations/langfuse-prod", json(untested))
+      .on("POST", "/v1/integrations", json(pending, 201))
+      .on("POST", "/v1/integrations/langfuse-prod/test", json({ ...INTEGRATION, status: "active", last_error: null }))
+      .on("PATCH", "/v1/integrations/langfuse-prod", json(pending))
       .on("GET", "/v1/integrations/langfuse-prod", json(INTEGRATION))
       .on("GET", "/v1/integrations", json({ data: [INTEGRATION], next_cursor: null }))
       .on("DELETE", "/v1/integrations/langfuse-prod", new Response(null, { status: 204 }));
@@ -31,7 +31,7 @@ describe("integrations", () => {
       credentials: { publicKey: "pk-lf-fake", secretKey: "sk-lf-fake" },
     });
     expect(lf).toBeInstanceOf(Integration);
-    expect([String(lf), lf.provider, lf.status]).toEqual(["langfuse-prod", "langfuse", "untested"]);
+    expect([String(lf), lf.provider, lf.status]).toEqual(["langfuse-prod", "langfuse", "pending"]);
     expect(server.lastBody("POST", "/v1/integrations")).toEqual({
       provider: "langfuse",
       name: "langfuse-prod",
@@ -41,18 +41,18 @@ describe("integrations", () => {
     expect(JSON.stringify(lf)).not.toContain("sk-lf-fake");
 
     expect(await lf.test()).toBe(lf);
-    expect(lf.status).toBe("ok");
+    expect(lf.status).toBe("active");
 
     // Rotation sends only the fields given; the rest keep their value server-side.
     await grad.integrations.update("langfuse-prod", { credentials: { secretKey: "sk-lf-new" } });
     expect(server.lastBody("PATCH", "/v1/integrations/langfuse-prod")).toEqual({ credentials: { secret_key: "sk-lf-new" } });
     await lf.update({ host: null });
     expect(server.lastBody("PATCH", "/v1/integrations/langfuse-prod")).toEqual({ host: null });
-    expect(lf.status).toBe("untested");
+    expect(lf.status).toBe("pending");
 
     const got = await grad.integrations.get(lf);
     expect([got.usedBy.count, got.usedBy.sources[0]?.dataset, got.lastError]).toEqual([2, "support-prod", "langfuse: 401 Unauthorized"]);
-    expect(await (await grad.integrations.test("langfuse-prod")).status).toBe("ok");
+    expect(await (await grad.integrations.test("langfuse-prod")).status).toBe("active");
     await lf.refresh();
     expect((await grad.integrations.list({ provider: "langfuse" }).all()).map((i) => i.name)).toEqual(["langfuse-prod"]);
     expect(server.calls.at(-1)?.url.searchParams.get("provider")).toBe("langfuse");

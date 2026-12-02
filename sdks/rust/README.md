@@ -66,7 +66,7 @@ let lf = client
     .integrations()
     .create(&CreateIntegration::new("langfuse").credentials(Credentials::langfuse("pk-lf-...", "sk-lf-...")))
     .await?;
-let lf = client.integrations().test(&lf).await?; // status "ok" or "failing" (last_error)
+let lf = client.integrations().test(&lf).await?; // status "active" or "failing" (last_error)
 
 let provider = SourceProvider::from_integration(&lf).filter("has_feedback", true);
 let opts = SourceOptions { schedule: Some("*/15 * * * *".into()), ..Default::default() };

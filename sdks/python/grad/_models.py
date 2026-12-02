@@ -417,7 +417,7 @@ class Dataset(APIObject):
 class Integration(APIObject):
     """A connection to a provider (Langfuse, Hugging Face, W&B, ...) that sources, HF imports and
     training loggers use. Credentials are write-only and never returned; ``status`` is the last
-    connection test's result (``ok``, ``failing`` with ``last_error``, or ``untested``), and
+    connection test's result (``pending`` until verified, ``active`` when it passed, or ``failing`` with ``last_error``), and
     ``used_by`` what references it."""
 
     name: str
@@ -425,7 +425,7 @@ class Integration(APIObject):
     host: str = ""
     id: str | None = None
     workspace_id: str | None = None
-    status: str = "untested"
+    status: str = "pending"
     last_error: str | None = None
     last_checked_at: str | None = None
     used_by: AttrDict = field(default_factory=AttrDict)

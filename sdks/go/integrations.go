@@ -13,7 +13,8 @@ type (
 	// IntegrationProvider is a tool a workspace can connect: "langfuse", "langsmith",
 	// "braintrust", "posthog", "phoenix", "huggingface", "wandb" or "mlflow".
 	IntegrationProvider = generated.IntegrationProvider
-	// IntegrationStatus is "ok", "failing" (LastError says why) or "untested".
+	// IntegrationStatus is "pending" (not verified yet), "active" (the last test passed) or
+	// "failing" (LastError says why).
 	IntegrationStatus = generated.IntegrationStatus
 	// IntegrationUsage is what references an integration: sources, and imports and runs that
 	// have not finished.
@@ -53,7 +54,7 @@ type IntegrationParams struct {
 }
 
 // IntegrationUpdate changes an integration; nil fields keep their value, and the status
-// returns to "untested".
+// returns to "pending".
 type IntegrationUpdate struct {
 	// Host: a new base URL, or "" to reset it to the provider's public host. Changing the
 	// host of an integration that holds credentials needs every credential again.
@@ -147,7 +148,7 @@ func (s *IntegrationsService) wrap(data *generated.Integration, err error) (*Int
 	return &Integration{Integration: *data, c: s.c}, nil
 }
 
-// Create connects a provider. The integration starts "untested"; call Test to check it.
+// Create connects a provider. The integration starts "pending"; call Test to check it.
 func (s *IntegrationsService) Create(ctx context.Context, p IntegrationParams) (*Integration, error) {
 	if p.Provider == "" {
 		return nil, errNoIntegrationProvider
@@ -226,7 +227,7 @@ func (s *IntegrationsService) Delete(ctx context.Context, name string) error {
 }
 
 // Test makes one cheap authenticated call to the provider and returns the integration with
-// its new Status ("ok" or "failing") and LastError.
+// its new Status ("active" or "failing") and LastError.
 func (s *IntegrationsService) Test(ctx context.Context, name string) (*Integration, error) {
 	api, err := s.c.api()
 	if err != nil {

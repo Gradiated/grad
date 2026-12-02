@@ -333,28 +333,27 @@ describe("buildDependencies", () => {
         }).warnings.join(" "),
       ).toMatch(/GRAD_CLOUD_TRACES_ENABLED=true needs CLOUD_INTERNAL_API_URL/);
 
-      // Integrations in the main API need its address and the service token.
-      expect(() =>
-        parseServerEnvironment({
-          ...unaddressed,
-          GRAD_CLOUD_INTEGRATIONS: "true",
-        }),
-      ).toThrow(/GRAD_CLOUD_INTEGRATIONS requires CLOUD_INTERNAL_API_URL/);
-      for (const [flag, cloudIntegrations] of [
-        [undefined, false],
-        ["true", true],
-      ] as const) {
-        const deps = await buildDependencies(
-          parseServerEnvironment({
-            ...cloudEnv,
-            ...(flag ? { GRAD_CLOUD_INTEGRATIONS: flag } : {}),
-          }),
-        );
-        expect(
-          deps.integrations !== null && deps.integrations !== undefined,
-        ).toBe(cloudIntegrations);
-        await deps.store.close();
-      }
+      // Cloud always keeps integrations in the main API; without its address
+      // they are unavailable (never grad's own table), and said so at boot.
+      const withApi = await buildDependencies(parseServerEnvironment(cloudEnv));
+      await expect(
+        withApi.integrations?.list("ws", {}, { limit: 1 }),
+      ).rejects.toMatchObject({ code: "integrations_unavailable" });
+      expect(
+        (await withApi.integrations
+          ?.list("ws", {}, { limit: 1 })
+          .catch((error: { detail: string }) => error.detail)) as string,
+      ).toMatch(/unreachable/);
+      await withApi.store.close();
+      const noApiEnv = parseServerEnvironment(unaddressed);
+      expect(noApiEnv.warnings.join(" ")).toMatch(
+        /AUTH_MODE=cloud keeps integrations in the main API/,
+      );
+      const noApi = await buildDependencies(noApiEnv);
+      await expect(noApi.integrations?.get("ws", "id")).rejects.toMatchObject({
+        code: "integrations_unavailable",
+      });
+      await noApi.store.close();
     } finally {
       process.env = saved;
     }

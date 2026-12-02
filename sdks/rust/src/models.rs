@@ -365,7 +365,8 @@ pub struct Integration {
     pub provider: String,
     /// Where its credentials go: the provider's base URL.
     pub host: String,
-    /// `ok`, `failing` (`last_error` says why) or `untested`.
+    /// `pending` (not verified yet), `active` (the last test passed) or `failing`
+    /// (`last_error` says why).
     pub status: String,
     pub last_error: Option<String>,
     pub last_checked_at: Option<String>,
@@ -572,7 +573,7 @@ impl CreateIntegration {
 /// `None` keeps a field; `host: Some(None)` resets it to the provider's public host.
 /// `credentials` rotates the fields set (the others keep their value) and resumes every
 /// paused source using the integration. Changing the host of an integration that holds
-/// credentials needs every credential again. The status returns to `untested`.
+/// credentials needs every credential again. The status returns to `pending`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct IntegrationUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1017,7 +1017,7 @@ export interface ImportanceSamplingLoss {
 
 /** A connection to a provider (Langfuse, Hugging Face, W&B, ...), used by sources, HF imports and training loggers. Its credentials are write-only. */
 export interface Integration {
-  /** Integration id (`int_` and 24 hex characters). */
+  /** Opaque id: `int_…` on a self-hosted server, a UUID on Gradiated Cloud. Never parse it. */
   id: string;
   workspaceId: string;
   name: string;
@@ -1052,10 +1052,10 @@ export type IntegrationProvider = "langfuse" | "langsmith" | "braintrust" | "pos
 
 export const IntegrationProviderValues = ["langfuse", "langsmith", "braintrust", "posthog", "phoenix", "huggingface", "wandb", "mlflow"] as const;
 
-/** `ok`: the last connection test passed. `failing`: it failed (`last_error` says why). `untested`: never tested since it was created or changed. */
-export type IntegrationStatus = "ok" | "failing" | "untested";
+/** `pending`: not verified yet (created or changed since its last connection test). `active`: the last connection test passed. `failing`: it failed (`last_error` says why). */
+export type IntegrationStatus = "pending" | "active" | "failing";
 
-export const IntegrationStatusValues = ["ok", "failing", "untested"] as const;
+export const IntegrationStatusValues = ["pending", "active", "failing"] as const;
 
 export interface IntegrationUsage {
   /** Everything that uses the integration: sources, plus imports and runs that have not finished. At most 100 of each kind are listed. */
@@ -2462,7 +2462,7 @@ export interface UpdateCheckpointRequest {
   metadata?: Record<string, unknown> | undefined;
 }
 
-/** Changes the host or rotates credentials; the status returns to `untested`. Credential fields left out keep their value (send only `secret_key` to rotate a Langfuse secret key). Rotating resumes every paused source that uses the integration. */
+/** Changes the host or rotates credentials; the status returns to `pending`. Credential fields left out keep their value (send only `secret_key` to rotate a Langfuse secret key). Rotating resumes every paused source that uses the integration. */
 export interface UpdateIntegrationRequest {
   /** The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com, https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co, https://api.wandb.ai. Required for phoenix (your Phoenix Cloud space URL or self-hosted Phoenix) and mlflow (the tracking URI). Credentials are only ever sent to this host. Null resets it to the provider's public host. Changing the host of an integration that holds credentials needs every credential again, in this request. */
   host?: string | null | undefined;

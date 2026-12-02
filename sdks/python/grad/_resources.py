@@ -673,7 +673,7 @@ class Integrations(_Resource):
         Braintrust and W&B ``api_key``; PostHog ``personal_api_key``; Phoenix ``api_key``
         (optional); Hugging Face ``token``; MLflow ``token`` (optional). ``host`` defaults to the
         provider's public host (required for Phoenix and MLflow); ``name`` to the provider
-        (``langfuse``, then ``langfuse-2``, ...). It starts ``untested``: call ``.test()``."""
+        (``langfuse``, then ``langfuse-2``, ...). It starts ``pending``: call ``.test()``."""
         body: dict[str, Any] = {"provider": provider}
         if name is not None:
             body["name"] = h.check_slug(name, "integration name")

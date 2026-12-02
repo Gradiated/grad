@@ -106,14 +106,14 @@ export const UpdateIntegrationRequestSchema = z
   })
   .openapi("UpdateIntegrationRequest", {
     description:
-      "Changes the host or rotates credentials; the status returns to `untested`. Credential fields left out keep their value (send only `secret_key` to rotate a Langfuse secret key). Rotating resumes every paused source that uses the integration.",
+      "Changes the host or rotates credentials; the status returns to `pending`. Credential fields left out keep their value (send only `secret_key` to rotate a Langfuse secret key). Rotating resumes every paused source that uses the integration.",
   });
 
 export const IntegrationStatusSchema = z
-  .enum(["ok", "failing", "untested"])
+  .enum(["pending", "active", "failing"])
   .openapi("IntegrationStatus", {
     description:
-      "`ok`: the last connection test passed. `failing`: it failed (`last_error` says why). `untested`: never tested since it was created or changed.",
+      "`pending`: not verified yet (created or changed since its last connection test). `active`: the last connection test passed. `failing`: it failed (`last_error` says why).",
   });
 
 export type IntegrationStatus = z.infer<typeof IntegrationStatusSchema>;
@@ -121,7 +121,8 @@ export type IntegrationStatus = z.infer<typeof IntegrationStatusSchema>;
 export const IntegrationSchema = z
   .object({
     id: z.string().min(1).openapi({
-      description: "Integration id (`int_` and 24 hex characters).",
+      description:
+        "Opaque id: `int_…` on a self-hosted server, a UUID on Gradiated Cloud. Never parse it.",
     }),
     workspace_id: z.string().min(1),
     name: SlugSchema,

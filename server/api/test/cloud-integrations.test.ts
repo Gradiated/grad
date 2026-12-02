@@ -1,17 +1,15 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   createCloudIntegrations,
+  createUnconfiguredCloudIntegrations,
   integrationsUnavailable,
 } from "../src/cloud/integrations.js";
 import type { JwtClaims, JwtVerifier } from "../src/cloud/jwt.js";
-import { moveIntegrationsToCloud } from "../src/integrations/cloud-move.js";
-import {
-  allowedHostsOf,
-  checkCredentials,
-} from "../src/integrations/providers.js";
+import { reportIgnoredLocalIntegrations } from "../src/integrations/adapter.js";
+import { checkCredentials } from "../src/integrations/providers.js";
 import { createInternalApp } from "../src/routes/internal.js";
 import { createSecretsCipher } from "../src/secrets.js";
 import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
@@ -19,6 +17,9 @@ import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
 type Json = Record<string, any>;
 
 const BASE = "http://main-api.svc";
+/** Cloud integration ids are UUIDs, opaque to grad. */
+const SEEDED = "6f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
+const MISSING = "00000000-0000-4000-8000-000000000000";
 
 interface Stored extends Json {
   id: string;
@@ -33,7 +34,7 @@ interface Stored extends Json {
  * integration_changed when stale, 422 without one). Creates and credential
  * changes need a complete credential set and an https host; a host change
  * needs credentials; an ok/failing status needs last_checked_at, and an older
- * result than the stored one is ignored. allowed_hosts is derived from host.
+ * result than the stored one is ignored. Ids are UUIDs; there is no allowed_hosts.
  */
 const fakeMainApi = () => {
   const rows = new Map<string, Stored>();
@@ -55,7 +56,6 @@ const fakeMainApi = () => {
   };
   const calls: Array<{ method: string; path: string; body: Json | null }> = [];
   let mode: "up" | "down" | "5xx" | "badbody" | "418" | "401" = "up";
-  let n = 0;
   const now = "2026-12-02T10:00:00.000Z";
   const publicOf = ({ credentials: _c, workspace: _w, ...r }: Stored) => r;
   const json = (status: number, body: unknown) =>
@@ -105,16 +105,14 @@ const fakeMainApi = () => {
         body?.credentials,
       );
       if (problem) return json(422, problem);
-      n += 1;
       const created: Stored = {
-        id: (body?.id as string | undefined) ?? `int_cloud${n}`,
+        id: randomUUID(),
         workspace: ws,
         name: String(body?.name),
         provider: body?.provider,
         host: body?.host,
-        allowed_hosts: allowedHostsOf(String(body?.host)),
         credentials: body?.credentials ?? {},
-        status: "untested",
+        status: "pending",
         last_error: null,
         last_checked_at: null,
         created_at: now,
@@ -139,7 +137,6 @@ const fakeMainApi = () => {
       }
       const {
         version: _v,
-        allowed_hosts: _a,
         status,
         last_error,
         last_checked_at,
@@ -157,7 +154,7 @@ const fakeMainApi = () => {
         );
         if (problem) return json(422, problem);
       }
-      if ((status === "ok" || status === "failing") && !last_checked_at) {
+      if ((status === "active" || status === "failing") && !last_checked_at) {
         return json(422, {
           code: "validation_error",
           detail: "last_checked_at",
@@ -177,7 +174,6 @@ const fakeMainApi = () => {
       }
       if (hostChanged || change.credentials !== undefined) {
         Object.assign(row, change, {
-          allowed_hosts: allowedHostsOf(String(change.host ?? row.host)),
           version: nextVersion(),
         });
       }
@@ -208,9 +204,8 @@ const fakeMainApi = () => {
         workspace: WORKSPACE_A,
         provider: "langfuse",
         host: "https://cloud.langfuse.com",
-        allowed_hosts: ["cloud.langfuse.com"],
         credentials: {},
-        status: "untested",
+        status: "pending",
         last_error: null,
         last_checked_at: null,
         created_at: now,
@@ -241,13 +236,12 @@ describe("cloud integrations adapter", () => {
       name: "lf",
       provider: "langfuse",
       host: "https://cloud.langfuse.com",
-      allowedHosts: ["cloud.langfuse.com"],
       credentials: { public_key: "pk-lf-fake", secret_key: "sk-lf-fake" },
     });
     expect(created).toMatchObject({
       name: "lf",
       workspace_id: ws,
-      status: "untested",
+      status: "pending",
     });
     expect(api.calls.at(-1)).toMatchObject({
       method: "POST",
@@ -258,13 +252,12 @@ describe("cloud integrations adapter", () => {
         name: "lf",
         provider: "langfuse",
         host: "https://cloud.langfuse.com",
-        allowedHosts: [],
         credentials: {},
       }),
     ).rejects.toMatchObject({ status: 409, code: "integration_exists" });
 
     expect((await cloud.get(ws, created.id))?.name).toBe("lf");
-    expect(await cloud.get(ws, "int_missing")).toBeNull();
+    expect(await cloud.get(ws, MISSING)).toBeNull();
     expect((await cloud.getByName(ws, "lf"))?.id).toBe(created.id);
     expect(await cloud.getByName(ws, "nope")).toBeNull();
     const page = await cloud.list(ws, { provider: "langfuse" }, { limit: 10 });
@@ -277,30 +270,28 @@ describe("cloud integrations adapter", () => {
     const updated = await cloud.update(ws, created.id, {
       version: created.version,
       host: "https://langfuse.example.com",
-      allowedHosts: ["langfuse.example.com"],
       credentials: { public_key: "pk-2", secret_key: "sk-2" },
-      status: "ok",
+      status: "active",
       lastError: null,
       lastCheckedAt: "2026-12-02T11:00:00.000Z",
     });
     expect(updated).toMatchObject({
       host: "https://langfuse.example.com",
-      status: "ok",
+      status: "active",
       version: "v2",
     });
     expect(api.calls.at(-1)?.body).toEqual({
       version: "v1",
       host: "https://langfuse.example.com",
-      allowed_hosts: ["langfuse.example.com"],
       credentials: { public_key: "pk-2", secret_key: "sk-2" },
-      status: "ok",
+      status: "active",
       last_error: null,
       last_checked_at: "2026-12-02T11:00:00.000Z",
     });
     expect(
-      await cloud.update(ws, "int_missing", {
+      await cloud.update(ws, MISSING, {
         version: "v1",
-        status: "untested",
+        status: "pending",
       }),
     ).toBeNull();
     // The version it was based on is stale: a conflict, nothing written.
@@ -316,7 +307,7 @@ describe("cloud integrations adapter", () => {
     });
     // Every Cloud read carries a version, so a patch without one is a bug.
     await expect(
-      cloud.update(ws, created.id, { status: "untested" }),
+      cloud.update(ws, created.id, { status: "pending" }),
     ).rejects.toThrow(/version/);
 
     const resolved = await cloud.resolve(ws, created.id, "langfuse source");
@@ -324,13 +315,12 @@ describe("cloud integrations adapter", () => {
       record: expect.objectContaining({
         id: created.id,
         host: "https://langfuse.example.com",
-        allowed_hosts: ["langfuse.example.com"],
         workspace_id: ws,
       }),
       credentials: { public_key: "pk-2", secret_key: "sk-2" },
     });
     expect(api.calls.at(-1)?.body).toEqual({ use: "langfuse source" });
-    expect(await cloud.resolve(ws, "int_missing", "x")).toBeNull();
+    expect(await cloud.resolve(ws, MISSING, "x")).toBeNull();
 
     expect(await cloud.delete(ws, created.id)).toBe(true);
     expect(await cloud.delete(ws, created.id)).toBe(false);
@@ -339,26 +329,26 @@ describe("cloud integrations adapter", () => {
   it("treats an unreachable, failing or misbehaving main API as transient", async () => {
     const api = fakeMainApi();
     const cloud = adapterFor(api);
-    api.seed({ id: "int_x", name: "x" });
+    api.seed({ id: SEEDED, name: "x" });
 
     api.setMode("down");
-    await expect(
-      cloud.resolve(WORKSPACE_A, "int_x", "x"),
-    ).rejects.toMatchObject({
-      status: 503,
-      code: "integrations_unavailable",
-    });
+    await expect(cloud.resolve(WORKSPACE_A, SEEDED, "x")).rejects.toMatchObject(
+      {
+        status: 503,
+        code: "integrations_unavailable",
+      },
+    );
     api.setMode("5xx");
-    await expect(
-      cloud.resolve(WORKSPACE_A, "int_x", "x"),
-    ).rejects.toMatchObject({
+    await expect(cloud.resolve(WORKSPACE_A, SEEDED, "x")).rejects.toMatchObject(
+      {
+        status: 503,
+        code: "integrations_unavailable",
+      },
+    );
+    await expect(cloud.get(WORKSPACE_A, SEEDED)).rejects.toMatchObject({
       status: 503,
-      code: "integrations_unavailable",
     });
-    await expect(cloud.get(WORKSPACE_A, "int_x")).rejects.toMatchObject({
-      status: 503,
-    });
-    await expect(cloud.delete(WORKSPACE_A, "int_x")).rejects.toMatchObject({
+    await expect(cloud.delete(WORKSPACE_A, SEEDED)).rejects.toMatchObject({
       status: 503,
     });
     await expect(
@@ -375,11 +365,10 @@ describe("cloud integrations adapter", () => {
             name: "y",
             provider: "wandb",
             host: "https://api.wandb.ai",
-            allowedHosts: [],
             credentials: {},
           }),
-        () => cloud.resolve(WORKSPACE_A, "int_x", "x"),
-        () => cloud.get(WORKSPACE_A, "int_x"),
+        () => cloud.resolve(WORKSPACE_A, SEEDED, "x"),
+        () => cloud.get(WORKSPACE_A, SEEDED),
         () => cloud.list(WORKSPACE_A, {}, { limit: 1 }),
       ]) {
         await expect(call()).rejects.toMatchObject({
@@ -406,7 +395,15 @@ describe("cloud integrations adapter", () => {
       expect(JSON.stringify(res.body)).not.toContain("hf_fake");
       const [row] = [...api.rows.values()];
       expect(row?.credentials).toEqual({ token: "hf_fake" });
-      expect(row?.allowed_hosts).toEqual(["huggingface.co"]);
+      // A UUID from the main API: grad never parses integration ids.
+      expect(res.body.id).toBe(row?.id);
+      expect(res.body.id).toMatch(/^[0-9a-f-]{36}$/);
+      expect(api.calls.at(-1)?.body).toEqual({
+        name: "huggingface",
+        provider: "huggingface",
+        host: "https://huggingface.co",
+        credentials: { token: "hf_fake" },
+      });
       expect(
         await t.deps.store.integrations.list(WORKSPACE_A, {}, { limit: 10 }),
       ).toMatchObject({ data: [] });
@@ -442,8 +439,7 @@ describe("cloud integrations adapter", () => {
       if (!row) throw new Error("no row");
       const id = String(made.body.id);
 
-      // The main API's allow-list is not trusted beyond the record's host.
-      row.allowed_hosts = ["api.wandb.ai", "evil.example.com"];
+      // Only the record's host may receive its credentials.
       await expect(
         t.services.integrations.credentials(WORKSPACE_A, id, {
           use: "wandb logger",
@@ -457,8 +453,7 @@ describe("cloud integrations adapter", () => {
       ).toMatchObject({ value: "wb_fake" });
 
       // A host the main API returns on a private address is refused on Cloud.
-      row.host = "http://10.0.0.5:8080";
-      row.allowed_hosts = ["10.0.0.5:8080"];
+      row.host = "https://10.0.0.5:8080";
       await expect(
         t.services.integrations.credentials(WORKSPACE_A, id, {
           use: "wandb logger",
@@ -507,7 +502,7 @@ describe("cloud integrations: the main API's contract", () => {
     expect(patch?.body).toMatchObject({
       version: "v1",
       credentials: { public_key: "pk-lf-fake", secret_key: "sk-lf-new" },
-      status: "untested",
+      status: "pending",
     });
     expect(api.rows.get(id)?.version).toBe("v2");
 
@@ -546,9 +541,8 @@ describe("cloud integrations: the main API's contract", () => {
     expect(api.calls.filter((c) => c.method === "PATCH").at(-1)?.body).toEqual({
       version: "v1",
       host: "https://phoenix2.example.com",
-      allowed_hosts: ["phoenix2.example.com"],
       credentials: {},
-      status: "untested",
+      status: "pending",
       last_error: null,
     });
   });
@@ -588,7 +582,7 @@ describe("cloud integrations: the main API's contract", () => {
     const row = api.rows.get(id);
     if (!row) throw new Error("no row");
     Object.assign(row, {
-      status: "ok",
+      status: "active",
       last_error: null,
       last_checked_at: "2099-01-01T00:00:00.000Z",
     });
@@ -596,7 +590,7 @@ describe("cloud integrations: the main API's contract", () => {
       method: "POST",
     });
     expect(older.body).toMatchObject({
-      status: "ok",
+      status: "active",
       last_checked_at: "2099-01-01T00:00:00.000Z",
     });
 
@@ -651,181 +645,6 @@ describe("cloud integrations: the main API's contract", () => {
       method: "POST",
     });
     expect(test.body.code).toBe("integration_host_not_allowed");
-  });
-});
-
-describe("moving integrations to Cloud", () => {
-  let t: TestApp;
-
-  afterEach(async () => t.close());
-
-  it("moves each integration under its id with typed credentials, then forgets them", async () => {
-    t = await makeTestApp({ secrets: cipher() });
-    const lf = (
-      await t.json<Json>("/v1/integrations", {
-        body: {
-          provider: "langfuse",
-          name: "lf",
-          credentials: { public_key: "pk-lf-fake", secret_key: "sk:lf-fake" },
-        },
-      })
-    ).body;
-    const ml = (
-      await t.json<Json>("/v1/integrations", {
-        body: { provider: "mlflow", host: "https://mlflow.example.com" },
-      })
-    ).body;
-    await t.deps.store.integrations.update(WORKSPACE_A, ml.id, {
-      status: "failing",
-      last_error: "HTTP 500",
-      last_checked_at: "2026-12-01T00:00:00.000Z",
-    });
-    // A migrated secret two integrations share, and a name already taken on Cloud.
-    await t.services.secrets.put(WORKSPACE_A, "shared", "hf_fake", []);
-    for (const [id, name] of [
-      ["int_aaaa", "hf"],
-      ["int_bbbb", "hf-b"],
-    ] as const) {
-      await t.deps.store.integrations.create({
-        id,
-        workspaceId: WORKSPACE_A,
-        name,
-        provider: "huggingface",
-        host: "https://huggingface.co",
-        secretName: "shared",
-      });
-    }
-    // Unmovable: a migrated Langfuse secret holding only a secret key, a
-    // secret that went missing, and a plain-http self-hosted tool. The main
-    // API takes complete credential sets and https hosts only.
-    await t.services.secrets.put(WORKSPACE_A, "half", "sk-lf-only", []);
-    for (const [id, name, provider, host, secretName] of [
-      ["int_half", "lf-half", "langfuse", "https://cloud.langfuse.com", "half"],
-      [
-        "int_gone",
-        "ls-gone",
-        "langsmith",
-        "https://api.smith.langchain.com",
-        null,
-      ],
-      [
-        "int_http",
-        "ml-http",
-        "mlflow",
-        "http://mlflow.internal.example.com",
-        null,
-      ],
-    ] as const) {
-      await t.deps.store.integrations.create({
-        id,
-        workspaceId: WORKSPACE_A,
-        name,
-        provider,
-        host,
-        secretName,
-      });
-    }
-    const api = fakeMainApi();
-    api.seed({ id: "int_console", name: "hf", provider: "huggingface" });
-    // Already moved by an earlier boot.
-    api.seed({
-      id: lf.id,
-      name: "lf",
-      credentials: { public_key: "pk-lf-fake", secret_key: "sk:lf-fake" },
-    });
-
-    const moved = await moveIntegrationsToCloud({
-      store: t.deps.store,
-      secrets: t.services.secrets,
-      cloud: adapterFor(api),
-    });
-    expect(moved).toBe(4);
-    expect(api.rows.get(lf.id)?.credentials).toEqual({
-      public_key: "pk-lf-fake",
-      secret_key: "sk:lf-fake",
-    });
-    expect(api.rows.get(ml.id)).toMatchObject({
-      name: "mlflow",
-      host: "https://mlflow.example.com",
-      credentials: {},
-      status: "failing",
-      last_error: "HTTP 500",
-    });
-    expect(api.rows.get("int_aaaa")).toMatchObject({
-      name: "hf-2",
-      credentials: { token: "hf_fake" },
-    });
-    expect(api.rows.get("int_bbbb")).toMatchObject({
-      name: "hf-b",
-      credentials: { token: "hf_fake" },
-    });
-    // The unmovable ones are reported and stay; nothing was sent for them.
-    expect(
-      (await t.deps.store.integrations.listAll("", 100)).map((r) => r.id),
-    ).toEqual(["int_gone", "int_half", "int_http"]);
-    for (const id of ["int_gone", "int_half", "int_http"]) {
-      expect(api.rows.has(id)).toBe(false);
-    }
-    expect(
-      await t.deps.store.secrets.getSealed(WORKSPACE_A, "half"),
-    ).not.toBeNull();
-    // The copied test result was written against the moved record's version.
-    expect(
-      api.calls.filter((c) => c.method === "PATCH").map((c) => c.body),
-    ).toEqual([
-      expect.objectContaining({
-        version: expect.any(String),
-        status: "failing",
-        last_checked_at: "2026-12-01T00:00:00.000Z",
-      }),
-    ]);
-    for (const name of [`integration:${lf.id}`, "shared"]) {
-      expect(
-        await t.deps.store.secrets.getSealed(WORKSPACE_A, name),
-      ).toBeNull();
-    }
-
-    // Nothing movable left: a second boot moves nothing (and reports again).
-    expect(
-      await moveIntegrationsToCloud({
-        store: t.deps.store,
-        secrets: t.services.secrets,
-        cloud: adapterFor(api),
-      }),
-    ).toBe(0);
-  });
-
-  it("stops when every name is taken, and on a main API outage", async () => {
-    t = await makeTestApp({ secrets: cipher() });
-    await t.json("/v1/integrations", {
-      body: {
-        provider: "mlflow",
-        name: "ml",
-        host: "https://mlflow.example.com",
-      },
-    });
-    const api = fakeMainApi();
-    api.seed({ id: "int_c1", name: "ml" });
-    for (let n = 2; n <= 20; n += 1)
-      api.seed({ id: `int_c${n}`, name: `ml-${n}` });
-    await expect(
-      moveIntegrationsToCloud({
-        store: t.deps.store,
-        secrets: t.services.secrets,
-        cloud: adapterFor(api),
-      }),
-    ).rejects.toThrow(/every name is taken/);
-
-    const down = fakeMainApi();
-    down.setMode("down");
-    await expect(
-      moveIntegrationsToCloud({
-        store: t.deps.store,
-        secrets: t.services.secrets,
-        cloud: adapterFor(down),
-      }),
-    ).rejects.toMatchObject({ code: "integrations_unavailable" });
-    expect((await t.deps.store.integrations.listAll("", 10)).length).toBe(1);
   });
 });
 
@@ -907,6 +726,13 @@ describe("internal integration routes for the main API", () => {
         )
       ).status,
     ).toBe(422);
+    // Cloud ids are UUIDs: accepted as they are (an unknown one is unused).
+    const uuidUsage = await call(
+      `/internal/v1/workspaces/${WORKSPACE_A}/integrations/${SEEDED}/usage`,
+      "good",
+    );
+    expect(uuidUsage.status).toBe(200);
+    expect((await uuidUsage.json()).used_by.count).toBe(0);
 
     await t.deps.store.sources.update(source.id, {
       status: "paused",
@@ -926,5 +752,87 @@ describe("internal integration routes for the main API", () => {
     ).toEqual({
       resumed: [],
     });
+  });
+});
+
+describe("Cloud never uses grad's own integrations table", () => {
+  let t: TestApp;
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await t.close();
+  });
+
+  it("logs once at boot how many local integrations it ignores (a count only)", async () => {
+    t = await makeTestApp({ secrets: cipher() });
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    expect(await reportIgnoredLocalIntegrations(t.deps.store)).toBe(0);
+    expect(lines.join("\n")).not.toContain("ignored in Cloud mode");
+
+    for (const name of ["lf-old", "hf-old"]) {
+      await t.deps.store.integrations.create({
+        id: `int_${name.replace("-", "")}`,
+        workspaceId: WORKSPACE_A,
+        name,
+        provider: "huggingface",
+        host: "https://huggingface.co",
+        secretName: null,
+      });
+    }
+    expect(await reportIgnoredLocalIntegrations(t.deps.store)).toBe(2);
+    const said = lines.filter((l) => l.includes("ignored in Cloud mode"));
+    expect(said).toHaveLength(1);
+    expect(JSON.parse(said[0] ?? "{}")).toMatchObject({
+      level: "warn",
+      msg: "2 local integrations are ignored in Cloud mode",
+      count: 2,
+    });
+    expect(said[0]).not.toContain("lf-old");
+
+    // Cloud mode reads the main API, never those rows.
+    const api = fakeMainApi();
+    const cloud = await makeTestApp({ integrations: adapterFor(api) });
+    try {
+      expect((await cloud.json<Json>("/v1/integrations")).body.data).toEqual(
+        [],
+      );
+    } finally {
+      await cloud.close();
+    }
+  });
+
+  it("answers 503 integrations_unavailable without the main API's address", async () => {
+    t = await makeTestApp({
+      integrations: createUnconfiguredCloudIntegrations(),
+    });
+    const adapter = createUnconfiguredCloudIntegrations();
+    for (const call of [
+      () => adapter.list(WORKSPACE_A, {}, { limit: 1 }),
+      () => adapter.get(WORKSPACE_A, SEEDED),
+      () => adapter.getByName(WORKSPACE_A, "x"),
+      () =>
+        adapter.create(WORKSPACE_A, {
+          name: "x",
+          provider: "wandb",
+          host: "https://api.wandb.ai",
+          credentials: {},
+        }),
+      () => adapter.update(WORKSPACE_A, SEEDED, { version: "v1" }),
+      () => adapter.delete(WORKSPACE_A, SEEDED),
+      () => adapter.resolve(WORKSPACE_A, SEEDED, "x"),
+    ]) {
+      await expect(call()).rejects.toMatchObject({
+        status: 503,
+        code: "integrations_unavailable",
+      });
+    }
+    const res = await t.json<Json>("/v1/integrations");
+    expect([res.status, res.body.code]).toEqual([
+      503,
+      "integrations_unavailable",
+    ]);
   });
 });
