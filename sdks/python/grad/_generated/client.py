@@ -2750,6 +2750,7 @@ WhoamiResponse = TypedDict(
         "auth_kind": "str",
         "deployment_mode": "DeploymentMode",
         "capabilities": "WhoamiCapabilities",
+        "console_url": "NotRequired[str | None]",
     },
 )
 
@@ -3116,7 +3117,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "WaitTrainerOpsRequest": frozenset({"ids", "wait_s"}),
     "WarningEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
     "WhoamiCapabilities": frozenset({"inference_evals"}),
-    "WhoamiResponse": frozenset({"auth_kind", "capabilities", "deployment_mode", "workspace_id", "workspace_name"}),
+    "WhoamiResponse": frozenset({"auth_kind", "capabilities", "console_url", "deployment_mode", "workspace_id", "workspace_name"}),
 }
 """Property names of every object schema (for client-side typo checks)."""
 

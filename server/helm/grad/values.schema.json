@@ -362,6 +362,9 @@
         "corsOrigins": {
           "type": "string"
         },
+        "consoleUrl": {
+          "type": "string"
+        },
         "secretsKmsKeyId": {
           "type": "string"
         }

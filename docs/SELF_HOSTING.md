@@ -44,7 +44,7 @@ Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror i
 
 ## Web UI
 
-`grad-server` serves a built-in Web UI at `/` (`http://127.0.0.1:18787/` locally; disable with `UI_ENABLED=false` or Helm `ui.enabled=false`). Run `grad ui` (or `grad ui RUN_ID` / `grad ui trn_...`) to open it in your browser with your profile's API key pre-filled in the URL fragment (one click to sign in; credentials stay in tab-scoped `sessionStorage` only, never cookies or `localStorage`).
+`grad-server` serves a built-in Web UI at `/` (`http://127.0.0.1:18787/` locally; disable with `UI_ENABLED=false` or Helm `ui.enabled=false`). Run `grad ui` to open its runs page, or `grad <resource> view` to open one run, trainer, dataset, eval, artifact or checkpoint (`grad runs view RUN`, `grad datasets view NAME`, `grad artifacts view NAME@latest`, ...), in your browser with your profile's API key pre-filled in the URL fragment (one click to sign in; credentials stay in tab-scoped `sessionStorage` only, never cookies or `localStorage`). `--no-open` prints the URL without the key.
 
 - **Runs & Compare:** filter runs by status or search, watch live loss/LR/throughput/budget curves, promote or update checkpoints, view resolved YAML, cancel/resume runs, and compare 2–10 runs side by side (`/runs/compare?ids=...`).
 - **Playground (`/playground`):** chat interactively against checkpoints, `peft_lora` artifacts, or catalog models side by side — with image/audio uploads on multimodal models, collapsible `<think>` blocks, and per-token logprob/top-5 inspection.
@@ -105,7 +105,7 @@ Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror i
 | `METRICS_WORKSPACE_LABEL` | `false` | Emit per-workspace `grad_workspace_jobs{workspace}` gauge (use only with small workspace counts). |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | none (tracing off) | Enable OpenTelemetry OTLP/HTTP tracing (supports standard `OTEL_*` env vars). |
 | `UI_ENABLED` | `true` (`false` with `AUTH_MODE=cloud`) | Serve the built-in Web UI at `/`. |
-| `GRAD_CONSOLE_URL` | none | Optional base URL used to populate `console_url` links on API responses. |
+| `GRAD_CONSOLE_URL` | none | Optional base URL used to populate `console_url` links on API responses (and `GET /v1/whoami`). `grad ui` and `grad <resource> view` use it only on Gradiated Cloud; on a self-hosted server they open grad's own Web UI. |
 | `GRAD_CORS_ORIGINS` | none (CORS off) | Comma-separated allowed browser origins for `/v1` (bearer tokens only). |
 | `GRAD_SECRETS_KMS_KEY_ID` | none | AWS KMS key ID/ARN/alias for envelope-encrypting integration credentials ([CLOUD_MODE.md](CLOUD_MODE.md#secrets-on-kms)). |
 | `UI_DIR` | the image's `/app/ui` | Override path to built Web UI static assets. |

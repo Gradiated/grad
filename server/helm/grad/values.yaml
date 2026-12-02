@@ -227,6 +227,9 @@ cloud:
   gatewayUrl: ""
   # Browser origins allowed on /v1 (the console), comma-separated.
   corsOrigins: ""
+  # The console's training pages (GRAD_CONSOLE_URL, e.g. https://console.example.com/training):
+  # `console_url` links on runs, evals and trainers, and where `grad <resource> view` opens.
+  consoleUrl: ""
   # An AWS KMS key: integration credentials use envelope encryption under it.
   secretsKmsKeyId: ""
 

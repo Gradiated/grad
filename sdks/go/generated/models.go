@@ -4966,4 +4966,6 @@ type WhoamiResponse struct {
 	AuthKind       string             `json:"auth_kind"`
 	DeploymentMode DeploymentMode     `json:"deployment_mode"`
 	Capabilities   WhoamiCapabilities `json:"capabilities"`
+	// ConsoleURL Base URL of the web console's training pages (GRAD_CONSOLE_URL), or null when unset. Resource pages sit under it as in grad's own web UI: `/runs/{id}`, `/trainers/{id}`, `/datasets/{name}`, `/evals/{id}`, `/artifacts/{id}`. `grad <resource> view` opens these on Gradiated Cloud.
+	ConsoleURL *string `json:"console_url,omitempty"`
 }

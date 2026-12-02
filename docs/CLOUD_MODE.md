@@ -21,6 +21,7 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `INTERNAL_PORT` | workspace hooks, pins | ClusterIP-only internal listener port (Helm: `api.internalPort`, Service `<fullname>-internal`). Serves Cloud internal routes and/or lease-token minting. |
 | `GRAD_WORKSPACE_PURGE_DELAY_SECONDS` | | Grace period before purging a deleted workspace (default 7 days). |
 | `GRAD_CLOUD_INTEGRATIONS` | integrations | Default `false` (grad stores integrations itself). Set `true` once the product serves its integration routes: integrations then live in the main API ([Integrations](#integrations)). |
+| `GRAD_CONSOLE_URL` | the console | The console's training pages (e.g. `https://console.example.com/training`; Helm `cloud.consoleUrl`). Adds `console_url` links to runs, evals, trainers and checkpoints, and `GET /v1/whoami` returns it so `grad ui` and `grad <resource> view` open the console (signed in by the browser's console session, with no key in the URL). |
 | `GRAD_CORS_ORIGINS` | the console | Comma-separated allowed browser origins on `/v1` (`https://host[:port]`; `http` for localhost only). Off by default. |
 | `GRAD_SECRETS_KMS_KEY_ID` | secrets | AWS KMS key ID, ARN, or alias for envelope-encrypting integration credentials stored by grad (uses AWS credential chain / Pod Identity; `AWS_ENDPOINT_URL_KMS` overrides endpoint). |
 

@@ -230,7 +230,7 @@ export const CODEC: CodecTable = {
   "WaitTrainerOpsRequest": { o: [["waitS", "wait_s", 0]] },
   "WarningEvent": { o: [["runId", "run_id", 0]] },
   "WhoamiCapabilities": { o: [["inferenceEvals", "inference_evals", 0]] },
-  "WhoamiResponse": { o: [["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["authKind", "auth_kind", 0], ["deploymentMode", "deployment_mode", 0], ["capabilities", "capabilities", "WhoamiCapabilities"]] },
+  "WhoamiResponse": { o: [["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["authKind", "auth_kind", 0], ["deploymentMode", "deployment_mode", 0], ["capabilities", "capabilities", "WhoamiCapabilities"], ["consoleUrl", "console_url", 0]] },
 };
 
 export interface ClearTrainerSessionsParams {

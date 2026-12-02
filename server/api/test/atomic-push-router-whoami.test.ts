@@ -509,6 +509,7 @@ describe("GET /v1/whoami and Cloud-safe 501 inference_unavailable errors", () =>
       auth_kind: "api_key",
       deployment_mode: "self-hosted",
       capabilities: { inference_evals: false },
+      console_url: null,
     });
 
     const worker = await t.json("/v1/whoami", { token: TRAINER_KEY });
@@ -519,6 +520,7 @@ describe("GET /v1/whoami and Cloud-safe 501 inference_unavailable errors", () =>
       auth_kind: "worker",
       deployment_mode: "self-hosted",
       capabilities: { inference_evals: false },
+      console_url: null,
     });
   });
 
@@ -535,13 +537,17 @@ describe("GET /v1/whoami and Cloud-safe 501 inference_unavailable errors", () =>
       auth_kind: "dev",
       deployment_mode: "self-hosted",
       capabilities: { inference_evals: true },
+      console_url: null,
     });
   });
 
   it("reports cloud mode and returns Cloud-safe 501 inference_unavailable without self-hosted env hints", async () => {
     t = await makeTestApp({
       inferenceConfigured: false,
-      settings: { keysManagedByCloud: true },
+      settings: {
+        keysManagedByCloud: true,
+        consoleUrl: "https://console.example.com/training/",
+      },
     });
 
     const whoami = await t.json("/v1/whoami");
@@ -552,6 +558,7 @@ describe("GET /v1/whoami and Cloud-safe 501 inference_unavailable errors", () =>
       auth_kind: "api_key",
       deployment_mode: "cloud",
       capabilities: { inference_evals: false },
+      console_url: "https://console.example.com/training",
     });
 
     await t.json("/v1/datasets/cloud-prompts/records", {

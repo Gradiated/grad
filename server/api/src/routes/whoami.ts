@@ -50,6 +50,7 @@ export const registerWhoamiRoutes = (
           capabilities: {
             inference_evals: deps.inferenceConfigured,
           },
+          console_url: deps.settings.consoleUrl,
         },
         200,
       );

@@ -3520,6 +3520,9 @@ pub struct WhoamiResponse {
     pub auth_kind: String,
     pub deployment_mode: DeploymentMode,
     pub capabilities: WhoamiCapabilities,
+    /// Base URL of the web console's training pages (GRAD_CONSOLE_URL), or null when unset. Resource pages sit under it as in grad's own web UI: `/runs/{id}`, `/trainers/{id}`, `/datasets/{name}`, `/evals/{id}`, `/artifacts/{id}`. `grad <resource> view` opens these on Gradiated Cloud.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console_url: Option<String>,
 }
 
 /// Largest `limit` accepted by `list_api_keys` (the server clamps larger values).

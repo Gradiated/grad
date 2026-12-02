@@ -138,20 +138,21 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
     },
 
     /// List and inspect trainable base models
-    #[command(alias = "base-models")]
+    #[command(aliases = ["model", "base-models"])]
     Models {
         #[command(subcommand)]
         action: ModelsCmd,
     },
 
-    /// Create, push, render, score, filter and import datasets
+    /// Create, push, render, score, filter, import and view datasets
+    #[command(alias = "dataset")]
     Datasets {
         #[command(subcommand)]
         action: DatasetsCmd,
     },
 
     /// Scaffold, push, pull, manage, verify and shell into environments (Harbor & sandbox bundles)
-    #[command(alias = "environments")]
+    #[command(aliases = ["env", "environment", "environments"])]
     Envs {
         #[command(subcommand)]
         action: EnvsCmd,
@@ -191,20 +192,24 @@ Examples:
 --wait streams live metrics and prints the eval report and the download command.")]
     Train(Box<TrainArgs>),
 
-    /// Plan, create, list, get, follow and control managed runs and interactive trainers
-    #[command(after_help = "\
+    /// Plan, create, list, get, view, follow and control managed runs and interactive trainers
+    #[command(
+        alias = "run",
+        after_help = "\
 Examples:
   grad runs list
   grad runs list --kind interactive
   grad runs get grpo-math                   # managed run or interactive trainer (+ latest ops)
   grad runs watch grpo-math                 # live TUI for runs and interactive trainers
+  grad runs view grpo-math                  # its page in the web UI (Cloud: the console)
   grad runs snapshots release grpo-math --all
   grad runs stop trn_7c2e4a91b03d5f6e8a1c2b3d --abort
 
 Create interactive trainers and send ops from an SDK (client.trainers.create(...));
 see docs/TRAINER_API.md. An idle trainer pauses ($0/hr: state saved, no GPU held)
 and resumes on its next op; `grad runs stop` / `cancel` closes it and keeps its
-final state as a checkpoint.")]
+final state as a checkpoint."
+    )]
     Runs {
         #[command(subcommand)]
         action: RunsCmd,
@@ -227,7 +232,7 @@ Code scorers run in your process: use the Python SDK for those."
     )]
     Eval(Box<EvalTop>),
 
-    /// Plan, create, list, get and manage evaluations
+    /// Plan, create, list, get, view and manage evaluations
     #[command(after_help = "\
 Examples:
   grad evals plan --models qwen/qwen3-8b,sql-agent@latest --dataset sql-eval-holdout
@@ -241,19 +246,22 @@ Examples:
         action: EvalsCmd,
     },
 
-    /// List, get, download, upload and import immutable artifacts
+    /// List, get, view, download, upload and import immutable artifacts
+    #[command(alias = "artifact")]
     Artifacts {
         #[command(subcommand)]
         action: ArtifactsCmd,
     },
 
-    /// Update TTL/metadata or promote active checkpoints
+    /// Get, view, update TTL/metadata or promote active checkpoints
+    #[command(alias = "checkpoint")]
     Checkpoints {
         #[command(subcommand)]
         action: CheckpointsCmd,
     },
 
     /// Manage scoped workspace API keys
+    #[command(alias = "key")]
     Keys {
         #[command(subcommand)]
         action: KeysCmd,
@@ -295,6 +303,7 @@ mlflow. Sources (`grad sources add DATASET --from NAME`), HF imports and trainin
 loggers use an integration by name; with one integration of a provider, they
 use it by default. Credentials are encrypted at rest, never shown again, and
 only ever sent to the integration's host.")]
+    #[command(alias = "integration")]
     Integrations {
         #[command(subcommand)]
         action: IntegrationsCmd,
@@ -322,23 +331,26 @@ and last error columns of `grad sources list` and backs the schedule off
 (twice the interval per failure, at most an hour); after 10 failures in a row
 the source is paused. `grad sources sync ID` or rotating its integration's
 key (`grad integrations update NAME`) resumes it.")]
+    #[command(alias = "source")]
     Sources {
         #[command(subcommand)]
         action: SourcesCmd,
     },
 
-    /// Open the web UI in a browser with this profile's key filled in (one click signs in)
+    /// Open the web UI's runs page in a browser (Cloud: the console)
     #[command(after_help = "\
 Examples:
-  grad ui                         # runs list on the configured server
-  grad ui run_01J9X               # one run's page
-  grad ui trn_7c2e4a91b03d5f6e8a1c2b3d  # one trainer's page
+  grad ui                         # runs page of this profile's server
   grad --profile local ui         # the stack from `grad local up`
   grad ui --no-open               # print the URL (without the key)
+  grad runs view support-sft      # one run's page (also datasets, evals,
+                                  # artifacts and checkpoints: `grad <resource> view`)
 
-The key is handed over once in the URL fragment, which browsers never send to
-the server; the page keeps it in that tab's sessionStorage only. BROWSER
-overrides the browser command.")]
+On Gradiated Cloud the console opens, signed in by your browser's console
+session; no key goes in the URL. On a local or self-hosted server, grad's own
+web UI opens with this profile's key handed over once in the URL fragment,
+which browsers never send to the server; the page keeps it in that tab's
+sessionStorage only. BROWSER overrides the browser command.")]
     Ui(UiArgs),
 
     /// Diagnose config, credentials, server reachability, Docker, hardware and SDK parity
@@ -384,10 +396,17 @@ with 0% markup and are never logged or written to --out.")]
 
 #[derive(Args, Debug)]
 pub struct UiArgs {
-    /// Open this run's (or trainer's) page instead of the runs list
-    #[arg(value_name = "RUN_ID")]
-    pub run: Option<String>,
+    /// No longer takes a resource: `grad <resource> view` opens one
+    #[arg(hide = true)]
+    pub resource: Option<String>,
 
+    #[command(flatten)]
+    pub open: OpenArgs,
+}
+
+/// How `grad ui` and `grad <resource> view` show a page.
+#[derive(Args, Debug, Clone, Default)]
+pub struct OpenArgs {
     /// Print the URL instead of opening a browser
     #[arg(long)]
     pub no_open: bool,
@@ -466,6 +485,21 @@ pub enum DatasetsCmd {
     Get {
         /// Dataset name
         name: String,
+    },
+    /// Open the dataset's page in the web UI (Cloud: the console)
+    #[command(after_help = "\
+Examples:
+  grad datasets view support-prod
+  grad dataset view support-prod --no-open   # print the URL
+
+Opens Gradiated Cloud's console when this profile is signed in to Cloud (your
+browser's console session signs you in; no key goes in the URL), else grad's own
+web UI with this profile's key handed over once in the URL fragment.")]
+    View {
+        /// Dataset name
+        name: String,
+        #[command(flatten)]
+        open: OpenArgs,
     },
     /// Create an empty dataset
     Create {
@@ -938,6 +972,22 @@ Examples:
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(0..=200))]
         ops: Option<u32>,
     },
+    /// Open a run's or interactive trainer's page in the web UI (Cloud: the console)
+    #[command(after_help = "\
+Examples:
+  grad runs view support-sft
+  grad run view trn_7c2e4a91b03d5f6e8a1c2b3d
+  grad runs view run_01J9X --no-open    # print the URL
+
+Opens Gradiated Cloud's console when this profile is signed in to Cloud (your
+browser's console session signs you in; no key goes in the URL), else grad's own
+web UI with this profile's key handed over once in the URL fragment.")]
+    View {
+        /// Run (`run_...`) or interactive trainer (`trn_...`) id or name (a shared name opens the newest)
+        run: String,
+        #[command(flatten)]
+        open: OpenArgs,
+    },
     /// Print step metrics; --follow streams them live
     #[command(alias = "logs")]
     Metrics {
@@ -1047,6 +1097,20 @@ pub enum CheckpointsCmd {
     Get {
         /// Checkpoint id
         checkpoint: String,
+    },
+    /// Open the checkpoint on the web UI's artifacts page (Cloud: the console)
+    #[command(after_help = "\
+Examples:
+  grad checkpoints view ckpt_3f9c0a1b2c3d4e5f60718293
+
+Opens Gradiated Cloud's console when this profile is signed in to Cloud (your
+browser's console session signs you in; no key goes in the URL), else grad's own
+web UI with this profile's key handed over once in the URL fragment.")]
+    View {
+        /// Checkpoint id
+        checkpoint: String,
+        #[command(flatten)]
+        open: OpenArgs,
     },
     /// Update an active checkpoint's TTL (or make it permanent) and/or metadata
     #[command(after_help = "Examples:
@@ -1352,6 +1416,21 @@ pub enum EvalsCmd {
         #[arg(long)]
         by_scorer: bool,
     },
+    /// Open an eval's page in the web UI (Cloud: the console)
+    #[command(after_help = "\
+Examples:
+  grad evals view sql-baseline
+  grad eval view eval_01J9X --no-open   # print the URL
+
+Opens Gradiated Cloud's console when this profile is signed in to Cloud (your
+browser's console session signs you in; no key goes in the URL), else grad's own
+web UI with this profile's key handed over once in the URL fragment.")]
+    View {
+        /// Eval id or name (the newest eval with that name)
+        id: String,
+        #[command(flatten)]
+        open: OpenArgs,
+    },
     /// List evals (newest first)
     #[command(alias = "ls")]
     List {
@@ -1433,6 +1512,13 @@ pub enum LegacyEvalCmd {
         #[arg(long)]
         by_scorer: bool,
     },
+    /// Open an eval's page in the web UI (same as `grad evals view`)
+    View {
+        /// Eval id or name (the newest eval with that name)
+        id: String,
+        #[command(flatten)]
+        open: OpenArgs,
+    },
     #[command(hide = true, alias = "ls")]
     List {
         #[arg(long, value_name = "STATUS", value_delimiter = ',')]
@@ -1486,6 +1572,7 @@ impl From<LegacyEvalCmd> for EvalsCmd {
             LegacyEvalCmd::Plan(a) => EvalsCmd::Plan(a),
             LegacyEvalCmd::Create(a) => EvalsCmd::Create(a),
             LegacyEvalCmd::Get { id, by_scorer } => EvalsCmd::Get { id, by_scorer },
+            LegacyEvalCmd::View { id, open } => EvalsCmd::View { id, open },
             LegacyEvalCmd::List {
                 status,
                 search,
@@ -1543,6 +1630,21 @@ pub enum ArtifactsCmd {
     Get {
         /// Artifact reference
         reference: String,
+    },
+    /// Open an artifact's page in the web UI (Cloud: the console)
+    #[command(after_help = "\
+Examples:
+  grad artifacts view support-sft@latest
+  grad artifact view support-sft@3 --no-open   # print the URL
+
+Opens Gradiated Cloud's console when this profile is signed in to Cloud (your
+browser's console session signs you in; no key goes in the URL), else grad's own
+web UI with this profile's key handed over once in the URL fragment.")]
+    View {
+        /// Artifact reference (id, NAME@VERSION or NAME@latest)
+        reference: String,
+        #[command(flatten)]
+        open: OpenArgs,
     },
     /// Download, verify and extract an artifact into a PEFT directory
     #[command(after_help = "\

@@ -149,6 +149,10 @@ export const WhoamiResponseSchema = z
     }),
     deployment_mode: DeploymentModeSchema,
     capabilities: WhoamiCapabilitiesSchema,
+    console_url: nullable(z.string()).optional().openapi({
+      description:
+        "Base URL of the web console's training pages (GRAD_CONSOLE_URL), or null when unset. Resource pages sit under it as in grad's own web UI: `/runs/{id}`, `/trainers/{id}`, `/datasets/{name}`, `/evals/{id}`, `/artifacts/{id}`. `grad <resource> view` opens these on Gradiated Cloud.",
+    }),
   })
   .openapi("WhoamiResponse");
 

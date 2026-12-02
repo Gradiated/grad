@@ -46,7 +46,7 @@ All four SDKs and the CLI follow identical rules so switching between them has z
 | Checkpoint update/promote | `checkpoints.update` / `promote` | `checkpoints.update` / `promote` | `Checkpoints.Update` / `Promote` | `checkpoints().update` / `promote` | `grad checkpoints update\|promote` |
 | Artifact download/upload/HF | `artifacts.download` / `upload` / `from_hf` | `artifacts.download` / `upload` / `fromHf` | `Artifacts.Download` / `Upload` / `FromHF` | `artifacts().download` / `upload` / `import_hf` | `grad artifacts download\|upload\|import` |
 | Create & wait eval | `evals.create(...).wait()` | `evals.create(...).wait()` | `Evals.Create(...).Wait(ctx)` | `evals().create` / `wait` | `grad eval --wait` |
-| Interactive trainer | `client.trainers.create(...)` | `grad.trainers.create(...)` | `client.Trainers.Create(...)` | `client.trainers().create(...)` | `grad trainers list\|get\|close` |
+| Interactive trainer | `client.trainers.create(...)` | `grad.trainers.create(...)` | `client.Trainers.Create(...)` | `client.trainers().create(...)` | `grad runs get\|stop\|view trn_...` |
 | Decoupled sampler | `client.open_sampler(...)` | `grad.openSampler(...)` | `client.Trainers.OpenSampler(...)` | `client.open_sampler(...)` | — |
 | Stream sample tokens | `trainer.sample_stream(...)` | `trainer.sampleStream(...)` | `tr.SampleStream(...)` | `s.sample_stream(...)` | — |
 | Usage summary | `client.usage.summary(...)` | `grad.usage.summary(...)` | `client.Usage.Summary(...)` | `client.usage().summary(...)` | `grad usage` |

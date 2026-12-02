@@ -7,6 +7,13 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **`grad <resource> view` (CLI, `GET /v1/whoami`, Helm):**
+  - Added `grad runs view RUN` (runs and interactive trainers), `grad datasets view NAME`, `grad evals view EVAL`, `grad artifacts view REF` (`NAME@latest` too) and `grad checkpoints view CKPT`. Each resolves its reference like the group's `get` and opens the resource's page.
+  - On Gradiated Cloud these open the console, signed in by the browser's console session, with no key in the URL. On a local or self-hosted server they open grad's own web UI and hand over the profile's key once in the `#key=` fragment, as before. `--no-open` prints the URL; `--json` returns `{url, mode, opened}`.
+  - **Breaking (CLI):** `grad ui` takes no run or trainer id any more. It opens the runs page (`/runs`, on the console on Cloud); `grad ui RUN` exits `2` and names the `view` command to use.
+  - Resource groups answer to their singular: `grad run`, `dataset`, `artifact`, `checkpoint`, `model`, `env`, `key`, `integration` and `source` (`grad eval view` works too).
+  - `GET /v1/whoami` returns `console_url`: the server's `GRAD_CONSOLE_URL` (the console's training pages), or null. Helm sets it from `cloud.consoleUrl`.
+
 ## [0.2.0-alpha.15] - 2026-12-02
 Gradiated Cloud integrations follow the main API's contract (record versions, 409 `integration_changed`, https-only hosts, complete credential sets). Zero new database migrations. On the switch to `GRAD_CLOUD_INTEGRATIONS`, an integration the main API can't take (incomplete credentials or a plain-http host) is logged as `integration not moved to Cloud` and stays in grad's database with what it has: reconnect it in the console, then delete grad's copy.
 
