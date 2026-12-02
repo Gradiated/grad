@@ -1944,7 +1944,7 @@ SourcePageResponse = TypedDict(
 SourceProvider = TypedDict(
     "SourceProvider",
     {
-        "kind": "str",
+        "kind": "NotRequired[str]",
         "integration": "NotRequired[str]",
         "project": "NotRequired[str | None]",
         "filters": "NotRequired[dict[str, Any]]",

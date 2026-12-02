@@ -54,8 +54,9 @@ export const SourceProviderSchema = z
       .string()
       .min(1)
       .max(40)
+      .optional()
       .openapi({
-        description: `One of ${SOURCE_PROVIDERS.join(", ")}; anything else is 422 source_provider_unsupported.`,
+        description: `One of ${SOURCE_PROVIDERS.join(", ")}; anything else is 422 source_provider_unsupported. Optional with \`integration\` (the integration's provider); one of the two is required.`,
         example: "langfuse",
       }),
     integration: IntegrationRefSchema.optional().openapi({

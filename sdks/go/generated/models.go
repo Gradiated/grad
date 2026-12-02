@@ -3987,8 +3987,8 @@ type Source struct {
 
 // SourceProvider is generated from the OpenAPI schema.
 type SourceProvider struct {
-	// Kind One of langfuse, langsmith, braintrust, posthog, phoenix, gradiated; anything else is 422 source_provider_unsupported.
-	Kind string `json:"kind"`
+	// Kind One of langfuse, langsmith, braintrust, posthog, phoenix, gradiated; anything else is 422 source_provider_unsupported. Optional with `integration` (the integration's provider); one of the two is required.
+	Kind *string `json:"kind,omitempty"`
 	// Integration Name of the integration to read through (its host and credentials). Optional when the workspace has exactly one integration of this provider; with several, 422 integration_ambiguous lists them. Not used by 'gradiated'.
 	Integration *string `json:"integration,omitempty"`
 	// Project The provider project to read. Required for braintrust (project id or name) and posthog (numeric project id); optional elsewhere (LangSmith project, Phoenix project).

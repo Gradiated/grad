@@ -7288,7 +7288,8 @@ components:
           minLength: 1
           maxLength: 40
           description: One of langfuse, langsmith, braintrust, posthog, phoenix, gradiated; anything else is 422
-            source_provider_unsupported.
+            source_provider_unsupported. Optional with `integration` (the integration's provider); one of the two is
+            required.
           example: langfuse
         integration:
           type: string
@@ -7323,8 +7324,6 @@ components:
               - prod
             environment: production
             min_score: 0.5
-      required:
-        - kind
       additionalProperties: false
     UpdateSourceRequest:
       type: object
