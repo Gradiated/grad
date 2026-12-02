@@ -102,10 +102,13 @@ export const MAX_USED_BY_IDS = 100;
 
 export const IntegrationUsageSchema = z
   .object({
-    count: z.number().int().min(0).openapi({
-      description:
-        `Everything that uses the integration: sources, plus imports and runs that have not finished. At most ${MAX_USED_BY_IDS} of each kind are listed.`,
-    }),
+    count: z
+      .number()
+      .int()
+      .min(0)
+      .openapi({
+        description: `Everything that uses the integration: sources, plus imports and runs that have not finished. At most ${MAX_USED_BY_IDS} of each kind are listed.`,
+      }),
     sources: z
       .array(z.object({ id: z.string().min(1), dataset: z.string().min(1) }))
       .openapi({ description: "Sources syncing through it." }),

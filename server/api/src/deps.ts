@@ -1,3 +1,4 @@
+import type { IntegrationsAdapter } from "./integrations/adapter.js";
 import type { AuthAdapter, BillingAdapter, TracesAdapter } from "./adapters.js";
 import type { EphemeralRuntime } from "./cache/index.js";
 import type { EvalModelResolver } from "./cloud/gateway.js";
@@ -163,6 +164,11 @@ export interface AppDependencies {
   prices?: CloudPrices | null | undefined;
   /** Cloud only: gateway traces for the `gradiated` source. */
   traces?: TracesAdapter | null | undefined;
+  /**
+   * Cloud only (GRAD_CLOUD_INTEGRATIONS): integrations in the main API.
+   * Unset: grad's own table, credentials sealed with `secrets`.
+   */
+  integrations?: IntegrationsAdapter | null | undefined;
   /** The built web UI, served at `/` (null or absent: UI disabled or not built). */
   ui?: UiBundle | null | undefined;
   /** Ephemeral stream bus for trainer sample SSE (defaults to `ephemeral.opStreamBus` or in-memory). */

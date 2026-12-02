@@ -1,0 +1,264 @@
+import { z } from "zod";
+
+import {
+  CREDENTIAL_FIELDS,
+  INTEGRATION_PROVIDERS,
+  type Credentials,
+} from "../contracts.js";
+import { ApiError, conflict } from "../errors.js";
+import type {
+  IntegrationPatch,
+  IntegrationRecord,
+  IntegrationsAdapter,
+} from "../integrations/adapter.js";
+import { log } from "../telemetry/log.js";
+import {
+  cloudRequest,
+  cloudUrl,
+  detailOf,
+  isOk,
+  type CloudResponse,
+} from "./http.js";
+
+const RecordSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  provider: z.enum(INTEGRATION_PROVIDERS),
+  host: z.string().min(1),
+  allowed_hosts: z.array(z.string()),
+  status: z.enum(["ok", "failing", "untested"]),
+  last_error: z.string().nullable(),
+  last_checked_at: z.string().nullable(),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
+const PageSchema = z.object({
+  data: z.array(RecordSchema),
+  next_cursor: z.string().nullable(),
+});
+
+const ResolvedSchema = RecordSchema.extend({
+  credentials: z.partialRecord(z.enum(CREDENTIAL_FIELDS), z.string()),
+});
+
+/** 503: the main API is down; callers treat it as transient. */
+export const integrationsUnavailable = (why: string): ApiError =>
+  new ApiError(
+    503,
+    "integrations_unavailable",
+    "Integrations unavailable",
+    `Gradiated Cloud integrations are unavailable (${why}); retry shortly.`,
+  );
+
+const upstreamError = (what: string, res: CloudResponse): ApiError =>
+  res.status >= 500
+    ? integrationsUnavailable(`${what} returned HTTP ${res.status}`)
+    : new ApiError(
+        502,
+        "integrations_upstream_error",
+        "Gradiated Cloud integrations failed",
+        `Gradiated Cloud ${what} returned HTTP ${res.status}${detailOf(res)}.`,
+      );
+
+/**
+ * Gradiated Cloud: integrations live in the main API's database, next to the
+ * workspace (encrypted with its KMS key). grad calls its internal routes with
+ * the service token and keeps no credentials; `resolve` is called for each
+ * use and the result is never stored.
+ *
+ *   GET    {base}/api/internal/v1/training/workspaces/{ws}/integrations?provider=&name=&cursor=&limit=
+ *   GET    …/integrations/{id}
+ *   POST   …/integrations                {id?, name, provider, host, allowed_hosts, credentials}
+ *   PATCH  …/integrations/{id}           {host?, allowed_hosts?, credentials?, status?, last_error?, last_checked_at?}
+ *   DELETE …/integrations/{id}
+ *   POST   …/integrations/{id}/resolve   {use} -> the record plus `credentials`
+ */
+export const createCloudIntegrations = (options: {
+  internalApiBaseUrl: string;
+  serviceToken: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): IntegrationsAdapter => {
+  const base = `${cloudUrl("CLOUD_INTERNAL_API_URL", options.internalApiBaseUrl)}/api/internal/v1/training/workspaces`;
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+
+  const call = async (
+    method: "GET" | "POST" | "PATCH" | "DELETE",
+    workspaceId: string,
+    path: string,
+    body?: unknown,
+  ): Promise<CloudResponse> => {
+    const url = `${base}/${encodeURIComponent(workspaceId)}/integrations${path}`;
+    try {
+      return await cloudRequest(fetchFn, url, {
+        method,
+        token: options.serviceToken,
+        body,
+        timeoutMs: options.timeoutMs ?? 10_000,
+      });
+    } catch (error) {
+      log("warn", "cloud integrations request failed", {
+        workspace_id: workspaceId,
+        method,
+        error,
+      });
+      throw integrationsUnavailable("the main API is unreachable");
+    }
+  };
+
+  const record = (
+    workspaceId: string,
+    what: string,
+    res: CloudResponse,
+  ): IntegrationRecord => {
+    const parsed = RecordSchema.safeParse(res.json);
+    if (!parsed.success) {
+      throw new ApiError(
+        502,
+        "integrations_upstream_error",
+        "Gradiated Cloud integrations failed",
+        `Gradiated Cloud ${what} returned an unexpected body.`,
+      );
+    }
+
+    return { ...parsed.data, workspace_id: workspaceId };
+  };
+
+  /** A record, or null on 404. */
+  const maybe = (
+    workspaceId: string,
+    what: string,
+    res: CloudResponse,
+  ): IntegrationRecord | null => {
+    if (res.status === 404) return null;
+    if (!isOk(res.status)) throw upstreamError(what, res);
+
+    return record(workspaceId, what, res);
+  };
+
+  const id = (value: string) => `/${encodeURIComponent(value)}`;
+
+  const list = async (
+    workspaceId: string,
+    query: Record<string, string | number | undefined>,
+  ) => {
+    const qs = new URLSearchParams();
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined) qs.set(key, String(value));
+    }
+    const res = await call("GET", workspaceId, `?${qs.toString()}`);
+    if (!isOk(res.status)) throw upstreamError("integrations list", res);
+    const page = PageSchema.safeParse(res.json);
+    if (!page.success) {
+      throw new ApiError(
+        502,
+        "integrations_upstream_error",
+        "Gradiated Cloud integrations failed",
+        "Gradiated Cloud integrations list returned an unexpected body.",
+      );
+    }
+
+    return {
+      data: page.data.data.map((r) => ({ ...r, workspace_id: workspaceId })),
+      next_cursor: page.data.next_cursor,
+    };
+  };
+
+  const patchBody = (patch: IntegrationPatch) => ({
+    ...(patch.host !== undefined ? { host: patch.host } : {}),
+    ...(patch.allowedHosts !== undefined
+      ? { allowed_hosts: patch.allowedHosts }
+      : {}),
+    ...(patch.credentials !== undefined
+      ? { credentials: patch.credentials }
+      : {}),
+    ...(patch.status !== undefined ? { status: patch.status } : {}),
+    ...(patch.lastError !== undefined ? { last_error: patch.lastError } : {}),
+    ...(patch.lastCheckedAt !== undefined
+      ? { last_checked_at: patch.lastCheckedAt }
+      : {}),
+  });
+
+  return {
+    list: (workspaceId, filter, page) =>
+      list(workspaceId, {
+        provider: filter.provider,
+        cursor: page.cursor ?? undefined,
+        limit: page.limit,
+      }),
+
+    get: async (workspaceId, integrationId) =>
+      maybe(
+        workspaceId,
+        "integration get",
+        await call("GET", workspaceId, id(integrationId)),
+      ),
+
+    getByName: async (workspaceId, name) =>
+      (await list(workspaceId, { name, limit: 1 })).data.find(
+        (r) => r.name === name,
+      ) ?? null,
+
+    create: async (workspaceId, input) => {
+      const res = await call("POST", workspaceId, "", {
+        ...(input.id !== undefined ? { id: input.id } : {}),
+        name: input.name,
+        provider: input.provider,
+        host: input.host,
+        allowed_hosts: input.allowedHosts,
+        credentials: input.credentials,
+      });
+      if (res.status === 409) {
+        throw conflict(
+          "integration_exists",
+          `An integration named '${input.name}' already exists in this workspace.`,
+        );
+      }
+      if (!isOk(res.status)) throw upstreamError("integration create", res);
+
+      return record(workspaceId, "integration create", res);
+    },
+
+    update: async (workspaceId, integrationId, patch) =>
+      maybe(
+        workspaceId,
+        "integration update",
+        await call("PATCH", workspaceId, id(integrationId), patchBody(patch)),
+      ),
+
+    delete: async (workspaceId, integrationId) => {
+      const res = await call("DELETE", workspaceId, id(integrationId));
+      if (res.status === 404) return false;
+      if (!isOk(res.status)) throw upstreamError("integration delete", res);
+
+      return true;
+    },
+
+    resolve: async (workspaceId, integrationId, use) => {
+      const res = await call(
+        "POST",
+        workspaceId,
+        `${id(integrationId)}/resolve`,
+        { use },
+      );
+      if (res.status === 404) return null;
+      if (!isOk(res.status)) throw upstreamError("integration resolve", res);
+      const parsed = ResolvedSchema.safeParse(res.json);
+      if (!parsed.success) {
+        throw new ApiError(
+          502,
+          "integrations_upstream_error",
+          "Gradiated Cloud integrations failed",
+          "Gradiated Cloud integration resolve returned an unexpected body.",
+        );
+      }
+      const { credentials, ...rest } = parsed.data;
+
+      return {
+        record: { ...rest, workspace_id: workspaceId },
+        credentials: credentials as Credentials,
+      };
+    },
+  };
+};

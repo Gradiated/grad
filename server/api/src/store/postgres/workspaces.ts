@@ -128,6 +128,7 @@ export const createWorkspaceRepository = (
       let rows = 0;
       for (const table of [
         "grad_sources",
+        "grad_integrations",
         "grad_secrets",
         "grad_media",
         // Legacy table kept expand-only for rolling upgrades (FK ON DELETE RESTRICT to grad_artifacts).

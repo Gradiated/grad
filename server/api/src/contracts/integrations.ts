@@ -42,7 +42,7 @@ export const CREDENTIAL_FIELDS = [
 export type CredentialField = (typeof CREDENTIAL_FIELDS)[number];
 
 /** Typed credentials, by wire field name; never returned by any endpoint. */
-export type Credentials = Partial<Record<CredentialField, string>>;
+export type Credentials = { [K in CredentialField]?: string | undefined };
 
 export const MAX_CREDENTIAL_BYTES = 8 * 1024;
 
@@ -94,9 +94,14 @@ export const CreateIntegrationRequestSchema = z
 
 export const UpdateIntegrationRequestSchema = z
   .strictObject({
-    host: z.string().max(2048).nullable().optional().openapi({
-      description: `${HOST_DESCRIPTION} Null resets it to the provider's public host. Changing the host of an integration that holds credentials needs every credential again, in this request.`,
-    }),
+    host: z
+      .string()
+      .max(2048)
+      .nullable()
+      .optional()
+      .openapi({
+        description: `${HOST_DESCRIPTION} Null resets it to the provider's public host. Changing the host of an integration that holds credentials needs every credential again, in this request.`,
+      }),
     credentials: IntegrationCredentialsSchema.optional(),
   })
   .openapi("UpdateIntegrationRequest", {
@@ -115,10 +120,9 @@ export type IntegrationStatus = z.infer<typeof IntegrationStatusSchema>;
 
 export const IntegrationSchema = z
   .object({
-    id: z
-      .string()
-      .min(1)
-      .openapi({ description: "Integration id (`int_` and 24 hex characters)." }),
+    id: z.string().min(1).openapi({
+      description: "Integration id (`int_` and 24 hex characters).",
+    }),
     workspace_id: z.string().min(1),
     name: SlugSchema,
     provider: IntegrationProviderSchema,

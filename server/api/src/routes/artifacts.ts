@@ -21,7 +21,6 @@ import {
   jsonBody,
   jsonResponse,
   requireScope,
-  requireSecretUse,
   workspaceOf,
   type AppEnv,
 } from "./helpers.js";
@@ -174,9 +173,6 @@ export const registerArtifactRoutes = (
     async (c) => {
       const principal = requireScope(c, "artifacts:write");
       const body = c.req.valid("json");
-      requireSecretUse(c, [
-        body.source.kind === "hf" ? body.source.secret : undefined,
-      ]);
       const created = await services.artifactImports.create(
         principal,
         body,

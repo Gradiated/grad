@@ -21,13 +21,15 @@ import type {
   EvalStatus,
   EvalTrajectory,
   ImportJob,
+  IntegrationProvider,
+  IntegrationStatus,
+  IntegrationUsage,
   ImportStatus,
   MetricPoint,
   Modality,
   RecipeKind,
   ResolvedRunConfig,
   RunStatus,
-  Secret,
   SourceProviderKind,
   UsageGroupBy,
   UsageKind,
@@ -554,7 +556,9 @@ export interface ArtifactImportPayload {
         kind: "hf";
         repo: string;
         revision: string | null;
-        secret: string | null;
+        /** The huggingface integration whose token it uses (name for display). */
+        integration: string | null;
+        integration_id?: string | null | undefined;
       };
   /** Set at create (run/upload/import); an HF import's `uri` once pinned. */
   provenance: ArtifactProvenance;
@@ -1248,18 +1252,26 @@ export interface SealedSecretRow {
   wrappedKey?: Buffer | null | undefined;
 }
 
+/** A sealed secret's metadata (internal storage of integration credentials). */
+export interface Secret {
+  name: string;
+  workspace_id: string;
+  allowed_hosts: string[];
+  created_at: string;
+  updated_at: string;
+}
+
 export interface SecretRepository {
   /** Creates or replaces the value of (workspace, name). */
   put(input: {
     workspaceId: string;
     name: string;
     sealed: SealedSecretRow;
-    /** Normalised hosts the value may be sent to (secret-hosts.ts). */
+    /** The hosts the value may be sent to (the integration's own). */
     allowedHosts: readonly string[];
   }): Promise<Secret>;
   get(workspaceId: string, name: string): Promise<Secret | null>;
   getSealed(workspaceId: string, name: string): Promise<SealedSecretRow | null>;
-  list(workspaceId: string, page: PageRequest): Promise<Page<Secret>>;
   delete(workspaceId: string, name: string): Promise<boolean>;
   /** Up to `limit` values sealed under a key other than `keyId`, by id after `afterId` (re-seal backlog). */
   listSealedNotUnder(
@@ -1283,14 +1295,77 @@ export interface SecretRepository {
   ): Promise<boolean>;
 }
 
+/** A locally stored integration (grad_integrations). */
+export interface IntegrationRow {
+  id: string;
+  workspace_id: string;
+  name: string;
+  provider: IntegrationProvider;
+  host: string;
+  /** The grad_secrets row holding its credentials; null without any. */
+  secret_name: string | null;
+  status: IntegrationStatus;
+  last_error: string | null;
+  last_checked_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type IntegrationRowPatch = Partial<
+  Pick<
+    IntegrationRow,
+    "host" | "secret_name" | "status" | "last_error" | "last_checked_at"
+  >
+>;
+
+export interface IntegrationRepository {
+  /** 409 integration_exists when the name (or id) is taken. */
+  create(input: {
+    id: string;
+    workspaceId: string;
+    name: string;
+    provider: IntegrationProvider;
+    host: string;
+    secretName: string | null;
+  }): Promise<IntegrationRow>;
+  get(workspaceId: string, id: string): Promise<IntegrationRow | null>;
+  getByName(workspaceId: string, name: string): Promise<IntegrationRow | null>;
+  list(
+    workspaceId: string,
+    filter: { provider?: IntegrationProvider | undefined },
+    page: PageRequest,
+  ): Promise<Page<IntegrationRow>>;
+  update(
+    workspaceId: string,
+    id: string,
+    patch: IntegrationRowPatch,
+  ): Promise<IntegrationRow | null>;
+  delete(workspaceId: string, id: string): Promise<boolean>;
+  /** Integrations other than `exceptId` whose credentials are `secretName`. */
+  sharingSecret(
+    workspaceId: string,
+    secretName: string,
+    exceptId: string,
+  ): Promise<number>;
+  /** Up to `limit` rows of any workspace, by id after `afterId` (the Cloud move). */
+  listAll(afterId: string, limit: number): Promise<IntegrationRow[]>;
+  /** What references `integrationId`: sources, and unfinished imports and runs. */
+  usage(
+    workspaceId: string,
+    integrationId: string,
+    limit: number,
+  ): Promise<IntegrationUsage>;
+}
+
 export interface SourceRecord {
   id: string;
   workspace_id: string;
   dataset_id: string;
   dataset: string;
   provider: SourceProviderKind;
-  host: string | null;
-  secret_name: string | null;
+  /** The integration it reads through (null for 'gradiated'). */
+  integration_id: string | null;
+  integration_name: string | null;
   project: string | null;
   filters: Record<string, unknown>;
   sample_rate: number;
@@ -1353,8 +1428,8 @@ export interface SourceRepository {
     workspaceId: string;
     datasetId: string;
     provider: SourceProviderKind;
-    host: string | null;
-    secretName: string | null;
+    integrationId: string | null;
+    integrationName: string | null;
     project: string | null;
     filters: Record<string, unknown>;
     sampleRate: number;
@@ -1390,8 +1465,11 @@ export interface SourceRepository {
     patch: SourcePatch,
     expectJobId?: string | undefined,
   ): Promise<SourceRecord | null>;
-  /** Ids of sources that read `secretName`. */
-  usingSecret(workspaceId: string, secretName: string): Promise<string[]>;
+  /** Ids of sources that read through integration `integrationId`. */
+  usingIntegration(
+    workspaceId: string,
+    integrationId: string,
+  ): Promise<string[]>;
 }
 
 // --- Worker tokens -----------------------------------------------------------------
@@ -1504,6 +1582,7 @@ export interface Repositories {
   evals: EvalRepository;
   usage: UsageRepository;
   secrets: SecretRepository;
+  integrations: IntegrationRepository;
   sources: SourceRepository;
   workerTokens: WorkerTokenRepository;
   workspaces: WorkspaceRepository;

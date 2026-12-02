@@ -7,6 +7,10 @@
  *
  *   GET    /internal/v1/workspaces/{ws}/artifacts/{id}               artifacts:read | artifacts:pin
  *          -> {artifact, object, download_url (presigned GET, 15 min), expires_at}
+ *   GET    /internal/v1/workspaces/{ws}/integrations/{id}/usage      integrations:usage
+ *          -> {used_by} (the main API answers a delete with 409 while count > 0)
+ *   POST   /internal/v1/workspaces/{ws}/integrations/{id}/rotated    integrations:rotated
+ *          -> {resumed: [source ids]} (credentials changed: paused sources resume)
  */
 import { Hono, type Context } from "hono";
 
@@ -23,15 +27,28 @@ import {
 import { toPublicArtifact } from "../services/artifacts.js";
 import type { Services } from "../services/index.js";
 
-const CLOUD_SERVICE_SCOPES = ["artifacts:read", "artifacts:pin"] as const;
+const CLOUD_SERVICE_SCOPES = [
+  "artifacts:read",
+  "artifacts:pin",
+  "integrations:usage",
+  "integrations:rotated",
+] as const;
 type ServiceScope = (typeof CLOUD_SERVICE_SCOPES)[number];
 
 const WORKSPACE_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const INTEGRATION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+const integrationIdOf = (c: Context): string => {
+  const id = c.req.param("id") ?? "";
+  if (!INTEGRATION_ID_RE.test(id)) throw validationFailed("id: invalid.");
+
+  return id;
+};
 
 export interface CloudInternalDeps {
   jwt: JwtVerifier;
   deps: Pick<AppDependencies, "storage" | "clock">;
-  services: Pick<Services, "artifacts">;
+  services: Pick<Services, "artifacts" | "integrations">;
 }
 
 /** How long a resolve's presigned GET stays valid. */
@@ -133,6 +150,33 @@ export const createCloudInternalRoutes = (deps: CloudInternalDeps): Hono => {
       { "Cache-Control": "no-store" },
     );
   });
+
+  app.get("/internal/v1/workspaces/:ws/integrations/:id/usage", async (c) => {
+    const { workspaceId } = await authorize(c, deps.jwt, "integrations:usage");
+    const usedBy = await deps.services.integrations.usage(
+      workspaceId,
+      integrationIdOf(c),
+    );
+
+    return c.json({ used_by: usedBy }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.post(
+    "/internal/v1/workspaces/:ws/integrations/:id/rotated",
+    async (c) => {
+      const { workspaceId } = await authorize(
+        c,
+        deps.jwt,
+        "integrations:rotated",
+      );
+      const resumed = await deps.services.integrations.rotated(
+        workspaceId,
+        integrationIdOf(c),
+      );
+
+      return c.json({ resumed }, 200);
+    },
+  );
 
   return app;
 };

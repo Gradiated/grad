@@ -36,6 +36,11 @@ import {
   type TrainerSignals,
 } from "./trainer-signals.js";
 import { createTrainerService, type TrainerService } from "./trainers.js";
+import { createLocalIntegrations } from "../integrations/adapter.js";
+import {
+  createIntegrationService,
+  type IntegrationService,
+} from "./integrations.js";
 import { createSecretService, type SecretService } from "./secrets.js";
 import { createSourceService, type SourceService } from "./sources.js";
 import { createUploadService, type UploadService } from "./uploads.js";
@@ -65,6 +70,7 @@ export interface Services {
   evals: EvalService;
   queue: JobQueue;
   sources: SourceService;
+  integrations: IntegrationService;
   secrets: SecretService;
   telemetry: TelemetrySampler;
   maintenance: Maintenance;
@@ -80,17 +86,26 @@ export const createServices = (deps: AppDependencies): Services => {
   const environments = createEnvironmentService(deps, { uploads });
   const usage = createUsageService(deps);
   const secrets = createSecretService(deps);
-  const sources = createSourceService(deps, { secrets });
+  const integrations = createIntegrationService(deps, {
+    adapter:
+      deps.integrations ??
+      createLocalIntegrations({
+        integrations: deps.store.integrations,
+        secrets,
+        transaction: (fn) => deps.store.transaction(fn),
+      }),
+  });
+  const sources = createSourceService(deps, { integrations });
   const artifacts = createArtifactService(deps);
   const checkpoints = createCheckpointService(deps);
   const artifactImports = createArtifactImportService(deps, {
     uploads,
-    secrets,
+    integrations,
   });
   const imports = createImportService(deps, {
     uploads,
     sources,
-    secrets,
+    integrations,
     datasets,
     artifactImports,
   });
@@ -101,7 +116,7 @@ export const createServices = (deps: AppDependencies): Services => {
     usage,
     evals,
     checkpoints,
-    secrets,
+    integrations,
   });
   const ownsEphemeral = deps.ephemeral === undefined;
   const ephemeral =
@@ -203,6 +218,7 @@ export const createServices = (deps: AppDependencies): Services => {
     evals,
     queue,
     sources,
+    integrations,
     secrets,
     telemetry,
     maintenance,

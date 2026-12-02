@@ -172,8 +172,7 @@ export const SourceSchema = z
     provider: z.object({
       kind: z.enum(SOURCE_PROVIDERS),
       integration: z.string().nullable().openapi({
-        description:
-          "The integration it reads through (null for 'gradiated').",
+        description: "The integration it reads through (null for 'gradiated').",
       }),
       project: z.string().nullable(),
       filters: z.record(z.string(), z.unknown()).openapi({

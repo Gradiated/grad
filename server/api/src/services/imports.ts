@@ -21,7 +21,6 @@ import { conflict, errorMessage, isTransient, notFound } from "../errors.js";
 import { log } from "../telemetry/log.js";
 import { addSeconds } from "../clock.js";
 import { createOnce, type Created } from "../idempotency.js";
-import { HF_HOST } from "../secret-hosts.js";
 import type {
   IdempotencyInput,
   ImportJobPatch,
@@ -49,8 +48,12 @@ import {
   loadForWorker,
   leased,
 } from "./jobs.js";
-import type { SecretService, SecretUse } from "./secrets.js";
-import type { SourceService } from "./sources.js";
+import type { IntegrationService, IntegrationUse } from "./integrations.js";
+import {
+  syncFailureOf,
+  type SourceService,
+  type SyncFailure,
+} from "./sources.js";
 import {
   artifactKey,
   jobBlobKey,
@@ -70,7 +73,19 @@ const observePart = (job: ImportJobRecord, part: PartBody): void => {
 };
 
 /** HF imports send their token to the Hugging Face Hub only. */
-const HF_USE: SecretUse = { url: `https://${HF_HOST}`, use: "HF import" };
+export const HF_USE: IntegrationUse = {
+  use: "HF import",
+  url: "https://huggingface.co",
+};
+
+/** An import's source as the API shows it (the integration's id stays internal). */
+const publicSource = (
+  source: Record<string, unknown>,
+): Record<string, unknown> => {
+  const { integration_id: _id, ...rest } = source;
+
+  return rest;
+};
 
 type CreateImportBody = z.infer<typeof CreateImportRequestSchema>;
 type PartBody = z.infer<typeof RegisterImportPartRequestSchema>;
@@ -110,7 +125,7 @@ export const toPublicImport = (job: ImportJobRecord): ImportJob => ({
   workspace_id: job.workspace_id,
   dataset: job.dataset,
   status: job.status,
-  source: job.source,
+  source: publicSource(job.source),
   connector: job.connector,
   attempt: job.attempt,
   imported_count: job.imported_count,
@@ -172,7 +187,7 @@ export const createImportService = (
   collaborators: {
     uploads: UploadService;
     sources: SourceService;
-    secrets: SecretService;
+    integrations: IntegrationService;
     datasets: Pick<DatasetService, "settleCount">;
     artifactImports: ArtifactImportService;
   },
@@ -216,22 +231,23 @@ export const createImportService = (
       "id" | "worker_id" | "attempt" | "workspace_id" | "source"
     >,
     patch: ImportJobPatch,
-    extra: { leaseExpiredBefore?: string } = {},
+    extra: { leaseExpiredBefore?: string; syncFailure?: SyncFailure } = {},
   ): Promise<ImportJobRecord> => {
     // The status, the discarded rows and the source's failure count commit
     // together; the objects go after (the orphaned-blob sweep backs it up).
     const { updated, discarded } = await store.transaction(async () => {
       await lockSyncSource(job);
+      const { syncFailure, ...fence } = extra;
       const closed = await store.imports.update(
         job.id,
         { ...RELEASE, ...patch },
-        { ...fenceOf(job, ["running"]), ...extra },
+        { ...fenceOf(job, ["running"]), ...fence },
       );
       if (!closed) throw leaseLost(job.id);
       if (closed.status !== "failed") return { updated: closed, discarded: [] };
       const keys = await store.datasets.discardStaged(job.id);
       if (isSyncPayload(closed.source)) {
-        await collaborators.sources.failSync(closed);
+        await collaborators.sources.failSync(closed, syncFailure);
       } else if (!closed.artifact && closed.dataset_id) {
         await store.datasets.deleteIfEmpty(
           closed.workspace_id,
@@ -260,15 +276,24 @@ export const createImportService = (
     }
     if (isSyncPayload(job.source))
       return collaborators.sources.claimPayload(job);
-    const secret = job.source.kind === "hf" ? job.source.secret : undefined;
-    if (typeof secret === "string") {
+    const integrationId =
+      job.source.kind === "hf" ? job.source.integration_id : undefined;
+    if (typeof integrationId === "string") {
+      const resolved = await collaborators.integrations.credentials(
+        job.workspace_id,
+        integrationId,
+        HF_USE,
+      );
+      if (!resolved) {
+        throw conflict(
+          "integration_deleted",
+          `The import's huggingface integration '${String(job.source.integration)}' was deleted.`,
+        );
+      }
+
       return {
-        ...job.source,
-        token: await collaborators.secrets.reveal(
-          job.workspace_id,
-          secret,
-          HF_USE,
-        ),
+        ...publicSource(job.source),
+        ...(resolved.value !== null ? { token: resolved.value } : {}),
       };
     }
 
@@ -302,15 +327,22 @@ export const createImportService = (
         // claim the next.
         const now = clock.now().toISOString();
         const message = errorMessage(error);
+        // A sync whose integration can't be resolved ends now: the next
+        // scheduled one tries again (an outage of the main API isn't counted
+        // against the source; a deleted integration pauses it).
+        const syncFailure = isSyncPayload(job.source)
+          ? syncFailureOf(error)
+          : undefined;
         const closed = await close(
           job,
-          isTransient(error)
+          isTransient(error) && syncFailure === undefined
             ? requeuePatch(
                 job,
                 `Attempt ${job.attempt} couldn't start (${message})`,
                 now,
               )
             : { status: "failed", finished_at: now, error: message },
+          syncFailure ? { syncFailure } : {},
         );
         if (closed.status === "queued") throw error;
         return null;
@@ -367,17 +399,28 @@ export const createImportService = (
         },
         async () => {
           if (body.source.kind === "hf" || body.source.kind === "benchmark") {
-            if (body.source.kind === "hf" && body.source.secret !== undefined) {
-              await collaborators.secrets.require(
+            let source: Record<string, unknown>;
+            if (body.source.kind === "hf") {
+              const { integration: name, ...hf } = body.source;
+              const integration = await collaborators.integrations.pick(
                 workspaceId,
-                body.source.secret,
-                HF_USE,
+                "huggingface",
+                name,
+                { required: false, use: "HF import" },
+              );
+              source = integration
+                ? {
+                    ...hf,
+                    integration: integration.name,
+                    integration_id: integration.id,
+                  }
+                : hf;
+            } else {
+              source = benchmarkSource(
+                body.source.benchmark,
+                body.source.limit,
               );
             }
-            const source =
-              body.source.kind === "hf"
-                ? { ...body.source }
-                : benchmarkSource(body.source.benchmark, body.source.limit);
             const created = await store.transaction(async () => {
               const dataset = await store.datasets.getOrCreate({
                 workspaceId,
