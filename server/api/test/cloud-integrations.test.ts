@@ -26,7 +26,7 @@ interface Stored extends Json {
 const fakeMainApi = () => {
   const rows = new Map<string, Stored>();
   const calls: Array<{ method: string; path: string; body: Json | null }> = [];
-  let mode: "up" | "down" | "5xx" | "badbody" | "418" = "up";
+  let mode: "up" | "down" | "5xx" | "badbody" | "418" | "401" = "up";
   let n = 0;
   const now = "2026-12-02T10:00:00.000Z";
   const publicOf = ({ credentials: _c, workspace: _w, ...r }: Stored) => r;
@@ -44,6 +44,7 @@ const fakeMainApi = () => {
     if (mode === "down") throw new Error("connect ECONNREFUSED");
     if (mode === "5xx") return json(503, { detail: "maintenance" });
     if (mode === "418") return json(418, { detail: "teapot" });
+    if (mode === "401") return json(401, { detail: "token expired" });
     if (mode === "badbody") return json(200, { nope: true });
     expect(new Headers(init?.headers).get("authorization")).toBe(
       "Bearer svc-token",
@@ -219,7 +220,7 @@ describe("cloud integrations adapter", () => {
     expect(await cloud.delete(ws, created.id)).toBe(false);
   });
 
-  it("treats an unreachable or failing main API as transient, and a bad answer as an error", async () => {
+  it("treats an unreachable, failing or misbehaving main API as transient", async () => {
     const api = fakeMainApi();
     const cloud = adapterFor(api);
     api.seed({ id: "int_x", name: "x" });
@@ -247,29 +248,29 @@ describe("cloud integrations adapter", () => {
     await expect(
       cloud.list(WORKSPACE_A, {}, { limit: 1 }),
     ).rejects.toMatchObject({ status: 503 });
-    api.setMode("418");
-    await expect(
-      cloud.create(WORKSPACE_A, {
-        name: "y",
-        provider: "wandb",
-        host: "https://api.wandb.ai",
-        allowedHosts: [],
-        credentials: {},
-      }),
-    ).rejects.toMatchObject({
-      status: 502,
-      code: "integrations_upstream_error",
-    });
-    api.setMode("badbody");
-    for (const call of [
-      () => cloud.resolve(WORKSPACE_A, "int_x", "x"),
-      () => cloud.get(WORKSPACE_A, "int_x"),
-      () => cloud.list(WORKSPACE_A, {}, { limit: 1 }),
-    ]) {
-      await expect(call()).rejects.toMatchObject({
-        status: 502,
-        code: "integrations_upstream_error",
-      });
+    // Anything else the main API answers (a 401/403 from a bad service token,
+    // a 418, a body that doesn't parse) is its fault: transient for grad, so
+    // it never counts toward a source's failure pause.
+    for (const mode of ["401", "418", "badbody"] as const) {
+      api.setMode(mode);
+      for (const call of [
+        () =>
+          cloud.create(WORKSPACE_A, {
+            name: "y",
+            provider: "wandb",
+            host: "https://api.wandb.ai",
+            allowedHosts: [],
+            credentials: {},
+          }),
+        () => cloud.resolve(WORKSPACE_A, "int_x", "x"),
+        () => cloud.get(WORKSPACE_A, "int_x"),
+        () => cloud.list(WORKSPACE_A, {}, { limit: 1 }),
+      ]) {
+        await expect(call()).rejects.toMatchObject({
+          status: 503,
+          code: "integrations_unavailable",
+        });
+      }
     }
     expect(integrationsUnavailable("why").detail).toContain("why");
   });
@@ -305,6 +306,48 @@ describe("cloud integrations adapter", () => {
           .status,
       ).toBe(204);
       expect(api.rows.size).toBe(0);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it("sends credentials only to the record's host, under grad's own URL policy", async () => {
+    const api = fakeMainApi();
+    const t = await makeTestApp({
+      integrations: adapterFor(api),
+      settings: { blockPrivateUrls: true },
+    });
+    try {
+      const made = await t.json<Json>("/v1/integrations", {
+        body: { provider: "wandb", credentials: { api_key: "wb_fake" } },
+      });
+      expect(made.status).toBe(201);
+      const [row] = [...api.rows.values()];
+      if (!row) throw new Error("no row");
+      const id = String(made.body.id);
+
+      // The main API's allow-list is not trusted beyond the record's host.
+      row.allowed_hosts = ["api.wandb.ai", "evil.example.com"];
+      await expect(
+        t.services.integrations.credentials(WORKSPACE_A, id, {
+          use: "wandb logger",
+          url: "https://evil.example.com",
+        }),
+      ).rejects.toMatchObject({ code: "integration_host_not_allowed" });
+      expect(
+        await t.services.integrations.credentials(WORKSPACE_A, id, {
+          use: "wandb logger",
+        }),
+      ).toMatchObject({ value: "wb_fake" });
+
+      // A host the main API returns on a private address is refused on Cloud.
+      row.host = "http://10.0.0.5:8080";
+      row.allowed_hosts = ["10.0.0.5:8080"];
+      await expect(
+        t.services.integrations.credentials(WORKSPACE_A, id, {
+          use: "wandb logger",
+        }),
+      ).rejects.toMatchObject({ code: "integration_host_not_allowed" });
     } finally {
       await t.close();
     }

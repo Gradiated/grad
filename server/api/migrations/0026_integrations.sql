@@ -54,6 +54,17 @@ CREATE FUNCTION pg_temp.default_host(provider TEXT) RETURNS TEXT
     END
   $$;
 
+-- `host[:port]` of an http(s) URL, lowercased, without the scheme's default
+-- port: the form a secret's allowed_hosts holds (secret-hosts.ts, hostOf).
+CREATE FUNCTION pg_temp.host_of(url TEXT) RETURNS TEXT
+  LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE
+      WHEN lower(url) LIKE 'https://%' THEN regexp_replace(h, ':443$', '')
+      WHEN lower(url) LIKE 'http://%' THEN regexp_replace(h, ':80$', '')
+      ELSE h END
+      FROM (SELECT lower(substring(url FROM '^[A-Za-z][A-Za-z0-9+.-]*://([^/?#]*)')) AS h) x
+  $$;
+
 INSERT INTO integration_refs (workspace_id, secret_name, provider, host)
 SELECT DISTINCT workspace_id, secret_name, provider, host FROM (
   SELECT workspace_id, secret_name, provider,
@@ -95,6 +106,7 @@ DECLARE
   candidate TEXT;
   n INTEGER;
   found_secret BOOLEAN;
+  allowed BOOLEAN;
 BEGIN
   FOR ref IN
     SELECT * FROM integration_refs
@@ -115,6 +127,13 @@ BEGIN
     found_secret := ref.secret_name IS NULL OR EXISTS (
       SELECT 1 FROM grad_secrets
        WHERE workspace_id = ref.workspace_id AND name = ref.secret_name);
+    -- A secret only ever went to its allowed_hosts. A reference to any other
+    -- host failed before; its integration gets no credentials, so migrating
+    -- never sends a secret somewhere it was not allowed to go.
+    allowed := ref.secret_name IS NULL OR EXISTS (
+      SELECT 1 FROM grad_secrets
+       WHERE workspace_id = ref.workspace_id AND name = ref.secret_name
+         AND pg_temp.host_of(ref.host) = ANY (allowed_hosts));
     UPDATE integration_refs
        SET integration_id = 'int_' || substr(md5(random()::text || clock_timestamp()::text), 1, 24),
            integration_name = candidate
@@ -125,10 +144,13 @@ BEGIN
       (id, workspace_id, name, provider, host, secret_name, status, last_error,
        created_at, updated_at)
     SELECT integration_id, workspace_id, integration_name, provider, host,
-           CASE WHEN found_secret THEN secret_name END,
-           CASE WHEN found_secret THEN 'untested' ELSE 'failing' END,
-           CASE WHEN found_secret THEN NULL ELSE
-             'Its credentials were missing when workspace secrets became integrations; set them with ''grad integrations update ' || integration_name || '''.' END,
+           CASE WHEN found_secret AND allowed THEN secret_name END,
+           CASE WHEN found_secret AND allowed THEN 'untested' ELSE 'failing' END,
+           CASE WHEN NOT found_secret THEN
+             'Its credentials were missing when workspace secrets became integrations; set them with ''grad integrations update ' || integration_name || '''.'
+             WHEN NOT allowed THEN
+             'Its secret was not allowed to be sent to ' || host || ', so it has no credentials; set them with ''grad integrations update ' || integration_name || '''.'
+           END,
            now(), now()
       FROM integration_refs
      WHERE workspace_id = ref.workspace_id

@@ -45,11 +45,27 @@ describe("migration 0026: workspace secrets become integrations", () => {
 
   const now = "2026-12-01T00:00:00Z";
 
-  const secret = async (ws: string, name: string, value: string) => {
+  // What a secret set without --allowed-host got: the providers' public hosts.
+  const publicHosts = [
+    "cloud.langfuse.com",
+    "us.cloud.langfuse.com",
+    "api.smith.langchain.com",
+    "api.braintrust.dev",
+    "us.posthog.com",
+    "huggingface.co",
+    "api.wandb.ai",
+  ];
+
+  const secret = async (
+    ws: string,
+    name: string,
+    value: string,
+    allowedHosts: string[] = publicHosts,
+  ) => {
     const sealed = await cipher.seal(ws, name, value);
     await q(
       `INSERT INTO grad_secrets (id, workspace_id, name, key_id, nonce, ciphertext, allowed_hosts, created_at, updated_at, wrapped_key)
-       VALUES ($1, $2, $3, $4, $5, $6, '{}', $7, $7, NULL)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $8, $7, $7, NULL)`,
       [
         `sec_${name}_${ws}`,
         ws,
@@ -58,6 +74,7 @@ describe("migration 0026: workspace secrets become integrations", () => {
         sealed.nonce,
         sealed.ciphertext,
         now,
+        allowedHosts,
       ],
     );
   };
@@ -129,7 +146,11 @@ describe("migration 0026: workspace secrets become integrations", () => {
       );
     }
 
-    await secret("ws_a", "langfuse-prod", "pk-lf-1:sk-lf-1");
+    // Also allowed on a self-hosted Langfuse, but not on zz.example.com.
+    await secret("ws_a", "langfuse-prod", "pk-lf-1:sk-lf-1", [
+      ...publicHosts,
+      "lf.example.com",
+    ]);
     await secret("ws_a", "hf", "hf_token_1");
     await secret("ws_a", "wandb-key", "wandb-1");
     await secret("ws_a", "shared", "shared-1");
@@ -164,6 +185,15 @@ describe("migration 0026: workspace secrets become integrations", () => {
     await source("src_6", "ws_b", "langfuse", null, "langfuse-prod");
     await source("src_7", "ws_a", "langsmith", null, "shared");
     await source("src_8", "ws_a", "langsmith", null, "missing-secret");
+    // A host the secret was never allowed to reach: it failed before, and the
+    // migration must not hand the secret to it now.
+    await source(
+      "src_9",
+      "ws_a",
+      "langfuse",
+      "https://zz.example.com",
+      "langfuse-prod",
+    );
 
     await job("imp_1", "ws_a", "completed", {
       source: { kind: "hf", repo: "org/data", secret: "hf" },
@@ -267,6 +297,13 @@ describe("migration 0026: workspace secrets become integrations", () => {
         "untested",
       ],
       [
+        "langfuse-prod-3",
+        "langfuse",
+        "https://zz.example.com",
+        null,
+        "failing",
+      ],
+      [
         "missing-secret",
         "langsmith",
         "https://api.smith.langchain.com",
@@ -288,6 +325,9 @@ describe("migration 0026: workspace secrets become integrations", () => {
     expect(a.every((i) => /^int_[0-9a-f]{24}$/.test(i.id))).toBe(true);
     expect(a.find((i) => i.name === "missing-secret")?.last_error).toMatch(
       /grad integrations update missing-secret/,
+    );
+    expect(a.find((i) => i.name === "langfuse-prod-3")?.last_error).toMatch(
+      /not allowed to be sent to https:\/\/zz\.example\.com.*grad integrations update langfuse-prod-3/,
     );
     // A finished run's secretless MLflow logger needs none.
     expect(a.some((i) => i.host === "https://old.example.com")).toBe(false);
@@ -321,6 +361,7 @@ describe("migration 0026: workspace secrets become integrations", () => {
       ["src_6", bId, "langfuse-prod"],
       ["src_7", byName.get("shared-langsmith"), "shared-langsmith"],
       ["src_8", byName.get("missing-secret"), "missing-secret"],
+      ["src_9", byName.get("langfuse-prod-3"), "langfuse-prod-3"],
     ]);
   });
 

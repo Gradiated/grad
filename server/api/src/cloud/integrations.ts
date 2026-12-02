@@ -51,15 +51,29 @@ export const integrationsUnavailable = (why: string): ApiError =>
     `Gradiated Cloud integrations are unavailable (${why}); retry shortly.`,
   );
 
-const upstreamError = (what: string, res: CloudResponse): ApiError =>
-  res.status >= 500
-    ? integrationsUnavailable(`${what} returned HTTP ${res.status}`)
-    : new ApiError(
-        502,
-        "integrations_upstream_error",
-        "Gradiated Cloud integrations failed",
-        `Gradiated Cloud ${what} returned HTTP ${res.status}${detailOf(res)}.`,
-      );
+/**
+ * Any other answer from the main API is its fault, never the caller's: a 401
+ * or 403 (an expired or mis-scoped service token), a 429, a 4xx it should not
+ * send, or a body that doesn't parse. All of them are transient for grad, so
+ * a misconfigured token never counts toward a source's failure pause; they
+ * are logged so the misconfiguration is visible.
+ */
+const upstreamError = (what: string, res: CloudResponse): ApiError => {
+  if (res.status < 500) {
+    log("warn", "cloud integrations: unexpected status", {
+      what,
+      status: res.status,
+    });
+  }
+  return integrationsUnavailable(
+    `${what} returned HTTP ${res.status}${detailOf(res)}`,
+  );
+};
+
+const unexpectedBody = (what: string): ApiError => {
+  log("warn", "cloud integrations: unexpected body", { what });
+  return integrationsUnavailable(`${what} returned an unexpected body`);
+};
 
 /**
  * Gradiated Cloud: integrations live in the main API's database, next to the
@@ -113,14 +127,7 @@ export const createCloudIntegrations = (options: {
     res: CloudResponse,
   ): IntegrationRecord => {
     const parsed = RecordSchema.safeParse(res.json);
-    if (!parsed.success) {
-      throw new ApiError(
-        502,
-        "integrations_upstream_error",
-        "Gradiated Cloud integrations failed",
-        `Gradiated Cloud ${what} returned an unexpected body.`,
-      );
-    }
+    if (!parsed.success) throw unexpectedBody(what);
 
     return { ...parsed.data, workspace_id: workspaceId };
   };
@@ -151,12 +158,7 @@ export const createCloudIntegrations = (options: {
     if (!isOk(res.status)) throw upstreamError("integrations list", res);
     const page = PageSchema.safeParse(res.json);
     if (!page.success) {
-      throw new ApiError(
-        502,
-        "integrations_upstream_error",
-        "Gradiated Cloud integrations failed",
-        "Gradiated Cloud integrations list returned an unexpected body.",
-      );
+      throw unexpectedBody("integrations list");
     }
 
     return {
@@ -246,12 +248,7 @@ export const createCloudIntegrations = (options: {
       if (!isOk(res.status)) throw upstreamError("integration resolve", res);
       const parsed = ResolvedSchema.safeParse(res.json);
       if (!parsed.success) {
-        throw new ApiError(
-          502,
-          "integrations_upstream_error",
-          "Gradiated Cloud integrations failed",
-          "Gradiated Cloud integration resolve returned an unexpected body.",
-        );
+        throw unexpectedBody("integration resolve");
       }
       const { credentials, ...rest } = parsed.data;
 

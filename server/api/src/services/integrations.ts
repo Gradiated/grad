@@ -16,6 +16,7 @@ import type {
   IntegrationsAdapter,
 } from "../integrations/adapter.js";
 import { probeIntegration } from "../integrations/probe.js";
+import { assertSafeExternalUrl } from "../secret-hosts.js";
 import {
   allowedHostsOf,
   checkCredentials,
@@ -126,16 +127,29 @@ export const createIntegrationService = (
     return record;
   };
 
-  /** 422 integration_host_not_allowed unless `url`'s host is the integration's. */
+  /**
+   * 422 integration_host_not_allowed unless `url` is safe and its host is the
+   * integration's. Checked at send time against the host alone, never against
+   * a stored allow-list: on Cloud the main API supplies the record, and grad
+   * still applies its own URL policy (private addresses on Cloud) to it.
+   */
   const assertHost = (record: IntegrationRecord, to: IntegrationUse) => {
     const url = to.url ?? record.host;
+    assertSafeExternalUrl(
+      url,
+      "integration_host_not_allowed",
+      `Integration '${record.name}' (${to.use})`,
+      urlOptions,
+    );
     let host: string | null = null;
+    let allowed: string[] = [];
     try {
       host = new URL(url).host.toLowerCase();
+      allowed = allowedHostsOf(record.host);
     } catch {
       host = null;
     }
-    if (host !== null && record.allowed_hosts.includes(host)) return;
+    if (host !== null && allowed.includes(host)) return;
     throw invalid(
       "integration_host_not_allowed",
       `Integration '${record.name}' may only be used with ${record.host}, not ${host ?? url} (${to.use}).`,
@@ -259,7 +273,8 @@ export const createIntegrationService = (
         lastError: null,
       });
       if (!updated) throw notFound("integration", name);
-      if (rotating) await resumeSources(workspaceId, record.id);
+      // New credentials or a new host can fix a paused source either way.
+      if (rotating || hostChanged) await resumeSources(workspaceId, record.id);
 
       return toPublic(updated);
     },
