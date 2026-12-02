@@ -69,7 +69,6 @@ describe("URL & SSRF validation (secret-hosts)", () => {
     for (const url of [
       "http://127.0.0.1:41637",
       "http://localhost:5000",
-      "http://phoenix.internal:6006",
       "http://mlflow.internal:5000",
       "https://cloud.langfuse.com",
       "https://api.wandb.ai",
@@ -117,14 +116,14 @@ describe("URL & SSRF validation (secret-hosts)", () => {
   it("hardens integration hosts against scheme, credential, and IP tricks; credentials go to that host only", () => {
     const local = { blockPrivate: false };
     for (const bad of [
-      "ftp://phoenix.example.com",
-      "https://user:pass@phoenix.example.com",
-      "phoenix.example.com",
+      "ftp://mlflow.example.com",
+      "https://user:pass@mlflow.example.com",
+      "mlflow.example.com",
       "http://169.254.169.254",
       "http://metadata.google.internal",
       "http://[::ffff:169.254.169.254]",
     ]) {
-      expect(() => integrationHost("phoenix", bad, local), bad).toThrow(
+      expect(() => integrationHost("mlflow", bad, local), bad).toThrow(
         ApiError,
       );
     }
@@ -275,9 +274,9 @@ describe("HTTP security hardening, SSRF routes, headers, IDOR & NUL-byte safety"
       "http://[::ffff:169.254.169.254]/",
       "http://127.0.0.1:8788",
       "http://metadata.google.internal/",
-      "https://user:pass@phoenix.example.com:6006",
+      "https://user:pass@mlflow.example.com:5000",
     ]) {
-      for (const provider of ["phoenix", "mlflow"]) {
+      for (const provider of ["langfuse", "mlflow"]) {
         const res = await t.json("/v1/integrations", {
           body: { provider, host },
         });

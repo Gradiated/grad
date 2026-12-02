@@ -16,7 +16,7 @@ Provider (base.py)                      SyncEngine (sync.py)          HttpClient
   detect(row)
      ^
      +-- LangfuseProvider, LangSmithProvider, BraintrustProvider,
-         PostHogProvider, PhoenixProvider, GradiatedProvider
+         PostHogProvider, GradiatedProvider
 ```
 
 `PROVIDERS` in `__init__.py` is a plain dict; its order is the file auto-detection order.

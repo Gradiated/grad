@@ -948,7 +948,7 @@ IntegrationCredentials = TypedDict(
     },
 )
 
-IntegrationProvider: TypeAlias = "Literal['langfuse', 'langsmith', 'braintrust', 'posthog', 'phoenix', 'huggingface', 'wandb', 'mlflow']"
+IntegrationProvider: TypeAlias = "Literal['langfuse', 'langsmith', 'braintrust', 'posthog', 'huggingface', 'wandb', 'mlflow']"
 
 IntegrationStatus: TypeAlias = "Literal['pending', 'active', 'failing']"
 
@@ -3135,7 +3135,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "EvalStatus": ("queued", "running", "awaiting_outputs", "awaiting_scores", "completed", "failed", "cancelled",),
     "ImportStatus": ("queued", "running", "completed", "failed",),
     "ImportableArtifactFormat": ("peft_lora", "merged_safetensors", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle",),
-    "IntegrationProvider": ("langfuse", "langsmith", "braintrust", "posthog", "phoenix", "huggingface", "wandb", "mlflow",),
+    "IntegrationProvider": ("langfuse", "langsmith", "braintrust", "posthog", "huggingface", "wandb", "mlflow",),
     "IntegrationStatus": ("pending", "active", "failing",),
     "InterruptionReason": ("lease_lost", "compute_reclaimed", "worker_error", "oom",),
     "JobKind": ("train", "import", "eval", "trainer",),
@@ -3503,7 +3503,7 @@ class GeneratedApiClient:
         """List dataset import jobs (newest first)."""
         return cast("ListImportsResponse", self._t.request("GET", "/v1/imports", query={"limit": limit, "cursor": cursor, "status": status, "dataset": dataset}, timeout=timeout))
 
-    def list_integrations(self, *, limit: int | None = None, cursor: str | None = None, provider: Literal['langfuse', 'langsmith', 'braintrust', 'posthog', 'phoenix', 'huggingface', 'wandb', 'mlflow'] | None = None, timeout: float | None = None) -> ListIntegrationsResponse:
+    def list_integrations(self, *, limit: int | None = None, cursor: str | None = None, provider: Literal['langfuse', 'langsmith', 'braintrust', 'posthog', 'huggingface', 'wandb', 'mlflow'] | None = None, timeout: float | None = None) -> ListIntegrationsResponse:
         """List integrations."""
         return cast("ListIntegrationsResponse", self._t.request("GET", "/v1/integrations", query={"limit": limit, "cursor": cursor, "provider": provider}, timeout=timeout))
 

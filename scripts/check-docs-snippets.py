@@ -99,8 +99,6 @@ SKIP = [
     ("", "from langfuse", "Langfuse SDK and account"),
     ("", "/api/public/scores", "Langfuse API and account"),
     ("", "from langsmith", "LangSmith SDK and account"),
-    ("", "from phoenix", "Phoenix SDK and server"),
-    ("", "opentelemetry", "Phoenix SDK and server"),
     ("", "from posthog", "PostHog SDK and project"),
     ("", "posthog.capture", "PostHog SDK and project"),
     ("self-hosting.mdx", "grad --profile local ui", "opens a browser on the `grad local up` profile (cli/tests/cli.rs covers grad ui)"),

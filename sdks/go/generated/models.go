@@ -579,7 +579,7 @@ type CreateIntegrationRequest struct {
 	Provider IntegrationProvider `json:"provider"`
 	// Name Unique per workspace; how sources, imports and loggers refer to it. Default: the provider (`langfuse`), then `langfuse-2`, `langfuse-3`, ...
 	Name *string `json:"name,omitempty"`
-	// Host The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com, https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co, https://api.wandb.ai. Required for phoenix (your Phoenix Cloud space URL or self-hosted Phoenix) and mlflow (the tracking URI). Credentials are only ever sent to this host.
+	// Host The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com, https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co, https://api.wandb.ai. Required for mlflow (the tracking URI). Credentials are only ever sent to this host.
 	Host        *string                 `json:"host,omitempty"`
 	Credentials *IntegrationCredentials `json:"credentials,omitempty"`
 }
@@ -1773,13 +1773,13 @@ type Integration struct {
 	UpdatedAt     string           `json:"updated_at"`
 }
 
-// IntegrationCredentials Write-only: stored encrypted and never returned. Each provider takes its own fields: langfuse `public_key` + `secret_key`; langsmith, braintrust and wandb `api_key`; posthog `personal_api_key`; phoenix `api_key` (optional); huggingface `token`; mlflow `token` (optional). Any other field is 422 integration_credentials_invalid.
+// IntegrationCredentials Write-only: stored encrypted and never returned. Each provider takes its own fields: langfuse `public_key` + `secret_key`; langsmith, braintrust and wandb `api_key`; posthog `personal_api_key`; huggingface `token`; mlflow `token` (optional). Any other field is 422 integration_credentials_invalid.
 type IntegrationCredentials struct {
 	// PublicKey Langfuse public key (`pk-lf-...`).
 	PublicKey *string `json:"public_key,omitempty"`
 	// SecretKey Langfuse secret key (`sk-lf-...`).
 	SecretKey *string `json:"secret_key,omitempty"`
-	// APIKey LangSmith, Braintrust or W&B API key; Phoenix API key (optional).
+	// APIKey LangSmith, Braintrust or W&B API key.
 	APIKey *string `json:"api_key,omitempty"`
 	// PersonalAPIKey PostHog personal API key (`phx_...`).
 	PersonalAPIKey *string `json:"personal_api_key,omitempty"`
@@ -1796,7 +1796,6 @@ const (
 	IntegrationProviderLangsmith   IntegrationProvider = "langsmith"
 	IntegrationProviderBraintrust  IntegrationProvider = "braintrust"
 	IntegrationProviderPosthog     IntegrationProvider = "posthog"
-	IntegrationProviderPhoenix     IntegrationProvider = "phoenix"
 	IntegrationProviderHuggingface IntegrationProvider = "huggingface"
 	IntegrationProviderWandb       IntegrationProvider = "wandb"
 	IntegrationProviderMlflow      IntegrationProvider = "mlflow"
@@ -2114,7 +2113,6 @@ const (
 	ListIntegrationsParamsProviderLangsmith   ListIntegrationsParamsProvider = "langsmith"
 	ListIntegrationsParamsProviderBraintrust  ListIntegrationsParamsProvider = "braintrust"
 	ListIntegrationsParamsProviderPosthog     ListIntegrationsParamsProvider = "posthog"
-	ListIntegrationsParamsProviderPhoenix     ListIntegrationsParamsProvider = "phoenix"
 	ListIntegrationsParamsProviderHuggingface ListIntegrationsParamsProvider = "huggingface"
 	ListIntegrationsParamsProviderWandb       ListIntegrationsParamsProvider = "wandb"
 	ListIntegrationsParamsProviderMlflow      ListIntegrationsParamsProvider = "mlflow"
@@ -3991,11 +3989,11 @@ type Source struct {
 
 // SourceProvider is generated from the OpenAPI schema.
 type SourceProvider struct {
-	// Kind One of langfuse, langsmith, braintrust, posthog, phoenix, gradiated; anything else is 422 source_provider_unsupported. Optional with `integration` (the integration's provider); one of the two is required.
+	// Kind One of langfuse, langsmith, braintrust, posthog, gradiated; anything else is 422 source_provider_unsupported. Optional with `integration` (the integration's provider); one of the two is required.
 	Kind *string `json:"kind,omitempty"`
 	// Integration Name of the integration to read through (its host and credentials). Optional when the workspace has exactly one integration of this provider; with several, 422 integration_ambiguous lists them. Not used by 'gradiated'.
 	Integration *string `json:"integration,omitempty"`
-	// Project The provider project to read. Required for braintrust (project id or name) and posthog (numeric project id); optional elsewhere (LangSmith project, Phoenix project).
+	// Project The provider project to read. Required for braintrust (project id or name) and posthog (numeric project id); optional elsewhere (LangSmith project).
 	Project *string `json:"project,omitempty"`
 	// Filters Which traces to sync; a trace must match every key. Values are a string or a list (any of which matches) unless noted: `tags` (list: every tag), `environment`, `model`, `version`, `release`, `name` (trace name or route), `user_id`, `session_id`, `metadata` (`{key: value}`, each equal), `from`/`to` (ISO 8601: the trace started in [from, to)), `has_feedback` (true: a score or a correction) and `min_score` (a number every score must reach, or `{name: number}`). Score filters are judged on the merged dataset, so feedback that arrives later still counts. LangSmith also takes `filter` (a LangSmith filter expression, AND-ed); gradiated takes `models`, `tasks` and `versions`. Any other key is 422 source_filter_unsupported. The response holds the effective filters (single values as lists).
 	Filters map[string]any `json:"filters,omitempty"`
@@ -4020,7 +4018,6 @@ const (
 	SourceProviderTypeKindLangsmith  SourceProviderTypeKind = "langsmith"
 	SourceProviderTypeKindBraintrust SourceProviderTypeKind = "braintrust"
 	SourceProviderTypeKindPosthog    SourceProviderTypeKind = "posthog"
-	SourceProviderTypeKindPhoenix    SourceProviderTypeKind = "phoenix"
 	SourceProviderTypeKindGradiated  SourceProviderTypeKind = "gradiated"
 )
 
@@ -4758,7 +4755,7 @@ type UpdateCheckpointRequest struct {
 
 // UpdateIntegrationRequest Changes the host or rotates credentials; the status returns to `pending`. Credential fields left out keep their value (send only `secret_key` to rotate a Langfuse secret key). Rotating resumes every paused source that uses the integration.
 type UpdateIntegrationRequest struct {
-	// Host The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com, https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co, https://api.wandb.ai. Required for phoenix (your Phoenix Cloud space URL or self-hosted Phoenix) and mlflow (the tracking URI). Credentials are only ever sent to this host. Null resets it to the provider's public host. Changing the host of an integration that holds credentials needs every credential again, in this request.
+	// Host The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com, https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co, https://api.wandb.ai. Required for mlflow (the tracking URI). Credentials are only ever sent to this host. Null resets it to the provider's public host. Changing the host of an integration that holds credentials needs every credential again, in this request.
 	Host        *string                 `json:"host,omitempty"`
 	Credentials *IntegrationCredentials `json:"credentials,omitempty"`
 }

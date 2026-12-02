@@ -298,8 +298,8 @@ Examples:
   grad integrations update langfuse --from-env  # rotate: resumes its paused sources
   grad integrations rm langfuse
 
-Providers: langfuse, langsmith, braintrust, posthog, phoenix, huggingface, wandb,
-mlflow. Sources (`grad sources add DATASET --from NAME`), HF imports and training
+Providers: langfuse, langsmith, braintrust, posthog, huggingface, wandb, mlflow.
+Sources (`grad sources add DATASET --from NAME`), HF imports and training
 loggers use an integration by name; with one integration of a provider, they
 use it by default. Credentials are encrypted at rest, never shown again, and
 only ever sent to the integration's host.")]
@@ -321,7 +321,7 @@ Examples:
 
 --from names an integration (`grad integrations list`); --provider alone uses
 the workspace's only integration of that provider. Providers: langfuse,
-langsmith, braintrust, posthog, phoenix, gradiated (Cloud; no integration).
+langsmith, braintrust, posthog, gradiated (Cloud; no integration).
 braintrust and posthog need --project.
 
 A source feeds exactly one dataset; a dataset can have several sources.
@@ -1815,7 +1815,6 @@ pub enum IntegrationsCmd {
   langsmith    API key                      LANGSMITH_API_KEY, LANGSMITH_ENDPOINT
   braintrust   API key                      BRAINTRUST_API_KEY
   posthog      personal API key             POSTHOG_PERSONAL_API_KEY, POSTHOG_HOST
-  phoenix      API key (optional), --host   PHOENIX_API_KEY
   huggingface  token                        HF_TOKEN
   wandb        API key                      WANDB_API_KEY, WANDB_BASE_URL
   mlflow       token (optional), --host     MLFLOW_TRACKING_TOKEN, MLFLOW_TRACKING_URI
@@ -1823,15 +1822,15 @@ pub enum IntegrationsCmd {
 Examples:
   grad integrations add langfuse --from-env
   grad integrations add langfuse --name langfuse-eu --host https://cloud.langfuse.com
-  grad integrations add phoenix --host https://app.phoenix.arize.com/s/acme"
+  grad integrations add mlflow --host https://mlflow.internal:5000"
     )]
     Add {
-        /// langfuse, langsmith, braintrust, posthog, phoenix, huggingface, wandb or mlflow
+        /// langfuse, langsmith, braintrust, posthog, huggingface, wandb or mlflow
         provider: String,
         /// Name sources, imports and loggers use (default: the provider, then PROVIDER-2, ...)
         #[arg(long)]
         name: Option<String>,
-        /// The provider's base URL (default: its public host; required for phoenix and mlflow)
+        /// The provider's base URL (default: its public host; required for mlflow)
         #[arg(long)]
         host: Option<String>,
         #[command(flatten)]
@@ -1900,7 +1899,7 @@ pub enum SourcesCmd {
         /// The integration to read through (`grad integrations list`)
         #[arg(long = "from", value_name = "INTEGRATION")]
         integration: Option<String>,
-        /// langfuse, langsmith, braintrust, posthog, phoenix or gradiated; without
+        /// langfuse, langsmith, braintrust, posthog or gradiated; without
         /// --from, uses the workspace's only integration of this provider
         #[arg(long)]
         provider: Option<String>,

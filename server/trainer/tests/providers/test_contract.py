@@ -50,7 +50,7 @@ class ProviderContract:
         provider = build_provider(source, pull=None if self.fx.http else self.fx.pull, policy=LOOPBACK, sleep=self.sleeps.append)
         provider.page_size = 2  # several pages for a handful of traces
         if provider.rescan_window is not None:
-            # Wide enough for the fixture's traces, two hours old (Phoenix re-reads their spans).
+            # Wide enough for the fixture's traces, two hours old.
             provider.rescan_window = timedelta(hours=3)
         return provider
 

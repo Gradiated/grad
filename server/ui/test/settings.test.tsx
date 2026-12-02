@@ -287,6 +287,20 @@ describe("Settings page", () => {
     await waitFor(() => expect(container.querySelector('.dialog input[type="url"]')).toBeNull());
   });
 
+  it("lists a stored integration of a dropped provider (Arize Phoenix) as deletable only", async () => {
+    const removed = "Arize Phoenix support was removed from grad. Remove this integration with 'grad integrations rm phoenix'.";
+    const { container } = await bootWorkspace("/settings", {
+      "GET /v1/integrations": {
+        data: [{ ...INTEGRATIONS[0], name: "phoenix", provider: "phoenix", status: "failing", last_error: removed, used_by: { count: 0, sources: [], imports: [], runs: [] } }],
+        next_cursor: null,
+      },
+    });
+    await waitFor(() => expect(container.textContent).toContain(removed));
+    const row = byText(container, "tbody tr", "phoenix") as HTMLElement;
+    expect(byText(row, "button", "Rotate")).toBeUndefined();
+    expect(row.querySelector<HTMLButtonElement>('button[aria-label="Delete integration phoenix"]')?.disabled).toBe(false);
+  });
+
   it("handles 501 and 403 on integrations gracefully with info banners", async () => {
     const unavailable = await bootWorkspace("/settings", {
       "GET /v1/integrations": () => problem(501, "not_implemented", "GRAD_SECRETS_KEY is not configured."),

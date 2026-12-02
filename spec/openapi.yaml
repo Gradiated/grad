@@ -6967,7 +6967,6 @@ components:
         - langsmith
         - braintrust
         - posthog
-        - phoenix
         - huggingface
         - wandb
         - mlflow
@@ -6997,8 +6996,7 @@ components:
           maxLength: 2048
           description: "The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com,
             https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co,
-            https://api.wandb.ai. Required for phoenix (your Phoenix Cloud space URL or self-hosted Phoenix) and mlflow
-            (the tracking URI). Credentials are only ever sent to this host."
+            https://api.wandb.ai. Required for mlflow (the tracking URI). Credentials are only ever sent to this host."
           example: https://cloud.langfuse.com
         credentials:
           $ref: "#/components/schemas/IntegrationCredentials"
@@ -7019,7 +7017,7 @@ components:
         api_key:
           type: string
           minLength: 1
-          description: LangSmith, Braintrust or W&B API key; Phoenix API key (optional).
+          description: LangSmith, Braintrust or W&B API key.
         personal_api_key:
           type: string
           minLength: 1
@@ -7030,9 +7028,8 @@ components:
           description: Hugging Face access token; MLflow tracking-server bearer token (optional).
       additionalProperties: false
       description: "Write-only: stored encrypted and never returned. Each provider takes its own fields: langfuse `public_key`
-        + `secret_key`; langsmith, braintrust and wandb `api_key`; posthog `personal_api_key`; phoenix `api_key`
-        (optional); huggingface `token`; mlflow `token` (optional). Any other field is 422
-        integration_credentials_invalid."
+        + `secret_key`; langsmith, braintrust and wandb `api_key`; posthog `personal_api_key`; huggingface `token`;
+        mlflow `token` (optional). Any other field is 422 integration_credentials_invalid."
     UpdateIntegrationRequest:
       type: object
       properties:
@@ -7043,10 +7040,9 @@ components:
           maxLength: 2048
           description: "The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com,
             https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co,
-            https://api.wandb.ai. Required for phoenix (your Phoenix Cloud space URL or self-hosted Phoenix) and mlflow
-            (the tracking URI). Credentials are only ever sent to this host. Null resets it to the provider's public
-            host. Changing the host of an integration that holds credentials needs every credential again, in this
-            request."
+            https://api.wandb.ai. Required for mlflow (the tracking URI). Credentials are only ever sent to this host.
+            Null resets it to the provider's public host. Changing the host of an integration that holds credentials
+            needs every credential again, in this request."
         credentials:
           $ref: "#/components/schemas/IntegrationCredentials"
       additionalProperties: false
@@ -7079,7 +7075,6 @@ components:
                 - langsmith
                 - braintrust
                 - posthog
-                - phoenix
                 - gradiated
             integration:
               type:
@@ -7303,7 +7298,7 @@ components:
           type: string
           minLength: 1
           maxLength: 40
-          description: One of langfuse, langsmith, braintrust, posthog, phoenix, gradiated; anything else is 422
+          description: One of langfuse, langsmith, braintrust, posthog, gradiated; anything else is 422
             source_provider_unsupported. Optional with `integration` (the integration's provider); one of the two is
             required.
           example: langfuse
@@ -7323,7 +7318,7 @@ components:
           minLength: 1
           maxLength: 200
           description: The provider project to read. Required for braintrust (project id or name) and posthog (numeric project
-            id); optional elsewhere (LangSmith project, Phoenix project).
+            id); optional elsewhere (LangSmith project).
         filters:
           type: object
           additionalProperties: {}
@@ -15367,7 +15362,6 @@ paths:
               - langsmith
               - braintrust
               - posthog
-              - phoenix
               - huggingface
               - wandb
               - mlflow

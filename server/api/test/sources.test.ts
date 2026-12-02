@@ -286,34 +286,23 @@ describe("sources", () => {
       [422, "invalid_schedule"],
     );
 
-    // Phoenix needs a host, on its integration; the integration's host is
-    // checked like any user URL.
-    const integration = async (body: Record<string, unknown>) => {
-      const res = await t.json("/v1/integrations", { body });
-      return [res.status, res.body.code];
-    };
-    expect(await integration({ provider: "phoenix" })).toEqual([
+    // Arize Phoenix was dropped; an integration that isn't a trace source
+    // (MLflow) can't feed one either.
+    expect(await codes({ provider: { kind: "phoenix" } })).toEqual([
       422,
-      "integration_host_required",
+      "source_provider_removed",
     ]);
-    expect(await integration({ provider: "phoenix", host: "ftp://x" })).toEqual(
-      [422, "integration_host_invalid"],
-    );
     expect(
       (
         await t.json("/v1/integrations", {
-          body: { provider: "phoenix", host: "http://phoenix.internal:6006/" },
+          body: { provider: "mlflow", host: "http://mlflow.internal:5000/" },
         })
       ).status,
     ).toBe(201);
-    const phoenix = await addSource({ provider: { integration: "phoenix" } });
-    expect(phoenix.status).toBe(201);
-    expect(phoenix.body.provider).toEqual({
-      kind: "phoenix",
-      integration: "phoenix",
-      project: null,
-      filters: {},
-    });
+    expect(await codes({ provider: { integration: "mlflow" } })).toEqual([
+      422,
+      "source_provider_unsupported",
+    ]);
 
     // The only Langfuse integration is the default.
     const byDefault = await addSource({ provider: { kind: "langfuse" } });
@@ -1099,6 +1088,145 @@ describe("sources", () => {
     t.clock.advanceSeconds(120);
     expect(await t.services.sources.tick(t.clock.now())).toBe(1);
     expect((await getSource(source.id)).last_sync.status).toBe("queued");
+  });
+
+  it("pauses a stored Phoenix source and fails its integration clearly (provider removed)", async () => {
+    // A self-hosted server from before Phoenix was dropped: an integration,
+    // a scheduled source through it, and a sync already queued.
+    const legacy = await t.json("/v1/integrations", {
+      body: {
+        provider: "langfuse",
+        name: "phoenix",
+        credentials: { public_key: "pk-lf-x", secret_key: "sk-lf-x" },
+      },
+    });
+    expect(legacy.status).toBe(201);
+    const source = (
+      await addSource({
+        provider: { integration: "phoenix" },
+        schedule: "* * * * *",
+      })
+    ).body;
+    const queued = await syncNow(source.id);
+    expect(queued.status).toBe(202);
+    const client = await connect();
+    try {
+      await client.query(
+        `UPDATE grad_integrations SET provider = 'phoenix', host = 'https://app.phoenix.arize.com/s/acme' WHERE name = 'phoenix'`,
+      );
+      await client.query(
+        `UPDATE grad_sources SET provider = 'phoenix' WHERE id = $1`,
+        [source.id],
+      );
+    } finally {
+      await client.end();
+    }
+    const removed = "Arize Phoenix support was removed from grad.";
+
+    // The integration reads back failing, and can't be used or changed.
+    const integration = await t.json<Record<string, any>>(
+      "/v1/integrations/phoenix",
+    );
+    expect(integration.status).toBe(200);
+    expect(integration.body).toMatchObject({
+      provider: "phoenix",
+      status: "failing",
+    });
+    expect(integration.body.last_error).toContain(removed);
+    const listed = await t.json<{ data: Array<Record<string, unknown>> }>(
+      "/v1/integrations",
+    );
+    expect(listed.body.data.map((i) => i.name)).toContain("phoenix");
+    for (const [path, init] of [
+      ["/v1/integrations/phoenix/test", { method: "POST" }],
+      [
+        "/v1/integrations/phoenix",
+        { method: "PATCH", body: { credentials: { api_key: "px" } } },
+      ],
+    ] as const) {
+      const res = await t.json(path, init);
+      expect([res.status, res.body.code], path).toEqual([
+        422,
+        "integration_provider_removed",
+      ]);
+      expect(res.body.detail).toContain(removed);
+    }
+
+    // The source reads back paused, with why.
+    let s = await getSource(source.id);
+    expect(s).toMatchObject({ status: "paused", next_sync_at: null });
+    expect(s.paused_reason).toContain(removed);
+    expect(s.provider.kind).toBe("phoenix");
+
+    // The sync queued before fails at claim, and pauses it for good.
+    expect(await worker.claim({ kinds: ["import"] })).toBeNull();
+    const failed = await t.json<{ status: string; error: string }>(
+      `/v1/imports/${queued.body.id}`,
+    );
+    expect(failed.body.status).toBe("failed");
+    expect(failed.body.error).toContain(removed);
+    s = await getSource(source.id);
+    expect(s.last_error).toContain(removed);
+    expect(s.consecutive_failures).toBe(0);
+
+    // The schedule no longer fires, and a manual sync or an update is refused.
+    t.clock.advanceSeconds(3600);
+    await t.services.sources.tick(t.clock.now());
+    expect(
+      (await t.json<{ data: unknown[] }>("/v1/imports")).body.data,
+    ).toHaveLength(1);
+    const sync = await syncNow(source.id);
+    expect([sync.status, (sync.body as any).code]).toEqual([
+      422,
+      "source_provider_removed",
+    ]);
+    const patch = await t.json(`/v1/sources/${source.id}`, {
+      method: "PATCH",
+      body: { filters: { tags: ["prod"] } },
+    });
+    expect([patch.status, patch.body.code]).toEqual([
+      422,
+      "source_provider_removed",
+    ]);
+    expect((await getSource(source.id)).status).toBe("paused");
+
+    // Both can be removed.
+    expect(
+      (await t.json(`/v1/sources/${source.id}`, { method: "DELETE" })).status,
+    ).toBe(204);
+    expect(
+      (await t.json("/v1/integrations/phoenix", { method: "DELETE" })).status,
+    ).toBe(204);
+  });
+
+  it("pauses a stored Phoenix source when its schedule comes due", async () => {
+    const source = (
+      await addSource({ provider: LANGFUSE, schedule: "* * * * *" })
+    ).body;
+    const client = await connect();
+    try {
+      await client.query(
+        `UPDATE grad_sources SET provider = 'phoenix' WHERE id = $1`,
+        [source.id],
+      );
+      t.clock.advanceSeconds(120);
+      expect(await t.services.sources.tick(t.clock.now())).toBe(1);
+      const { rows } = await client.query(
+        `SELECT status, paused_reason, next_sync_at FROM grad_sources WHERE id = $1`,
+        [source.id],
+      );
+      expect(rows[0]).toMatchObject({ status: "paused", next_sync_at: null });
+      expect(rows[0].paused_reason).toContain(
+        "Arize Phoenix support was removed from grad.",
+      );
+    } finally {
+      await client.end();
+    }
+    expect(
+      (await t.json<{ data: unknown[] }>("/v1/imports")).body.data,
+    ).toHaveLength(0);
+    t.clock.advanceSeconds(120);
+    expect(await t.services.sources.tick(t.clock.now())).toBe(0);
   });
 
   it("a failing source never delays another source's sync or a training job", async () => {

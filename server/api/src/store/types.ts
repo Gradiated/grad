@@ -31,6 +31,8 @@ import type {
   ResolvedRunConfig,
   RunStatus,
   SourceProviderKind,
+  StoredIntegrationProvider,
+  StoredSourceProvider,
   UsageGroupBy,
   UsageKind,
   UsageRecord,
@@ -1300,7 +1302,7 @@ export interface IntegrationRow {
   id: string;
   workspace_id: string;
   name: string;
-  provider: IntegrationProvider;
+  provider: StoredIntegrationProvider;
   host: string;
   /** The grad_secrets row holding its credentials; null without any. */
   secret_name: string | null;
@@ -1362,7 +1364,7 @@ export interface SourceRecord {
   workspace_id: string;
   dataset_id: string;
   dataset: string;
-  provider: SourceProviderKind;
+  provider: StoredSourceProvider;
   /** The integration it reads through (null for 'gradiated'). */
   integration_id: string | null;
   integration_name: string | null;

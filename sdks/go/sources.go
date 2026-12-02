@@ -9,7 +9,7 @@ import (
 )
 
 // SourceProvider is an observability provider a dataset can sync from:
-// LangfuseSource, LangSmithSource, BraintrustSource, PostHogSource, PhoenixSource or GradiatedSource.
+// LangfuseSource, LangSmithSource, BraintrustSource, PostHogSource or GradiatedSource.
 type SourceProvider interface {
 	wire() generated.SourceProvider
 }
@@ -42,8 +42,6 @@ type (
 	BraintrustSource ProviderConfig
 	// PostHogSource syncs PostHog LLM events and survey feedback.
 	PostHogSource ProviderConfig
-	// PhoenixSource syncs Arize Phoenix spans and annotations.
-	PhoenixSource ProviderConfig
 )
 
 func (p LangfuseSource) wire() generated.SourceProvider  { return ProviderConfig(p).wire("langfuse") }
@@ -52,7 +50,6 @@ func (p BraintrustSource) wire() generated.SourceProvider {
 	return ProviderConfig(p).wire("braintrust")
 }
 func (p PostHogSource) wire() generated.SourceProvider { return ProviderConfig(p).wire("posthog") }
-func (p PhoenixSource) wire() generated.SourceProvider { return ProviderConfig(p).wire("phoenix") }
 
 // GradiatedSource syncs Gradiated Cloud gateway traces and feedback (Cloud only).
 type GradiatedSource struct {

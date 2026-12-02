@@ -117,7 +117,6 @@ class SourcesTests(unittest.TestCase):
         )
         self.assertEqual(sources.LangSmith(integration="ls").to_api(), {"kind": "langsmith", "integration": "ls"})
         self.assertEqual(sources.PostHog(filters={"event": "$ai_generation"}).to_api()["filters"], {"event": "$ai_generation"})
-        self.assertEqual(sources.Phoenix().to_api(), {"kind": "phoenix"})
         self.assertEqual(
             sources.Gradiated(models=("a/m",), tasks=("support",), versions=("v1",), filters={"trainable_only": True}).to_api(),
             {"kind": "gradiated", "filters": {"trainable_only": True, "models": ["a/m"], "tasks": ["support"], "versions": ["v1"]}},

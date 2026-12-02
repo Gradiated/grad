@@ -18,13 +18,32 @@ export const INTEGRATION_PROVIDERS = [
   "langsmith",
   "braintrust",
   "posthog",
-  "phoenix",
   "huggingface",
   "wandb",
   "mlflow",
 ] as const;
 
 export type IntegrationProvider = (typeof INTEGRATION_PROVIDERS)[number];
+
+/**
+ * Providers grad no longer supports. The API refuses them, but a self-hosted
+ * server may still hold integrations and sources of one: those read back
+ * failing or paused, and can only be removed.
+ */
+export const REMOVED_PROVIDERS = { phoenix: "Arize Phoenix" } as const;
+
+export type RemovedProvider = keyof typeof REMOVED_PROVIDERS;
+
+/** A provider as a stored row may hold it. */
+export type StoredIntegrationProvider = IntegrationProvider | RemovedProvider;
+
+export const isRemovedProvider = (
+  provider: string,
+): provider is RemovedProvider => Object.hasOwn(REMOVED_PROVIDERS, provider);
+
+/** Why a stored integration or source of a removed provider can't be used. */
+export const providerRemovedMessage = (provider: RemovedProvider): string =>
+  `${REMOVED_PROVIDERS[provider]} support was removed from grad.`;
 
 export const IntegrationProviderSchema = z
   .enum(INTEGRATION_PROVIDERS)
@@ -60,9 +79,7 @@ export const IntegrationCredentialsSchema = z
   .strictObject({
     public_key: credential("Langfuse public key (`pk-lf-...`)."),
     secret_key: credential("Langfuse secret key (`sk-lf-...`)."),
-    api_key: credential(
-      "LangSmith, Braintrust or W&B API key; Phoenix API key (optional).",
-    ),
+    api_key: credential("LangSmith, Braintrust or W&B API key."),
     personal_api_key: credential("PostHog personal API key (`phx_...`)."),
     token: credential(
       "Hugging Face access token; MLflow tracking-server bearer token (optional).",
@@ -70,11 +87,11 @@ export const IntegrationCredentialsSchema = z
   })
   .openapi("IntegrationCredentials", {
     description:
-      "Write-only: stored encrypted and never returned. Each provider takes its own fields: langfuse `public_key` + `secret_key`; langsmith, braintrust and wandb `api_key`; posthog `personal_api_key`; phoenix `api_key` (optional); huggingface `token`; mlflow `token` (optional). Any other field is 422 integration_credentials_invalid.",
+      "Write-only: stored encrypted and never returned. Each provider takes its own fields: langfuse `public_key` + `secret_key`; langsmith, braintrust and wandb `api_key`; posthog `personal_api_key`; huggingface `token`; mlflow `token` (optional). Any other field is 422 integration_credentials_invalid.",
   });
 
 const HOST_DESCRIPTION =
-  "The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com, https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co, https://api.wandb.ai. Required for phoenix (your Phoenix Cloud space URL or self-hosted Phoenix) and mlflow (the tracking URI). Credentials are only ever sent to this host.";
+  "The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com, https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co, https://api.wandb.ai. Required for mlflow (the tracking URI). Credentials are only ever sent to this host.";
 
 export const CreateIntegrationRequestSchema = z
   .strictObject({

@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **Arize Phoenix is no longer an integration or a source provider (breaking).** `phoenix` is gone from `IntegrationProvider` and the source providers in the API and spec, the trainer's providers, all four SDKs (`sources.phoenix()`, `grad.sources.Phoenix`, `PhoenixSource`, `SourceProvider::phoenix()`), the CLI (`grad integrations add phoenix` and `PHOENIX_API_KEY` for `--from-env`) and the web UI. Creating one is a `422`: an unknown integration provider, or `source_provider_removed` for a source. Zero new database migrations. On a self-hosted server that still holds Phoenix rows, a Phoenix integration reads back `failing`, and testing or updating it is `422 integration_provider_removed`. A Phoenix source reads back `paused` with a `paused_reason` saying Phoenix support was removed. A sync already queued fails and pauses it, its schedule stops, and syncing or updating it is `422 source_provider_removed`. Both can still be deleted. OpenInference span files still import.
+
 ## [0.2.0-alpha.16] - 2026-12-02
 Cloud mode always keeps integrations in the main API, integration statuses take the main API's vocabulary, and `grad <resource> view` opens a resource's page (the Gradiated console on Cloud, grad's web UI elsewhere). One additive migration (0027) renames the stored statuses. On Gradiated Cloud, deploy the main API's integration routes (with their KMS key) before this release: Cloud grad calls them for every integration.
 

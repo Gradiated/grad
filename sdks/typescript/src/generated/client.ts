@@ -420,7 +420,7 @@ export interface ListIntegrationsParams {
   /** Page size (default 50). Values above 200 are clamped to 200. */
   limit?: number | undefined;
   cursor?: string | undefined;
-  provider?: "langfuse" | "langsmith" | "braintrust" | "posthog" | "phoenix" | "huggingface" | "wandb" | "mlflow" | undefined;
+  provider?: "langfuse" | "langsmith" | "braintrust" | "posthog" | "huggingface" | "wandb" | "mlflow" | undefined;
 }
 
 export type ListIntegrationsResponse = {

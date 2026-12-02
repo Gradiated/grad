@@ -529,18 +529,18 @@ describe("cloud integrations: the main API's contract", () => {
     expect(
       (
         await t.json("/v1/integrations", {
-          body: { provider: "phoenix", host: "https://phoenix.example.com" },
+          body: { provider: "mlflow", host: "https://mlflow.example.com" },
         })
       ).status,
     ).toBe(201);
-    const moved = await t.json<Json>("/v1/integrations/phoenix", {
+    const moved = await t.json<Json>("/v1/integrations/mlflow", {
       method: "PATCH",
-      body: { host: "https://phoenix2.example.com" },
+      body: { host: "https://mlflow2.example.com" },
     });
     expect(moved.status).toBe(200);
     expect(api.calls.filter((c) => c.method === "PATCH").at(-1)?.body).toEqual({
       version: "v1",
-      host: "https://phoenix2.example.com",
+      host: "https://mlflow2.example.com",
       credentials: {},
       status: "pending",
       last_error: null,

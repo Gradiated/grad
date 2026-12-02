@@ -3,6 +3,8 @@ import type { z } from "@hono/zod-openapi";
 import type { AuthPrincipal, TracesPage } from "../adapters.js";
 import {
   SOURCE_PROVIDERS,
+  isRemovedProvider,
+  providerRemovedMessage,
   type CreateSourceRequestSchema,
   type UpdateSourceRequestSchema,
   type ImportJob,
@@ -214,15 +216,35 @@ export interface SourceService {
 }
 
 /** Why a sync failed, when it isn't the provider's doing. */
-export type SyncFailure = "integration_deleted" | "integrations_unavailable";
+export type SyncFailure =
+  | "integration_deleted"
+  | "integrations_unavailable"
+  | "source_provider_removed";
+
+const SYNC_FAILURES: ReadonlySet<string> = new Set<SyncFailure>([
+  "integration_deleted",
+  "integrations_unavailable",
+  "source_provider_removed",
+]);
 
 /** The sync's failure reason from its claim error, if it is one of those. */
 export const syncFailureOf = (error: unknown): SyncFailure | undefined =>
-  error instanceof ApiError &&
-  (error.code === "integration_deleted" ||
-    error.code === "integrations_unavailable")
-    ? error.code
+  error instanceof ApiError && SYNC_FAILURES.has(error.code)
+    ? (error.code as SyncFailure)
     : undefined;
+
+/**
+ * Why a source of a provider grad dropped (a self-hosted row from before)
+ * is paused; null for any other source.
+ */
+const removedReason = (source: SourceRecord): string | null =>
+  isRemovedProvider(source.provider)
+    ? `${providerRemovedMessage(source.provider)} This source no longer syncs: remove it with 'grad sources rm ${source.id}' (its dataset and versions stay).`
+    : null;
+
+/** 422 source_provider_removed: the source's provider is gone. */
+const providerRemoved = (reason: string) =>
+  invalid("source_provider_removed", reason);
 
 /** The source's integration is gone: the sync fails and the source pauses. */
 const integrationDeleted = (source: SourceRecord) =>
@@ -234,7 +256,7 @@ const integrationDeleted = (source: SourceRecord) =>
 const sourceUnavailable = () =>
   unavailable(
     "source_unavailable",
-    "The 'gradiated' source isn't available on this server: it reads traces recorded by the Gradiated Cloud gateway, and is coming soon on Gradiated Cloud. Meanwhile, connect your observability tool instead (langfuse, langsmith, braintrust, posthog or phoenix).",
+    "The 'gradiated' source isn't available on this server: it reads traces recorded by the Gradiated Cloud gateway, and is coming soon on Gradiated Cloud. Meanwhile, connect your observability tool instead (langfuse, langsmith, braintrust or posthog).",
   );
 
 export const createSourceService = (
@@ -253,13 +275,15 @@ export const createSourceService = (
 
   const toPublic = async (source: SourceRecord): Promise<Source> => {
     const job = await lastSync(source);
+    const removed = removedReason(source);
 
     return {
       id: source.id,
       workspace_id: source.workspace_id,
       dataset: source.dataset,
       provider: {
-        kind: source.provider,
+        // A removed provider's source still reads back (paused) to be removed.
+        kind: source.provider as Source["provider"]["kind"],
         integration: source.integration_name,
         project: source.project,
         filters: source.filters,
@@ -271,9 +295,9 @@ export const createSourceService = (
       records_today: recordsToday(source, clock.now()),
       version_interval: source.version_interval,
       pending_records: source.pending_records,
-      next_sync_at: source.next_sync_at,
-      status: source.status,
-      paused_reason: source.paused_reason,
+      next_sync_at: removed ? null : source.next_sync_at,
+      status: removed ? "paused" : source.status,
+      paused_reason: removed ?? source.paused_reason,
       last_error: source.last_error,
       last_error_at: source.last_error_at,
       consecutive_failures: source.consecutive_failures,
@@ -307,6 +331,11 @@ export const createSourceService = (
     store.transaction(async () => {
       const due = await store.sources.lockDue(now.toISOString(), TICK_BATCH);
       for (const source of due) {
+        const removed = removedReason(source);
+        if (removed) {
+          await pauseRemoved(source, removed);
+          continue;
+        }
         // One source that can't enqueue (its workspace suspended under it,
         // say) rolls back only its own savepoint, never the whole batch.
         await store
@@ -427,6 +456,22 @@ export const createSourceService = (
     resumeSource(store, clock.now(), source);
 
   /**
+   * Pauses a source of a removed provider for good (holding its row lock);
+   * what scheduled syncs fetched before becomes a last version.
+   */
+  const pauseRemoved = async (source: SourceRecord, reason: string) => {
+    await commitWaiting(source);
+    await store.sources.update(source.id, {
+      status: "paused",
+      paused_reason: reason,
+      last_error: reason,
+      last_error_at: clock.now().toISOString(),
+      next_sync_at: null,
+      pending_full: false,
+    });
+  };
+
+  /**
    * The source's provider and integration: `integration` names one (its
    * provider is the kind), else the kind's only integration.
    */
@@ -444,6 +489,11 @@ export const createSourceService = (
       }
       kind = (await integrations.byName(workspaceId, provider.integration))
         .provider;
+    }
+    if (isRemovedProvider(kind)) {
+      throw providerRemoved(
+        `${providerRemovedMessage(kind)} grad can't sync from '${kind}'. Supported providers: ${SOURCE_PROVIDERS.join(", ")}.`,
+      );
     }
     if (!(SOURCE_PROVIDERS as readonly string[]).includes(kind)) {
       throw invalid(
@@ -569,6 +619,9 @@ export const createSourceService = (
       const updated = await store.transaction(async () => {
         const source = await store.sources.lock(workspaceId, id);
         if (!source) throw notFound("source", id);
+        if (isRemovedProvider(source.provider)) {
+          throw providerRemoved(removedReason(source) as string);
+        }
         const schedule =
           body.schedule === undefined ? undefined : firstRun(body.schedule);
 
@@ -622,6 +675,16 @@ export const createSourceService = (
       const source = await load(workspaceId, id);
       if (source.provider === "gradiated" && !deps.traces)
         throw sourceUnavailable();
+      const removed = removedReason(source);
+      if (removed) {
+        await store.transaction(async () => {
+          const locked = await store.sources.lock(workspaceId, id);
+          if (locked && locked.status !== "paused") {
+            await pauseRemoved(locked, removed);
+          }
+        });
+        throw providerRemoved(removed);
+      }
 
       const { job, retryAfter } = await store.transaction(async () => {
         const locked = await store.sources.lock(workspaceId, id);
@@ -653,6 +716,9 @@ export const createSourceService = (
           `Source ${payload.source_id} was removed; nothing to sync.`,
         );
       }
+      // A sync queued before the provider was removed: failSync pauses it.
+      const removed = removedReason(source);
+      if (removed) throw conflict("source_provider_removed", removed);
 
       let host: string | null = null;
       let secret: string | null = null;
@@ -755,6 +821,10 @@ export const createSourceService = (
             last_error_at: now.toISOString(),
           });
           await enqueuePendingFull(source);
+          return;
+        }
+        if (reason === "source_provider_removed") {
+          await pauseRemoved(source, removedReason(source) ?? job.error ?? "");
           return;
         }
         if (reason === "integration_deleted") {

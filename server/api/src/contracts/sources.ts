@@ -1,7 +1,7 @@
 import { z } from "@hono/zod-openapi";
 
 import { IsoTimestampSchema, nullable, SlugSchema } from "./common.js";
-import { IntegrationRefSchema } from "./integrations.js";
+import { IntegrationRefSchema, type RemovedProvider } from "./integrations.js";
 
 // --- Sources ------------------------------------------------------------------
 
@@ -11,11 +11,13 @@ export const SOURCE_PROVIDERS = [
   "langsmith",
   "braintrust",
   "posthog",
-  "phoenix",
   "gradiated",
 ] as const;
 
 export type SourceProviderKind = (typeof SOURCE_PROVIDERS)[number];
+
+/** A provider as a stored source may hold it. */
+export type StoredSourceProvider = SourceProviderKind | RemovedProvider;
 
 /** Filter keys every provider accepts (grad_trainer/providers/filters.py). */
 export const COMMON_SOURCE_FILTERS = [
@@ -41,7 +43,6 @@ export const SOURCE_FILTER_KEYS: Record<SourceProviderKind, readonly string[]> =
     langsmith: [...COMMON_SOURCE_FILTERS, "filter"],
     braintrust: COMMON_SOURCE_FILTERS,
     posthog: COMMON_SOURCE_FILTERS,
-    phoenix: COMMON_SOURCE_FILTERS,
     gradiated: [...COMMON_SOURCE_FILTERS, "models", "tasks", "versions"],
   };
 
@@ -65,7 +66,7 @@ export const SourceProviderSchema = z
     }),
     project: z.string().min(1).max(200).nullable().optional().openapi({
       description:
-        "The provider project to read. Required for braintrust (project id or name) and posthog (numeric project id); optional elsewhere (LangSmith project, Phoenix project).",
+        "The provider project to read. Required for braintrust (project id or name) and posthog (numeric project id); optional elsewhere (LangSmith project).",
     }),
     filters: z
       .record(z.string(), z.unknown())

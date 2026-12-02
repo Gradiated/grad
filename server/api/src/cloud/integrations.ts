@@ -3,7 +3,9 @@ import { z } from "zod";
 import {
   CREDENTIAL_FIELDS,
   INTEGRATION_PROVIDERS,
+  isRemovedProvider,
   type Credentials,
+  type StoredIntegrationProvider,
 } from "../contracts.js";
 import { ApiError, conflict } from "../errors.js";
 import type {
@@ -23,7 +25,14 @@ import {
 const RecordSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
-  provider: z.enum(INTEGRATION_PROVIDERS),
+  // A removed provider's record still parses: grad answers it as failing.
+  provider: z
+    .string()
+    .refine(
+      (p): p is StoredIntegrationProvider =>
+        (INTEGRATION_PROVIDERS as readonly string[]).includes(p) ||
+        isRemovedProvider(p),
+    ),
   host: z.string().min(1),
   status: z.enum(["pending", "active", "failing"]),
   last_error: z.string().nullable(),

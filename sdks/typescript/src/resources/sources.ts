@@ -45,8 +45,6 @@ export const sources = {
   braintrust: (options?: ProviderOptions): SourceProvider => provider("braintrust", options),
   /** PostHog LLM events and survey feedback (`project` is the numeric project id). */
   posthog: (options?: ProviderOptions): SourceProvider => provider("posthog", options),
-  /** Arize Phoenix spans and annotations. */
-  phoenix: (options?: ProviderOptions): SourceProvider => provider("phoenix", options),
   /** Gradiated Cloud gateway traces and feedback (Cloud only; no integration). */
   gradiated: (options: GradiatedOptions = {}): SourceProvider => {
     const filters: Record<string, unknown> = { ...(options.filters ?? {}) };

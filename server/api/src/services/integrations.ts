@@ -8,6 +8,8 @@ import {
   type IntegrationProvider,
   type IntegrationUsage,
   type UpdateIntegrationRequestSchema,
+  isRemovedProvider,
+  providerRemovedMessage,
 } from "../contracts.js";
 import type { AppDependencies } from "../deps.js";
 import { ApiError, conflict, invalid, notFound } from "../errors.js";
@@ -21,6 +23,7 @@ import {
   allowedHostsOf,
   checkCredentials,
   integrationHost,
+  supportedProvider,
   wireValue,
 } from "../integrations/providers.js";
 import type { Page, PageRequest } from "../store/types.js";
@@ -116,10 +119,16 @@ export const createIntegrationService = (
     id: record.id,
     workspace_id: record.workspace_id,
     name: record.name,
-    provider: record.provider,
+    // A removed provider's integration (self-hosted rows from before) still
+    // reads back, failing, so it can be found and removed.
+    provider: record.provider as Integration["provider"],
     host: record.host,
-    status: record.status,
-    last_error: record.last_error,
+    ...(isRemovedProvider(record.provider)
+      ? {
+          status: "failing" as const,
+          last_error: `${providerRemovedMessage(record.provider)} Remove this integration with 'grad integrations rm ${record.name}'.`,
+        }
+      : { status: record.status, last_error: record.last_error }),
     last_checked_at: record.last_checked_at,
     used_by: await usage(record.workspace_id, record.id),
     created_at: record.created_at,
@@ -240,16 +249,13 @@ export const createIntegrationService = (
 
     update: async (workspaceId, name, body) => {
       const record = await load(workspaceId, name);
+      const provider = supportedProvider(record);
       const host =
         body.host === undefined
           ? record.host
-          : integrationHost(record.provider, body.host, urlOptions);
+          : integrationHost(provider, body.host, urlOptions);
       const hostChanged = host !== record.host;
-      const given = checkCredentials(
-        record.provider,
-        body.credentials ?? {},
-        true,
-      );
+      const given = checkCredentials(provider, body.credentials ?? {}, true);
       const rotating = body.credentials !== undefined;
 
       let credentials: Credentials | undefined;
@@ -265,7 +271,7 @@ export const createIntegrationService = (
         if (!resolved) throw notFound("integration", name);
         const current = resolved.credentials;
         version = resolved.record.version;
-        if (hostChanged && !rotating && wireValue(record.provider, current)) {
+        if (hostChanged && !rotating && wireValue(provider, current)) {
           throw invalid(
             "integration_credentials_required",
             `Moving integration '${name}' to another host needs its credentials again, in the same request, so they are never sent to a host they weren't given for.`,
@@ -274,7 +280,7 @@ export const createIntegrationService = (
         // A new host gets only what this request sent; the same host keeps
         // the fields it left out.
         credentials = checkCredentials(
-          record.provider,
+          provider,
           hostChanged ? given : { ...current, ...given },
         );
       }
@@ -324,6 +330,7 @@ export const createIntegrationService = (
 
     test: async (workspaceId, name) => {
       const record = await load(workspaceId, name);
+      const provider = supportedProvider(record);
       // The result is written against the version whose credentials were
       // probed. If they changed meanwhile (409 integration_changed), it says
       // nothing about the new ones: probe again, a few times.
@@ -336,7 +343,7 @@ export const createIntegrationService = (
         if (!resolved) throw notFound("integration", name);
         assertHost(resolved.record, { use: "connection test" });
         const result = await probeIntegration(
-          record.provider,
+          provider,
           resolved.record.host,
           resolved.credentials,
           {
@@ -418,6 +425,7 @@ export const createIntegrationService = (
     credentials: async (workspaceId, id, to) => {
       const resolved = await adapter.resolve(workspaceId, id, to.use);
       if (!resolved) return null;
+      const provider = supportedProvider(resolved.record);
       assertHost(resolved.record, to);
       log("info", "integration credentials resolved", {
         workspace_id: workspaceId,
@@ -427,7 +435,7 @@ export const createIntegrationService = (
 
       return {
         record: resolved.record,
-        value: wireValue(resolved.record.provider, resolved.credentials),
+        value: wireValue(provider, resolved.credentials),
       };
     },
 
