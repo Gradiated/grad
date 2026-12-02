@@ -1274,16 +1274,22 @@ class ResultAndPollResilience(unittest.TestCase):
         create_body = [s for s in sender.sent if s.method == "POST" and s.path == "/v1/trainers"][-1].json
         self.assertEqual(create_body["total_steps"], 50)
 
-        res = tr.log_metrics(3, {"mean_reward": 0.75, "mean_turns": 2.0})
+        res = tr.log_metrics({"mean_reward": 0.75, "mean_turns": 2.0}, step=3)
         self.assertEqual(res.step, 3)
         self.assertEqual(res.metrics["mean_reward"], 0.75)
 
+        # Default step uses trainer.step (0 initially)
+        res_default = tr.log_metrics({"mean_reward": 0.5})
+        self.assertEqual(res_default.step, 0)
+
         with self.assertRaises(ValueError):
-            tr.log_metrics(-1, {"a": 1.0})
+            tr.log_metrics({"a": 1.0}, step=-1)
         with self.assertRaises(ValueError):
-            tr.log_metrics(1, {"a": float("nan")})
+            tr.log_metrics({"a": float("nan")}, step=1)
         with self.assertRaises(ValueError):
-            tr.log_metrics(1, {})
+            tr.log_metrics({}, step=1)
+        with self.assertRaises(TypeError):
+            tr.log_metrics(1, step=1)  # type: ignore[arg-type]
 
         # Batch.metrics finite scalars auto-forward on forward_backward at the upcoming step (1, not 0).
         batch = grad.Batch(
@@ -1292,7 +1298,45 @@ class ResultAndPollResilience(unittest.TestCase):
             metrics={"mean_reward": 0.85, "mean_turns": 1.5, "bad_nan": float("nan")},
         )
         tr.forward_backward(batch, loss=losses.PPO()).result()
-        self.assertEqual(len(logged), 2)
+        self.assertEqual(len(logged), 3)
+
+        # SaveStateResult exposes id, checkpoint_id, and step shorthand properties.
+        ss = tr.save_state().result()
+        self.assertEqual(ss.id, ss.checkpoint.id)
+        self.assertEqual(ss.checkpoint_id, ss.checkpoint.id)
+        self.assertEqual(ss.step, ss.checkpoint.step)
+
+        # SampleResult exposes .text/.texts shorthands and Sample.message supports attribute access.
+        sr = grad.SampleResult.from_api(
+            {
+                "results": [
+                    {
+                        "prompt_tokens": i32([1, 2]),
+                        "samples": [
+                            {"tokens": i32([3]), "logprobs": f32([-0.1]), "text": "hello", "message": {"role": "assistant", "content": "hello"}},
+                            {"tokens": i32([4]), "logprobs": f32([-0.2]), "text": "world", "message": {"role": "assistant", "content": "world"}},
+                        ],
+                    }
+                ]
+            }
+        )
+        self.assertEqual(sr.text, "hello")
+        self.assertEqual(sr.texts, ["hello", "world"])
+        self.assertIsInstance(sr.samples[0].message, grad.AttrDict)
+        assert sr.samples[0].message is not None
+        self.assertEqual(sr.samples[0].message.content, "hello")
+        self.assertEqual(grad.SampleResult().text, "")
+
+        # sample_stream forwards thinking= into chat prompts (parity with sample()).
+        with tr.sample_stream(
+            [{"role": "user", "content": "hi"}],
+            max_tokens=4,
+            thinking="off",
+        ):
+            pass
+        sample_req = [s for s in sender.sent if s.method == "POST" and s.path.endswith("/sample")][-1].json
+        self.assertEqual(sample_req["prompts"][0]["thinking"], "off")
+        self.assertTrue(sample_req["stream"])
         self.assertEqual(logged[-1]["step"], 1)
         self.assertEqual(logged[-1]["metrics"], {"mean_reward": 0.85, "mean_turns": 1.5})
 

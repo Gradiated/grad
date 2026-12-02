@@ -282,6 +282,15 @@ describe("HF column mapping expansion, promoted losses, and trainer.trainStep", 
     expect(res2.step).toBe(2);
     expect(logged).toHaveLength(1);
 
+    // Direct metrics-first logMetrics defaults step to trainer.step and accepts explicit step override.
+    await trainer.logMetrics({ eval_acc: 0.9 });
+    await trainer.logMetrics({ eval_acc: 0.95 }, { step: 5 });
+    expect(logged).toEqual([
+      { step: 1, metrics: { loss: 1.25, reward: 0.8 } },
+      { step: 2, metrics: { eval_acc: 0.9 } },
+      { step: 5, metrics: { eval_acc: 0.95 } },
+    ]);
+
     // Best-effort telemetry: a failing /metrics POST never fails a completed step
     server.on("POST", "/v1/trainers/trn_step/metrics", () => json({ detail: "down" }, 503));
     const res3 = await trainer.trainStep(data, {

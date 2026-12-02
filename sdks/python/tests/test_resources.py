@@ -398,8 +398,23 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual([d.name for d in pager], ["support", "other"])
         self.assertIn("Page(", repr(pager))
         self.assertEqual(sender.sent[-1].query["cursor"], ["c2"])
-        records = list(ds.records(limit=1))
+        records = list(ds.records(page_size=1))
         self.assertEqual(len(records), 2)
+        self.assertIsInstance(records[0], grad.AttrDict)
+        self.assertEqual(records[0].id, records[0]["id"])
+        capped = list(ds.records(limit=1))
+        self.assertEqual(len(capped), 1)
+        self.assertEqual(list(ds.records(limit=0)), [])
+        with self.assertRaises(ValueError):
+            list(ds.records(limit=-1))
+        with self.assertRaises(ValueError):
+            list(ds.records(page_size=0))
+        # limit > 1000 clamps the default server page size to 1000.
+        client_big, sender_big, _ = make_client(
+            {"GET /v1/datasets/support/records": json_reply(page2)}
+        )
+        self.assertEqual(len(list(client_big.datasets.records("support", limit=5000))), 1)
+        self.assertEqual(sender_big.sent[-1].query["limit"], ["1000"])
         preview = ds.render(model="test/tiny-qwen3", train_on="last", thinking="off", preserve_thinking=False, limit=1)
         self.assertEqual(sender.sent[-1].json, {"model": "test/tiny-qwen3", "train_on": "last", "thinking": "off", "preserve_thinking": False, "limit": 1})
         text = str(preview)

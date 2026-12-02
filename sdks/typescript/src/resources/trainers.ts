@@ -549,16 +549,15 @@ export class Trainer {
     return this;
   }
 
-  /** Logs client-side scalar metrics (e.g. `mean_reward`, `mean_turns`) for `step`. */
+  /** Logs client-side scalar metrics (e.g. `mean_reward`, `mean_turns`) at `options.step` (defaults to `this.step`). */
   async logMetrics(
-    step: number,
     metrics: Record<string, number>,
-    options?: { timestamp?: string } & RequestOptions,
+    options?: { step?: number; timestamp?: string } & RequestOptions,
   ): Promise<TrainerMetricPoint> {
-    const { timestamp, ...request } = options ?? {};
+    const { step, timestamp, ...request } = options ?? {};
     return this.#core.api.logTrainerMetrics(
       this.id,
-      { step, metrics, ...(timestamp !== undefined ? { timestamp } : {}) },
+      { step: step ?? this.step, metrics, ...(timestamp !== undefined ? { timestamp } : {}) },
       request,
     );
   }
@@ -619,7 +618,7 @@ export class Trainer {
     const [fbRes, optRes] = await Promise.all([fb.result(), opt.result()]);
     if (options.log ?? true) {
       try {
-        await this.logMetrics(optRes.step, { loss: fbRes.loss, ...(options.metrics ?? {}) });
+        await this.logMetrics({ loss: fbRes.loss, ...(options.metrics ?? {}) }, { step: optRes.step });
       } catch {
         // Best-effort telemetry: never fail a completed optimizer step.
       }
