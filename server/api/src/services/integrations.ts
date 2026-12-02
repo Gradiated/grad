@@ -91,6 +91,12 @@ export interface IntegrationService {
   rotated(workspaceId: string, id: string): Promise<string[]>;
 }
 
+/** Connection tests re-probed after the integration changed under them. */
+const TEST_ATTEMPTS = 3;
+
+const isChanged = (error: unknown): boolean =>
+  error instanceof ApiError && error.code === "integration_changed";
+
 /** How many `-N` suffixes a generated name tries. */
 const MAX_NAME_TRIES = 50;
 
@@ -248,10 +254,18 @@ export const createIntegrationService = (
       const rotating = body.credentials !== undefined;
 
       let credentials: Credentials | undefined;
+      // The version the change is based on: Cloud refuses it (409
+      // integration_changed) if the host or credentials moved on since.
+      let version = record.version;
       if (rotating || hostChanged) {
-        const current =
-          (await adapter.resolve(workspaceId, record.id, "integration update"))
-            ?.credentials ?? {};
+        const resolved = await adapter.resolve(
+          workspaceId,
+          record.id,
+          "integration update",
+        );
+        if (!resolved) throw notFound("integration", name);
+        const current = resolved.credentials;
+        version = resolved.record.version;
         if (hostChanged && !rotating && wireValue(record.provider, current)) {
           throw invalid(
             "integration_credentials_required",
@@ -267,6 +281,7 @@ export const createIntegrationService = (
       }
 
       const updated = await adapter.update(workspaceId, record.id, {
+        version,
         ...(hostChanged ? { host, allowedHosts: allowedHostsOf(host) } : {}),
         ...(credentials !== undefined ? { credentials } : {}),
         status: "untested",
@@ -310,29 +325,40 @@ export const createIntegrationService = (
 
     test: async (workspaceId, name) => {
       const record = await load(workspaceId, name);
-      const resolved = await adapter.resolve(
-        workspaceId,
-        record.id,
-        "connection test",
-      );
-      if (!resolved) throw notFound("integration", name);
-      const result = await probeIntegration(
-        record.provider,
-        resolved.record.host,
-        resolved.credentials,
-        {
-          ...urlOptions,
-          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-        },
-      );
-      const updated = await adapter.update(workspaceId, record.id, {
-        status: result.ok ? "ok" : "failing",
-        lastError: result.error,
-        lastCheckedAt: clock.now().toISOString(),
-      });
-      if (!updated) throw notFound("integration", name);
+      // The result is written against the version whose credentials were
+      // probed. If they changed meanwhile (409 integration_changed), it says
+      // nothing about the new ones: probe again, a few times.
+      for (let attempt = 1; ; attempt += 1) {
+        const resolved = await adapter.resolve(
+          workspaceId,
+          record.id,
+          "connection test",
+        );
+        if (!resolved) throw notFound("integration", name);
+        assertHost(resolved.record, { use: "connection test" });
+        const result = await probeIntegration(
+          record.provider,
+          resolved.record.host,
+          resolved.credentials,
+          {
+            ...urlOptions,
+            ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+          },
+        );
+        try {
+          const updated = await adapter.update(workspaceId, record.id, {
+            version: resolved.record.version,
+            status: result.ok ? "ok" : "failing",
+            lastError: result.error,
+            lastCheckedAt: clock.now().toISOString(),
+          });
+          if (!updated) throw notFound("integration", name);
 
-      return toPublic(updated);
+          return await toPublic(updated);
+        } catch (error) {
+          if (!isChanged(error) || attempt >= TEST_ATTEMPTS) throw error;
+        }
+      }
     },
 
     pick: async (workspaceId, provider, name, { required, use }) => {

@@ -8,6 +8,10 @@ import {
 } from "../src/cloud/integrations.js";
 import type { JwtClaims, JwtVerifier } from "../src/cloud/jwt.js";
 import { moveIntegrationsToCloud } from "../src/integrations/cloud-move.js";
+import {
+  allowedHostsOf,
+  checkCredentials,
+} from "../src/integrations/providers.js";
 import { createInternalApp } from "../src/routes/internal.js";
 import { createSecretsCipher } from "../src/secrets.js";
 import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
@@ -22,9 +26,33 @@ interface Stored extends Json {
   credentials: Json;
 }
 
-/** The main API's internal integrations routes, in memory. */
+/**
+ * The main API's internal integrations routes, in memory, with its contract
+ * (gradiated#145): every record has a `version` that changes with its host or
+ * credentials, and PATCH must send the version it is based on (409
+ * integration_changed when stale, 422 without one). Creates and credential
+ * changes need a complete credential set and an https host; a host change
+ * needs credentials; an ok/failing status needs last_checked_at, and an older
+ * result than the stored one is ignored. allowed_hosts is derived from host.
+ */
 const fakeMainApi = () => {
   const rows = new Map<string, Stored>();
+  let versions = 0;
+  const nextVersion = () => `v${(versions += 1)}`;
+  /** Runs before each PATCH is applied: a concurrent change by the console. */
+  const hooks: { beforePatch?: (row: Stored) => void } = {};
+  /** 422 problem for credentials or a host the main API refuses, else null. */
+  const refused = (provider: string, host: unknown, credentials: unknown) => {
+    if (typeof host !== "string" || !host.startsWith("https://")) {
+      return { code: "integration_host_invalid" };
+    }
+    try {
+      checkCredentials(provider as "langfuse", (credentials ?? {}) as Json);
+    } catch {
+      return { code: "integration_credentials_invalid" };
+    }
+    return null;
+  };
   const calls: Array<{ method: string; path: string; body: Json | null }> = [];
   let mode: "up" | "down" | "5xx" | "badbody" | "418" | "401" = "up";
   let n = 0;
@@ -71,6 +99,12 @@ const fakeMainApi = () => {
       if (inWs.some((r) => r.name === body?.name || r.id === body?.id)) {
         return json(409, { code: "integration_exists" });
       }
+      const problem = refused(
+        String(body?.provider),
+        body?.host,
+        body?.credentials,
+      );
+      if (problem) return json(422, problem);
       n += 1;
       const created: Stored = {
         id: (body?.id as string | undefined) ?? `int_cloud${n}`,
@@ -78,13 +112,14 @@ const fakeMainApi = () => {
         name: String(body?.name),
         provider: body?.provider,
         host: body?.host,
-        allowed_hosts: body?.allowed_hosts,
+        allowed_hosts: allowedHostsOf(String(body?.host)),
         credentials: body?.credentials ?? {},
         status: "untested",
         last_error: null,
         last_checked_at: null,
         created_at: now,
         updated_at: now,
+        version: nextVersion(),
       };
       rows.set(created.id, created);
       return json(201, publicOf(created));
@@ -95,7 +130,57 @@ const fakeMainApi = () => {
     }
     if (method === "GET") return json(200, publicOf(row));
     if (method === "PATCH") {
-      Object.assign(row, body);
+      hooks.beforePatch?.(row);
+      if (typeof body?.version !== "string") {
+        return json(422, { code: "validation_error", detail: "version" });
+      }
+      if (body.version !== row.version) {
+        return json(409, { code: "integration_changed" });
+      }
+      const {
+        version: _v,
+        allowed_hosts: _a,
+        status,
+        last_error,
+        last_checked_at,
+        ...change
+      } = body;
+      const hostChanged = change.host !== undefined && change.host !== row.host;
+      if (hostChanged && change.credentials === undefined) {
+        return json(422, { code: "integration_credentials_required" });
+      }
+      if (hostChanged || change.credentials !== undefined) {
+        const problem = refused(
+          row.provider,
+          change.host ?? row.host,
+          change.credentials ?? row.credentials,
+        );
+        if (problem) return json(422, problem);
+      }
+      if ((status === "ok" || status === "failing") && !last_checked_at) {
+        return json(422, {
+          code: "validation_error",
+          detail: "last_checked_at",
+        });
+      }
+      const stale =
+        typeof last_checked_at === "string" &&
+        row.last_checked_at !== null &&
+        last_checked_at < row.last_checked_at;
+      if (!stale) {
+        Object.assign(
+          row,
+          status !== undefined ? { status } : {},
+          last_error !== undefined ? { last_error } : {},
+          last_checked_at !== undefined ? { last_checked_at } : {},
+        );
+      }
+      if (hostChanged || change.credentials !== undefined) {
+        Object.assign(row, change, {
+          allowed_hosts: allowedHostsOf(String(change.host ?? row.host)),
+          version: nextVersion(),
+        });
+      }
       return json(200, publicOf(row));
     }
     if (method === "DELETE") {
@@ -108,7 +193,13 @@ const fakeMainApi = () => {
   return {
     rows,
     calls,
+    hooks,
     fetchImpl,
+    /** Another writer changed the row's credentials (a console rotation). */
+    bump: (id: string) => {
+      const row = rows.get(id);
+      if (row) row.version = nextVersion();
+    },
     setMode: (next: typeof mode) => {
       mode = next;
     },
@@ -124,6 +215,7 @@ const fakeMainApi = () => {
         last_checked_at: null,
         created_at: now,
         updated_at: now,
+        version: nextVersion(),
         ...row,
       }),
   };
@@ -181,7 +273,9 @@ describe("cloud integrations adapter", () => {
     await cloud.list(ws, {}, { limit: 5, cursor: "c1" });
     expect(api.calls.at(-1)?.path).toContain("cursor=c1");
 
+    expect(created.version).toBe("v1");
     const updated = await cloud.update(ws, created.id, {
+      version: created.version,
       host: "https://langfuse.example.com",
       allowedHosts: ["langfuse.example.com"],
       credentials: { public_key: "pk-2", secret_key: "sk-2" },
@@ -192,8 +286,10 @@ describe("cloud integrations adapter", () => {
     expect(updated).toMatchObject({
       host: "https://langfuse.example.com",
       status: "ok",
+      version: "v2",
     });
     expect(api.calls.at(-1)?.body).toEqual({
+      version: "v1",
       host: "https://langfuse.example.com",
       allowed_hosts: ["langfuse.example.com"],
       credentials: { public_key: "pk-2", secret_key: "sk-2" },
@@ -201,7 +297,27 @@ describe("cloud integrations adapter", () => {
       last_error: null,
       last_checked_at: "2026-12-02T11:00:00.000Z",
     });
-    expect(await cloud.update(ws, "int_missing", { status: "ok" })).toBeNull();
+    expect(
+      await cloud.update(ws, "int_missing", {
+        version: "v1",
+        status: "untested",
+      }),
+    ).toBeNull();
+    // The version it was based on is stale: a conflict, nothing written.
+    await expect(
+      cloud.update(ws, created.id, {
+        version: "v1",
+        credentials: { public_key: "pk-3", secret_key: "sk-3" },
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "integration_changed" });
+    expect(api.rows.get(created.id)?.credentials).toEqual({
+      public_key: "pk-2",
+      secret_key: "sk-2",
+    });
+    // Every Cloud read carries a version, so a patch without one is a bug.
+    await expect(
+      cloud.update(ws, created.id, { status: "untested" }),
+    ).rejects.toThrow(/version/);
 
     const resolved = await cloud.resolve(ws, created.id, "langfuse source");
     expect(resolved).toEqual({
@@ -354,6 +470,190 @@ describe("cloud integrations adapter", () => {
   });
 });
 
+describe("cloud integrations: the main API's contract", () => {
+  let t: TestApp;
+
+  afterEach(async () => t.close());
+
+  /** A Cloud-mode app (no secrets key) over the fake main API. */
+  const cloudApp = async (
+    api: ReturnType<typeof fakeMainApi>,
+    blockPrivateUrls = false,
+  ) =>
+    makeTestApp({
+      integrations: adapterFor(api),
+      settings: { blockPrivateUrls },
+    });
+
+  it("bases a rotation on the version it merged from; a change meanwhile is 409 integration_changed", async () => {
+    const api = fakeMainApi();
+    t = await cloudApp(api);
+    const made = await t.json<Json>("/v1/integrations", {
+      body: {
+        provider: "langfuse",
+        credentials: { public_key: "pk-lf-fake", secret_key: "sk-lf-fake" },
+      },
+    });
+    expect(made.status).toBe(201);
+    const id = String(made.body.id);
+
+    // Rotating one field: merged with what resolve returned, at its version.
+    const rotated = await t.json<Json>("/v1/integrations/langfuse", {
+      method: "PATCH",
+      body: { credentials: { secret_key: "sk-lf-new" } },
+    });
+    expect(rotated.status).toBe(200);
+    const patch = api.calls.filter((c) => c.method === "PATCH").at(-1);
+    expect(patch?.body).toMatchObject({
+      version: "v1",
+      credentials: { public_key: "pk-lf-fake", secret_key: "sk-lf-new" },
+      status: "untested",
+    });
+    expect(api.rows.get(id)?.version).toBe("v2");
+
+    // The console rotates it between grad's read and write: nothing is
+    // written, and the caller gets a conflict to retry, not a 503.
+    api.hooks.beforePatch = (row) => {
+      api.bump(row.id);
+      delete api.hooks.beforePatch;
+    };
+    const raced = await t.json<Json>("/v1/integrations/langfuse", {
+      method: "PATCH",
+      body: { credentials: { secret_key: "sk-lf-lost" } },
+    });
+    expect([raced.status, raced.body.code]).toEqual([
+      409,
+      "integration_changed",
+    ]);
+    expect(api.rows.get(id)?.credentials.secret_key).toBe("sk-lf-new");
+  });
+
+  it("sends credentials with every host change, even an empty set", async () => {
+    const api = fakeMainApi();
+    t = await cloudApp(api);
+    expect(
+      (
+        await t.json("/v1/integrations", {
+          body: { provider: "phoenix", host: "https://phoenix.example.com" },
+        })
+      ).status,
+    ).toBe(201);
+    const moved = await t.json<Json>("/v1/integrations/phoenix", {
+      method: "PATCH",
+      body: { host: "https://phoenix2.example.com" },
+    });
+    expect(moved.status).toBe(200);
+    expect(api.calls.filter((c) => c.method === "PATCH").at(-1)?.body).toEqual({
+      version: "v1",
+      host: "https://phoenix2.example.com",
+      allowed_hosts: ["phoenix2.example.com"],
+      credentials: {},
+      status: "untested",
+      last_error: null,
+    });
+  });
+
+  it("writes a test result with last_checked_at against the probed version, re-probing when it changed", async () => {
+    const api = fakeMainApi();
+    t = await cloudApp(api);
+    // Nothing listens there: the probe fails fast, which is all this needs.
+    await t.json("/v1/integrations", {
+      body: { provider: "mlflow", host: "https://127.0.0.1:1" },
+    });
+    const id = [...api.rows.keys()][0] ?? "";
+    const resolves = () =>
+      api.calls.filter((c) => c.path.endsWith("/resolve")).length;
+
+    // Rotated once while the probe ran: probed again, then written.
+    api.hooks.beforePatch = (row) => {
+      api.bump(row.id);
+      delete api.hooks.beforePatch;
+    };
+    const tested = await t.json<Json>("/v1/integrations/mlflow/test", {
+      method: "POST",
+    });
+    expect(tested.status).toBe(200);
+    expect(resolves()).toBe(2);
+    expect(tested.body).toMatchObject({ status: "failing" });
+    expect(api.rows.get(id)?.status).toBe("failing");
+    const written = api.calls.filter((c) => c.method === "PATCH").at(-1);
+    expect(written?.body).toMatchObject({
+      version: api.rows.get(id)?.version,
+      status: "failing",
+      last_checked_at: expect.any(String),
+    });
+
+    // A newer result is already stored: the main API keeps it, and grad
+    // answers with what it kept.
+    const row = api.rows.get(id);
+    if (!row) throw new Error("no row");
+    Object.assign(row, {
+      status: "ok",
+      last_error: null,
+      last_checked_at: "2099-01-01T00:00:00.000Z",
+    });
+    const older = await t.json<Json>("/v1/integrations/mlflow/test", {
+      method: "POST",
+    });
+    expect(older.body).toMatchObject({
+      status: "ok",
+      last_checked_at: "2099-01-01T00:00:00.000Z",
+    });
+
+    // It keeps changing: after three probes, a conflict to retry.
+    api.hooks.beforePatch = (changing) => api.bump(changing.id);
+    const before = resolves();
+    const gaveUp = await t.json<Json>("/v1/integrations/mlflow/test", {
+      method: "POST",
+    });
+    expect([gaveUp.status, gaveUp.body.code]).toEqual([
+      409,
+      "integration_changed",
+    ]);
+    expect(resolves() - before).toBe(3);
+  });
+
+  it("requires https hosts on Cloud, both on input and at send time", async () => {
+    const api = fakeMainApi();
+    t = await cloudApp(api, true);
+    const plain = await t.json<Json>("/v1/integrations", {
+      body: { provider: "mlflow", host: "http://mlflow.example.com" },
+    });
+    expect([plain.status, plain.body.code]).toEqual([
+      422,
+      "integration_host_invalid",
+    ]);
+    expect(api.calls.some((c) => c.method === "POST")).toBe(false);
+
+    const made = await t.json<Json>("/v1/integrations", {
+      body: { provider: "wandb", credentials: { api_key: "wb_fake" } },
+    });
+    expect(made.status).toBe(201);
+    const switched = await t.json<Json>("/v1/integrations/wandb", {
+      method: "PATCH",
+      body: {
+        host: "http://wandb.example.com",
+        credentials: { api_key: "wb_fake" },
+      },
+    });
+    expect(switched.body.code).toBe("integration_host_invalid");
+
+    // A record the main API hands back with a plain-http host gets no key.
+    const row = api.rows.get(String(made.body.id));
+    if (!row) throw new Error("no row");
+    row.host = "http://api.wandb.ai";
+    await expect(
+      t.services.integrations.credentials(WORKSPACE_A, row.id, {
+        use: "wandb logger",
+      }),
+    ).rejects.toMatchObject({ code: "integration_host_not_allowed" });
+    const test = await t.json<Json>("/v1/integrations/wandb/test", {
+      method: "POST",
+    });
+    expect(test.body.code).toBe("integration_host_not_allowed");
+  });
+});
+
 describe("moving integrations to Cloud", () => {
   let t: TestApp;
 
@@ -395,6 +695,36 @@ describe("moving integrations to Cloud", () => {
         secretName: "shared",
       });
     }
+    // Unmovable: a migrated Langfuse secret holding only a secret key, a
+    // secret that went missing, and a plain-http self-hosted tool. The main
+    // API takes complete credential sets and https hosts only.
+    await t.services.secrets.put(WORKSPACE_A, "half", "sk-lf-only", []);
+    for (const [id, name, provider, host, secretName] of [
+      ["int_half", "lf-half", "langfuse", "https://cloud.langfuse.com", "half"],
+      [
+        "int_gone",
+        "ls-gone",
+        "langsmith",
+        "https://api.smith.langchain.com",
+        null,
+      ],
+      [
+        "int_http",
+        "ml-http",
+        "mlflow",
+        "http://mlflow.internal.example.com",
+        null,
+      ],
+    ] as const) {
+      await t.deps.store.integrations.create({
+        id,
+        workspaceId: WORKSPACE_A,
+        name,
+        provider,
+        host,
+        secretName,
+      });
+    }
     const api = fakeMainApi();
     api.seed({ id: "int_console", name: "hf", provider: "huggingface" });
     // Already moved by an earlier boot.
@@ -429,14 +759,33 @@ describe("moving integrations to Cloud", () => {
       name: "hf-b",
       credentials: { token: "hf_fake" },
     });
-    expect((await t.deps.store.integrations.listAll("", 100)).length).toBe(0);
+    // The unmovable ones are reported and stay; nothing was sent for them.
+    expect(
+      (await t.deps.store.integrations.listAll("", 100)).map((r) => r.id),
+    ).toEqual(["int_gone", "int_half", "int_http"]);
+    for (const id of ["int_gone", "int_half", "int_http"]) {
+      expect(api.rows.has(id)).toBe(false);
+    }
+    expect(
+      await t.deps.store.secrets.getSealed(WORKSPACE_A, "half"),
+    ).not.toBeNull();
+    // The copied test result was written against the moved record's version.
+    expect(
+      api.calls.filter((c) => c.method === "PATCH").map((c) => c.body),
+    ).toEqual([
+      expect.objectContaining({
+        version: expect.any(String),
+        status: "failing",
+        last_checked_at: "2026-12-01T00:00:00.000Z",
+      }),
+    ]);
     for (const name of [`integration:${lf.id}`, "shared"]) {
       expect(
         await t.deps.store.secrets.getSealed(WORKSPACE_A, name),
       ).toBeNull();
     }
 
-    // Nothing left: a second boot moves nothing.
+    // Nothing movable left: a second boot moves nothing (and reports again).
     expect(
       await moveIntegrationsToCloud({
         store: t.deps.store,

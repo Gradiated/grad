@@ -9,6 +9,7 @@ import {
   createLocalIntegrations,
   type IntegrationsAdapter,
 } from "../src/integrations/adapter.js";
+import { probeIntegration } from "../src/integrations/probe.js";
 import { createSecretsCipher } from "../src/secrets.js";
 import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
 import { FakeWorker, sftRecords, type ClaimedJob } from "./fixtures/worker.js";
@@ -381,18 +382,30 @@ describe("integrations API", () => {
     });
     const made = await create(t, {
       provider: "mlflow",
-      host: "http://localhost.example.invalid",
+      host: "https://localhost.example.invalid",
     });
     expect(made.status).toBe(201);
-    // localhost resolves to loopback, which Cloud never connects to.
+    // A record pointing at loopback gets no request at all on Cloud...
     await t.deps.store.integrations.update(WORKSPACE_A, made.body.id, {
-      host: "http://localhost:9",
+      host: "https://localhost:9",
     });
     const tested = await t.json<Json>("/v1/integrations/mlflow/test", {
       method: "POST",
     });
-    expect(tested.body.status).toBe("failing");
-    expect(tested.body.last_error).toContain("may not connect to");
+    expect([tested.status, tested.body.code]).toEqual([
+      422,
+      "integration_host_not_allowed",
+    ]);
+    // ...and the probe itself re-checks what a name resolves to (localhost
+    // is loopback), so a public-looking name can't reach a private address.
+    const probed = await probeIntegration(
+      "mlflow",
+      "https://localhost:9",
+      {},
+      { blockPrivate: true },
+    );
+    expect(probed.ok).toBe(false);
+    expect(probed.error).toContain("may not connect to");
   });
 
   it("rotates credentials field by field, and needs them all again for a new host", async () => {

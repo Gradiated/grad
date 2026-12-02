@@ -123,6 +123,10 @@ grad calls the main API with its service token under `/api/internal/v1/training/
 | `POST …/integrations`, `PATCH …/integrations/{id}`, `DELETE …/integrations/{id}` | proxied writes; `PATCH` also records test results (`status`, `last_error`, `last_checked_at`) |
 | `POST …/integrations/{id}/resolve` | the credentials, host and allowed hosts, fetched for one use (a sync, an import claim, a train job) and never stored or cached |
 
+Every record carries an opaque `version`, which changes whenever its host or credentials do. Each `PATCH` sends back the version it is based on: for a rotation, the one grad merged the credentials from; for a test result, the one whose credentials were probed. If the host or credentials changed in between, the main API answers `409 integration_changed` and writes nothing. grad then probes a connection test again (up to three times), and returns `409 integration_changed` for an update so the caller can retry. Creates carry a complete credential set, a host change carries credentials (an empty set for a Phoenix or MLflow server without auth), and a test result carries `last_checked_at`; the main API keeps a newer result over an older one.
+
+Integration hosts must be https on Cloud: grad refuses a plain-http host when one is given, and again when it is about to send a credential.
+
 grad checks the destination at the moment it sends a credential: it must be the record's own `host` (grad doesn't trust a wider `allowed_hosts`) and pass grad's URL policy, which blocks private addresses on Cloud. It also runs connection tests itself (the provider clients live there). Any failed call to the main API is transient (unreachable, a 5xx, a 401/403 from a bad service token, a 429, a body that doesn't parse): the sync doesn't count toward a source's 10-failure pause, and grad logs the status. An integration the main API no longer has pauses its sources with "integration deleted".
 
 The main API must keep its side of the contract: integration names never change; `allowed_hosts` is derived from `host`, never set on its own; changing `host` needs a full new set of credentials in the same request; and a host on a private address is refused.
@@ -134,7 +138,7 @@ The main API calls grad's internal listener for integrity across the two databas
 | `GET /internal/v1/workspaces/{ws}/integrations/{id}/usage` | `integrations:usage` | `{used_by}`: the sources, unfinished imports and unfinished runs using it. The main API answers a delete with `409` and this list while it isn't empty. |
 | `POST /internal/v1/workspaces/{ws}/integrations/{id}/rotated` | `integrations:rotated` | Resumes the paused sources that use it (after its credentials change); returns `{resumed}`. Idempotent. |
 
-On the switch, grad moves the integrations its own migration created (from workspace secrets) to the main API, keeping their ids, and drops them from its database.
+On the switch, grad moves the integrations its own migration created (from workspace secrets) to the main API, keeping their ids, and drops them from its database. The main API takes only complete credential sets and https hosts, so grad doesn't move an integration that lacks them, such as a migrated Langfuse secret holding only a secret key, credentials that went missing, or a plain-http self-hosted tool. Each one is logged as `integration not moved to Cloud`, with its workspace, id, name and the reason, and stays in grad's database until someone connects it again in the console. On Cloud its references resolve to nothing, so its sources pause with "integration deleted".
 
 **Switch without a rolling update.** The first pod with `GRAD_CLOUD_INTEGRATIONS=true` moves the integrations and deletes grad's copies, and any pod still on the old setting then finds none: its source syncs pause as "integration deleted", HF imports fail, and runs lose their loggers. So:
 
