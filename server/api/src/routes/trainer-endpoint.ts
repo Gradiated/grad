@@ -473,7 +473,27 @@ export const registerTrainerEndpointRoutes = (
         c,
         CreateTrainerEndpointTokenRequestSchema,
       );
-      const origin = new URL(c.req.url).origin;
+      const parsedUrl = new URL(c.req.url);
+      const forwardedProto = c.req
+        .header("x-forwarded-proto")
+        ?.split(",")[0]
+        ?.trim()
+        .toLowerCase();
+      const protocol =
+        forwardedProto === "https" || forwardedProto === "http"
+          ? `${forwardedProto}:`
+          : parsedUrl.protocol;
+      const forwardedHost = c.req
+        .header("x-forwarded-host")
+        ?.split(",")[0]
+        ?.trim();
+      const host =
+        forwardedHost &&
+        (/^[a-zA-Z0-9._-]+(?::\d+)?$/.test(forwardedHost) ||
+          /^\[[a-fA-F0-9:]+\](?::\d+)?$/.test(forwardedHost))
+          ? forwardedHost
+          : parsedUrl.host;
+      const origin = `${protocol}//${host}`;
       const minted = await services.trainerEndpoint.mintToken(
         workspaceId,
         id,

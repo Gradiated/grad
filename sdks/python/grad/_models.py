@@ -135,6 +135,11 @@ class APIObject:
     def __getitem__(self, key: str) -> Any:
         return self.raw[key]
 
+    # Mark APIObject non-iterable by default so Python does not fall back to the
+    # legacy __getitem__(0) sequence protocol (which raises a confusing KeyError(0)).
+    # Iterable subclasses such as Page and EvalFailures override __iter__.
+    __iter__: ClassVar[Any] = None
+
     def get(self, key: str, default: Any = None) -> Any:
         """``raw.get(key, default)``."""
         return self.raw.get(key, default)

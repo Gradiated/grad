@@ -338,6 +338,37 @@ class TrainerEndpointSDKTests(unittest.TestCase):
         with self.assertRaises(UsageError):
             proxy_cmd(["--trainer", TID, "--ttl-s", "10"])
 
+    def test_endpoint_preserves_https_when_proxy_downgrades_same_host(self) -> None:
+        from grad.trainers import _resolve_endpoint_url
+
+        self.assertEqual(
+            _resolve_endpoint_url(
+                "https://api.example.com",
+                f"http://api.example.com/v1/trainers/{TID}/openai/v1",
+            ),
+            f"https://api.example.com/v1/trainers/{TID}/openai/v1",
+        )
+        # Different host is left untouched; relative paths resolve against base_url.
+        self.assertEqual(
+            _resolve_endpoint_url("https://api.example.com", "http://other.internal:8080/openai/v1"),
+            "http://other.internal:8080/openai/v1",
+        )
+        self.assertEqual(
+            _resolve_endpoint_url("https://api.example.com", f"/v1/trainers/{TID}/anthropic"),
+            f"https://api.example.com/v1/trainers/{TID}/anthropic",
+        )
+
+    def test_unpinned_endpoint_resyncs_trainer_seq_for_subsequent_ops(self) -> None:
+        trainer, server, _ = setup()
+        # Mint an unpinned endpoint (snapshot=None); simulate the server advancing next_seq
+        # via an external OpenAI/Anthropic request to that endpoint.
+        with trainer.endpoint(ttl_s=300) as ep:
+            self.assertIsNone(ep.snapshot_seq)
+            server.next_seq += 2
+        # Subsequent op on the trainer must re-read next_seq instead of hitting 409 seq_conflict.
+        ss = trainer.save_state().result()
+        self.assertIsNotNone(ss.checkpoint)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,7 @@ import math
 import numbers
 import sys
 import threading
+import urllib.parse
 import uuid
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -1355,6 +1356,8 @@ class TrainerEndpoint:
         if self._closed:
             return
         self._closed = True
+        if self.snapshot_seq is None:
+            self.trainer._mark_seq_stale(unpinned_closed=True)
         if self._own_snapshot and self.snapshot is not None:
             with contextlib.suppress(GradError):
                 self.snapshot.release()
@@ -1364,6 +1367,28 @@ class TrainerEndpoint:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+
+def _resolve_endpoint_url(base_url: str, raw_url: str) -> str:
+    """Resolve a server-returned endpoint URL against the client's base URL.
+
+    Preserves ``https://`` when the client connected over HTTPS and a TLS-terminating
+    proxy caused the server to advertise ``http://`` on the same host.
+    """
+    if not raw_url.startswith(("http://", "https://")):
+        return f"{base_url}{raw_url}"
+    if base_url.startswith("https://") and raw_url.startswith("http://"):
+        base_parsed = urllib.parse.urlsplit(base_url)
+        raw_parsed = urllib.parse.urlsplit(raw_url)
+        if (
+            base_parsed.hostname
+            and raw_parsed.hostname == base_parsed.hostname
+            and raw_parsed.port in (None, 80, base_parsed.port)
+        ):
+            return urllib.parse.urlunsplit(
+                ("https", base_parsed.netloc, raw_parsed.path, raw_parsed.query, raw_parsed.fragment)
+            )
+    return raw_url
 
 
 def _decode_session_trajectory(raw: Mapping[str, Any]) -> Trajectory:
@@ -1504,6 +1529,7 @@ class Trainer(APIObject):
         self._pump: threading.Thread | None = None
         self._lane: dict[str, Future[Any]] = {}  # snapshot samples by op id (they have no seq)
         self._optim_seqs: builtins.list[int] = []
+        self._unpinned_endpoints: int = 0
 
     # -- lifecycle
 
@@ -2004,10 +2030,12 @@ class Trainer(APIObject):
             body["snapshot_seq"] = snap_seq
         resp = client.wire.create_trainer_endpoint_token(self.id, body)
         base = str(getattr(client, "base_url", "") or "").rstrip("/")
-        raw_oai = str(resp["openai_base_url"])
-        raw_ant = str(resp["anthropic_base_url"])
-        openai_base_url = raw_oai if raw_oai.startswith(("http://", "https://")) else f"{base}{raw_oai}"
-        anthropic_base_url = raw_ant if raw_ant.startswith(("http://", "https://")) else f"{base}{raw_ant}"
+        openai_base_url = _resolve_endpoint_url(base, str(resp["openai_base_url"]))
+        anthropic_base_url = _resolve_endpoint_url(base, str(resp["anthropic_base_url"]))
+        if resp["snapshot_seq"] is None:
+            with self._send_lock:
+                self._unpinned_endpoints += 1
+                self._seq = None
         return TrainerEndpoint(
             trainer_id=str(resp["trainer_id"]),
             snapshot_seq=resp["snapshot_seq"],
@@ -2020,6 +2048,12 @@ class Trainer(APIObject):
             _own_snapshot=False,
         )
 
+    def _mark_seq_stale(self, *, unpinned_closed: bool = False) -> None:
+        with self._send_lock:
+            self._seq = None
+            if unpinned_closed and self._unpinned_endpoints > 0:
+                self._unpinned_endpoints -= 1
+
     def trajectories(self, session_id: str | None = None) -> builtins.list[Trajectory]:
         """Fetch recorded token-aligned :class:`grad.Trajectory` objects captured on this trainer's endpoint."""
         client = self._need_client()
@@ -2027,6 +2061,8 @@ class Trainer(APIObject):
             resp = client.wire.get_trainer_session_trajectories(self.id, session_id)
         else:
             resp = client.wire.list_trainer_session_trajectories(self.id)
+        if self._unpinned_endpoints > 0:
+            self._mark_seq_stale()
         return [_decode_session_trajectory(item) for item in (resp.get("data") or [])]
 
     def clear_sessions(self, session_id: str | None = None) -> int:
@@ -2057,7 +2093,8 @@ class Trainer(APIObject):
         send = getattr(wire, f"trainer_{op_type}")
         with self._send_lock:
             try:
-                if self._seq is None:  # an earlier POST's fate was unknown: ask the server
+                if self._seq is None or self._unpinned_endpoints > 0:
+                    # An earlier POST's fate was unknown, or an unpinned server-side endpoint may have advanced next_seq.
                     self._seq = int(wire.get_trainer(self.id)["next_seq"])
             except GradError as exc:
                 fut: Future[T] = Future(self, -1, op_type, decode)
