@@ -53,6 +53,9 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
     let c = ctx.client().await?;
     let out = &ctx.out;
     match action {
+        ArtifactsCmd::View { reference, open } => {
+            crate::commands::ui::view_artifact(ctx, &c, &reference, &open).await
+        }
         ArtifactsCmd::List {
             name,
             search,

@@ -30,7 +30,7 @@ import {
   type SampleChunk,
   type TRAINER_OP_TYPES,
 } from "../contracts/trainers.js";
-import { consoleUrlField, type AppDependencies } from "../deps.js";
+import { consolePath, consoleUrlField, type AppDependencies } from "../deps.js";
 import { ApiError, conflict, forbidden, invalid, notFound } from "../errors.js";
 import {
   MAX_MEDIA_BYTES_PER_OP,
@@ -683,7 +683,7 @@ export const createTrainerService = (
     error: t.error,
     created_at: t.created_at,
     closed_at: t.closed_at,
-    ...consoleUrlField(settings.consoleUrl, `/trainers/${t.id}`),
+    ...consoleUrlField(settings.consoleUrl, consolePath.trainer(t.id)),
   });
 
   const isCheckpointExpired = (

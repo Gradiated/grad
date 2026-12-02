@@ -90,6 +90,8 @@ type Artifact struct {
 	EvalReport *EvalReport        `json:"eval_report"`
 	// CreatedAt When it was released.
 	CreatedAt string `json:"created_at"`
+	// ConsoleURL Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
+	ConsoleURL *string `json:"console_url,omitempty"`
 }
 
 // ArtifactDownloadURL is generated from the OpenAPI schema.
@@ -702,6 +704,8 @@ type Dataset struct {
 	Metadata  map[string]any `json:"metadata"`
 	CreatedAt string         `json:"created_at"`
 	UpdatedAt string         `json:"updated_at"`
+	// ConsoleURL Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
+	ConsoleURL *string `json:"console_url,omitempty"`
 }
 
 // DatasetRecord is generated from the OpenAPI schema.
@@ -4966,4 +4970,6 @@ type WhoamiResponse struct {
 	AuthKind       string             `json:"auth_kind"`
 	DeploymentMode DeploymentMode     `json:"deployment_mode"`
 	Capabilities   WhoamiCapabilities `json:"capabilities"`
+	// ConsoleURL The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud.
+	ConsoleURL *string `json:"console_url,omitempty"`
 }

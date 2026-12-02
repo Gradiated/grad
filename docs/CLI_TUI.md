@@ -84,13 +84,13 @@ q detach  c cancel  l logs  ? help
 
 Interactive [trainers](TRAINER_API.md) are driven op by op from an SDK, so the CLI provides snapshot inspection and lifecycle controls:
 
-- `grad trainers list [--search TEXT] [--limit N]` — list trainers newest first.
-- `grad trainers get TRAINER [--ops N]` — print status, budget, latest checkpoint, and the newest `N` ops (default 20, max 200; `--json` outputs `{trainer, ops}`).
-- `grad trainers close TRAINER [--abort]` — drain pending ops, save the final checkpoint, and release the GPU (`--abort` fails queued ops immediately).
-- `grad ui trn_...` — open the live trainer page in the Web UI.
+- `grad runs list --kind interactive [--search TEXT] [--limit N]` — list trainers newest first.
+- `grad runs get TRAINER [--ops N]` — print status, budget, latest checkpoint, and the newest `N` ops (default 20, max 200; `--json` outputs `{trainer, ops}`).
+- `grad runs stop TRAINER [--abort]` — drain pending ops, save the final checkpoint, and release the GPU (`--abort` fails queued ops immediately).
+- `grad runs view TRAINER` — open the live trainer page in the web UI ([Opening pages in the web UI](#opening-pages-in-the-web-ui)).
 
 ```text
-$ grad trainers get grpo-math --ops 6
+$ grad runs get grpo-math --ops 6
 id          trn_7c2e4a91b03d5f6e8a1c2b3d
 name        grpo-math
 status      ready
@@ -114,7 +114,28 @@ SEQ  TYPE              STATUS   RESULT                                    TOKENS
 129  forward_backward  done     loss 0.8555                               32.8k   2.45s
 128  sample            done     32 samples                                28.8k   10s
 127  save_state        done     checkpoint ckpt_7c2e4a910000000000000040  -       4.30s
-more: grad trainers get trn_7c2e4a91b03d5f6e8a1c2b3d --ops 12
+more: grad runs get trn_7c2e4a91b03d5f6e8a1c2b3d --ops 12
 ```
 
-When a trainer name matches multiple sessions, `get` shows the newest; `close` requires a name to match a single open trainer (or pass its `trn_...` ID). Results over 256 KiB are stored behind `result_url` and fetched via an SDK.
+When a trainer name matches multiple sessions, `get` and `view` show the newest; `stop` requires a name to match a single open trainer (or pass its `trn_...` ID, or `--latest`). Results over 256 KiB are stored behind `result_url` and fetched via an SDK.
+
+## Opening pages in the web UI
+
+`grad ui` opens the runs page. `grad <resource> view REF` opens one resource's page, resolving `REF` exactly as that group's `get` does (a name several runs share opens the newest and says so; a missing one exits `4` with the same error):
+
+| Command | Page |
+| --- | --- |
+| `grad runs view RUN` | a managed run (`run_...` or name), or an interactive trainer (`trn_...` or name) |
+| `grad datasets view NAME` | the dataset |
+| `grad evals view EVAL` | the eval (`eval_...` or name) |
+| `grad artifacts view REF` | the artifact (id, `NAME@VERSION` or `NAME@latest`) |
+| `grad checkpoints view CKPT` | the checkpoint on the artifacts page |
+
+Every group also answers to its singular, so `grad run view support-sft` and `grad runs view support-sft` are the same command (`grad eval view` works too).
+
+Where it opens depends on the server (`grad whoami` shows its `mode`):
+
+- **Gradiated Cloud:** exactly the `console_url` the server returns: the resource's own (on the run, trainer, dataset, eval, artifact or checkpoint), or, for `grad ui`, the runs page from `GET /v1/whoami`. The CLI builds no console path itself. The console's paths are defined in one place, grad-server's console link helper (`consolePath` in `server/api/src/deps.ts`, under `GRAD_CONSOLE_URL`). If the console's routes change, that helper changes and the CLI doesn't. Your browser's console session signs you in; the URL carries no key.
+- **Local or self-hosted:** grad's own web UI at the API's base URL, which ships with grad: `/runs`, `/runs/{id}`, `/trainers/{id}`, `/datasets/{name}`, `/evals/{id}`, `/artifacts/{id}` and `/artifacts?checkpoint={id}` (for example `http://127.0.0.1:18787/runs/run_...`). The profile's API key is handed over once in a `#key=` URL fragment, which browsers never send to the server; the page moves it into that tab's `sessionStorage` and clears it from the address bar. The CLI never prints the key.
+
+`--no-open` prints the URL (never with the key) instead of opening a browser, and `--json` prints `{"url": ..., "mode": "cloud" | "self-hosted", "opened": true | false}`. `BROWSER` overrides the browser command.

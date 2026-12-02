@@ -231,6 +231,12 @@ components:
           $ref: "#/components/schemas/DeploymentMode"
         capabilities:
           $ref: "#/components/schemas/WhoamiCapabilities"
+        console_url:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad
+            ui` opens it on Gradiated Cloud.
       required:
         - workspace_id
         - workspace_name
@@ -381,6 +387,11 @@ components:
         updated_at:
           type: string
           format: date-time
+        console_url:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
       required:
         - id
         - workspace_id
@@ -4401,6 +4412,11 @@ components:
           type: string
           format: date-time
           description: When it was released.
+        console_url:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
       required:
         - id
         - workspace_id

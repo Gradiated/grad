@@ -149,6 +149,10 @@ export const WhoamiResponseSchema = z
     }),
     deployment_mode: DeploymentModeSchema,
     capabilities: WhoamiCapabilitiesSchema,
+    console_url: nullable(z.string()).optional().openapi({
+      description:
+        "The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud.",
+    }),
   })
   .openapi("WhoamiResponse");
 

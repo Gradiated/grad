@@ -788,6 +788,10 @@ pub async fn evals(ctx: &Ctx, cmd: EvalsCmd) -> CliResult {
             print_plan(out, &plan);
             out.done(&plan)
         }
+        EvalsCmd::View { id, open } => {
+            let c = ctx.client().await?;
+            crate::commands::ui::view_eval(ctx, &c, &id, &open).await
+        }
         EvalsCmd::Get { id, by_scorer } => {
             let c = ctx.client().await?;
             let id = resolve_eval(&c, out, &id).await?;

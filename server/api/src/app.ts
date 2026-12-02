@@ -402,12 +402,12 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
   registerBaseModelRoutes(app, deps);
   registerWhoamiRoutes(app, deps);
   registerKeyRoutes(app, deps);
-  registerDatasetRoutes(app, services);
+  registerDatasetRoutes(app, services, deps.settings.consoleUrl);
   registerEnvironmentRoutes(app, services);
   registerRunRoutes(app, deps, services);
   registerCheckpointRoutes(app, services);
   registerTrainerJobRoutes(app, services);
-  registerArtifactRoutes(app, services);
+  registerArtifactRoutes(app, services, deps.settings.consoleUrl);
   registerUsageRoutes(app, services);
   registerEvalRoutes(app, services);
   registerIntegrationRoutes(app, services);

@@ -1201,6 +1201,10 @@ export const ArtifactSchema = z
     created_at: IsoTimestampSchema.openapi({
       description: "When it was released.",
     }),
+    console_url: nullable(z.string()).optional().openapi({
+      description:
+        "Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.",
+    }),
   })
   .openapi("Artifact");
 

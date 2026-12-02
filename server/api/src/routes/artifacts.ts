@@ -10,7 +10,9 @@ import {
   SearchQuerySchema,
   SlugSchema,
   statusFilterSchema,
+  type Artifact,
 } from "../contracts.js";
+import { consolePath, consoleUrlField } from "../deps.js";
 import { idempotencyOf, replayAware } from "../idempotency.js";
 import { toPublicArtifact } from "../services/artifacts.js";
 import type { Services } from "../services/index.js";
@@ -28,8 +30,13 @@ import {
 export const registerArtifactRoutes = (
   app: OpenAPIHono<AppEnv>,
   services: Services,
+  consoleUrl: string | null = null,
 ): void => {
   const tags = ["Artifacts"];
+  const linked = (a: Artifact): Artifact => ({
+    ...a,
+    ...consoleUrlField(consoleUrl, consolePath.artifact(a.id)),
+  });
 
   app.openapi(
     createRoute({
@@ -52,14 +59,13 @@ export const registerArtifactRoutes = (
     async (c) => {
       const workspaceId = workspaceOf(c, "artifacts:read");
       const { name, q, limit, cursor } = c.req.valid("query");
-      return c.json(
-        await services.artifacts.list(
-          workspaceId,
-          { name, q },
-          { limit, cursor },
-        ),
-        200,
+      const page = await services.artifacts.list(
+        workspaceId,
+        { name, q },
+        { limit, cursor },
       );
+
+      return c.json({ ...page, data: page.data.map(linked) }, 200);
     },
   );
 
@@ -78,10 +84,12 @@ export const registerArtifactRoutes = (
     }),
     async (c) =>
       c.json(
-        toPublicArtifact(
-          await services.artifacts.get(
-            workspaceOf(c, "artifacts:read"),
-            c.req.valid("param").id,
+        linked(
+          toPublicArtifact(
+            await services.artifacts.get(
+              workspaceOf(c, "artifacts:read"),
+              c.req.valid("param").id,
+            ),
           ),
         ),
         200,

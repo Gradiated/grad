@@ -12,6 +12,13 @@ Cloud mode always keeps integrations in the main API, and integration statuses t
 - **Cloud mode (`AUTH_MODE=cloud`) always uses the main API's integrations.** `GRAD_CLOUD_INTEGRATIONS` and the boot-time move of grad's own integrations are gone. On Cloud, grad ignores rows in its `grad_integrations` table and logs `N local integrations are ignored in Cloud mode` once at boot. Without `CLOUD_INTERNAL_API_URL` and `CLOUD_SERVICE_TOKEN`, integrations answer `503 integrations_unavailable`.
 - **`allowed_hosts` is gone from the Cloud contract**, in records, creates and patches. A credential only ever goes to its integration's `host`. Integration ids are opaque: `int_…` self-hosted, UUIDs on Cloud.
 
+- **`grad <resource> view` (CLI, `GET /v1/whoami`, Helm):**
+  - Added `grad runs view RUN` (runs and interactive trainers), `grad datasets view NAME`, `grad evals view EVAL`, `grad artifacts view REF` (`NAME@latest` too) and `grad checkpoints view CKPT`. Each resolves its reference like the group's `get` and opens the resource's page.
+  - On Gradiated Cloud these open exactly the resource's `console_url` from the server (the CLI builds no console path), signed in by the browser's console session, with no key in the URL. On a local or self-hosted server they open grad's own web UI and hand over the profile's key once in the `#key=` fragment, as before. `--no-open` prints the URL; `--json` returns `{url, mode, opened}`.
+  - **Breaking (CLI):** `grad ui` takes no run or trainer id any more. It opens the runs page (`/runs`, on the console on Cloud); `grad ui RUN` exits `2` and names the `view` command to use.
+  - Resource groups answer to their singular: `grad run`, `dataset`, `artifact`, `checkpoint`, `model`, `env`, `key`, `integration` and `source` (`grad eval view` works too).
+  - `Dataset` and `Artifact` (get and list) gain `console_url`, and `GET /v1/whoami` returns `console_url` (the console's runs page), when `GRAD_CONSOLE_URL` is set. Every console path now comes from one server helper (`consolePath` in `server/api/src/deps.ts`). Helm sets `GRAD_CONSOLE_URL` from `cloud.consoleUrl`.
+
 ## [0.2.0-alpha.15] - 2026-12-02
 Gradiated Cloud integrations follow the main API's contract (record versions, 409 `integration_changed`, https-only hosts, complete credential sets). Zero new database migrations. On the switch to `GRAD_CLOUD_INTEGRATIONS`, an integration the main API can't take (incomplete credentials or a plain-http host) is logged as `integration not moved to Cloud` and stays in grad's database with what it has: reconnect it in the console, then delete grad's copy.
 

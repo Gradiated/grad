@@ -179,7 +179,7 @@ grad eval --name sft-vs-base --models support-sft@latest,test/tiny-qwen3 --datas
   --rubric rubric.yaml --limit 20 --baseline test/tiny-qwen3 --wait
 ```
 
-Inspect the report again with `grad evals get EVAL_ID`, or open the web console with `grad ui`.
+Inspect the report again with `grad evals get EVAL_ID`, or open it in the web UI with `grad evals view EVAL_ID`.
 
 ## What you can train
 
@@ -332,7 +332,9 @@ Public container images live on Docker Hub (`gradiated/grad-server` and `gradiat
 
 All four SDKs and the CLI share one OpenAPI 3.1 contract ([`spec/openapi.yaml`](spec/openapi.yaml)), identical credential resolution (explicit args → `GRADIATED_PROFILE` → `GRADIATED_API_KEY`/`GRADIATED_BASE_URL` → `default` profile from `grad login`), idempotent retries, and SHA-256 download verification. Every CLI command supports `--json` for scripts and coding agents.
 
-On an interactive terminal, `grad train --wait` and `grad runs watch RUN` open a full-screen run monitor (`q` detaches without stopping the run). Inspect interactive trainers with `grad trainers list|get|close`.
+On an interactive terminal, `grad train --wait` and `grad runs watch RUN` open a full-screen run monitor (`q` detaches without stopping the run). Inspect interactive trainers with `grad runs list --kind interactive`, `grad runs get trn_...` and `grad runs stop trn_...`.
+
+Open a page of the web UI with `grad ui` (the runs page) or `grad <resource> view` for one run, trainer, dataset, eval, artifact or checkpoint (`grad runs view support-sft`, `grad artifacts view support-sft@latest`). On Gradiated Cloud it opens the console link the server returns for that resource (grad-server owns the console's paths), signed in by your browser's console session; on a local or self-hosted server it opens grad's own web UI with your profile's key handed over once in the URL fragment. `--no-open` prints the URL instead. Every resource group also answers to its singular (`grad run view`, `grad dataset get`, ...).
 
 ## Documentation
 

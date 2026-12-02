@@ -540,6 +540,11 @@ fn help_documents_exit_codes_and_every_command_has_help() {
         vec!["sources"],
         vec!["sources", "add"],
         vec!["ui"],
+        vec!["runs", "view"],
+        vec!["datasets", "view"],
+        vec!["evals", "view"],
+        vec!["artifacts", "view"],
+        vec!["checkpoints", "view"],
     ] {
         let mut args = cmd.clone();
         args.push("--help");
@@ -3332,11 +3337,10 @@ fn docker_shim(sb: &Sandbox, exit: i32) -> PathBuf {
     shim
 }
 
+/// A fake browser that records the URL it was asked to open.
 #[cfg(unix)]
-#[test]
-fn ui_opens_the_browser_with_a_one_time_key_fragment_and_never_prints_the_key() {
-    let sb = Sandbox::new("ui");
-    // A fake browser that records the URL it was asked to open.
+fn browser_shim(sb: &Sandbox) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
     let browser = sb.path("browser.sh");
     std::fs::write(
         &browser,
@@ -3346,43 +3350,245 @@ fn ui_opens_the_browser_with_a_one_time_key_fragment_and_never_prints_the_key() 
         ),
     )
     .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+    browser
+}
+
+/// The console link the fake server returns: deliberately unlike grad's own UI
+/// paths, so tests prove the CLI opens the server's link and builds none.
+fn fake_console(tail: &str) -> String {
+    format!("https://console.example/x/{}?ws=1", tail)
+}
+
+/// A server for `grad ui` and `grad <resource> view`: `cloud` picks the whoami mode.
+/// Resources carry `console_url` either way; only Cloud may use it.
+fn view_api(cloud: bool) -> MockServer {
+    let linked = |mut v: Value, tail: &str| {
+        v["console_url"] = json!(fake_console(tail));
+        v
+    };
+    MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/whoami") => Reply::json(
+            200,
+            json!({
+                "workspace_id": "ws_cli", "workspace_name": null, "auth_kind": "api_key",
+                "deployment_mode": if cloud { "cloud" } else { "self-hosted" },
+                "capabilities": {"inference_evals": true},
+                "console_url": if cloud { json!(fake_console("home")) } else { Value::Null },
+            }),
+        ),
+        ("GET", "/v1/runs/run_1") => Reply::json(
+            200,
+            linked(run_obj("run_1", "support-sft", "completed"), "r/run_1"),
+        ),
+        ("GET", "/v1/runs/run_missing") => {
+            Reply::problem(404, "run_not_found", "Run 'run_missing' not found.")
+        }
+        ("GET", "/v1/runs/support-sft") | ("GET", "/v1/runs/grpo-math") => {
+            Reply::problem(404, "run_not_found", "Run not found.")
+        }
+        ("GET", "/v1/runs") if r.query().contains("support-sft") => Reply::json(
+            200,
+            json!({"data": [
+                linked(run_obj("run_2", "support-sft", "completed"), "r/run_2"),
+                linked(run_obj("run_1", "support-sft", "completed"), "r/run_1")
+            ], "next_cursor": null}),
+        ),
+        ("GET", "/v1/runs") => Reply::json(200, json!({"data": [], "next_cursor": null})),
+        ("GET", "/v1/trainers") => Reply::json(
+            200,
+            json!({"data": [linked(trainer_obj("trn_7", "grpo-math", "ready"), "t/trn_7")], "next_cursor": null}),
+        ),
+        ("GET", "/v1/trainers/trn_7") => Reply::json(
+            200,
+            linked(trainer_obj("trn_7", "grpo-math", "ready"), "t/trn_7"),
+        ),
+        ("GET", "/v1/datasets/support-prod") => Reply::json(
+            200,
+            linked(
+                json!({"name": "support-prod", "version": 3, "record_count": 4820}),
+                "d/support-prod",
+            ),
+        ),
+        ("GET", "/v1/evals/eval_1") => Reply::json(
+            200,
+            linked(
+                json!({"id": "eval_1", "name": "sql", "status": "completed", "models": ["a"]}),
+                "e/eval_1",
+            ),
+        ),
+        ("GET", "/v1/evals") => Reply::json(
+            200,
+            json!({"data": [{"id": "eval_1", "name": "sql", "status": "completed", "models": ["a"]}], "next_cursor": null}),
+        ),
+        ("GET", "/v1/artifacts/support-router%40latest") => {
+            Reply::json(200, linked(artifact_obj(), "a/art_1"))
+        }
+        ("GET", "/v1/checkpoints/ckpt_1") => Reply::json(
+            200,
+            linked(
+                json!({"id": "ckpt_1", "run_id": "run_1", "step": 10, "format": "peft_lora", "size_bytes": 10}),
+                "c/ckpt_1",
+            ),
+        ),
+        _ => Reply::problem(404, "not_found", "no route"),
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn ui_and_view_open_exactly_the_cloud_console_links_the_server_returns() {
+    let sb = Sandbox::new("view-cloud");
+    let browser = browser_shim(&sb);
+    let srv = view_api(true);
+    let grad = || {
+        let mut c = sb.grad(Some(&srv.url));
+        c.env("BROWSER", &browser);
+        c
+    };
+    for (args, tail) in [
+        (vec!["ui"], "home"),
+        (vec!["runs", "view", "run_1"], "r/run_1"),
+        (vec!["run", "view", "support-sft"], "r/run_2"),
+        (vec!["run", "view", "grpo-math"], "t/trn_7"),
+        (vec!["datasets", "view", "support-prod"], "d/support-prod"),
+        (vec!["eval", "view", "sql"], "e/eval_1"),
+        (vec!["evals", "view", "eval_1"], "e/eval_1"),
+        (vec!["artifact", "view", "support-router@latest"], "a/art_1"),
+        (vec!["checkpoints", "view", "ckpt_1"], "c/ckpt_1"),
+    ] {
+        let mut a = args.clone();
+        a.push("--json");
+        let r = run(grad(), &a);
+        expect(&r, 0);
+        let url = fake_console(tail);
+        assert_eq!(r.json()["data"]["url"], url, "{:?}", args);
+        assert_eq!(r.json()["data"]["mode"], "cloud");
+        assert_eq!(r.json()["data"]["opened"], true);
+        let opened = std::fs::read_to_string(sb.path("opened.txt")).unwrap();
+        assert_eq!(
+            opened, url,
+            "{:?}: the server's link, untouched, no key",
+            args
+        );
+        assert!(!r.stdout.contains("grad_cli_test") && !r.stderr.contains("grad_cli_test"));
     }
-    let mut c = sb.grad(Some("http://127.0.0.1:18787"));
-    c.env("BROWSER", &browser);
-    let r = run(c, &["ui", "--json"]);
+
+    // --no-open prints the URL and opens nothing.
+    std::fs::remove_file(sb.path("opened.txt")).unwrap();
+    let r = run(grad(), &["runs", "view", "run_1", "--no-open"]);
     expect(&r, 0);
-    assert_eq!(r.json()["data"]["url"], "http://127.0.0.1:18787/");
-    assert_eq!(r.json()["data"]["opened"], true);
+    assert_eq!(r.stdout.trim(), fake_console("r/run_1"));
+    assert!(!sb.path("opened.txt").exists());
+
+    // A Cloud server that doesn't return console links says so.
+    let old = MockServer::start(|r| match r.path() {
+        "/v1/whoami" => Reply::json(
+            200,
+            json!({"workspace_id": "ws", "workspace_name": null, "auth_kind": "api_key",
+                   "deployment_mode": "cloud", "capabilities": {"inference_evals": false}}),
+        ),
+        "/v1/runs/run_1" => Reply::json(200, run_obj("run_1", "support-sft", "completed")),
+        _ => Reply::problem(404, "not_found", "no route"),
+    });
+    let r = run(
+        sb.grad(Some(&old.url)),
+        &["runs", "view", "run_1", "--json"],
+    );
+    expect(&r, 1);
+    assert_eq!(r.err_json()["error"]["code"], "console_url_unavailable");
+    let r = run(sb.grad(Some(&old.url)), &["ui", "--json"]);
+    expect(&r, 1);
+    assert_eq!(r.err_json()["error"]["code"], "console_url_unavailable");
+}
+
+#[cfg(unix)]
+#[test]
+fn ui_and_view_open_grad_web_ui_with_a_one_time_key_fragment_and_never_print_the_key() {
+    let sb = Sandbox::new("view-local");
+    let browser = browser_shim(&sb);
+    let srv = view_api(false);
+    let grad = || {
+        let mut c = sb.grad(Some(&srv.url));
+        c.env("BROWSER", &browser);
+        c
+    };
+
+    let r = run(grad(), &["ui", "--json"]);
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["url"], format!("{}/runs", srv.url));
+    assert_eq!(r.json()["data"]["mode"], "self-hosted");
     assert_eq!(
         std::fs::read_to_string(sb.path("opened.txt")).unwrap(),
-        "http://127.0.0.1:18787/#key=grad_cli_test"
+        format!("{}/runs#key=grad_cli_test", srv.url)
     );
     assert!(!r.stdout.contains("grad_cli_test") && !r.stderr.contains("grad_cli_test"));
 
-    let mut c = sb.grad(Some("http://127.0.0.1:18787/"));
-    c.env("BROWSER", &browser);
-    let r = run(c, &["ui", "run_01J9X"]);
-    expect(&r, 0);
-    assert!(
-        r.stdout
-            .contains("Opened http://127.0.0.1:18787/runs/run_01J9X"),
-        "{}",
-        r.stdout
-    );
+    for (args, path) in [
+        (vec!["runs", "view", "run_1"], "/runs/run_1"),
+        (vec!["runs", "view", "trn_7"], "/trainers/trn_7"),
+        (
+            vec!["dataset", "view", "support-prod"],
+            "/datasets/support-prod",
+        ),
+        (vec!["evals", "view", "eval_1"], "/evals/eval_1"),
+        (
+            vec!["artifacts", "view", "support-router@latest"],
+            "/artifacts/art_1",
+        ),
+        (
+            vec!["checkpoint", "view", "ckpt_1"],
+            "/artifacts?checkpoint=ckpt_1",
+        ),
+    ] {
+        let r = run(grad(), &args);
+        expect(&r, 0);
+        let page = format!("{}{}", srv.url, path);
+        assert!(
+            r.stdout.contains(&format!("Opened {}", page)),
+            "{:?}: {}",
+            args,
+            r.stdout
+        );
+        assert_eq!(
+            std::fs::read_to_string(sb.path("opened.txt")).unwrap(),
+            format!("{}#key=grad_cli_test", page),
+            "{:?}",
+            args
+        );
+        assert!(!r.stdout.contains("grad_cli_test") && !r.stderr.contains("grad_cli_test"));
+    }
 
-    let r = run(
-        sb.grad(Some("http://127.0.0.1:18787")),
-        &["ui", "--no-open"],
-    );
+    // A shared run name opens the newest and says so, as `grad runs get` does.
+    let r = run(grad(), &["runs", "view", "support-sft", "--no-open"]);
     expect(&r, 0);
-    assert_eq!(r.stdout.trim(), "http://127.0.0.1:18787/");
+    assert_eq!(r.stdout.trim(), format!("{}/runs/run_2", srv.url));
+    assert!(
+        r.stderr.contains("2 runs match 'support-sft'"),
+        "{}",
+        r.stderr
+    );
     assert!(!r.stderr.contains("grad_cli_test"));
 
-    let mut c = sb.grad(Some("http://127.0.0.1:18787"));
+    let r = run(grad(), &["ui", "--no-open", "--json"]);
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["url"], format!("{}/runs", srv.url));
+    assert_eq!(r.json()["data"]["opened"], false);
+    assert!(!r.stdout.contains("grad_cli_test") && !r.stderr.contains("grad_cli_test"));
+
+    // 404s print the way the group's other commands print them.
+    let get = run(grad(), &["runs", "get", "run_missing", "--json"]);
+    let view = run(grad(), &["runs", "view", "run_missing", "--json"]);
+    expect(&view, 4);
+    assert_eq!(view.code, get.code);
+    assert_eq!(view.err_json(), get.err_json());
+
+    // `grad ui` no longer takes a resource: it points to `view`.
+    let r = run(grad(), &["ui", "trn_7"]);
+    expect(&r, 2);
+    assert!(r.stderr.contains("grad runs view trn_7"), "{}", r.stderr);
+
+    let mut c = sb.grad(Some(&srv.url));
     c.env("BROWSER", sb.path("no-such-browser"));
     let r = run(c, &["ui", "--json"]);
     expect(&r, 1);

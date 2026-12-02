@@ -20,6 +20,7 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `GRAD_CLOUD_GATEWAY_TOKEN` | eval workers | Service credential for the inference gateway (provided to eval workers only). |
 | `INTERNAL_PORT` | workspace hooks, pins | ClusterIP-only internal listener port (Helm: `api.internalPort`, Service `<fullname>-internal`). Serves Cloud internal routes and/or lease-token minting. |
 | `GRAD_WORKSPACE_PURGE_DELAY_SECONDS` | | Grace period before purging a deleted workspace (default 7 days). |
+| `GRAD_CONSOLE_URL` | the console | The console's training pages (e.g. `https://console.example.com/training`; Helm `cloud.consoleUrl`). Adds `console_url` links to runs, trainers, evals, datasets, artifacts, checkpoints and `GET /v1/whoami` (the runs page). `grad ui` and `grad <resource> view` open exactly those links on Cloud, signed in by the browser's console session with no key in the URL. The paths under it live in one place, `consolePath` in `server/api/src/deps.ts`: when the console's routes change, change them there; the CLI builds none. |
 | `GRAD_CORS_ORIGINS` | the console | Comma-separated allowed browser origins on `/v1` (`https://host[:port]`; `http` for localhost only). Off by default. |
 | `GRAD_SECRETS_KMS_KEY_ID` | secrets | AWS KMS key ID, ARN, or alias for envelope-encrypting integration credentials stored by grad (uses AWS credential chain / Pod Identity; `AWS_ENDPOINT_URL_KMS` overrides endpoint). |
 

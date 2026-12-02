@@ -1447,6 +1447,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             );
             out.done(&n)
         }
+        RunsCmd::View { run, open } => crate::commands::ui::view_run(ctx, &c, &run, &open).await,
         RunsCmd::Get { run, yaml, ops } => match resolve_run_or_trainer(&c, out, &run).await? {
             ResolvedTarget::Run(r) => {
                 if ops.is_some() {
@@ -1670,6 +1671,9 @@ pub async fn checkpoints(ctx: &Ctx, action: CheckpointsCmd) -> CliResult {
     let c = ctx.client().await?;
     let out = &ctx.out;
     match action {
+        CheckpointsCmd::View { checkpoint, open } => {
+            crate::commands::ui::view_checkpoint(ctx, &c, &checkpoint, &open).await
+        }
         CheckpointsCmd::Get { checkpoint } => {
             let ck = c.checkpoints().get(&checkpoint).await?;
             let mut rows = vec![

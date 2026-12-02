@@ -4,7 +4,7 @@ import type {
   Checkpoint,
   UpdateCheckpointRequest,
 } from "../contracts.js";
-import { consoleUrlField, type AppDependencies } from "../deps.js";
+import { consolePath, consoleUrlField, type AppDependencies } from "../deps.js";
 import { ApiError, conflict, notFound } from "../errors.js";
 import { ObjectNotFoundError } from "../storage/types.js";
 import { log } from "../telemetry/log.js";
@@ -99,10 +99,7 @@ export const toPublicCheckpoint = (
     format:
       checkpoint.trainer_id !== null ? "trainer_state" : checkpoint.format,
     metadata: userMetadata,
-    ...consoleUrlField(
-      consoleUrl,
-      `/artifacts?checkpoint=${encodeURIComponent(checkpoint.id)}`,
-    ),
+    ...consoleUrlField(consoleUrl, consolePath.checkpoint(checkpoint.id)),
   };
 };
 

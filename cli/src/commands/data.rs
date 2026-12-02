@@ -244,6 +244,10 @@ fn print_dataset(out: &Out, d: &grad_sdk::Dataset) {
 pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
     let out = &ctx.out;
     match action {
+        DatasetsCmd::View { name, open } => {
+            let c = ctx.client().await?;
+            crate::commands::ui::view_dataset(ctx, &c, &name, &open).await
+        }
         DatasetsCmd::List { search, page: p } => {
             let c = ctx.client().await?;
             let res = c.datasets().list(search.as_deref(), &page(&p)).await?;

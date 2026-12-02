@@ -61,6 +61,8 @@ export interface Artifact {
   evalReport: EvalReport | null;
   /** When it was released. */
   createdAt: string;
+  /** Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise. */
+  consoleUrl?: string | null | undefined;
 }
 
 export interface ArtifactDownloadUrl {
@@ -420,6 +422,8 @@ export interface Dataset {
   metadata: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
+  /** Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise. */
+  consoleUrl?: string | null | undefined;
 }
 
 export interface DatasetRecord {
@@ -2620,4 +2624,6 @@ export interface WhoamiResponse {
   authKind: string;
   deploymentMode: DeploymentMode;
   capabilities: WhoamiCapabilities;
+  /** The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud. */
+  consoleUrl?: string | null | undefined;
 }

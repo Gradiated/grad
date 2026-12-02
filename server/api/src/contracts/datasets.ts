@@ -104,6 +104,10 @@ export const DatasetSchema = z
       .openapi({ description: "Free-form metadata you set at creation." }),
     created_at: IsoTimestampSchema,
     updated_at: IsoTimestampSchema,
+    console_url: nullable(z.string()).optional().openapi({
+      description:
+        "Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.",
+    }),
   })
   .openapi("Dataset");
 

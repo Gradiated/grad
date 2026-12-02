@@ -134,6 +134,24 @@ export const resolveSettings = (
   };
 };
 
+/**
+ * The web console's page for each resource, under `GRAD_CONSOLE_URL`. This is
+ * the one place the console's paths live: every `console_url` the API returns
+ * is built from it, and `grad ui` / `grad <resource> view` open those links on
+ * Gradiated Cloud without building paths of their own. If the console's routes
+ * change, change them here.
+ */
+export const consolePath = {
+  runs: (): string => "/runs",
+  run: (id: string): string => `/runs/${encodeURIComponent(id)}`,
+  trainer: (id: string): string => `/trainers/${encodeURIComponent(id)}`,
+  eval: (id: string): string => `/evals/${encodeURIComponent(id)}`,
+  dataset: (name: string): string => `/datasets/${encodeURIComponent(name)}`,
+  artifact: (id: string): string => `/artifacts/${encodeURIComponent(id)}`,
+  checkpoint: (id: string): string =>
+    `/artifacts?checkpoint=${encodeURIComponent(id)}`,
+} as const;
+
 /** Computes a console deep-link field when `GRAD_CONSOLE_URL` is configured, else empty object. */
 export const consoleUrlField = (
   base: string | null | undefined,
