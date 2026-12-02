@@ -1183,6 +1183,7 @@ class Snapshot:
         seed: int | None = None,
         request_key: str | None = None,
         deadline_s: int = SAMPLE_DEADLINE_S,
+        thinking: Any = None,
     ) -> Future[SampleResult]:
         """Sample from the snapshot, like ``trainer.sample`` (prompts may also be
         ``{"continue": {"tokens", "messages", "tools"}}``). ``request_key`` (default: random)
@@ -1201,6 +1202,7 @@ class Snapshot:
             top_k=top_k,
             top_logprobs=top_logprobs,
             prompt_logprobs=prompt_logprobs,
+            thinking=thinking,
         )
         body["request_key"] = request_key or uuid.uuid4().hex
         body["deadline_s"] = int(deadline_s)
@@ -2606,6 +2608,7 @@ class SamplingClient:
         stop: Sequence[str | int] | None = None,
         seed: int | None = None,
         weights: Any = None,
+        thinking: Any = None,
     ) -> Future[SampleResult]:
         """Sample completions from the loaded or hot-swapped weights (``"base"``,
         ``"checkpoint:<id>"``, ``"artifact:<id>"``, or a :class:`Checkpoint` / :class:`Artifact`)."""
@@ -2621,6 +2624,7 @@ class SamplingClient:
             stop=stop,
             seed=seed,
             weights=weights,
+            thinking=thinking,
         )
 
     def sample_stream(
