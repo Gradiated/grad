@@ -267,7 +267,7 @@ const ConnectionSection = ({ apiKey, onSignOut }: SettingsPageProps) => {
   );
 };
 
-const STATUS_TONE: Record<Integration["status"], "green" | "red" | ""> = { ok: "green", failing: "red", untested: "" };
+const STATUS_TONE: Record<Integration["status"], "green" | "red" | ""> = { active: "green", failing: "red", pending: "" };
 
 const IntegrationsSection = () => {
   const { client } = useApi();
@@ -294,7 +294,7 @@ const IntegrationsSection = () => {
     setTesting(integration.name);
     try {
       const tested = await client.testIntegration(integration.name);
-      toast(tested.status === "ok" ? `${tested.name}: connection works` : `${tested.name}: connection failed`);
+      toast(tested.status === "active" ? `${tested.name}: connection works` : `${tested.name}: connection failed`);
     } catch (e) {
       toast(`${integration.name}: ${e instanceof Error ? e.message : "test failed"}`);
     } finally {
@@ -425,7 +425,7 @@ const IntegrationsSection = () => {
         <IntegrationDialog
           existing={editing.mode === "rotate" ? editing.integration : null}
           onSaved={(saved) => {
-            toast(editing.mode === "rotate" ? `Updated ${saved.name}` : `Connected ${saved.name}: ${saved.status === "ok" ? "connection works" : saved.status}`);
+            toast(editing.mode === "rotate" ? `Updated ${saved.name}` : `Connected ${saved.name}: ${saved.status === "active" ? "connection works" : saved.status}`);
             list.reload();
           }}
           onClose={() => setEditing(null)}

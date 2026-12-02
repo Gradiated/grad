@@ -205,7 +205,6 @@ export const createIntegrationService = (
       const input = {
         provider: body.provider,
         host,
-        allowedHosts: allowedHostsOf(host),
         credentials,
       };
       if (body.name !== undefined) {
@@ -282,9 +281,9 @@ export const createIntegrationService = (
 
       const updated = await adapter.update(workspaceId, record.id, {
         version,
-        ...(hostChanged ? { host, allowedHosts: allowedHostsOf(host) } : {}),
+        ...(hostChanged ? { host } : {}),
         ...(credentials !== undefined ? { credentials } : {}),
-        status: "untested",
+        status: "pending",
         lastError: null,
       });
       if (!updated) throw notFound("integration", name);
@@ -348,7 +347,7 @@ export const createIntegrationService = (
         try {
           const updated = await adapter.update(workspaceId, record.id, {
             version: resolved.record.version,
-            status: result.ok ? "ok" : "failing",
+            status: result.ok ? "active" : "failing",
             lastError: result.error,
             lastCheckedAt: clock.now().toISOString(),
           });

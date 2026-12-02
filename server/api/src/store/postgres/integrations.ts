@@ -9,6 +9,14 @@ import { Params, setClause, type Db, type Row } from "./db.js";
 import { iso, isoN, sn } from "./mappers.js";
 import { first, listNewest, nowIso } from "./shared.js";
 
+/** Statuses as 0027 renamed them (a release before it may still write the old ones). */
+const statusOf = (value: unknown): IntegrationStatus =>
+  value === "untested"
+    ? "pending"
+    : value === "ok"
+      ? "active"
+      : (String(value) as IntegrationStatus);
+
 const toIntegration = (r: Row): IntegrationRow => ({
   id: String(r.id),
   workspace_id: String(r.workspace_id),
@@ -16,7 +24,7 @@ const toIntegration = (r: Row): IntegrationRow => ({
   provider: String(r.provider) as IntegrationProvider,
   host: String(r.host),
   secret_name: sn(r.secret_name),
-  status: String(r.status) as IntegrationStatus,
+  status: statusOf(r.status),
   last_error: sn(r.last_error),
   last_checked_at: isoN(r.last_checked_at),
   created_at: iso(r.created_at),
@@ -140,13 +148,14 @@ export const createIntegrationRepository = (
       )[0]?.n ?? 0,
     ),
 
-  listAll: async (afterId, limit) =>
-    (
-      await db.query(
-        "SELECT * FROM grad_integrations WHERE id > $1 ORDER BY id LIMIT $2",
-        [afterId, limit],
-      )
-    ).map(toIntegration),
+  countAll: async () =>
+    Number(
+      (
+        await db.query<{ n: string }>(
+          "SELECT count(*) AS n FROM grad_integrations",
+        )
+      )[0]?.n ?? 0,
+    ),
 
   usage: async (workspaceId, integrationId, limit) => {
     const params = [workspaceId, integrationId, limit];

@@ -1347,8 +1347,8 @@ export interface IntegrationRepository {
     secretName: string,
     exceptId: string,
   ): Promise<number>;
-  /** Up to `limit` rows of any workspace, by id after `afterId` (the Cloud move). */
-  listAll(afterId: string, limit: number): Promise<IntegrationRow[]>;
+  /** Rows in every workspace (Cloud ignores them and says how many). */
+  countAll(): Promise<number>;
   /** What references `integrationId`: sources, and unfinished imports and runs. */
   usage(
     workspaceId: string,

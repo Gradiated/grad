@@ -102,7 +102,7 @@ export class IntegrationsResource {
     this.core = core;
   }
 
-  /** Connects a provider. It starts `untested`: call `test()` to check the credentials. */
+  /** Connects a provider. It starts `pending`: call `test()` to check the credentials. */
   async create(options: CreateIntegrationOptions): Promise<Integration> {
     const { provider, name, host, credentials, ...request } = options;
     const data = await this.core.api.createIntegration(

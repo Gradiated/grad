@@ -4,7 +4,7 @@ import { serve } from "@hono/node-server";
 
 import { API_VERSION, createGradApp, createMetricsApp } from "./app.js";
 import { buildDependencies } from "./bootstrap.js";
-import { moveIntegrationsToCloud } from "./integrations/cloud-move.js";
+import { reportIgnoredLocalIntegrations } from "./integrations/adapter.js";
 import { log, setLogComponent } from "./telemetry/log.js";
 import { parseServerEnvironment } from "./environment.js";
 import { createInternalApp } from "./routes/internal.js";
@@ -27,14 +27,9 @@ const main = async () => {
 
   const deps = await buildDependencies(env);
   const { app, services, startDraining } = createGradApp(deps);
-  // Cloud: integrations grad still holds move to the main API before serving.
-  if (deps.integrations) {
-    await moveIntegrationsToCloud({
-      store: deps.store,
-      secrets: services.secrets,
-      cloud: deps.integrations,
-    });
-  }
+  // Cloud ignores grad's own integrations table (rows 0026 made from old
+  // secrets): say how many, once.
+  if (deps.integrations) await reportIgnoredLocalIntegrations(deps.store);
 
   services.maintenance.start(env.MAINTENANCE_INTERVAL_MS);
 

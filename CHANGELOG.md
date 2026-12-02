@@ -6,6 +6,11 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 [Semantic Versioning](https://semver.org/); until 1.0, a minor release may break the API.
 
 ## Unreleased
+Cloud mode always keeps integrations in the main API, and integration statuses take the main API's vocabulary. One additive migration (0027) renames the stored statuses.
+
+- **Integration `status` is `pending`, `active` or `failing` (breaking).** `untested` becomes `pending`, and `ok` becomes `active`. This covers the API, all four SDKs, the CLI and the web UI. Migration 0027 rewrites grad's stored values and keeps the old ones valid while the previous release still runs.
+- **Cloud mode (`AUTH_MODE=cloud`) always uses the main API's integrations.** `GRAD_CLOUD_INTEGRATIONS` and the boot-time move of grad's own integrations are gone. On Cloud, grad ignores rows in its `grad_integrations` table and logs `N local integrations are ignored in Cloud mode` once at boot. Without `CLOUD_INTERNAL_API_URL` and `CLOUD_SERVICE_TOKEN`, integrations answer `503 integrations_unavailable`.
+- **`allowed_hosts` is gone from the Cloud contract**, in records, creates and patches. A credential only ever goes to its integration's `host`. Integration ids are opaque: `int_…` self-hosted, UUIDs on Cloud.
 
 - **`grad <resource> view` (CLI, `GET /v1/whoami`, Helm):**
   - Added `grad runs view RUN` (runs and interactive trainers), `grad datasets view NAME`, `grad evals view EVAL`, `grad artifacts view REF` (`NAME@latest` too) and `grad checkpoints view CKPT`. Each resolves its reference like the group's `get` and opens the resource's page.

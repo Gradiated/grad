@@ -183,8 +183,8 @@ export interface AppDependencies {
   /** Cloud only: gateway traces for the `gradiated` source. */
   traces?: TracesAdapter | null | undefined;
   /**
-   * Cloud only (GRAD_CLOUD_INTEGRATIONS): integrations in the main API.
-   * Unset: grad's own table, credentials sealed with `secrets`.
+   * Cloud (AUTH_MODE=cloud): integrations in the main API. Unset
+   * (self-hosted): grad's own table, credentials sealed with `secrets`.
    */
   integrations?: IntegrationsAdapter | null | undefined;
   /** The built web UI, served at `/` (null or absent: UI disabled or not built). */

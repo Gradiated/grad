@@ -20,7 +20,6 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `GRAD_CLOUD_GATEWAY_TOKEN` | eval workers | Service credential for the inference gateway (provided to eval workers only). |
 | `INTERNAL_PORT` | workspace hooks, pins | ClusterIP-only internal listener port (Helm: `api.internalPort`, Service `<fullname>-internal`). Serves Cloud internal routes and/or lease-token minting. |
 | `GRAD_WORKSPACE_PURGE_DELAY_SECONDS` | | Grace period before purging a deleted workspace (default 7 days). |
-| `GRAD_CLOUD_INTEGRATIONS` | integrations | Default `false` (grad stores integrations itself). Set `true` once the product serves its integration routes: integrations then live in the main API ([Integrations](#integrations)). |
 | `GRAD_CONSOLE_URL` | the console | The console's training pages (e.g. `https://console.example.com/training`; Helm `cloud.consoleUrl`). Adds `console_url` links to runs, trainers, evals, datasets, artifacts, checkpoints and `GET /v1/whoami` (the runs page). `grad ui` and `grad <resource> view` open exactly those links on Cloud, signed in by the browser's console session with no key in the URL. The paths under it live in one place, `consolePath` in `server/api/src/deps.ts`: when the console's routes change, change them there; the CLI builds none. |
 | `GRAD_CORS_ORIGINS` | the console | Comma-separated allowed browser origins on `/v1` (`https://host[:port]`; `http` for localhost only). Off by default. |
 | `GRAD_SECRETS_KMS_KEY_ID` | secrets | AWS KMS key ID, ARN, or alias for envelope-encrypting integration credentials stored by grad (uses AWS credential chain / Pod Identity; `AWS_ENDPOINT_URL_KMS` overrides endpoint). |
@@ -114,23 +113,23 @@ With `GRAD_CLOUD_GATEWAY_URL` set, eval workers send completions to `{GRAD_CLOUD
 
 ## Integrations
 
-With `GRAD_CLOUD_INTEGRATIONS=true` (and `CLOUD_INTERNAL_API_URL`, `CLOUD_SERVICE_TOKEN`), integrations live in the main Gradiated API, next to the workspace, encrypted with its KMS key; grad's database holds none of their credentials. The public `/v1/integrations` API is unchanged: grad proxies it to the main API (the console calls the main API directly). Sources, imports and loggers store the integration's stable id.
+In Cloud mode (`AUTH_MODE=cloud`), integrations always live in the main Gradiated API: one `integrations` table, next to the workspace's GitHub and Slack ones, with credentials encrypted under its KMS key. grad never uses its own `grad_integrations` table on Cloud. If migration 0026 made rows there from old workspace secrets, grad ignores them and logs once at boot `N local integrations are ignored in Cloud mode` (a count only). The public `/v1/integrations` API is the same as self-hosted: grad proxies it to the main API, and the console calls the main API directly. Sources, imports and loggers store the integration's id, which grad treats as an opaque string (a UUID on Cloud, `int_…` self-hosted). Without `CLOUD_INTERNAL_API_URL` and `CLOUD_SERVICE_TOKEN`, integrations answer `503 integrations_unavailable`, and boot logs a warning.
 
 grad calls the main API with its service token under `/api/internal/v1/training/workspaces/{ws}/integrations`:
 
 | Route | Use |
 | --- | --- |
-| `GET …/integrations?provider=&name=&cursor=&limit=`, `GET …/integrations/{id}` | list and look up |
+| `GET …/integrations?provider=&name=&cursor=&limit=`, `GET …/integrations/{id}` | list and look up (the workspace's training integrations only) |
 | `POST …/integrations`, `PATCH …/integrations/{id}`, `DELETE …/integrations/{id}` | proxied writes; `PATCH` also records test results (`status`, `last_error`, `last_checked_at`) |
-| `POST …/integrations/{id}/resolve` | the credentials, host and allowed hosts, fetched for one use (a sync, an import claim, a train job) and never stored or cached |
+| `POST …/integrations/{id}/resolve` | the record and its credentials, fetched for one use (a sync, an import claim, a train job) and never stored or cached |
 
-Every record carries an opaque `version`, which changes whenever its host or credentials do. Each `PATCH` sends back the version it is based on: for a rotation, the one grad merged the credentials from; for a test result, the one whose credentials were probed. If the host or credentials changed in between, the main API answers `409 integration_changed` and writes nothing. grad then probes a connection test again (up to three times), and returns `409 integration_changed` for an update so the caller can retry. Creates carry a complete credential set, a host change carries credentials (an empty set for a Phoenix or MLflow server without auth), and a test result carries `last_checked_at`; the main API keeps a newer result over an older one.
+A record is `{id, name, provider, host, status, last_error, last_checked_at, created_at, updated_at, version}`, with `status` one of `pending`, `active` or `failing`. There is no `allowed_hosts`: the only place a credential may go is the record's `host`. `version` is opaque and changes whenever the host or credentials do. Each `PATCH` sends back the version it is based on: for a rotation, the one grad merged the credentials from; for a test result, the one whose credentials were probed. If the host or credentials changed in between, the main API answers `409 integration_changed` and writes nothing. grad then probes a connection test again (up to three times), and returns `409 integration_changed` for an update so the caller can retry. Creates carry a complete credential set, a host change carries credentials (an empty set for a Phoenix or MLflow server without auth), and a test result carries `last_checked_at`; the main API keeps a newer result over an older one.
 
 Integration hosts must be https on Cloud: grad refuses a plain-http host when one is given, and again when it is about to send a credential.
 
-grad checks the destination at the moment it sends a credential: it must be the record's own `host` (grad doesn't trust a wider `allowed_hosts`) and pass grad's URL policy, which blocks private addresses on Cloud. It also runs connection tests itself (the provider clients live there). Any failed call to the main API is transient (unreachable, a 5xx, a 401/403 from a bad service token, a 429, a body that doesn't parse): the sync doesn't count toward a source's 10-failure pause, and grad logs the status. An integration the main API no longer has pauses its sources with "integration deleted".
+grad checks the destination at the moment it sends a credential: it must be the record's own `host` and pass grad's URL policy, which blocks private addresses on Cloud. It also runs connection tests itself (the provider clients live there). Any failed call to the main API is transient (unreachable, a 5xx, a 401/403 from a bad service token, a 429, a body that doesn't parse): the sync doesn't count toward a source's 10-failure pause, and grad logs the status. An integration the main API no longer has pauses its sources with "integration deleted".
 
-The main API must keep its side of the contract: integration names never change; `allowed_hosts` is derived from `host`, never set on its own; changing `host` needs a full new set of credentials in the same request; and a host on a private address is refused.
+The main API must keep its side of the contract: integration names never change; changing `host` needs a full new set of credentials in the same request; and a host on a private address is refused.
 
 The main API calls grad's internal listener for integrity across the two databases:
 
@@ -139,14 +138,7 @@ The main API calls grad's internal listener for integrity across the two databas
 | `GET /internal/v1/workspaces/{ws}/integrations/{id}/usage` | `integrations:usage` | `{used_by}`: the sources, unfinished imports and unfinished runs using it. The main API answers a delete with `409` and this list while it isn't empty. |
 | `POST /internal/v1/workspaces/{ws}/integrations/{id}/rotated` | `integrations:rotated` | Resumes the paused sources that use it (after its credentials change); returns `{resumed}`. Idempotent. |
 
-On the switch, grad moves the integrations its own migration created (from workspace secrets) to the main API, keeping their ids, and drops them from its database. The main API takes only complete credential sets and https hosts, so grad doesn't move an integration that lacks them, such as a migrated Langfuse secret holding only a secret key, credentials that went missing, or a plain-http self-hosted tool. Each one is logged as `integration not moved to Cloud`, with its workspace, id, name and the reason, and stays in grad's database until someone connects it again in the console. On Cloud its references resolve to nothing, so its sources pause with "integration deleted".
-
-**Switch without a rolling update.** The first pod with `GRAD_CLOUD_INTEGRATIONS=true` moves the integrations and deletes grad's copies, and any pod still on the old setting then finds none: its source syncs pause as "integration deleted", HF imports fail, and runs lose their loggers. So:
-
-1. Deploy the main API's integration routes. Check that grad's service token can call them, and give the main API's service JWT the `integrations:usage` and `integrations:rotated` scopes.
-2. Scale the grad API and every worker to zero (or use a `Recreate` rollout), then start the API with the new setting; the move runs at boot and the pod fails to start while the main API is unreachable.
-3. Start the workers.
-4. Run `grad sources sync SOURCE` for any source paused during the switch.
+Deploy the main API's integration routes before a grad release with this behavior reaches Cloud. Until they answer, integrations on Cloud are unavailable (`503`) or not found.
 
 Rolling back to a release before migration 0026 can't read integration credentials set after it: roll forward only.
 

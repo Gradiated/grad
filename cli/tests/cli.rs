@@ -1885,7 +1885,7 @@ fn sources_api() -> MockServer {
                    "provider": if name.starts_with("hf") { "huggingface" } else { "langfuse" },
                    "host": "https://cloud.langfuse.com", "status": status,
                    "last_error": if status == "failing" { json!("langfuse: 401 Unauthorized") } else { Value::Null },
-                   "last_checked_at": if status == "untested" { Value::Null } else { json!("2026-11-27T11:05:00.000Z") },
+                   "last_checked_at": if status == "pending" { Value::Null } else { json!("2026-11-27T11:05:00.000Z") },
                    "used_by": {"count": 0, "sources": [], "imports": [], "runs": []},
                    "created_at": "2026-11-27T11:00:00.000Z", "updated_at": "2026-11-27T11:00:00.000Z"})
         };
@@ -1897,25 +1897,25 @@ fn sources_api() -> MockServer {
         match (r.method.as_str(), r.path()) {
             ("POST", "/v1/integrations") => {
                 let name = r.json()["name"].as_str().unwrap_or("langfuse").to_string();
-                Reply::json(201, integration(&name, "untested"))
+                Reply::json(201, integration(&name, "pending"))
             }
             ("POST", "/v1/integrations/langfuse/test") => {
-                Reply::json(200, integration("langfuse", "ok"))
+                Reply::json(200, integration("langfuse", "active"))
             }
             ("POST", "/v1/integrations/bad/test") => {
                 Reply::json(200, integration("bad", "failing"))
             }
             ("GET", "/v1/integrations/langfuse") => {
-                Reply::json(200, integration("langfuse", "ok"))
+                Reply::json(200, integration("langfuse", "active"))
             }
-            ("GET", "/v1/integrations/hf") => Reply::json(200, integration("hf", "ok")),
+            ("GET", "/v1/integrations/hf") => Reply::json(200, integration("hf", "active")),
             ("PATCH", "/v1/integrations/langfuse") | ("PATCH", "/v1/integrations/hf") => {
                 let name = r.path().trim_start_matches("/v1/integrations/").to_string();
-                Reply::json(200, integration(&name, "untested"))
+                Reply::json(200, integration(&name, "pending"))
             }
             ("GET", "/v1/integrations") => Reply::json(
                 200,
-                json!({"data": [integration("langfuse", "ok"), integration("bad", "failing")],
+                json!({"data": [integration("langfuse", "active"), integration("bad", "failing")],
                        "next_cursor": null}),
             ),
             ("DELETE", "/v1/integrations/langfuse") => Reply::bytes(204, vec![], vec![]),
@@ -1925,7 +1925,7 @@ fn sources_api() -> MockServer {
                 "Integration 'used' is used by source src_01J9X; remove it first.",
             ),
             ("GET", "/v1/integrations/used") => {
-                let mut i = integration("used", "ok");
+                let mut i = integration("used", "active");
                 i["used_by"] = json!({"count": 2,
                     "sources": [{"id": "src_01J9X", "dataset": "support-prod"}],
                     "imports": [], "runs": [{"id": "run_1", "name": "support-sft"}]});
@@ -2311,7 +2311,7 @@ fn integrations_list_get_test_update_and_rm() {
     );
     let r = run(sb.grad(u), &["integrations", "get", "langfuse", "--json"]);
     expect(&r, 0);
-    assert_eq!(r.json()["data"]["status"], "ok");
+    assert_eq!(r.json()["data"]["status"], "active");
     assert!(r.json()["data"].get("credentials").is_none());
     assert!(r.json()["data"].get("allowed_hosts").is_none());
 
@@ -4320,7 +4320,7 @@ fn parity_requests_match_the_shared_fixture() {
         if r.method == "GET" && lists.contains(&r.path()) {
             Reply::json(200, json!({"data": [], "next_cursor": null}))
         } else if r.path().starts_with("/v1/integrations/") && r.path().ends_with("/test") {
-            Reply::json(200, json!({"name": "x", "status": "ok"}))
+            Reply::json(200, json!({"name": "x", "status": "active"}))
         } else {
             Reply::json(200, json!({"id": "x", "name": "x", "status": "queued"}))
         }
@@ -6538,7 +6538,7 @@ fn cli_polish_render_usage_help_models_integrations_and_hf_config_hint() {
                     "name": "hf",
                     "provider": "huggingface",
                     "host": "https://huggingface.co",
-                    "status": "untested",
+                    "status": "pending",
                     "last_error": null,
                     "last_checked_at": null,
                     "used_by": {"count": 0, "sources": [], "imports": [], "runs": []},
@@ -6636,7 +6636,7 @@ fn cli_polish_render_usage_help_models_integrations_and_hf_config_hint() {
     // 5. `grad integrations list`: name, provider, host and status; no secret names or allowed hosts.
     let r = run(sb.grad(u), &["integrations", "list"]);
     expect(&r, 0);
-    for want in ["hf", "huggingface", "https://huggingface.co", "untested"] {
+    for want in ["hf", "huggingface", "https://huggingface.co", "pending"] {
         assert!(r.stdout.contains(want), "{}: {}", want, r.stdout);
     }
     assert!(

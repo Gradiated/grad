@@ -10,12 +10,7 @@ import { log } from "../telemetry/log.js";
 export interface SecretService {
   /** True when a key (GRAD_SECRETS_KEY or KMS) is configured. */
   readonly configured: boolean;
-  put(
-    workspaceId: string,
-    name: string,
-    value: string,
-    allowedHosts: readonly string[],
-  ): Promise<void>;
+  put(workspaceId: string, name: string, value: string): Promise<void>;
   /** The plaintext, or null when no value is stored under `name`. */
   open(workspaceId: string, name: string): Promise<string | null>;
   delete(workspaceId: string, name: string): Promise<void>;
@@ -42,12 +37,13 @@ export const createSecretService = (deps: AppDependencies): SecretService => {
   return {
     configured: deps.secrets !== undefined && deps.secrets !== null,
 
-    put: async (workspaceId, name, value, allowedHosts) => {
+    put: async (workspaceId, name, value) => {
       await store.secrets.put({
         workspaceId,
         name,
         sealed: await cipher().seal(workspaceId, name, value),
-        allowedHosts,
+        // Legacy column: integrations bind credentials to their own host.
+        allowedHosts: [],
       });
     },
 

@@ -104,12 +104,6 @@ export const EnvironmentSchema = z.object({
    * source_unavailable ("coming soon") instead of failing at sync time.
    */
   GRAD_CLOUD_TRACES_ENABLED: booleanFlag("false"),
-  /**
-   * Cloud: integrations live in the main API (its internal integrations
-   * routes); at boot grad moves any it still holds there. Needs
-   * CLOUD_INTERNAL_API_URL and CLOUD_SERVICE_TOKEN.
-   */
-  GRAD_CLOUD_INTEGRATIONS: booleanFlag("false"),
   ...EndpointShape,
   /** AUTH_MODE=cloud: read-only connection to the product database's auth_principals_v1 view. */
   GRAD_CLOUD_AUTH_DATABASE_URL: optionalString,
@@ -353,11 +347,13 @@ export const parseServerEnvironment = (
       "GRAD_CLOUD_TRACES_ENABLED=true needs CLOUD_INTERNAL_API_URL and CLOUD_SERVICE_TOKEN; without them the gradiated source answers source_unavailable.",
     );
   }
-  if (env.GRAD_CLOUD_INTEGRATIONS) {
-    requireAll("GRAD_CLOUD_INTEGRATIONS", [
-      "CLOUD_INTERNAL_API_URL",
-      "CLOUD_SERVICE_TOKEN",
-    ]);
+  if (
+    env.AUTH_MODE === "cloud" &&
+    !(env.CLOUD_INTERNAL_API_URL && env.CLOUD_SERVICE_TOKEN)
+  ) {
+    warnings.push(
+      "AUTH_MODE=cloud keeps integrations in the main API, which needs CLOUD_INTERNAL_API_URL and CLOUD_SERVICE_TOKEN; without them integrations answer 503 integrations_unavailable.",
+    );
   }
   if (env.GRAD_CLOUD_GATEWAY_URL) {
     requireAll("GRAD_CLOUD_GATEWAY_URL", [

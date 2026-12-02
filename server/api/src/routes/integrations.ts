@@ -35,7 +35,7 @@ export const registerIntegrationRoutes = (
       tags,
       request: jsonBody(CreateIntegrationRequestSchema),
       responses: {
-        201: jsonResponse(IntegrationSchema, "The new integration (untested)."),
+        201: jsonResponse(IntegrationSchema, "The new integration (pending)."),
         ...defaultErrors,
         ...notImplementedError,
       },

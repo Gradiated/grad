@@ -45,7 +45,7 @@ lf = client.integrations.create(
     "langfuse",
     credentials={"public_key": os.environ["LANGFUSE_PUBLIC_KEY"], "secret_key": os.environ["LANGFUSE_SECRET_KEY"]},
 )
-lf.test()  # lf.status: "ok" or "failing"
+lf.test()  # lf.status: "active" or "failing"
 
 dataset = client.datasets.get("support-prod")
 dataset.add_source(integration=lf, filters={"tags": ["prod"], "has_feedback": True}, schedule="*/15 * * * *")

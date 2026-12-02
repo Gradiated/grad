@@ -1756,7 +1756,7 @@ const (
 
 // Integration A connection to a provider (Langfuse, Hugging Face, W&B, ...), used by sources, HF imports and training loggers. Its credentials are write-only.
 type Integration struct {
-	// ID Integration id (`int_` and 24 hex characters).
+	// ID Opaque id: `int_…` on a self-hosted server, a UUID on Gradiated Cloud. Never parse it.
 	ID          string              `json:"id"`
 	WorkspaceID string              `json:"workspace_id"`
 	Name        string              `json:"name"`
@@ -1802,14 +1802,14 @@ const (
 	IntegrationProviderMlflow      IntegrationProvider = "mlflow"
 )
 
-// IntegrationStatus `ok`: the last connection test passed. `failing`: it failed (`last_error` says why). `untested`: never tested since it was created or changed.
+// IntegrationStatus `pending`: not verified yet (created or changed since its last connection test). `active`: the last connection test passed. `failing`: it failed (`last_error` says why).
 type IntegrationStatus string
 
 // Values of IntegrationStatus.
 const (
-	IntegrationStatusOk       IntegrationStatus = "ok"
-	IntegrationStatusFailing  IntegrationStatus = "failing"
-	IntegrationStatusUntested IntegrationStatus = "untested"
+	IntegrationStatusPending IntegrationStatus = "pending"
+	IntegrationStatusActive  IntegrationStatus = "active"
+	IntegrationStatusFailing IntegrationStatus = "failing"
 )
 
 // IntegrationUsage is generated from the OpenAPI schema.
@@ -4756,7 +4756,7 @@ type UpdateCheckpointRequest struct {
 	Metadata map[string]any `json:"metadata,omitempty"`
 }
 
-// UpdateIntegrationRequest Changes the host or rotates credentials; the status returns to `untested`. Credential fields left out keep their value (send only `secret_key` to rotate a Langfuse secret key). Rotating resumes every paused source that uses the integration.
+// UpdateIntegrationRequest Changes the host or rotates credentials; the status returns to `pending`. Credential fields left out keep their value (send only `secret_key` to rotate a Langfuse secret key). Rotating resumes every paused source that uses the integration.
 type UpdateIntegrationRequest struct {
 	// Host The provider's base URL (https). Defaults to its public host: https://cloud.langfuse.com, https://api.smith.langchain.com, https://api.braintrust.dev, https://us.posthog.com, https://huggingface.co, https://api.wandb.ai. Required for phoenix (your Phoenix Cloud space URL or self-hosted Phoenix) and mlflow (the tracking URI). Credentials are only ever sent to this host. Null resets it to the provider's public host. Changing the host of an integration that holds credentials needs every credential again, in this request.
 	Host        *string                 `json:"host,omitempty"`
