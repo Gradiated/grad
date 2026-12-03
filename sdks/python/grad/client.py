@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import httpx
@@ -13,6 +13,7 @@ from ._config import ResolvedConfig, resolve_config
 from ._generated.client import GeneratedApiClient
 from ._models import Whoami
 from ._transport import Clock, RetryPolicy, Transport
+from .routing import DEFAULT_ROUTER_TIMEOUT, Router
 from .trainers import SamplingClient, Trainers
 
 __all__ = ["Grad"]
@@ -94,6 +95,27 @@ class Grad:
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(base_url={self.base_url!r}, api_key={'set' if self._config.api_key else 'none'})"
+
+    def router(
+        self,
+        name: str,
+        *,
+        fallback: str,
+        candidates: Sequence[str] | None = None,
+        timeout: float = DEFAULT_ROUTER_TIMEOUT,
+    ) -> Router:
+        """A router published on Gradiated Cloud (``org/name`` or ``org/name/version``).
+
+        ``fallback`` is the model :meth:`Router.select` returns when the router cannot answer in
+        ``timeout`` seconds (default 0.3) or fails; it is required so that failing open needs no
+        network call. ``candidates`` defaults to the router's trained candidates (read once from
+        the API on first use). Creating the handle makes no network call::
+
+            router = client.router("acme/support-router", fallback="openai/gpt-5.5")
+            pick = router.select(messages)
+            openai.chat.completions.create(model=pick.model, messages=messages)
+        """
+        return Router(self, name, fallback=fallback, candidates=candidates, timeout=timeout)
 
     def whoami(self) -> Whoami:
         """Identify the authenticated workspace, auth kind, deployment mode, and capabilities (``GET /v1/whoami``)."""

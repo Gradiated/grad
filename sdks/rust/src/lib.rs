@@ -10,6 +10,7 @@ pub mod generated;
 pub mod models;
 pub mod recipes;
 mod resources;
+pub mod routing;
 pub mod sse;
 pub mod trainer;
 mod transport;
@@ -30,6 +31,10 @@ pub use events::{
 pub use models::*;
 pub use recipes::GRPORecipe;
 pub use resources::*;
+pub use routing::{
+    Router, RouterInfo, RouterOptions, RouterSelection, SelectOptions, DEFAULT_ROUTER_TIMEOUT,
+    ROUTER_INFO_LOAD_TIMEOUT, ROUTER_INFO_TTL,
+};
 pub use sse::{SseEvent, SseParser};
 pub use trainer::{
     audio_part, audio_part_from_file, decode_float32, decode_int32, extract_media, float32_tensor,
@@ -301,6 +306,13 @@ impl Client {
         let mut req = transport::Req::get("/health/ready");
         req.auth = false;
         self.transport.json(req).await
+    }
+
+    /// A router published on Gradiated Cloud (`org/name` or `org/name/version`). `options.fallback`
+    /// is the model [`Router::select`] returns when the router cannot answer within
+    /// `options.timeout` (default 300 ms) or fails. Makes no network call.
+    pub fn router(&self, name: &str, options: RouterOptions) -> Router {
+        Router::new(&self.transport, name, options)
     }
 
     /// `GET /v1/whoami`: identify the authenticated workspace, auth kind, deployment mode, and capabilities.

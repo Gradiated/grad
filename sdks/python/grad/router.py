@@ -467,20 +467,77 @@ class RouterPolicy:
             eff_costs = self._require_complete_costs(costs)
             return _route_utility(probs, self.route_order, self.fallback_model, eff_costs, lam)
 
+        return self._route_configured(probs, self.route_order, self.fallback_model, costs)
+
+    def _route_configured(
+        self,
+        probs: Mapping[str, float],
+        order: Sequence[str],
+        fallback: str,
+        costs: Mapping[str, float] | None = None,
+    ) -> str:
         if self.policy == "utility":
             if self.lambda_ is None:
-                return self.fallback_model
+                return fallback
             policy_costs = self._effective_costs(costs)
             if policy_costs is None:
-                return self.fallback_model
-            missing = [m for m in (*self.route_order, self.fallback_model) if m not in policy_costs]
+                return fallback
+            missing = [m for m in (*order, fallback) if m not in policy_costs]
             if missing:
                 raise ValueError(f"Missing costs for candidates: {missing}.")
-            return _route_utility(probs, self.route_order, self.fallback_model, policy_costs, self.lambda_)
+            return _route_utility(probs, order, fallback, policy_costs, self.lambda_)
 
         if self.threshold is None:
-            return self.fallback_model
-        return _route_threshold(probs, self.route_order, self.fallback_model, self.threshold)
+            return fallback
+        return _route_threshold(probs, order, fallback, self.threshold)
+
+    def decide(
+        self,
+        logits: Sequence[float] | Mapping[str, float],
+        *,
+        allowed: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Apply the configured policy to raw head logits, optionally over a subset of candidates.
+
+        Returns ``{"choice", "confidence", "probabilities"}``: ``probabilities`` holds each allowed
+        candidate's calibrated success probability (independent, not a distribution) in the order
+        given, and ``confidence`` is the chosen candidate's. This is what Gradiated Cloud's router
+        runtime answers a SystemOne ``choice`` question with.
+
+        With ``allowed`` a strict subset, the policy runs over ``route_order`` restricted to it. The
+        fallback stays ``fallback_model`` when allowed; otherwise it is the allowed candidate with
+        the highest probability (ties: lower price, then candidate order). The trained ``lambda``
+        or ``threshold`` applies unchanged.
+        """
+        probs = self.probabilities(logits)
+        names = list(self.candidates) if allowed is None else [str(m) for m in allowed]
+        if not names:
+            raise ValueError("allowed must name at least one candidate.")
+        if len(set(names)) != len(names):
+            raise ValueError("allowed must not repeat a candidate.")
+        unknown = [m for m in names if m not in probs]
+        if unknown:
+            raise ValueError(f"Unknown candidates {unknown}; this router was trained on {list(self.candidates)}.")
+
+        offered = set(names)
+        if offered == set(self.candidates):
+            choice = self.route(probs)
+        elif len(names) == 1:
+            choice = names[0]
+        else:
+            if self.fallback_model in offered:
+                fallback = self.fallback_model
+            else:
+                price = self.pricing or {}
+                index = {m: i for i, m in enumerate(self.candidates)}
+                fallback = max(names, key=lambda m: (probs[m], -price.get(m, 0.0), -index[m]))
+            order = [m for m in self.route_order if m in offered and m != fallback]
+            choice = self._route_configured(probs, order, fallback)
+        return {
+            "choice": choice,
+            "confidence": probs[choice],
+            "probabilities": {m: probs[m] for m in names},
+        }
 
     def evaluate(
         self,
