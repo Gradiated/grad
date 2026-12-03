@@ -428,6 +428,88 @@ describe("dataset storage (Parquet segments)", () => {
     expect(read.body.total).toBe(9);
   });
 
+  it("queues a version committed during a fold before that fold's completion commits", async () => {
+    // Version 2 commits while version 1's fold runs, so its request finds that fold active
+    // and queues nothing. When the fold's completion commits, version 2 must already have
+    // its fold queued: queued after the commit, a read in between saw version 2 pending
+    // with no fold running and served version 1 (sources.test.ts on CI).
+    await t.close();
+    vi.stubEnv("GRAD_DATASET_PUSH_WAIT_SECONDS", "0");
+    t = await makeTestApp({ foldWorker: false });
+    const call = async (path: string, body: Record<string, unknown>) => {
+      const res = await t.request(path, { body, token: TRAINER_KEY });
+      expect(res.status).toBe(200);
+      return (await res.json()) as Record<string, any>;
+    };
+    const first = await t.json<{ id: string }>(
+      "/v1/datasets/coalesce/records",
+      {
+        body: { records: sftRecords(2, "a") },
+      },
+    );
+    const id = first.body.id;
+    const claimed = await call("/v1/trainer-jobs/claim", {
+      worker_id: "fold-worker",
+      lease_seconds: 600,
+      kinds: ["dataset"],
+    });
+    const job = claimed.job as {
+      id: string;
+      attempt: number;
+      dataset_job: { version: number };
+    };
+    expect(job.dataset_job.version).toBe(1);
+    const second = await t.json<{ version: number }>(
+      "/v1/datasets/coalesce/records",
+      {
+        body: { records: sftRecords(2, "b") },
+      },
+    );
+    expect(second.body.version).toBe(2);
+    expect((await t.deps.store.datasetJobs.activeFold(id))?.id).toBe(job.id);
+
+    // At each outermost commit: the head is ready, or a fold for it is queued or running.
+    const store = t.deps.store;
+    const transaction = store.transaction.bind(store);
+    let depth = 0;
+    const gaps: string[] = [];
+    vi.spyOn(store, "transaction").mockImplementation(async (fn) => {
+      depth += 1;
+      try {
+        return await transaction(fn);
+      } finally {
+        depth -= 1;
+        if (depth === 0) {
+          const d = await store.datasets.getById(WORKSPACE_A, id);
+          const active = await store.datasetJobs.activeFold(id);
+          if (d && d.ready_version < d.version && !active) {
+            gaps.push(
+              `version ${d.version} pending, ready ${d.ready_version}, no fold`,
+            );
+          }
+        }
+      }
+    });
+    await call(`/v1/trainer-jobs/${job.id}/complete`, {
+      worker_id: "fold-worker",
+      attempt: job.attempt,
+      status: "completed",
+      fold: {
+        kind: "delta",
+        bucket_bits: 0,
+        files: [],
+        rewritten: [],
+        rows: 0,
+        records: 0,
+      },
+    });
+    expect(gaps).toEqual([]);
+    expect(await store.datasets.versionStateOf(id, 1)).toBe("ready");
+    const next = await store.datasetJobs.activeFold(id);
+    expect(next?.id).not.toBe(job.id);
+    expect(next?.status).toBe("queued");
+  });
+
   it("reads the head a fold made ready between the read's two looks", async () => {
     // The read loads the dataset (head pending), then asks whether a fold is
     // running. A fold that finishes in between is neither running nor in the

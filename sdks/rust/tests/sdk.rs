@@ -1275,6 +1275,46 @@ async fn collect_all_is_bounded_by_a_page_budget() {
 }
 
 #[tokio::test]
+async fn run_examples_walk_every_page_with_their_filters() {
+    let srv = MockServer::start(|r| {
+        assert_eq!(r.path(), "/v1/runs/r1/examples");
+        assert!(r.query().contains("filter=disagree"), "{}", r.query());
+        assert!(r.query().contains("question=category"), "{}", r.query());
+        assert!(r.query().contains("limit=500"), "{}", r.query());
+        let (id, next) = if r.query().contains("cursor=c2") {
+            ("e1", Value::Null)
+        } else {
+            ("e0", json!("c2"))
+        };
+        Reply::json(
+            200,
+            json!({"run_id": "r1", "available": true, "total": 2, "next_cursor": next, "data": [
+                {"id": id, "record_id": "rec", "session_id": null, "fold": "report", "messages": [{"role": "user", "content": "hi"}], "truncated": false,
+                 "router": {"scores": {"a": 1.0}, "probabilities": {"a": 0.9}, "pick": "a", "oracle": "a", "quality_kept": true, "cheaper": null}, "decision": null}
+            ]}),
+        )
+    });
+    let c = client(&srv.url);
+    let examples = c
+        .runs()
+        .examples(
+            "r1",
+            &ExamplesFilter {
+                filter: Some("disagree".into()),
+                question: Some("category".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        examples.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["e0", "e1"]
+    );
+    assert_eq!(examples[0].router.as_ref().unwrap().pick, "a");
+}
+
+#[tokio::test]
 async fn collect_all_helpers_walk_every_page_with_their_filters() {
     let srv = MockServer::start(|r| {
         let item = match r.path() {
@@ -2247,6 +2287,49 @@ async fn presigned_upload_omits_unsigned_content_type_and_classifies_s3_403() {
         put.header("content-type")
     );
     assert_eq!(put.header("x-amz-meta-test"), Some("1"));
+    let no_cl_lengths: Vec<&str> = put
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "content-length")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(no_cl_lengths, vec!["16"]);
+
+    // 1b. When ticket.headers includes content-length (as grad-server S3 presignUpload always does),
+    // the PUT must send exactly one content-length header (a duplicate breaks S3 SigV4).
+    let cl_srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("POST", "/v1/uploads") => Reply::json(
+            201,
+            json!({
+                "upload_id": "up_with_cl",
+                "method": "PUT",
+                "url": "/blobs/uploads/up_with_cl?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-checksum-sha256&X-Amz-Signature=deadbeef",
+                "headers": {
+                    "content-length": "16",
+                    "x-amz-checksum-sha256": "abc123=="
+                },
+                "expires_at": "2030-01-01T00:00:00Z"
+            }),
+        ),
+        ("PUT", "/blobs/uploads/up_with_cl") => Reply::bytes(200, vec![], vec![]),
+        _ => Reply::problem(404, "not_found", "not found"),
+    });
+    let cl_ticket = client(&cl_srv.url).upload_file(&file).await.unwrap();
+    assert_eq!(cl_ticket.upload_id, "up_with_cl");
+    let cl_put = cl_srv.last("PUT", "/blobs/uploads/up_with_cl").unwrap();
+    let content_lengths: Vec<&str> = cl_put
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "content-length")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(
+        content_lengths,
+        vec!["16"],
+        "PUT must send exactly one content-length header, got: {:?}",
+        cl_put.headers
+    );
+    assert_eq!(cl_put.header("x-amz-checksum-sha256"), Some("abc123=="));
 
     // 2. S3 XML 403 on presigned PUT maps to Error::Api(storage_upload_failed), not PermissionDenied.
     let s3_err_srv = MockServer::start(|r| {

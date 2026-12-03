@@ -1,6 +1,6 @@
 [package]
 name = "grad-sdk"
-version = "0.2.0-alpha.17"
+version = "0.2.0-alpha.19"
 edition = "2021"
 license = "MIT"
 description = "Rust SDK for the Gradiated training platform"

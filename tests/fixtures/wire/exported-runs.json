@@ -306,7 +306,7 @@
         "weight_decay": 0.0,
         "grad_clip": 1.0
       },
-      "eval_every": 5
+      "max_seq_len": 2048
     },
     "split": {
       "strategy": "by_session",

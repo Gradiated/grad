@@ -889,9 +889,9 @@ fn api_errors_map_to_exit_codes_and_json_envelopes() {
         .unwrap()
         .contains("grad runs list"));
 
-    // Deploying is Gradiated Cloud's (its Models API), not a grad command.
+    // `grad deploy` resolves the artifact before it publishes anything.
     let r = run(sb.grad(u), &["deploy", "x@latest"]);
-    expect(&r, 2);
+    expect(&r, 4);
     let r = run(sb.grad(u), &["eval", "--models", "a", "--dataset", "d"]);
     expect(&r, 6);
     assert!(r.stderr.contains("available on Gradiated Cloud yet"));
@@ -3816,6 +3816,209 @@ fn ui_and_view_open_grad_web_ui_with_a_one_time_key_fragment_and_never_print_the
     expect(&r, 1);
     assert_eq!(r.err_json()["error"]["code"], "browser_unavailable");
     assert!(!r.stderr.contains("grad_cli_test"));
+}
+
+/// A self-hosted server for `grad <resource> view latest`. `variant`:
+/// - "full": the newest run beats an older trainer (a newer sample-mode trainer is
+///   skipped, across a trainer page), and every list has a newest item;
+/// - "alt": a non-sample trainer is newer than the newest run, a dataset is
+///   actually named `latest`, and the newest run has no checkpoints;
+/// - "empty": every list is empty.
+fn latest_api(variant: &'static str) -> MockServer {
+    let empty = variant == "empty";
+    let alt = variant == "alt";
+    let page = |data: Value| Reply::json(200, json!({"data": data, "next_cursor": null}));
+    MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/whoami") => Reply::json(
+            200,
+            json!({"workspace_id": "ws_cli", "workspace_name": null, "auth_kind": "api_key",
+                   "deployment_mode": "self-hosted", "capabilities": {"inference_evals": true}}),
+        ),
+        ("GET", "/v1/runs/support-sft") | ("GET", "/v1/runs/latest") => {
+            Reply::problem(404, "run_not_found", "Run not found.")
+        }
+        ("GET", "/v1/runs") if r.query().contains("support-sft") => {
+            page(json!([run_obj("run_2", "support-sft", "completed")]))
+        }
+        ("GET", "/v1/runs") if empty => page(json!([])),
+        ("GET", "/v1/runs") => {
+            let mut run = run_obj("run_9", "newest-run", "running");
+            run["created_at"] = json!("2026-12-02T00:00:00.000Z");
+            page(json!([run]))
+        }
+        ("GET", "/v1/trainers") if empty => page(json!([])),
+        ("GET", "/v1/trainers") if r.query().contains("cursor=t2") => {
+            let mut t = trainer_obj("trn_8", "older-trainer", "ready");
+            t["created_at"] = json!(if alt {
+                "2026-12-02T12:00:00.000Z"
+            } else {
+                "2026-12-01T00:00:00.000Z"
+            });
+            page(json!([t]))
+        }
+        ("GET", "/v1/trainers") => {
+            let mut s = trainer_obj("trn_s", "sampler", "ready");
+            s["mode"] = json!("sample");
+            s["created_at"] = json!("2026-12-03T00:00:00.000Z");
+            Reply::json(200, json!({"data": [s], "next_cursor": "t2"}))
+        }
+        ("GET", "/v1/datasets/latest") if alt => Reply::json(
+            200,
+            json!({"name": "latest", "version": 1, "ready_version": 1, "record_count": 1}),
+        ),
+        ("GET", "/v1/datasets/latest") => {
+            Reply::problem(404, "dataset_not_found", "Dataset 'latest' not found.")
+        }
+        ("GET", "/v1/datasets") if empty => page(json!([])),
+        ("GET", "/v1/datasets") => {
+            page(json!([{"name": "new-ds", "version": 2, "ready_version": 2, "record_count": 9}]))
+        }
+        ("GET", "/v1/evals") if empty => page(json!([])),
+        ("GET", "/v1/evals") => {
+            page(json!([{"id": "eval_9", "name": "sql", "status": "completed", "models": ["a"]}]))
+        }
+        ("GET", "/v1/evals/eval_9") => Reply::json(
+            200,
+            json!({"id": "eval_9", "name": "sql", "status": "completed", "models": ["a"]}),
+        ),
+        ("GET", "/v1/artifacts") if empty => page(json!([])),
+        ("GET", "/v1/artifacts") => {
+            let mut a = artifact_obj();
+            a["id"] = json!("art_9");
+            page(json!([a]))
+        }
+        ("GET", "/v1/runs/run_9/checkpoints") if alt => page(json!([])),
+        ("GET", "/v1/runs/run_9/checkpoints") => page(json!([
+            {"id": "ckpt_a", "run_id": "run_9", "step": 50, "attempt": 1, "created_at": "2026-12-02T01:00:00.000Z"},
+            {"id": "ckpt_b", "run_id": "run_9", "step": 100, "attempt": 1, "created_at": "2026-12-02T02:00:00.000Z"}
+        ])),
+        ("GET", "/v1/runs/run_2/checkpoints") => page(json!([
+            {"id": "ckpt_c", "run_id": "run_2", "step": 10, "attempt": 1, "created_at": "2026-11-26T10:00:10.000Z"}
+        ])),
+        _ => Reply::problem(404, "not_found", "no route"),
+    })
+}
+
+#[test]
+fn view_latest_opens_the_newest_of_each_resource_from_one_list_item() {
+    let sb = Sandbox::new("view-latest");
+    let url_of = |srv: &MockServer, args: &[&str]| -> String {
+        let mut a = args.to_vec();
+        a.extend(["--no-open", "--json"]);
+        let r = run(sb.grad(Some(&srv.url)), &a);
+        expect(&r, 0);
+        r.json()["data"]["url"].as_str().unwrap().to_string()
+    };
+
+    let srv = latest_api("full");
+    for (args, path) in [
+        // The sample-mode trainer is skipped (as `grad runs list` hides it), and the
+        // next trainer is older than the newest run.
+        (vec!["runs", "view", "latest"], "/runs/run_9"),
+        (vec!["datasets", "view", "latest"], "/datasets/new-ds"),
+        (vec!["eval", "view", "latest"], "/evals/eval_9"),
+        (vec!["artifacts", "view", "latest"], "/artifacts/art_9"),
+        (
+            vec!["checkpoints", "view", "latest"],
+            "/artifacts?checkpoint=ckpt_b",
+        ),
+        (
+            vec!["checkpoint", "view", "support-sft@latest"],
+            "/artifacts?checkpoint=ckpt_c",
+        ),
+    ] {
+        assert_eq!(
+            url_of(&srv, &args),
+            format!("{}{}", srv.url, path),
+            "{:?}",
+            args
+        );
+    }
+    // Each newest-of-a-list lookup asks for one item.
+    for path in ["/v1/runs", "/v1/datasets", "/v1/evals", "/v1/artifacts"] {
+        let reqs: Vec<_> = srv
+            .requests()
+            .into_iter()
+            .filter(|q| q.method == "GET" && q.path() == path && !q.query_map().contains_key("q"))
+            .collect();
+        assert!(!reqs.is_empty(), "{} was listed", path);
+        for q in reqs {
+            assert_eq!(
+                q.query_map().get("limit").map(String::as_str),
+                Some("1"),
+                "{}",
+                path
+            );
+        }
+    }
+
+    let srv = latest_api("alt");
+    assert_eq!(
+        url_of(&srv, &["runs", "view", "latest"]),
+        format!("{}/trainers/trn_8", srv.url),
+        "a newer interactive trainer wins"
+    );
+    assert_eq!(
+        url_of(&srv, &["datasets", "view", "latest"]),
+        format!("{}/datasets/latest", srv.url),
+        "a dataset actually named `latest` still opens by name"
+    );
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["checkpoints", "view", "latest", "--no-open", "--json"],
+    );
+    expect(&r, 4);
+    assert_eq!(r.err_json()["error"]["code"], "checkpoint_not_found");
+    let msg = r.err_json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        msg.contains("'newest-run' (run_9) has no checkpoints yet"),
+        "{}",
+        msg
+    );
+
+    // Nothing to open: a clear not-found, exit 4.
+    let srv = latest_api("empty");
+    for (group, code, message) in [
+        ("runs", "run_not_found", "No runs in this workspace yet"),
+        (
+            "datasets",
+            "dataset_not_found",
+            "No datasets in this workspace yet",
+        ),
+        ("evals", "eval_not_found", "No evals in this workspace yet"),
+        (
+            "artifacts",
+            "artifact_not_found",
+            "No artifacts in this workspace yet",
+        ),
+        (
+            "checkpoints",
+            "checkpoint_not_found",
+            "No checkpoints in this workspace yet",
+        ),
+    ] {
+        let r = run(
+            sb.grad(Some(&srv.url)),
+            &[group, "view", "latest", "--no-open", "--json"],
+        );
+        expect(&r, 4);
+        assert_eq!(r.err_json()["error"]["code"], code, "{}", group);
+        assert_eq!(r.err_json()["error"]["message"], message, "{}", group);
+        let plain = run(
+            sb.grad(Some(&srv.url)),
+            &[group, "view", "latest", "--no-open"],
+        );
+        expect(&plain, 4);
+        assert!(
+            plain.stderr.contains(message),
+            "{}: {}",
+            group,
+            plain.stderr
+        );
+    }
 }
 
 #[test]
@@ -6876,4 +7079,216 @@ fn cli_polish_render_usage_help_models_integrations_and_hf_config_hint() {
     );
     expect(&r, 7);
     assert!(r.stderr.contains("--config <name>"), "{}", r.stderr);
+}
+
+const WS: &str = "0198ae50-94d8-7d4d-a8be-9f9b44b8c774";
+
+fn decision_artifact() -> Value {
+    json!({"id": "ticket-triage@2026-12-03-1", "name": "ticket-triage", "version": "2026-12-03-1",
+           "format": "decision_bundle", "base_model": "gradiated/linden-1", "recipe_kind": "decision",
+           "sha256": "ab".repeat(32), "size_bytes": 2048, "run_id": "run_1",
+           "manifest": {"format_version": 3, "questions": {
+               "category": {"type": "choice", "options": ["billing", "other"], "instructions": "Route it.",
+                            "criteria": {"billing": "Charges", "other": null}},
+               "urgent": {"type": "noul", "options": ["true", "false"], "instructions": null, "criteria": null}}},
+           "created_at": "2026-12-03T10:00:42.000Z"})
+}
+
+fn cloud_version(qualification: &str, production: bool) -> Value {
+    json!({"id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774", "name": "2026-12-03-1", "task": "ticket-triage",
+           "training_run_id": null, "base_model_id": "gradiated/linden-1", "status": "available",
+           "is_production": production, "created_at": "2026-12-03T10:01:00.000Z",
+           "adapter": {"format": "decision_bundle"}, "qualification": {"outcome": qualification}})
+}
+
+/// Gradiated Cloud for `grad deploy`: publish answers `pending` `pending_publishes` times, and
+/// promote 503 `busy_promotes` times, before they succeed.
+fn deploy_api(
+    cloud: bool,
+    pending_publishes: usize,
+    busy_promotes: usize,
+    outcome: &'static str,
+) -> MockServer {
+    let publishes = Arc::new(AtomicUsize::new(0));
+    let promotes = Arc::new(AtomicUsize::new(0));
+    MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/whoami") => Reply::json(
+            200,
+            json!({"workspace_id": WS, "workspace_name": "Acme", "auth_kind": "api_key",
+                   "deployment_mode": if cloud { "cloud" } else { "self-hosted" },
+                   "capabilities": {"inference_evals": true}}),
+        ),
+        ("GET", "/api/v1/credentials/current") => Reply::json(
+            200,
+            json!({"type": "api_key", "id": WS, "organization_id": WS, "workspace_id": WS,
+                   "workspace_name": "Acme", "organization_name": "Acme Inc", "organization_slug": "acme"}),
+        ),
+        ("GET", "/v1/artifacts/ticket-triage%40latest")
+        | ("GET", "/v1/artifacts/ticket-triage%402026-12-03-1") => {
+            Reply::json(200, decision_artifact())
+        }
+        ("GET", "/v1/artifacts/ticket-triage%402026-12-03-0") => {
+            let mut a = decision_artifact();
+            a["id"] = json!("ticket-triage@2026-12-03-0");
+            a["manifest"]["calibrated"] = json!(false);
+            Reply::json(200, a)
+        }
+        ("GET", "/v1/runs/run_1") => {
+            let mut run = run_obj("run_1", "ticket-triage", "completed");
+            run["artifact_id"] = json!("ticket-triage@2026-12-03-1");
+            Reply::json(200, run)
+        }
+        ("GET", "/v1/runs/run_2") => Reply::json(200, run_obj("run_2", "ticket-triage", "running")),
+        ("GET", "/v1/runs/ticket-triage") => Reply::problem(404, "run_not_found", "Run not found."),
+        ("POST", p)
+            if p == format!("/api/v1/workspaces/{}/tasks/ticket-triage/versions", WS)
+                || p == format!("/api/v1/workspaces/{}/tasks/triage/versions", WS) =>
+        {
+            let n = publishes.fetch_add(1, Ordering::SeqCst);
+            let q = if n < pending_publishes {
+                "pending"
+            } else {
+                outcome
+            };
+            Reply::json(if n == 0 { 201 } else { 200 }, cloud_version(q, false))
+        }
+        ("PUT", p) if p.ends_with("/tasks/ticket-triage/production") => {
+            if promotes.fetch_add(1, Ordering::SeqCst) < busy_promotes {
+                Reply::problem(
+                    503,
+                    "qualification_unavailable",
+                    "No serving capacity could test the version.",
+                )
+            } else {
+                Reply::json(
+                    200,
+                    json!({"id": WS, "name": "ticket-triage", "base_model_id": "gradiated/linden-1",
+                                        "comparison_model_id": null, "production_version_id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774"}),
+                )
+            }
+        }
+        _ => Reply::problem(404, "not_found", "no route"),
+    })
+}
+
+#[test]
+fn deploy_publishes_waits_promotes_and_prints_how_to_call_it() {
+    let srv = deploy_api(true, 1, 1, "passed");
+    let sb = Sandbox::new("deploy");
+    let mut cmd = sb.grad(Some(&srv.url));
+    cmd.env("GRAD_DEPLOY_POLL_MS", "1");
+    let r = run(cmd, &["deploy", "ticket-triage@latest"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("acme/ticket-triage"), "{}", r.stdout);
+    assert!(r.stdout.contains("production"), "{}", r.stdout);
+    assert!(r.stdout.contains("/v1/systemone"), "{}", r.stdout);
+    assert!(r.stdout.contains("\"category\""), "{}", r.stdout);
+    assert!(r.stdout.contains("import os, httpx"), "{}", r.stdout);
+    assert!(
+        r.stderr.contains("Waiting for serving capacity"),
+        "{}",
+        r.stderr
+    );
+    let publish = format!("/api/v1/workspaces/{}/tasks/ticket-triage/versions", WS);
+    assert_eq!(srv.count("POST", &publish), 2, "pending, then passed");
+    let reqs = srv.requests();
+    let body = reqs.iter().find(|q| q.path() == publish).unwrap().json();
+    assert_eq!(body, json!({"artifact": "ticket-triage@2026-12-03-1"}));
+    let promote = reqs.iter().rfind(|q| q.method == "PUT").unwrap().json();
+    assert_eq!(
+        promote,
+        json!({"version_id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774"})
+    );
+
+    // --json, a run id, another model and version name, no promotion.
+    let srv = deploy_api(true, 0, 0, "passed");
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &[
+            "deploy",
+            "run_1",
+            "--model",
+            "triage",
+            "--version",
+            "v2",
+            "--no-promote",
+            "--json",
+        ],
+    );
+    expect(&r, 0);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["data"]["model"], "acme/triage");
+    assert_eq!(v["data"]["status"], "available");
+    assert_eq!(v["data"]["created"], true);
+    assert_eq!(v["data"]["call"]["model"], "acme/triage/2026-12-03-1");
+    assert_eq!(
+        srv.count(
+            "PUT",
+            &format!("/api/v1/workspaces/{}/tasks/triage/production", WS)
+        ),
+        0
+    );
+    let sent = srv
+        .requests()
+        .into_iter()
+        .find(|q| q.method == "POST")
+        .unwrap()
+        .json();
+    assert_eq!(
+        sent,
+        json!({"artifact": "ticket-triage@2026-12-03-1", "name": "v2"})
+    );
+}
+
+#[test]
+fn deploy_reports_pending_rejected_timeouts_and_self_hosted_servers() {
+    let sb = Sandbox::new("deploy-fail");
+    // --no-wait: one publish and one promote; still untested is not an error.
+    let srv = deploy_api(true, 5, 5, "passed");
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["deploy", "ticket-triage", "--no-wait", "--json"],
+    );
+    expect(&r, 0);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["data"]["status"], "pending");
+    // Waiting gives up after --timeout.
+    let mut cmd = sb.grad(Some(&srv.url));
+    cmd.env("GRAD_DEPLOY_POLL_MS", "1");
+    let r = run(
+        cmd,
+        &["deploy", "ticket-triage@latest", "--timeout", "0", "--json"],
+    );
+    expect(&r, 1);
+    assert!(r.stderr.contains("deploy_timeout"), "{}", r.stderr);
+    // The runtime refused the version.
+    let srv = deploy_api(true, 0, 0, "rejected");
+    let r = run(sb.grad(Some(&srv.url)), &["deploy", "ticket-triage@latest"]);
+    expect(&r, 5);
+    assert!(
+        r.stderr.contains("Serving rejected version"),
+        "{}",
+        r.stderr
+    );
+    // A run without an artifact yet.
+    let r = run(sb.grad(Some(&srv.url)), &["deploy", "run_2", "--json"]);
+    expect(&r, 5);
+    assert!(r.stderr.contains("run_has_no_artifact"), "{}", r.stderr);
+    // An uncalibrated decision model (a promoted checkpoint) is refused before publishing.
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["deploy", "ticket-triage@2026-12-03-0", "--json"],
+    );
+    expect(&r, 5);
+    assert!(r.stderr.contains("artifact_uncalibrated"), "{}", r.stderr);
+    assert!(r.stderr.contains("checkpoint"), "{}", r.stderr);
+    // Self-hosted servers don't serve.
+    let srv = deploy_api(false, 0, 0, "passed");
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["deploy", "ticket-triage@latest", "--json"],
+    );
+    expect(&r, 6);
+    assert!(r.stderr.contains("Gradiated Cloud only"), "{}", r.stderr);
+    assert_eq!(srv.count("GET", "/api/v1/credentials/current"), 0);
 }

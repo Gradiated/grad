@@ -12,7 +12,7 @@ validated by `grad_trainer/artifact_formats.py` against the JSON Schemas in
 | `sft`       | LoRA on a causal LM, assistant-only thinking-aware loss, packed | PEFT adapter (`peft_lora`), or merged safetensors (`merged_safetensors`)    |
 | `dpo`       | LoRA, sigmoid DPO against the base with the adapter disabled    | PEFT adapter (`peft_lora`)                                                  |
 | `router`    | LoRA backbone + per-candidate success head on recorded scores   | adapter + `router_head.safetensors` + `router_config.json` (`router_bundle`) |
-| `decision`  | LoRA (or frozen) backbone + one head per question               | adapter + `decision_head.safetensors` + `decision_config.json`              |
+| `decision`  | Frozen linden-1 + one residual MLP head per question, fitted on cached features | `decision_head.safetensors` + `decision_config.json` (`decision_bundle` v3) |
 | `cartridge` | Input embeddings distilled from the model reading the context   | `cartridge.safetensors`, `gradiated.cartridge/1` (`cartridge`)              |
 | `embedding` | Full encoder fine-tune with in-batch-negative InfoNCE           | transformers + sentence-transformers directory (`encoder_safetensors`)      |
 | `distill`   | LoRA student: on-policy top-k KL to a local teacher, or SFT on its answers | PEFT adapter (`peft_lora`), or merged safetensors (`merged_safetensors`)    |
@@ -111,8 +111,17 @@ Catalog ids map to Hugging Face repos (`qwen/qwen3-8b` -> `Qwen/Qwen3-8B`, ...).
 `GRAD_MODEL_PATHS='{"qwen/qwen3-8b": "/models/qwen3-8b"}'` or point `GRAD_MODELS_MIRROR` at a
 directory or `s3://bucket/prefix` holding `<id>/` or `<repo>/` (air-gapped installs; S3 objects
 are cached in `GRAD_MODELS_CACHE`). With `HF_HUB_OFFLINE=1` or `GRAD_OFFLINE=1` the trainer
-never downloads and fails with `model_unavailable` instead. `gradiated/linden-1` weights are
-not public and must be provided this way.
+never downloads and fails with `model_unavailable` instead. `gradiated/linden-1` (the decision
+recipe's backbone, pinned to its BF16 commit) is a gated repo: give the trainer an `HF_TOKEN` with
+access, or provide the weights this way.
+
+The decision recipe (`recipes/decision.py`, heads in `decision_heads.py`) runs one frozen forward
+per (record, answered question), then fits the heads on the cached features in seconds. On a GPU,
+`grad_trainer.recipes.decision.train_bundle(records_jsonl, out_dir)` runs the whole recipe without
+a server (it writes `decision.grad.tar.gz` and `eval_report.json`), and `extract_features(records)`
+returns the features for `decision_heads.fit_head`. linden-1 in BF16 is 62 GB of weights, so it
+needs an 80 GB GPU; feature extraction batches `ENCODE_BATCH_TOKENS` (4,096) padded tokens, a longer
+prompt runs alone, and the peak reserved memory is logged (`extract_features` returns it).
 
 Other settings: `GRAD_TRAINER_DEVICE` (default `cuda` when available), `GRAD_TORCH_THREADS`.
 v0 trains on one device.

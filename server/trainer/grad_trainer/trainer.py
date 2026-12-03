@@ -161,7 +161,10 @@ class TrainingLoop:
         self.checkpoint_metadata = checkpoint_metadata
         self.n_items = task.num_train_items()
         self.batches_per_epoch = max(1, math.ceil(self.n_items / spec.batch_size))
-        raw_steps = self.batches_per_epoch * spec.epochs
+        # A task whose training is a fixed number of steps whatever the data (the router's head
+        # fit is one step) sets ``fixed_steps``; the rest take batch_size items per step.
+        fixed = getattr(task, "fixed_steps", None)
+        raw_steps = int(fixed) if fixed is not None else self.batches_per_epoch * spec.epochs
         self.total_steps = min(raw_steps, spec.max_steps) if spec.max_steps is not None else raw_steps
         self.checkpoint_every = spec.checkpoint_every or default_checkpoint_every(self.total_steps)
         self.eval_every = spec.eval_every or default_eval_every(self.total_steps)

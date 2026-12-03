@@ -295,7 +295,7 @@ export const RecipeSpecSchema = z
     }),
     max_seq_len: z.number().int().min(16).max(32_768).optional().openapi({
       description:
-        "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window).",
+        "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.",
     }),
     rubric: z
       .union([

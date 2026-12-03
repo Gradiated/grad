@@ -312,12 +312,16 @@ export const createDatasetJobService = (
     if (!mayFold(input, settings, clock.now(), options?.continuing))
       return false;
     try {
-      await store.datasetJobs.create({
-        workspaceId: dataset.workspace_id,
-        datasetId: dataset.id,
-        op: "fold",
-        maxAttempts: 3,
-      });
+      // Under its own savepoint: inside a caller's transaction, a duplicate must not
+      // leave that transaction aborted.
+      await store.transaction(() =>
+        store.datasetJobs.create({
+          workspaceId: dataset.workspace_id,
+          datasetId: dataset.id,
+          op: "fold",
+          maxAttempts: 3,
+        }),
+      );
     } catch (error) {
       // Another replica queued it first (grad_jobs_one_active_fold).
       if (!isUniqueViolation(error)) throw error;
@@ -748,21 +752,33 @@ export const createDatasetJobService = (
           rows: body.fold!.rows,
           records: body.fold!.records,
         });
+        // Versions committed while it ran fold next, queued in this transaction: a commit
+        // during this fold found it active and queued nothing, so between this commit and
+        // a later request a reader saw that version pending with no fold running (and
+        // served the one before), and a crash there left it to maintenance. A no-op
+        // commit queues nothing (the next fold would claim the same input). A failure
+        // (a suspended workspace) rolls back to its savepoint, not the fold.
+        if (applied) {
+          await store
+            .transaction(() =>
+              requestFold(
+                { id: job.dataset_id, workspace_id: job.workspace_id },
+                // A chunk of a backlog: the rest folds now, not after the split throttle.
+                {
+                  continuing:
+                    fold.head !== undefined && fold.head > fold.version,
+                },
+              ),
+            )
+            .catch((error: unknown) =>
+              log("warn", "next dataset fold not queued", {
+                dataset_id: job.dataset_id,
+                error: errorMessage(error),
+              }),
+            );
+        }
         return done;
       });
-      // Versions committed while it ran fold next (a no-op commit queues nothing: the
-      // next fold would claim the same input).
-      if (!applied) return committed;
-      await requestFold(
-        { id: job.dataset_id, workspace_id: job.workspace_id },
-        // A chunk of a backlog: the rest folds now, not after the split throttle.
-        { continuing: fold.head !== undefined && fold.head > fold.version },
-      ).catch((error: unknown) =>
-        log("warn", "next dataset fold not queued", {
-          dataset_id: job.dataset_id,
-          error: errorMessage(error),
-        }),
-      );
 
       return committed;
     },

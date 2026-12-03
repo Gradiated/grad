@@ -511,6 +511,23 @@ export type Datum = {
   thinking?: "auto" | "on" | "off" | undefined;
 };
 
+export interface DecisionAnswer {
+  gold: string | number | boolean;
+  /** Yes/no questions with a soft label: the label itself. */
+  goldSoft?: number | undefined;
+  predicted: string | number | boolean;
+  probabilities: Record<string, number>;
+  confidence: number;
+  /** Score questions: the expected level index, sum(i * p_i). */
+  expected?: number | undefined;
+  correct: boolean;
+}
+
+export interface DecisionExample {
+  /** The questions this record answered. */
+  answers: Record<string, DecisionAnswer>;
+}
+
 export interface DecisionHeadReport {
   type: "choice" | "noul" | "score";
   examples: number;
@@ -521,6 +538,16 @@ export interface DecisionHeadReport {
   brier?: number | undefined;
   /** Written by: score heads. */
   mae?: number | undefined;
+  /** Quadratic weighted kappa of the rounded expected score. Written by: score heads. */
+  qwk?: number | null | undefined;
+  /** Written by: noul heads. */
+  auroc?: number | null | undefined;
+  /** Negative log-likelihood at the fitted temperature. */
+  nll?: number | undefined;
+  /** The head's start: residual (from zero-shot linden-1) or cold (linden-1's logits unused), whichever was better on the selection fold. */
+  init?: ("residual" | "cold") | null | undefined;
+  /** The same metrics for zero-shot linden-1 on the report fold, as it serves (for comparison). */
+  zeroShot?: Record<string, unknown> | undefined;
   macroF1?: number | null | undefined;
   perOption?: Record<string, {
     precision: number | null;
@@ -532,6 +559,76 @@ export interface DecisionHeadReport {
     labels: Array<string>;
     matrix: Array<Array<number>>;
   } | undefined;
+  [key: string]: unknown;
+}
+
+export interface DecisionQuestionReport {
+  type: "choice" | "noul" | "score";
+  text: string | null;
+  options: Array<string>;
+  optionText?: Record<string, string> | undefined;
+  examples: {
+    train: number;
+    selection: number;
+    report: number;
+  };
+  labels: {
+    train: Record<string, number>;
+    report: Record<string, number>;
+  };
+  training: {
+    init: "residual" | "cold";
+    lr: number | null;
+    bestEpoch: number | null;
+    epochsRun: number;
+    patience?: number | null | undefined;
+    earlyStopped: boolean;
+    zeroShotSelectionLoss: number | null;
+    selectionLoss: number | null;
+    curves: Array<{
+      init: "residual" | "cold";
+      lr: number;
+      epochs: Array<{
+        epoch: number;
+        trainLoss: number | null;
+        selectionLoss: number | null;
+      }>;
+    }>;
+    [key: string]: unknown;
+  } | null;
+  /** Reliability bins on the report fold: equal-width bins of predicted probability, with the mean observed outcome in each. */
+  calibration: Array<{
+    lo: number;
+    hi: number;
+    count: number;
+    meanPredicted: number | null;
+    meanObserved: number | null;
+  }> | null;
+  [key: string]: unknown;
+}
+
+/** What a decision run trained and how (run-report contract v1, docs/RUN_REPORTS.md). Written by: decision. */
+export interface DecisionReport {
+  version: 1;
+  backbone: {
+    model: string;
+    revision?: string | null | undefined;
+    servingRevision?: string | null | undefined;
+    layer?: number | null | undefined;
+    frozen: boolean;
+    maxSeqLen?: number | null | undefined;
+    [key: string]: unknown;
+  };
+  head: {
+    kind: string;
+    [key: string]: unknown;
+  };
+  data: {
+    records: number;
+    skipped: Record<string, number>;
+    [key: string]: unknown;
+  };
+  questions: Record<string, DecisionQuestionReport>;
   [key: string]: unknown;
 }
 
@@ -745,6 +842,16 @@ export interface EvalReport {
   /** Written by: router. */
   routesAnyTraffic?: boolean | undefined;
   paretoSummary?: RouterParetoSummary | undefined;
+  /** Written by: router. */
+  selectionEvalLoss?: number | null | undefined;
+  /** The quality-vs-cost frontier on the report fold (at most 25 points). Written by: router. */
+  paretoCurve?: Array<RouterParetoPoint> | undefined;
+  /** Written by: router. */
+  candidateBreakdown?: Record<string, RouterCandidateBreakdown> | undefined;
+  /** fallback (always the fallback model), router and oracle (the cheapest candidate keeping the fallback's score) on the report fold. Written by: router. */
+  baselines?: Record<string, Record<string, unknown>> | null | undefined;
+  router?: RouterReport | undefined;
+  decision?: DecisionReport | undefined;
   /** Written by: decision. */
   ece?: number | null | undefined;
   /** Written by: decision (one entry per question). */
@@ -885,6 +992,11 @@ export interface EvalTrajectory {
   finishReason: string;
   policy?: Record<string, unknown> | undefined;
   error?: string | null | undefined;
+}
+
+export interface ExampleMessage {
+  role: string;
+  content: string;
 }
 
 export interface ExportResult {
@@ -1559,7 +1671,7 @@ export interface RecipeSpec {
   queryPrefix?: string | undefined;
   /** EmbeddingRecipe: text prepended to every positive and negative document before tokenization. */
   docPrefix?: string | undefined;
-  /** EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). */
+  /** EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped. */
   maxSeqLen?: number | undefined;
   /** RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs. */
   rubric?: string | Array<EvalRubricItem> | undefined;
@@ -1744,11 +1856,50 @@ export type RolloutSpec = {
   maxNewTokens?: number | undefined;
 };
 
+export interface RouterCandidateBreakdown {
+  routedShare: number | null;
+  routedCount: number;
+  meanQuality: number | null;
+  routedQuality: number | null;
+  meanCostUsd: number | null;
+  meanPredictedProb: number | null;
+  temperature: number;
+  ece: number | null;
+  [key: string]: unknown;
+}
+
+export interface RouterExample {
+  /** Each candidate's recorded score (the label); a candidate left out was not scored and was masked. */
+  scores: Record<string, number>;
+  /** Calibrated predicted success probability per candidate. */
+  probabilities: Record<string, number>;
+  /** The candidate the router picks at the run's threshold or lambda. */
+  pick: string;
+  /** The cheapest candidate keeping the fallback's score (null unless every candidate was scored). */
+  oracle: string | null;
+  /** scores[pick] >= scores[fallback] (null when either is unscored). */
+  qualityKept: boolean | null;
+  /** The pick costs less than the fallback (null without prices). */
+  cheaper: boolean | null;
+}
+
 export interface RouterModelSummary {
   records: number;
   groups: number;
   meanScore: number | null;
   missingCostRecords: number;
+}
+
+export interface RouterParetoPoint {
+  policy?: string | undefined;
+  lambda?: number | null | undefined;
+  threshold?: number | null | undefined;
+  routedQuality: number | null;
+  qualityDrop: number | null;
+  offloadRate: number | null;
+  costSavingsPct: number | null;
+  routedShares?: Record<string, number> | undefined;
+  [key: string]: unknown;
 }
 
 /** Router quality vs. cost on the held-out report fold, against the fallback model. Values are null when no report prompt was scored for every candidate. */
@@ -1790,6 +1941,74 @@ export interface RouterPromptTokensSummary {
   maxSeqLen: number;
   truncationSide: "left";
   estimationMethod: "chars_div_4";
+}
+
+/** What a router run trained and how (run-report contract v1, docs/RUN_REPORTS.md). Written by: router. */
+export interface RouterReport {
+  version: 1;
+  backbone: {
+    model: string;
+    revision?: string | null | undefined;
+    servingRevision?: string | null | undefined;
+    layer?: number | null | undefined;
+    frozen: boolean;
+    maxSeqLen?: number | null | undefined;
+    [key: string]: unknown;
+  };
+  head: {
+    kind: string;
+    [key: string]: unknown;
+  };
+  data: {
+    records: number;
+    prompts: {
+      train: number;
+      selection: number;
+      report: number;
+    };
+    /** Records dropped by reason: no_prompt, unscored (no usable score), not_a_candidate (scores only for other models). */
+    skipped: Record<string, number>;
+    /** (prompt, candidate) pairs without a score: masked out of the loss, not failures. */
+    maskedPairs: number;
+    completeReportPrompts: number;
+    [key: string]: unknown;
+  };
+  training: {
+    lrGrid: Array<number>;
+    lr: number | null;
+    bestEpoch: number | null;
+    epochsRun: number;
+    maxEpochs?: number | null | undefined;
+    patience?: number | null | undefined;
+    earlyStopped: boolean;
+    curves: Array<{
+      lr: number;
+      epochs: Array<{
+        epoch: number;
+        trainLoss: number | null;
+        selectionLoss: number | null;
+      }>;
+    }>;
+    [key: string]: unknown;
+  };
+  calibration: {
+    /** Reliability bins on the report fold: equal-width bins of predicted probability, with the mean observed outcome in each. */
+    all: Array<{
+      lo: number;
+      hi: number;
+      count: number;
+      meanPredicted: number | null;
+      meanObserved: number | null;
+    }>;
+    candidates: Record<string, Array<{
+      lo: number;
+      hi: number;
+      count: number;
+      meanPredicted: number | null;
+      meanObserved: number | null;
+    }>>;
+  } | null;
+  [key: string]: unknown;
 }
 
 export interface RouterSessionSkew {
@@ -1895,6 +2114,30 @@ export interface RunEventsPage {
   nextCursor: string | null;
   /** Cursor after the newest event returned so far; pass it back as `cursor` to poll for later events. */
   tailCursor: string;
+}
+
+/** One held-out example with the trained model's prediction (router and decision runs), bounded in size: long messages are shortened. */
+export interface RunExample {
+  id: string;
+  recordId: string | null;
+  sessionId?: string | null | undefined;
+  fold: "report" | "selection";
+  messages: Array<ExampleMessage>;
+  /** Messages were dropped or shortened to fit the bounds. */
+  truncated?: boolean | undefined;
+  router?: RouterExample | null | undefined;
+  decision?: DecisionExample | null | undefined;
+}
+
+export interface RunExamplesPage {
+  runId: string;
+  /** Whether the run recorded examples: false for other recipes, unfinished runs and runs from before examples existed. */
+  available: boolean;
+  /** Examples matching the filters (all pages). */
+  total: number;
+  data: Array<RunExample>;
+  /** Pass back as `cursor` for the next page; null on the last page (every list endpoint). */
+  nextCursor: string | null;
 }
 
 export interface RunInterruption {

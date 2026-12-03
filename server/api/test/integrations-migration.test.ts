@@ -248,6 +248,7 @@ describe("migrations 0026 and 0027: workspace secrets become integrations", () =
         "0027",
         "0028",
         "0029",
+        "0030",
       ]);
     } finally {
       await after.end();
@@ -532,7 +533,12 @@ describe("migration 0027: integration statuses", () => {
           [id, status],
         );
       }
-      expect(await migrate(pool, { schema })).toEqual(["0027", "0028", "0029"]);
+      expect(await migrate(pool, { schema })).toEqual([
+        "0027",
+        "0028",
+        "0029",
+        "0030",
+      ]);
       const rows = await pool.query<{ id: string; status: string }>(
         `SELECT id, status FROM "${schema}".grad_integrations ORDER BY id`,
       );
