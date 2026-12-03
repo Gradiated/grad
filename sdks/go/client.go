@@ -60,6 +60,10 @@ type Client struct {
 	sleep       func(ctx context.Context, d time.Duration) error
 	rand        func() float64
 	now         func() time.Time
+
+	// identity caches the credential's Cloud workspace and organization (deployed models).
+	identityMu sync.Mutex
+	identityID *cloudIdentity
 }
 
 type settings struct {

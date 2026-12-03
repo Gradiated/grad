@@ -19,12 +19,19 @@ export {
   type RouterRouteOptions,
   type RouterSweepOptions,
 } from "./router.js";
+export * as grad from "./grad.js";
+export { canonicalJson, checkReport, ContractMismatch, contractJson, DeployedModelError, fingerprint, type Contract, type ContractCheck, type ContractQuestion, type ModelKind } from "./contracts.js";
+export { DeadlineExceeded, DeployedModel, InvalidInput, ModelNotFound, parseModelRef, RateLimited, Unavailable, type DeployedModelOptions, type ModelRef as DeployedModelRef, type Usage } from "./deployed.js";
+export { checkDecision, DecisionModel, type Answer, type ChoiceAnswer, type DecideOptions, type DecisionMeta, type DecisionOptions, type DecisionResult, type ScoreAnswer, type YesNoAnswer } from "./decisions.js";
+export { DEFAULT_DEPLOY_POLL_MS, DEFAULT_DEPLOY_TIMEOUT_MS, DeployError, type Deployment, type DeployOptions, type ModelVersion } from "./deploy.js";
+export { DecisionSchemaError, decisionQuestions, jsonSchemaOf, ordinal, options as describeOptions, type Infer, type LocalQuestion } from "./schemas.js";
 export {
   DEFAULT_ROUTER_TIMEOUT_MS,
   ROUTER_INFO_LOAD_TIMEOUT_MS,
   ROUTER_INFO_TTL_MS,
   Router,
   RouterError,
+  type Candidates,
   type RouterInfo,
   type RouterMessage,
   type RouterOptions,

@@ -27,11 +27,14 @@ def answer(choice: str = "openai/gpt-5-mini", probs: dict[str, float] | None = N
     return httpx.Response(200, json=body, headers={"x-gradiated-generation-id": GENERATION})
 
 
-def client(handler: Callable[[httpx.Request], httpx.Response]) -> tuple[Grad, list[httpx.Request]]:
+def client(handler: Callable[[httpx.Request], httpx.Response], *, systemone_only: bool = False) -> tuple[Grad, list[httpx.Request]]:
+    """``seen``: every request, or (``systemone_only``) only the router calls, since a handle with
+    candidates also reads the router's contract in the background to check them."""
     seen: list[httpx.Request] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
+        if not systemone_only or request.url.path == "/v1/systemone":
+            seen.append(request)
         return handler(request)
 
     return Grad(api_key="grad_test", base_url="https://api.test", _http_transport=httpx.MockTransport(handle), _env={}), seen
@@ -41,6 +44,8 @@ def cloud(request: httpx.Request) -> httpx.Response:
     path = request.url.path
     if path == "/v1/whoami":
         return httpx.Response(200, json={"workspace_id": WS, "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": {}})
+    if path == "/api/v1/credentials/current":
+        return httpx.Response(200, json={"workspace_id": WS, "organization_slug": "acme"})
     if path == f"/api/v1/workspaces/{WS}/tasks/support-router":
         return httpx.Response(200, json={"id": "t", "name": "support-router", "base_model_id": "gradiated/router-heads", "comparison_model_id": None, "production_version_id": VERSION})
     if path == f"/api/v1/workspaces/{WS}/tasks/support-router/versions/{VERSION}":
@@ -52,7 +57,7 @@ def cloud(request: httpx.Request) -> httpx.Response:
 
 class SelectTests(unittest.TestCase):
     def test_select_sends_a_systemone_choice_and_returns_the_decision(self) -> None:
-        grad, seen = client(cloud)
+        grad, seen = client(cloud, systemone_only=True)
         router = grad.router("acme/support-router", fallback="openai/gpt-5.5", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"])
         pick = router.select(MESSAGES)
 
@@ -81,7 +86,7 @@ class SelectTests(unittest.TestCase):
         )
 
     def test_messages_are_sent_unmodified(self) -> None:
-        grad, seen = client(cloud)
+        grad, seen = client(cloud, systemone_only=True)
         messages: list[dict[str, Any]] = [
             {"role": "user", "content": [{"type": "text", "text": "hi"}], "name": "ann"},
             {"role": "assistant", "content": "earlier answer"},
@@ -91,7 +96,7 @@ class SelectTests(unittest.TestCase):
         self.assertEqual(json.loads(seen[0].content)["state"], messages)
 
     def test_per_call_candidates_restrict_the_choice(self) -> None:
-        grad, seen = client(lambda r: answer("openai/gpt-5.5", {"openai/gpt-5.5": 0.97}))
+        grad, seen = client(lambda r: answer("openai/gpt-5.5", {"openai/gpt-5.5": 0.97}), systemone_only=True)
         router = grad.router("acme/support-router", fallback="openai/gpt-5.5", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"])
         self.assertEqual(router.select(MESSAGES, candidates=["openai/gpt-5.5"]).model, "openai/gpt-5.5")
         self.assertEqual(json.loads(seen[0].content)["questions"]["model"]["criteria"], ["openai/gpt-5.5"])
@@ -117,8 +122,10 @@ class SelectTests(unittest.TestCase):
                 version_name="2026-12-03-1",
                 candidates=("openai/gpt-5-mini", "openai/gpt-5.5"),
                 fallback_model="openai/gpt-5.5",
+                fingerprint=info.fingerprint,
             ),
         )
+        self.assertEqual(len(info.fingerprint), 64)
 
     def test_info_warns_when_the_trained_fallback_differs(self) -> None:
         grad, _ = client(cloud)
@@ -216,7 +223,7 @@ class FailOpenTests(unittest.TestCase):
         self.check_falls_back(lambda r: httpx.Response(500, json={"error": {"message": "boom"}}), "HTTP 500")
 
     def test_select_never_retries(self) -> None:
-        grad, seen = client(lambda r: httpx.Response(503))
+        grad, seen = client(lambda r: httpx.Response(503), systemone_only=True)
         grad.router("acme/support-router", fallback="m", candidates=["m", "n"]).select(MESSAGES)
         self.assertEqual(len(seen), 1)
 
@@ -306,7 +313,7 @@ class DeadlineTests(unittest.TestCase):
         self.assertEqual(json.loads(seen[-1].content)["model"], "acme/support-router/2026-12-03-1")
         self.assertEqual(pick.router_version, "acme/support-router/2026-12-03-1")
         # With candidates on the handle there is no metadata read: one round trip, the name as given.
-        grad, seen = client(cloud)
+        grad, seen = client(cloud, systemone_only=True)
         grad.router("acme/support-router", fallback="openai/gpt-5.5", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"]).select(MESSAGES)
         self.assertEqual([r.url.path for r in seen], ["/v1/systemone"])
         self.assertEqual(json.loads(seen[0].content)["model"], "acme/support-router")
@@ -321,10 +328,173 @@ class DeadlineTests(unittest.TestCase):
         router.select(MESSAGES)
         router._info_at -= routing.INFO_TTL + 1
         self.assertFalse(router.select(MESSAGES).fallback)
+        versions = lambda: sum(r.url.path.endswith(f"/versions/{VERSION}") for r in seen)  # noqa: E731
         deadline = time.monotonic() + 2
-        while sum(r.url.path == "/v1/whoami" for r in seen) < 2 and time.monotonic() < deadline:
+        while versions() < 2 and time.monotonic() < deadline:
             time.sleep(0.01)
-        self.assertEqual(sum(r.url.path == "/v1/whoami" for r in seen), 2)
+        self.assertEqual(versions(), 2)
+        # The workspace and organization are read once per client.
+        self.assertEqual(sum(r.url.path == "/v1/whoami" for r in seen), 1)
+
+
+class TypedRouterTests(unittest.TestCase):
+    def wait_for_contract(self, router: Any) -> None:
+        import time
+
+        deadline = time.monotonic() + 2
+        while router._info is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def test_literal_and_enum_candidates_type_the_pick(self) -> None:
+        import enum
+        from typing import Literal
+
+        Models = Literal["openai/gpt-5-mini", "openai/gpt-5.5"]
+        grad, seen = client(cloud, systemone_only=True)
+        pick = grad.router("acme/support-router", candidates=Models).select(MESSAGES)
+        self.assertEqual((pick.model, pick.id, pick.version), ("openai/gpt-5-mini", GENERATION, "2026-12-03-1"))
+        self.assertEqual(json.loads(seen[0].content)["questions"]["model"]["criteria"], ["openai/gpt-5-mini", "openai/gpt-5.5"])
+
+        class Model(str, enum.Enum):
+            MINI = "openai/gpt-5-mini"
+            FULL = "openai/gpt-5.5"
+
+        grad, _ = client(cloud, systemone_only=True)
+        router = grad.router("acme/support-router", candidates=Model, fallback=Model.FULL)
+        self.assertIs(router.select(MESSAGES).model, Model.MINI)
+        self.assertIs(router.select(MESSAGES, candidates=[Model.MINI]).model, Model.MINI)
+        with self.assertRaises(ValueError):
+            router.select(MESSAGES, candidates=["anthropic/claude"])
+        with self.assertRaises(ValueError):
+            grad.router("acme/support-router", candidates=Model, fallback="anthropic/claude")
+        with self.assertRaises(ValueError):
+            grad.router("acme/support-router", candidates="openai/gpt-5.5")
+        with self.assertRaises(ValueError):
+            grad.router("acme/support-router", candidates=3)
+        grad, _ = client(lambda r: httpx.Response(503, json={"error": {"message": "down"}}), systemone_only=True)
+        with self.assertLogs("grad.router", "WARNING"):
+            self.assertIs(grad.router("acme/support-router", candidates=Model, fallback=Model.FULL).select(MESSAGES).fallback and Model.FULL, Model.FULL)
+
+    def test_a_bare_name_resolves_the_organization(self) -> None:
+        grad, seen = client(cloud)
+        pick = grad.router("support-router").select(MESSAGES, timeout=2)
+        self.assertFalse(pick.fallback)
+        self.assertEqual(json.loads(seen[-1].content)["model"], "acme/support-router/2026-12-03-1")
+        grad, seen = client(cloud)
+        grad.router("support-router@v9", candidates=["openai/gpt-5.5"]).select(MESSAGES, timeout=2)
+        self.assertIn(f"/api/v1/workspaces/{WS}/tasks/support-router/versions/v9", [r.url.path for r in seen])
+        grad, seen = client(cloud, systemone_only=True)
+        grad.router("acme/support-router@v9", candidates=["openai/gpt-5.5"]).select(MESSAGES)
+        self.assertEqual(json.loads(seen[0].content)["model"], "acme/support-router/v9")
+
+    def test_drift_fails_open_and_strict_raises(self) -> None:
+        from grad import ContractMismatch
+
+        grad, seen = client(cloud, systemone_only=True)
+        router = grad.router("acme/support-router", candidates=["openai/gpt-5.5", "anthropic/claude"], fallback="openai/gpt-5.5")
+        router.select(MESSAGES)  # starts the background contract load
+        self.wait_for_contract(router)
+        with self.assertLogs("grad.router", "WARNING") as logs:
+            pick = router.select(MESSAGES)
+        self.assertTrue(pick.fallback)
+        self.assertIn("'anthropic/claude' is not a candidate the deployed router was trained on", logs.output[0])
+        with self.assertRaises(ContractMismatch):
+            router.select(MESSAGES, strict=True)
+        check = router.check()
+        self.assertFalse(check.ok)
+        self.assertIn("'openai/gpt-5-mini' is a trained candidate your candidates leave out (never offered)", check.warnings)
+
+    def test_without_a_fallback_the_trained_one_is_used(self) -> None:
+        def down(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(503, json={"error": {"message": "down"}}) if request.url.path == "/v1/systemone" else cloud(request)
+
+        grad, _ = client(down)
+        router = grad.router("acme/support-router")
+        with self.assertLogs("grad.router", "WARNING"):
+            self.assertEqual(router.select(MESSAGES, timeout=2).model, "openai/gpt-5.5")
+        grad, _ = client(lambda r: httpx.Response(500, json={"error": {"message": "boom"}}))
+        with self.assertRaisesRegex(RouterError, "pass fallback="):
+            grad.router("acme/support-router").select(MESSAGES)
+        grad, _ = client(lambda r: httpx.Response(500, json={"error": {"message": "boom"}}), systemone_only=True)
+        with self.assertLogs("grad.router", "WARNING"):
+            self.assertEqual(grad.router("acme/support-router", candidates=["openai/gpt-5.5", "b"]).select(MESSAGES).model, "openai/gpt-5.5")
+
+    def test_grad_check_compares_candidates(self) -> None:
+        import grad as g
+        from typing import Literal
+
+        sdk, _ = client(cloud)
+        self.assertTrue(g.check(Literal["openai/gpt-5-mini", "openai/gpt-5.5"], "support-router", client=sdk).ok)
+        self.assertFalse(g.check(["x"], "support-router", client=sdk).ok)
+
+
+class NoFallbackYetTests(unittest.TestCase):
+    """Review finding 7: without a known fallback, the first metadata load gets its own budget."""
+
+    def test_a_cold_start_waits_for_metadata_instead_of_raising(self) -> None:
+        import time
+
+        def slow_metadata(request: httpx.Request) -> httpx.Response:
+            if request.url.path != "/v1/systemone":
+                time.sleep(0.12)
+            return cloud(request)
+
+        grad, _ = client(slow_metadata)
+        pick = grad.router("support-router").select(MESSAGES, timeout=0.3)  # metadata takes ~0.6 s in all
+        self.assertFalse(pick.fallback)
+
+    def test_typed_candidates_fall_back_to_the_trained_fallback(self) -> None:
+        def down(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(503, json={"error": {"message": "down"}}) if request.url.path == "/v1/systemone" else cloud(request)
+
+        grad, _ = client(down)
+        router = grad.router("acme/support-router", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"])
+        with self.assertLogs("grad.router", "WARNING"):
+            self.assertEqual(router.select(MESSAGES).model, "openai/gpt-5.5")
+
+
+
+class MetadataBackoffTests(unittest.TestCase):
+    """Re-check item 5: a failed metadata load isn't retried by every call for INFO_FAILURE_BACKOFF."""
+
+    def test_a_failed_load_falls_back_at_once_until_the_backoff_passes(self) -> None:
+        import time
+        from unittest import mock
+
+        from grad import routing
+
+        down = [True]
+
+        def metadata_down(request: httpx.Request) -> httpx.Response:
+            if down[0] and request.url.path != "/v1/systemone":
+                time.sleep(0.05)
+                return httpx.Response(503, json={"error": {"message": "down"}})
+            return cloud(request)
+
+        grad, seen = client(metadata_down)
+        router = grad.router("support-router", fallback="openai/gpt-5.5")
+        with self.assertLogs("grad.router", "WARNING"):
+            self.assertTrue(router.select(MESSAGES, timeout=1).fallback)
+        loads = sum(r.url.path != "/v1/systemone" for r in seen)
+        started = time.monotonic()
+        with self.assertLogs("grad.router", "WARNING"):
+            for _ in range(5):
+                self.assertTrue(router.select(MESSAGES, timeout=1).fallback)
+        self.assertLess(time.monotonic() - started, 0.05)  # No waiting on another load.
+        self.assertEqual(sum(r.url.path != "/v1/systemone" for r in seen), loads)
+        # No fallback known: a cold handle doesn't wait 5 s per call either.
+        cold = grad.router("support-router")
+        with self.assertRaises(routing.RouterError):
+            cold.select(MESSAGES)
+        started = time.monotonic()
+        with self.assertRaises(routing.RouterError):
+            cold.select(MESSAGES)
+        self.assertLess(time.monotonic() - started, 0.05)
+        # After the backoff the next call loads again, and success clears it.
+        down[0] = False
+        with mock.patch.object(routing, "INFO_FAILURE_BACKOFF", 0.0):
+            self.assertFalse(router.select(MESSAGES, timeout=1).fallback)
+        self.assertIsNone(router._failed)
 
 
 if __name__ == "__main__":

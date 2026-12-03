@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 
@@ -13,10 +13,17 @@ from ._config import ResolvedConfig, resolve_config
 from ._generated.client import GeneratedApiClient
 from ._models import Whoami
 from ._transport import Clock, RetryPolicy, Transport
+from .checks import check
+from .contracts import ContractCheck
+from .decisions import DEFAULT_DECISION_TIMEOUT, DecisionModel
+from .deploy import DEFAULT_DEPLOY_TIMEOUT, DEFAULT_POLL_INTERVAL, Deployment, deploy
+from .deployed import DeployedModel
 from .routing import DEFAULT_ROUTER_TIMEOUT, Router
 from .trainers import SamplingClient, Trainers
 
 __all__ = ["Grad"]
+
+T = TypeVar("T")
 
 
 class Grad:
@@ -100,22 +107,87 @@ class Grad:
         self,
         name: str,
         *,
-        fallback: str,
-        candidates: Sequence[str] | None = None,
+        candidates: Any = None,
+        fallback: Any = None,
         timeout: float = DEFAULT_ROUTER_TIMEOUT,
     ) -> Router:
-        """A router published on Gradiated Cloud (``org/name`` or ``org/name/version``).
+        """A router deployed on Gradiated Cloud (``name``, ``name@version``, or ``org/name[/version]``).
 
-        ``fallback`` is the model :meth:`Router.select` returns when the router cannot answer in
-        ``timeout`` seconds (default 0.3) or fails; it is required so that failing open needs no
-        network call. ``candidates`` defaults to the router's trained candidates (read once from
-        the API on first use). Creating the handle makes no network call::
+        ``candidates`` (optional) is a ``Literal`` or ``Enum`` of the model IDs you'll call, or a
+        list of them: it types ``pick.model``, restricts what the router chooses between, and is
+        checked against the deployed router's candidates. ``fallback`` is the model
+        :meth:`Router.select` returns when the router can't answer in ``timeout`` seconds (default
+        0.3), fails, or doesn't match your candidates; by default the router's trained fallback.
+        Creating the handle makes no network call::
 
-            router = client.router("acme/support-router", fallback="openai/gpt-5.5")
+            Models = Literal["openai/gpt-5-mini", "openai/gpt-5.5"]
+            router = client.router("support-router", candidates=Models, fallback="openai/gpt-5.5")
             pick = router.select(messages)
             openai.chat.completions.create(model=pick.model, messages=messages)
         """
-        return Router(self, name, fallback=fallback, candidates=candidates, timeout=timeout)
+        return Router(self, name, candidates=candidates, fallback=fallback, timeout=timeout)
+
+    def decision(self, name: str, *, schema: type[T] | Any, timeout: float = DEFAULT_DECISION_TIMEOUT) -> DecisionModel[T]:
+        """A decision model deployed on Gradiated Cloud (``name``, ``name@version``), typed by
+        ``schema``: a Pydantic model whose fields are its questions (see :mod:`grad.schemas`).
+
+        Creating the handle makes no network call; the first ``decide`` reads the deployed version's
+        contract and checks your schema against it::
+
+            class Triage(BaseModel):
+                escalate: bool = Field(description="Does this ticket need a human right now?")
+                category: Literal["billing", "technical", "account"] = Field(description="Which team should handle it?")
+
+            triage = client.decision("support-triage", schema=Triage)
+            r = triage.decide(ticket)
+            r.category, r.answers.category.confidence, r.id
+        """
+        return DecisionModel(self, name, schema=schema, timeout=timeout)
+
+    def model(self, name: str, *, timeout: float = 30.0) -> DeployedModel:
+        """Any deployed model, untyped: its ``kind``, ``contract()``, ``versions()`` and ``typed(...)``."""
+        return DeployedModel(self, name, timeout=timeout)
+
+    def check(self, typing: Any, name: str, *, timeout: float = 30.0) -> ContractCheck:
+        """Compare your typing (a decision schema, or router candidates) with a deployed version's
+        contract, as ``grad check`` does: ``.ok``, ``.errors``, ``.warnings``, ``.report()``."""
+        return check(typing, name, client=self, timeout=timeout)
+
+    def deploy(
+        self,
+        artifact_or_run: Any,
+        *,
+        model: str | None = None,
+        version: str | None = None,
+        promote: bool = True,
+        wait: bool = True,
+        timeout: float = DEFAULT_DEPLOY_TIMEOUT,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
+    ) -> Deployment:
+        """Deploy an artifact on Gradiated Cloud, as ``grad deploy`` does (Cloud only).
+
+        ``artifact_or_run`` is an artifact (``name@version``, ``name@latest``, or an
+        :class:`Artifact`), a run (id, name or :class:`Run`: its released artifact) or an artifact
+        name (its latest version). It is published as a version of ``model`` (default the
+        artifact's name) named ``version`` (default the artifact's version), then promoted to
+        production unless ``promote=False``. Publishing is idempotent. Serving loads and tests each
+        version; ``wait`` (default) polls until it has, up to ``timeout`` seconds. Raises
+        :class:`DeployError` when serving rejects the version, on a self-hosted server, or when the
+        wait times out::
+
+            dep = client.deploy(run, model="support-triage")
+            dep.model, dep.version, dep.status   # "support-triage", "2026-12-03-1", "serving"
+        """
+        return deploy(
+            self,
+            artifact_or_run,
+            model=model,
+            version=version,
+            promote=promote,
+            wait=wait,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
 
     def whoami(self) -> Whoami:
         """Identify the authenticated workspace, auth kind, deployment mode, and capabilities (``GET /v1/whoami``)."""

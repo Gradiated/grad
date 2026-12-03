@@ -2,6 +2,7 @@
 
 pub mod artifacts;
 pub mod auth;
+pub mod check;
 pub mod data;
 pub mod deploy;
 pub mod doctor;

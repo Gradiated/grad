@@ -1,0 +1,87 @@
+{
+  "comment": "Contract fingerprints every SDK reproduces (docs/MODEL_CONTRACTS.md).",
+  "cases": [
+    {
+      "kind": "decision",
+      "structure": {
+        "escalate": {
+          "type": "noul",
+          "options": [
+            "true",
+            "false"
+          ]
+        },
+        "category": {
+          "type": "choice",
+          "options": [
+            "billing",
+            "technical",
+            "account"
+          ]
+        },
+        "urgency": {
+          "type": "score",
+          "options": [
+            "0",
+            "1",
+            "2",
+            "3",
+            "4"
+          ]
+        }
+      },
+      "canonical": "{\"category\":{\"options\":[\"billing\",\"technical\",\"account\"],\"type\":\"choice\"},\"escalate\":{\"options\":[\"true\",\"false\"],\"type\":\"noul\"},\"urgency\":{\"options\":[\"0\",\"1\",\"2\",\"3\",\"4\"],\"type\":\"score\"}}",
+      "fingerprint": "83f8d8d10b24b41f43773e84a1853c2836bfe98d0a60e94b481a356ef31a5beb"
+    },
+    {
+      "kind": "decision",
+      "structure": {
+        "tôn": {
+          "type": "choice",
+          "options": [
+            "é\"q",
+            "\\b",
+            "tab\there",
+            "\u0001x"
+          ]
+        }
+      },
+      "canonical": "{\"tôn\":{\"options\":[\"é\\\"q\",\"\\\\b\",\"tab\\there\",\"\\u0001x\"],\"type\":\"choice\"}}",
+      "fingerprint": "e3b74812cc21f9cd8129b163a50173245515ded5d4f751faad009b78761c8ab6"
+    },
+    {
+      "kind": "router",
+      "structure": {
+        "candidates": [
+          "anthropic/claude-sonnet-5-5",
+          "openai/gpt-5-mini",
+          "openai/gpt-5.5"
+        ],
+        "fallback": "openai/gpt-5.5"
+      },
+      "canonical": "{\"candidates\":[\"anthropic/claude-sonnet-5-5\",\"openai/gpt-5-mini\",\"openai/gpt-5.5\"],\"fallback\":\"openai/gpt-5.5\"}",
+      "fingerprint": "428350d19d4528ea7fe3d22e820e9d0712ea33b6c50f34152271e4d89d5fd0e0"
+    },
+    {
+      "kind": "chat",
+      "structure": {
+        "base_model": "qwen/qwen3-8b"
+      },
+      "canonical": "{\"base_model\":\"qwen/qwen3-8b\"}",
+      "fingerprint": "d05daf0b24e41e585ee392e68b13899fd6911819119bad118d475f93c1cfa6c4"
+    },
+    {
+      "kind": "router",
+      "structure": {
+        "candidates": [
+          "cheap/m",
+          "strong/m"
+        ],
+        "fallback": "strong/m"
+      },
+      "canonical": "{\"candidates\":[\"cheap/m\",\"strong/m\"],\"fallback\":\"strong/m\"}",
+      "fingerprint": "62b6d01ad1b16c9679ae6949cb16d755d8fb5724ad9ab193bcc399f1132b9109",
+      "note": "router_config.json fingerprint example from the router recipe (test_torch_router)"
+    }
+  ]
+}

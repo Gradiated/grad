@@ -524,6 +524,13 @@ def error_from_response(
         except ValueError:
             parsed = None
     problem: Mapping[str, Any] = parsed if isinstance(parsed, Mapping) else {}
+    nested = problem.get("error")
+    if isinstance(nested, Mapping) and "detail" not in problem:
+        # Gradiated Cloud's inference gateway answers OpenAI-style {"error": {"code", "message"}}.
+        problem = {
+            **problem,
+            **{k: v for k, v in (("code", nested.get("code")), ("detail", nested.get("message"))) if isinstance(v, str) and v},
+        }
 
     code = problem.get("code")
     code = code if isinstance(code, str) and code else f"http_{status}"
