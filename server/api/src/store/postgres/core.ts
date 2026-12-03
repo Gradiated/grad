@@ -642,15 +642,20 @@ export const createDatasetRepository = (
       if (parts.some((p) => p.part.format !== "parquet")) return null;
       // A backlog folds in chunks of whole versions within the limits (at least
       // one version): each chunk commits a ready version, and its completion
-      // queues the next. One fold never takes an unbounded input. A chunk is at
-      // least the base's size, so the base at least doubles per (major) fold:
-      // a fixed chunk made every chunk rewrite the whole base (~4.7x the rows).
+      // queues the next. A chunk is at least the base's size, so the base at
+      // least doubles per (major) fold: a fixed chunk made every chunk rewrite
+      // the whole base (~4.7x the rows). It is at most maxChunkRows, so a fold's
+      // change inputs fit the worker's disk; a backlog past that on a base past
+      // it folds in maxChunkRows chunks, each rewriting the base.
       const version = chunkEnd(
         parts,
         head,
         limits && {
           ...limits,
-          maxRows: Math.max(limits.maxRows ?? Infinity, base?.rows ?? 0),
+          maxRows: Math.min(
+            Math.max(limits.maxRows ?? Infinity, base?.rows ?? 0),
+            limits.maxChunkRows ?? Infinity,
+          ),
         },
       );
 

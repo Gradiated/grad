@@ -221,7 +221,15 @@ parts. The cut is at whole versions, and always at least one.
   chunk made every chunk a major fold that rewrote the whole base. On the 100M run's fold 2 (a
   6M base plus 16 versions of 5.9M), that meant 8 folds and 471M rows written; scaled chunks
   need 4 folds and 224M (derived from the fold policy).
-- A single version bigger than the limits still folds whole.
+- A chunk is at most `GRAD_DATASET_FOLD_MAX_CHUNK_ROWS` (128M) rows, however big the base. A
+  fold's worker holds its change inputs on disk, about 450 bytes a row of Parquet, so about 58 GB
+  at the cap. The base streams one input bucket at a time. Past the cap, a backlog on a bigger
+  base folds in 128M chunks, each rewriting the base.
+- A single version bigger than the limits still folds whole, and its worker needs the disk for
+  it.
+- Past 64 buckets, a fold partitions into 64 groups, and each bucket's merge opens its group's
+  files. Measured at 1,024 buckets (200k rows of 2 KB): 55 s, against 48 s with one group per
+  bucket. That's per-bucket overhead, not data read: the hash filter is pushed into the scan.
 - A base file holds at most 256k rows, so a bucket (at most 1M rows) spans a few files sorted
   by time, and a time-range read skips files by their min/max timestamps.
 
@@ -341,6 +349,7 @@ payload whole. Only a match rate under about one per row group would let it skip
 | `GRAD_DATASET_READ_WAIT_SECONDS` | `10` | How long a default-version read of a small dataset (no base) waits for a fold already in flight. |
 | `GRAD_DATASET_FOLD_INTERVAL_SECONDS` | `120` | A split dataset (a base of 4M rows or more) folds at most this often. |
 | `GRAD_DATASET_FOLD_MAX_ROWS` / `GRAD_DATASET_FOLD_MAX_PARTS` | `16000000` / `10000` | The most pending rows (or the base's size, if larger) and parts one fold takes (whole versions, at least one). A larger backlog folds in chunks, each making a version readable. |
+| `GRAD_DATASET_FOLD_MAX_CHUNK_ROWS` | `128000000` | The most pending rows any one fold takes, however big the base: its worker holds them on disk (~450 bytes a row). |
 | `GRAD_DATASET_BASE_MIN_ROWS` | `100000` | Delta rows past which a dataset without a base gets one (one bucket). |
 | `GRAD_DATASET_MAJOR_FOLD_RATIO` / `GRAD_DATASET_MAJOR_FOLD_ROWS` | `0.1` / `20000000` | A major fold runs when the delta's rows pass the smaller of this fraction of the base and this count. |
 | `GRAD_TRAIN_MAX_DATASET_GB` | `200` | The largest stored version a run may train on. |
