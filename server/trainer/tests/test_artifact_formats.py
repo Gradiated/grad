@@ -37,7 +37,7 @@ DOCUMENTED_FILES = {
         "2_Normalize/.keep",
     }
     | TOKENIZER,
-    # The router recipe trains a head on frozen qwen/qwen3-0.6b: no adapter files.
+    # The router recipe trains an MLP head on frozen qwen/qwen3.5-2b cut after layer 12: no adapter files.
     "router_bundle": {"router_config.json", "router_head.safetensors"},
     "decision_bundle": {"decision_config.json", "decision_head.safetensors"} | LORA,
     "reward_bundle": {"reward_config.json", "reward_head.safetensors"} | LORA,

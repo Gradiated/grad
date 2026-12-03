@@ -977,7 +977,26 @@ export const planRun = (
 
   const batchSize =
     recipe.batch_size ?? defaultBatchSize(recipe.kind, trainItems);
-  const { lr, lrSource } = resolveLr(recipe, model, batchSize);
+  const resolvedLr = resolveLr(recipe, model, batchSize);
+  const { lr } = resolvedLr;
+  // A router's head trains on cached states with its own schedule (recipes/router.py
+  // MLPHead): the run's lr, epochs and batch size don't apply, so say so.
+  const lrSource =
+    recipe.kind === "router"
+      ? "unused: the router's MLP head trains at its own learning rates (3e-4 and 1e-3, early-stopped)"
+      : resolvedLr.lrSource;
+  if (recipe.kind === "router") {
+    const ignored = [
+      ...(recipe.lr !== "auto" || recipe.lr_scale !== 1 ? ["lr"] : []),
+      ...(recipe.epochs !== 1 ? ["epochs"] : []),
+      ...(recipe.batch_size !== undefined ? ["batch_size"] : []),
+    ];
+    if (ignored.length > 0) {
+      warnings.push(
+        `The router recipe ignores ${ignored.map((f) => `recipe.${f}`).join(", ")}: it encodes each prompt once and trains its MLP head with its own schedule (AdamW at learning rates 3e-4 and 1e-3, batch 256, early-stopped on held-out prompts). Omit them.`,
+      );
+    }
+  }
 
   // As the trainer's loop: whole batches per epoch (contrastive embedding
   // drops tiny trailing remainder batches < 8 when there is >1 batch).

@@ -532,6 +532,17 @@ describe("planRun", () => {
     );
     expect(threeEpochs.estimated_tokens).toBe(defaults.estimated_tokens);
     expect(threeEpochs.estimated_steps).toBe(1);
+    // The head's own schedule: lr, epochs and batch_size are ignored, and the plan says so.
+    expect(threeEpochs.warnings.join(" ")).toMatch(
+      /ignores recipe\.epochs, recipe\.batch_size: .*Omit them/,
+    );
+    expect(defaults.resolved_config.lr_source).toMatch(/^unused: /);
+    expect(plan({ kind: "router", lr: 1e-3 }, rows).warnings.join(" ")).toMatch(
+      /ignores recipe\.lr:/,
+    );
+    expect(plan({ kind: "router" }, rows).warnings.join(" ")).not.toMatch(
+      /ignores recipe/,
+    );
     for (const model of [
       "qwen/qwen3-0.6b",
       "qwen/qwen3-4b",

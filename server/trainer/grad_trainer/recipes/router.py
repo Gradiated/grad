@@ -945,12 +945,12 @@ class RouterTask(PooledLMTask):
         self.order = sorted(others, key=lambda m: self.costs[m]) if self.costs else others
 
         self._raw_token_lengths: list[int] = []
-        self.train = [self._encode(g) for g in train_groups]
+        self.train = [self._encode(g, held_out=False) for g in train_groups]
         keys = [
             str(g["session_id"]) if (spec.split.strategy == "by_session" and g.get("session_id")) else g["key"]
             for g in eval_groups
         ]
-        select, report = two_folds([self._encode(g) for g in eval_groups], keys, spec.split.seed)
+        select, report = two_folds([self._encode(g, held_out=True) for g in eval_groups], keys, spec.split.seed)
         self.select_fold, self.report_fold = select, report
         torch.manual_seed(spec.seed)
         self.lora = None
@@ -1002,7 +1002,7 @@ class RouterTask(PooledLMTask):
 
         return max(self.candidates, key=lambda m: (mean_quality(m), m))
 
-    def _encode(self, group: dict[str, Any]) -> dict[str, Any]:
+    def _encode(self, group: dict[str, Any], *, held_out: bool) -> dict[str, Any]:
         rendered = self.render(group["prompt"], group["key"], add_generation_prompt=True, train_on="last")
         raw_ids = self.tokenize(rendered, None).input_ids
         raw_len = int(len(raw_ids))
@@ -1010,17 +1010,11 @@ class RouterTask(PooledLMTask):
         ids = raw_ids[-self.max_len :].copy() if raw_len > self.max_len else raw_ids
         target = torch.tensor([group["scores"].get(m, 0.0) for m in self.candidates])
         observed = torch.tensor([m in group["scores"] for m in self.candidates])
-        return {
-            "ids": ids,
-            "tokens": len(ids),
-            "target": target,
-            "observed": observed,
-            "scores": group["scores"],
-            # For run examples (report_examples): the prompt as the dataset gave it.
-            "prompt": group["prompt"],
-            "record_id": group.get("record_id"),
-            "session_id": group.get("session_id"),
-        }
+        item = {"ids": ids, "tokens": len(ids), "target": target, "observed": observed, "scores": group["scores"]}
+        if held_out:
+            # For run examples (report_examples, held-out folds only): the prompt as the dataset gave it.
+            item.update(prompt=group["prompt"], record_id=group.get("record_id"), session_id=group.get("session_id"))
+        return item
 
     def load_base(self, resolved: Any) -> Any:
         """The text decoder's first ``layer`` layers (see ``tc.load_text_prefix``)."""

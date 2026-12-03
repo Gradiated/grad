@@ -114,7 +114,7 @@
       "kind": "frozen_head"
     },
     "lr": 0.000177,
-    "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+    "lr_source": "unused: the router's MLP head trains at its own learning rates (3e-4 and 1e-3, early-stopped)",
     "batch_size": 4,
     "epochs": 1,
     "schedule": "linear",

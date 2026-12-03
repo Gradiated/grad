@@ -447,6 +447,9 @@ class RouterTrainingTests(TorchCase):
         self.assertEqual(set(section["calibration"]["candidates"]), {"cheap/m", "strong/m"})
         self.assertLess(len(json.dumps(section)), 64 * 1024)
 
+        # Only held-out items keep their prompt messages (for the examples); training items don't.
+        self.assertTrue(all("prompt" not in it for it in task.train))
+        self.assertTrue(all("prompt" in it for it in task.select_fold + task.report_fold))
         examples = task.report_examples()
         self.assertEqual(len(examples), data["prompts"]["report"] + data["prompts"]["selection"])
         self.assertEqual([e["fold"] for e in examples], sorted((e["fold"] for e in examples), key=lambda f: f != "report"))
