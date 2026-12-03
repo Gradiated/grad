@@ -68,6 +68,9 @@ type ContractQuestion struct {
 	Instructions any
 	Criteria     any
 	Defined      bool
+	// Levels (score trained from a schema): each level's native value, in level order; labels and
+	// answers map by value.
+	Levels []any
 }
 
 // Contract is a deployed version's contract.
@@ -106,7 +109,11 @@ func (c *Contract) JSON() map[string]any {
 	case "decision":
 		qs := map[string]any{}
 		for _, q := range c.Questions {
-			qs[q.Name] = map[string]any{"type": q.Type, "options": q.Options, "instructions": q.Instructions, "criteria": q.Criteria}
+			question := map[string]any{"type": q.Type, "options": q.Options, "instructions": q.Instructions, "criteria": q.Criteria}
+			if q.Levels != nil {
+				question["levels"] = q.Levels
+			}
+			qs[q.Name] = question
 		}
 		out["decision"] = map[string]any{"questions": qs}
 	case "router":
@@ -449,7 +456,7 @@ func contractFromVersion(model, org string, version *omap, definitions *omap) (*
 		}
 		for _, q := range raw.keys {
 			var def any
-			if !fromServer && definitions != nil {
+			if definitions != nil {
 				def = definitions.get(q)
 			}
 			question, err := contractQuestion(q, raw.get(q), def)
@@ -495,10 +502,17 @@ func contractQuestion(name string, raw, definition any) (ContractQuestion, error
 	if !q.has("criteria") {
 		wording = asOmap(definition)
 	}
-	if !wording.has("criteria") {
-		return ContractQuestion{Name: name, Type: kind, Options: options}, nil
+	levels, _ := plain(q.get("levels")).([]any)
+	if levels == nil {
+		levels, _ = plain(asOmap(definition).get("levels")).([]any)
 	}
-	return ContractQuestion{Name: name, Type: kind, Options: options, Instructions: plain(wording.get("instructions")), Criteria: plain(wording.get("criteria")), Defined: true}, nil
+	if len(levels) != len(options) {
+		levels = nil
+	}
+	if !wording.has("criteria") {
+		return ContractQuestion{Name: name, Type: kind, Options: options, Levels: levels}, nil
+	}
+	return ContractQuestion{Name: name, Type: kind, Options: options, Instructions: plain(wording.get("instructions")), Criteria: plain(wording.get("criteria")), Defined: true, Levels: levels}, nil
 }
 
 // checkRouterCandidates compares your candidates with the deployed router's: one it can't choose

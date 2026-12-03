@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 import unittest
@@ -397,7 +398,7 @@ class DiscoveryTests(unittest.TestCase):
             grad.check(TRIAGE, "support-triage", client=client(Cloud(adapter={"format": "peft_lora"})))
 
 
-@unittest.skipIf(pydantic is None, "pydantic is not installed")
+@unittest.skipIf(pydantic is None and not os.environ.get("CI"), "pydantic is not installed")
 class PydanticTests(unittest.TestCase):
     def test_a_pydantic_model_is_the_schema_and_the_result(self) -> None:
         import enum
@@ -434,6 +435,97 @@ class PydanticTests(unittest.TestCase):
             client(cloud).decision("support-triage", schema=Bad)
         with self.assertRaises(TypeError):
             grad.options(a=3)  # type: ignore[arg-type]
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    """Regressions from the #67 review (each test names its finding)."""
+
+    def test_2_a_renumbered_score_scale_is_an_error_not_wording(self) -> None:
+        renumbered = json.loads(json.dumps(TRIAGE))
+        renumbered["properties"]["urgency"].update({"minimum": 0, "maximum": 4})
+        check = client(Cloud()).decision("support-triage", schema=renumbered).check()
+        self.assertFalse(check.ok)
+        self.assertIn("urgency: trained on levels ['1', '2', '3', '4', '5'], your schema's are [0, 1, 2, 3, 4]", check.errors[0])
+        # With levels on the version (a schema-trained model), they're compared in order.
+        adapter = json.loads(json.dumps(Cloud().adapter))
+        adapter["questions"]["urgency"] = {**MANIFEST_QUESTIONS["urgency"], "criteria": ["calm", "mild", "a", "b", "urgent"], "levels": [5, 4, 3, 2, 1]}
+        reversed_check = client(Cloud(adapter=adapter)).decision("support-triage", schema=TRIAGE).check()
+        self.assertTrue(any("urgency: trained on levels [5, 4, 3, 2, 1]" in e for e in reversed_check.errors))
+        same = {**adapter, "questions": {**adapter["questions"], "urgency": {**adapter["questions"]["urgency"], "levels": [1, 2, 3, 4, 5]}}}
+        self.assertTrue(client(Cloud(adapter=same)).decision("support-triage", schema=TRIAGE).check().ok)
+
+    def test_3_default_never_hides_a_contract_mismatch(self) -> None:
+        drifted = json.loads(json.dumps(TRIAGE))
+        drifted["properties"]["category"]["enum"] = ["billing", "refunds"]
+        with self.assertRaises(ContractMismatch):
+            client(Cloud()).decision("support-triage", schema=drifted).decide(TICKET, default={"category": "billing"})
+        with self.assertRaises(InvalidInput):
+            client(Cloud()).decision("support-triage", schema=TRIAGE).decide(TICKET, only=["nope"], default={})
+
+    def test_4_identity_failures_are_typed_and_default_applies(self) -> None:
+        cloud = Cloud()
+        base = cloud.__call__
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/whoami":
+                return httpx.Response(503, json={"error": {"message": "down"}})
+            return base(request)
+
+        g = Grad(api_key="k", base_url="https://api.test", _http_transport=httpx.MockTransport(handler), _env={}, max_retries=0)
+        triage = g.decision("support-triage", schema=TRIAGE)
+        with self.assertRaises(Unavailable):
+            triage.decide(TICKET)
+        with self.assertLogs("grad.models", "WARNING"):
+            self.assertTrue(triage.decide(TICKET, default={"escalate": False, "category": "account", "urgency": 1}).fallback)
+
+    def test_5_concurrent_calls_dont_queue_against_their_deadline(self) -> None:
+        def slow(request: httpx.Request) -> httpx.Response:
+            time.sleep(0.5)
+            return httpx.Response(200, json={"answers": {"escalate": {"type": "noul", "noul": 0.9}}})
+
+        triage = client(Cloud(systemone=slow)).decision("support-triage", schema=TRIAGE)
+        triage.contract()
+        started = time.monotonic()
+        results = triage.decide_many(["x"] * 64, only=["escalate"], concurrency=64, timeout=0.8)
+        self.assertEqual(len(results), 64)
+        self.assertLess(time.monotonic() - started, 0.8)
+
+    def test_6_metadata_names_are_reserved(self) -> None:
+        for name in ("model", "id", "version", "usage", "fallback", "answers", "value", "data", "values"):
+            with self.subTest(name=name), self.assertRaises(DecisionSchemaError) as caught:
+                grad.schemas.decision_questions({"type": "object", "properties": {name: {"type": "boolean", "description": "x"}}})
+            self.assertEqual(caught.exception.field, name)
+
+    def test_8_unbounded_ints_are_rejected_before_building_levels(self) -> None:
+        started = time.monotonic()
+        with self.assertRaisesRegex(DecisionSchemaError, "a score needs 2 to 255 levels, got 1000000001"):
+            grad.schemas.decision_questions({"type": "object", "properties": {"n": {"type": "integer", "minimum": 0, "maximum": 10**9, "description": "N"}}})
+        self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_10_a_contract_without_wording_reads_the_manifest(self) -> None:
+        cloud = Cloud()
+        base = cloud.__call__
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith(f"/versions/{VERSION}"):
+                questions = {k: {"type": v["type"], "options": v["options"]} for k, v in ADAPTER_QUESTIONS.items()}
+                contract = {"kind": "decision", "version": "2026-12-03-1", "version_id": VERSION, "decision": {"questions": questions}}
+                return httpx.Response(200, json={"id": VERSION, "name": "2026-12-03-1", "adapter": cloud.adapter, "contract": contract})
+            return base(request)
+
+        g = Grad(api_key="k", base_url="https://api.test", _http_transport=httpx.MockTransport(handler), _env={})
+        with self.assertLogs("grad.models", "WARNING"):
+            g.decision("support-triage", schema=TRIAGE).decide(TICKET)
+        self.assertEqual(cloud.bodies()[0]["questions"]["category"]["instructions"], "Which team should handle it? (trained)")
+
+    def test_levels_map_answers_to_native_values(self) -> None:
+        adapter = json.loads(json.dumps(Cloud().adapter))
+        adapter["questions"]["urgency"] = {"type": "score", "options": ["0", "1", "2", "3", "4"], "instructions": "How urgent is it?", "criteria": ["calm", "b", "c", "d", "urgent"], "levels": [1, 2, 3, 4, 5]}
+        contract = client(Cloud(adapter=adapter)).model("support-triage").contract()
+        self.assertEqual(contract.questions["urgency"].levels, (1, 2, 3, 4, 5))
+        self.assertEqual(contract.to_json()["decision"]["questions"]["urgency"]["levels"], [1, 2, 3, 4, 5])
+        r = client(Cloud(adapter=adapter)).decision("support-triage", schema=TRIAGE).decide(TICKET, only=["urgency"])
+        self.assertEqual(r.urgency, 3)
 
 
 if __name__ == "__main__":

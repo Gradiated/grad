@@ -31,6 +31,10 @@ import (
 
 const maxDecisionQuestions = 64
 
+// ReservedNames are field names a decision result keeps for its metadata in the SDKs that read
+// answers as attributes (Python, TypeScript); every SDK rejects them so a schema works in all four.
+var ReservedNames = []string{"answers", "data", "fallback", "id", "model", "usage", "value", "values", "version"}
+
 // DecisionSchemaError means a schema field can't be a decision question (Field names it).
 type DecisionSchemaError struct {
 	Field   string
@@ -117,6 +121,9 @@ func toQuestion(name string, prop any, root *omap) (LocalQuestion, error) {
 	if len(name) < 1 || len([]rune(name)) > 200 || strings.Contains(name, ".") {
 		return fail("Field '%s': question names are 1 to 200 characters without '.'.", name)
 	}
+	if contains(ReservedNames, name) {
+		return fail("Field '%s' is reserved for a decision's metadata (%s); rename the field.", name, strings.Join(ReservedNames, ", "))
+	}
 	schema := resolveSchema(prop, root, 0)
 	description := asString(schema.get("description"))
 	if strings.TrimSpace(description) == "" {
@@ -188,8 +195,12 @@ func toQuestion(name string, prop any, root *omap) (LocalQuestion, error) {
 		if !okLow || !okHigh {
 			return fail("Field '%s': an int is a score question only with bounds (jsonschema:\"minimum=1,maximum=5\") or enum values.", name)
 		}
+		// Checked before building the levels: an unbounded int has billions.
+		if count := high - low + 1; count < 2 || count > 255 {
+			return fail("Field '%s': a score needs 2 to 255 levels, got %d.", name, count)
+		}
 		levels := []int{}
-		for i := low; i <= high && len(levels) <= 256; i++ {
+		for i := low; i <= high; i++ {
 			levels = append(levels, i)
 		}
 		return scoreQuestion(name, description, levels, described)

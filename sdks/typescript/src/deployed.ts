@@ -237,9 +237,12 @@ export class DeployedModel {
     }
     const version = await get(`${base}/versions/${encodeURIComponent(reference)}`, deadline);
     const adapter = record(version.adapter);
-    const questions = record(adapter.questions);
+    const sent = record(record(record(version.contract).decision).questions);
+    const questions = Object.keys(sent).length ? sent : adapter.format === "decision_bundle" ? record(adapter.questions) : {};
     let definitions: Record<string, unknown> = {};
-    if (!("contract" in version) && adapter.format === "decision_bundle" && !Object.values(questions).every((q) => "criteria" in record(q))) {
+    // Versions published before the wording was kept have type and options only: the trained
+    // wording comes from the source artifact's manifest.
+    if (Object.keys(questions).length && !Object.values(questions).every((q) => "criteria" in record(q))) {
       definitions = await this.definitions(adapter, deadline);
     }
     return contractFromVersion(this.ref.model, identity.org, version, definitions);

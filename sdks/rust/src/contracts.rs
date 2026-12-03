@@ -72,6 +72,9 @@ pub struct ContractQuestion {
     pub instructions: Value,
     pub criteria: Value,
     pub defined: bool,
+    /// score trained from a schema: each level's native value, in level order; labels and
+    /// answers map by value.
+    pub levels: Option<Vec<Value>>,
 }
 
 /// A deployed version's contract.
@@ -107,7 +110,11 @@ impl Contract {
             "decision" => {
                 let mut qs = Map::new();
                 for q in &self.questions {
-                    qs.insert(q.name.clone(), json!({"type": q.kind, "options": q.options, "instructions": q.instructions, "criteria": q.criteria}));
+                    let mut question = json!({"type": q.kind, "options": q.options, "instructions": q.instructions, "criteria": q.criteria});
+                    if let Some(levels) = &q.levels {
+                        question["levels"] = json!(levels);
+                    }
+                    qs.insert(q.name.clone(), question);
                 }
                 out["decision"] = json!({"questions": qs});
             }
@@ -321,11 +328,7 @@ pub fn contract_from_version(
                     format!("{}'s version {} lists no trained questions", model, name)
                 })?;
             for (q, v) in raw {
-                let def = if sent.is_none() {
-                    definitions.and_then(|d| d.get(q))
-                } else {
-                    None
-                };
+                let def = definitions.and_then(|d| d.get(q));
                 contract.questions.push(contract_question(q, v, def)?);
             }
             contract.fingerprint = fingerprint(&decision_structure(
@@ -386,6 +389,12 @@ fn contract_question(
     } else {
         definition.filter(|d| d.get("criteria").is_some())
     };
+    let levels = raw
+        .get("levels")
+        .or_else(|| definition.and_then(|d| d.get("levels")))
+        .and_then(Value::as_array)
+        .filter(|l| l.len() == options.len())
+        .cloned();
     Ok(match wording {
         Some(w) => ContractQuestion {
             name: name.into(),
@@ -394,6 +403,7 @@ fn contract_question(
             instructions: w.get("instructions").cloned().unwrap_or(Value::Null),
             criteria: w.get("criteria").cloned().unwrap_or(Value::Null),
             defined: true,
+            levels,
         },
         None => ContractQuestion {
             name: name.into(),
@@ -402,6 +412,7 @@ fn contract_question(
             instructions: Value::Null,
             criteria: Value::Null,
             defined: false,
+            levels,
         },
     })
 }

@@ -48,13 +48,13 @@ type Triage struct {
 
 triage, err := grad.Decision[Triage](client, "support-triage") // "support-triage@v3" pins a version
 r, err := triage.Decide(ctx, ticket, nil)                     // text, a JSON-serializable value, or chat messages
-if r.Value.Escalate {
-	route(r.Value.Category)
+if r.Data.Escalate {
+	route(r.Data.Category)
 }
 r.Answers["category"].Choice.Confidence; r.Answers["urgency"].Score.Expected; r.ID; r.Version
 ```
 
-- `&grad.DecideOptions[Triage]{Only: []string{"escalate"}}` asks a subset; `Default: &fallback` returns that answer (with `r.Fallback`) when the call fails; `DecideMany(ctx, xs, opts, 8)` keeps input order.
+- `&grad.DecideOptions[Triage]{Only: []string{"escalate"}}` asks a subset; `Default: &fallback` returns that answer (with `r.Fallback`) when the deployed model can't answer (never on `ErrContractMismatch`); `DecideMany(ctx, xs, opts, 8)` keeps input order.
 - It always sends the **trained** question wording from the deployed version.
 - On first use it checks `Triage` against the deployed version's contract: a structural difference is an error matching `grad.ErrContractMismatch` (its `*grad.DeployedModelError` carries the `Check`); different wording only logs a warning.
 - Failures are `*grad.DeployedModelError` after retrying 408/429/5xx and connection failures within the timeout (default 30 s): match `grad.ErrModelNotFound`, `ErrRateLimited`, `ErrUnavailable` (`ErrDeadlineExceeded`), `ErrInvalidInput` with `errors.Is`.

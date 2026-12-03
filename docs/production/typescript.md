@@ -59,7 +59,7 @@ r.answers.category?.confidence, r.answers.urgency?.expected, r.id, r.version;
 - `decide(x, { only: ["escalate"] })` asks a subset (`r.value` is the answer of a one-question call); `decideMany(xs, { concurrency: 8 })` keeps input order.
 - It always sends the **trained** question wording from the deployed version.
 - On first use it checks your schema against the deployed version's contract: a structural difference throws `ContractMismatch` with one line per difference; different wording only warns.
-- Failures throw typed errors after retrying 408/429/5xx and connection failures within `timeoutMs` (default 30 000): `ModelNotFound`, `RateLimited`, `Unavailable` (`DeadlineExceeded`), `InvalidInput`. Pass `{ default: {...} }` to get that answer (with `r.fallback`) instead.
+- Failures throw typed errors after retrying 408/429/5xx and connection failures within `timeoutMs` (default 30 000): `ModelNotFound`, `RateLimited`, `Unavailable` (`DeadlineExceeded`), `InvalidInput`. Pass `{ default: {...} }` to get that answer (with `r.fallback`) when the deployed model can't answer; `ContractMismatch` and argument errors always throw. Field names `answers`, `data`, `fallback`, `id`, `model`, `usage`, `value`, `values` and `version` are reserved.
 
 ## Route with a router
 

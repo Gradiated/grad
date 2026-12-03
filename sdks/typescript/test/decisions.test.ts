@@ -404,3 +404,63 @@ describe("grad.deploy", () => {
     expect(off.server.calls.map((c) => c.url.pathname)).toEqual(["/v1/whoami"]);
   });
 });
+
+describe("review regressions", () => {
+  it("2: a renumbered or reversed score scale is an error, not wording", async () => {
+    const Renumbered = Triage.extend({ urgency: z.number().int().min(0).max(4).describe("How urgent is it?") });
+    const check = await makeGrad(cloud()).grad.decision("support-triage", { schema: Renumbered }).check();
+    expect(check.ok).toBe(false);
+    expect(check.errors[0]).toContain('urgency: trained on levels ["1","2","3","4","5"], your schema\'s are [0,1,2,3,4]');
+    const withLevels = (levels: number[]) => ({
+      ...ADAPTER,
+      questions: { ...ADAPTER.questions, urgency: { ...MANIFEST.urgency, criteria: ["calm", "b", "c", "d", "urgent"], levels } },
+    });
+    expect((await makeGrad(cloud(withLevels([5, 4, 3, 2, 1]))).grad.decision("support-triage", { schema: Triage }).check()).ok).toBe(false);
+    expect((await makeGrad(cloud(withLevels([1, 2, 3, 4, 5]))).grad.decision("support-triage", { schema: Triage }).check()).ok).toBe(true);
+    const r = await makeGrad(cloud(withLevels([1, 2, 3, 4, 5]))).grad.decision("support-triage", { schema: Triage }).decide(TICKET, { only: ["urgency"] });
+    expect(r.urgency).toBe(3);
+    const contract = await makeGrad(cloud(withLevels([1, 2, 3, 4, 5]))).grad.model("support-triage").contractJson();
+    expect(((contract.decision as { questions: Record<string, { levels?: number[] }> }).questions.urgency!).levels).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("3: default never hides a contract mismatch or an argument error", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const Drifted = z.object({ category: z.enum(["billing", "refunds"]).describe("Team?") });
+    await expect(makeGrad(cloud()).grad.decision("support-triage", { schema: Drifted }).decide(TICKET, { default: { category: "billing" } })).rejects.toThrow(ContractMismatch);
+    await expect(makeGrad(cloud()).grad.decision("support-triage", { schema: Triage }).decide(TICKET, { only: ["nope" as "escalate"], default: { escalate: true, category: "billing", urgency: 1 } })).rejects.toThrow(InvalidInput);
+  });
+
+  it("6 and 8: reserved names and unbounded ints are rejected naming the field", async () => {
+    for (const name of ["model", "id", "version", "usage", "fallback", "answers", "value", "data", "values"]) {
+      expect(() => decisionQuestions({ type: "object", properties: { [name]: { type: "boolean", description: "x" } } })).toThrow(DecisionSchemaError);
+    }
+    const unbounded = await jsonSchemaOf(z.object({ n: z.number().int().describe("N") }));
+    expect(() => decisionQuestions(unbounded)).toThrow(/Field 'n': an integer is a score question only with bounds|Field 'n': a score needs 2 to 255 levels/);
+    expect(() => decisionQuestions({ type: "object", properties: { n: { type: "integer", minimum: 0, maximum: 1e9, description: "N" } } })).toThrow("Field 'n': a score needs 2 to 255 levels, got 1000000001.");
+  });
+
+  it("7: a router without a fallback waits for its first metadata instead of throwing", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const delayed = (reply: Response) => async () => {
+      await new Promise((r) => setTimeout(r, 120));
+      return reply.clone();
+    };
+    const adapter = { format: "router_bundle", candidates: ["openai/gpt-5-mini", "openai/gpt-5.5"], fallback_model: "openai/gpt-5.5" };
+    const slow = new FakeServer()
+      .on("GET", "/v1/whoami", delayed(json({ workspace_id: WS, deployment_mode: "cloud" })))
+      .on("GET", "/api/v1/credentials/current", delayed(json({ workspace_id: WS, organization_slug: "acme" })))
+      .on("GET", TASK.replace("support-triage", "support-router"), delayed(json({ production_version_id: VERSION })))
+      .on("GET", `${TASK.replace("support-triage", "support-router")}/versions/${VERSION}`, delayed(json({ id: VERSION, name: "v1", adapter })))
+      .on("POST", "/v1/systemone", json({ error: { message: "down" } }, 503));
+    const pick = await makeGrad(slow).grad.router("support-router").select([{ role: "user", content: "hi" }], { timeoutMs: 300 });
+    expect([pick.model, pick.fallback]).toEqual(["openai/gpt-5.5", true]);
+  });
+
+  it("10: a contract without wording reads the manifest", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const questions = Object.fromEntries(Object.entries(ADAPTER.questions).map(([k, v]) => [k, { type: v.type, options: v.options }]));
+    const server = cloud().on("GET", `${TASK}/versions/${VERSION}`, json({ id: VERSION, name: "2026-12-03-1", adapter: ADAPTER, contract: { kind: "decision", decision: { questions } } }));
+    await makeGrad(server).grad.decision("support-triage", { schema: Triage }).decide(TICKET);
+    expect(bodies(server)[0].questions.category.instructions).toBe("Which team should handle it? (trained)");
+  });
+});

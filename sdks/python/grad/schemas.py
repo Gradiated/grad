@@ -26,6 +26,8 @@ __all__ = ["DecisionSchemaError", "LocalQuestion", "decision_questions", "json_s
 
 MAX_QUESTIONS = 64
 MAX_OPTIONS = 255
+#: Field names a decision result keeps for its metadata (r.id, r.version, ...), in every SDK.
+RESERVED_NAMES = ("answers", "data", "fallback", "id", "model", "usage", "value", "values", "version")
 ORDINAL_KEY = "x-grad-ordinal"
 OPTIONS_KEY = "x-grad-options"
 
@@ -123,6 +125,10 @@ def local_fingerprint(questions: Sequence[LocalQuestion]) -> str:
 def _question(name: str, prop: Any, root: Mapping[str, Any]) -> LocalQuestion:
     if not 1 <= len(name) <= 200 or "." in name:
         raise DecisionSchemaError(f"Field {name!r}: question names are 1 to 200 characters without '.'.", field=name)
+    if name in RESERVED_NAMES:
+        raise DecisionSchemaError(
+            f"Field {name!r} is reserved for a decision's metadata ({', '.join(RESERVED_NAMES)}); rename the field.", field=name
+        )
     schema = _resolve(prop, root)
     description = schema.get("description")
     if not isinstance(description, str) or not description.strip():
@@ -161,6 +167,11 @@ def _question(name: str, prop: Any, root: Mapping[str, Any]) -> LocalQuestion:
         if low is None or high is None:
             raise DecisionSchemaError(
                 f"Field {name!r}: an int is a score question only with bounds (Field(ge=1, le=5)) or as an IntEnum.", field=name
+            )
+        if not 2 <= high - low + 1 <= MAX_OPTIONS:
+            # Checked before building the range: an unbounded int has billions of levels.
+            raise DecisionSchemaError(
+                f"Field {name!r}: a score needs 2 to {MAX_OPTIONS} levels, got {high - low + 1}.", field=name
             )
         return _score(name, description, tuple(range(low, high + 1)), described)
 

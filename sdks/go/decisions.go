@@ -3,11 +3,14 @@ package grad
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -25,7 +28,7 @@ type DecisionModel[T any] struct {
 //
 //	triage, err := grad.Decision[Triage](client, "support-triage")
 //	r, err := triage.Decide(ctx, ticket, nil)
-//	if r.Value.Escalate { route(r.Value.Category) }
+//	if r.Data.Escalate { route(r.Data.Category) }
 func Decision[T any](c *Client, name string) (*DecisionModel[T], error) {
 	questions, err := DecisionQuestionsOf[T]()
 	if err != nil {
@@ -42,8 +45,9 @@ func Decision[T any](c *Client, name string) (*DecisionModel[T], error) {
 type DecideOptions[T any] struct {
 	// Only asks a subset of the fields (their question names).
 	Only []string
-	// Default is returned (Fallback true, a warning logged) when the call fails; without it
-	// failures are returned as *DeployedModelError.
+	// Default is returned (Fallback true, a warning logged) when the deployed model can't answer
+	// (ErrModelNotFound, ErrRateLimited, ErrUnavailable, or ErrInvalidInput from the server).
+	// ErrContractMismatch and argument errors are always returned: a default would hide a bug.
 	Default *T
 	// Timeout bounds the whole call (default the handle's, 30 s).
 	Timeout time.Duration
@@ -79,9 +83,10 @@ type Answer struct {
 	Score  *ScoreAnswer
 }
 
-// DecisionResult is one decision: Value is your struct with the answers filled in.
+// DecisionResult is one decision: Data is your struct with the answers filled in.
 type DecisionResult[T any] struct {
-	Value   T
+	// Data is your struct with the answers filled in.
+	Data    T
 	Answers map[string]Answer
 	// ID is the gateway's generation ID: log it beside your own outcome.
 	ID string
@@ -107,10 +112,12 @@ func (d *DecisionModel[T]) Decide(ctx context.Context, x any, opts *DecideOption
 	ctx, cancel := d.withTimeout(ctx, opts.Timeout)
 	defer cancel()
 	result, err := d.decide(ctx, x, asked)
-	if err != nil && opts.Default != nil {
-		if _, ok := err.(*DeployedModelError); ok {
+	// Only an outage falls back: ContractMismatch and argument errors are bugs a default would hide.
+	outage := errors.Is(err, ErrModelNotFound) || errors.Is(err, ErrRateLimited) || errors.Is(err, ErrUnavailable) || errors.Is(err, ErrInvalidInput)
+	if err != nil && opts.Default != nil && !errors.Is(err, ErrContractMismatch) {
+		if outage {
 			d.Logger.Warn("grad: decision model failed; using default", "model", d.Ref.String(), "reason", err.Error())
-			return &DecisionResult[T]{Value: *opts.Default, Answers: map[string]Answer{}, Model: d.Ref.Model, Fallback: true}, nil
+			return &DecisionResult[T]{Data: *opts.Default, Answers: map[string]Answer{}, Model: d.Ref.Model, Fallback: true}, nil
 		}
 	}
 	return result, err
@@ -206,8 +213,8 @@ func (d *DecisionModel[T]) decide(ctx context.Context, x any, asked []LocalQuest
 		}
 	}
 	data, _ := json.Marshal(values)
-	if err := json.Unmarshal(data, &result.Value); err != nil {
-		return nil, d.invalid(fmt.Sprintf("the answers don't fit %s: %v", reflect.TypeOf(result.Value), err))
+	if err := json.Unmarshal(data, &result.Data); err != nil {
+		return nil, d.invalid(fmt.Sprintf("the answers don't fit %s: %v", reflect.TypeOf(result.Data), err))
 	}
 	return result, nil
 }
@@ -327,6 +334,8 @@ func CheckDecision(local []LocalQuestion, contract *Contract) *ContractCheck {
 			}
 		case q.Type == "score" && len(q.Options) != len(trained.Options):
 			check.Errors = append(check.Errors, fmt.Sprintf("%s: trained with %d levels, your schema has %d", q.Name, len(trained.Options), len(q.Options)))
+		case q.Type == "score" && scaleError(q, trained) != "":
+			check.Errors = append(check.Errors, scaleError(q, trained))
 		case trained.Defined && wordingDiffers(q, trained):
 			warn(q.Name + ": the wording differs from training; the trained wording is sent")
 		}
@@ -341,6 +350,61 @@ func CheckDecision(local []LocalQuestion, contract *Contract) *ContractCheck {
 		}
 	}
 	return check
+}
+
+var numberName = regexp.MustCompile(`^-?\d+(\.\d+)?$`)
+
+// levelKey compares a level value across languages: numbers by value, everything else as text.
+func levelKey(v any) string {
+	switch x := v.(type) {
+	case int:
+		return "n:" + strconv.FormatFloat(float64(x), 'f', -1, 64)
+	case float64:
+		return "n:" + strconv.FormatFloat(x, 'f', -1, 64)
+	case json.Number:
+		f, _ := x.Float64()
+		return "n:" + strconv.FormatFloat(f, 'f', -1, 64)
+	case string:
+		if numberName.MatchString(x) {
+			f, _ := strconv.ParseFloat(x, 64)
+			return "n:" + strconv.FormatFloat(f, 'f', -1, 64)
+		}
+		return "s:" + x
+	}
+	return "s:" + fmt.Sprint(v)
+}
+
+// scaleError reports a score whose levels mean other values than your schema's (renumbered,
+// reversed, shifted): every answer would map to the wrong level. Trained values come from Levels
+// (a schema-trained model), else from undescribed numeric level names.
+func scaleError(local LocalQuestion, trained *ContractQuestion) string {
+	values := trained.Levels
+	if values == nil && trained.Defined {
+		names, ok := trained.Criteria.([]any)
+		if ok {
+			for _, n := range names {
+				if !strings.HasPrefix(levelKey(n), "n:") {
+					ok = false
+				}
+			}
+		}
+		if ok {
+			values = names
+		}
+	}
+	if values == nil {
+		return ""
+	}
+	same := len(values) == len(local.Values)
+	for i := 0; same && i < len(values); i++ {
+		same = levelKey(values[i]) == levelKey(local.Values[i])
+	}
+	if same {
+		return ""
+	}
+	trainedJSON, _ := json.Marshal(values)
+	localJSON, _ := json.Marshal(local.Values)
+	return fmt.Sprintf("%s: trained on levels %s, your schema's are %s (a renumbered or reordered scale maps answers to the wrong level)", local.Name, trainedJSON, localJSON)
 }
 
 func wordingDiffers(local LocalQuestion, trained *ContractQuestion) bool {

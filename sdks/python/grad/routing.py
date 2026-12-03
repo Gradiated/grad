@@ -28,7 +28,7 @@ import httpx
 
 from ._errors import GradError
 from .contracts import Contract, ContractCheck, ContractMismatch, contract_from_version
-from .deployed import ModelRef, cloud_identity
+from .deployed import ModelRef, bounded, cloud_identity
 
 if TYPE_CHECKING:
     from .client import Grad
@@ -58,16 +58,6 @@ def _executor() -> ThreadPoolExecutor:
             _EXECUTOR = ThreadPoolExecutor(max_workers=32, thread_name_prefix="grad-router")
         return _EXECUTOR
 
-
-def _bounded(call: Callable[[], T], deadline: float) -> T:
-    """Run ``call`` with a hard overall deadline. httpx timeouts bound each phase of a request
-    (connect, write, each read), not the whole request, so a slow trickle could outlast them."""
-    future = _executor().submit(call)
-    try:
-        return future.result(timeout=max(0.0, deadline - time.monotonic()))
-    except FutureTimeout:
-        future.cancel()
-        raise TimeoutError("timed out") from None
 
 QUESTION = "model"
 GENERATION_ID_HEADER = "x-gradiated-generation-id"
@@ -192,7 +182,12 @@ class Router:
         offered = self._subset(candidates) if candidates is not None else None
         explicit = _model_id(fallback) if fallback is not None else None
         chosen = _call_fallback(explicit, self.fallback, offered) if (explicit is not None or self.fallback is not None) else None
-        deadline = time.monotonic() + _positive(timeout if timeout is not None else self.timeout, "timeout")
+        per_call = _positive(timeout if timeout is not None else self.timeout, "timeout")
+        if chosen is None:
+            # No fallback known yet: the first metadata load (the trained fallback) gets its own
+            # budget before selecting, so failing open never has nothing to fall back to.
+            self._await_info()
+        deadline = time.monotonic() + per_call
         model = self._direct_model()
         used_info = False
         try:
@@ -207,7 +202,7 @@ class Router:
             elif self.candidates is not None:
                 self._refresh()  # Load the contract in the background, to check the candidates.
             self._check_cached()
-            pick = _bounded(lambda: self._select(state, offered, model, deadline), deadline)
+            pick = bounded(lambda: self._select(state, offered, model, deadline), deadline)
             return pick if self._enum is None else RouterSelection(**{**pick.__dict__, "model": self._enum(pick.model)})
         except Exception as exc:  # noqa: BLE001 - every router failure falls back
             if used_info and getattr(exc, "status", None) in _STALE_METADATA:
@@ -278,6 +273,19 @@ class Router:
             info = self._info
         if info is not None and info.contract is not None:
             check_router(self.candidates, info.contract, fallback=self.fallback).raise_for_mismatch()
+
+    def _await_info(self) -> None:
+        """Wait up to ``INFO_LOAD_TIMEOUT`` for metadata that isn't loaded yet (errors are left to
+        the call: it falls back to a candidate, or raises when there's nothing to fall back to)."""
+        with self._lock:
+            if self._info is not None:
+                return
+        pending = self._refresh()
+        if pending is not None:
+            try:
+                pending.result(timeout=INFO_LOAD_TIMEOUT)
+            except Exception:  # noqa: BLE001 - the call reports it
+                pass
 
     def _trained_fallback(self, offered: Sequence[str] | None) -> str | None:
         with self._lock:

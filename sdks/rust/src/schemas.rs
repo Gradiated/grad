@@ -39,6 +39,9 @@ use crate::contracts::{decision_structure, fingerprint};
 
 const MAX_QUESTIONS: usize = 64;
 const MAX_OPTIONS: usize = 255;
+/// Field names a decision result keeps for its metadata in the SDKs that read answers as
+/// attributes (Python, TypeScript); every SDK rejects them so a schema works in all four.
+pub const RESERVED_NAMES: [&str; 9] = ["answers", "data", "fallback", "id", "model", "usage", "value", "values", "version"];
 
 /// A schema field can't be a decision question (`field` names it).
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +151,13 @@ fn question(name: &str, prop: &Value, root: &Value) -> Result<LocalQuestion, Dec
         return Err(fail(format!(
             "Field '{}': question names are 1 to 200 characters without '.'.",
             name
+        )));
+    }
+    if RESERVED_NAMES.contains(&name) {
+        return Err(fail(format!(
+            "Field '{}' is reserved for a decision's metadata ({}); rename the field.",
+            name,
+            RESERVED_NAMES.join(", ")
         )));
     }
     let schema = resolve(prop, root, 0);
@@ -284,12 +294,15 @@ fn question(name: &str, prop: &Value, root: &Value) -> Result<LocalQuestion, Dec
         let (Some(low), Some(high)) = (low, high) else {
             return Err(fail(format!("Field '{}': an integer is a score question only with bounds (#[schemars(range(min = 1, max = 5))]) or as an enum of integers.", name)));
         };
-        let ints: Vec<i64> = if high >= low && high - low < 1000 {
-            (low..=high).collect()
-        } else {
-            (0..1000).collect()
-        };
-        return score(name, description, ints, &described, &known);
+        // Checked before building the levels: an unbounded int has billions.
+        let count = high as i128 - low as i128 + 1;
+        if !(2..=MAX_OPTIONS as i128).contains(&count) {
+            return Err(fail(format!(
+                "Field '{}': a score needs 2 to {} levels, got {}.",
+                name, MAX_OPTIONS, count
+            )));
+        }
+        return score(name, description, (low..=high).collect(), &described, &known);
     }
     let shown = kind.map(str::to_string).unwrap_or_else(|| {
         if schema.get("properties").is_some() {

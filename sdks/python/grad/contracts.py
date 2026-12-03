@@ -47,6 +47,9 @@ class DecisionContractQuestion:
     instructions: Any = None
     criteria: Any = None
     defined: bool = True
+    levels: tuple[Any, ...] | None = None
+    """``score`` trained from a schema: each level's native value, in level order (``[1, 2, 3]``,
+    ``["low", "mid", "high"]``); labels and answers map by value."""
 
 
 @dataclass(frozen=True)
@@ -87,7 +90,13 @@ class Contract:
         if self.kind == "decision":
             out["decision"] = {
                 "questions": {
-                    q.name: {"type": q.type, "options": list(q.options), "instructions": q.instructions, "criteria": q.criteria}
+                    q.name: {
+                        "type": q.type,
+                        "options": list(q.options),
+                        "instructions": q.instructions,
+                        "criteria": q.criteria,
+                        **({} if q.levels is None else {"levels": list(q.levels)}),
+                    }
                     for q in self.questions.values()
                 }
             }
@@ -127,7 +136,7 @@ def contract_from_version(
     served_as = f"{org}/{model}/{name}"
     sent = version.get("contract")
     if isinstance(sent, Mapping) and isinstance(sent.get("kind"), str):
-        return _parse(sent, model=model, name=name, version_id=version_id, artifact=artifact, served_as=served_as)
+        return _parse(sent, model=model, name=name, version_id=version_id, artifact=artifact, served_as=served_as, definitions=definitions)
 
     kind = KINDS.get(str(adapter.get("format") or ""), "chat")
     questions: dict[str, DecisionContractQuestion] = {}
@@ -162,7 +171,16 @@ def contract_from_version(
     )
 
 
-def _parse(sent: Mapping[str, Any], *, model: str, name: str, version_id: str, artifact: str | None, served_as: str) -> Contract:
+def _parse(
+    sent: Mapping[str, Any],
+    *,
+    model: str,
+    name: str,
+    version_id: str,
+    artifact: str | None,
+    served_as: str,
+    definitions: Mapping[str, Any] | None = None,
+) -> Contract:
     kind = str(sent["kind"])
     questions: dict[str, DecisionContractQuestion] = {}
     candidates: tuple[str, ...] = ()
@@ -172,7 +190,7 @@ def _parse(sent: Mapping[str, Any], *, model: str, name: str, version_id: str, a
         block = sent.get("decision") if isinstance(sent.get("decision"), Mapping) else {}
         raw = block.get("questions") if isinstance(block, Mapping) else None
         for qname, q in (raw or {}).items():
-            questions[str(qname)] = _question(str(qname), q, None)
+            questions[str(qname)] = _question(str(qname), q, (definitions or {}).get(qname))
     elif kind == "router":
         block = sent.get("router") if isinstance(sent.get("router"), Mapping) else {}
         assert isinstance(block, Mapping)
@@ -205,9 +223,15 @@ def _question(name: str, raw: Any, definition: Any) -> DecisionContractQuestion:
     if kind not in ("choice", "noul", "score") or not isinstance(options, Sequence) or isinstance(options, str) or not options:
         raise ContractError(f"The deployed question {name!r} is malformed.")
     wording = raw if "criteria" in raw else definition
+    levels = raw.get("levels")
+    if levels is None and isinstance(definition, Mapping):
+        levels = definition.get("levels")
+    native = tuple(levels) if isinstance(levels, Sequence) and not isinstance(levels, str) and len(levels) == len(options) else None
     if not isinstance(wording, Mapping) or "criteria" not in wording:
-        return DecisionContractQuestion(name, str(kind), tuple(map(str, options)), defined=False)
-    return DecisionContractQuestion(name, str(kind), tuple(map(str, options)), wording.get("instructions"), wording.get("criteria"))
+        return DecisionContractQuestion(name, str(kind), tuple(map(str, options)), defined=False, levels=native)
+    return DecisionContractQuestion(
+        name, str(kind), tuple(map(str, options)), wording.get("instructions"), wording.get("criteria"), levels=native
+    )
 
 
 class ContractError(GradError):

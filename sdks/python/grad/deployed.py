@@ -70,13 +70,25 @@ def executor() -> ThreadPoolExecutor:
 
 def bounded(call: Callable[[], T], deadline: float) -> T:
     """Run ``call`` with a hard overall deadline. httpx timeouts bound each phase of a request
-    (connect, write, each read), not the whole request, so a slow trickle could outlast them."""
-    future = executor().submit(call)
-    try:
-        return future.result(timeout=max(0.0, deadline - time.monotonic()))
-    except FutureTimeout:
-        future.cancel()
-        raise TimeoutError("timed out") from None
+    (connect, write, each read), not the whole request, so a slow trickle could outlast them.
+    Each call gets its own thread: no shared pool, so concurrent calls never queue against
+    their deadlines."""
+    outcome: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            outcome["value"] = call()
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the caller's thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run, name="grad-call", daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        raise TimeoutError("timed out")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]  # type: ignore[no-any-return]
 
 
 # -- errors --------------------------------------------------------------------------------
@@ -264,7 +276,7 @@ class DeployedModel:
     def versions(self, *, timeout: float | None = None) -> list[ModelVersion]:
         """The model's versions, newest first."""
         deadline = self._deadline(timeout)
-        identity = cloud_identity(self._client, deadline)
+        identity = cloud_identity(self._client, deadline, self._get)
         data = self._get(f"{self._task_path(identity)}/versions", deadline)
         return [ModelVersion.from_api(v) for v in data.get("data") or [] if isinstance(v, Mapping)]
 
@@ -333,7 +345,7 @@ class DeployedModel:
         return contract
 
     def _fetch_contract(self, deadline: float) -> Contract:
-        identity = cloud_identity(self._client, deadline)
+        identity = cloud_identity(self._client, deadline, self._get)
         if self.ref.org is not None and self.ref.org != identity.org:
             raise ModelNotFound(f"{self.ref} belongs to another organization than this API key ({identity.org}).", code="not_found")
         base = self._task_path(identity)
@@ -348,12 +360,15 @@ class DeployedModel:
         version = self._get(f"{base}/versions/{quote(reference, safe='')}", deadline)
         definitions = None
         adapter = version.get("adapter")
-        if (
-            "contract" not in version
-            and isinstance(adapter, Mapping)
-            and adapter.get("format") == "decision_bundle"
-            and isinstance(adapter.get("questions"), Mapping)
-            and not all(isinstance(q, Mapping) and "criteria" in q for q in adapter["questions"].values())
+        sent = version.get("contract")
+        sent_decision = sent.get("decision") if isinstance(sent, Mapping) else None
+        questions = sent_decision.get("questions") if isinstance(sent_decision, Mapping) else None
+        if not isinstance(questions, Mapping) and isinstance(adapter, Mapping) and adapter.get("format") == "decision_bundle":
+            questions = adapter.get("questions")
+        # Versions published before the wording was kept have type and options only: the
+        # trained wording comes from the source artifact's manifest.
+        if isinstance(adapter, Mapping) and isinstance(questions, Mapping) and not all(
+            isinstance(q, Mapping) and "criteria" in q for q in questions.values()
         ):
             definitions = self._definitions(adapter, deadline)
         return contract_from_version(model=self.ref.model, org=identity.org, version=version, definitions=definitions)

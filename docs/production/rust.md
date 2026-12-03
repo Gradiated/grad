@@ -52,11 +52,11 @@ struct Triage {
 
 let triage = client.decision::<Triage>("support-triage")?;   // "support-triage@v3" pins a version
 let r = triage.decide(&serde_json::json!(ticket), grad::DecideOptions::default()).await?;
-if let Some(t) = &r.value { if t.escalate { /* page a human */ } }
+if let Some(t) = &r.data { if t.escalate { /* page a human */ } }
 r.answers["category"]; r.id; r.version;
 ```
 
-- `DecideOptions { only: Some(vec!["escalate".into()]), .. }` asks a subset (`r.values` holds the answers; `r.value` is `None` when a required field wasn't asked); `default: Some(fallback)` returns that answer (with `r.fallback`) when the call fails; `decide_many(&states, options, Some(8))` keeps input order.
+- `DecideOptions { only: Some(vec!["escalate".into()]), .. }` asks a subset (`r.values` holds the answers; `r.data` is `None` when a required field wasn't asked); `default: Some(fallback)` returns that answer (with `r.fallback`) when the deployed model can't answer (never on `ContractMismatch`); `decide_many(&states, options, Some(8))` keeps input order.
 - It always sends the **trained** question wording from the deployed version.
 - On first use it checks `Triage` against the deployed version's contract: a structural difference is `Error::Model` with kind `ContractMismatch` (its `check` lists each difference); different wording only logs a warning.
 - Failures are `Error::Model(m)` after retrying 408/429/5xx and connection failures within the timeout (default 30 s): match `m.kind` (`NotFound`, `RateLimited`, `Unavailable`, `DeadlineExceeded`, `InvalidInput`).
@@ -64,7 +64,7 @@ r.answers["category"]; r.id; r.version;
 ## Route with a router
 
 ```rust
-#[derive(Clone, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 enum Model {
     #[serde(rename = "openai/gpt-5-mini")] Mini,
     #[serde(rename = "openai/gpt-5.5")] Full,
@@ -74,7 +74,7 @@ let router = client.router::<Model>("support-router", grad::RouterOptions::new("
 let pick = router.select(&messages, grad::SelectOptions::default()).await?; // pick.model: Model
 ```
 
-`client.router::<String>(...)` is the untyped form. An enum's variants are the candidates, checked against the deployed router's. `select` returns the fallback (yours, else the trained one) with `fallback: true` on a timeout, an error or a candidate mismatch, unless `strict`.
+`client.router::<String>(...)` is the untyped form. An enum's variants are the candidates, checked against the deployed router's; `router.select_among(&messages, &[Model::Full], ...)` restricts one call, and `SelectOptions<Model>` types its `candidates` and `fallback`. `select` returns the fallback (yours, else the trained one) with `fallback: true` on a timeout, an error or a candidate mismatch, unless `strict`.
 
 ## Check in CI
 

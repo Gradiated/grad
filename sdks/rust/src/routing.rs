@@ -51,8 +51,24 @@ const GENERATION_ID_HEADER: &str = "x-gradiated-generation-id";
 
 /// A router's candidate type: `String` (untyped) or a `#[derive(Deserialize, JsonSchema)]` enum of
 /// model IDs (`#[serde(rename = "openai/gpt-5.5")]`), whose variants are the candidates.
-pub trait Candidate: DeserializeOwned + JsonSchema + Clone + Send + Sync + 'static {}
-impl<T: DeserializeOwned + JsonSchema + Clone + Send + Sync + 'static> Candidate for T {}
+pub trait Candidate:
+    DeserializeOwned + serde::Serialize + JsonSchema + Clone + Send + Sync + 'static
+{
+}
+impl<T: DeserializeOwned + serde::Serialize + JsonSchema + Clone + Send + Sync + 'static> Candidate
+    for T
+{
+}
+
+/// A candidate's model id: how it serializes (`#[serde(rename = "openai/gpt-5.5")]`).
+fn model_id<M: serde::Serialize>(model: &M) -> Result<String> {
+    match serde_json::to_value(model) {
+        Ok(Value::String(id)) => Ok(id),
+        _ => Err(Error::InvalidInput(
+            "a router candidate must serialize to its model id (a string)".into(),
+        )),
+    }
+}
 
 /// The candidates an enum type lists (none for `String`).
 pub fn candidates_of<M: JsonSchema>() -> Option<Vec<String>> {
@@ -127,11 +143,11 @@ impl RouterOptions {
     }
 }
 
-/// Options for one [`Router::select`].
-#[derive(Debug, Clone, Default)]
-pub struct SelectOptions {
+/// Options for one [`Router::select`], typed by the router's candidate type `M`.
+#[derive(Debug, Clone)]
+pub struct SelectOptions<M = String> {
     /// Restrict this call to some trained candidates (e.g. while a provider is down).
-    pub candidates: Option<Vec<String>>,
+    pub candidates: Option<Vec<M>>,
     /// Bounds the whole call (default the router's).
     pub timeout: Option<Duration>,
     /// Return the error ([`Error::Router`], or [`Error::Model`] for a contract mismatch) instead
@@ -139,7 +155,13 @@ pub struct SelectOptions {
     pub strict: bool,
     /// The model to return on a failure for this call (default the router's, or the first of
     /// `candidates` when they leave it out).
-    pub fallback: Option<String>,
+    pub fallback: Option<M>,
+}
+
+impl<M> Default for SelectOptions<M> {
+    fn default() -> Self {
+        SelectOptions { candidates: None, timeout: None, strict: false, fallback: None }
+    }
 }
 
 /// The model to call for one prompt.
@@ -262,7 +284,37 @@ impl<M: Candidate> Router<M> {
     pub async fn select(
         &self,
         messages: &[Value],
-        options: SelectOptions,
+        options: SelectOptions<M>,
+    ) -> Result<RouterSelection<M>> {
+        let candidates = match &options.candidates {
+            Some(list) => Some(list.iter().map(model_id).collect::<Result<Vec<_>>>()?),
+            None => None,
+        };
+        let fallback = options.fallback.as_ref().map(model_id).transpose()?;
+        let options = SelectOptions::<String> {
+            candidates,
+            timeout: options.timeout,
+            strict: options.strict,
+            fallback,
+        };
+        self.select_ids(messages, options).await
+    }
+
+    /// `select` restricted to `candidates` (type-checked as `M`), e.g. while a provider is down.
+    pub async fn select_among(
+        &self,
+        messages: &[Value],
+        candidates: &[M],
+        options: SelectOptions<M>,
+    ) -> Result<RouterSelection<M>> {
+        self.select(messages, SelectOptions { candidates: Some(candidates.to_vec()), ..options })
+            .await
+    }
+
+    async fn select_ids(
+        &self,
+        messages: &[Value],
+        options: SelectOptions<String>,
     ) -> Result<RouterSelection<M>> {
         if messages.is_empty() || messages.iter().any(|m| !m.is_object()) {
             return Err(Error::InvalidInput(
@@ -291,6 +343,13 @@ impl<M: Candidate> Router<M> {
                 options.candidates.as_deref(),
             )?),
         };
+        if fallback.is_none() && self.cached().is_none() {
+            // No fallback known yet: the first metadata load (the trained fallback) gets its own
+            // budget before selecting, so failing open never has nothing to fall back to.
+            if let Some(load) = self.refresh() {
+                let _ = tokio::time::timeout(ROUTER_INFO_LOAD_TIMEOUT, wait(load)).await;
+            }
+        }
         let timeout = options.timeout.unwrap_or(self.timeout);
         let outcome = match tokio::time::timeout(
             timeout,

@@ -139,7 +139,7 @@ type Triage struct {
 	Category string `json:"category" jsonschema:"enum=billing,enum=technical,enum=account" jsonschema_description:"Which team should handle it?"`
 }
 triage, _ := grad.Decision[Triage](client, "support-triage")
-r, err := triage.Decide(ctx, ticket, nil) // r.Value.Category, r.Answers, r.ID; errors match grad.ErrUnavailable, ...
+r, err := triage.Decide(ctx, ticket, nil) // r.Data.Category, r.Answers, r.ID; errors match grad.ErrUnavailable, ...
 
 router := grad.Router[Model](client, "support-router", grad.RouterOptions{}) // Model: a string type with Values()
 pick, _ := router.Select(ctx, messages, nil)                                   // fails open; 300 ms default timeout

@@ -11,6 +11,8 @@ export interface ContractQuestion {
   instructions: unknown;
   criteria: unknown;
   defined: boolean;
+  /** score trained from a schema: each level's native value, in level order; labels and answers map by value. */
+  levels?: (string | number)[] | undefined;
 }
 
 /** A deployed version's contract (docs/MODEL_CONTRACTS.md). */
@@ -104,7 +106,16 @@ const question = (name: string, raw: unknown, definition: unknown): ContractQues
   }
   const wording = "criteria" in q ? q : record(definition);
   const defined = "criteria" in wording;
-  return { name, type, options: options.map(String), instructions: defined ? (wording.instructions ?? null) : null, criteria: defined ? (wording.criteria ?? null) : null, defined };
+  const levels = Array.isArray(q.levels) ? q.levels : record(definition).levels;
+  return {
+    name,
+    type,
+    options: options.map(String),
+    instructions: defined ? (wording.instructions ?? null) : null,
+    criteria: defined ? (wording.criteria ?? null) : null,
+    defined,
+    ...(Array.isArray(levels) && levels.length === options.length ? { levels: levels as (string | number)[] } : {}),
+  };
 };
 
 /** A version's contract: its `contract` field when the server sends one, else derived from its adapter (and the artifact manifest's question wording). */
@@ -123,7 +134,7 @@ export const contractFromVersion = async (model: string, org: string, version: R
   if (kind === "decision") {
     const raw = fromServer ? record(record(sent.decision).questions) : record(adapter.questions);
     if (Object.keys(raw).length === 0) throw new GradError(`${model}'s version ${name} lists no trained questions.`, { code: "invalid_contract" });
-    questions = Object.entries(raw).map(([q, v]) => question(q, v, fromServer ? undefined : definitions[q]));
+    questions = Object.entries(raw).map(([q, v]) => question(q, v, definitions[q]));
   } else if (kind === "router") {
     const block = fromServer ? record(sent.router) : { candidates: adapter.candidates, fallback: adapter.fallback_model };
     if (!Array.isArray(block.candidates) || block.candidates.length === 0) throw new GradError(`${model}'s version ${name} lists no router candidates.`, { code: "invalid_contract" });
@@ -153,7 +164,11 @@ export const contractFromVersion = async (model: string, org: string, version: R
 export const contractJson = (c: Contract): Record<string, unknown> => {
   const out: Record<string, unknown> = { kind: c.kind, model: c.model, version: c.version, version_id: c.versionId, fingerprint: c.fingerprint, input: c.input };
   if (c.kind === "decision") {
-    out.decision = { questions: Object.fromEntries(c.questions.map((q) => [q.name, { type: q.type, options: q.options, instructions: q.instructions, criteria: q.criteria }])) };
+    out.decision = {
+      questions: Object.fromEntries(
+        c.questions.map((q) => [q.name, { type: q.type, options: q.options, instructions: q.instructions, criteria: q.criteria, ...(q.levels ? { levels: q.levels } : {}) }]),
+      ),
+    };
   } else if (c.kind === "router") out.router = { candidates: c.candidates, fallback: c.fallback };
   else out.chat = { base_model: c.baseModel };
   return out;

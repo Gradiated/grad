@@ -354,13 +354,20 @@ impl DeployedModel {
             .await?;
         let adapter = version.get("adapter").cloned().unwrap_or(Value::Null);
         let mut definitions = None;
-        if version.get("contract").is_none()
-            && adapter.get("format").and_then(Value::as_str) == Some("decision_bundle")
-        {
-            let worded = adapter
-                .get("questions")
-                .and_then(Value::as_object)
-                .is_some_and(|q| q.values().all(|v| v.get("criteria").is_some()));
+        // Versions published before the wording was kept have type and options only: the
+        // trained wording comes from the source artifact's manifest.
+        let questions = version
+            .get("contract")
+            .and_then(|c| c.get("decision"))
+            .and_then(|d| d.get("questions"))
+            .or_else(|| {
+                (adapter.get("format").and_then(Value::as_str) == Some("decision_bundle"))
+                    .then(|| adapter.get("questions"))
+                    .flatten()
+            })
+            .and_then(Value::as_object);
+        if let Some(questions) = questions {
+            let worded = questions.values().all(|v| v.get("criteria").is_some());
             if !worded {
                 if let Some(artifact) = adapter
                     .get("source")

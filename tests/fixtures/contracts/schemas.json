@@ -677,6 +677,34 @@
         "properties": {}
       },
       "error_field": null
+    },
+    {
+      "name": "reserved_name",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "boolean",
+            "description": "Shadowed"
+          }
+        }
+      },
+      "error_field": "version"
+    },
+    {
+      "name": "unbounded_range",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000,
+            "description": "N"
+          }
+        }
+      },
+      "error_field": "n"
     }
   ]
 }

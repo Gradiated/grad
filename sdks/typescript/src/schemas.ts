@@ -10,6 +10,8 @@ import { GradError } from "./transport.js";
  */
 
 export const MAX_QUESTIONS = 64;
+/** Field names a decision result keeps for its metadata (r.id, r.version, ...), in every SDK. */
+export const RESERVED_NAMES = ["answers", "data", "fallback", "id", "model", "usage", "value", "values", "version"];
 const MAX_OPTIONS = 255;
 const ORDINAL_KEY = "x-grad-ordinal";
 const OPTIONS_KEY = "x-grad-options";
@@ -121,6 +123,7 @@ const levels = (n: number): string[] => Array.from({ length: n }, (_, i) => Stri
 
 const toQuestion = (name: string, prop: unknown, root: JsonSchema): LocalQuestion => {
   if (name.length < 1 || name.length > 200 || name.includes(".")) throw new DecisionSchemaError(`Field '${name}': question names are 1 to 200 characters without '.'.`, name);
+  if (RESERVED_NAMES.includes(name)) throw new DecisionSchemaError(`Field '${name}' is reserved for a decision's metadata (${RESERVED_NAMES.join(", ")}); rename the field.`, name);
   const schema = resolve(prop, root);
   const description = schema.description;
   if (typeof description !== "string" || description.trim() === "") {
@@ -156,7 +159,10 @@ const toQuestion = (name: string, prop: unknown, root: JsonSchema): LocalQuestio
     if (low === undefined || high === undefined) {
       throw new DecisionSchemaError(`Field '${name}': an integer is a score question only with bounds (.min(1).max(5)) or as an enum of integers.`, name);
     }
-    return score(name, description, Array.from({ length: Math.max(0, high - low + 1) }, (_, i) => low + i), described);
+    // Checked before building the levels: an unbounded int (Zod emits ±MAX_SAFE_INTEGER) has billions.
+    const count = high - low + 1;
+    if (count < 2 || count > MAX_OPTIONS) throw new DecisionSchemaError(`Field '${name}': a score needs 2 to ${MAX_OPTIONS} levels, got ${count}.`, name);
+    return score(name, description, Array.from({ length: count }, (_, i) => low + i), described);
   }
   const shown = typeof type === "string" ? type : "properties" in schema ? "object" : "this type";
   throw new DecisionSchemaError(`Field '${name}' (${shown}) can't be a decision question: use a boolean (yes/no), an enum (choice), or a bounded integer (score).`, name);

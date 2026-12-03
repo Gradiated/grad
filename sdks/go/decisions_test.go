@@ -87,8 +87,8 @@ func TestDecisionDecidesWithTheTrainedWording(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Value != (Triage{Escalate: true, Category: "billing", Urgency: 3}) {
-		t.Fatalf("value %+v", r.Value)
+	if r.Data != (Triage{Escalate: true, Category: "billing", Urgency: 3}) {
+		t.Fatalf("value %+v", r.Data)
 	}
 	if r.ID != routerGeneration || r.Version != "2026-12-03-1" || r.Model != "support-triage" || r.Usage.InputTokens != 120 {
 		t.Fatalf("meta %+v", r)
@@ -114,7 +114,7 @@ func TestDecisionDecidesWithTheTrainedWording(t *testing.T) {
 		t.Fatalf("category %v", category)
 	}
 	one, err := triage.Decide(context.Background(), "plain text", &grad.DecideOptions[Triage]{Only: []string{"escalate"}})
-	if err != nil || !one.Value.Escalate || len(one.Answers) != 1 {
+	if err != nil || !one.Data.Escalate || len(one.Answers) != 1 {
 		t.Fatalf("only %+v %v", one, err)
 	}
 	if f.count("GET", "/v1/whoami") != 1 {
@@ -127,7 +127,7 @@ func TestDecisionDecidesWithTheTrainedWording(t *testing.T) {
 		t.Fatalf("nil state: %v", err)
 	}
 	many, err := triage.DecideMany(context.Background(), []any{"a", "b", "c"}, &grad.DecideOptions[Triage]{Only: []string{"escalate"}}, 2)
-	if err != nil || len(many) != 3 || !many[2].Value.Escalate {
+	if err != nil || len(many) != 3 || !many[2].Data.Escalate {
 		t.Fatalf("many %v %v", many, err)
 	}
 	pinned, _ := grad.Decision[Triage](c, "support-triage@v2")
@@ -197,7 +197,7 @@ func TestDecisionErrorsRetriesAndDefault(t *testing.T) {
 	f := newFake(t, routes)
 	c, _ := f.client()
 	triage, _ := grad.Decision[Triage](c, "support-triage")
-	if r, err := triage.Decide(context.Background(), "x", nil); err != nil || !r.Value.Escalate || calls.Load() != 3 {
+	if r, err := triage.Decide(context.Background(), "x", nil); err != nil || !r.Data.Escalate || calls.Load() != 3 {
 		t.Fatalf("retries %+v %v %d", r, err, calls.Load())
 	}
 
@@ -233,7 +233,7 @@ func TestDecisionErrorsRetriesAndDefault(t *testing.T) {
 		d.Logger = logger
 		fallback := Triage{Category: "account", Urgency: 1}
 		r, err := d.Decide(context.Background(), "x", &grad.DecideOptions[Triage]{Only: []string{"escalate"}, Default: &fallback})
-		if err != nil || !r.Fallback || r.Value != fallback {
+		if err != nil || !r.Fallback || r.Data != fallback {
 			t.Errorf("default %+v %v", r, err)
 		}
 	}
@@ -653,4 +653,106 @@ func TestRecipesTakeTheSchemaAndCandidates(t *testing.T) {
 		Note string `json:"note" jsonschema_description:"x"`
 	}
 	grad.Schema[Bad]()
+
+func TestReviewRegressions(t *testing.T) {
+	ctx := context.Background()
+	// 2: a renumbered score scale is an error, not wording; levels are compared in order.
+	type Renumbered struct {
+		Urgency int `json:"urgency" jsonschema:"minimum=0,maximum=4" jsonschema_description:"How urgent is it?"`
+	}
+	f := newFake(t, decisionRoutes(nil))
+	c, _ := f.client()
+	renumbered, _ := grad.Decision[Renumbered](c, "support-triage")
+	check, err := renumbered.Check(ctx)
+	if err != nil || check.OK() || !strings.Contains(check.Errors[0], `urgency: trained on levels ["1","2","3","4","5"], your schema's are [0,1,2,3,4]`) {
+		t.Fatalf("renumbered %+v %v", check, err)
+	}
+	adapter := func(levels []int) map[string]any {
+		return map[string]any{"format": "decision_bundle", "questions": map[string]any{
+			"urgency": map[string]any{"type": "score", "options": []string{"0", "1", "2", "3", "4"}, "instructions": "How urgent is it?", "criteria": []string{"calm", "b", "c", "d", "urgent"}, "levels": levels},
+		}}
+	}
+	type Urgency struct {
+		Urgency int `json:"urgency" jsonschema:"minimum=1,maximum=5" jsonschema_description:"How urgent is it?"`
+	}
+	f = newFake(t, decisionRoutes(adapter([]int{5, 4, 3, 2, 1})))
+	c, _ = f.client()
+	reversed, _ := grad.Decision[Urgency](c, "support-triage")
+	if check, _ := reversed.Check(ctx); check.OK() {
+		t.Fatal("reversed scale accepted")
+	}
+	f = newFake(t, decisionRoutes(adapter([]int{1, 2, 3, 4, 5})))
+	c, _ = f.client()
+	same, _ := grad.Decision[Urgency](c, "support-triage")
+	if check, _ := same.Check(ctx); !check.OK() {
+		t.Fatalf("same scale %v", check.Errors)
+	}
+	if r, err := same.Decide(ctx, "x", nil); err != nil || r.Data.Urgency != 3 {
+		t.Fatalf("levels decide %+v %v", r, err)
+	}
+	contract, _ := same.Contract(ctx, false)
+	if !reflect.DeepEqual(contract.Questions[0].Levels, []any{json.Number("1"), json.Number("2"), json.Number("3"), json.Number("4"), json.Number("5")}) && len(contract.Questions[0].Levels) != 5 {
+		t.Fatalf("levels %v", contract.Questions[0].Levels)
+	}
+
+	// 3: default never hides a contract mismatch.
+	type Drifted struct {
+		Category string `json:"category" jsonschema:"enum=billing,enum=refunds" jsonschema_description:"Team?"`
+	}
+	f = newFake(t, decisionRoutes(nil))
+	c, _ = f.client()
+	drifted, _ := grad.Decision[Drifted](c, "support-triage")
+	if _, err := drifted.Decide(ctx, "x", &grad.DecideOptions[Drifted]{Default: &Drifted{Category: "billing"}}); !errors.Is(err, grad.ErrContractMismatch) {
+		t.Fatalf("default hid a mismatch: %v", err)
+	}
+
+	// 6 and 8: reserved names, and unbounded ints rejected before building the levels.
+	for _, name := range grad.ReservedNames {
+		var schemaErr *grad.DecisionSchemaError
+		if _, err := grad.DecisionQuestionsFromJSONSchema([]byte(`{"type":"object","properties":{"` + name + `":{"type":"boolean","description":"x"}}}`)); !errors.As(err, &schemaErr) || schemaErr.Field != name {
+			t.Errorf("%s accepted: %v", name, err)
+		}
+	}
+	if _, err := grad.DecisionQuestionsFromJSONSchema([]byte(`{"type":"object","properties":{"n":{"type":"integer","minimum":0,"maximum":1000000000,"description":"N"}}}`)); err == nil || err.Error() != "Field 'n': a score needs 2 to 255 levels, got 1000000001." {
+		t.Fatalf("unbounded %v", err)
+	}
+
+	// 7: no fallback yet: the first select waits for metadata and falls back to the trained one.
+	slow := cloudRoutes()
+	for key, h := range slow {
+		if strings.HasPrefix(key, "GET ") {
+			h := h
+			slow[key] = func(w http.ResponseWriter, r *http.Request, b []byte) {
+				time.Sleep(120 * time.Millisecond)
+				h(w, r, b)
+			}
+		}
+	}
+	slow["POST /v1/systemone"] = jsonValue(503, map[string]any{"error": map[string]any{"message": "down"}})
+	f = newFake(t, slow)
+	c, _ = f.client()
+	logger, _ := logs()
+	pick, err := c.Router("support-router", grad.RouterOptions{Timeout: 300 * time.Millisecond, Logger: logger}).Select(ctx, routerMessages, nil)
+	if err != nil || pick.Model != "openai/gpt-5.5" || !pick.Fallback {
+		t.Fatalf("cold start %+v %v", pick, err)
+	}
+
+	// 10: a contract without wording reads the manifest.
+	routes := decisionRoutes(nil)
+	routes["GET "+triageTask+"/versions/"+triageVersion] = jsonValue(200, map[string]any{"id": triageVersion, "name": "2026-12-03-1",
+		"adapter":  map[string]any{"format": "decision_bundle", "source": map[string]any{"artifact_id": "support-triage@2026-12-03-1"}},
+		"contract": map[string]any{"kind": "decision", "decision": map[string]any{"questions": map[string]any{"category": map[string]any{"type": "choice", "options": []string{"billing", "technical", "account"}}}}}})
+	f = newFake(t, routes)
+	c, _ = f.client()
+	type Category struct {
+		Category string `json:"category" jsonschema:"enum=billing,enum=technical,enum=account" jsonschema_description:"Which team should handle it?"`
+	}
+	cat, _ := grad.Decision[Category](c, "support-triage")
+	cat.Logger = logger
+	if _, err := cat.Decide(ctx, "x", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.last("POST", "/v1/systemone").JSON(t)["questions"].(map[string]any)["category"].(map[string]any)["instructions"]; got != "Which team should handle it? (trained)" {
+		t.Fatalf("wording %v", got)
+	}
 }
