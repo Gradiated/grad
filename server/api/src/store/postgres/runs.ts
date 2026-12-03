@@ -6,6 +6,7 @@ import type {
   RunRecord,
   RunRepository,
 } from "../types.js";
+import { RunExampleSchema } from "../../contracts/run-examples.js";
 import { Params, type Db } from "./db.js";
 import { createJobBackedRepository } from "./jobs.js";
 import {
@@ -95,6 +96,25 @@ export const createRunRepository = (
             { eval_id: result.eval_id, step: result.step, name: result.name },
           ]),
         ],
+      );
+    },
+    putExamples: async (id, examples) => {
+      await db.query(
+        `INSERT INTO grad_run_examples (run_id, examples) VALUES ($1, $2::jsonb)
+         ON CONFLICT (run_id) DO UPDATE SET examples = EXCLUDED.examples, created_at = now()`,
+        [id, JSON.stringify(examples)],
+      );
+    },
+    getExamples: async (id) => {
+      const rows = await db.query(
+        "SELECT examples FROM grad_run_examples WHERE run_id = $1",
+        [id],
+      );
+      const raw = rows[0]?.examples;
+      if (raw === undefined || raw === null) return null;
+
+      return RunExampleSchema.array().parse(
+        typeof raw === "string" ? JSON.parse(raw) : raw,
       );
     },
     create: (input) =>

@@ -214,6 +214,31 @@ impl ArtifactFilter {
     }
 }
 
+/// Filters of [`Runs::examples`](crate::Runs::examples): `filter` is `disagree`, `cheap`,
+/// `strong`, `quality_lost` (router) or `wrong`, `low_confidence` (decision); `question` and
+/// `class` narrow a decision run to one question and label; `search` looks in the messages.
+#[derive(Debug, Clone, Default)]
+pub struct ExamplesFilter {
+    pub filter: Option<String>,
+    pub search: Option<String>,
+    pub question: Option<String>,
+    pub class: Option<String>,
+}
+
+impl ExamplesFilter {
+    pub(crate) fn query(&self) -> Vec<(String, String)> {
+        filter_query(
+            vec![],
+            &[
+                ("filter", &self.filter),
+                ("q", &self.search),
+                ("question", &self.question),
+                ("class", &self.class),
+            ],
+        )
+    }
+}
+
 /// Query for `GET /v1/runs/{id}/metrics`.
 #[derive(Debug, Clone, Default)]
 pub struct MetricsQuery {

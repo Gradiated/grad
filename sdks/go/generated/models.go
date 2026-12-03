@@ -857,6 +857,25 @@ const (
 	DatumTrainOnAllAssistant DatumTrainOn = "all_assistant"
 )
 
+// DecisionAnswer is generated from the OpenAPI schema.
+type DecisionAnswer struct {
+	Gold any `json:"gold"`
+	// GoldSoft Yes/no questions with a soft label: the label itself.
+	GoldSoft      *float64           `json:"gold_soft,omitempty"`
+	Predicted     any                `json:"predicted"`
+	Probabilities map[string]float64 `json:"probabilities"`
+	Confidence    float64            `json:"confidence"`
+	// Expected Score questions: the expected level index, sum(i * p_i).
+	Expected *float64 `json:"expected,omitempty"`
+	Correct  bool     `json:"correct"`
+}
+
+// DecisionExample is generated from the OpenAPI schema.
+type DecisionExample struct {
+	// Answers The questions this record answered.
+	Answers map[string]DecisionAnswer `json:"answers"`
+}
+
 // DecisionHeadReport is generated from the OpenAPI schema.
 type DecisionHeadReport struct {
 	Type        DecisionHeadReportType `json:"type"`
@@ -933,6 +952,319 @@ const (
 	DecisionHeadReportTypeNoul   DecisionHeadReportType = "noul"
 	DecisionHeadReportTypeScore  DecisionHeadReportType = "score"
 )
+
+// DecisionQuestionReport is generated from the OpenAPI schema.
+type DecisionQuestionReport struct {
+	Type       DecisionQuestionReportType      `json:"type"`
+	Text       *string                         `json:"text"`
+	Options    []string                        `json:"options"`
+	OptionText map[string]string               `json:"option_text,omitempty"`
+	Examples   DecisionQuestionReportExamples  `json:"examples"`
+	Labels     DecisionQuestionReportLabels    `json:"labels"`
+	Training   *DecisionQuestionReportTraining `json:"training"`
+	// Calibration Reliability bins on the report fold: equal-width bins of predicted probability, with the mean observed outcome in each.
+	Calibration []DecisionQuestionReportCalibrationItem `json:"calibration"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownDecisionQuestionReportFields = map[string]bool{
+	"type":        true,
+	"text":        true,
+	"options":     true,
+	"option_text": true,
+	"examples":    true,
+	"labels":      true,
+	"training":    true,
+	"calibration": true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m DecisionQuestionReport) MarshalJSON() ([]byte, error) {
+	type plain DecisionQuestionReport
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *DecisionQuestionReport) UnmarshalJSON(data []byte) error {
+	type plain DecisionQuestionReport
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownDecisionQuestionReportFields)
+	if err != nil {
+		return err
+	}
+	*m = DecisionQuestionReport(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// DecisionQuestionReportCalibrationItem is generated from the OpenAPI schema.
+type DecisionQuestionReportCalibrationItem struct {
+	Lo            float64  `json:"lo"`
+	Hi            float64  `json:"hi"`
+	Count         int      `json:"count"`
+	MeanPredicted *float64 `json:"mean_predicted"`
+	MeanObserved  *float64 `json:"mean_observed"`
+}
+
+// DecisionQuestionReportExamples is generated from the OpenAPI schema.
+type DecisionQuestionReportExamples struct {
+	Train     int `json:"train"`
+	Selection int `json:"selection"`
+	Report    int `json:"report"`
+}
+
+// DecisionQuestionReportLabels is generated from the OpenAPI schema.
+type DecisionQuestionReportLabels struct {
+	Train  map[string]int `json:"train"`
+	Report map[string]int `json:"report"`
+}
+
+// DecisionQuestionReportTraining is generated from the OpenAPI schema.
+type DecisionQuestionReportTraining struct {
+	Init                  DecisionQuestionReportTrainingInit         `json:"init"`
+	LR                    *float64                                   `json:"lr"`
+	BestEpoch             *int                                       `json:"best_epoch"`
+	EpochsRun             int                                        `json:"epochs_run"`
+	Patience              *int                                       `json:"patience,omitempty"`
+	EarlyStopped          bool                                       `json:"early_stopped"`
+	ZeroShotSelectionLoss *float64                                   `json:"zero_shot_selection_loss"`
+	SelectionLoss         *float64                                   `json:"selection_loss"`
+	Curves                []DecisionQuestionReportTrainingCurvesItem `json:"curves"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownDecisionQuestionReportTrainingFields = map[string]bool{
+	"init":                     true,
+	"lr":                       true,
+	"best_epoch":               true,
+	"epochs_run":               true,
+	"patience":                 true,
+	"early_stopped":            true,
+	"zero_shot_selection_loss": true,
+	"selection_loss":           true,
+	"curves":                   true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m DecisionQuestionReportTraining) MarshalJSON() ([]byte, error) {
+	type plain DecisionQuestionReportTraining
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *DecisionQuestionReportTraining) UnmarshalJSON(data []byte) error {
+	type plain DecisionQuestionReportTraining
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownDecisionQuestionReportTrainingFields)
+	if err != nil {
+		return err
+	}
+	*m = DecisionQuestionReportTraining(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// DecisionQuestionReportTrainingCurvesItem is generated from the OpenAPI schema.
+type DecisionQuestionReportTrainingCurvesItem struct {
+	Init   DecisionQuestionReportTrainingCurvesItemInit         `json:"init"`
+	LR     float64                                              `json:"lr"`
+	Epochs []DecisionQuestionReportTrainingCurvesItemEpochsItem `json:"epochs"`
+}
+
+// DecisionQuestionReportTrainingCurvesItemEpochsItem is generated from the OpenAPI schema.
+type DecisionQuestionReportTrainingCurvesItemEpochsItem struct {
+	Epoch         int      `json:"epoch"`
+	TrainLoss     *float64 `json:"train_loss"`
+	SelectionLoss *float64 `json:"selection_loss"`
+}
+
+// DecisionQuestionReportTrainingCurvesItemInit is an enumeration of allowed values.
+type DecisionQuestionReportTrainingCurvesItemInit string
+
+// Values of DecisionQuestionReportTrainingCurvesItemInit.
+const (
+	DecisionQuestionReportTrainingCurvesItemInitResidual DecisionQuestionReportTrainingCurvesItemInit = "residual"
+	DecisionQuestionReportTrainingCurvesItemInitCold     DecisionQuestionReportTrainingCurvesItemInit = "cold"
+)
+
+// DecisionQuestionReportTrainingInit is an enumeration of allowed values.
+type DecisionQuestionReportTrainingInit string
+
+// Values of DecisionQuestionReportTrainingInit.
+const (
+	DecisionQuestionReportTrainingInitResidual DecisionQuestionReportTrainingInit = "residual"
+	DecisionQuestionReportTrainingInitCold     DecisionQuestionReportTrainingInit = "cold"
+)
+
+// DecisionQuestionReportType is an enumeration of allowed values.
+type DecisionQuestionReportType string
+
+// Values of DecisionQuestionReportType.
+const (
+	DecisionQuestionReportTypeChoice DecisionQuestionReportType = "choice"
+	DecisionQuestionReportTypeNoul   DecisionQuestionReportType = "noul"
+	DecisionQuestionReportTypeScore  DecisionQuestionReportType = "score"
+)
+
+// DecisionReport What a decision run trained and how (run-report contract v1, docs/RUN_REPORTS.md). Written by: decision.
+type DecisionReport struct {
+	Version   float64                           `json:"version"`
+	Backbone  DecisionReportBackbone            `json:"backbone"`
+	Head      DecisionReportHead                `json:"head"`
+	Data      DecisionReportData                `json:"data"`
+	Questions map[string]DecisionQuestionReport `json:"questions"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownDecisionReportFields = map[string]bool{
+	"version":   true,
+	"backbone":  true,
+	"head":      true,
+	"data":      true,
+	"questions": true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m DecisionReport) MarshalJSON() ([]byte, error) {
+	type plain DecisionReport
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *DecisionReport) UnmarshalJSON(data []byte) error {
+	type plain DecisionReport
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownDecisionReportFields)
+	if err != nil {
+		return err
+	}
+	*m = DecisionReport(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// DecisionReportBackbone is generated from the OpenAPI schema.
+type DecisionReportBackbone struct {
+	Model           string  `json:"model"`
+	Revision        *string `json:"revision,omitempty"`
+	ServingRevision *string `json:"serving_revision,omitempty"`
+	Layer           *int    `json:"layer,omitempty"`
+	Frozen          bool    `json:"frozen"`
+	MaxSeqLen       *int    `json:"max_seq_len,omitempty"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownDecisionReportBackboneFields = map[string]bool{
+	"model":            true,
+	"revision":         true,
+	"serving_revision": true,
+	"layer":            true,
+	"frozen":           true,
+	"max_seq_len":      true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m DecisionReportBackbone) MarshalJSON() ([]byte, error) {
+	type plain DecisionReportBackbone
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *DecisionReportBackbone) UnmarshalJSON(data []byte) error {
+	type plain DecisionReportBackbone
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownDecisionReportBackboneFields)
+	if err != nil {
+		return err
+	}
+	*m = DecisionReportBackbone(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// DecisionReportData is generated from the OpenAPI schema.
+type DecisionReportData struct {
+	Records int            `json:"records"`
+	Skipped map[string]int `json:"skipped"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownDecisionReportDataFields = map[string]bool{
+	"records": true,
+	"skipped": true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m DecisionReportData) MarshalJSON() ([]byte, error) {
+	type plain DecisionReportData
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *DecisionReportData) UnmarshalJSON(data []byte) error {
+	type plain DecisionReportData
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownDecisionReportDataFields)
+	if err != nil {
+		return err
+	}
+	*m = DecisionReportData(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// DecisionReportHead is generated from the OpenAPI schema.
+type DecisionReportHead struct {
+	Kind string `json:"kind"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownDecisionReportHeadFields = map[string]bool{
+	"kind": true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m DecisionReportHead) MarshalJSON() ([]byte, error) {
+	type plain DecisionReportHead
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *DecisionReportHead) UnmarshalJSON(data []byte) error {
+	type plain DecisionReportHead
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownDecisionReportHeadFields)
+	if err != nil {
+		return err
+	}
+	*m = DecisionReportHead(p)
+	m.AdditionalProperties = extra
+	return nil
+}
 
 // DeleteEnvironmentResponse is generated from the OpenAPI schema.
 type DeleteEnvironmentResponse struct {
@@ -1185,6 +1517,16 @@ type EvalReport struct {
 	// RoutesAnyTraffic Written by: router.
 	RoutesAnyTraffic *bool                `json:"routes_any_traffic,omitempty"`
 	ParetoSummary    *RouterParetoSummary `json:"pareto_summary,omitempty"`
+	// SelectionEvalLoss Written by: router.
+	SelectionEvalLoss *float64 `json:"selection_eval_loss,omitempty"`
+	// ParetoCurve The quality-vs-cost frontier on the report fold (at most 25 points). Written by: router.
+	ParetoCurve []RouterParetoPoint `json:"pareto_curve,omitzero"`
+	// CandidateBreakdown Written by: router.
+	CandidateBreakdown map[string]RouterCandidateBreakdown `json:"candidate_breakdown,omitempty"`
+	// Baselines fallback (always the fallback model), router and oracle (the cheapest candidate keeping the fallback's score) on the report fold. Written by: router.
+	Baselines map[string]map[string]any `json:"baselines,omitempty"`
+	Router    *RouterReport             `json:"router,omitempty"`
+	Decision  *DecisionReport           `json:"decision,omitempty"`
 	// Ece Written by: decision.
 	Ece *float64 `json:"ece,omitempty"`
 	// Heads Written by: decision (one entry per question).
@@ -1274,6 +1616,12 @@ var knownEvalReportFields = map[string]bool{
 	"fallback_quality":       true,
 	"routes_any_traffic":     true,
 	"pareto_summary":         true,
+	"selection_eval_loss":    true,
+	"pareto_curve":           true,
+	"candidate_breakdown":    true,
+	"baselines":              true,
+	"router":                 true,
+	"decision":               true,
 	"ece":                    true,
 	"heads":                  true,
 	"recall_at_1":            true,
@@ -1500,6 +1848,12 @@ type EvalTrajectory struct {
 	FinishReason string           `json:"finish_reason"`
 	Policy       map[string]any   `json:"policy,omitempty"`
 	Error        *string          `json:"error,omitempty"`
+}
+
+// ExampleMessage is generated from the OpenAPI schema.
+type ExampleMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
 }
 
 // ExportResult is generated from the OpenAPI schema.
@@ -2206,6 +2560,33 @@ type ListRunEventsParams struct {
 	// Limit Page size (default 1000). Values above 5000 are clamped to 5000.
 	Limit *int
 }
+
+// ListRunExamplesParams holds the query and header parameters of ListRunExamples.
+type ListRunExamplesParams struct {
+	Limit  *int
+	Cursor *string
+	// Q Case-insensitive text in a message or the record id.
+	Q *string
+	// Filter Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only that question's answer counts.
+	Filter *ListRunExamplesParamsFilter
+	// Question Decision runs: only examples answering this question.
+	Question *string
+	// Class With `question`: only examples whose label is this option.
+	Class *string
+}
+
+// ListRunExamplesParamsFilter Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only that question's answer counts.
+type ListRunExamplesParamsFilter string
+
+// Values of ListRunExamplesParamsFilter.
+const (
+	ListRunExamplesParamsFilterDisagree      ListRunExamplesParamsFilter = "disagree"
+	ListRunExamplesParamsFilterCheap         ListRunExamplesParamsFilter = "cheap"
+	ListRunExamplesParamsFilterStrong        ListRunExamplesParamsFilter = "strong"
+	ListRunExamplesParamsFilterQualityLost   ListRunExamplesParamsFilter = "quality_lost"
+	ListRunExamplesParamsFilterWrong         ListRunExamplesParamsFilter = "wrong"
+	ListRunExamplesParamsFilterLowConfidence ListRunExamplesParamsFilter = "low_confidence"
+)
 
 // ListRunMetricsParams holds the query and header parameters of ListRunMetrics.
 type ListRunMetricsParams struct {
@@ -3386,12 +3767,122 @@ const (
 	RolloutSpecKindOffPolicy RolloutSpecKind = "off_policy"
 )
 
+// RouterCandidateBreakdown is generated from the OpenAPI schema.
+type RouterCandidateBreakdown struct {
+	RoutedShare       *float64 `json:"routed_share"`
+	RoutedCount       int      `json:"routed_count"`
+	MeanQuality       *float64 `json:"mean_quality"`
+	RoutedQuality     *float64 `json:"routed_quality"`
+	MeanCostUSD       *float64 `json:"mean_cost_usd"`
+	MeanPredictedProb *float64 `json:"mean_predicted_prob"`
+	Temperature       float64  `json:"temperature"`
+	Ece               *float64 `json:"ece"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownRouterCandidateBreakdownFields = map[string]bool{
+	"routed_share":        true,
+	"routed_count":        true,
+	"mean_quality":        true,
+	"routed_quality":      true,
+	"mean_cost_usd":       true,
+	"mean_predicted_prob": true,
+	"temperature":         true,
+	"ece":                 true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m RouterCandidateBreakdown) MarshalJSON() ([]byte, error) {
+	type plain RouterCandidateBreakdown
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *RouterCandidateBreakdown) UnmarshalJSON(data []byte) error {
+	type plain RouterCandidateBreakdown
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownRouterCandidateBreakdownFields)
+	if err != nil {
+		return err
+	}
+	*m = RouterCandidateBreakdown(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// RouterExample is generated from the OpenAPI schema.
+type RouterExample struct {
+	// Scores Each candidate's recorded score (the label); a candidate left out was not scored and was masked.
+	Scores map[string]float64 `json:"scores"`
+	// Probabilities Calibrated predicted success probability per candidate.
+	Probabilities map[string]float64 `json:"probabilities"`
+	// Pick The candidate the router picks at the run's threshold or lambda.
+	Pick string `json:"pick"`
+	// Oracle The cheapest candidate keeping the fallback's score (null unless every candidate was scored).
+	Oracle *string `json:"oracle"`
+	// QualityKept scores[pick] >= scores[fallback] (null when either is unscored).
+	QualityKept *bool `json:"quality_kept"`
+	// Cheaper The pick costs less than the fallback (null without prices).
+	Cheaper *bool `json:"cheaper"`
+}
+
 // RouterModelSummary is generated from the OpenAPI schema.
 type RouterModelSummary struct {
 	Records            int      `json:"records"`
 	Groups             int      `json:"groups"`
 	MeanScore          *float64 `json:"mean_score"`
 	MissingCostRecords int      `json:"missing_cost_records"`
+}
+
+// RouterParetoPoint is generated from the OpenAPI schema.
+type RouterParetoPoint struct {
+	Policy         *string            `json:"policy,omitempty"`
+	Lambda         *float64           `json:"lambda,omitempty"`
+	Threshold      *float64           `json:"threshold,omitempty"`
+	RoutedQuality  *float64           `json:"routed_quality"`
+	QualityDrop    *float64           `json:"quality_drop"`
+	OffloadRate    *float64           `json:"offload_rate"`
+	CostSavingsPct *float64           `json:"cost_savings_pct"`
+	RoutedShares   map[string]float64 `json:"routed_shares,omitempty"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownRouterParetoPointFields = map[string]bool{
+	"policy":           true,
+	"lambda":           true,
+	"threshold":        true,
+	"routed_quality":   true,
+	"quality_drop":     true,
+	"offload_rate":     true,
+	"cost_savings_pct": true,
+	"routed_shares":    true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m RouterParetoPoint) MarshalJSON() ([]byte, error) {
+	type plain RouterParetoPoint
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *RouterParetoPoint) UnmarshalJSON(data []byte) error {
+	type plain RouterParetoPoint
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownRouterParetoPointFields)
+	if err != nil {
+		return err
+	}
+	*m = RouterParetoPoint(p)
+	m.AdditionalProperties = extra
+	return nil
 }
 
 // RouterParetoSummary Router quality vs. cost on the held-out report fold, against the fallback model. Values are null when no report prompt was scored for every candidate.
@@ -3487,6 +3978,260 @@ type RouterPromptTokensSummaryTruncationSide string
 const (
 	RouterPromptTokensSummaryTruncationSideLeft RouterPromptTokensSummaryTruncationSide = "left"
 )
+
+// RouterReport What a router run trained and how (run-report contract v1, docs/RUN_REPORTS.md). Written by: router.
+type RouterReport struct {
+	Version     float64                  `json:"version"`
+	Backbone    RouterReportBackbone     `json:"backbone"`
+	Head        RouterReportHead         `json:"head"`
+	Data        RouterReportData         `json:"data"`
+	Training    RouterReportTraining     `json:"training"`
+	Calibration *RouterReportCalibration `json:"calibration"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownRouterReportFields = map[string]bool{
+	"version":     true,
+	"backbone":    true,
+	"head":        true,
+	"data":        true,
+	"training":    true,
+	"calibration": true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m RouterReport) MarshalJSON() ([]byte, error) {
+	type plain RouterReport
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *RouterReport) UnmarshalJSON(data []byte) error {
+	type plain RouterReport
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownRouterReportFields)
+	if err != nil {
+		return err
+	}
+	*m = RouterReport(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// RouterReportBackbone is generated from the OpenAPI schema.
+type RouterReportBackbone struct {
+	Model           string  `json:"model"`
+	Revision        *string `json:"revision,omitempty"`
+	ServingRevision *string `json:"serving_revision,omitempty"`
+	Layer           *int    `json:"layer,omitempty"`
+	Frozen          bool    `json:"frozen"`
+	MaxSeqLen       *int    `json:"max_seq_len,omitempty"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownRouterReportBackboneFields = map[string]bool{
+	"model":            true,
+	"revision":         true,
+	"serving_revision": true,
+	"layer":            true,
+	"frozen":           true,
+	"max_seq_len":      true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m RouterReportBackbone) MarshalJSON() ([]byte, error) {
+	type plain RouterReportBackbone
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *RouterReportBackbone) UnmarshalJSON(data []byte) error {
+	type plain RouterReportBackbone
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownRouterReportBackboneFields)
+	if err != nil {
+		return err
+	}
+	*m = RouterReportBackbone(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// RouterReportCalibration is generated from the OpenAPI schema.
+type RouterReportCalibration struct {
+	// All Reliability bins on the report fold: equal-width bins of predicted probability, with the mean observed outcome in each.
+	All        []RouterReportCalibrationAllItem                        `json:"all"`
+	Candidates map[string][]RouterReportCalibrationCandidatesValueItem `json:"candidates"`
+}
+
+// RouterReportCalibrationAllItem is generated from the OpenAPI schema.
+type RouterReportCalibrationAllItem struct {
+	Lo            float64  `json:"lo"`
+	Hi            float64  `json:"hi"`
+	Count         int      `json:"count"`
+	MeanPredicted *float64 `json:"mean_predicted"`
+	MeanObserved  *float64 `json:"mean_observed"`
+}
+
+// RouterReportCalibrationCandidatesValueItem is generated from the OpenAPI schema.
+type RouterReportCalibrationCandidatesValueItem struct {
+	Lo            float64  `json:"lo"`
+	Hi            float64  `json:"hi"`
+	Count         int      `json:"count"`
+	MeanPredicted *float64 `json:"mean_predicted"`
+	MeanObserved  *float64 `json:"mean_observed"`
+}
+
+// RouterReportData is generated from the OpenAPI schema.
+type RouterReportData struct {
+	Records int                     `json:"records"`
+	Prompts RouterReportDataPrompts `json:"prompts"`
+	// Skipped Records dropped by reason: no_prompt, unscored (no usable score), not_a_candidate (scores only for other models).
+	Skipped map[string]int `json:"skipped"`
+	// MaskedPairs (prompt, candidate) pairs without a score: masked out of the loss, not failures.
+	MaskedPairs           int `json:"masked_pairs"`
+	CompleteReportPrompts int `json:"complete_report_prompts"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownRouterReportDataFields = map[string]bool{
+	"records":                 true,
+	"prompts":                 true,
+	"skipped":                 true,
+	"masked_pairs":            true,
+	"complete_report_prompts": true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m RouterReportData) MarshalJSON() ([]byte, error) {
+	type plain RouterReportData
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *RouterReportData) UnmarshalJSON(data []byte) error {
+	type plain RouterReportData
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownRouterReportDataFields)
+	if err != nil {
+		return err
+	}
+	*m = RouterReportData(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// RouterReportDataPrompts is generated from the OpenAPI schema.
+type RouterReportDataPrompts struct {
+	Train     int `json:"train"`
+	Selection int `json:"selection"`
+	Report    int `json:"report"`
+}
+
+// RouterReportHead is generated from the OpenAPI schema.
+type RouterReportHead struct {
+	Kind string `json:"kind"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownRouterReportHeadFields = map[string]bool{
+	"kind": true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m RouterReportHead) MarshalJSON() ([]byte, error) {
+	type plain RouterReportHead
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *RouterReportHead) UnmarshalJSON(data []byte) error {
+	type plain RouterReportHead
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownRouterReportHeadFields)
+	if err != nil {
+		return err
+	}
+	*m = RouterReportHead(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// RouterReportTraining is generated from the OpenAPI schema.
+type RouterReportTraining struct {
+	LRGrid       []float64                        `json:"lr_grid"`
+	LR           *float64                         `json:"lr"`
+	BestEpoch    *int                             `json:"best_epoch"`
+	EpochsRun    int                              `json:"epochs_run"`
+	MaxEpochs    *int                             `json:"max_epochs,omitempty"`
+	Patience     *int                             `json:"patience,omitempty"`
+	EarlyStopped bool                             `json:"early_stopped"`
+	Curves       []RouterReportTrainingCurvesItem `json:"curves"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownRouterReportTrainingFields = map[string]bool{
+	"lr_grid":       true,
+	"lr":            true,
+	"best_epoch":    true,
+	"epochs_run":    true,
+	"max_epochs":    true,
+	"patience":      true,
+	"early_stopped": true,
+	"curves":        true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m RouterReportTraining) MarshalJSON() ([]byte, error) {
+	type plain RouterReportTraining
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *RouterReportTraining) UnmarshalJSON(data []byte) error {
+	type plain RouterReportTraining
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownRouterReportTrainingFields)
+	if err != nil {
+		return err
+	}
+	*m = RouterReportTraining(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// RouterReportTrainingCurvesItem is generated from the OpenAPI schema.
+type RouterReportTrainingCurvesItem struct {
+	LR     float64                                    `json:"lr"`
+	Epochs []RouterReportTrainingCurvesItemEpochsItem `json:"epochs"`
+}
+
+// RouterReportTrainingCurvesItemEpochsItem is generated from the OpenAPI schema.
+type RouterReportTrainingCurvesItemEpochsItem struct {
+	Epoch         int      `json:"epoch"`
+	TrainLoss     *float64 `json:"train_loss"`
+	SelectionLoss *float64 `json:"selection_loss"`
+}
 
 // RouterSessionSkew is generated from the OpenAPI schema.
 type RouterSessionSkew struct {
@@ -3655,6 +4400,40 @@ type RunEventsPage struct {
 	NextCursor *string `json:"next_cursor"`
 	// TailCursor Cursor after the newest event returned so far; pass it back as `cursor` to poll for later events.
 	TailCursor string `json:"tail_cursor"`
+}
+
+// RunExample One held-out example with the trained model's prediction (router and decision runs), bounded in size: long messages are shortened.
+type RunExample struct {
+	ID        string           `json:"id"`
+	RecordID  *string          `json:"record_id"`
+	SessionID *string          `json:"session_id,omitempty"`
+	Fold      RunExampleFold   `json:"fold"`
+	Messages  []ExampleMessage `json:"messages"`
+	// Truncated Messages were dropped or shortened to fit the bounds.
+	Truncated *bool            `json:"truncated,omitempty"`
+	Router    *RouterExample   `json:"router,omitempty"`
+	Decision  *DecisionExample `json:"decision,omitempty"`
+}
+
+// RunExampleFold is an enumeration of allowed values.
+type RunExampleFold string
+
+// Values of RunExampleFold.
+const (
+	RunExampleFoldReport    RunExampleFold = "report"
+	RunExampleFoldSelection RunExampleFold = "selection"
+)
+
+// RunExamplesPage is generated from the OpenAPI schema.
+type RunExamplesPage struct {
+	RunID string `json:"run_id"`
+	// Available Whether the run recorded examples: false for other recipes, unfinished runs and runs from before examples existed.
+	Available bool `json:"available"`
+	// Total Examples matching the filters (all pages).
+	Total int          `json:"total"`
+	Data  []RunExample `json:"data"`
+	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+	NextCursor *string `json:"next_cursor"`
 }
 
 // RunInterruption is generated from the OpenAPI schema.

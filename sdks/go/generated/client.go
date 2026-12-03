@@ -50,6 +50,9 @@ const ListRunCheckpointsLimitMax = 200
 // ListRunEventsLimitMax is the largest limit accepted by ListRunEvents (the server clamps larger values).
 const ListRunEventsLimitMax = 5000
 
+// ListRunExamplesLimitMax is the largest limit accepted by ListRunExamples (the server clamps larger values).
+const ListRunExamplesLimitMax = 500
+
 // ListRunMetricsLimitMax is the largest limit accepted by ListRunMetrics (the server clamps larger values).
 const ListRunMetricsLimitMax = 5000
 
@@ -1221,6 +1224,43 @@ func (c *Client) ListRunEventsStream(ctx context.Context, id string, params *Lis
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/runs/" + p0 + "/events", Query: q}
 	return c.T.DoSSE(ctx, spec, opts...)
+}
+
+// ListRunExamples calls GET /v1/runs/{id}/examples.
+//
+// Held-out examples with the trained model's predictions.
+func (c *Client) ListRunExamples(ctx context.Context, id string, params *ListRunExamplesParams, opts ...RequestOption) (*RunExamplesPage, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if params != nil {
+		if params.Limit != nil {
+			q.Add("limit", FormatScalar(*params.Limit))
+		}
+		if params.Cursor != nil {
+			q.Add("cursor", FormatScalar(*params.Cursor))
+		}
+		if params.Q != nil {
+			q.Add("q", FormatScalar(*params.Q))
+		}
+		if params.Filter != nil {
+			q.Add("filter", FormatScalar(*params.Filter))
+		}
+		if params.Question != nil {
+			q.Add("question", FormatScalar(*params.Question))
+		}
+		if params.Class != nil {
+			q.Add("class", FormatScalar(*params.Class))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/runs/" + p0 + "/examples", Query: q}
+	var out RunExamplesPage
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // ListRunMetrics calls GET /v1/runs/{id}/metrics.

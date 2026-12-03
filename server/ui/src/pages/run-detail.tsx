@@ -4,6 +4,7 @@ import type { Artifact, Checkpoint, Run } from "@sdk/generated/models.js";
 
 import { ChartCard, LineChart, smooth } from "../components/chart.js";
 import { CheckpointEditor } from "../components/checkpoint-editor.js";
+import { ModelRunView } from "../components/run-report.js";
 import { IconChevron, IconDownload, IconEdit, IconPlay, IconPlayground, IconRuns as IconChart, IconStop } from "../components/icons.js";
 import { Badge, Banner, Card, Command, Confirm, CopyButton, CopyLinkButton, DetailSkeleton, Empty, ErrorBanner, Kv, LoadMore, Meter, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
 import { CODEC, convertKeys, errorMessage, isTerminalRun, useApi, type RunPhase } from "../lib/api.js";
@@ -11,6 +12,7 @@ import { evalLossOf, foldCheckpoints, PHASE_LABEL, REASON_LABEL, type RunStreamS
 import { ago, bytes, compact, dateTime, duration, int, num, plural, time, toYaml, usd } from "../lib/format.js";
 import { useNow, usePagedList, useResource, useTitle } from "../lib/hooks.js";
 import { renderReport } from "../lib/report.js";
+import { modelShapeOf } from "../lib/run-report.js";
 import { Link } from "../lib/router.js";
 import { useRunStream } from "../lib/stream.js";
 
@@ -42,6 +44,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
   }
 
   const active = !isTerminalRun(run);
+  const shape = modelShapeOf(run);
   const started = Date.parse(run.createdAt);
   const ended = run.finishedAt ? Date.parse(run.finishedAt) : now;
 
@@ -105,27 +108,20 @@ export const RunDetailPage = ({ id }: { id: string }) => {
       {streamError ? <Banner tone="warn">Live updates stopped: {errorMessage(streamError)}</Banner> : null}
 
       <Lifecycle run={run} stream={stream} now={now} />
-      <RunStats run={run} stream={stream} />
-      {stream.series.step.length > 0 ? (
-        <Charts run={run} stream={stream} />
+      {shape ? (
+        <>
+          <ModelRunView run={run} shape={shape} />
+          <div className="split">
+            <div className="stack">
+              {run.artifactId && <ArtifactCard id={run.artifactId} />}
+              <ConfigCard run={run} />
+            </div>
+            <Timeline items={stream.timeline} />
+          </div>
+        </>
       ) : (
-        <Card title="Metrics">
-          <Empty title={active ? "Waiting for the first step" : "No metrics were recorded"} icon={<IconChart />}>
-            {active ? "Loss, learning rate, throughput and cost charts appear once training starts." : "This run ended before its first training step."}
-          </Empty>
-        </Card>
+        <GeneralRunBody run={run} stream={stream} active={active} onPromoted={polled.reload} />
       )}
-
-      <Checkpoints run={run} checkpointEvents={stream.timeline.filter((t) => t.kind === "checkpoint").length} onPromoted={polled.reload} />
-
-      <div className="split">
-        <div className="stack">
-          {run.evalReport && <EvalReportCard run={run} />}
-          {run.artifactId && <ArtifactCard id={run.artifactId} />}
-          <ConfigCard run={run} />
-        </div>
-        <Timeline items={stream.timeline} />
-      </div>
 
       {dialog === "cancel" && (
         <Confirm
@@ -144,6 +140,33 @@ export const RunDetailPage = ({ id }: { id: string }) => {
     </div>
   );
 };
+
+/** Every other recipe's page body: step metrics, checkpoints, the eval report. */
+const GeneralRunBody = ({ run, stream, active, onPromoted }: { run: Run; stream: RunStreamState; active: boolean; onPromoted: () => void }) => (
+  <>
+    <RunStats run={run} stream={stream} />
+    {stream.series.step.length > 0 ? (
+      <Charts run={run} stream={stream} />
+    ) : (
+      <Card title="Metrics">
+        <Empty title={active ? "Waiting for the first step" : "No metrics were recorded"} icon={<IconChart />}>
+          {active ? "Loss, learning rate, throughput and cost charts appear once training starts." : "This run ended before its first training step."}
+        </Empty>
+      </Card>
+    )}
+
+    <Checkpoints run={run} checkpointEvents={stream.timeline.filter((t) => t.kind === "checkpoint").length} onPromoted={onPromoted} />
+
+    <div className="split">
+      <div className="stack">
+        {run.evalReport && <EvalReportCard run={run} />}
+        {run.artifactId && <ArtifactCard id={run.artifactId} />}
+        <ConfigCard run={run} />
+      </div>
+      <Timeline items={stream.timeline} />
+    </div>
+  </>
+);
 
 /** Live, reconnecting (the stream dropped and is retrying), or offline (it gave up). */
 const LiveLed = ({ error, connected }: { error: unknown; connected: boolean }) => {

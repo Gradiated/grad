@@ -8,7 +8,7 @@ import {
   nullable,
   Sha256HexSchema,
 } from "./common.js";
-import { EvalReportSchema } from "./eval-report.js";
+import { CompletionEvalReportSchema } from "./eval-report.js";
 import {
   EvalModeSchema,
   EvalRubricItemSchema,
@@ -664,7 +664,11 @@ export const CompleteJobRequestSchema = z
     upload_id: z.string().min(1).max(160).optional(),
     format: ArtifactFormatSchema.optional(),
     manifest: z.record(z.string(), z.unknown()).default({}),
-    eval_report: nullable(EvalReportSchema).optional(),
+    eval_report: nullable(CompletionEvalReportSchema).optional(),
+    examples: z.array(z.unknown()).optional().openapi({
+      description:
+        "Completed router and decision runs: held-out examples with predictions (RunExample, bounded; docs/RUN_REPORTS.md), served by GET /v1/runs/{id}/examples. Examples that don't match or exceed the bounds are dropped with a warning; they never fail the run.",
+    }),
     tokens_processed: z.number().int().min(0).default(0),
     error: z.string().max(4000).optional(),
     error_code: z
