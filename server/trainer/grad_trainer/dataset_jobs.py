@@ -95,8 +95,10 @@ def run_fold(
     inputs.mkdir(parents=True, exist_ok=True)
     outputs.mkdir(parents=True, exist_ok=True)
     # The delta and parts (bounded by the delta cap) come first; a major fold then takes the
-    # base one input bucket at a time: download, write, upload, delete. Disk holds the delta
-    # plus one bucket's input and output, never the whole base.
+    # base one input bucket at a time: download, write, upload, delete. Disk holds the changes
+    # plus one input bucket and its output, never the whole base. A split partitions that
+    # bucket into its children's files, deleting each base file once read: about one copy of
+    # the bucket (plus at most one base file) at a time.
     base_refs = list(spec.get("base") or [])
     delta = _fetch(list(spec.get("delta") or []), inputs, download)
     parts = _fetch(list(spec.get("parts") or []), inputs, download)
@@ -132,9 +134,8 @@ def run_fold(
     try:
         # One pass puts every change row in its output bucket's file: each input is read once,
         # and each bucket's merge reads only its own rows (not every input once per bucket).
-        by_bucket = dataset_sql.partition_by_bucket(changes, bits, inputs / "changes")
-        for f in [*delta, *parts]:
-            Path(f["path"]).unlink(missing_ok=True)
+        # Each input is deleted once read, so the disk holds about one copy of the changes.
+        by_bucket = dataset_sql.partition_by_bucket(changes, bits, inputs / "changes", consume=True, should_stop=should_stop)
 
         def plan_of(bucket: int, base_files: list[str]) -> dataset_sql.Plan:
             base_at = [[] for _ in range(1 << bits)]
@@ -189,9 +190,7 @@ def run_fold(
                 paths = [f["path"] for f in local]
                 if bits > bits_in and paths:
                     # A split: the parent's base into its children's files, in one pass too.
-                    split = dataset_sql.partition_by_bucket(paths, bits, held / "split", ranked=False)
-                    for p in paths:
-                        Path(p).unlink(missing_ok=True)
+                    split = dataset_sql.partition_by_bucket(paths, bits, held / "split", ranked=False, consume=True, should_stop=should_stop)
                     base_of = split
                 else:
                     base_of = {parent: paths}
@@ -540,16 +539,23 @@ class _GzipPipe:
         self._thread.start()
 
     def _run(self) -> None:
+        ended = False
         try:
             while (data := self._queue.get()) is not None:
-                if self._error is None:
-                    self._file.write(data)
-        except BaseException as exc:  # noqa: BLE001 - raised again on the caller's thread
-            self._error = exc
-            while self._queue.get() is not None:  # drain, so the producer never blocks
-                pass
-        finally:
+                self._file.write(data)
+            ended = True
+            # Inside the try: the close flushes the last block and writes the gzip trailer, and
+            # its error (a full disk) must fail the export, not leave a truncated file.
             self._file.close()
+        except BaseException as exc:  # noqa: BLE001 - raised again on the caller's thread
+            if self._error is None:
+                self._error = exc
+            try:
+                self._file.close()
+            except BaseException:  # noqa: BLE001, S110 - the first error is the one raised
+                pass
+            while not ended:  # drain, so the producer never blocks
+                ended = self._queue.get() is None
 
     def write(self, data: bytes) -> None:
         if self._error is not None:

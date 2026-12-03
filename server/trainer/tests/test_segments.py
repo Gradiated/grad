@@ -238,7 +238,7 @@ if __name__ == "__main__":
 
 
 class MergedDatasetTest(unittest.TestCase):
-    @unittest.skipUnless(sys.platform == "linux", "ru_maxrss in KB")
+    @unittest.skipUnless(Path("/proc/self/status").is_file(), "needs /proc")
     def test_a_load_keeps_the_split_keys_not_the_rows(self) -> None:
         """DuckDB's Arrow batches live as long as any column of them: keeping a view of the
         keys kept every row (10M records held 29.6 GB). In a fresh process, a load of 750 MB
@@ -247,14 +247,14 @@ class MergedDatasetTest(unittest.TestCase):
         import sys
 
         probe = """
-import resource, sys
+import sys
 from pathlib import Path
 from unittest import mock
 import duckdb
 from grad_trainer import dataset_sql, records
 
-def peak():
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10
+def peak():  # this process's own high-water mark (ru_maxrss carries the parent's over exec)
+    return int(next(l for l in open("/proc/self/status") if l.startswith("VmHWM")).split()[1]) << 10
 
 def rows(*_a, **_kw):
     con = duckdb.connect()

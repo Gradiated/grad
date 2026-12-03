@@ -7,6 +7,7 @@ import os
 import random
 import threading
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -363,6 +364,87 @@ class PartitionTest(unittest.TestCase):
                 self.assertEqual(total, sum(pq.ParquetFile(p).metadata.num_rows for p in inputs))
             self.assertEqual(dataset_sql.partition_by_bucket([], 2, root / "none"), {})
 
+    def _inputs(self, root: Path, sizes: list[int]) -> list[str]:
+        rng = random.Random(3)
+        paths = []
+        for k, n in enumerate(sizes):
+            path = root / f"in-{k}.parquet"
+            segments.encode_records(_random_records(rng, n, 300) if n else [], path)
+            paths.append(str(path))
+        return paths
+
+    def test_inputs_are_deleted_once_read_and_empty_ones_make_no_files(self) -> None:
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = self._inputs(root, [200, 0, 200, 200])
+            left: list[list[str]] = []
+            real = pq.ParquetFile
+
+            def opening(path: Any, *a: Any, **kw: Any) -> Any:
+                left.append([p for p in inputs if Path(p).exists()])
+                return real(path, *a, **kw)
+
+            with mock.patch.object(pq, "ParquetFile", opening):
+                out = dataset_sql.partition_by_bucket(inputs, 2, root / "out", workers=1, consume=True)
+            # Each open sees the earlier inputs gone: the disk never holds them all plus copies.
+            self.assertEqual(left, [inputs, inputs[1:], inputs[2:], inputs[3:]])
+            self.assertFalse(any(Path(p).exists() for p in inputs))
+            self.assertEqual(sum(pq.ParquetFile(p).metadata.num_rows for ps in out.values() for p in ps), 600)
+            # A zero-row part alone makes no bucket file.
+            (root / "e").mkdir()
+            self.assertEqual(dataset_sql.partition_by_bucket(self._inputs(root / "e", [0]), 0, root / "none"), {})
+
+    def test_a_stop_is_checked_between_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = self._inputs(root, [50, 50, 50])
+            calls = iter([False, True])
+            with self.assertRaises(InterruptedError):
+                dataset_sql.partition_by_bucket(inputs, 2, root / "out", workers=1, should_stop=lambda: next(calls))
+
+    def test_batches_are_sized_by_bytes(self) -> None:
+        self.assertEqual(dataset_sql._batch_rows(200), 16384)
+        self.assertEqual(dataset_sql._batch_rows(32 << 10), 256)
+        self.assertEqual(dataset_sql._batch_rows(4 << 20), 64)
+        gb = 1 << 30
+        with mock.patch.dict(os.environ, {"GRAD_DATASET_PARTITION_THREADS": ""}), mock.patch.object(dataset_sql.limits, "cpus", return_value=8.0):
+            with mock.patch.object(dataset_sql.limits, "available_memory", return_value=2 * gb):
+                narrow = dataset_sql.partition_workers(100, 6, 2 << 10)
+                wide = dataset_sql.partition_workers(100, 6, 1 << 20)
+            self.assertGreaterEqual(narrow, wide)
+            self.assertEqual(wide, 1, "1 MB rows: 64-row batches and a row per bucket fill a 2 GB pool's quarter")
+
+    @unittest.skipUnless(Path("/proc/self/status").is_file(), "needs /proc")
+    def test_wide_rows_partition_in_bounded_memory(self) -> None:
+        """32 KB rows (agent traces): 5,000 of them (160 MB) in one input. At a fixed 16k-row
+        batch the pass decoded the whole input at once, several times over (575 MB here; a 2 GiB
+        fold was killed). Batches of about 8 MB keep it to a row group and a few buffers."""
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "wide.parquet"
+            records = [{"id": f"w{i}", "prompt": os.urandom(16 << 10).hex()} for i in range(5000)]
+            segments.encode_records(records, path)
+            del records
+            probe = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "from grad_trainer import dataset_sql\n"
+                "hwm = lambda: int(next(l for l in open('/proc/self/status') if l.startswith('VmHWM')).split()[1])\n"
+                "before = hwm()\n"
+                "out = dataset_sql.partition_by_bucket([sys.argv[1]], 2, Path(sys.argv[2]), workers=1)\n"
+                "assert len(out) == 4, len(out)\n"
+                "print((hwm() - before) >> 10)\n"
+            )
+            env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH", "")])}
+            done = subprocess.run([sys.executable, "-c", probe, str(path), str(root / "out")], env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+            grew = int(done.stdout.split()[-1])
+            self.assertLess(grew, 400, f"peak grew {grew} MB partitioning 160 MB of wide rows")
+
 
 class FilterExportTest(FoldTest):
     """Filter and export jobs over a folded version (a base and a delta)."""
@@ -439,6 +521,16 @@ class FilterExportTest(FoldTest):
                 got = [segments.row_to_record(r, admitted=True) for r in table.to_pylist()]
                 self.assertEqual({r["id"]: r for r in got}, merged)
 
+
+    def test_a_jsonl_exports_close_error_reaches_the_job(self) -> None:
+        """The close writes the last block and the gzip trailer: its error (a full disk) fails
+        the export instead of uploading a truncated file as complete."""
+        pipe = dataset_jobs._GzipPipe(self.dir / "y.jsonl.gz")
+        pipe.write(b"{}\n")
+        with mock.patch.object(pipe._file, "close", side_effect=OSError("No space left on device")):
+            with self.assertRaises(OSError):
+                pipe.close()
+        pipe.abort()
 
     def test_a_jsonl_exports_compression_error_reaches_the_job(self) -> None:
         """The gzip thread's error (a full disk) fails the export, and nothing hangs."""

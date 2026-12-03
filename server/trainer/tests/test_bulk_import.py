@@ -158,8 +158,10 @@ class BulkImportTest(unittest.TestCase):
         gb = 1 << 30
         with mock.patch.dict(os.environ, {"GRAD_DATASET_PARTITION_THREADS": ""}), mock.patch.object(limits, "cpus", return_value=16.0):
             with mock.patch.object(limits, "available_memory", return_value=2 * gb):
-                # A quarter of 2 GB over (64 MB + 64 buckets x 2 MB) per thread.
-                self.assertEqual(dataset_sql.partition_workers(100, 6), 2)
+                # A quarter of 2 GB over ~290 MB per thread (8 MB batches, a 64 MB row group,
+                # 64 buckets x ~3 MB of buffer and writer): one thread. 4 buckets (~108 MB): four.
+                self.assertEqual(dataset_sql.partition_workers(100, 6), 1)
+                self.assertEqual(dataset_sql.partition_workers(100, 2), 4)
             with mock.patch.object(limits, "available_memory", return_value=64 * gb):
                 self.assertEqual(dataset_sql.partition_workers(100, 6), 8, "at most 8")
                 self.assertEqual(dataset_sql.partition_workers(3, 6), 3, "at most one per input")
