@@ -383,6 +383,53 @@ describe("dataset storage (Parquet segments)", () => {
     ]);
   });
 
+  it("reads the head a fold made ready between the read's two looks", async () => {
+    // The read loads the dataset (head pending), then asks whether a fold is
+    // running. A fold that finishes in between is neither running nor in the
+    // first snapshot: the read must look at the row again, not serve the
+    // version before (sources.test.ts hit this on fast CI runners).
+    await t.close();
+    vi.stubEnv("GRAD_DATASET_PUSH_WAIT_SECONDS", "0");
+    t = await makeTestApp({ foldWorker: false });
+    const foldAll = async (datasetId: string, version: number) => {
+      const worker = startFoldWorker({
+        request: t.request,
+        token: TRAINER_KEY,
+        queued: () => t.deps.store.datasetJobs.anyQueued(),
+      });
+      await t.services.datasetJobs.waitReady(datasetId, version, 10_000);
+      await worker.stop();
+    };
+    const first = await t.json<{ id: string }>("/v1/datasets/race/records", {
+      body: { records: sftRecords(2, "a") },
+    });
+    await foldAll(first.body.id, 1);
+    // Version 2: committed, its fold queued, no worker running it yet.
+    const second = await t.json<{ version: number; ready_version: number }>(
+      "/v1/datasets/race/records",
+      { body: { records: sftRecords(2, "b") } },
+    );
+    expect(second.body).toMatchObject({ version: 2, ready_version: 1 });
+
+    // The fold runs to the end exactly between the read's two looks.
+    const jobs = t.deps.store.datasetJobs;
+    const activeFold = jobs.activeFold.bind(jobs);
+    const spy = vi
+      .spyOn(jobs, "activeFold")
+      .mockImplementationOnce(async (datasetId: string) => {
+        await foldAll(datasetId, 2);
+        return activeFold(datasetId);
+      });
+    const read = await t.json<{
+      total: number;
+      data: Array<{ id: string }>;
+    }>("/v1/datasets/race/records?limit=10");
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(read.status).toBe(200);
+    expect(read.body.total).toBe(4);
+    expect(read.body.data).toHaveLength(4);
+  });
+
   it("heals a rolling upgrade: old pods' parts are legacy, their versions fold", async () => {
     // A part an older pod writes names no format: it lands as legacy JSONL and converts.
     const [column] = await sql(
