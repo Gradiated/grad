@@ -187,6 +187,15 @@ class WorkerProtocolTests(unittest.TestCase):
         # The server gets the bundle's own manifest, file map included.
         self.assertEqual(complete["manifest"], manifest)
 
+    def test_completed_run_sends_its_examples_and_a_cancelled_one_does_not(self) -> None:
+        example = {"id": "e0", "record_id": "r1", "session_id": None, "fold": "report", "messages": [], "truncated": False, "router": None, "decision": None}
+        for status, sent in (("completed", [example]), ("cancelled", None)):
+            with self.subTest(status=status):
+                srv = self.server(jobs=[train_job()])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.worker(srv, StubRunner(status=status, examples=[example])).run_once()
+                self.assertEqual(srv.bodies("complete")[0].get("examples"), sent)
+
     def test_bundle_that_breaks_its_format_spec_fails_the_job(self) -> None:
         srv = self.server(jobs=[train_job()])
         self.worker(srv, StubRunner(checkpoint_at=None, manifest={"kind": "final"})).run_once()

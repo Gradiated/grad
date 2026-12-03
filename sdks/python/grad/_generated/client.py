@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from .._transport import Transport
 
-__all__ = ["GeneratedApiClient", "GradApiError", "LIST_API_KEYS_LIMIT_MAX", "LIST_ARTIFACTS_LIMIT_MAX", "LIST_ARTIFACT_IMPORTS_LIMIT_MAX", "LIST_DATASETS_LIMIT_MAX", "LIST_DATASET_RECORDS_LIMIT_MAX", "LIST_ENVIRONMENTS_LIMIT_MAX", "LIST_EVALS_LIMIT_MAX", "LIST_EVAL_FAILURES_LIMIT_MAX", "LIST_EVAL_OUTPUTS_LIMIT_MAX", "LIST_EVAL_RESULTS_LIMIT_MAX", "LIST_IMPORTS_LIMIT_MAX", "LIST_INTEGRATIONS_LIMIT_MAX", "LIST_RUNS_LIMIT_MAX", "LIST_RUN_CHECKPOINTS_LIMIT_MAX", "LIST_RUN_EVENTS_LIMIT_MAX", "LIST_RUN_METRICS_LIMIT_MAX", "LIST_RUN_METRICS_MAX_POINTS_MAX", "LIST_SOURCES_LIMIT_MAX", "LIST_TRAINERS_LIMIT_MAX", "LIST_TRAINER_OPS_LIMIT_MAX", "LIST_USAGE_LIMIT_MAX", "OPERATIONS", "SCHEMA_ENUMS", "SCHEMA_FIELDS"]
+__all__ = ["GeneratedApiClient", "GradApiError", "LIST_API_KEYS_LIMIT_MAX", "LIST_ARTIFACTS_LIMIT_MAX", "LIST_ARTIFACT_IMPORTS_LIMIT_MAX", "LIST_DATASETS_LIMIT_MAX", "LIST_DATASET_RECORDS_LIMIT_MAX", "LIST_ENVIRONMENTS_LIMIT_MAX", "LIST_EVALS_LIMIT_MAX", "LIST_EVAL_FAILURES_LIMIT_MAX", "LIST_EVAL_OUTPUTS_LIMIT_MAX", "LIST_EVAL_RESULTS_LIMIT_MAX", "LIST_IMPORTS_LIMIT_MAX", "LIST_INTEGRATIONS_LIMIT_MAX", "LIST_RUNS_LIMIT_MAX", "LIST_RUN_CHECKPOINTS_LIMIT_MAX", "LIST_RUN_EVENTS_LIMIT_MAX", "LIST_RUN_EXAMPLES_LIMIT_MAX", "LIST_RUN_METRICS_LIMIT_MAX", "LIST_RUN_METRICS_MAX_POINTS_MAX", "LIST_SOURCES_LIMIT_MAX", "LIST_TRAINERS_LIMIT_MAX", "LIST_TRAINER_OPS_LIMIT_MAX", "LIST_USAGE_LIMIT_MAX", "OPERATIONS", "SCHEMA_ENUMS", "SCHEMA_FIELDS"]
 
 AdapterSpec: TypeAlias = "dict[str, Any]"
 
@@ -277,7 +277,8 @@ CompleteTrainerJobRequest = TypedDict(
         "upload_id": "NotRequired[str]",
         "format": "NotRequired[ArtifactFormat]",
         "manifest": "NotRequired[dict[str, Any]]",
-        "eval_report": "NotRequired[EvalReport | None]",
+        "eval_report": "NotRequired[CompletionEvalReport | None]",
+        "examples": "NotRequired[list[Any]]",
         "tokens_processed": "NotRequired[int]",
         "error": "NotRequired[str]",
         "error_code": "NotRequired[Literal['invalid_artifact', 'source_unavailable']]",
@@ -315,6 +316,8 @@ CompletedEvent = TypedDict(
         "run": "Run",
     },
 )
+
+CompletionEvalReport: TypeAlias = "EvalReport"
 
 CreateApiKeyRequest = TypedDict(
     "CreateApiKeyRequest",
@@ -547,6 +550,26 @@ DatasetRecordsPage = TypedDict(
 
 Datum: TypeAlias = "dict[str, Any]"
 
+DecisionAnswer = TypedDict(
+    "DecisionAnswer",
+    {
+        "gold": "str | float | bool",
+        "gold_soft": "NotRequired[float]",
+        "predicted": "str | float | bool",
+        "probabilities": "dict[str, float]",
+        "confidence": "float",
+        "expected": "NotRequired[float]",
+        "correct": "bool",
+    },
+)
+
+DecisionExample = TypedDict(
+    "DecisionExample",
+    {
+        "answers": "dict[str, DecisionAnswer]",
+    },
+)
+
 DecisionHeadReport = TypedDict(
     "DecisionHeadReport",
     {
@@ -560,6 +583,31 @@ DecisionHeadReport = TypedDict(
         "macro_f1": "NotRequired[float | None]",
         "per_option": "NotRequired[dict[str, dict[str, Any]]]",
         "confusion_matrix": "NotRequired[dict[str, Any]]",
+    },
+)
+
+DecisionQuestionReport = TypedDict(
+    "DecisionQuestionReport",
+    {
+        "type": "Literal['choice', 'noul', 'score']",
+        "text": "str | None",
+        "options": "list[str]",
+        "option_text": "NotRequired[dict[str, str]]",
+        "examples": "dict[str, Any]",
+        "labels": "dict[str, Any]",
+        "training": "dict[str, Any] | None",
+        "calibration": "list[dict[str, Any]] | None",
+    },
+)
+
+DecisionReport = TypedDict(
+    "DecisionReport",
+    {
+        "version": "Literal[1]",
+        "backbone": "dict[str, Any]",
+        "head": "dict[str, Any]",
+        "data": "dict[str, Any]",
+        "questions": "dict[str, DecisionQuestionReport]",
     },
 )
 
@@ -735,6 +783,12 @@ EvalReport = TypedDict(
         "fallback_quality": "NotRequired[float | None]",
         "routes_any_traffic": "NotRequired[bool]",
         "pareto_summary": "NotRequired[RouterParetoSummary]",
+        "selection_eval_loss": "NotRequired[float | None]",
+        "pareto_curve": "NotRequired[list[RouterParetoPoint]]",
+        "candidate_breakdown": "NotRequired[dict[str, RouterCandidateBreakdown]]",
+        "baselines": "NotRequired[dict[str, dict[str, Any]] | None]",
+        "router": "NotRequired[RouterReport]",
+        "decision": "NotRequired[DecisionReport]",
         "ece": "NotRequired[float | None]",
         "heads": "NotRequired[dict[str, DecisionHeadReport | None]]",
         "recall_at_1": "NotRequired[float | None]",
@@ -835,6 +889,14 @@ EvalTrajectory = TypedDict(
         "finish_reason": "str",
         "policy": "NotRequired[dict[str, Any]]",
         "error": "NotRequired[str | None]",
+    },
+)
+
+ExampleMessage = TypedDict(
+    "ExampleMessage",
+    {
+        "role": "str",
+        "content": "str",
     },
 )
 
@@ -1641,6 +1703,32 @@ RetrievalMetrics = TypedDict(
 
 RolloutSpec: TypeAlias = "dict[str, Any]"
 
+RouterCandidateBreakdown = TypedDict(
+    "RouterCandidateBreakdown",
+    {
+        "routed_share": "float | None",
+        "routed_count": "int",
+        "mean_quality": "float | None",
+        "routed_quality": "float | None",
+        "mean_cost_usd": "float | None",
+        "mean_predicted_prob": "float | None",
+        "temperature": "float",
+        "ece": "float | None",
+    },
+)
+
+RouterExample = TypedDict(
+    "RouterExample",
+    {
+        "scores": "dict[str, float]",
+        "probabilities": "dict[str, float]",
+        "pick": "str",
+        "oracle": "str | None",
+        "quality_kept": "bool | None",
+        "cheaper": "bool | None",
+    },
+)
+
 RouterModelSummary = TypedDict(
     "RouterModelSummary",
     {
@@ -1648,6 +1736,20 @@ RouterModelSummary = TypedDict(
         "groups": "int",
         "mean_score": "float | None",
         "missing_cost_records": "int",
+    },
+)
+
+RouterParetoPoint = TypedDict(
+    "RouterParetoPoint",
+    {
+        "policy": "NotRequired[str]",
+        "lambda": "NotRequired[float | None]",
+        "threshold": "NotRequired[float | None]",
+        "routed_quality": "float | None",
+        "quality_drop": "float | None",
+        "offload_rate": "float | None",
+        "cost_savings_pct": "float | None",
+        "routed_shares": "NotRequired[dict[str, float]]",
     },
 )
 
@@ -1694,6 +1796,18 @@ RouterPromptTokensSummary = TypedDict(
         "max_seq_len": "int",
         "truncation_side": "Literal['left']",
         "estimation_method": "Literal['chars_div_4']",
+    },
+)
+
+RouterReport = TypedDict(
+    "RouterReport",
+    {
+        "version": "Literal[1]",
+        "backbone": "dict[str, Any]",
+        "head": "dict[str, Any]",
+        "data": "dict[str, Any]",
+        "training": "dict[str, Any]",
+        "calibration": "dict[str, Any] | None",
     },
 )
 
@@ -1774,6 +1888,31 @@ RunEventsPage = TypedDict(
         "data": "list[RunEvent]",
         "next_cursor": "str | None",
         "tail_cursor": "str",
+    },
+)
+
+RunExample = TypedDict(
+    "RunExample",
+    {
+        "id": "str",
+        "record_id": "str | None",
+        "session_id": "NotRequired[str | None]",
+        "fold": "Literal['report', 'selection']",
+        "messages": "list[ExampleMessage]",
+        "truncated": "NotRequired[bool]",
+        "router": "NotRequired[RouterExample]",
+        "decision": "NotRequired[DecisionExample]",
+    },
+)
+
+RunExamplesPage = TypedDict(
+    "RunExamplesPage",
+    {
+        "run_id": "str",
+        "available": "bool",
+        "total": "int",
+        "data": "list[RunExample]",
+        "next_cursor": "str | None",
     },
 )
 
@@ -2977,7 +3116,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ClearTrainerSessionsResponse": frozenset({"cleared"}),
     "ClientEvalOutputInput": frozenset({"error", "expected_output", "input", "model", "output", "record", "sample_index", "scores", "task_id", "task_index", "trajectory", "usage"}),
     "CloseTrainerRequest": frozenset({"abort"}),
-    "CompleteTrainerJobRequest": frozenset({"attempt", "dataset_result", "error", "error_code", "eval_report", "fold", "format", "import_summary", "manifest", "reason", "status", "stop_reason", "tokens_processed", "upload_id", "worker_id"}),
+    "CompleteTrainerJobRequest": frozenset({"attempt", "dataset_result", "error", "error_code", "eval_report", "examples", "fold", "format", "import_summary", "manifest", "reason", "status", "stop_reason", "tokens_processed", "upload_id", "worker_id"}),
     "CompleteTrainerJobResponse": frozenset({"artifact", "artifact_import", "eval", "import", "job_id", "kind", "run", "status", "trainer"}),
     "CompletedEvent": frozenset({"attempt", "run", "run_id", "seq", "status", "timestamp", "type"}),
     "CreateApiKeyRequest": frozenset({"name", "scopes"}),
@@ -2999,7 +3138,11 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "DatasetReadPlan": frozenset({"base", "bucket_bits", "deltas", "format", "record_count", "version"}),
     "DatasetRecord": frozenset({"chosen", "completion", "expected_output", "group_id", "id", "input", "messages", "metadata", "metrics", "negatives", "output", "positive", "prompt", "query", "questions", "rejected", "role", "schema", "scores", "session_id", "source", "state", "timestamp", "tools"}),
     "DatasetRecordsPage": frozenset({"data", "dataset", "next_cursor", "total", "version"}),
+    "DecisionAnswer": frozenset({"confidence", "correct", "expected", "gold", "gold_soft", "predicted", "probabilities"}),
+    "DecisionExample": frozenset({"answers"}),
     "DecisionHeadReport": frozenset({"accuracy", "brier", "confusion_matrix", "ece", "examples", "macro_f1", "mae", "per_option", "temperature", "type"}),
+    "DecisionQuestionReport": frozenset({"calibration", "examples", "labels", "option_text", "options", "text", "training", "type"}),
+    "DecisionReport": frozenset({"backbone", "data", "head", "questions", "version"}),
     "DeleteEnvironmentResponse": frozenset({"deleted", "id"}),
     "DroLoss": frozenset({"beta", "scale", "type"}),
     "Environment": frozenset({"bundle_bytes", "bundle_sha256", "bundle_url", "created_at", "default_spec", "format", "id", "name", "requires_compose", "task_count", "tasks_meta", "version", "workspace_id"}),
@@ -3010,11 +3153,12 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "EvalGateResult": frozenset({"max_drop", "min_detectable_drop", "paired_tasks", "passed", "regressed", "rule"}),
     "EvalModelSummary": frozenset({"by_scorer", "ci_high", "ci_low", "cost_per_1k_tasks_usd", "errors", "mean_turns", "model", "overall", "pass_at_k", "tasks", "tokens_per_task", "vs_baseline"}),
     "EvalOutput": frozenset({"error", "eval_id", "expected_output", "id", "input", "model", "output", "record", "sample_index", "score", "scores", "task_id", "task_index", "trajectory", "trajectory_url", "usage"}),
-    "EvalReport": frozenset({"advantage", "base_kl", "baseline", "baseline_pass_at_1", "baseline_reward", "best_step", "beta", "candidates", "clip_high", "clip_low", "corpus_size", "dropped_records", "ece", "eval_examples", "eval_kl", "eval_loss", "eval_pairs", "eval_pass_at_1", "eval_points", "eval_records", "eval_reward", "eval_token_accuracy", "fallback_model", "fallback_quality", "final_step", "final_train_reward", "group_size", "heads", "kl_coef", "kl_reduction", "mean_completion_tokens", "mean_kl_ref", "mean_train_reward", "metric_mode", "metric_name", "mrr", "ndcg_at_10", "no_context_kl", "num_tokens", "pareto_summary", "pointwise_brier", "preference_accuracy", "recall_at_1", "recall_at_10", "recall_at_5", "reward_margin", "rollout", "routes_any_traffic", "selected_step", "selection_examples", "teacher", "train_examples", "train_pairs", "train_points", "train_records", "trained_token_fraction", "truncated", "validator", "warnings", "zero_var_skip_rate"}),
+    "EvalReport": frozenset({"advantage", "base_kl", "baseline", "baseline_pass_at_1", "baseline_reward", "baselines", "best_step", "beta", "candidate_breakdown", "candidates", "clip_high", "clip_low", "corpus_size", "decision", "dropped_records", "ece", "eval_examples", "eval_kl", "eval_loss", "eval_pairs", "eval_pass_at_1", "eval_points", "eval_records", "eval_reward", "eval_token_accuracy", "fallback_model", "fallback_quality", "final_step", "final_train_reward", "group_size", "heads", "kl_coef", "kl_reduction", "mean_completion_tokens", "mean_kl_ref", "mean_train_reward", "metric_mode", "metric_name", "mrr", "ndcg_at_10", "no_context_kl", "num_tokens", "pareto_curve", "pareto_summary", "pointwise_brier", "preference_accuracy", "recall_at_1", "recall_at_10", "recall_at_5", "reward_margin", "rollout", "router", "routes_any_traffic", "selected_step", "selection_eval_loss", "selection_examples", "teacher", "train_examples", "train_pairs", "train_points", "train_records", "trained_token_fraction", "truncated", "validator", "warnings", "zero_var_skip_rate"}),
     "EvalRubricItem": frozenset({"flags", "kind", "model", "name", "pattern", "prompt", "runtime", "validator", "weight"}),
     "EvalRun": frozenset({"baseline", "baseline_eval", "completed_at", "console_url", "created_at", "env", "error", "gate", "id", "judge_models", "last_output_at", "local_scorers", "max_tokens", "mode", "models", "name", "pass_threshold", "progress", "rubric", "samples", "scored_dataset_version", "status", "summary", "task_source", "temperature", "total_cost_usd", "updated_at", "waiting_reason", "workspace_id"}),
     "EvalTaskOutcome": frozenset({"judge_model", "model", "passed", "record", "sample_scores", "score", "task_id"}),
     "EvalTrajectory": frozenset({"error", "finish_reason", "messages", "policy", "turns"}),
+    "ExampleMessage": frozenset({"content", "role"}),
     "ExportResult": frozenset({"artifact", "type"}),
     "ForwardBackwardRequest": frozenset({"data", "loss", "seq", "temperature"}),
     "ForwardBackwardResult": frozenset({"loss", "loss_sum", "metrics", "type", "weight_sum"}),
@@ -3076,15 +3220,21 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ResolvedRunConfig": frozenset({"adapter", "base_artifact", "batch_size", "checkpoint_evals", "checkpoint_every_steps", "checkpoint_ttl_days", "dataset", "dataset_version", "epochs", "eval_every_steps", "label_eval_id", "loggers", "lr", "lr_source", "model", "name", "optimizer", "preserve_thinking", "recipe_kind", "recipe_params", "reduction", "rule_version", "schedule", "select", "split", "template_revision", "thinking", "train_on", "warmup"}),
     "ResumeRunRequest": frozenset({"max_cost_usd"}),
     "RetrievalMetrics": frozenset({"mrr", "ndcg_at_10", "recall_at_1", "recall_at_10", "recall_at_5"}),
+    "RouterCandidateBreakdown": frozenset({"ece", "mean_cost_usd", "mean_predicted_prob", "mean_quality", "routed_count", "routed_quality", "routed_share", "temperature"}),
+    "RouterExample": frozenset({"cheaper", "oracle", "pick", "probabilities", "quality_kept", "scores"}),
     "RouterModelSummary": frozenset({"groups", "mean_score", "missing_cost_records", "records"}),
+    "RouterParetoPoint": frozenset({"cost_savings_pct", "lambda", "offload_rate", "policy", "quality_drop", "routed_quality", "routed_shares", "threshold"}),
     "RouterParetoSummary": frozenset({"cost_savings_pct", "ece", "offload_rate", "quality_drop", "quality_drop_ci95", "routed_quality", "target_max_drop", "temperature", "threshold"}),
     "RouterPlanSummary": frozenset({"all_candidates_priced", "complete_groups", "estimated_prompt_tokens", "fallback_model", "missing_cost_records", "missing_fallback_groups", "partial_groups", "per_model", "sampled", "session_skew", "split_counts", "total_groups"}),
     "RouterPromptTokensSummary": frozenset({"estimated_truncated_groups", "estimation_method", "max", "max_seq_len", "p50", "p95", "truncation_side"}),
+    "RouterReport": frozenset({"backbone", "calibration", "data", "head", "training", "version"}),
     "RouterSessionSkew": frozenset({"max_session_records", "top_session_share", "unique_sessions"}),
     "RouterSplitCounts": frozenset({"heldout_groups", "selection_groups", "train_groups"}),
     "Run": frozenset({"artifact_id", "attempt", "autoscaling", "checkpoint_evals", "console_url", "cost_usd", "created_at", "current_step", "dataset_id", "dataset_name", "dataset_version", "error", "eval_report", "finished_at", "id", "last_interruption", "latest_metric", "max_attempts", "max_cost_usd", "min_gpu_memory_gb", "name", "phase", "phase_since", "price_per_million_tokens", "queue_message", "queue_position", "recipe_kind", "resolved_config", "status", "tokens_processed", "total_steps", "updated_at", "warnings", "workers_online", "workspace_id"}),
     "RunCounts": frozenset({"by_status", "total"}),
     "RunEventsPage": frozenset({"data", "next_cursor", "run_id", "status", "tail_cursor"}),
+    "RunExample": frozenset({"decision", "fold", "id", "messages", "record_id", "router", "session_id", "truncated"}),
+    "RunExamplesPage": frozenset({"available", "data", "next_cursor", "run_id", "total"}),
     "RunInterruption": frozenset({"at", "attempt", "message", "reason", "resume_step", "step"}),
     "SampleChunk": frozenset({"delta_logprobs", "delta_text", "delta_tokens", "done", "index"}),
     "SampleContinuation": frozenset({"messages", "preserve_thinking", "thinking", "tokens", "tools"}),
@@ -3267,6 +3417,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "list_integrations": ("GET", "/v1/integrations"),
     "list_run_checkpoints": ("GET", "/v1/runs/{id}/checkpoints"),
     "list_run_events": ("GET", "/v1/runs/{id}/events"),
+    "list_run_examples": ("GET", "/v1/runs/{id}/examples"),
     "list_run_metrics": ("GET", "/v1/runs/{id}/metrics"),
     "list_runs": ("GET", "/v1/runs"),
     "list_sources": ("GET", "/v1/sources"),
@@ -3323,6 +3474,7 @@ LIST_IMPORTS_LIMIT_MAX = 200
 LIST_INTEGRATIONS_LIMIT_MAX = 200
 LIST_RUN_CHECKPOINTS_LIMIT_MAX = 200
 LIST_RUN_EVENTS_LIMIT_MAX = 5000
+LIST_RUN_EXAMPLES_LIMIT_MAX = 500
 LIST_RUN_METRICS_LIMIT_MAX = 5000
 LIST_RUN_METRICS_MAX_POINTS_MAX = 5000
 LIST_RUNS_LIMIT_MAX = 200
@@ -3578,6 +3730,10 @@ class GeneratedApiClient:
         """A run's lifecycle events (phases, metrics, checkpoints, attempts, warnings, logs) (Server-Sent Events stream, resumed after `last_event_id`; read or close the response)."""
         headers = {"Last-Event-ID": last_event_id} if last_event_id is not None else None
         return self._t.stream("GET", f"/v1/runs/{quote_path_param(id, 'id')}/events", query={"cursor": cursor, "limit": limit}, accept="text/event-stream", headers=headers, timeout=timeout)
+
+    def list_run_examples(self, id: str, *, limit: int | None = None, cursor: str | None = None, q: str | None = None, filter: Literal['disagree', 'cheap', 'strong', 'quality_lost', 'wrong', 'low_confidence'] | None = None, question: str | None = None, class_: str | None = None, timeout: float | None = None) -> RunExamplesPage:
+        """Held-out examples with the trained model's predictions."""
+        return cast("RunExamplesPage", self._t.request("GET", f"/v1/runs/{quote_path_param(id, 'id')}/examples", query={"limit": limit, "cursor": cursor, "q": q, "filter": filter, "question": question, "class": class_}, timeout=timeout))
 
     def list_run_metrics(self, id: str, *, cursor: str | None = None, after_step: int | None = None, limit: int | None = None, max_points: int | None = None, timeout: float | None = None) -> MetricsPage:
         """Training step metrics as JSON pages."""

@@ -1275,6 +1275,46 @@ async fn collect_all_is_bounded_by_a_page_budget() {
 }
 
 #[tokio::test]
+async fn run_examples_walk_every_page_with_their_filters() {
+    let srv = MockServer::start(|r| {
+        assert_eq!(r.path(), "/v1/runs/r1/examples");
+        assert!(r.query().contains("filter=disagree"), "{}", r.query());
+        assert!(r.query().contains("question=category"), "{}", r.query());
+        assert!(r.query().contains("limit=500"), "{}", r.query());
+        let (id, next) = if r.query().contains("cursor=c2") {
+            ("e1", Value::Null)
+        } else {
+            ("e0", json!("c2"))
+        };
+        Reply::json(
+            200,
+            json!({"run_id": "r1", "available": true, "total": 2, "next_cursor": next, "data": [
+                {"id": id, "record_id": "rec", "session_id": null, "fold": "report", "messages": [{"role": "user", "content": "hi"}], "truncated": false,
+                 "router": {"scores": {"a": 1.0}, "probabilities": {"a": 0.9}, "pick": "a", "oracle": "a", "quality_kept": true, "cheaper": null}, "decision": null}
+            ]}),
+        )
+    });
+    let c = client(&srv.url);
+    let examples = c
+        .runs()
+        .examples(
+            "r1",
+            &ExamplesFilter {
+                filter: Some("disagree".into()),
+                question: Some("category".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        examples.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["e0", "e1"]
+    );
+    assert_eq!(examples[0].router.as_ref().unwrap().pick, "a");
+}
+
+#[tokio::test]
 async fn collect_all_helpers_walk_every_page_with_their_filters() {
     let srv = MockServer::start(|r| {
         let item = match r.path() {

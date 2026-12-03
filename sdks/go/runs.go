@@ -21,7 +21,23 @@ type (
 	EvalReport = generated.EvalReport
 	// RouterParetoSummary is a router run's quality vs. cost summary (EvalReport.ParetoSummary).
 	RouterParetoSummary = generated.RouterParetoSummary
+	// RunExample is a held-out example with the trained model's prediction (Runs.Examples).
+	RunExample = generated.RunExample
+	// RouterReport is what a router run trained and how (EvalReport.Router).
+	RouterReport = generated.RouterReport
+	// DecisionReport is what a decision run trained and how (EvalReport.Decision).
+	DecisionReport = generated.DecisionReport
 )
+
+// ExamplesOptions narrows Runs.Examples: Filter is disagree, cheap, strong, quality_lost
+// (router) or wrong, low_confidence (decision); Question and Class narrow a decision run to
+// one question and label; Q searches the messages.
+type ExamplesOptions struct {
+	Filter   string
+	Q        string
+	Question string
+	Class    string
+}
 
 // Run statuses.
 const (
@@ -277,6 +293,43 @@ func (s *RunsService) Checkpoints(ctx context.Context, id string) ([]*Checkpoint
 			out[i] = &Checkpoint{Checkpoint: page.Data[i], c: s.c}
 		}
 		return out, page.NextCursor, nil
+	}))
+}
+
+// Examples lists a finished router or decision run's held-out examples with predictions
+// (at most 500; none for runs that recorded none).
+func (s *RunsService) Examples(ctx context.Context, id string, opts ExamplesOptions) ([]*RunExample, error) {
+	limit := 500
+	params := generated.ListRunExamplesParams{Limit: &limit}
+	if opts.Filter != "" {
+		filter := generated.ListRunExamplesParamsFilter(opts.Filter)
+		params.Filter = &filter
+	}
+	if opts.Q != "" {
+		params.Q = &opts.Q
+	}
+	if opts.Question != "" {
+		params.Question = &opts.Question
+	}
+	if opts.Class != "" {
+		params.Class = &opts.Class
+	}
+	return Collect(paginate(ctx, func(ctx context.Context, cursor *string) ([]*RunExample, *string, error) {
+		api, err := s.c.api()
+		if err != nil {
+			return nil, nil, err
+		}
+		page := params
+		page.Cursor = cursor
+		res, err := api.ListRunExamples(ctx, id, &page)
+		if err != nil {
+			return nil, nil, err
+		}
+		out := make([]*RunExample, len(res.Data))
+		for i := range res.Data {
+			out[i] = &res.Data[i]
+		}
+		return out, res.NextCursor, nil
 	}))
 }
 
