@@ -973,8 +973,7 @@ export const planRun = (
   };
 
   const maxSeqLen =
-    recipe.kind === "decision" &&
-    typeof recipeParams.max_seq_len === "number"
+    recipe.kind === "decision" && typeof recipeParams.max_seq_len === "number"
       ? recipeParams.max_seq_len
       : recipe.kind === "embedding" && recipe.max_seq_len !== undefined
         ? Math.min(
@@ -1093,8 +1092,8 @@ export const planRun = (
     : recipe.kind === "decision"
       ? totalTokens
       : estimatedSteps < rawSteps
-      ? Math.round(totalTokens * effectiveEpochs)
-      : totalTokens * recipe.epochs;
+        ? Math.round(totalTokens * effectiveEpochs)
+        : totalTokens * recipe.epochs;
   const price = model.price_per_million_tokens_usd;
   const labeling = context.labeling ?? null;
   // What the run bills: every token through the model on a training step, at

@@ -46,13 +46,10 @@ export const DecisionHeadReportSchema = z
       description:
         "The head's start: residual (from zero-shot linden-1) or cold (linden-1's logits unused), whichever was better on the selection fold.",
     }),
-    zero_shot: z
-      .looseObject({})
-      .optional()
-      .openapi({
-        description:
-          "The same metrics for zero-shot linden-1 on the report fold, as it serves (for comparison).",
-      }),
+    zero_shot: z.looseObject({}).optional().openapi({
+      description:
+        "The same metrics for zero-shot linden-1 on the report fold, as it serves (for comparison).",
+    }),
     macro_f1: score.optional(),
     per_option: z
       .record(

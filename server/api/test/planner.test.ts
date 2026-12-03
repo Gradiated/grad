@@ -320,7 +320,8 @@ describe("planRun", () => {
         route: { type: "choice", criteria: { refund: "Money", other: null } },
         urgent: { type: "noul", instructions: "Now?" },
       },
-      expected_output: i % 4 ? { route: "refund", urgent: true } : { route: "other" },
+      expected_output:
+        i % 4 ? { route: "refund", urgent: true } : { route: "other" },
     }));
     for (const model of ["qwen/qwen3-8b", "qwen/qwen3-0.6b"]) {
       expectCode(
