@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import type { TrainerJob } from "../src/contracts.js";
+import type { DatasetRecord, TrainerJob } from "../src/contracts.js";
+import { encodeSegment, recordToRow } from "../src/segments/format.js";
 import { InferenceError } from "../src/services/evals/inference.js";
 import type { WorkerClient } from "../src/worker/client.js";
 import { createEvalWorker } from "../src/worker/eval-worker.js";
@@ -28,6 +29,44 @@ const job = (id: string): TrainerJob =>
     },
   }) as unknown as TrainerJob;
 
+/** A one-delta read plan of `records`, read from memory (`onSlice` sees every range read). */
+const memoryPlan = (
+  records: DatasetRecord[],
+  onSlice: () => Promise<void> = async () => undefined,
+) => {
+  const bytes = encodeSegment(
+    records.map((r, i) => recordToRow(r, i)),
+    {
+      rowGroupRows: 64,
+    },
+  );
+
+  return {
+    datasetPlan: async () => ({
+      format: "grad.dataset/2",
+      version: 1,
+      record_count: records.length,
+      bucket_bits: 0,
+      base: [],
+      deltas: [
+        {
+          bucket: 0,
+          url: "mem://seg",
+          bytes: bytes.byteLength,
+          rows: records.length,
+        },
+      ],
+    }),
+    segment: () => ({
+      byteLength: bytes.byteLength,
+      slice: async (start: number, end?: number) => {
+        await onSlice();
+        return bytes.slice(start, end ?? bytes.byteLength).buffer;
+      },
+    }),
+  };
+};
+
 describe("the eval worker, against a fake grad-server", () => {
   it("never carry an attempt's unstored calls into the next eval", async () => {
     const jobs = [job("eval_down"), job("eval_up")];
@@ -35,14 +74,12 @@ describe("the eval worker, against a fake grad-server", () => {
     const client = {
       claim: async () => jobs.shift() ?? null,
       heartbeat: async () => ({ should_stop: false }),
-      datasetLines: async function* () {
-        for (let i = 0; i < 3; i += 1) {
-          yield JSON.stringify({
-            id: `r${i}`,
-            messages: [{ role: "user", content: `q${i}` }],
-          });
-        }
-      },
+      ...memoryPlan(
+        Array.from({ length: 3 }, (_, i) => ({
+          id: `r${i}`,
+          messages: [{ role: "user" as const, content: `q${i}` }],
+        })),
+      ),
       postOutputs: async (ref: { id: string }, body: { calls?: unknown }) => {
         posted.push({ id: ref.id, calls: body.calls });
         return { accepted: 1, generated: 1, should_stop: false };
@@ -81,21 +118,24 @@ describe("the eval worker, against a fake grad-server", () => {
     expect(calls.reduce((n, c) => n + c.model_ok, 0)).toBe(3);
   });
 
-  it("a stop during the dataset download hands the eval back at once", async () => {
-    // A large version downloads for minutes: the stop must not wait for it
+  it("a stop during the dataset read hands the eval back at once", async () => {
+    // A large version reads for minutes: the stop must not wait for it
     // (the pod's grace is 60 s; past it, the attempt is lost to its lease).
     const completes: unknown[] = [];
     let sent = 0;
     const client = {
       claim: async () => (sent === 0 ? job("eval_big") : null),
       heartbeat: async () => ({ should_stop: false }),
-      datasetLines: async function* () {
-        for (;;) {
+      ...memoryPlan(
+        Array.from({ length: 20_000 }, (_, i) => ({
+          id: `r${i}`,
+          messages: [],
+        })),
+        async () => {
           sent += 1;
-          await new Promise((r) => setTimeout(r, 1));
-          yield JSON.stringify({ id: `r${sent}`, messages: [] });
-        }
-      },
+          await new Promise((r) => setTimeout(r, 2));
+        },
+      ),
       postOutputs: async () => ({ accepted: 0, generated: 0 }),
       complete: async (_ref: unknown, body: unknown) => {
         completes.push(body);

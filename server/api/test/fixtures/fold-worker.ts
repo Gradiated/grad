@@ -152,7 +152,7 @@ export const startFoldWorker = (t: {
         }
         const res = await call("/v1/trainer-jobs/claim", {
           worker_id: "fold-worker",
-          lease_seconds: 60,
+          lease_seconds: 3600,
           kinds: ["dataset"],
         });
         claimed = res.job as typeof claimed;
