@@ -30,7 +30,6 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import duckdb
-import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -187,14 +186,16 @@ def _partition_group(inputs: list[tuple[int, str]], bits: int, out: Path, ranked
 
     def add(table: pa.Table) -> None:
         if bits:
-            buckets = np.right_shift(table.column("id_hash").to_numpy(), np.uint64(shift))
-            # One stable sort, then a slice per bucket: rows keep their order within a bucket.
-            order = np.argsort(buckets, kind="stable")
-            buckets = buckets[order]
-            table = table.take(pa.array(order))
-            starts = np.flatnonzero(np.r_[True, buckets[1:] != buckets[:-1]])
-            runs = zip(starts.tolist(), np.r_[starts[1:], len(buckets)].tolist())
-            pieces = [(int(buckets[a]), table.slice(a, b - a)) for a, b in runs]
+            buckets = pc.shift_right(table.column("id_hash").combine_chunks(), pa.scalar(shift, pa.uint64()))
+            # One stable sort (sort_indices is stable), then a slice per run of one bucket: rows
+            # keep their order within a bucket. pyarrow only: the reference worker has no numpy.
+            order = pc.sort_indices(buckets)
+            table = table.take(order)
+            runs = pc.run_end_encode(buckets.take(order))
+            start, pieces = 0, []
+            for end, b in zip(runs.run_ends.to_pylist(), runs.values.to_pylist()):
+                pieces.append((int(b), table.slice(start, end - start)))
+                start = end
         else:
             pieces = [(0, table)]
         for b, piece in pieces:
@@ -213,7 +214,7 @@ def _partition_group(inputs: list[tuple[int, str]], bits: int, out: Path, ranked
                     # schema (segments.SCHEMA, metadata dropped), so files from different writers mix.
                     table = pa.Table.from_batches([batch]).select(list(segments.COLUMNS)).cast(segments.SCHEMA.remove_metadata())
                     if ranked:
-                        table = table.append_column("rank", pa.array(np.full(table.num_rows, rank, dtype=np.int64)))
+                        table = table.append_column("rank", pa.repeat(pa.scalar(rank, pa.int64()), table.num_rows))
                     add(table)
         for b in list(buffers):
             flush(b)
