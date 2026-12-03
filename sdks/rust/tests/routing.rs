@@ -353,3 +353,114 @@ async fn a_rejected_request_drops_the_cached_candidates() {
     );
     assert_eq!(reads.load(Ordering::SeqCst), 2);
 }
+
+fn slow_cloud(delay: Duration) -> impl Fn(&Recorded) -> Reply + Send + Sync + 'static {
+    move |r: &Recorded| {
+        if r.method == "GET" {
+            std::thread::sleep(delay);
+        }
+        cloud(r)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metadata_loads_under_its_own_budget() {
+    let srv = MockServer::start(slow_cloud(Duration::from_millis(110)));
+    let router = client(&srv).router(
+        "acme/support-router",
+        RouterOptions::new("openai/gpt-5.5").timeout(Duration::from_millis(300)),
+    );
+    let mut fallbacks = vec![];
+    for _ in 0..4 {
+        fallbacks.push(
+            router
+                .select(&messages(), SelectOptions::default())
+                .await
+                .unwrap()
+                .fallback,
+        );
+    }
+    assert_eq!(fallbacks, vec![true, false, false, false]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_callers_share_one_load_and_keep_their_deadlines() {
+    let srv = MockServer::start(slow_cloud(Duration::from_secs(2)));
+    let router = client(&srv).router(
+        "acme/support-router",
+        RouterOptions::new("openai/gpt-5.5").timeout(Duration::from_millis(300)),
+    );
+    let started = std::time::Instant::now();
+    let msgs = messages();
+    let picks = futures_join(&router, &msgs).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(450),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(picks.iter().all(|fallback| *fallback));
+    assert_eq!(srv.count("GET", "/v1/whoami"), 1);
+}
+
+async fn futures_join(router: &Router, msgs: &[Value]) -> Vec<bool> {
+    let calls = (0..4).map(|_| {
+        let router = router.clone();
+        let msgs = msgs.to_vec();
+        tokio::spawn(async move {
+            router
+                .select(&msgs, SelectOptions::default())
+                .await
+                .unwrap()
+                .fallback
+        })
+    });
+    let mut out = vec![];
+    for call in calls.collect::<Vec<_>>() {
+        out.push(call.await.unwrap());
+    }
+    out
+}
+
+#[tokio::test]
+async fn pins_the_version_and_skips_metadata_with_candidates() {
+    let srv = MockServer::start(cloud);
+    let router = client(&srv).router("acme/support-router", RouterOptions::new("openai/gpt-5.5"));
+    let pick = router
+        .select(
+            &messages(),
+            SelectOptions {
+                strict: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        srv.last("POST", "/v1/systemone").unwrap().json()["model"],
+        json!("acme/support-router/2026-12-03-1")
+    );
+    assert_eq!(
+        pick.router_version.as_deref(),
+        Some("acme/support-router/2026-12-03-1")
+    );
+
+    let direct = MockServer::start(cloud);
+    client(&direct)
+        .router(
+            "acme/support-router",
+            RouterOptions::new("openai/gpt-5.5").candidates(CANDIDATES),
+        )
+        .select(&messages(), SelectOptions::default())
+        .await
+        .unwrap();
+    let paths: Vec<String> = direct
+        .requests()
+        .iter()
+        .map(|r| r.path().to_string())
+        .collect();
+    assert_eq!(paths, vec!["/v1/systemone".to_string()]);
+    assert_eq!(
+        direct.last("POST", "/v1/systemone").unwrap().json()["model"],
+        json!("acme/support-router")
+    );
+}

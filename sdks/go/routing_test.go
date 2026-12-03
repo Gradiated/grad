@@ -250,3 +250,84 @@ func TestRouterRefreshesCandidatesAfterARejectedRequest(t *testing.T) {
 		t.Fatalf("%d metadata reads", reads)
 	}
 }
+
+func slowCloudRoutes(delay time.Duration) map[string]route {
+	routes := cloudRoutes()
+	for key, h := range routes {
+		if strings.HasPrefix(key, "GET ") {
+			h := h
+			routes[key] = func(w http.ResponseWriter, r *http.Request, b []byte) {
+				select {
+				case <-time.After(delay):
+				case <-r.Context().Done():
+					return
+				}
+				h(w, r, b)
+			}
+		}
+	}
+	return routes
+}
+
+func TestRouterMetadataLoadsUnderItsOwnBudget(t *testing.T) {
+	f := newFake(t, slowCloudRoutes(110*time.Millisecond))
+	c, _ := f.client()
+	logger, _ := logs()
+	router := c.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5", Timeout: 300 * time.Millisecond, Logger: logger})
+	var got []bool
+	for i := 0; i < 4; i++ {
+		pick, _ := router.Select(context.Background(), routerMessages, nil)
+		got = append(got, pick.Fallback)
+	}
+	if !reflect.DeepEqual(got, []bool{true, false, false, false}) {
+		t.Fatalf("fallbacks %v", got)
+	}
+}
+
+func TestRouterConcurrentCallersShareOneLoadAndKeepTheirDeadlines(t *testing.T) {
+	f := newFake(t, slowCloudRoutes(2*time.Second))
+	c, _ := f.client()
+	logger, _ := logs()
+	router := c.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5", Timeout: 300 * time.Millisecond, Logger: logger})
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if pick, _ := router.Select(context.Background(), routerMessages, nil); !pick.Fallback {
+				t.Error("answered without metadata")
+			}
+		}()
+	}
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed > 450*time.Millisecond {
+		t.Fatalf("callers waited %v", elapsed)
+	}
+	if n := f.count("GET", "/v1/whoami"); n != 1 {
+		t.Fatalf("%d metadata loads", n)
+	}
+}
+
+func TestRouterPinsTheVersionAndSkipsMetadataWithCandidates(t *testing.T) {
+	f := newFake(t, cloudRoutes())
+	c, _ := f.client()
+	pick, err := c.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5"}).Select(context.Background(), routerMessages, &grad.SelectOptions{Strict: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if model := f.last("POST", "/v1/systemone").JSON(t)["model"]; model != "acme/support-router/2026-12-03-1" {
+		t.Fatalf("sent model %v", model)
+	}
+	if pick.RouterVersion != "acme/support-router/2026-12-03-1" {
+		t.Fatalf("router version %q", pick.RouterVersion)
+	}
+	g := newFake(t, cloudRoutes())
+	c2, _ := g.client()
+	if _, err := c2.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5", Candidates: routerCandidates}).Select(context.Background(), routerMessages, nil); err != nil {
+		t.Fatal(err)
+	}
+	if reqs := g.requests(); len(reqs) != 1 || reqs[0].Path != "/v1/systemone" {
+		t.Fatalf("requests %+v", reqs)
+	}
+}

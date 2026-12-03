@@ -6,6 +6,8 @@ export const DEFAULT_ROUTER_TIMEOUT_MS = 300;
 
 /** Milliseconds the router's metadata (its production version's candidates) is reused before re-reading. */
 export const ROUTER_INFO_TTL_MS = 300_000;
+/** Milliseconds a background metadata load may take; it never counts against a select's own timeout. */
+export const ROUTER_INFO_LOAD_TIMEOUT_MS = 5_000;
 
 const QUESTION = "model";
 // A promoted version can change the candidates: these answers drop the cached metadata.
@@ -74,8 +76,9 @@ export class Router {
   readonly timeoutMs: number;
   readonly #core: Core;
   readonly #warn: Logger;
-  #info: Promise<RouterInfo> | undefined;
+  #info: RouterInfo | undefined;
   #infoAt = 0;
+  #loading: Promise<RouterInfo> | undefined;
 
   constructor(core: Core, name: string, options: RouterOptions, warn: Logger = (m) => console.warn(m)) {
     if (typeof name !== "string" || name.trim() === "") throw new Error("router name is required, e.g. 'acme/support-router'.");
@@ -102,8 +105,16 @@ export class Router {
     try {
       return await withDeadline(
         (async () => {
-          const offered = perCall ?? this.candidates ?? (await this.#loadInfo(deadline)).candidates;
-          return this.#select(state, offered, deadline);
+          let offered = perCall ?? this.candidates;
+          let model = this.name;
+          if (offered === undefined) {
+            // Cached metadata (stale too, while a refresh runs), else the load; it keeps going if this call gives up.
+            const info = this.#info ?? (await this.#refresh());
+            if (this.#info !== undefined) void this.#refresh().catch(() => undefined);
+            offered = info.candidates;
+            model = this.#pinned(info);
+          }
+          return this.#select(state, offered, model, deadline);
         })(),
         deadline,
       );
@@ -119,10 +130,31 @@ export class Router {
   /** The production version's candidates and trained fallback (cached for 5 minutes and dropped after the router rejects a request; `refresh` re-reads). */
   async info(options: { refresh?: boolean; timeoutMs?: number } = {}): Promise<RouterInfo> {
     if (options.refresh) this.#info = undefined;
-    return this.#loadInfo(Date.now() + (options.timeoutMs ?? 30_000));
+    const fresh = this.#info !== undefined && Date.now() - this.#infoAt < ROUTER_INFO_TTL_MS;
+    return fresh ? this.#info! : withDeadline(this.#refresh(), Date.now() + (options.timeoutMs ?? ROUTER_INFO_LOAD_TIMEOUT_MS + 1_000));
   }
 
-  async #select(state: RouterMessage[], offered: readonly string[], deadline: number): Promise<RouterSelection> {
+  /** `org/name/version`: the version whose candidates are offered (a production alias moves). */
+  #pinned(info: RouterInfo): string {
+    return this.name.split("/").length === 2 && info.versionName !== "" ? `${this.name}/${info.versionName}` : this.name;
+  }
+
+  /** One background metadata load at a time, under its own budget; resolves with fresh or newly loaded metadata. */
+  #refresh(): Promise<RouterInfo> {
+    if (this.#info !== undefined && Date.now() - this.#infoAt < ROUTER_INFO_TTL_MS) return Promise.resolve(this.#info);
+    this.#loading ??= this.#fetchInfo(Date.now() + ROUTER_INFO_LOAD_TIMEOUT_MS)
+      .then((info) => {
+        this.#info = info;
+        this.#infoAt = Date.now();
+        return info;
+      })
+      .finally(() => {
+        this.#loading = undefined;
+      });
+    return this.#loading;
+  }
+
+  async #select(state: RouterMessage[], offered: readonly string[], model: string, deadline: number): Promise<RouterSelection> {
     let decisionId: string | null = null;
     let data: unknown;
     try {
@@ -130,7 +162,7 @@ export class Router {
         {
           method: "POST",
           path: "/v1/systemone",
-          json: { model: this.name, state, questions: { [QUESTION]: { type: "choice", criteria: [...offered] } } },
+          json: { model, state, questions: { [QUESTION]: { type: "choice", criteria: [...offered] } } },
         },
         { ...remaining(deadline), onResponse: (info) => (decisionId = info.headers.get(GENERATION_ID_HEADER)) },
       );
@@ -162,16 +194,6 @@ export class Router {
       routerVersion: typeof body.model === "string" ? body.model : null,
       fallback: false,
     };
-  }
-
-  #loadInfo(deadline: number): Promise<RouterInfo> {
-    if (this.#info !== undefined && Date.now() - this.#infoAt >= ROUTER_INFO_TTL_MS) this.#info = undefined;
-    if (this.#info === undefined) this.#infoAt = Date.now();
-    this.#info ??= this.#fetchInfo(deadline).catch((error: unknown) => {
-      this.#info = undefined;
-      throw error;
-    });
-    return this.#info;
   }
 
   async #fetchInfo(deadline: number): Promise<RouterInfo> {

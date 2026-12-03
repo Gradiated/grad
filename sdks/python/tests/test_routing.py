@@ -228,5 +228,85 @@ class FailOpenTests(unittest.TestCase):
             router.select(MESSAGES, timeout=0)
 
 
+class DeadlineTests(unittest.TestCase):
+    """Metadata loads under its own budget; select's timeout is a hard deadline."""
+
+    def slow(self, metadata: float = 0.0, systemone: float = 0.0) -> Callable[[httpx.Request], httpx.Response]:
+        import time
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            time.sleep(systemone if request.url.path == "/v1/systemone" else metadata)
+            return cloud(request)
+
+        return handler
+
+    def test_slow_metadata_does_not_make_every_call_fall_back(self) -> None:
+        grad, _ = client(self.slow(metadata=0.11))
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5", timeout=0.3)
+        with self.assertLogs("grad.router", "WARNING"):
+            picks = [router.select(MESSAGES) for _ in range(4)]
+        # Three sequential metadata reads (0.33 s) outlast the first call only; the load goes on.
+        self.assertTrue(picks[0].fallback)
+        self.assertEqual([p.fallback for p in picks[1:]], [False, False, False])
+
+    def test_the_timeout_is_a_hard_deadline(self) -> None:
+        import time
+
+        grad, _ = client(self.slow(systemone=1.0))
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"])
+        started = time.monotonic()
+        with self.assertLogs("grad.router", "WARNING") as logs:
+            self.assertTrue(router.select(MESSAGES, timeout=0.3).fallback)
+        self.assertLess(time.monotonic() - started, 0.45)
+        self.assertIn("timed out", logs.output[0])
+
+    def test_concurrent_callers_wait_only_until_their_own_deadline(self) -> None:
+        import threading
+        import time
+
+        grad, seen = client(self.slow(metadata=2.0))
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5")
+        elapsed: list[float] = []
+
+        def call() -> None:
+            started = time.monotonic()
+            router.select(MESSAGES, timeout=0.3)
+            elapsed.append(time.monotonic() - started)
+
+        with self.assertLogs("grad.router", "WARNING"):
+            threads = [threading.Thread(target=call) for _ in range(4)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+        self.assertLess(max(elapsed), 0.45)
+        self.assertEqual(sum(r.url.path == "/v1/whoami" for r in seen), 1, "one metadata load in flight")
+
+    def test_requests_pin_the_version_whose_candidates_are_offered(self) -> None:
+        grad, seen = client(cloud)
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5")
+        pick = router.select(MESSAGES)
+        self.assertEqual(json.loads(seen[-1].content)["model"], "acme/support-router/2026-12-03-1")
+        self.assertEqual(pick.router_version, "acme/support-router/2026-12-03-1")
+        # With candidates on the handle there is no metadata read: one round trip, the name as given.
+        grad, seen = client(cloud)
+        grad.router("acme/support-router", fallback="openai/gpt-5.5", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"]).select(MESSAGES)
+        self.assertEqual([r.url.path for r in seen], ["/v1/systemone"])
+        self.assertEqual(json.loads(seen[0].content)["model"], "acme/support-router")
+
+    def test_stale_metadata_serves_while_a_background_refresh_runs(self) -> None:
+        import time
+
+        import grad.routing as routing
+
+        grad, seen = client(cloud)
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5")
+        router.select(MESSAGES)
+        router._info_at -= routing.INFO_TTL + 1
+        self.assertFalse(router.select(MESSAGES).fallback)
+        deadline = time.monotonic() + 2
+        while sum(r.url.path == "/v1/whoami" for r in seen) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(sum(r.url.path == "/v1/whoami" for r in seen), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,9 @@ const DefaultRouterTimeout = 300 * time.Millisecond
 // RouterInfoTTL is how long a router's metadata (its production version's candidates) is reused.
 const RouterInfoTTL = 5 * time.Minute
 
+// RouterInfoLoadTimeout bounds a background metadata load; it never counts against a Select's timeout.
+const RouterInfoLoadTimeout = 5 * time.Second
+
 const (
 	routerQuestion           = "model"
 	routerGenerationIDHeader = "X-Gradiated-Generation-Id"
@@ -88,11 +91,19 @@ type Router struct {
 	Candidates []string
 	Timeout    time.Duration
 
-	c      *Client
-	logger *slog.Logger
-	mu     sync.Mutex
-	info   *RouterInfo
-	infoAt time.Time
+	c       *Client
+	logger  *slog.Logger
+	mu      sync.Mutex
+	info    *RouterInfo
+	infoAt  time.Time
+	loading *infoLoad
+}
+
+// infoLoad is one background metadata load that every waiting caller shares.
+type infoLoad struct {
+	done chan struct{}
+	info *RouterInfo
+	err  error
 }
 
 // Router returns a handle for a router published on Gradiated Cloud ("org/name" or
@@ -170,7 +181,73 @@ func (r *Router) Info(ctx context.Context, refresh bool) (*RouterInfo, error) {
 		r.info = nil
 	}
 	r.mu.Unlock()
-	return r.loadInfo(ctx)
+	load := r.refresh()
+	if load == nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.info, nil
+	}
+	select {
+	case <-load.done:
+		return load.info, load.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// refresh starts a background metadata load under its own budget unless the cached copy is fresh
+// or a load is already running; it returns the running load, or nil when the cache is fresh.
+func (r *Router) refresh() *infoLoad {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.info != nil && time.Since(r.infoAt) < RouterInfoTTL {
+		return nil
+	}
+	if r.loading != nil {
+		return r.loading
+	}
+	load := &infoLoad{done: make(chan struct{})}
+	r.loading = load
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), RouterInfoLoadTimeout)
+		defer cancel()
+		info, err := r.fetchInfo(ctx)
+		r.mu.Lock()
+		if err == nil {
+			r.info, r.infoAt = info, time.Now()
+		}
+		load.info, load.err = info, err
+		r.loading = nil
+		r.mu.Unlock()
+		close(load.done)
+	}()
+	return load
+}
+
+// currentInfo is the cached metadata (stale too, while a refresh runs), or else the running load,
+// waited for only until the caller's own deadline; the load goes on for later calls.
+func (r *Router) currentInfo(ctx context.Context) (*RouterInfo, error) {
+	load := r.refresh()
+	r.mu.Lock()
+	cached := r.info
+	r.mu.Unlock()
+	if cached != nil {
+		return cached, nil
+	}
+	select {
+	case <-load.done:
+		return load.info, load.err
+	case <-ctx.Done():
+		return nil, &RouterError{Message: "timed out loading the router's metadata", Cause: ctx.Err()}
+	}
+}
+
+// pinned is org/name/version: the version whose candidates are offered (a production alias moves).
+func (r *Router) pinned(info *RouterInfo) string {
+	if len(strings.Split(r.Name, "/")) == 2 && info.VersionName != "" {
+		return r.Name + "/" + info.VersionName
+	}
+	return r.Name
 }
 
 func (r *Router) selectOnce(ctx context.Context, messages []map[string]any, perCall []string) (*RouterSelection, error) {
@@ -178,15 +255,16 @@ func (r *Router) selectOnce(ctx context.Context, messages []map[string]any, perC
 	if len(offered) == 0 {
 		offered = r.Candidates
 	}
+	model := r.Name
 	if len(offered) == 0 {
-		info, err := r.loadInfo(ctx)
+		info, err := r.currentInfo(ctx)
 		if err != nil {
 			return nil, err
 		}
-		offered = info.Candidates
+		offered, model = info.Candidates, r.pinned(info)
 	}
 	body := map[string]any{
-		"model":     r.Name,
+		"model":     model,
 		"state":     messages,
 		"questions": map[string]any{routerQuestion: map[string]any{"type": "choice", "criteria": offered}},
 	}
@@ -236,12 +314,7 @@ func (r *Router) selectOnce(ctx context.Context, messages []map[string]any, perC
 	}, nil
 }
 
-func (r *Router) loadInfo(ctx context.Context) (*RouterInfo, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.info != nil && time.Since(r.infoAt) < RouterInfoTTL {
-		return r.info, nil
-	}
+func (r *Router) fetchInfo(ctx context.Context) (*RouterInfo, error) {
 	parts := strings.Split(r.Name, "/")
 	if (len(parts) != 2 && len(parts) != 3) || contains(parts, "") {
 		return nil, &RouterError{Message: fmt.Sprintf("router name %q must be \"org/name\" or \"org/name/version\"", r.Name)}
@@ -300,7 +373,6 @@ func (r *Router) loadInfo(ctx context.Context) (*RouterInfo, error) {
 	if info.FallbackModel != r.Fallback {
 		r.logger.Warn("grad: router was trained with another fallback", "router", r.Name, "trained", info.FallbackModel, "fallback", r.Fallback)
 	}
-	r.info, r.infoAt = info, time.Now()
 	return info, nil
 }
 

@@ -172,3 +172,54 @@ describe("router metadata refresh", () => {
     expect(reads).toBe(2);
   });
 });
+
+describe("metadata under its own budget", () => {
+  const delayed = (ms: number, reply: () => Response) => async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    return reply();
+  };
+  const slowCloud = (ms: number) =>
+    new FakeServer()
+      .on("GET", "/v1/whoami", delayed(ms, () => json({ workspace_id: WS, deployment_mode: "cloud" })))
+      .on("GET", `/api/v1/workspaces/${WS}/tasks/support-router`, delayed(ms, () => json({ production_version_id: VERSION })))
+      .on(
+        "GET",
+        `/api/v1/workspaces/${WS}/tasks/support-router/versions/${VERSION}`,
+        delayed(ms, () => json({ id: VERSION, name: "2026-12-03-1", adapter: { format: "router_bundle", candidates: CANDIDATES, fallback_model: "openai/gpt-5.5" } })),
+      )
+      .on("POST", "/v1/systemone", () => answer());
+
+  it("lets slow metadata finish in the background instead of failing every call", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { grad } = makeGrad(slowCloud(110));
+    const router = grad.router("acme/support-router", { fallback: "openai/gpt-5.5", timeoutMs: 300 });
+    const picks = [];
+    for (let i = 0; i < 4; i += 1) picks.push((await router.select(MESSAGES)).fallback);
+    expect(picks).toEqual([true, false, false, false]);
+  });
+
+  it("loads once for concurrent callers, each bounded by its own deadline", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const server = slowCloud(2_000);
+    const { grad } = makeGrad(server);
+    const router = grad.router("acme/support-router", { fallback: "openai/gpt-5.5", timeoutMs: 300 });
+    const started = Date.now();
+    const picks = await Promise.all([1, 2, 3, 4].map(() => router.select(MESSAGES)));
+    expect(Date.now() - started).toBeLessThan(450);
+    expect(picks.every((p) => p.fallback)).toBe(true);
+    expect(server.calls.filter((c) => c.url.pathname === "/v1/whoami")).toHaveLength(1);
+  });
+
+  it("pins the version whose candidates are offered, and skips metadata when candidates are given", async () => {
+    const server = cloud(new FakeServer());
+    const { grad } = makeGrad(server);
+    const pick = await grad.router("acme/support-router", { fallback: "openai/gpt-5.5" }).select(MESSAGES);
+    expect(JSON.parse(server.calls.at(-1)!.body!).model).toBe("acme/support-router/2026-12-03-1");
+    expect(pick.routerVersion).toBe("acme/support-router/2026-12-03-1");
+
+    const direct = cloud(new FakeServer());
+    await makeGrad(direct).grad.router("acme/support-router", { fallback: "openai/gpt-5.5", candidates: CANDIDATES }).select(MESSAGES);
+    expect(direct.calls.map((c) => c.url.pathname)).toEqual(["/v1/systemone"]);
+    expect(JSON.parse(direct.calls[0]!.body!).model).toBe("acme/support-router");
+  });
+});

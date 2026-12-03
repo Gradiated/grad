@@ -15,7 +15,9 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 from urllib.parse import quote
 
 import httpx
@@ -28,12 +30,38 @@ if TYPE_CHECKING:
 __all__ = ["DEFAULT_ROUTER_TIMEOUT", "Router", "RouterError", "RouterInfo", "RouterSelection"]
 
 log = logging.getLogger("grad.router")
+T = TypeVar("T")
 
 DEFAULT_ROUTER_TIMEOUT = 0.3
 """Seconds ``select`` waits for the router before falling back."""
 
 INFO_TTL = 300.0
 """Seconds the router's metadata (its production version's candidates) is reused before re-reading."""
+
+INFO_LOAD_TIMEOUT = 5.0
+"""Seconds a background metadata load may take; it never counts against a select's own timeout."""
+
+_EXECUTOR: ThreadPoolExecutor | None = None
+_EXECUTOR_LOCK = threading.Lock()
+
+
+def _executor() -> ThreadPoolExecutor:
+    global _EXECUTOR
+    with _EXECUTOR_LOCK:
+        if _EXECUTOR is None:
+            _EXECUTOR = ThreadPoolExecutor(max_workers=32, thread_name_prefix="grad-router")
+        return _EXECUTOR
+
+
+def _bounded(call: Callable[[], T], deadline: float) -> T:
+    """Run ``call`` with a hard overall deadline. httpx timeouts bound each phase of a request
+    (connect, write, each read), not the whole request, so a slow trickle could outlast them."""
+    future = _executor().submit(call)
+    try:
+        return future.result(timeout=max(0.0, deadline - time.monotonic()))
+    except FutureTimeout:
+        future.cancel()
+        raise TimeoutError("timed out") from None
 
 QUESTION = "model"
 GENERATION_ID_HEADER = "x-gradiated-generation-id"
@@ -106,6 +134,7 @@ class Router:
         self.timeout = _positive(timeout, "timeout")
         self._info: RouterInfo | None = None
         self._info_at = 0.0
+        self._loading: Future[RouterInfo] | None = None
         self._lock = threading.Lock()
 
     def __repr__(self) -> str:
@@ -122,22 +151,31 @@ class Router:
         """The model to call for ``messages`` (the chat messages exactly as you will send them).
 
         ``candidates`` restricts this call to some of the router's trained candidates (for example
-        while a provider is down); by default every trained candidate is offered. ``timeout``
-        (seconds, default the router's) bounds the whole call. On any failure it returns the
-        router's ``fallback`` with ``fallback=True`` and logs a warning; ``strict=True`` raises
-        :class:`RouterError` instead.
+        while a provider is down). Without them on the call or the handle, the trained candidates
+        come from the router's metadata: loaded in the background under its own budget
+        (``INFO_LOAD_TIMEOUT``), refreshed every 5 minutes while the cached copy keeps serving.
+        Passing ``candidates`` to the handle makes every call a single round trip. ``timeout``
+        (seconds, default the router's) is a hard deadline for the whole call. On any failure it
+        returns the router's ``fallback`` with ``fallback=True`` and logs a warning;
+        ``strict=True`` raises :class:`RouterError` instead.
         """
         state = _messages(messages)
         offered = _candidate_list(candidates) if candidates is not None else None
         deadline = time.monotonic() + _positive(timeout if timeout is not None else self.timeout, "timeout")
         from_info = offered is None and not self.candidates
         try:
+            model = self.name
             if offered is None:
-                offered = self.candidates or self._load_info(deadline).candidates
-            return self._select(state, offered, deadline)
+                offered = self.candidates
+            if offered is None:
+                info = self._current_info(deadline)
+                offered = info.candidates
+                model = self._pinned(info)
+            return _bounded(lambda: self._select(state, offered, model, deadline), deadline)
         except Exception as exc:  # noqa: BLE001 - every router failure falls back
             if from_info and getattr(exc, "status", None) in _STALE_METADATA:
-                self._info = None  # The next call re-reads the production version's candidates.
+                with self._lock:
+                    self._info = None  # The next call re-reads the production version's candidates.
             reason = _reason(exc)
             if strict:
                 raise RouterError(f"Router {self.name} failed: {reason}") from exc
@@ -149,16 +187,49 @@ class Router:
         after the router rejects a request; ``refresh=True`` re-reads).
 
         Logs a warning when the trained fallback differs from this handle's ``fallback``."""
-        if self._info is None or refresh:
-            self._info = None
-            self._load_info(time.monotonic() + (timeout if timeout is not None else 30.0))
-        assert self._info is not None
-        return self._info
+        if refresh:
+            with self._lock:
+                self._info = None
+        pending = self._refresh()
+        if pending is not None:
+            pending.result(timeout=timeout if timeout is not None else INFO_LOAD_TIMEOUT + 1)
+        with self._lock:
+            assert self._info is not None
+            return self._info
 
     # -- internals ------------------------------------------------------------------------
 
-    def _select(self, state: list[dict[str, Any]], offered: Sequence[str], deadline: float) -> RouterSelection:
-        body = {"model": self.name, "state": state, "questions": {QUESTION: {"type": "choice", "criteria": list(offered)}}}
+    def _pinned(self, info: RouterInfo) -> str:
+        """``org/name/version``: the version whose candidates are offered (a production alias moves)."""
+        return f"{self.name}/{info.version_name}" if len(self.name.split("/")) == 2 and info.version_name else self.name
+
+    def _refresh(self) -> Future[RouterInfo] | None:
+        """Start a background metadata load unless the cached copy is fresh or one is in flight."""
+        with self._lock:
+            if self._info is not None and time.monotonic() - self._info_at < INFO_TTL:
+                return None
+            if self._loading is None or self._loading.done():
+                self._loading = _executor().submit(self._fetch_info, time.monotonic() + INFO_LOAD_TIMEOUT)
+            return self._loading
+
+    def _current_info(self, deadline: float) -> RouterInfo:
+        """Cached metadata, stale or not, while a refresh runs; otherwise wait for the load until the
+        caller's own deadline. The load keeps running for later calls when this one gives up."""
+        pending = self._refresh()
+        with self._lock:
+            cached = self._info
+        if cached is not None:
+            return cached
+        assert pending is not None
+        try:
+            return pending.result(timeout=max(0.0, deadline - time.monotonic()))
+        except FutureTimeout:
+            raise TimeoutError("timed out loading the router's metadata") from None
+
+    def _select(
+        self, state: list[dict[str, Any]], offered: Sequence[str], model: str, deadline: float
+    ) -> RouterSelection:
+        body = {"model": model, "state": state, "questions": {QUESTION: {"type": "choice", "criteria": list(offered)}}}
         resp = self._send("POST", "/v1/systemone", deadline, body)
         if resp.status_code == 404:
             raise _HTTPStatusError(
@@ -186,45 +257,43 @@ class Router:
             router_version=data.get("model") if isinstance(data.get("model"), str) else None,
         )
 
-    def _load_info(self, deadline: float) -> RouterInfo:
-        with self._lock:
-            if self._info is not None and time.monotonic() - self._info_at < INFO_TTL:
-                return self._info
-            parts = self.name.split("/")
-            if len(parts) not in (2, 3) or not all(parts):
-                raise RouterError(f"router name {self.name!r} must be 'org/name' or 'org/name/version'")
-            whoami = _json(_ok(self._send("GET", "/v1/whoami", deadline)))
-            whoami = whoami if isinstance(whoami, dict) else {}
-            if whoami.get("deployment_mode") == "self-hosted":
-                raise RouterError("routers are served on Gradiated Cloud only")
-            workspace = whoami.get("workspace_id")
-            if not isinstance(workspace, str) or not workspace:
-                raise RouterError("could not resolve the workspace for this API key")
-            base = f"/api/v1/workspaces/{quote(workspace, safe='')}/tasks/{quote(parts[1], safe='')}"
-            reference = parts[2] if len(parts) == 3 else None
-            if reference is None:
-                task = _json(_ok(self._send("GET", base, deadline)))
-                reference = task.get("production_version_id") if isinstance(task, dict) else None
-                if not isinstance(reference, str) or not reference:
-                    raise RouterError(f"router {self.name} has no production version")
-            version = _json(_ok(self._send("GET", f"{base}/versions/{quote(reference, safe='')}", deadline)))
-            adapter = version.get("adapter") if isinstance(version, dict) else None
-            if not isinstance(adapter, dict) or adapter.get("format") != "router_bundle":
-                raise RouterError(f"{self.name} is not a router")
-            info = RouterInfo(
-                name=self.name,
-                version_id=str(version.get("id", "")),
-                version_name=str(version.get("name", "")),
-                candidates=_candidate_list(adapter.get("candidates")),
-                fallback_model=str(adapter.get("fallback_model", "")),
+    def _fetch_info(self, deadline: float) -> RouterInfo:
+        parts = self.name.split("/")
+        if len(parts) not in (2, 3) or not all(parts):
+            raise RouterError(f"router name {self.name!r} must be 'org/name' or 'org/name/version'")
+        whoami = _json(_ok(self._send("GET", "/v1/whoami", deadline)))
+        whoami = whoami if isinstance(whoami, dict) else {}
+        if whoami.get("deployment_mode") == "self-hosted":
+            raise RouterError("routers are served on Gradiated Cloud only")
+        workspace = whoami.get("workspace_id")
+        if not isinstance(workspace, str) or not workspace:
+            raise RouterError("could not resolve the workspace for this API key")
+        base = f"/api/v1/workspaces/{quote(workspace, safe='')}/tasks/{quote(parts[1], safe='')}"
+        reference = parts[2] if len(parts) == 3 else None
+        if reference is None:
+            task = _json(_ok(self._send("GET", base, deadline)))
+            reference = task.get("production_version_id") if isinstance(task, dict) else None
+            if not isinstance(reference, str) or not reference:
+                raise RouterError(f"router {self.name} has no production version")
+        version = _json(_ok(self._send("GET", f"{base}/versions/{quote(reference, safe='')}", deadline)))
+        adapter = version.get("adapter") if isinstance(version, dict) else None
+        if not isinstance(adapter, dict) or adapter.get("format") != "router_bundle":
+            raise RouterError(f"{self.name} is not a router")
+        info = RouterInfo(
+            name=self.name,
+            version_id=str(version.get("id", "")),
+            version_name=str(version.get("name", "")),
+            candidates=_candidate_list(adapter.get("candidates")),
+            fallback_model=str(adapter.get("fallback_model", "")),
+        )
+        if info.fallback_model != self.fallback:
+            log.warning(
+                "router %s was trained with fallback %s; this handle falls back to %s",
+                self.name, info.fallback_model, self.fallback,
             )
-            if info.fallback_model != self.fallback:
-                log.warning(
-                    "router %s was trained with fallback %s; this handle falls back to %s",
-                    self.name, info.fallback_model, self.fallback,
-                )
+        with self._lock:
             self._info, self._info_at = info, time.monotonic()
-            return info
+        return info
 
     def _send(self, method: str, path: str, deadline: float, body: Any = None) -> httpx.Response:
         remaining = deadline - time.monotonic()

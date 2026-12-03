@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use reqwest::Method;
 use serde_json::{json, Map, Value};
-use tokio::sync::Mutex;
+use std::sync::Mutex;
+use std::time::Instant;
+use tokio::sync::watch;
 
 use crate::error::{Error, Result};
 use crate::transport::{Req, Transport};
@@ -26,6 +28,17 @@ pub const DEFAULT_ROUTER_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// How long a router's metadata (its production version's candidates) is reused.
 pub const ROUTER_INFO_TTL: Duration = Duration::from_secs(300);
+
+/// How long a background metadata load may take; it never counts against a select's timeout.
+pub const ROUTER_INFO_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
+
+type InfoLoad = watch::Receiver<Option<std::result::Result<RouterInfo, String>>>;
+
+#[derive(Default)]
+struct InfoState {
+    info: Option<(RouterInfo, Instant)>,
+    loading: Option<InfoLoad>,
+}
 
 const QUESTION: &str = "model";
 const GENERATION_ID_HEADER: &str = "x-gradiated-generation-id";
@@ -110,7 +123,7 @@ pub struct Router {
     pub candidates: Option<Vec<String>>,
     pub timeout: Duration,
     transport: Transport,
-    info: Arc<Mutex<Option<(RouterInfo, std::time::Instant)>>>,
+    info: Arc<Mutex<InfoState>>,
 }
 
 impl std::fmt::Debug for Router {
@@ -133,7 +146,7 @@ impl Router {
             candidates: options.candidates,
             timeout: options.timeout,
             transport,
-            info: Arc::new(Mutex::new(None)),
+            info: Arc::new(Mutex::new(InfoState::default())),
         }
     }
 
@@ -177,7 +190,7 @@ impl Router {
                     || matches!(&err, Error::Router(m) if m.starts_with("HTTP 404"));
                 if from_info && rejected {
                     // A promoted version can change the candidates: the next call re-reads them.
-                    *self.info.lock().await = None;
+                    self.info.lock().unwrap().info = None;
                 }
                 let why = reason(&err);
                 if options.strict {
@@ -210,9 +223,85 @@ impl Router {
     pub async fn info(&self, refresh: bool) -> Result<RouterInfo> {
         self.check()?;
         if refresh {
-            *self.info.lock().await = None;
+            self.info.lock().unwrap().info = None;
         }
-        self.load_info().await
+        match self.refresh() {
+            None => Ok(self.cached().expect("fresh metadata is cached")),
+            Some(load) => tokio::time::timeout(
+                ROUTER_INFO_LOAD_TIMEOUT + Duration::from_secs(1),
+                wait(load),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Router(
+                    "timed out loading the router's metadata".into(),
+                ))
+            }),
+        }
+    }
+
+    fn cached(&self) -> Option<RouterInfo> {
+        self.info
+            .lock()
+            .unwrap()
+            .info
+            .as_ref()
+            .map(|(info, _)| info.clone())
+    }
+
+    /// Starts a background metadata load under its own budget unless the cached copy is fresh
+    /// or a load is running; returns the running load, or `None` when the cache is fresh.
+    fn refresh(&self) -> Option<InfoLoad> {
+        let mut state = self.info.lock().unwrap();
+        if state
+            .info
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < ROUTER_INFO_TTL)
+        {
+            return None;
+        }
+        if let Some(load) = &state.loading {
+            return Some(load.clone());
+        }
+        let (tx, rx) = watch::channel(None);
+        state.loading = Some(rx.clone());
+        let this = self.clone();
+        tokio::spawn(async move {
+            let result =
+                match tokio::time::timeout(ROUTER_INFO_LOAD_TIMEOUT, this.fetch_info()).await {
+                    Ok(Ok(info)) => Ok(info),
+                    Ok(Err(err)) => Err(reason(&err)),
+                    Err(_) => Err("timed out loading the router's metadata".to_string()),
+                };
+            {
+                let mut state = this.info.lock().unwrap();
+                if let Ok(info) = &result {
+                    state.info = Some((info.clone(), Instant::now()));
+                }
+                state.loading = None;
+            }
+            let _ = tx.send(Some(result));
+        });
+        Some(rx)
+    }
+
+    /// The cached metadata (stale too, while a refresh runs), or else the running load. The
+    /// caller's own timeout bounds the wait; the load goes on for later calls.
+    async fn current_info(&self) -> Result<RouterInfo> {
+        let load = self.refresh();
+        if let Some(info) = self.cached() {
+            return Ok(info);
+        }
+        wait(load.expect("a load runs when nothing is cached")).await
+    }
+
+    /// `org/name/version`: the version whose candidates are offered (a production alias moves).
+    fn pinned(&self, info: &RouterInfo) -> String {
+        if self.name.split('/').count() == 2 && !info.version_name.is_empty() {
+            format!("{}/{}", self.name, info.version_name)
+        } else {
+            self.name.clone()
+        }
     }
 
     fn check(&self) -> Result<()> {
@@ -234,12 +323,17 @@ impl Router {
         messages: &[Value],
         per_call: Option<&[String]>,
     ) -> Result<RouterSelection> {
-        let offered: Vec<String> = match per_call.or(self.candidates.as_deref()) {
-            Some(list) => list.to_vec(),
-            None => self.load_info().await?.candidates,
+        let (offered, model): (Vec<String>, String) = match per_call.or(self.candidates.as_deref())
+        {
+            Some(list) => (list.to_vec(), self.name.clone()),
+            None => {
+                let info = self.current_info().await?;
+                let model = self.pinned(&info);
+                (info.candidates, model)
+            }
         };
         let body = json!({
-            "model": self.name,
+            "model": model,
             "state": messages,
             "questions": {QUESTION: {"type": "choice", "criteria": offered}},
         });
@@ -300,14 +394,7 @@ impl Router {
         })
     }
 
-    async fn load_info(&self) -> Result<RouterInfo> {
-        let mut cached = self.info.lock().await;
-        if let Some((info, _)) = cached
-            .as_ref()
-            .filter(|(_, at)| at.elapsed() < ROUTER_INFO_TTL)
-        {
-            return Ok(info.clone());
-        }
+    async fn fetch_info(&self) -> Result<RouterInfo> {
         let parts: Vec<&str> = self.name.split('/').collect();
         if !(parts.len() == 2 || parts.len() == 3) || parts.iter().any(|p| p.is_empty()) {
             return Err(Error::Router(format!(
@@ -395,8 +482,18 @@ impl Router {
                 self.fallback
             );
         }
-        *cached = Some((info.clone(), std::time::Instant::now()));
         Ok(info)
+    }
+}
+
+async fn wait(mut load: InfoLoad) -> Result<RouterInfo> {
+    let outcome = load
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|_| Error::Router("the router's metadata load stopped".into()))?;
+    match outcome.as_ref().expect("waited for a result") {
+        Ok(info) => Ok(info.clone()),
+        Err(message) => Err(Error::Router(message.clone())),
     }
 }
 
