@@ -23,7 +23,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import import_runner, sources
+from . import import_runner, limits, sources
 from .parts import Part, PartWriter
 from .runner_types import ImportSummary
 
@@ -39,56 +39,9 @@ def chunk_bytes() -> int:
     return int(os.environ.get("GRAD_IMPORT_BULK_CHUNK_BYTES") or 64 * 1024 * 1024)
 
 
-CGROUP = Path("/sys/fs/cgroup")
-
-
-def _read(path: Path) -> str | None:
-    try:
-        return path.read_text().strip()
-    except OSError:
-        return None
-
-
-def _cpus(root: Path = CGROUP) -> float:
-    """CPUs this process may use: its affinity, capped by the container's CPU quota (cgroup v2
-    ``cpu.max`` or v1 ``cpu.cfs_quota_us``), not the host's cores."""
-    try:
-        cpus = float(len(os.sched_getaffinity(0)))
-    except (AttributeError, OSError):
-        cpus = float(os.cpu_count() or 1)
-    v2 = _read(root / "cpu.max")
-    if v2:
-        quota, _, period = v2.partition(" ")
-        if quota != "max" and period:
-            cpus = min(cpus, int(quota) / int(period))
-        return cpus
-    quota, period = _read(root / "cpu" / "cpu.cfs_quota_us"), _read(root / "cpu" / "cpu.cfs_period_us")
-    if quota and period and int(quota) > 0:
-        cpus = min(cpus, int(quota) / int(period))
-    return cpus
-
-
-def _available_memory(root: Path = CGROUP) -> int | None:
-    """Memory this process may still use: the host's MemAvailable, capped by the container's
-    limit less its usage (cgroup v2 ``memory.max`` or v1 ``memory.limit_in_bytes``)."""
-    free: int | None = None
-    try:
-        with open("/proc/meminfo") as fh:
-            for line in fh:
-                if line.startswith("MemAvailable:"):
-                    free = int(line.split()[1]) * 1024
-    except OSError:
-        pass
-    for limit_file, usage_file in (
-        (root / "memory.max", root / "memory.current"),
-        (root / "memory" / "memory.limit_in_bytes", root / "memory" / "memory.usage_in_bytes"),
-    ):
-        limit, usage = _read(limit_file), _read(usage_file)
-        if limit and limit != "max" and limit.isdigit() and int(limit) < 1 << 60:
-            room = max(0, int(limit) - int(usage or 0))
-            free = room if free is None else min(free, room)
-            break
-    return free
+CGROUP = limits.CGROUP
+_cpus = limits.cpus
+_available_memory = limits.available_memory
 
 
 def processes(root: Path = CGROUP) -> int:

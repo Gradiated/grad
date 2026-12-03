@@ -32,7 +32,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from . import segments
+from . import limits, segments
 from .segments import bucket_range
 
 # Columns of a merged row (the segment's, without seq/kind).
@@ -106,15 +106,24 @@ class Plan:
         )
 
 
+def _default_memory() -> str:
+    """40% of the container's memory limit (the rest is pyarrow's batches and the worker),
+    at most 4 GB. Measured: 2M-row folds fit 800 MB with 2 threads at a 1.3 GB peak."""
+    limit = limits.memory_limit() or limits.available_memory()
+    if not limit:
+        return "4GB"
+    return f"{max(256, min(4096, int(limit * 0.4) >> 20))}MB"
+
+
 def connect(*, memory_limit: str | None = None, temp_dir: str | None = None, threads: int | None = None) -> duckdb.DuckDBPyConnection:
     """An in-memory DuckDB with bounded memory (``GRAD_DUCKDB_MEMORY_LIMIT``, default 4GB; folds,
     filters and reads were measured to fit 1GB at 2M rows per bucket), spilling to ``temp_dir``."""
     con = duckdb.connect(":memory:")
-    limit = memory_limit or os.environ.get("GRAD_DUCKDB_MEMORY_LIMIT") or "4GB"
+    limit = memory_limit or os.environ.get("GRAD_DUCKDB_MEMORY_LIMIT") or _default_memory()
     con.execute(f"SET memory_limit = '{_safe(limit)}'")
     if temp_dir:
         con.execute(f"SET temp_directory = '{_safe(temp_dir)}'")
-    n = threads or int(os.environ.get("GRAD_DUCKDB_THREADS") or 0)
+    n = threads or int(os.environ.get("GRAD_DUCKDB_THREADS") or 0) or max(1, int(limits.cpus()))
     if n:
         con.execute(f"SET threads = {int(n)}")
     # Every ordered output sorts explicitly; keeping insertion order would buffer wide rows.
@@ -197,16 +206,26 @@ def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope:
         FROM ({rows})
         """)
         return
-    narrow = _delta_rows(plan, bucket, "id, id_hash, kind, seq, scores, expected_output", scope)
-    con.execute(f"""
-    CREATE OR REPLACE TEMP TABLE grad_facts AS
-    SELECT id, any_value(id_hash) AS id_hash,
-      arg_max(struct_pack(rank := rank, frow := frow, seq := seq), {order}) FILTER (WHERE kind = 'record') AS ptr,
-      max({order}) AS last_ord,
-      list_reduce(list(scores ORDER BY {order}) FILTER (WHERE scores IS NOT NULL), (a, b) -> map_concat(a, b)) AS d_scores,
-      arg_max(expected_output, {order}) FILTER (WHERE expected_output IS NOT NULL AND expected_output <> 'null') AS d_expected
-    FROM ({narrow}) GROUP BY id
-    """)
+    columns = "id, id_hash, kind, seq, scores, expected_output"
+    total = int(con.execute(f"SELECT count(*) FROM ({_delta_rows(plan, bucket, columns, scope)})").fetchone()[0])  # type: ignore[index]
+    # The per-id aggregate runs over hash sub-ranges of at most about SORT_CHUNK_ROWS rows each
+    # (its ordered score lists don't spill: measured, 1M ids failed at 800 MB / 2 threads).
+    split = 0
+    while total >> split > SORT_CHUNK_ROWS:
+        split += 1
+    bits, at = scope if scope else (plan.bits, bucket)
+    for sub in range(1 << split):
+        narrow = _delta_rows(plan, bucket, columns, (bits + split, (at << split) | sub) if split else scope)
+        verb = "CREATE OR REPLACE TEMP TABLE grad_facts AS" if sub == 0 else "INSERT INTO grad_facts"
+        con.execute(f"""
+        {verb}
+        SELECT id, any_value(id_hash) AS id_hash,
+          arg_max(struct_pack(rank := rank, frow := frow, seq := seq), {order}) FILTER (WHERE kind = 'record') AS ptr,
+          max({order}) AS last_ord,
+          list_reduce(list(scores ORDER BY {order}) FILTER (WHERE scores IS NOT NULL), (a, b) -> map_concat(a, b)) AS d_scores,
+          arg_max(expected_output, {order}) FILTER (WHERE expected_output IS NOT NULL AND expected_output <> 'null') AS d_expected
+        FROM ({narrow}) GROUP BY id
+        """)
     wide = _delta_rows(plan, bucket, ", ".join(_CONTENT), scope)
     content = ", ".join(f"{c} := w.{c}" for c in _CONTENT)
     con.execute(f"""

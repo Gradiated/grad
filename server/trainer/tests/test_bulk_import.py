@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from grad_trainer import bulk_import, import_runner, parts, segments
+from grad_trainer import bulk_import, dataset_sql, import_runner, limits, parts, segments
 from tests.test_segments import _random_records
 
 
@@ -148,6 +148,11 @@ class BulkImportTest(unittest.TestCase):
             with mock.patch.object(bulk_import, "_available_memory", return_value=64 * gb):
                 self.assertEqual(bulk_import.processes(v1), 3)
             self.assertEqual(bulk_import._cpus(v1), 4.0)
+            # DuckDB gets 40% of the container's memory (a 2 Gi import pool: 819 MB).
+            self.assertEqual(limits.memory_limit(small), 8 * gb)
+            self.assertIsNone(limits.memory_limit(v1))
+            with mock.patch.object(limits, "memory_limit", return_value=2 * gb):
+                self.assertEqual(dataset_sql._default_memory(), "819MB")
 
 
 if __name__ == "__main__":

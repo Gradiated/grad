@@ -177,7 +177,10 @@ in an aggregate, a sort or a join's build side:
 
 Measured on this design (trace-shaped rows, `GRAD_DUCKDB_MEMORY_LIMIT=1GB`, 16 threads): a
 minor or major fold of 2M rows (1M ids) peaks at about 2.4 GB RSS, the same as at 1M. Before
-these changes, a 600k-row fold failed at 1 GB. The default limit is 4 GB.
+these changes, a 600k-row fold failed at 1 GB. The per-id aggregate of the delta merge runs
+over hash sub-ranges of at most `GRAD_DUCKDB_SORT_CHUNK_ROWS` rows, because its ordered score lists
+don't spill. By default DuckDB gets 40% of the container's memory (cgroup), at most 4 GB, and its
+CPU quota.
 
 **Provisional reads.** A minor fold never reads the base, so it can't merge a re-sent record's
 delta row with that record's base scores. Readers therefore read a delta record exactly as the
@@ -286,7 +289,7 @@ payload whole. Only a match rate under about one per row group would let it skip
 | `GRAD_IMPORT_BULK_MIN_BYTES` | 256 MiB | The smallest JSONL upload the bulk path takes. |
 | `GRAD_IMPORT_BULK_CHUNK_BYTES` | 64 MiB | A bulk chunk (one part). A pool process peaks at about 12× this. |
 | `GRAD_IMPORT_PROCESSES` | the container's CPU quota − 1, at most 8, within half its free memory (cgroup limits, not the host's) | Bulk import processes per job; 1 means the per-row path. |
-| `GRAD_DUCKDB_MEMORY_LIMIT`, `GRAD_DUCKDB_THREADS` | `4GB`, DuckDB's | Worker-side DuckDB limits (folds, filters, exports, the trainer's merge). |
+| `GRAD_DUCKDB_MEMORY_LIMIT`, `GRAD_DUCKDB_THREADS` | 40% of the container's memory (at most 4 GB), its CPU quota | Worker-side DuckDB limits (folds, filters, exports, the trainer's merge). Measured at 800 MB and 2 threads (the Helm import pool's 2 Gi / 2 CPUs): a 2M-row fold peaks at 1.3 GB RSS, and reading a 1M-row base plus a 200k delta runs at 27.6k rows/s. |
 | `GRAD_DUCKDB_SORT_CHUNK_ROWS` | `250000` | The most rows one ordered write or read sorts at a time. |
 
 ## Consumers
