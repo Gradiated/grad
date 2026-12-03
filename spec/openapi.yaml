@@ -11389,6 +11389,13 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+        "410":
+          description: "export_expired: the export's files are gone (a day before the orphan sweep removes them); create a new
+            export."
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
         "422":
           description: Validation failed.
           content:
@@ -14082,7 +14089,8 @@ paths:
   /v1/trainer-jobs/{id}/dataset:
     get:
       operationId: downloadTrainerDataset
-      summary: The pinned dataset version of a claimed train or eval job as a read plan of Parquet segments
+      summary: The pinned dataset version of a claimed train or eval job as a read plan of Parquet segments; for a fold job,
+        its input base and delta, signed again
       tags: *a5
       x-internal: true
       parameters:

@@ -82,8 +82,11 @@ def run_fold(
     upload: Upload,
     should_stop: Callable[[], bool] = lambda: False,
     memory_limit: str | None = None,
+    resign: Callable[[], dict[str, Any]] | None = None,
 ) -> FoldResult:
-    """Runs a fold job and returns the ``fold`` result for ``/complete``."""
+    """Runs a fold job and returns the ``fold`` result for ``/complete``. ``resign`` returns the
+    fold's input plan freshly signed (``GET /v1/trainer-jobs/{id}/dataset``): a major fold that
+    runs longer than the credentials that signed its base URLs asks for new ones."""
     started = time.monotonic()
     inputs = workdir / "inputs"
     outputs = workdir / "outputs"
@@ -156,7 +159,16 @@ def run_fold(
                     raise InterruptedError("stopped")
                 held = inputs / f"base-{parent}"
                 held.mkdir(parents=True, exist_ok=True)
-                local = _fetch([r for r in base_refs if int(r["bucket"]) == parent], held, download)
+                try:
+                    local = _fetch([r for r in base_refs if int(r["bucket"]) == parent], held, download)
+                except Exception as exc:
+                    if resign is None or getattr(exc, "status", None) != 403:
+                        raise
+                    # The base URLs outlived their credentials: sign them again, retry this bucket.
+                    base_refs = list(resign().get("base") or [])
+                    shutil.rmtree(held, ignore_errors=True)
+                    held.mkdir(parents=True, exist_ok=True)
+                    local = _fetch([r for r in base_refs if int(r["bucket"]) == parent], held, download)
                 base_by_bucket: list[list[str]] = [[] for _ in range(1 << bits_in)]
                 base_by_bucket[parent] = [f["path"] for f in local]
                 plan = dataset_sql.Plan(bits=bits_in, base=base_by_bucket, deltas=changes)

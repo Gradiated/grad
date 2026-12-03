@@ -1480,7 +1480,11 @@ class TrainerWorker:
         if run is None:
             return self._complete(state, {"status": "failed", "error": f"Unknown dataset job op {op!r}."})
         try:
-            result = run(spec, job_dir / op, download=self.client.download_planned, upload=upload, should_stop=state.stop.is_set)
+            extra: dict[str, Any] = {}
+            if op == "fold":
+                plan = f"/v1/trainer-jobs/{urllib.parse.quote(state.job_id)}/dataset?attempt={state.attempt}"
+                extra["resign"] = lambda: self.client.get_json(plan)
+            result = run(spec, job_dir / op, download=self.client.download_planned, upload=upload, should_stop=state.stop.is_set, **extra)
         except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
             raise
         except InterruptedError:

@@ -45,7 +45,7 @@ export const jsonResponse = <T extends z.ZodType>(
   content: { "application/json": { schema } },
 });
 
-const problem = (description: string) => ({
+export const problem = (description: string) => ({
   description,
   content: problemContent,
 });

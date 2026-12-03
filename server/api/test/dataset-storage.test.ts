@@ -426,6 +426,73 @@ describe("dataset storage (Parquet segments)", () => {
     ).toBe(false);
   });
 
+  it("never lets views whose filter failed starve maintenance's folds", async () => {
+    await t.close();
+    vi.stubEnv("GRAD_DATASET_PUSH_WAIT_SECONDS", "0");
+    t = await makeTestApp({ foldWorker: false });
+    const worker = startFoldWorker({
+      request: t.request,
+      token: TRAINER_KEY,
+      queued: () => t.deps.store.datasetJobs.anyQueued(),
+    });
+    const src = await t.json<{ id: string }>("/v1/datasets/src/records", {
+      body: { records: sftRecords(3) },
+    });
+    await t.services.datasetJobs.waitReady(src.body.id, 1, 10_000);
+    await worker.stop();
+    // 101 views whose filter jobs failed: each has a pending version 1 forever.
+    for (let i = 0; i < 101; i += 1) {
+      const view = await t.json("/v1/datasets/src/filter", {
+        body: { name: `v${i}`, ids: [`x${i}`] },
+      });
+      expect(view.status).toBe(201);
+    }
+    await sql(
+      `UPDATE grad_jobs SET status = 'failed'
+       WHERE kind = 'dataset' AND payload->>'op' = 'filter'`,
+    );
+    // A dataset whose version waits for maintenance (committed without a fold request).
+    const other = await t.json<{ id: string }>("/v1/datasets/other/records", {
+      body: { records: sftRecords(2) },
+    });
+    await sql(
+      "UPDATE grad_jobs SET status = 'cancelled' WHERE kind = 'dataset' AND payload->>'op' = 'fold'",
+    );
+    expect(await t.deps.store.datasetJobs.activeFold(other.body.id)).toBeNull();
+    await t.services.datasetJobs.tick(t.clock.now());
+    expect(
+      await t.deps.store.datasetJobs.activeFold(other.body.id),
+    ).not.toBeNull();
+  });
+
+  it("signs a claimed fold's inputs again for its worker", async () => {
+    await t.close();
+    vi.stubEnv("GRAD_DATASET_PUSH_WAIT_SECONDS", "0");
+    t = await makeTestApp({ foldWorker: false });
+    await t.json("/v1/datasets/long/records", {
+      body: { records: sftRecords(3) },
+    });
+    const claim = await t.json<{
+      job: { id: string; attempt: number; dataset_job: { op: string } };
+    }>("/v1/trainer-jobs/claim", {
+      token: TRAINER_KEY,
+      body: { worker_id: "w1", lease_seconds: 600, kinds: ["dataset"] },
+    });
+    const job = claim.body.job;
+    expect(job.dataset_job.op).toBe("fold");
+    const plan = await t.json<{ version: number; base: unknown[] }>(
+      `/v1/trainer-jobs/${job.id}/dataset?attempt=${job.attempt}`,
+      { token: TRAINER_KEY },
+    );
+    expect(plan.status).toBe(200);
+    expect(plan.body).toMatchObject({ version: 1, base: [], deltas: [] });
+    const stale = await t.json(
+      `/v1/trainer-jobs/${job.id}/dataset?attempt=${job.attempt + 1}`,
+      { token: TRAINER_KEY },
+    );
+    expect(stale.status).toBe(409);
+  });
+
   it("queues one fold per dataset, and backs off a fold that keeps failing", async () => {
     await t.close();
     vi.stubEnv("GRAD_DATASET_PUSH_WAIT_SECONDS", "0");

@@ -713,6 +713,15 @@ export const createDatasetRepository = (
                WHERE j.kind = 'dataset' AND j.status IN ('queued', 'running')
                  AND j.payload->>'op' = 'fold'
                  AND j.payload->>'dataset_id' = v.dataset_id)
+             -- A view folds once its latest filter job completed: one still running, or failed,
+             -- has nothing to fold (and must not fill the page others need).
+             AND NOT EXISTS (
+               SELECT 1 FROM (
+                 SELECT j.status FROM grad_jobs j
+                 WHERE j.kind = 'dataset' AND j.payload->>'op' = 'filter'
+                   AND j.payload->>'dataset_id' = v.dataset_id
+                 ORDER BY j.created_at DESC, j.id DESC LIMIT 1) f
+               WHERE f.status <> 'completed')
            GROUP BY v.dataset_id, d.workspace_id
            ORDER BY since LIMIT $1`,
           [limit],

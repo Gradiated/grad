@@ -482,7 +482,12 @@ export const writeExport = async (count: number, urlOf: (i: number) => Promise<s
   };
   if (format === "parquet" && count !== 1) {
     await mkdir(path, { recursive: true });
-    for (let i = 0; i < count; i += 1) await fetchTo(await urlOf(i), join(path, `part-${String(i).padStart(5, "0")}.parquet`));
+    const { rm: remove } = await import("node:fs/promises");
+    for (let i = 0; i < count; i += 1) {
+      const part = join(path, `part-${String(i).padStart(5, "0")}.parquet`);
+      await remove(part, { force: true }); // a download again replaces it, never appends
+      await fetchTo(await urlOf(i), part);
+    }
     return;
   }
   await mkdir(dirname(path), { recursive: true });

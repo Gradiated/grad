@@ -238,6 +238,43 @@ class FoldTest(unittest.TestCase):
         # Never two buckets' base inputs, nor two buckets' outputs, on disk at once.
         self.assertTrue(all(inputs <= 1 and outputs <= 1 for _, inputs, outputs in seen), seen)
 
+    def test_a_major_fold_signs_its_base_again_when_urls_expire(self) -> None:
+        records = [{"id": f"r{i}", "prompt": "p"} for i in range(400)]
+        self._fold([self._part(records)], "major", 2)
+        expired = {f["url"] for f in self.base if f["bucket"] == 2}
+
+        class Expired(Exception):
+            status = 403
+
+        download = self._download
+
+        def picky(url: str, dest: Path) -> None:
+            if url in expired:
+                raise Expired(url)
+            download(url, dest)
+
+        signed = {"n": 0}
+
+        def resign() -> dict[str, Any]:
+            signed["n"] += 1
+            fresh = []
+            for f in self.base:  # the same files under new (copied) names
+                copy = Path(f["url"]).with_name(f"fresh-{Path(f['url']).name}")
+                shutil.copyfile(f["url"], copy)
+                fresh.append({**f, "url": str(copy)})
+            return {"base": fresh, "deltas": []}
+
+        late = [{"id": r["id"], "metadata": {"score_update": True}, "scores": {"s": 1.0}} for r in records[::5]]
+        spec = {"mode": "major", "input_bucket_bits": 2, "bucket_bits": 2, "base": self.base, "delta": [], "parts": [self._part(late)],
+                "max_file_rows": 50, "base_records": 400, "base_rows": 400}  # fmt: skip
+        result = dataset_jobs.run_fold(spec, self.dir / "resigned", download=picky, upload=self._upload, resign=resign)
+        self.assertEqual(signed["n"], 1)
+        self.assertEqual(sorted(result.payload["rewritten"]), [0, 1, 2, 3])
+        self.assertEqual(result.payload["records"], 400)
+        # Without a way to sign again, the 403 stands (the attempt is handed back).
+        with self.assertRaises(Expired):
+            dataset_jobs.run_fold(spec, self.dir / "unsigned", download=picky, upload=self._upload)
+
     def test_a_major_fold_rewrites_only_touched_buckets(self) -> None:
         records = [{"id": f"r{i}", "prompt": "p", "timestamp": f"2025-01-{1 + i % 28:02d}"} for i in range(400)]
         self._fold([self._part(records)], "major", 2)

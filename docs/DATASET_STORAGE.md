@@ -171,7 +171,10 @@ input and output, never the whole base.
 fold become ready only after it, plus one minor fold. At 1B rows a major fold rewrites up to 64
 buckets of about 15.6M rows. At the measured ~30k rows/s per worker (a 2M-row major fold in
 66 s), that is about 9 minutes per bucket and 9–10 hours for all 64 (inferred), every ~20 hours
-at 1M events/hour. Reads stay available throughout, at the last ready version. Fanning a major
+at 1M events/hour. Reads stay available throughout, at the last ready version. A fold that
+long outlives the credentials that signed its base URLs (EKS Pod Identity: a few hours). On a
+403, the worker asks `GET /v1/trainer-jobs/{id}/dataset` (lease-checked) to sign them again and
+retries only that bucket. Fanning a major
 fold out by bucket across workers (future work) would cut this to about one bucket's time.
 
 **Bounded memory.** DuckDB 1.5 spills joins, plain aggregates and narrow sorts, but not an
@@ -265,8 +268,12 @@ A score or metadata filter still reads about the whole version. Its matches fall
 group (64k rows), the map columns have no statistics to skip on, and DuckDB reads a row group's
 payload whole. Only a match rate under about one per row group would let it skip.
 
-- **`POST /v1/datasets/{name}/filter`** validates the filter, creates the view dataset (version
-  0, `metadata.view`) and queues a `filter` job. The job runs DuckDB over the source version's
+- **`POST /v1/datasets/{name}/filter`** validates the filter, then in one transaction creates
+  the view dataset (`metadata.view`) with a pending, empty version 1 and queues a `filter` job.
+  Clients therefore wait for `ready_version >= version` as for any write. The job's matches
+  become version 2, even when there are none, and fold. A view never folds before its job
+  completes. A view whose job failed answers GET and reads with 409 `dataset_filter_failed`,
+  and the same filter again re-queues it. The job runs DuckDB over the source version's
   plan: filters on merged columns, then an optional deterministic `sample: {size, seed}` (the
   lowest `md5(seed:id)` of the matches). It writes the matches as the view's ingest parts, which
   fold like any version. The route waits, bounded by the push wait, for the view to be readable,

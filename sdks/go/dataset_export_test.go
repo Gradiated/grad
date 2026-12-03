@@ -146,8 +146,10 @@ func TestDownloadWritesTheExportsFiles(t *testing.T) {
 	routes["POST /v1/datasets/logs/exports"] = jsonValue(202, files("parquet", "p0", "p1"))
 	routes["GET /v1/datasets/logs/exports/dse_1"] = jsonValue(200, files("parquet", "p0", "p1"))
 	pq := filepath.Join(dir, "logs-parquet")
-	if _, err := c.Datasets.Download(ctx, "logs", pq, grad.DownloadOptions{Format: grad.DownloadParquet}); err != nil {
-		t.Fatal(err)
+	for range 2 { // a second download replaces the parts, never appends to them
+		if _, err := c.Datasets.Download(ctx, "logs", pq, grad.DownloadOptions{Format: grad.DownloadParquet}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for i, want := range []string{"PAR1-zero", "PAR1-one"} {
 		if b, _ := os.ReadFile(filepath.Join(pq, "part-0000"+itoa(i)+".parquet")); string(b) != want {

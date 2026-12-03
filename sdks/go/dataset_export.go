@@ -140,6 +140,7 @@ func (s *DatasetsService) writeExport(ctx context.Context, count int, urlOf func
 				return err
 			}
 			target := filepath.Join(path, fmt.Sprintf("part-%05d.parquet", i))
+			_ = os.Remove(target) // a download again replaces it, never appends
 			if err := s.fetchInto(ctx, u, target, false); err != nil {
 				return err
 			}

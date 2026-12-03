@@ -4,6 +4,7 @@ import type { AuthPrincipal } from "../adapters.js";
 import type {
   CompleteJobRequestSchema,
   DatasetJobSpec,
+  DatasetReadPlan,
   TrainerJob,
   WorkerUploadRequestSchema,
 } from "../contracts.js";
@@ -25,6 +26,7 @@ import {
   fenceOf,
   holdsLease,
   leaseLost,
+  loadForReader,
   loadForWorker,
   RELEASE,
   requeuePatch,
@@ -172,6 +174,12 @@ export interface DatasetJobService {
     version: number,
     timeoutMs: number,
   ): Promise<"pending" | "ready" | "superseded">;
+  /** A claimed fold's input base and delta as a read plan, freshly signed (lease-checked). */
+  inputPlan(
+    principal: AuthPrincipal,
+    id: string,
+    attempt: number,
+  ): Promise<DatasetReadPlan>;
   /** Maintenance: folds for datasets with pending versions (big ones at most every interval). */
   tick(now: Date): Promise<number>;
   createUpload(
@@ -537,6 +545,31 @@ export const createDatasetJobService = (
         if (state !== "pending" || Date.now() >= deadline) return state;
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
+    },
+
+    inputPlan: async (principal, id, attempt) => {
+      await loadForReader(store, principal, id, attempt);
+      const job = await load(id);
+      if (job.op !== "fold" || !job.fold) {
+        throw conflict("wrong_job_kind", `Job ${id} is not a claimed fold.`);
+      }
+      const fold = job.fold;
+      const signed = async (f: DatasetFold | null) =>
+        (await files(f)).map(({ bucket, url, bytes, rows }) => ({
+          bucket,
+          url,
+          bytes,
+          rows,
+        }));
+
+      return {
+        format: "grad.dataset/2",
+        version: fold.version,
+        record_count: fold.base?.records ?? 0,
+        bucket_bits: fold.base?.bucket_bits ?? 0,
+        base: await signed(fold.base),
+        deltas: await signed(fold.delta),
+      };
     },
 
     tick: async (now) => {

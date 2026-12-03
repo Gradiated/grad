@@ -117,8 +117,9 @@ def _default_memory() -> str:
 
 
 def connect(*, memory_limit: str | None = None, temp_dir: str | None = None, threads: int | None = None) -> duckdb.DuckDBPyConnection:
-    """An in-memory DuckDB with bounded memory (``GRAD_DUCKDB_MEMORY_LIMIT``, default 4GB; folds,
-    filters and reads were measured to fit 1GB at 2M rows per bucket), spilling to ``temp_dir``."""
+    """An in-memory DuckDB with bounded memory (``GRAD_DUCKDB_MEMORY_LIMIT``; default 40% of the
+    container's cgroup memory, at most 4 GB) and threads (``GRAD_DUCKDB_THREADS``; default its CPU
+    quota), spilling to ``temp_dir``. Measured: 2M-row folds fit 800 MB / 2 threads."""
     con = duckdb.connect(":memory:")
     limit = memory_limit or os.environ.get("GRAD_DUCKDB_MEMORY_LIMIT") or _default_memory()
     con.execute(f"SET memory_limit = '{_safe(limit)}'")
