@@ -133,7 +133,6 @@ def partition_by_bucket(paths: Sequence[str], bits: int, out: Path, *, ranked: b
     writers: dict[int, pq.ParquetWriter] = {}
     buffers: dict[int, list[pa.Table]] = {}
     sizes: dict[int, int] = {}
-    schema: pa.Schema | None = None
 
     def flush(bucket: int) -> None:
         if not buffers.get(bucket):
@@ -147,12 +146,11 @@ def partition_by_bucket(paths: Sequence[str], bits: int, out: Path, *, ranked: b
     for rank, path in enumerate(paths):
         file = pq.ParquetFile(path)
         for batch in file.iter_batches(batch_size=8192):
-            table = pa.Table.from_batches([batch])
+            # Every input (an ingest part, a merged delta, a base file) to the segment schema
+            # (segments.SCHEMA, metadata dropped), so files from different writers mix.
+            table = pa.Table.from_batches([batch]).select(list(segments.COLUMNS)).cast(segments.SCHEMA.remove_metadata())
             if ranked:
                 table = table.append_column("rank", pa.array([rank] * table.num_rows, pa.int64()))
-            if schema is None:
-                schema = table.schema
-            table = table.cast(schema)
             ids = table.column("id_hash")
             buckets = pc.shift_right(ids, pa.scalar(shift, pa.uint64())) if bits else pa.array([0] * table.num_rows, pa.uint64())
             for b in pc.unique(buckets).to_pylist():

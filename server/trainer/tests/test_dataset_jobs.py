@@ -278,6 +278,23 @@ class FoldTest(unittest.TestCase):
         with self.assertRaises(Expired):
             dataset_jobs.run_fold(spec, self.dir / "unsigned", download=picky, upload=self._upload)
 
+    def test_folds_mix_a_merged_delta_with_new_parts(self) -> None:
+        """The partition pass reads a written delta and ingest parts (different writers) together."""
+        rng = random.Random(12)
+        first = _random_records(rng, 300, 120)
+        later = _random_records(rng, 300, 120)  # records, re-sends and score updates
+        rows = lambda rs, at=0: [segments.record_to_row(r, at + i) for i, r in enumerate(rs)]  # noqa: E731
+        self._fold([self._part(first)], "minor", 0)  # a delta, as write_delta writes it
+        self.assertTrue(self.delta)
+        out = self._fold([self._part(later[:150]), self._part(later[150:], sort=True)], "minor", 0)
+        self.assertEqual(out["kind"], "delta")
+        self.assertEqual(self._read(), _as_records(segments.merge_rows(rows(first + later))))
+        # A split over the same delta plus more parts: exact, in 4 buckets.
+        more = _random_records(rng, 200, 120)
+        out = self._fold([self._part(more)], "major", 2)
+        self.assertEqual(sorted(out["rewritten"]), [0, 1, 2, 3])
+        self.assertEqual(self._read(), _as_records(segments.merge_rows(rows(first + later + more))))
+
     def test_a_major_fold_rewrites_only_touched_buckets(self) -> None:
         records = [{"id": f"r{i}", "prompt": "p", "timestamp": f"2025-01-{1 + i % 28:02d}"} for i in range(400)]
         self._fold([self._part(records)], "major", 2)
