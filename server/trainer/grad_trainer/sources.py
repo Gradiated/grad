@@ -8,7 +8,7 @@ import math
 import os
 import re
 from pathlib import Path
-from typing import IO, Any, Iterator
+from typing import IO, Any, Iterable, Iterator
 
 from . import benchmarks
 from .errors import SourceUnavailableError
@@ -238,17 +238,22 @@ def file_rows(path: Path, fmt: str = "auto") -> Iterator[Row]:
             for index, row in enumerate(rows):
                 yield f"item {index}", row, None
             return
-        for number, line in enumerate(fh, start=1):
-            if not line.strip():
-                continue
-            try:
-                yield f"line {number}", json.loads(line), None
-            except UnicodeDecodeError:
-                yield f"line {number}", None, "invalid UTF-8"
-            except RecursionError:
-                yield f"line {number}", None, "invalid JSON (nested too deeply)"
-            except ValueError as exc:
-                yield f"line {number}", None, f"invalid JSON ({getattr(exc, 'msg', exc)})"
+        yield from jsonl_rows(fh)
+
+
+def jsonl_rows(lines: Iterable[bytes], start: int = 1) -> Iterator[Row]:
+    """Rows of JSONL lines numbered from ``start``; a bad line is an error row, never fatal."""
+    for number, line in enumerate(lines, start=start):
+        if not line.strip():
+            continue
+        try:
+            yield f"line {number}", json.loads(line), None
+        except UnicodeDecodeError:
+            yield f"line {number}", None, "invalid UTF-8"
+        except RecursionError:
+            yield f"line {number}", None, "invalid JSON (nested too deeply)"
+        except ValueError as exc:
+            yield f"line {number}", None, f"invalid JSON ({getattr(exc, 'msg', exc)})"
 
 
 def hf_rows(source: dict[str, Any]) -> Iterator[Row]:

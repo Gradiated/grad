@@ -27,7 +27,7 @@ from typing import Any, Callable, Iterable
 from .errors import SourceUnavailableError
 from .formats import FORMATS, is_otel, is_standard_layout
 from .providers import PROVIDERS, SyncEngine, build_provider
-from .records import is_usable
+from .records import is_score_update, is_usable
 from .runner_types import ImportSummary
 from .sources import file_rows, hf_rows
 
@@ -56,7 +56,10 @@ def parse_row(row: Any, source: str = "auto") -> tuple[dict[str, Any] | None, st
         return None, "not_an_object"
     name = detect_source(row) if source == "auto" else source
     record = FORMATS[name](row) if name in FORMATS else PROVIDERS[name]().to_record(row)
-    if record is None or not is_usable(record):
+    if record is None:
+        return None, f"{name}:no_messages"
+    # A score update (metadata.score_update, an id, scores) overlays an earlier record.
+    if not is_usable(record) and not (is_score_update(record) and record.get("id")):
         return None, f"{name}:no_messages"
     return record, None
 
@@ -121,6 +124,17 @@ def run(
         raise SourceUnavailableError(f"Unknown import source type '{kind}' (file, hf or provider).")
 
     batch_size = max(1, int(source.get("batch_size", DEFAULT_BATCH_SIZE)))
+    return emit_rows(rows, connector, emit_batch=emit_batch, batch_size=batch_size)
+
+
+def emit_rows(
+    rows: Iterable[tuple[str, Any, str | None]],
+    connector: str | None,
+    *,
+    emit_batch: Callable[[list[dict[str, Any]]], None],
+    batch_size: int = DEFAULT_BATCH_SIZE,
+) -> ImportSummary:
+    """Parses file rows ``(location, row, error)`` into records, emitted in batches."""
     summary = ImportSummary(records=0, skipped=0, errors=[])
     batch: list[dict[str, Any]] = []
 

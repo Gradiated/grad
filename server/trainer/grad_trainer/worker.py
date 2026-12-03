@@ -43,6 +43,7 @@ import duckdb
 import pyarrow as pa
 
 from . import artifact_import
+from . import bulk_import
 from . import dataset_jobs
 from . import logs
 from . import import_runner as connector_import_runner
@@ -1539,15 +1540,34 @@ class TrainerWorker:
 
         work = job_dir / "work"
         work.mkdir()
+        forced = None if connector in (None, "auto") else str(connector)
+
+        def check_stop() -> None:
+            if state.stop.is_set():
+                raise _StopImport()
+
         try:
-            summary = runner.run(
-                source,
-                None if connector in (None, "auto") else str(connector),
-                emit_batch=emit_batch,
-                workdir=work,
-                source_page=source_page,
-            )
-            parts.close()
+            if runner is connector_import_runner and bulk_import.eligible(source, forced):
+                # A large JSONL upload: parsed on every core, one part per chunk.
+                bulk = bulk_import.run(
+                    Path(source["path"]),
+                    forced,
+                    workdir=work / "bulk",
+                    id_prefix=f"{state.job_id}:{state.attempt}",
+                    upload=upload_part,
+                    check_stop=check_stop,
+                )
+                summary = bulk.summary
+                parts.dropped, parts.reasons = bulk.dropped, bulk.reasons
+            else:
+                summary = runner.run(
+                    source,
+                    forced,
+                    emit_batch=emit_batch,
+                    workdir=work,
+                    source_page=source_page,
+                )
+                parts.close()
         except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
             raise
         except _StopImport:

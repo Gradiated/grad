@@ -29,7 +29,7 @@ with a pure-JS Parquet reader (`hyparquet`) using S3 range reads.
   into **64** (the top 6 bits of `id_hash`). It stays at 64 afterwards. The top-bits scheme
   keeps a later raise possible.
 - JSONL exists only at the edges: push, import and download. Downloads default to JSONL and
-  take `format="parquet"` (PR 5).
+  take `format="parquet"`.
 
 ## Records and the merge rule
 
@@ -227,6 +227,10 @@ version.
 | `GRAD_DATASET_FOLD_INTERVAL_SECONDS` | `120` | A dataset with a base folds at most this often. |
 | `GRAD_DATASET_MAJOR_FOLD_RATIO` / `GRAD_DATASET_MAJOR_FOLD_ROWS` | `0.1` / `20000000` | A major fold runs when the delta's rows pass the smaller of this fraction of the base and this count. |
 | `GRAD_TRAIN_MAX_DATASET_GB` | `200` | The largest stored version a run may train on. |
+| `GRAD_IMPORT_PART_RECORDS` / `GRAD_IMPORT_PART_BYTES` | `1000000` / 128 MiB | An import's part size (per-row path). |
+| `GRAD_IMPORT_BULK_MIN_BYTES` | 256 MiB | The smallest JSONL upload the bulk path takes. |
+| `GRAD_IMPORT_BULK_CHUNK_BYTES` | 64 MiB | A bulk chunk (one part). A pool process peaks at about 12× this. |
+| `GRAD_IMPORT_PROCESSES` | cores − 1, at most 8, within half the free memory | Bulk import processes per job. |
 | `GRAD_DUCKDB_MEMORY_LIMIT`, `GRAD_DUCKDB_THREADS` | DuckDB's | Worker-side DuckDB limits (folds, filters, exports, the trainer's merge). |
 
 ## Consumers
@@ -239,7 +243,14 @@ version.
 - **Writes back** (`dataset.score`, eval score updates, router labels, failures written into a
   dataset): ingest parts written by the API's Parquet writer and appended as a version.
 - **Imports and syncs** (`grad_trainer/parts.py`): `PartWriter` buffers compact rows and writes
-  zstd parts. A bulk fast path for large files comes in PR 6.
+  zstd parts. Each record is checked against the record schema by a compiled check
+  (`schema_check.py`, held equal to `jsonschema` by a differential test); `jsonschema` only
+  explains rejects. Grad-native score updates (`metadata.score_update`, an `id`, `scores`)
+  import as update rows.
+- **Bulk imports** (`grad_trainer/bulk_import.py`): an uploaded JSONL file (plain or gzip) of
+  at least `GRAD_IMPORT_BULK_MIN_BYTES` is read in line-aligned chunks. A pool of
+  `GRAD_IMPORT_PROCESSES` spawned processes turns each chunk into one part, running the per-row
+  path's code. Parts upload in file order, and at most `processes + 1` chunks are in flight.
 
 ## Migration
 
