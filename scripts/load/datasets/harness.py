@@ -31,6 +31,7 @@ Steps (``--steps`` picks a subset, in this order):
                  pinned older version) and the run planner's sample (``POST /v1/runs/plan``).
 ``train-read``   Create a run (pinning the version), claim its job as a worker and load the
                  dataset with the worker's own ``_load_dataset``, then iterate every record.
+``export``       Dataset exports (``--export-formats``): time to files, rows/s, MB/s, bytes per row.
 ``compression``  The same records as raw JSONL, gzip JSONL and grad.dataset/2 Parquet
                  (id_hash-sorted ingest segments and time-sorted fold-style files), bytes per
                  row by column (typed columns versus payload), and the bytes the stack stored.
@@ -612,6 +613,8 @@ class Run:
             ("score_correctness_ge_0_97", "selective", {"scores": {"correctness": ">=0.97"}}),
             ("env_prod", "broad", {"metadata": {"env": "prod"}}),
             ("score_helpfulness_ge_0_2", "broad", {"scores": {"helpfulness": ">=0.2"}}),
+            # A deterministic sample as a saved view (filter.sample; a 422 where unsupported).
+            ("sample_100k", "sample", {"sample": {"size": min(100_000, max(1, a.rows // 10)), "seed": 1}}),
         ]
         out = []
         for label, kind, body in cases:
@@ -732,6 +735,36 @@ class Run:
         shutil.rmtree(out_dir, ignore_errors=True)
         self.record("train_read", data)
 
+    def step_export(self) -> None:
+        """POST /v1/datasets/{name}/exports per format, polled until its files are listed
+        (a full read of the version, written back as files). Skipped where the route is missing."""
+        a = self.args
+        out = []
+        for fmt in [f for f in a.export_formats.split(",") if f]:
+            def run(fmt: str = fmt) -> dict[str, Any]:
+                job = self.api.post(f"/v1/datasets/{self.big}/exports", {"format": fmt})
+                while job["status"] in ("queued", "running"):
+                    time.sleep(1)
+                    job = self.api.get(f"/v1/datasets/{self.big}/exports/{job['id']}")
+                files = job.get("files") or []
+                return {"format": fmt, "status": job["status"], "error": job.get("error"), "files": len(files),
+                        "rows": sum(int(f.get("rows", 0)) for f in files), "bytes": sum(int(f.get("bytes", 0)) for f in files)}
+
+            try:
+                data = self.measure(run)
+            except ApiError as exc:
+                if exc.status == 404 and "route_not_found" in exc.body:
+                    self.note("no dataset exports on this revision")
+                    return
+                data = {"format": fmt, "error": str(exc)[:400]}
+            if data.get("rows") and data.get("wall_s"):
+                data["rows_per_s"] = round(data["rows"] / data["wall_s"], 1)
+                data["mb_per_s"] = round(data["bytes"] / MB / data["wall_s"], 2)
+                data["bytes_per_row"] = round(data["bytes"] / data["rows"], 1)
+            out.append(data)
+            print(f"  export {fmt}: {json.dumps(data)[:300]}", flush=True)
+        self.record("export", {"cases": out})
+
     def step_compression(self) -> None:
         a = self.args
         n = min(a.compression_rows, a.rows)
@@ -765,7 +798,7 @@ class Run:
         self.pool.shutdown(cancel_futures=True)
 
 
-STEPS = ["import", "fold-small", "syncs", "late-scores", "filters", "pages", "train-read", "compression"]
+STEPS = ["import", "fold-small", "syncs", "late-scores", "filters", "pages", "train-read", "export", "compression"]
 
 
 def summarize(results: dict[str, Any]) -> str:
@@ -814,6 +847,9 @@ def summarize(results: dict[str, Any]) -> str:
         d = s["train_read"]
         row("training read", d, d.get("rows", ""), d.get("rows_per_s", ""), d.get("mb_per_s", ""),
             d.get("error", f"load {d.get('load_s')} s, iterate {d.get('iterate_s')} s, reader RSS {d.get('reader_peak_rss_mb')} MB")[:300])
+    for c in s.get("export", {}).get("cases", []):
+        row(f"export {c['format']}", c, c.get("rows", ""), c.get("rows_per_s", ""), c.get("mb_per_s", ""),
+            c.get("error") or f"{c.get('files')} files, {c.get('bytes_per_row')} B/row")
     if "compression" in s:
         d = s["compression"]
         lines += ["", "## Compression (bytes per row, same records)", ""]
@@ -851,6 +887,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--major-ratio", type=float, default=0.015, help="GRAD_DATASET_MAJOR_FOLD_RATIO for a stack started here")
     ap.add_argument("--fold-interval", type=float, default=None, help="GRAD_DATASET_FOLD_INTERVAL_SECONDS for a stack started here")
     ap.add_argument("--pages", type=int, default=50)
+    ap.add_argument("--export-formats", default="parquet,jsonl", help="formats the export step exports, comma-separated")
     ap.add_argument("--compression-rows", type=int, default=200_000)
     ap.add_argument("--fold-timeout", type=float, default=7200)
     ap.add_argument("--tmp", default=os.path.join(os.environ.get("TMPDIR", "/tmp"), "grad-ds-scale"))
