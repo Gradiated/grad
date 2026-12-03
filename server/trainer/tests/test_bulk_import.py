@@ -125,5 +125,30 @@ class BulkImportTest(unittest.TestCase):
             self.assertEqual(bulk_import.processes(), 1, "no free memory: one process")
 
 
+    def test_the_pool_fits_the_container_not_the_host(self) -> None:
+        def cgroup(files: dict[str, str]) -> Path:
+            root = self.dir / f"cg-{len(list(self.dir.iterdir()))}"
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            return root
+
+        gb = 1 << 30
+        with mock.patch.dict(os.environ, {"GRAD_IMPORT_PROCESSES": "", "GRAD_IMPORT_BULK_CHUNK_BYTES": str(64 << 20)}), mock.patch.object(
+            os, "sched_getaffinity", return_value=set(range(16)), create=True
+        ):
+            # cgroup v2, 2 CPUs: one process (the per-row path).
+            small = cgroup({"cpu.max": "200000 100000", "memory.max": str(8 * gb), "memory.current": str(gb)})
+            self.assertEqual(bulk_import.processes(small), 1)
+            # 16 CPUs but 4 GB: half of it holds two 64 MiB chunks' pool processes.
+            tight = cgroup({"cpu.max": "max 100000", "memory.max": str(4 * gb), "memory.current": "0"})
+            self.assertEqual(bulk_import.processes(tight), 2)
+            # cgroup v1, a 4-CPU quota and no memory limit.
+            v1 = cgroup({"cpu/cpu.cfs_quota_us": "400000", "cpu/cpu.cfs_period_us": "100000", "memory/memory.limit_in_bytes": str((1 << 63) - 4096)})
+            with mock.patch.object(bulk_import, "_available_memory", return_value=64 * gb):
+                self.assertEqual(bulk_import.processes(v1), 3)
+            self.assertEqual(bulk_import._cpus(v1), 4.0)
+
+
 if __name__ == "__main__":
     unittest.main()

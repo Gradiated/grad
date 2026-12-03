@@ -269,7 +269,7 @@ version.
 | `GRAD_IMPORT_PART_RECORDS` / `GRAD_IMPORT_PART_BYTES` | `1000000` / 128 MiB | An import's part size (per-row path). |
 | `GRAD_IMPORT_BULK_MIN_BYTES` | 256 MiB | The smallest JSONL upload the bulk path takes. |
 | `GRAD_IMPORT_BULK_CHUNK_BYTES` | 64 MiB | A bulk chunk (one part). A pool process peaks at about 12× this. |
-| `GRAD_IMPORT_PROCESSES` | cores − 1, at most 8, within half the free memory | Bulk import processes per job. |
+| `GRAD_IMPORT_PROCESSES` | the container's CPU quota − 1, at most 8, within half its free memory (cgroup limits, not the host's) | Bulk import processes per job; 1 means the per-row path. |
 | `GRAD_DUCKDB_MEMORY_LIMIT`, `GRAD_DUCKDB_THREADS` | `4GB`, DuckDB's | Worker-side DuckDB limits (folds, filters, exports, the trainer's merge). |
 | `GRAD_DUCKDB_SORT_CHUNK_ROWS` | `250000` | The most rows one ordered write or read sorts at a time. |
 
