@@ -21,6 +21,24 @@ dep.model, dep.version, dep.status; // "support-triage", "2026-12-03-1", "servin
 
 `deploy` publishes the artifact as a version of the model (deploying the same artifact again returns its version), waits until serving has loaded and tested it (`wait: true`, up to `timeoutMs`), and makes it the production version (`promote: false` deploys it without production traffic: call it as `dep.ref`). It works for decision models, routers and LoRA chat models, exactly like `grad deploy`. Failures throw `DeployError` (`code`: `deploy_rejected`, `deploy_unavailable`, `deploy_timeout`, `run_has_no_artifact`).
 
+## Train with the same schema
+
+```ts
+import { Grad, recipes } from "@gradiated/grad";
+import { z } from "zod";
+
+const Triage = z.object({ escalate: z.boolean().describe("Does this ticket need a human right now?") }); // as above
+const client = new Grad();
+const run = await client.runs.create({
+  dataset: "support-tickets", // records: { state, expected_output: { escalate: true, category: "billing", urgency: 4 } }
+  name: "support-triage",
+  recipe: recipes.decisionModel({ schema: Triage }),
+  maxCostUsd: 20,
+});
+```
+
+The schema's questions are sent as `recipe.questions`; records need only a state and answers keyed by field name, checked at plan time (unknown questions or options fail the plan; unanswered ones are masked). Routers: `recipes.router({ candidates: ["openai/gpt-5-mini", "openai/gpt-5.5"] as const })`.
+
 ## Call a decision model
 
 Define the questions once, as a Zod object (or Valibot, ArkType: anything with Standard JSON Schema). Each field is a question and `.describe()` is the question text: `z.boolean()` is yes/no, `z.enum([...])` a choice, a bounded integer a score.

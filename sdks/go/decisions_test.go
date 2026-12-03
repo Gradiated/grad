@@ -628,6 +628,34 @@ func TestStructTagsBecomeQuestions(t *testing.T) {
 	}
 }
 
+func TestRecipesTakeTheSchemaAndCandidates(t *testing.T) {
+	spec, err := grad.DecisionModelRecipe{Schema: grad.Schema[Triage]()}.RecipeSpec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := json.Marshal(spec.Questions)
+	want := `{"category":{"type":"choice","instructions":"Which team should handle it?","criteria":{"account":null,"billing":null,"technical":null}},"escalate":{"type":"noul","instructions":"Does this ticket need a human right now?"},"urgency":{"type":"score","instructions":"How urgent is it?","criteria":["1","2","3","4","5"],"levels":[1,2,3,4,5]}}`
+	if string(got) != want {
+		t.Fatalf("questions %s", got)
+	}
+	router, err := grad.RouterRecipe{Candidates: grad.CandidatesOf[Model]()}.RecipeSpec()
+	if err != nil || !reflect.DeepEqual(router.Models, []string{"openai/gpt-5-mini", "openai/gpt-5.5"}) {
+		t.Fatalf("router %v %v", router.Models, err)
+	}
+	if _, err := (grad.RouterRecipe{Candidates: []string{"a/b", "c/d"}, Models: []string{"x/y", "z/w"}}).RecipeSpec(); err == nil {
+		t.Fatal("two different candidate lists accepted")
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("bad schema accepted")
+		}
+	}()
+	type Bad struct {
+		Note string `json:"note" jsonschema_description:"x"`
+	}
+	grad.Schema[Bad]()
+}
+
 func TestReviewRegressions(t *testing.T) {
 	ctx := context.Background()
 	// 2: a renumbered score scale is an error, not wording; levels are compared in order.

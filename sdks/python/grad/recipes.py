@@ -304,7 +304,9 @@ class RouterRecipe(Recipe):
     Attributes:
         model: Router backbone: always frozen ``"qwen/qwen3.5-2b"`` cut after layer 12, with a
             trained head (adapter ``frozen_head``); the server rejects any other model or adapter.
-        models: Candidate models; by default the models scored in your records.
+        candidates: Candidate models: a ``Literal`` or ``Enum`` of model IDs (the type
+            ``client.router(name, candidates=...)`` checks against the trained router), or a list;
+            by default the models scored in your records. ``models`` is an alias.
         max_quality_drop: Quality the router may trade for cost (``0.02``).
         rubric: How quality is measured: a score name already on your records
             (``"task_success"``), or a ``Judge``/``Rubric`` of judges and validators, in which
@@ -320,6 +322,7 @@ class RouterRecipe(Recipe):
     """
 
     kind: ClassVar[str] = "router"
+    candidates: Any = None
     models: Sequence[Any] | None = None
     rubric: Any = None
     max_quality_drop: float | None = None
@@ -330,6 +333,13 @@ class RouterRecipe(Recipe):
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.candidates is not None:
+            from .routing import _iterable
+
+            listed = [model_ref(c) for c in _iterable(self.candidates)]
+            if self.models is not None and [model_ref(m) for m in self.models] != listed:
+                raise ValueError("RouterRecipe takes candidates= (or its alias models=), not two different lists.")
+            self.models, self.candidates = listed, None
         if self.score_range is not None:
             low_high = tuple(self.score_range)
             numbers = all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in low_high)
@@ -392,9 +402,15 @@ class DecisionModelRecipe(Recipe):
         split: ``splits.BySession(0.15)`` by default.
         max_seq_len: Maximum tokens of one question's prompt (default 8192); longer records
             are skipped.
+        schema: The questions to train, as the Pydantic model (or JSON Schema) you'll call the
+            deployed model with: ``client.decision(name, schema=Triage)``. Records then need
+            only a ``state`` and ``expected_output`` keyed by field name; their answers are
+            checked against the schema when the run is planned. Without it, every record
+            carries its own ``questions``.
     """
 
     kind: ClassVar[str] = "decision"
+    schema: Any = None
     loss: Any = None
     max_seq_len: int | None = None
 
@@ -408,7 +424,12 @@ class DecisionModelRecipe(Recipe):
             raise ValueError(f"max_seq_len must be an integer in 16-32768, got {self.max_seq_len!r}.")
 
     def _extra_spec(self) -> dict[str, Any]:
-        return {} if self.max_seq_len is None else {"max_seq_len": self.max_seq_len}
+        out: dict[str, Any] = {} if self.max_seq_len is None else {"max_seq_len": self.max_seq_len}
+        if self.schema is not None:
+            from .schemas import decision_questions
+
+            out["questions"] = {q.name: q.to_recipe_json() for q in decision_questions(self.schema)}
+        return out
 
 
 @dataclass(kw_only=True)

@@ -2326,6 +2326,9 @@ pub struct RecipeSpec {
     /// EmbeddingRecipe: text prepended to every positive and negative document before tokenization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_prefix: Option<String>,
+    /// DecisionModelRecipe: the questions to train (at most 64), in SystemOne's shape: `{name: {type: choice|noul|score, instructions?, criteria}}` (choice criteria name the options; score criteria list the ordered levels; noul criteria may describe true and false). Every SDK's `DecisionModelRecipe(schema=...)` sends them from your schema. Records without their own `questions` are asked these, and `expected_output` keys are the question names; answers are checked against them at plan time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub questions: Option<BTreeMap<String, RecipeSpecQuestionsValue>>,
     /// EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_seq_len: Option<i64>,
@@ -2390,7 +2393,7 @@ pub struct RecipeSpec {
 
 impl RecipeSpec {
     /// Every property name in the schema.
-    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reduction", "select", "checkpoint_ttl_days", "beta", "candidates", "models", "max_quality_drop", "score_range", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
+    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reduction", "select", "checkpoint_ttl_days", "beta", "candidates", "models", "max_quality_drop", "score_range", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "questions", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
 }
 
 string_enum! {
@@ -2399,6 +2402,29 @@ string_enum! {
         GroupStd => "group_std",
         DrGrpo => "dr_grpo",
         Rloo => "rloo",
+    }
+}
+
+/// Generated from the OpenAPI schema `RecipeSpecQuestionsValue`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecipeSpecQuestionsValue {
+    pub r#type: RecipeSpecQuestionsValueType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub criteria: Option<Value>,
+    /// score only: each level's native value in level order, as your schema gives them (a bounded int's [1, 2, 3], ordinal strings). Labels map to levels by value, and the trained model's contract carries them so the SDKs map answers back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub levels: Option<Vec<Value>>,
+}
+
+string_enum! {
+    /// Allowed values of `RecipeSpecQuestionsValueType`.
+    RecipeSpecQuestionsValueType {
+        Choice => "choice",
+        Noul => "noul",
+        Score => "score",
     }
 }
 
