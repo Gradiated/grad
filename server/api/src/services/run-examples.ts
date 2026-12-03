@@ -1,31 +1,120 @@
+import type { z } from "@hono/zod-openapi";
+
+import {
+  MAX_REPORT_SECTION_BYTES,
+  OPTIONAL_REPORT_SECTIONS,
+  type EvalReport,
+} from "../contracts/eval-report.js";
 import {
   LOW_CONFIDENCE,
   MAX_EXAMPLE_BYTES,
+  MAX_RUN_EXAMPLES,
   MAX_RUN_EXAMPLES_BYTES,
+  RunExampleSchema,
   type RunExample,
   type RunExamplesQuery,
 } from "../contracts/run-examples.js";
-import { invalid } from "../errors.js";
 
-/** Refuses examples over the size bounds (the trainer truncates to them first). */
-export const checkExampleSizes = (examples: readonly RunExample[]): void => {
+const bytesOf = (value: unknown): number =>
+  Buffer.byteLength(JSON.stringify(value), "utf8");
+
+const issueOf = (error: z.ZodError): string => {
+  const first = error.issues[0];
+  if (!first) return "it doesn't match the run report contract";
+  const path = first.path.length ? `${first.path.join(".")}: ` : "";
+
+  return `${path}${first.message}`;
+};
+
+/**
+ * A completed run's optional report data, checked piece by piece: a section
+ * or example that doesn't match the run report contract, or is over its
+ * bound, is dropped with a warning. Optional data never fails a run.
+ */
+export const sanitizeRunReport = (
+  report: Record<string, unknown> | null | undefined,
+  rawExamples: readonly unknown[] | undefined,
+): {
+  report: EvalReport | null | undefined;
+  examples: RunExample[];
+  warnings: string[];
+} => {
+  const warnings: string[] = [];
+  let out = report;
+  if (report) {
+    const kept: Record<string, unknown> = { ...report };
+    for (const [key, schema] of Object.entries(OPTIONAL_REPORT_SECTIONS)) {
+      if (kept[key] === undefined) continue;
+      const parsed = schema.safeParse(kept[key]);
+      if (!parsed.success) {
+        delete kept[key];
+        warnings.push(
+          `The run report's ${key} section was dropped: ${issueOf(parsed.error)}.`,
+        );
+        continue;
+      }
+      if (
+        (key === "router" || key === "decision") &&
+        bytesOf(parsed.data) > MAX_REPORT_SECTION_BYTES
+      ) {
+        delete kept[key];
+        warnings.push(
+          `The run report's ${key} section was dropped: it is over ${MAX_REPORT_SECTION_BYTES / 1024} KiB.`,
+        );
+        continue;
+      }
+      kept[key] = parsed.data;
+    }
+    out = kept;
+  }
+
+  const examples: RunExample[] = [];
+  let invalid = 0;
+  let oversized = 0;
+  let overflow = 0;
   let total = 0;
-  for (const example of examples) {
-    const bytes = Buffer.byteLength(JSON.stringify(example), "utf8");
+  for (const raw of rawExamples ?? []) {
+    const parsed = RunExampleSchema.safeParse(raw);
+    if (!parsed.success) {
+      invalid++;
+      continue;
+    }
+    const bytes = bytesOf(parsed.data);
     if (bytes > MAX_EXAMPLE_BYTES) {
-      throw invalid(
-        "example_too_large",
-        `Example '${example.id}' is ${bytes} bytes; each example is limited to ${MAX_EXAMPLE_BYTES} (shorten its messages).`,
-      );
+      oversized++;
+      continue;
+    }
+    if (
+      examples.length >= MAX_RUN_EXAMPLES ||
+      total + bytes > MAX_RUN_EXAMPLES_BYTES
+    ) {
+      overflow++;
+      continue;
     }
     total += bytes;
+    examples.push(parsed.data);
   }
-  if (total > MAX_RUN_EXAMPLES_BYTES) {
-    throw invalid(
-      "examples_too_large",
-      `The run's examples are ${total} bytes; they are limited to ${MAX_RUN_EXAMPLES_BYTES} in all.`,
+  if (invalid)
+    warnings.push(
+      `${invalid} held-out examples were dropped: they don't match the run report contract.`,
     );
+  if (oversized)
+    warnings.push(
+      `${oversized} held-out examples were dropped: each is limited to ${MAX_EXAMPLE_BYTES / 1024} KiB.`,
+    );
+  if (overflow)
+    warnings.push(
+      `${overflow} held-out examples were dropped: a run keeps at most ${MAX_RUN_EXAMPLES} examples and ${MAX_RUN_EXAMPLES_BYTES / 1024 / 1024} MiB.`,
+    );
+
+  if (out && warnings.length) {
+    const prior = Array.isArray(out.warnings)
+      ? (out.warnings as unknown[]).map(String)
+      : [];
+    out = { ...out, warnings: [...prior, ...warnings] };
   }
+
+  return { report: out as EvalReport | null | undefined, examples, warnings };
 };
 
 const mentions = (example: RunExample, needle: string): boolean =>
@@ -63,7 +152,10 @@ const matchesDecision = (
     ? [answers[query.question]].filter((a) => a !== undefined)
     : Object.values(answers);
   if (picked.length === 0) return false;
-  if (query.class !== undefined && !picked.some((a) => String(a.gold) === query.class)) {
+  if (
+    query.class !== undefined &&
+    !picked.some((a) => String(a.gold) === query.class)
+  ) {
     return false;
   }
   switch (query.filter) {

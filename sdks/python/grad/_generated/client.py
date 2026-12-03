@@ -277,8 +277,8 @@ CompleteTrainerJobRequest = TypedDict(
         "upload_id": "NotRequired[str]",
         "format": "NotRequired[ArtifactFormat]",
         "manifest": "NotRequired[dict[str, Any]]",
-        "eval_report": "NotRequired[EvalReport | None]",
-        "examples": "NotRequired[list[RunExample]]",
+        "eval_report": "NotRequired[CompletionEvalReport | None]",
+        "examples": "NotRequired[list[Any]]",
         "tokens_processed": "NotRequired[int]",
         "error": "NotRequired[str]",
         "error_code": "NotRequired[Literal['invalid_artifact', 'source_unavailable']]",
@@ -316,6 +316,8 @@ CompletedEvent = TypedDict(
         "run": "Run",
     },
 )
+
+CompletionEvalReport: TypeAlias = "EvalReport"
 
 CreateApiKeyRequest = TypedDict(
     "CreateApiKeyRequest",

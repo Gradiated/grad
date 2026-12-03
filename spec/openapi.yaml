@@ -7238,15 +7238,14 @@ components:
           default: {}
         eval_report:
           anyOf:
-            - $ref: "#/components/schemas/EvalReport"
+            - $ref: "#/components/schemas/CompletionEvalReport"
             - type: "null"
         examples:
           type: array
-          items:
-            $ref: "#/components/schemas/RunExample"
-          maxItems: 500
-          description: "Completed router and decision runs: held-out examples with predictions (bounded; docs/RUN_REPORTS.md),
-            served by GET /v1/runs/{id}/examples."
+          items: {}
+          description: "Completed router and decision runs: held-out examples with predictions (RunExample, bounded;
+            docs/RUN_REPORTS.md), served by GET /v1/runs/{id}/examples. Examples that don't match or exceed the bounds
+            are dropped with a warning; they never fail the run."
         tokens_processed:
           type: integer
           minimum: 0
@@ -7442,6 +7441,24 @@ components:
         - worker_id
         - attempt
         - status
+    CompletionEvalReport:
+      allOf:
+        - $ref: "#/components/schemas/EvalReport"
+        - type: object
+          properties:
+            pareto_curve:
+              description: Checked against EvalReport on completion; a value that doesn't match is dropped with a warning.
+            candidate_breakdown:
+              description: Checked against EvalReport on completion; a value that doesn't match is dropped with a warning.
+            baselines:
+              description: Checked against EvalReport on completion; a value that doesn't match is dropped with a warning.
+            router:
+              description: Checked against EvalReport on completion; a value that doesn't match is dropped with a warning.
+            decision:
+              description: Checked against EvalReport on completion; a value that doesn't match is dropped with a warning.
+          additionalProperties: {}
+      description: EvalReport as a worker sends it on completion. Optional sections that don't match the contract (or exceed
+        64 KiB) are dropped with a warning instead of failing the run.
     ArtifactDownloadUrl:
       type: object
       properties:

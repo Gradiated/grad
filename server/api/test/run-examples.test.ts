@@ -104,23 +104,61 @@ describe("run examples", () => {
     expect(await ids("q=invoice")).toEqual(["e2"]);
   });
 
-  it("refuses oversized examples and keeps none from a cancelled completion", async () => {
+  it("drops examples and report sections that don't fit with a warning, never failing the run", async () => {
     const run = await createSftRun(t);
     const job = await worker.claim();
     const huge = routed(0, "small", "small", true);
     huge.messages = Array.from({ length: 12 }, () => ({ role: "user", content: "x".repeat(4000) }));
-    const refused = await worker.complete(job!, {
-      status: "completed",
-      eval_report: evalReport(),
-      examples: [huge],
-    });
-    expect(refused.status).toBe(422);
-    expect(JSON.stringify(refused.body)).toContain("example_too_large");
+    const bigRouter = {
+      version: 1,
+      backbone: { model: "qwen/qwen3.5-2b", frozen: true },
+      head: { kind: "mlp" },
+      data: { records: 1, prompts: { train: 1, selection: 0, report: 0 }, skipped: {}, masked_pairs: 0, complete_report_prompts: 0 },
+      training: { lr_grid: [0.001], lr: 0.001, best_epoch: 1, epochs_run: 1, early_stopped: false, curves: [{ lr: 0.001, epochs: Array.from({ length: 2000 }, (_, i) => ({ epoch: i + 1, train_loss: 0.5, selection_loss: 0.5 })) }] },
+      calibration: null,
+    };
+    const done = await worker.complete(
+      job!,
+      {
+        status: "completed",
+        eval_report: evalReport({ router: bigRouter, decision: { version: 2 }, pareto_curve: "nope", candidate_breakdown: { a: { routed_share: 0.5, routed_count: 1, mean_quality: 1, routed_quality: 1, mean_cost_usd: null, mean_predicted_prob: 0.9, temperature: 1, ece: null } } }),
+        examples: [huge, { id: "bad" }, routed(1, "big", "big", true)],
+      },
+      "artifact-bytes",
+    );
+    expect(done.status, JSON.stringify(done.body)).toBe(200);
+    expect(done.body.run).toMatchObject({ status: "completed" });
 
+    const got = await t.json<{ eval_report: Record<string, unknown> & { warnings: string[] } }>(`/v1/runs/${run.id}`);
+    const report = got.body.eval_report;
+    expect(report.router).toBeUndefined();
+    expect(report.decision).toBeUndefined();
+    expect(report.pareto_curve).toBeUndefined();
+    expect(report.candidate_breakdown).toMatchObject({ a: { routed_share: 0.5 } });
+    expect(report.warnings).toEqual(
+      expect.arrayContaining([
+        "The run report's router section was dropped: it is over 64 KiB.",
+        expect.stringMatching(/^The run report's decision section was dropped: /),
+        expect.stringMatching(/^The run report's pareto_curve section was dropped: /),
+        "1 held-out examples were dropped: they don't match the run report contract.",
+        "1 held-out examples were dropped: each is limited to 32 KiB.",
+      ]),
+    );
+    const kept = await t.json<{ data: RunExample[] }>(`/v1/runs/${run.id}/examples`);
+    expect(kept.body.data.map((e) => e.id)).toEqual(["e1"]);
+  });
+
+  it("keeps no examples from a cancelled completion and hides them from other workspaces", async () => {
+    const run = await createSftRun(t);
+    const job = await worker.claim();
     await t.json(`/v1/runs/${run.id}/cancel`, { method: "POST" });
     await worker.complete(job!, { status: "cancelled", examples: [routed(1, "big", "big", true)] });
     const after = await t.json(`/v1/runs/${run.id}/examples`);
     expect(after.body).toMatchObject({ available: false });
+
+    const other = await t.mintKey("ws_b", ["admin"]);
+    const foreign = await t.json(`/v1/runs/${run.id}/examples`, { token: other });
+    expect(foreign.status).toBe(404);
   });
 
   it("filters decision examples by question, class, wrong and low confidence", () => {

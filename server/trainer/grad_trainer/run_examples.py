@@ -113,3 +113,16 @@ def bound_examples(examples: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         total += size
         out.append(bounded)
     return out
+
+
+def collect_examples(task: Any) -> list[dict[str, Any]]:
+    """The task's bounded ``report_examples()``, or ``[]`` when it has none or they fail: held-out
+    examples are optional report data and never fail a run that trained."""
+    report_examples = getattr(task, "report_examples", None)
+    if report_examples is None:
+        return []
+    try:
+        return bound_examples(report_examples())
+    except Exception:  # noqa: BLE001 - optional data; the run's weights and report stand
+        log.warning("report_examples() failed; the run completes without held-out examples", exc_info=True)
+        return []

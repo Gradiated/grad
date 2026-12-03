@@ -50,6 +50,22 @@ class RunExamplesTests(unittest.TestCase):
         self.assertLess(len(out), 400)
         self.assertLessEqual(sum(len(json.dumps(e, separators=(",", ":")).encode()) for e in out), rx.MAX_TOTAL_BYTES)
 
+    def test_a_failing_or_missing_report_examples_sends_none(self) -> None:
+        class Broken:
+            def report_examples(self) -> list[dict]:
+                raise RuntimeError("boom")
+
+        class Bad:
+            def report_examples(self) -> list[dict]:
+                return [{"no_id": True}]
+
+        with self.assertLogs("grad_trainer.run_examples", "WARNING"):
+            self.assertEqual(rx.collect_examples(Broken()), [])
+        with self.assertLogs("grad_trainer.run_examples", "WARNING"):
+            self.assertEqual(rx.collect_examples(Bad()), [])
+        self.assertEqual(rx.collect_examples(object()), [])
+        self.assertEqual(len(rx.collect_examples(type("T", (), {"report_examples": lambda self: [example(0)]})())), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,7 @@ import {
   decisionTypeScript,
   deployCommand,
   deployName,
+  formatPoints,
   labelSourceOf,
   questionCurves,
   QUESTION_TYPE_LABEL,
@@ -66,9 +67,9 @@ const RouterView = ({ run }: { run: Run }) => {
           <div className="card-body">
             {headline && <p className="headline">{headline}</p>}
             <div className="stats flat">
-              <Stat label="Offload rate" value={pct(ps?.offloadRate)} hint={fallback ? `away from ${fallback}` : undefined} />
-              <Stat label="Cost saving" value={pct(ps?.costSavingsPct)} hint={ps?.costSavingsPct === null ? "no prices" : undefined} />
-              <Stat label="Quality drop" value={num(ps?.qualityDrop, 3)} hint={ps?.qualityDropCi95?.length === 2 ? `95% CI ${num(ps.qualityDropCi95[0], 3)} – ${num(ps.qualityDropCi95[1], 3)}` : `target ≤ ${num(ps?.targetMaxDrop, 3)}`} />
+              <Stat label="Offload rate" value={pct(ps?.offloadRate, 0)} hint={fallback ? `away from ${fallback}` : undefined} />
+              <Stat label="Cost saving" value={pct(ps?.costSavingsPct, 0)} hint={ps?.costSavingsPct === null ? "no prices" : undefined} />
+              <Stat label="Quality drop" value={formatPoints(ps?.qualityDrop)} hint={ps?.qualityDropCi95?.length === 2 ? `95% CI ${formatPoints(ps.qualityDropCi95[0])} to ${formatPoints(ps.qualityDropCi95[1])}` : `target ≤ ${formatPoints(ps?.targetMaxDrop)}`} />
               <Stat label="Calibration error" value={num(ps?.ece, 3)} hint="ECE, held-out" />
               <Stat label="Held-out prompts" value={int(report?.evalExamples)} hint={report?.selectionExamples ? `+ ${int(report.selectionExamples)} to tune` : undefined} />
             </div>
@@ -233,7 +234,7 @@ const ParetoCard = ({ run }: { run: Run }) => {
         formatY={(v) => v.toFixed(2)}
         series={[{ label: "router frontier", color: "var(--chart-1)", line: true, points: pts }]}
         marks={[...chosen, ...oracleMark]}
-        hlines={fq !== null ? [{ y: fq, label: `${routerFallback(run) ?? "fallback"} alone`, color: "var(--faint)" }, ...(ps ? [{ y: fq - ps.targetMaxDrop, label: `max drop ${num(ps.targetMaxDrop, 3)}`, color: "var(--red)" }] : [])] : []}
+        hlines={fq !== null ? [{ y: fq, label: `${routerFallback(run) ?? "fallback"} alone`, color: "var(--faint)" }, ...(ps ? [{ y: fq - ps.targetMaxDrop, label: `max drop ${formatPoints(ps.targetMaxDrop)}`, color: "var(--red)" }] : [])] : []}
         empty="No held-out prompt was scored for every candidate."
       />
     </Card>
@@ -397,12 +398,23 @@ const SchemaTable = ({ report }: { report: DecisionReport }) => (
 
 const LabelBars = ({ counts, options }: { counts: Record<string, number>; options: string[] }) => {
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  if (total === 0) return <span className="faint small">no labels</span>;
+  const label = (o: string) => (o === "true" ? "yes" : o === "false" ? "no" : o);
   return (
-    <div className="label-bars" role="img" aria-label={options.map((o) => `${o}: ${counts[o] ?? 0}`).join(", ")}>
-      {options.map((o, i) => (
-        <span key={o} className="label-bar" style={{ flexGrow: counts[o] ?? 0, background: `var(${COLORS[i % COLORS.length]})` }} title={`${o}: ${int(counts[o] ?? 0)} (${pct(total ? (counts[o] ?? 0) / total : null)})`} />
-      ))}
-      {total === 0 && <span className="faint small">no labels</span>}
+    <div className="label-dist">
+      <div className="label-bars" aria-hidden="true">
+        {options.map((o, i) => (
+          <span key={o} className="label-bar" style={{ flexGrow: counts[o] ?? 0, background: `var(${COLORS[i % COLORS.length]})` }} />
+        ))}
+      </div>
+      <ul className="label-legend">
+        {options.map((o, i) => (
+          <li key={o}>
+            <span className="dot" style={{ background: `var(${COLORS[i % COLORS.length]})` }} />
+            <span className="mono">{label(o)}</span> <span className="num">{int(counts[o] ?? 0)}</span> <span className="faint">({pct(total ? (counts[o] ?? 0) / total : null, 0)})</span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 };
@@ -521,13 +533,14 @@ const Confusion = ({ labels, matrix }: { labels: string[]; matrix: number[][] })
 
 // ------------------------------------------------------------ examples
 
-type Filter = "all" | "disagree" | "cheap" | "strong" | "wrong" | "low_confidence";
+type Filter = "all" | "disagree" | "cheap" | "strong" | "quality_lost" | "wrong" | "low_confidence";
 
 const ROUTER_FILTERS: { value: Filter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "disagree", label: "Disagreed with labels" },
   { value: "cheap", label: "Sent to cheaper" },
   { value: "strong", label: "Sent to fallback" },
+  { value: "quality_lost", label: "Lost quality" },
 ];
 
 const DECISION_FILTERS: { value: Filter; label: string }[] = [

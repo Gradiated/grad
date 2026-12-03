@@ -48,6 +48,9 @@ export const labelSourceOf = (run: Run): LabelSource => {
 const pctText = (v: number): string => `${Math.round(v * 100)}%`;
 const points = (v: number): string => `${Math.round(Math.abs(v) * 1000) / 10}`;
 
+/** A quality difference on the 0–1 score scale in points (0.0135 → "1.4 pts"), as the headline says it. */
+export const formatPoints = (v: number | null | undefined): string => (v === null || v === undefined ? "—" : `${v < 0 ? "−" : ""}${points(v)} pts`);
+
 /**
  * One sentence on what a finished router does, e.g. "Sends 62% of traffic to claude-sonnet-5-5,
  * saving ~41% of cost for ≤2 points of quality."
@@ -57,7 +60,8 @@ export const routerHeadline = (run: Run): string | null => {
   const ps = report?.paretoSummary;
   const fallback = routerFallback(run);
   if (!report || !ps || !fallback) return null;
-  if (report.routesAnyTraffic === false || !ps.offloadRate) return `Keeps every request on ${fallback}: no cheaper candidate held quality on the held-out prompts.`;
+  if (ps.offloadRate === null) return "Not enough fully scored held-out prompts to measure routing.";
+  if (report.routesAnyTraffic === false || ps.offloadRate === 0) return `Keeps every request on ${fallback}: no cheaper candidate held quality on the held-out prompts.`;
   const shares = Object.entries(report.candidateBreakdown ?? {})
     .filter(([m, b]) => m !== fallback && (b.routedShare ?? 0) > 0)
     .sort((a, b) => (b[1].routedShare ?? 0) - (a[1].routedShare ?? 0));
@@ -128,9 +132,19 @@ export const QUESTION_TYPE_LABEL: Record<DecisionQuestionReport["type"], string>
 // ------------------------------------------------------------ SDK snippets
 
 const pyString = (s: string): string => JSON.stringify(s);
-const identifier = (name: string): string => {
-  const cleaned = name.replace(/[^A-Za-z0-9_]/g, "_").replace(/^(\d)/, "_$1");
-  return cleaned || "field";
+const PY_KEYWORDS = new Set(
+  "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield".split(" "),
+);
+
+/**
+ * A question's Pydantic field: its name when that is a Python identifier, else a cleaned
+ * attribute with `alias=` carrying the trained name, so the schema (and the deployed
+ * version's check) still sees `needs-escalation`.
+ */
+export const pyField = (name: string): { attr: string; alias: string | null } => {
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !PY_KEYWORDS.has(name)) return { attr: name, alias: null };
+  const cleaned = (name.replace(/[^A-Za-z0-9_]/g, "_").replace(/^(\d)/, "_$1") || "field") + (PY_KEYWORDS.has(name) ? "_" : "");
+  return { attr: cleaned, alias: name };
 };
 const pascal = (name: string): string =>
   name
@@ -177,11 +191,11 @@ export const decisionPydantic = (name: string, questions: Record<string, Decisio
   const cls = pascal(name);
   const lines = ["from typing import Literal", "from pydantic import BaseModel, Field", "", `class ${cls}(BaseModel):`];
   for (const [field, q] of Object.entries(questions)) {
-    const description = q.text ? `description=${pyString(q.text)}` : "";
-    const id = identifier(field);
-    if (q.type === "noul") lines.push(`    ${id}: bool = Field(${description})`);
-    else if (q.type === "choice") lines.push(`    ${id}: Literal[${options(q).map(pyString).join(", ")}] = Field(${description})`);
-    else lines.push(`    ${id}: int = Field(ge=0, le=${Math.max(0, options(q).length - 1)}${description ? `, ${description}` : ""})`);
+    const { attr, alias } = pyField(field);
+    const args = (...extra: string[]) => [...(alias ? [`alias=${pyString(alias)}`] : []), ...extra, ...(q.text ? [`description=${pyString(q.text)}`] : [])].join(", ");
+    if (q.type === "noul") lines.push(`    ${attr}: bool = Field(${args()})`);
+    else if (q.type === "choice") lines.push(`    ${attr}: Literal[${options(q).map(pyString).join(", ")}] = Field(${args()})`);
+    else lines.push(`    ${attr}: int = Field(${args("ge=0", `le=${Math.max(0, options(q).length - 1)}`)})`);
   }
   if (Object.keys(questions).length === 0) lines.push("    pass");
   return lines.join("\n");
@@ -212,7 +226,7 @@ export const decisionPython = (model: string, questions: Record<string, Decision
     "client = grad.Grad()",
     `decision = client.decision(${pyString(model)}, schema=${cls})`,
     "r = decision.decide(state)   # a string, a dict or chat messages",
-    ...(first ? [`r.${identifier(first)}`, `r.answers.${identifier(first)}.confidence`] : []),
+    ...(first ? [`r.${pyField(first).attr}`, pyField(first).alias ? `r.answers[${pyString(first)}].confidence` : `r.answers.${first}.confidence`] : []),
   ].join("\n");
 };
 

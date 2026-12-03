@@ -287,13 +287,10 @@ export const EvalReportSchema = z
     routes_any_traffic: z.boolean().optional().openapi(recipes("router")),
     pareto_summary: RouterParetoSummarySchema.optional(),
     selection_eval_loss: score.optional().openapi(recipes("router")),
-    pareto_curve: z
-      .array(RouterParetoPointSchema)
-      .optional()
-      .openapi({
-        description:
-          "The quality-vs-cost frontier on the report fold (at most 25 points). Written by: router.",
-      }),
+    pareto_curve: z.array(RouterParetoPointSchema).optional().openapi({
+      description:
+        "The quality-vs-cost frontier on the report fold (at most 25 points). Written by: router.",
+    }),
     candidate_breakdown: z
       .record(z.string(), RouterCandidateBreakdownSchema)
       .optional()
@@ -351,3 +348,37 @@ export const EvalReportSchema = z
   .openapi("EvalReport");
 
 export type EvalReport = z.infer<typeof EvalReportSchema>;
+
+/**
+ * Report data a run may add beyond the shared core (run report contract v1,
+ * docs/RUN_REPORTS.md). On completion each is checked on its own: one that
+ * doesn't match, or a router/decision section over MAX_REPORT_SECTION_BYTES,
+ * is dropped with a warning and never fails the run.
+ */
+export const OPTIONAL_REPORT_SECTIONS = {
+  router: RouterReportSchema,
+  decision: DecisionReportSchema,
+  pareto_curve: z.array(RouterParetoPointSchema),
+  candidate_breakdown: z.record(z.string(), RouterCandidateBreakdownSchema),
+  baselines: z.record(z.string(), z.record(z.string(), z.unknown())).nullable(),
+} as const;
+
+/** The most a router or decision section may take (it is returned with every run). */
+export const MAX_REPORT_SECTION_BYTES = 64 * 1024;
+
+const lenient = z.unknown().optional().openapi({
+  description:
+    "Checked against EvalReport on completion; a value that doesn't match is dropped with a warning.",
+});
+
+/** What a worker sends: the optional report sections are checked by the server, not the request schema. */
+export const CompletionEvalReportSchema = EvalReportSchema.extend({
+  router: lenient,
+  decision: lenient,
+  pareto_curve: lenient,
+  candidate_breakdown: lenient,
+  baselines: lenient,
+}).openapi("CompletionEvalReport", {
+  description:
+    "EvalReport as a worker sends it on completion. Optional sections that don't match the contract (or exceed 64 KiB) are dropped with a warning instead of failing the run.",
+});

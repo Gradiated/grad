@@ -4,7 +4,7 @@ import type { Run } from "@sdk/generated/models.js";
 
 import { App } from "../src/app.js";
 import { CODEC, convertKeys } from "../src/lib/api.js";
-import { decisionPydantic, decisionZod, deployCommand, labelSourceOf, modelShapeOf, routerCurves, routerHeadline, routerPython, routerReportOf, routerTypeScript } from "../src/lib/run-report.js";
+import { decisionPydantic, decisionPython, decisionZod, deployCommand, formatPoints, labelSourceOf, modelShapeOf, pyField, routerCurves, routerHeadline, routerPython, routerReportOf, routerTypeScript } from "../src/lib/run-report.js";
 import { decisionEvalReport, decisionExamples, examplesPage, ROUTER_FALLBACK, routerEvalReport, routerExamples } from "../stories/run-report-fixtures.js";
 
 vi.mock("uplot", () => ({
@@ -88,6 +88,30 @@ describe("run-report model", () => {
     expect(labelSourceOf(toRun({ ...ROUTER, resolved_config: { ...ROUTER.resolved_config, recipe_params: { rubric: [{}, {}] }, label_eval_id: "eval_9" } }))).toEqual({ kind: "judge", items: 2, evalId: "eval_9" });
   });
 
+  it("says when routing couldn't be measured and states quality in points", () => {
+    const base = routerEvalReport() as Record<string, unknown> & { pareto_summary: Record<string, unknown> };
+    const unmeasured = toRun({ ...ROUTER, eval_report: { ...base, pareto_summary: { ...base.pareto_summary, offload_rate: null, cost_savings_pct: null, quality_drop: null } } });
+    expect(routerHeadline(unmeasured)).toBe("Not enough fully scored held-out prompts to measure routing.");
+    const never = toRun({ ...ROUTER, eval_report: { ...base, pareto_summary: { ...base.pareto_summary, offload_rate: 0 } } });
+    expect(routerHeadline(never)).toMatch(/^Keeps every request on claude-opus-5-5/);
+    expect(formatPoints(0.0135)).toBe("1.4 pts");
+    expect(formatPoints(0.0198)).toBe("2 pts");
+    expect(formatPoints(-0.028)).toBe("−2.8 pts");
+    expect(formatPoints(null)).toBe("—");
+  });
+
+  it("aliases question names that aren't Python identifiers", () => {
+    expect(pyField("escalate")).toEqual({ attr: "escalate", alias: null });
+    expect(pyField("needs-escalation")).toEqual({ attr: "needs_escalation", alias: "needs-escalation" });
+    expect(pyField("class")).toEqual({ attr: "class_", alias: "class" });
+    expect(pyField("2fa")).toEqual({ attr: "_2fa", alias: "2fa" });
+    const q = { type: "noul" as const, text: "Escalate?", options: ["true", "false"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null };
+    const py = decisionPython("triage", { "needs-escalation": q });
+    expect(py).toContain('needs_escalation: bool = Field(alias="needs-escalation", description="Escalate?")');
+    expect(py).toContain('r.answers["needs-escalation"].confidence');
+    expect(decisionZod("triage", { "needs-escalation": q })).toContain('"needs-escalation": z.boolean()');
+  });
+
   it("renders typed snippets from the run's candidates and trained questions", () => {
     expect(routerPython("chat-router", ["a", "b"])).toContain('Models = Literal["a", "b"]');
     expect(routerTypeScript("chat-router", ["a", "b"])).toContain('candidates: z.enum(["a", "b"])');
@@ -114,6 +138,10 @@ describe("router and decision run pages", () => {
     expect(container.textContent).not.toContain("Checkpoints");
     await waitFor(() => expect(container.querySelectorAll(".examples-table tbody tr").length).toBe(50));
 
+    expect(container.textContent).toContain("1.4 pts");
+    expect(container.textContent).toContain("95% CI 0.4 pts to 2 pts");
+    await click(byText(container, ".segmented button", "Lost quality"));
+    await waitFor(() => expect(server.calls.some((c) => c.path.includes("filter=quality_lost"))).toBe(true));
     await click(byText(container, ".segmented button", "Disagreed with labels"));
     await waitFor(() => expect(server.calls.some((c) => c.path.includes("/examples?") && c.path.includes("filter=disagree"))).toBe(true));
     await type(container.querySelector('input[aria-label="Search examples"]'), "lisbon");
@@ -131,6 +159,8 @@ describe("router and decision run pages", () => {
     const { server, container } = await boot(`/runs/${DECISION.id}`, { [DECISION.id]: decisionExamples(30) });
     await waitFor(() => expect(container.textContent).toContain("Does this ticket need a human right now?"));
     expect(container.textContent).toContain("gradiated/linden-1");
+    const legend = container.querySelector(".label-legend")!;
+    expect(legend.textContent).toContain("yes 202 (28%)");
     expect(container.textContent).toContain("Results · escalate");
     expect(container.textContent).toContain("zero-shot 81.0%");
     await click(byText(container, ".segmented button", "category"));
