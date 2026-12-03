@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import { createModelCatalog } from "../src/catalog.js";
@@ -20,6 +22,9 @@ import {
   preferenceItems,
   recordConversation,
   recordPromptAndReference,
+  levelIndex,
+  parseDecisionQuestions,
+  validateDecisionAnswer,
 } from "../src/records.js";
 import { TINY_MODELS_JSON } from "./fixtures/app.js";
 
@@ -309,6 +314,290 @@ describe("planRun", () => {
       () => plan({ kind: "sft", model: "sql-helper@latest" }, records),
       "unknown_model",
       /not found in this workspace/,
+    );
+  });
+
+  it("trains decision models from recipe.questions (a schema): records carry only answers", () => {
+    const questions = {
+      route: {
+        type: "choice",
+        instructions: "Which team?",
+        criteria: ["refund", "other"],
+      },
+      urgent: { type: "noul", instructions: "Now?" },
+      rating: {
+        type: "score",
+        instructions: "How urgent?",
+        criteria: ["1", "2", "3", "4", "5"],
+      },
+    };
+    const bare = Array.from({ length: 40 }, (_, i) => ({
+      session_id: `s${i}`,
+      state: { ticket: `ticket ${i} `.repeat(10) },
+      expected_output:
+        i % 4
+          ? { route: "refund", urgent: true, rating: 5 }
+          : { route: "other" },
+    }));
+    const planned = plan({ kind: "decision", questions }, bare);
+    expect(planned.resolved_config.recipe_params.questions).toEqual({
+      route: {
+        type: "choice",
+        instructions: "Which team?",
+        criteria: { refund: null, other: null },
+      },
+      urgent: { type: "noul", instructions: "Now?" },
+      rating: {
+        type: "score",
+        instructions: "How urgent?",
+        criteria: ["1", "2", "3", "4", "5"],
+      },
+    });
+    expect(planned.usable_records).toBe(40);
+    expect(planned.warnings.some((w) => /answers are missing/.test(w))).toBe(
+      true,
+    );
+    // Without the schema the same records have no questions.
+    expectCode(
+      () => plan({ kind: "decision" }, bare),
+      "no_usable_records",
+      /questions/,
+    );
+
+    // Labels are checked against the schema before any GPU time.
+    const relabel = (answer: Record<string, unknown>) =>
+      bare.map((r) => ({ ...r, expected_output: answer }));
+    expectCode(
+      () =>
+        plan(
+          { kind: "decision", questions },
+          relabel({ route: "refund", sentiment: "angry" }),
+        ),
+      "decision_labels_invalid",
+      /'sentiment', which isn't a question in the schema/,
+    );
+    expectCode(
+      () =>
+        plan(
+          { kind: "decision", questions },
+          relabel({ route: "refund", rating: 0 }),
+        ),
+      "invalid_decision_schema",
+      /Answer 0 for score question 'rating'/,
+    );
+    expectCode(
+      () =>
+        plan({ kind: "decision", questions }, relabel({ route: "refunds" })),
+      "invalid_decision_schema",
+    );
+    for (const [bad, message] of [
+      [{}, /1 to 64 questions/],
+      [{ "a.b": { type: "noul" } }, /without '\.'/],
+      [{ q: { type: "choice", criteria: ["only"] } }, /2 to 255 options/],
+      [{ q: { type: "score", criteria: { a: 1 } } }, /ordered list/],
+      [{ q: { type: "noul", criteria: { maybe: "x" } } }, /'true' and 'false'/],
+      [
+        Object.fromEntries(
+          Array.from({ length: 65 }, (_, i) => [`q${i}`, { type: "noul" }]),
+        ),
+        /1 to 64 questions/,
+      ],
+    ] as const) {
+      expectCode(
+        () => plan({ kind: "decision", questions: bad } as never, bare),
+        "recipe_param_invalid",
+        message,
+      );
+    }
+    // Review blocker: a described int scale trains by value (labels 1..3, levels [1, 2, 3]).
+    const described = {
+      u: {
+        type: "score",
+        instructions: "U",
+        criteria: ["calm", "mild", "urgent"],
+        levels: [1, 2, 3],
+      },
+    };
+    const byValue = bare.map((r, i) => ({
+      ...r,
+      expected_output: { u: (i % 3) + 1 },
+    }));
+    expect(
+      plan({ kind: "decision", questions: described }, byValue).usable_records,
+    ).toBe(40);
+    expectCode(
+      () => plan({ kind: "decision", questions: described }, relabel({ u: 0 })),
+      "invalid_decision_schema",
+      /Answer 0 for question 'u' is not one of/,
+    );
+    const ordinal = {
+      m: {
+        type: "score",
+        instructions: "M",
+        criteria: ["Not at all", "mid", "high"],
+        levels: ["low", "mid", "high"],
+      },
+    };
+    expect(
+      plan({ kind: "decision", questions: ordinal }, relabel({ m: "low" }))
+        .usable_records,
+    ).toBe(40);
+    for (const levels of [
+      [1, 2],
+      [1, 1, 2],
+      ["a", "b", "a"],
+    ]) {
+      expectCode(
+        () =>
+          plan(
+            {
+              kind: "decision",
+              questions: { u: { ...described.u, levels } },
+            } as never,
+            byValue,
+          ),
+        "recipe_param_invalid",
+        /levels must be 3 distinct/,
+      );
+    }
+    expectCode(
+      () =>
+        plan(
+          {
+            kind: "decision",
+            questions: { q: { type: "noul", levels: [0, 1] } },
+          } as never,
+          byValue,
+        ),
+      "recipe_param_invalid",
+      /score questions only/,
+    );
+
+    // The planner applies the trainer's score rule to per-record questions too: with numeric
+    // names, 0 isn't an index any more (and the change is flagged).
+    const rated = bare.map((r) => ({
+      ...r,
+      questions: { r: { type: "score", criteria: ["1", "2", "3", "4", "5"] } },
+      expected_output: { r: 5 },
+    }));
+    const planned5 = plan({ kind: "decision" }, rated);
+    expect(
+      planned5.warnings.some((w) =>
+        /Score question 'r' has numeric level names \(1, 2, 3, 4, 5\)/.test(w),
+      ),
+    ).toBe(true);
+    expectCode(
+      () =>
+        plan(
+          { kind: "decision" },
+          rated.map((r) => ({ ...r, expected_output: { r: 0 } })),
+        ),
+      "invalid_decision_schema",
+      /read as a level name, not an index/,
+    );
+
+    // Re-check: a record's own levels are checked like recipe.questions' (malformed, non-score,
+    // or different across records), and non-finite numbers name no level.
+    const withLevels = (levels: unknown, type = "score") =>
+      bare.map((r) => ({
+        ...r,
+        questions: {
+          r:
+            type === "score"
+              ? { type, criteria: ["calm", "mild", "urgent"], levels }
+              : { type, levels },
+        },
+        expected_output: { r: 2 },
+      }));
+    expect(
+      plan({ kind: "decision" }, withLevels([1, 2, 3]) as never).usable_records,
+    ).toBe(40);
+    for (const levels of [[1, 2], [1, 1, 2], "123", [1, null, 3]]) {
+      expectCode(
+        () => plan({ kind: "decision" }, withLevels(levels) as never),
+        "invalid_decision_schema",
+        /Score question 'r': levels must be 3 distinct/,
+      );
+    }
+    expectCode(
+      () => plan({ kind: "decision" }, withLevels([0, 1], "noul") as never),
+      "invalid_decision_schema",
+      /levels apply to score questions only/,
+    );
+    const drifting = withLevels([1, 2, 3]).map((r, i) =>
+      i === 5
+        ? { ...r, questions: { r: { ...r.questions.r, levels: [3, 2, 1] } } }
+        : r,
+    );
+    expectCode(
+      () => plan({ kind: "decision" }, drifting as never),
+      "invalid_decision_schema",
+      /defined differently across records/,
+    );
+    // Levels map labels by value; NaN and infinities name no level.
+    const byLevels = {
+      type: "score" as const,
+      options: ["a", "b", "c"],
+      levels: [1, 2, 3],
+    };
+    expect(validateDecisionAnswer(byLevels, "3", "u")).toBe(true);
+    expect(levelIndex(["low", "mid", "high"], "mid")).toBe(1);
+    for (const answer of [Number.NaN, Number.POSITIVE_INFINITY, 0, true]) {
+      expect(() => validateDecisionAnswer(byLevels, answer, "u")).toThrow(
+        /is not one of its levels/,
+      );
+    }
+    expect(levelIndex(["NaN", "Infinity"], Number.NaN)).toBe(-1);
+    // spec/fixtures/score_labels.json: test_decision_levels.py checks the same table against the trainer.
+    const table = JSON.parse(
+      readFileSync(
+        new URL("../../../spec/fixtures/score_labels.json", import.meta.url),
+        "utf8",
+      ),
+    ) as {
+      cases: {
+        question: Record<string, unknown>;
+        answer: unknown;
+        index: number | null;
+      }[];
+    };
+    for (const c of table.cases) {
+      const spec = parseDecisionQuestions([
+        { questions: { q: c.question } } as never,
+      ]).get("q")!;
+      const accepted = (() => {
+        try {
+          return validateDecisionAnswer(spec, c.answer, "q");
+        } catch {
+          return false;
+        }
+      })();
+      expect(accepted, JSON.stringify(c)).toBe(c.index !== null);
+    }
+    expectCode(
+      () =>
+        plan(
+          { kind: "decision" },
+          withLevels([1, 2, 3]).map((r) => ({
+            ...r,
+            questions: { r: { ...r.questions.r, score_range: [1, 3] } },
+          })) as never,
+        ),
+      "invalid_decision_schema",
+      /levels or score_range, not both/,
+    );
+
+    const chat = [
+      {
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "assistant", content: "hello" },
+        ],
+      },
+    ];
+    expectCode(
+      () => plan({ kind: "sft", questions } as never, chat as never),
+      "recipe_param_unsupported",
     );
   });
 

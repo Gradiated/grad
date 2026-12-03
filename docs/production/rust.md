@@ -21,6 +21,14 @@ let dep = client.deploy("support-triage@latest", grad::DeployOptions { model: So
 
 `deploy` publishes the artifact (`name@version`, a run, or an artifact name) as a version of the model (idempotent), waits until serving has tested it (`wait`), and promotes it (`promote`; otherwise call it as `dep.reference`), like `grad deploy`. Failures are `Error::Model` with `code()` `deploy_rejected`, `deploy_unavailable`, `deploy_timeout` or `run_has_no_artifact`.
 
+## Train with the same schema
+
+```rust
+let recipe = grad::RecipeSpec::new(grad::RecipeKind::Decision).schema::<Triage>()?;
+```
+
+The type's questions are sent as `recipe.questions`; records need only a state and answers keyed by field name, checked at plan time. Routers: `RecipeSpec::new(RecipeKind::Router).candidates::<Model>()?`.
+
 ## Call a decision model
 
 Define the questions once, as a serde + schemars type. Each field is a question and its doc comment is the question text: `bool` is yes/no, an enum a choice, a bounded integer a score.

@@ -3382,6 +3382,8 @@ type RecipeSpec struct {
 	QueryPrefix *string `json:"query_prefix,omitempty"`
 	// DocPrefix EmbeddingRecipe: text prepended to every positive and negative document before tokenization.
 	DocPrefix *string `json:"doc_prefix,omitempty"`
+	// Questions DecisionModelRecipe: the questions to train (at most 64), in SystemOne's shape: `{name: {type: choice|noul|score, instructions?, criteria}}` (choice criteria name the options; score criteria list the ordered levels; noul criteria may describe true and false). Every SDK's `DecisionModelRecipe(schema=...)` sends them from your schema. Records without their own `questions` are asked these, and `expected_output` keys are the question names; answers are checked against them at plan time.
+	Questions map[string]RecipeSpecQuestionsValue `json:"questions,omitempty"`
 	// MaxSeqLen EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.
 	MaxSeqLen *int `json:"max_seq_len,omitempty"`
 	// Rubric RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs.
@@ -3432,6 +3434,25 @@ const (
 	RecipeSpecAdvantageGroupStd RecipeSpecAdvantage = "group_std"
 	RecipeSpecAdvantageDrGrpo   RecipeSpecAdvantage = "dr_grpo"
 	RecipeSpecAdvantageRloo     RecipeSpecAdvantage = "rloo"
+)
+
+// RecipeSpecQuestionsValue is generated from the OpenAPI schema.
+type RecipeSpecQuestionsValue struct {
+	Type         RecipeSpecQuestionsValueType `json:"type"`
+	Instructions any                          `json:"instructions,omitempty"`
+	Criteria     any                          `json:"criteria,omitempty"`
+	// Levels score only: each level's native value in level order, as your schema gives them (a bounded int's [1, 2, 3], ordinal strings). Labels map to levels by value, and the trained model's contract carries them so the SDKs map answers back.
+	Levels []any `json:"levels,omitzero"`
+}
+
+// RecipeSpecQuestionsValueType is an enumeration of allowed values.
+type RecipeSpecQuestionsValueType string
+
+// Values of RecipeSpecQuestionsValueType.
+const (
+	RecipeSpecQuestionsValueTypeChoice RecipeSpecQuestionsValueType = "choice"
+	RecipeSpecQuestionsValueTypeNoul   RecipeSpecQuestionsValueType = "noul"
+	RecipeSpecQuestionsValueTypeScore  RecipeSpecQuestionsValueType = "score"
 )
 
 // RecipeSpecReduction Default per_example (LLM recipes only).
